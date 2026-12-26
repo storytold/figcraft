@@ -150,6 +150,52 @@ fn editor_changes_coalesce_per_panel_and_require_api_16() {
     assert!(crate::plugins::pending_panel_events(&s).is_empty());
 }
 
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn native_saves_notify_only_watching_panels_in_the_saved_tab() {
+    let mut s = Session::new();
+    let dir = std::env::temp_dir().join(format!("figcraft-panel-save-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("private.figcraft");
+    ex(&mut s, "file.saveAs", json!({"path": path}));
+    for (id, opt_in) in [("listener", true), ("writer", true), ("ordinary", false)] {
+        let mut m = v2(id);
+        m["api"] = json!(16);
+        let mut w = Wat::default();
+        let mut spec = panel("Watching");
+        if opt_in {
+            spec["notifyOnSave"] = json!(true);
+        }
+        let mut steps = vec![w.show(&spec)];
+        if id == "writer" {
+            steps.push(w.call("shape.rectangle", &json!({"width": 10, "height": 10})));
+        }
+        install(&mut s, m, &w.build(&steps));
+        ex(&mut s, "plugin.run", json!({"id": id}));
+    }
+    let pending = crate::plugins::pending_panel_events;
+    let drain = json!({"id": "listener", "changes": true});
+    assert!(s.execute("file.saveAs", &json!({"path": dir.join("absent").join("fail.figcraft")})).is_err());
+    assert!(pending(&s).is_empty());
+    ex(&mut s, "file.save", json!({}));
+    ex(&mut s, "file.save", json!({}));
+    assert_eq!(pending(&s), ["listener", "writer"]);
+    let out = ex(&mut s, "plugin.event", drain.clone());
+    assert_eq!(out["output"]["event"], json!({"changes": ["saved"]}));
+    assert!(ex(&mut s, "plugin.event", drain.clone()).is_null());
+    assert!(event_err(&mut s, json!({"id": "writer", "changes": true})).contains("may only read"));
+    assert!(pending(&s).is_empty());
+
+    let saved = crate::cmd::file::PreparedNativeSave::prepare(&mut s, &json!({})).unwrap().unwrap().write().unwrap();
+    ex(&mut s, "file.new", json!({}));
+    saved.commit(&mut s);
+    let saw_save = |v: &Value| v["output"]["event"]["changes"].as_array().unwrap().contains(&json!("saved"));
+    assert!(!saw_save(&ex(&mut s, "plugin.event", drain.clone())));
+    ex(&mut s, "doc.switch", json!({"index": 0}));
+    assert!(saw_save(&ex(&mut s, "plugin.event", drain)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Edit on the first `edits` callbacks, then refresh the displayed panel.
 fn watch(s: &mut Session, id: &str, edits: usize) {
     let mut m = manifest(id, if edits > 0 { "write" } else { "read" }, &[]);

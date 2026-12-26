@@ -647,6 +647,14 @@ event. Read `selection` and `values` from the input as in a control callback.
 For example, renaming the selected layer sends `{"changes":["document"]}` even though its selection
 ID stays the same. Older manifests receive only their existing callbacks.
 
+**Native save notifications (#2877).** An API 16 panel can set `"notifyOnSave": true` alongside
+`controls` in its `ui_show` description. Include it again when replacing the panel to stay
+subscribed. Older hosts ignore this optional field. A successful explicit native Save or Save as
+adds `"saved"` to that tab's next `event.changes`, even if nothing changed. Saves coalesce until
+delivery. The callback runs when that tab is active, with read-only document access for the
+whole batch. The document may have changed since it was written. No path or file contents are
+sent. Failed or stale saves, autosaves, exports and browser downloads do not send this event.
+
 When its widget is inserted or clicked, `figcraft_run` runs in a fresh instance (nothing is kept
 from one call to the next: a widget's state is all it remembers, so the same state and click
 always give the same widget) with `widget` added: the widget's layer id, its state (an empty object

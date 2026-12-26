@@ -3127,6 +3127,9 @@ A plugin that shows a panel (API 2) can be used headless too: `plugin.ui {id?}` 
 values}`, or null; several plugins can have panels open at once), `plugin.event {id, control, value?}`
 presses a button (with API 10, a named image too) or sets a field as a click would (the plugin is called back; one undo step;
 returns like `plugin.run`, with the updated `panel`), and `plugin.close {id}` ends the session.
+For API 16 panels, `plugin.event {id, changes: true}` delivers pending changes for the active tab,
+or returns null if none are ready. A panel that opts in with `notifyOnSave` receives `"saved"` after
+an explicit native save. The batch is read-only and carries no path. See [Plugins](plugins.md).
 Plugin settings are kept per plugin with the preferences (in a headless session, for the session).
 
 ```json
