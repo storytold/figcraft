@@ -21,10 +21,12 @@ pub(crate) fn apply(l: &Value, node: &mut JsonMap<String, Value>) {
     }
     let Some(g) = l.get("groupLayout") else { return };
     let int = |k: &str| g.get(k).and_then(Value::as_i64).unwrap_or(0);
-    let num = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(0.0).clamp(0.0, 1e5);
+    let any = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(0.0).clamp(-1e5, 1e5);
+    let num = |v: &Value, k: &str| any(v, k).max(0.0);
     let row = int("flexDirection") == 0;
     node.insert("layoutMode".into(), json!(if row { "HORIZONTAL" } else { "VERTICAL" }));
-    node.insert("itemSpacing".into(), json!(num(g, "allGuttersGap")));
+    // A negative gap laps the items over each other.
+    node.insert("itemSpacing".into(), json!(any(g, "allGuttersGap")));
     node.insert(
         "primaryAxisAlignItems".into(),
         json!(match int("justifyContent") {
