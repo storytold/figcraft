@@ -1,5 +1,6 @@
 //! The file subcommands: info, export, convert, render and run.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::Path;
 
@@ -561,47 +562,72 @@ pub fn render(file: &str, out: &str, scale: f64, page: Option<&str>, io: &mut Io
     Ok(0)
 }
 
-/// Parse a script: a JSON array of steps, `{"commands": [...]}`, or JSON lines.
-pub fn parse_script(text: &str) -> Result<Vec<BatchStep>, String> {
-    let steps: Vec<Value> = match serde_json::from_str::<Value>(text) {
-        Ok(Value::Array(a)) => a,
+/// A script's steps as written: a JSON array, `{"commands": [...]}`, or JSON lines, where a line
+/// that isn't JSON is a step that says so.
+fn script_values(text: &str) -> Result<Vec<Result<Value, String>>, String> {
+    Ok(match serde_json::from_str::<Value>(text) {
+        Ok(Value::Array(a)) => a.into_iter().map(Ok).collect(),
         Ok(Value::Object(o)) if o.contains_key("commands") => {
-            o.get("commands").and_then(Value::as_array).cloned().ok_or("`commands` must be an array")?
+            o.get("commands").and_then(Value::as_array).ok_or("`commands` must be an array")?.iter().cloned().map(Ok).collect()
         }
-        Ok(v @ Value::Object(_)) => vec![v],
+        Ok(v @ Value::Object(_)) => vec![Ok(v)],
         Ok(_) => return Err("a script is an array of {\"command\", \"params\"} objects".into()),
         Err(_) => text
             .lines()
             .enumerate()
             .filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with("//"))
             .map(|(i, l)| serde_json::from_str::<Value>(l).map_err(|e| format!("line {}: {e}", i + 1)))
-            .collect::<Result<_, _>>()?,
+            .collect(),
+    })
+}
+
+/// What the steps `values` hold, or what is wrong with each.
+fn script_steps(values: &[Result<Value, String>]) -> Vec<Result<BatchStep, String>> {
+    values.iter().enumerate().map(|(i, v)| v.as_ref().map_err(Clone::clone).and_then(|v| script_step(i, v))).collect()
+}
+
+/// Step `i` of a script, `s` as written.
+fn script_step(i: usize, s: &Value) -> Result<BatchStep, String> {
+    let cmd = s.get("command").and_then(Value::as_str).ok_or_else(|| format!("step {i}: `command` (a string) is required"))?;
+    figcraft_engine::batch::refuse_unknown_step_keys(i, s).map_err(|e| e.to_string())?;
+    let params = match s.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(p @ Value::Object(_)) => p.clone(),
+        Some(_) => return Err(format!("step {i} ({cmd}): `params` must be an object")),
     };
-    steps
-        .into_iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let cmd = s.get("command").and_then(Value::as_str).ok_or_else(|| format!("step {i}: `command` (a string) is required"))?;
-            figcraft_engine::batch::refuse_unknown_step_keys(i, &s).map_err(|e| e.to_string())?;
-            let params = match s.get("params") {
-                None | Some(Value::Null) => json!({}),
-                Some(p @ Value::Object(_)) => p.clone(),
-                Some(_) => return Err(format!("step {i} ({cmd}): `params` must be an object")),
-            };
-            let name = figcraft_engine::batch::step_name(i, &s).map_err(|e| e.to_string())?;
-            Ok(BatchStep { name, ..BatchStep::new(cmd, params) })
-        })
-        .collect()
+    let name = figcraft_engine::batch::step_name(i, s).map_err(|e| e.to_string())?;
+    Ok(BatchStep { name, ..BatchStep::new(cmd, params) })
 }
 
 /// The largest script `run` reads (one may carry images as base64): a device, a pipe or a larger
 /// file is refused before it is read (#1114).
 pub const MAX_SCRIPT: u64 = 1 << 30;
 
-pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, io: &mut Io) -> CliResult<i32> {
-    let bytes = figcraft_engine::file_access::read_capped(script, MAX_SCRIPT).map_err(|e| CliError::Failed(e.to_string()))?;
+/// The script's bytes: the file `script`, or standard input for `-`, at most [`MAX_SCRIPT`] of them.
+fn read_script(script: &str) -> CliResult<Vec<u8>> {
+    use std::io::Read as _;
+    if script != "-" {
+        return figcraft_engine::file_access::read_capped(script, MAX_SCRIPT).map_err(|e| CliError::Failed(e.to_string()));
+    }
+    let mut bytes = Vec::new();
+    std::io::stdin().lock().take(MAX_SCRIPT + 1).read_to_end(&mut bytes).map_err(|e| CliError::Failed(format!("standard input: {e}")))?;
+    if bytes.len() as u64 > MAX_SCRIPT {
+        return Err(CliError::Failed("standard input: a script is at most 1 GB".into()));
+    }
+    Ok(bytes)
+}
+
+/// `run`: `script` is a file, or `-` for standard input. With `check`, see [`check_script`].
+pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, check: bool, io: &mut Io) -> CliResult<i32> {
+    let bytes = read_script(script)?;
+    let script = if script == "-" { "standard input" } else { script };
     let text = String::from_utf8(bytes).map_err(|_| CliError::Failed(format!("{script}: not UTF-8")))?;
-    let steps = parse_script(&text).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
+    let values = script_values(&text).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
+    let steps = script_steps(&values);
+    // A check lists a malformed step with the rest; a run stops at it before anything opens.
+    if let (false, Some(Err(e))) = (check, steps.iter().find(|step| step.is_err())) {
+        return Err(CliError::Failed(format!("{script}: {e}")));
+    }
     let (mut s, input_images_left_out) = match input {
         Some(path) => {
             let mut s = Session::empty();
@@ -611,6 +637,10 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         }
         None => (Session::new(), 0),
     };
+    if check {
+        return figcraft_engine::file_access::writes_held(|| check_script(&mut s, script, &values, io));
+    }
+    let steps: Vec<BatchStep> = steps.into_iter().flatten().collect();
     // One undo step and all-or-nothing, the way the same commands behave through `command.batch`
     // (MCP, the control channel, plugins): `{"$step": n}` and `{"$ref": "name"}` resolve against the
     // steps before it, and a step that fails takes the whole script back instead of leaving the
@@ -657,6 +687,213 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         errln!(io, "wrote {out}");
     }
     Ok(0)
+}
+
+/// A failure `run --check` lists: where (`4`, or `4.1` for step 1 of the batch that is step 4), the
+/// command and why.
+type Failure = (String, String, String);
+
+/// `run --check`, called with writes held: every step runs as in `command.batch` with
+/// `"onError": "continue"` (a failed step alone is taken back), one result line each; `values` are
+/// the steps as written. Each failure, also of a nested batch's steps, is listed on stderr, equal
+/// ones together; a step that failed only because it refers to a step that failed says so instead.
+/// Exit 1 when a step failed.
+fn check_script(s: &mut Session, script: &str, values: &[Result<Value, String>], io: &mut Io) -> CliResult<i32> {
+    let mut found: Vec<Failure> = Vec::new();
+    let outcomes = s
+        .grouped(&format!("run {script}"), |s| check_steps(s, "", values, script_steps(values), false, &mut found))
+        .map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
+    for outcome in outcomes {
+        outln!(io, "{outcome}");
+    }
+    // (command, why) and where it failed so, in the order first seen.
+    let mut groups: Vec<((String, String), Vec<String>)> = Vec::new();
+    let mut group_of: HashMap<(String, String), usize> = HashMap::new();
+    for (at, cmd, why) in &found {
+        let key = (cmd.clone(), why.clone());
+        let g = *group_of.entry(key.clone()).or_insert_with(|| {
+            groups.push((key, Vec::new()));
+            groups.len() - 1
+        });
+        groups[g].1.push(at.clone());
+    }
+    // Plugin-supplied text: escape terminal controls and line breaks.
+    for ((cmd, why), at) in &groups {
+        errln!(io, "error: {} ({}): {}", step_list(at), plain(cmd), plain(why));
+    }
+    let mut failed: Vec<&str> = found.iter().map(|(at, ..)| at.as_str()).collect();
+    failed.dedup();
+    errln!(io, "check: {} step(s) failed; no file was written", failed.len());
+    Ok(i32::from(!failed.is_empty()))
+}
+
+/// Check `values`, the steps of one batch (`prefix` says where it is: `""`, or `"4."` inside step
+/// 4) as written and `steps` as read, in a scope of their own: their outcomes, each failure added to
+/// `found`. A malformed step, or
+/// one whose `as` an earlier step has, fails without running, so a reference to it is one to a
+/// failed step; a nested batch's steps are checked the same way. `aborts`: the batch stops at its
+/// first failed step when it runs.
+fn check_steps(
+    s: &mut Session,
+    prefix: &str,
+    values: &[Result<Value, String>],
+    steps: Vec<Result<BatchStep, String>>,
+    aborts: bool,
+    found: &mut Vec<Failure>,
+) -> figcraft_engine::Result<Vec<Value>> {
+    // What is wrong with each step before it runs.
+    let mut early: Vec<Option<String>> = steps.iter().map(|step| step.as_ref().err().cloned()).collect();
+    let mut named: HashMap<String, usize> = HashMap::new();
+    let mut stand_ins = Vec::with_capacity(steps.len());
+    for (i, (step, raw)) in steps.iter().zip(values).enumerate() {
+        let name = match step {
+            Ok(step) => step.name.clone(),
+            Err(_) => raw.as_ref().ok().and_then(|v| figcraft_engine::batch::step_name(i, v).ok().flatten()),
+        };
+        let name = name.filter(|n| match named.get(n) {
+            Some(first) => {
+                early[i].get_or_insert_with(|| format!("step {i}: `as` \"{n}\" is already step {first}'s name"));
+                false
+            }
+            None => {
+                named.insert(n.clone(), i);
+                true
+            }
+        });
+        stand_ins.push(BatchStep { name, ..BatchStep::new("", json!({})) });
+    }
+    let mut scope = BatchScope::new(&stand_ins)?;
+    let mut check = |i: usize| -> figcraft_engine::Result<Value> {
+        let step = &steps[i];
+        Ok(match (&early[i], step) {
+            (None, Ok(step)) if step.command == "command.batch" => check_batch(s, &mut scope, prefix, &step.params, found)?,
+            (None, Ok(step)) => {
+                let outcome = s.batch_step_outcome(&mut scope, &step.command, &step.params)?;
+                failure(prefix, i, &outcome, found);
+                outcome
+            }
+            (early, _) => {
+                let command = values[i].as_ref().ok().and_then(|v| v.get("command")).and_then(Value::as_str).unwrap_or_default();
+                let error = early.clone().or_else(|| step.as_ref().err().cloned()).unwrap_or_default();
+                scope.push_failed();
+                let outcome = json!({"step": i, "command": command, "ok": false, "error": error});
+                failure(prefix, i, &outcome, found);
+                outcome
+            }
+        })
+    };
+    let mut outcomes = Vec::with_capacity(steps.len());
+    for i in 0..steps.len() {
+        outcomes.push(check(i)?);
+        // An aborting batch runs no step after its first failure: what those steps would write is
+        // there for the rest of the batch's checks, but not after it.
+        if aborts && outcomes[i]["ok"] == false {
+            figcraft_engine::file_access::held_writes_discarded(|| (i + 1..steps.len()).try_for_each(|j| check(j).map(|o| outcomes.push(o))))?;
+            break;
+        }
+    }
+    Ok(outcomes)
+}
+
+/// The next step of `scope`, a nested `command.batch` with `params`, checked: each of its steps is
+/// checked as a step of the script, read as the batch reads it, and, as when it runs, it fails and
+/// is taken back when one of them failed, unless its `onError` is `"continue"`. A step it can't
+/// read, or a name two steps take, fails it before anything runs, so nothing its steps write is
+/// kept. Its outcome; the failures are added to `found`.
+fn check_batch(s: &mut Session, scope: &mut BatchScope, prefix: &str, params: &Value, found: &mut Vec<Failure>) -> figcraft_engine::Result<Value> {
+    let i = scope.next_step();
+    let (continues, commands) = match batch_params(params) {
+        Ok(checked) => checked,
+        Err(error) => {
+            scope.push_failed();
+            let outcome = json!({"step": i, "command": "command.batch", "ok": false, "error": error});
+            failure(prefix, i, &outcome, found);
+            return Ok(outcome);
+        }
+    };
+    let values: Vec<Result<Value, String>> = commands.iter().cloned().map(Ok).collect();
+    let steps: Vec<_> = commands.iter().enumerate().map(|(j, c)| figcraft_engine::batch::parse_step(j, c).map_err(|e| e.to_string())).collect();
+    // Why the batch would run none of its steps; that mistake is also listed as a failed step inside.
+    let unread = match steps.iter().find_map(|step| step.as_ref().err()) {
+        Some(e) => Some(e.clone()),
+        None => BatchScope::new(&steps.iter().flatten().cloned().collect::<Vec<_>>()).err().map(|e| e.to_string()),
+    };
+    let label = params.get("label").and_then(Value::as_str).unwrap_or("Batch");
+    let (mut inner, mut failed_inside) = (Vec::new(), false);
+    let checked = s.grouped(label, |s| {
+        let prefix = format!("{prefix}{i}.");
+        if let Some(e) = unread {
+            inner = figcraft_engine::file_access::held_writes_discarded(|| check_steps(s, &prefix, &values, steps, !continues, found))?;
+            failed_inside = true;
+            return Err(figcraft_engine::EngineError::Other(e));
+        }
+        inner = check_steps(s, &prefix, &values, steps, !continues, found)?;
+        // With "abort", the first failed step fails the batch and takes it back.
+        match inner.iter().find(|o| o["ok"] == false) {
+            Some(first) if !continues => {
+                failed_inside = true;
+                Err(figcraft_engine::EngineError::Other(first["error"].as_str().unwrap_or_default().to_string()))
+            }
+            _ => Ok(()),
+        }
+    });
+    Ok(match checked {
+        Ok(()) => {
+            let result = if continues { Value::Array(inner) } else { inner.into_iter().map(|o| o["result"].clone()).collect() };
+            scope.push(result.clone());
+            json!({"step": i, "command": "command.batch", "ok": true, "result": result})
+        }
+        Err(figcraft_engine::EngineError::Waiting) => return Err(figcraft_engine::EngineError::Waiting),
+        Err(e) => {
+            scope.push_failed();
+            let outcome = json!({"step": i, "command": "command.batch", "ok": false, "error": e.to_string()});
+            // A failed step inside is listed already.
+            if !failed_inside {
+                failure(prefix, i, &outcome, found);
+            }
+            outcome
+        }
+    })
+}
+
+/// A nested `command.batch`'s params as it reads them: whether its `onError` is `"continue"`, and
+/// its steps.
+fn batch_params(params: &Value) -> Result<(bool, &[Value]), String> {
+    figcraft_engine::cmd::refuse_unknown_params("command.batch", params).map_err(|e| e.to_string())?;
+    let continues = figcraft_engine::batch::continues_on_error(params).map_err(|e| e.to_string())?;
+    let commands = params.get("commands").and_then(Value::as_array).ok_or("`commands` must be an array")?;
+    Ok((continues, commands))
+}
+
+/// `outcome`'s failure, if it is one, added to `found`: step `i` of a batch (`prefix` says where it
+/// is) that failed for a reason of its own, or only because it refers to a step that failed.
+fn failure(prefix: &str, i: usize, outcome: &Value, found: &mut Vec<Failure>) {
+    if outcome["ok"] != false {
+        return;
+    }
+    let command = outcome["command"].as_str().unwrap_or_default();
+    let why = match outcome["blockedBy"].as_u64() {
+        Some(n) => format!("failed only because step {prefix}{n} failed"),
+        None => without_step(i, command, outcome["error"].as_str().unwrap_or_default()),
+    };
+    found.push((format!("{prefix}{i}"), command.to_string(), why));
+}
+
+/// `error` without the "step i: " (or "step i (command): ") in it, so equal errors of different
+/// steps read equal: the step is listed beside it.
+fn without_step(i: usize, command: &str, error: &str) -> String {
+    error.replacen(&format!("step {i}: "), "", 1).replacen(&format!("step {i} ({command}): "), "", 1)
+}
+
+/// "step 4", "steps 4, 9" or "steps 4, 9, 12 and 40 more".
+fn step_list(steps: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let shown: Vec<&str> = steps.iter().take(SHOWN).map(String::as_str).collect();
+    let word = if steps.len() == 1 { "step" } else { "steps" };
+    match steps.len().saturating_sub(SHOWN) {
+        0 => format!("{word} {}", shown.join(", ")),
+        more => format!("{word} {} and {more} more", shown.join(", ")),
+    }
 }
 
 /// Link the components of `file` (a `.figcraft`) to their code as `mappings` (a
@@ -707,7 +944,7 @@ mod tests {
         std::fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#).unwrap();
         std::fs::write(&script, r#"[{"command":"no.such\u001b"}]"#).unwrap();
         assert_eq!(info(svg.to_str().unwrap(), false, io!()).unwrap(), 0);
-        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, io!()).unwrap(), 1);
+        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, false, io!()).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -822,6 +1059,11 @@ mod tests {
         assert_eq!(plain(r"Bob's C:\files"), r"Bob's C:\files");
     }
 
+    /// A script's steps, or the first thing wrong with them, as `run` without `--check` reads it.
+    fn parse_script(text: &str) -> Result<Vec<BatchStep>, String> {
+        script_steps(&script_values(text)?).into_iter().collect()
+    }
+
     #[test]
     fn script_formats() {
         assert_eq!(parse_script(r#"[{"command":"a"},{"command":"b","params":{"x":1}}]"#).unwrap().len(), 2);
@@ -834,6 +1076,55 @@ mod tests {
         // `args` for `params` would run the step without them (#1413).
         let e = parse_script(r#"[{"command":"a"},{"command":"b","args":{"x":1}}]"#).unwrap_err().to_string();
         assert!(e.contains("step 1: unknown key `args`"), "{e}");
+    }
+
+    #[test]
+    fn a_long_list_of_steps_is_cut_short() {
+        let steps: Vec<String> = (0..43).map(|i| i.to_string()).collect();
+        assert!(step_list(&steps).ends_with("and 40 more"), "{}", step_list(&steps));
+        assert!(!step_list(&steps[..3]).contains("more"));
+    }
+
+    /// `run --check` starts no download, which would write on a thread of its own: with downloading
+    /// turned on, nothing lands in the icon or font folders, and the steps after them are checked.
+    #[test]
+    fn a_check_starts_no_download() {
+        fn listing(dir: &Path) -> Vec<std::path::PathBuf> {
+            let mut all = Vec::new();
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                all.extend(listing(&entry.path()));
+                all.push(entry.path());
+            }
+            all.sort();
+            all
+        }
+        let dir = temp_dir("check-downloads");
+        let (icons, fonts) = (dir.join("icons"), dir.join("fonts"));
+        figcraft_engine::icons::use_dir(icons.clone());
+        figcraft_engine::fonts::download::use_store_dir(fonts.clone());
+        figcraft_engine::icons::allow_downloads().unwrap();
+        figcraft_engine::fonts::download::allow_downloads().unwrap();
+        let before = (listing(&icons), listing(&fonts));
+        let family = ["Bungee Shade", "Merriweather", "Lato"].into_iter().find(|f| !figcraft_text::has_family(f)).unwrap_or("Lato");
+        let script = dir.join("s.jsonl");
+        let steps = [
+            json!({"command": "icons.download", "params": {"library": "phosphor"}}),
+            json!({"command": "font.download", "params": {"family": family}}),
+            json!({"command": "no.such"}),
+        ];
+        std::fs::write(&script, steps.map(|s| s.to_string()).join("\n")).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_script(script.to_str().unwrap(), None, None, false, true, &mut Io { out: &mut out, err: &mut err }).unwrap();
+        let (out, err) = (String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+        assert_eq!(code, 1, "{err}");
+        assert!(out.lines().take(2).all(|l| l.contains(r#""ok":true"#)), "{out}");
+        assert!(err.contains("step 2 (no.such)") && err.contains("check: 1 step(s) failed"), "{err}");
+        let mut s = Session::new();
+        let libraries = s.execute("icons.libraries", &json!({})).unwrap();
+        assert!(libraries["libraries"].as_array().unwrap().iter().all(|l| l.get("state").is_none()), "no download started: {libraries}");
+        assert_eq!(s.execute("font.downloads", &json!({})).unwrap()["downloads"], json!([]), "no download started");
+        assert_eq!((listing(&icons), listing(&fonts)), before, "nothing was written");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -927,7 +1218,7 @@ mod tests {
         };
         let steps = [r#"{"command":"shape.rectangle","params":{"x":0,"y":0,"width":20,"height":20},"as":"r"}"#.to_string(), key(0, 0), key(1000, 80)];
         std::fs::write(&script, steps.join("\n")).unwrap();
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(file.to_str().unwrap()), false, io!()).unwrap(), 0);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(file.to_str().unwrap()), false, false, io!()).unwrap(), 0);
         let out = dir.join("new").join("folder").join("clip.mp4");
         let t = Target {
             format: None,
@@ -1036,7 +1327,7 @@ mod tests {
             bad.push("/dev/zero".into());
         }
         for path in bad {
-            let Err(CliError::Failed(e)) = run_script(&path, None, None, false, io!()) else { panic!("{path} ran") };
+            let Err(CliError::Failed(e)) = run_script(&path, None, None, false, false, io!()) else { panic!("{path} ran") };
             assert!(e.contains("is a folder, not a file") || e.contains("isn't a regular file"), "{path}: {e}");
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -1094,7 +1385,7 @@ mod tests {
         )
         .unwrap();
         let out = dir.join("out.figcraft");
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 0);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, false, io!()).unwrap(), 0);
 
         let mut s = Session::empty();
         s.execute("file.open", &json!({"path": out.to_str().unwrap()})).unwrap();
@@ -1124,7 +1415,7 @@ mod tests {
         )
         .unwrap();
         let out = dir.join("out.figcraft");
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 0);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, false, io!()).unwrap(), 0);
 
         let mut s = Session::empty();
         s.execute("file.open", &json!({"path": out.to_str().unwrap()})).unwrap();
@@ -1162,7 +1453,9 @@ mod tests {
         let dir = temp_dir("run-dup-name");
         let script = dir.join("script.json");
         std::fs::write(&script, r#"[{"command": "select.none", "as": "a"}, {"command": "select.none", "as": "a"}]"#).unwrap();
-        let Err(CliError::Failed(e)) = run_script(script.to_str().unwrap(), None, None, false, io!()) else { panic!("a name twice must fail") };
+        let Err(CliError::Failed(e)) = run_script(script.to_str().unwrap(), None, None, false, false, io!()) else {
+            panic!("a name twice must fail")
+        };
         assert!(e.contains("step 1: `as` \"a\" is already step 0's name"), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1182,7 +1475,7 @@ mod tests {
         .unwrap();
         let out = dir.join("out.figcraft");
         // The failure is the script's, not the call's: the CLI reports it and exits non-zero.
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 1);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, false, io!()).unwrap(), 1);
         assert!(!out.exists(), "a script that failed writes nothing");
         std::fs::remove_dir_all(dir).unwrap();
     }

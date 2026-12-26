@@ -3,6 +3,11 @@ use super::{
     Value, cmd, components, figcraft_collab, json, normalize, textpreview,
 };
 
+/// The kinds of layer that stand in, one at a time, for a layer a failed step would have made
+/// ([`Session::own_error`]).
+const STAND_INS: [&str; 12] =
+    ["rectangle", "ellipse", "polygon", "star", "line", "arrow", "vector", "text", "frame", "section", "component", "slice"];
+
 /// Why undo and redo of a live session's file are refused inside a batch.
 const LIVE_HISTORY_IN_GROUP: &str = "in a live session, undo and redo reach collaborators at once: run them on their own, not in a batch";
 
@@ -554,26 +559,139 @@ impl Session {
     pub(crate) fn batch_continue(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
         let (outcomes, reported) = self.grouped(label, |s| {
-            let mut outcomes = Vec::with_capacity(steps.len());
-            for (i, step) in steps.iter().enumerate() {
-                let outcome = match s.checkpointed(None, |s| s.execute_batch_step(&scope, &step.command, &step.params)) {
-                    Ok(v) => {
-                        let reported = s.plugins.reported.take();
-                        scope.push_reporting(v.clone(), reported);
-                        json!({"step": i, "command": step.command, "ok": true, "result": v})
-                    }
-                    Err(EngineError::Waiting) => return Err(EngineError::Waiting),
-                    Err(e) => {
-                        scope.push_failed();
-                        json!({"step": i, "command": step.command, "ok": false, "error": e.to_string()})
-                    }
-                };
-                outcomes.push(outcome);
-            }
+            let outcomes = steps.iter().map(|step| s.batch_step_outcome(&mut scope, &step.command, &step.params)).collect::<Result<_>>()?;
             Ok((outcomes, scope.reported()))
         })?;
         self.plugins.reported = Some(crate::plugins::Reported::Outcomes(reported));
         Ok(outcomes)
+    }
+
+    /// The next step of a batch run with `"onError": "continue"`, as [`Session::batch_step`] does
+    /// it, but a step that fails is rolled back alone and joins `scope` as failed: its outcome,
+    /// `{step, command, ok, result}` or `{step, command, ok: false, error, blockedBy?}`, where
+    /// `blockedBy` is the failed step it failed only for referring to. Only an error that ends the
+    /// whole batch (waiting for an answer) is an `Err`.
+    pub fn batch_step_outcome(&mut self, scope: &mut BatchScope, cmd: &str, params: &Value) -> Result<Value> {
+        let i = scope.next_step();
+        Ok(match self.checkpointed(None, |s| s.execute_batch_step(scope, cmd, params)) {
+            Ok(v) => {
+                let reported = self.plugins.reported.take();
+                scope.push_reporting(v.clone(), reported);
+                json!({"step": i, "command": cmd, "ok": true, "result": v})
+            }
+            Err(EngineError::Waiting) => return Err(EngineError::Waiting),
+            Err(e) => {
+                let mut outcome = json!({"step": i, "command": cmd, "ok": false, "error": e.to_string()});
+                // It failed only because it refers to a step that failed, unless it fails whatever
+                // that step would have made.
+                if let Some(n) = scope.take_blocked() {
+                    match self.own_error(scope, cmd, params) {
+                        Some(own) => outcome["error"] = json!(own),
+                        None => outcome["blockedBy"] = json!(n),
+                    }
+                }
+                scope.push_failed();
+                outcome
+            }
+        })
+    }
+
+    /// Inside a check ([`crate::file_access::writes_held`]), for step `cmd` with `params` that
+    /// refers to a failed step: the error it gives whatever layer that step would have made, its
+    /// own mistake (a bad property value, say). Each reference to a failed step's `id`, anywhere in
+    /// the params (`id`, `ids`, `parent`…), is stood in for by a new layer of each kind in turn,
+    /// and each to another value of it (a `path`, say) by a value of each JSON type in turn, the
+    /// others meanwhile by a value of a type the step gets past; only
+    /// when the step fails with every one, the same way with each that the error doesn't name (a
+    /// rectangle can't hold layers, `path` must be a string, say), is that its error. Nothing the
+    /// stand-ins or the step do is kept, in the document or in the held files.
+    fn own_error(&mut self, scope: &BatchScope, cmd: &str, params: &Value) -> Option<String> {
+        if !crate::file_access::writes_are_held() || cmd == "command.batch" {
+            return None;
+        }
+        /// Stands in `id` and, in turn, `others` for the references in `v` (under `key`), noting the
+        /// keys of those `others` replaced; whether there were any.
+        fn swap(scope: &BatchScope, v: &mut Value, key: &str, id: &Value, others: &[Value], keys: &mut Vec<String>) -> bool {
+            if let Some(names_an_id) = scope.failed_reference(v) {
+                *v = if names_an_id { id.clone() } else { others.get(keys.len()).cloned().unwrap_or_else(|| json!(OTHER)) };
+                if !names_an_id {
+                    keys.push(key.to_string());
+                }
+                return true;
+            }
+            match v {
+                Value::Array(a) => a.iter_mut().fold(false, |any, v| swap(scope, v, key, id, others, keys) | any),
+                Value::Object(o) => o.iter_mut().fold(false, |any, (k, v)| swap(scope, v, k, id, others, keys) | any),
+                _ => false,
+            }
+        }
+        const OTHER: &str = "stand-in";
+        const TYPES: usize = 6;
+        // The array holds the new layer, so a whole `ids` list taken from a failed step has a target.
+        let typed = |t: usize, id: &Value| match t % TYPES {
+            0 => json!(OTHER),
+            1 => json!(1),
+            2 => Value::Null,
+            3 => json!(true),
+            4 => json!([id]),
+            _ => json!({}),
+        };
+        // Each reference to another value takes the value of the JSON type `types` gives it.
+        let stand_in = |types: &[usize], id: &Value| {
+            let others: Vec<Value> = types.iter().map(|t| typed(*t, id)).collect();
+            let (mut p, mut keys) = (params.clone(), Vec::new());
+            swap(scope, &mut p, "", id, &others, &mut keys).then_some((p, keys))
+        };
+        let create = |kind: &str| match kind {
+            "text" => json!({"type": kind, "select": false, "text": "Text"}),
+            "vector" => json!({"type": kind, "select": false, "path": "M0 0 L100 100"}),
+            _ => json!({"type": kind, "select": false, "width": 100, "height": 100}),
+        };
+        let (mut errors, mut failed_with_each) = (Vec::with_capacity(STAND_INS.len()), false);
+        let stop = || EngineError::Other(String::new());
+        // The step's error, unless it doesn't fail with `p` or is blocked by another reference.
+        let run = |s: &mut Self, p: &Value| match s.checkpointed(None, |s| s.execute_batch_step(scope, cmd, p)) {
+            Err(e) if !matches!(e, EngineError::Waiting) && scope.take_blocked().is_none() => Ok(e.to_string()),
+            _ => Err(stop()),
+        };
+        // Always fails, so everything in it is taken back.
+        let _: Result<()> = crate::file_access::held_writes_discarded(|| {
+            self.checkpointed(None, |s| {
+                // For each other value in turn, the first type the step gets past (its error doesn't
+                // name the key), the ones before it keeping theirs: an `ids` list and a `name`, say.
+                let first = s.execute("node.create", &create(STAND_INS[0]))?;
+                let mut fit = vec![0; stand_in(&[], &first["id"]).ok_or_else(stop)?.1.len()];
+                for j in 0..fit.len() {
+                    for t in 0..TYPES {
+                        fit[j] = t;
+                        let (p, keys) = stand_in(&fit, &first["id"]).ok_or_else(stop)?;
+                        if !run(s, &p)?.contains(keys[j].as_str()) {
+                            break;
+                        }
+                    }
+                }
+                for (round, kind) in STAND_INS.into_iter().enumerate() {
+                    let made = s.execute("node.create", &create(kind))?;
+                    // One other value goes through every type while the rest keep the one that fits.
+                    let mut types = fit.clone();
+                    if !fit.is_empty() {
+                        types[round % fit.len()] += round / fit.len();
+                    }
+                    let (p, keys) = stand_in(&types, &made["id"]).ok_or_else(stop)?;
+                    // How errors name a layer: `12 (RECTANGLE "Rectangle")`.
+                    let named = format!("{} (", made["id"].as_str().map_or_else(|| made["id"].to_string(), str::to_string));
+                    let e = run(s, &p)?;
+                    // Not one about the stand-in: one the step makes whatever is there.
+                    if !e.contains(&named) && !e.contains(OTHER) && !keys.iter().any(|k| e.contains(k.as_str())) {
+                        errors.push(e);
+                    }
+                }
+                failed_with_each = true;
+                Err(stop())
+            })
+        });
+        let same = failed_with_each && !errors.is_empty() && errors.windows(2).all(|w| w[0] == w[1]);
+        same.then(|| errors.swap_remove(0))
     }
 
     /// The next step of a batch: the references in `params` resolve against `scope` (the steps
@@ -603,6 +721,10 @@ impl Session {
     }
 
     fn execute_batch_step(&mut self, scope: &BatchScope, cmd: &str, params: &Value) -> Result<Value> {
+        // Before the references, so an unknown command isn't reported as one referring to a failed step.
+        if crate::find_command(cmd).is_none() {
+            return Err(EngineError::UnknownCommand(cmd.to_string()).at_step(scope.next_step()));
+        }
         let p = if cmd == "command.batch" { params.clone() } else { scope.resolve(params)? };
         // Say which step failed; a nested batch names its own steps.
         self.execute(cmd, &p).map_err(|e| if cmd == "command.batch" { e } else { e.at_step(scope.next_step()) })

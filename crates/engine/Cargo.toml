@@ -58,6 +58,11 @@ ureq = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
 
+# Whether this process may create files in a folder, for a check that writes nothing (access(2),
+# without unsafe code of our own); already in the build at this version.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+
 [dev-dependencies]
 # Short test videos (the video trigger and action tests).
 figcraft-format = { workspace = true, features = ["test-support"] }
