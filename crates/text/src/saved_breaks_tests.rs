@@ -278,8 +278,14 @@ fn saved_breaks_hold_with_a_stand_in_font_however_wide_it_sets() {
     assert_eq!(lines(&t, w), ["Lorem ipsum ", "a"]);
     // The wider line is condensed into the box: its ink, its width and its carets stay inside it
     // whatever the alignment, so it doesn't run over the layers beside the box.
-    for align in [TextAlignH::Left, TextAlignH::Center, TextAlignH::Right] {
-        let t = TextData { align_h: align, ..t.clone() };
+    // System text ends with its last letter's spacing, condensed with it.
+    let aligned = [false, true].into_iter().flat_map(|system| [TextAlignH::Left, TextAlignH::Center, TextAlignH::Right].map(|a| (a, system)));
+    for (align, system) in aligned {
+        let mut t = TextData { align_h: align, system_text: system, ..t.clone() };
+        if system {
+            t.style.letter_spacing = figcraft_doc::LetterSpacing::Pixels(4.0);
+            t.save_breaks(vec![12], w);
+        }
         let l = layout(&t, Some(w), None);
         let (x0, x1) = ink_x(&l);
         assert!(x0 >= -1.0 && x1 <= w + 1.0, "{align:?}: ink {x0}..{x1} in a box {w} wide");

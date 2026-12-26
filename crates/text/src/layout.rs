@@ -1775,8 +1775,9 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         while vis_end > *s && items.get(vis_end - 1).is_some_and(|it| it.is_space() || it.is_hidden() || is_line_break(it.ch)) {
             vis_end -= 1;
         }
-        // Letter spacing separates glyphs: none after the line's last visible one.
-        let end_spacing = vis_end.checked_sub(1).filter(|i| *i >= *s).and_then(|i| items.get(i)).map_or(0.0, |it| it.spacing);
+        // Letter spacing separates glyphs: none after the line's last visible one, but where the
+        // system's lines end past it.
+        let end_spacing = vis_end.checked_sub(1).filter(|i| *i >= *s).and_then(|i| items.get(i)).map_or(0.0, |it| policy.end_spacing(it));
         let mut width: f64 = items.get(*s..vis_end).unwrap_or(&[]).iter().map(|it| it.adv).sum::<f64>() - end_spacing;
         // An empty last line has no item: the position after the last char is its paragraph's.
         let first_char = items.get(*s).map_or(chars.len(), |it| it.char_start);
@@ -1914,9 +1915,6 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             }
         }
         condense_glyphs(out.glyphs.get_mut(text_start..).unwrap_or(&mut []), letters_x, condense);
-        // The system's lines end past the last letter's own spacing.
-        let last = items.get(*s..vis_end).and_then(<[Item]>::last).filter(|_| text.system_text);
-        let trailing = last.map_or(0.0, |it| it.spacing);
         let char_start = items.get(*s).map(|it| it.char_start).unwrap_or_else(|| chars.len());
         let char_end = items.get(e.saturating_sub(1)).map(|it| it.char_end).unwrap_or(char_start).max(char_start);
         out.lines.push(Line {
@@ -1927,7 +1925,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             top: y,
             height: lh,
             baseline,
-            width: width + line_indent - hang_l - hang_r + trailing,
+            width: width + line_indent - hang_l - hang_r,
             x: 0.0,
             para_end: *para_end,
             break_after: line_break_after(&items, *e),
