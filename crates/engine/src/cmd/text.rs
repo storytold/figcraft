@@ -93,6 +93,50 @@ fn calculate(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"calculated": calculated, "skipped": skipped}))
 }
 
+/// Convert one equation, leaving surrounding text and the user's edit session intact.
+fn convert_equation(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "text.convertEquation";
+    let ids = req_targets(CMD, s, p)?;
+    let &[id] = ids.as_slice() else { return Err(bad(CMD, "select one text layer")) };
+    let doc = s.doc()?;
+    let t = doc.get(id)?.kind.text().ok_or_else(|| bad(CMD, "select a text layer"))?;
+    if crate::widgets::field_of(doc, id).is_some() {
+        return Err(bad(CMD, "select text outside a widget field"));
+    }
+    let editing = textedit::selected_range(s);
+    let source = match editing {
+        Some((active, a, b)) if active == id && a < b => textedit::selected_text(s).unwrap_or_default(),
+        Some(_) => return Err(bad(CMD, "highlight an equation in the text being edited")),
+        None => t.characters.clone(),
+    };
+    let mut equation = source.trim();
+    for (open, close) in [("$$", "$$"), ("$", "$"), (r"\(", r"\)"), (r"\[", r"\]")] {
+        if let Some(inner) = equation.strip_prefix(open) {
+            equation = inner.strip_suffix(close).ok_or_else(|| bad(CMD, "unclosed equation delimiter"))?.trim();
+            break;
+        }
+    }
+    if equation.contains('$') || (equation == source.trim() && !equation.contains(['\\', '^', '_'])) {
+        return Err(bad(CMD, "select a single LaTeX equation"));
+    }
+    let nodes = craft_math::math_latex::parse_latex_checked(equation).map_err(|why| bad(CMD, format!("{why} is not supported")))?;
+    let text = craft_math::math::to_linear(&nodes);
+    if text.trim().is_empty() || text == source {
+        return Err(bad(CMD, "no equation to convert"));
+    }
+    if editing.is_some() {
+        textedit::insert(s, &text)?;
+    } else {
+        let doc = s.doc_mut()?;
+        let before = super::styles::bound_before(doc, &[id]);
+        let mut props = Map::new();
+        props.insert("characters".into(), json!(text));
+        super::props::apply(CMD, doc, id, &props)?;
+        super::styles::detach_edited(doc, &before);
+    }
+    Ok(json!({"id": id, "text": text}))
+}
+
 fn para(s: &mut Session, p: &Value, f: impl Fn(&mut TextData)) -> Result<Value> {
     let ids = match textedit::selected_range(s) {
         Some((id, _, _)) => vec![id],
@@ -703,6 +747,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids?}  each text layer whose text is an expression (`12 * 4 + 3`, `(1920 - 2 * 24) / 3`, `spacing * 2` with a number variable, `\"Total: \" + 3 * 5`, `4 > 3`) gets its value; variables read in the layer's modes; other text is left as it was → {calculated: [{id, text}], skipped: [{id, reason}]}",
             true,
             calculate
+        ),
+        spec!(
+            "text.convertEquation",
+            "Convert LaTeX to linear math",
+            "{id?}  convert one text layer (while editing: the highlighted equation) to editable linear Unicode math, e.g. a slash for a fraction → {id, text}",
+            true,
+            convert_equation
         ),
         spec!(
             "text.style",
