@@ -790,7 +790,11 @@ fn a_snapshot_does_not_invent_base_tombstones_from_later_main_layers() {
             "legacy update accepted: {out:?}"
         );
     }
-    assert_eq!(restored.state().unwrap(), s.state().unwrap(), "restart changed no identities (both sides derived the same token)");
+    // (A client that joined the restarted session holds a secret of its own: digests aren't compared.)
+    let (mut after, mut before) = (restored.state().unwrap(), s.state().unwrap());
+    after.resume_digests.clear();
+    before.resume_digests.clear();
+    assert_eq!(after, before, "restart changed no identities (both sides derived the same token)");
     let st = restored.state().unwrap();
     assert!(
         st.branches[0]

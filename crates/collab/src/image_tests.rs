@@ -260,3 +260,18 @@ fn a_snapshot_with_a_broken_layer_change_still_fails_to_open() {
     snapshot.push(Change::Set { id: missing, prop: crate::change::Prop::Name, value: Json(json!("x")) });
     assert!(crate::Replica::from_snapshot(snapshot).is_err());
 }
+
+/// A refused image among valid changes is left out on its own: the changes around it apply as one
+/// batch (no per-change replay of the whole snapshot), and the count says one was left out.
+#[test]
+fn a_refused_image_is_left_out_and_the_changes_around_it_are_kept() {
+    let mut snapshot = crate::Replica::new(crate::sim_tests::base()).snapshot().unwrap();
+    let (key, bytes) = forged();
+    let good = b"an honest image after it".as_slice();
+    snapshot.push(put(&key, 2, 1, bytes));
+    snapshot.push(put(&sha256_hex(good), 2, 1, good));
+    let (r, left_out, _) = crate::Replica::from_snapshot_leaving_out(snapshot).expect("the snapshot opens");
+    assert_eq!(left_out, 1);
+    assert!(!r.document().images.contains_key(&key));
+    assert!(r.document().images.contains_key(&sha256_hex(good)));
+}
