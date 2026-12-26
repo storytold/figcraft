@@ -238,13 +238,13 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
     let (mw, mh) = size(&copy);
     // A graphic's layers resize in proportion, whatever their pins.
     let graphic = copy.get("groupBehavior").and_then(Value::as_i64) == Some(2);
-    // A stack's layers are placed by its auto layout (when the file is opened), not by their pins.
+    // A stack's layers are placed by its auto layout (when the file is opened), not by their pins,
+    // but for those out of it.
     let stacked = !graphic && super::stack::is_stack(&copy);
     if ((mw - w).abs() > 1e-9 || (mh - h).abs() > 1e-9)
-        && !stacked
         && let Some(layers) = copy.get_mut("layers").and_then(Value::as_array_mut)
     {
-        resize(layers, (mw, mh), (w, h), cx.legacy_resize || graphic, 0);
+        resize(layers, (mw, mh), (w, h), (cx.legacy_resize || graphic, stacked), 0);
     }
     cx.chain.push(sid.to_string());
     let mut kids = children(cx, &copy, world, (w, h), depth, false);
@@ -267,12 +267,13 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
 
 /// Lay `layers` (the children of a box of `old` size) out for the box at `new` size, the way Sketch
 /// resizes a symbol instance's layers: groups pass the change on to their own layers. Files older
-/// than format 110 scale everything; newer ones follow each layer's `resizingConstraint`.
-fn resize(layers: &mut [Value], old: (f64, f64), new: (f64, f64), legacy: bool, depth: usize) {
+/// than format 110 (`legacy`) scale everything; newer ones follow each layer's `resizingConstraint`.
+/// Of a `stacked` box only the layers out of the stack: the others are laid out again.
+fn resize(layers: &mut [Value], old: (f64, f64), new: (f64, f64), (legacy, stacked): (bool, bool), depth: usize) {
     if depth > 64 {
         return;
     }
-    for l in layers {
+    for l in layers.iter_mut().filter(|l| !stacked || super::stack::ignores_layout(l)) {
         let mask = if legacy { 63 } else { super::tree::pin_mask(l) };
         let Some(f) = l.get_mut("frame").and_then(Value::as_object_mut) else { continue };
         let n = |k: &str| f.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0);
@@ -286,8 +287,15 @@ fn resize(layers: &mut [Value], old: (f64, f64), new: (f64, f64), legacy: bool, 
         }
         // A graphic's layers resize in proportion, whatever their pins.
         let graphic = l.get("groupBehavior").and_then(Value::as_i64) == Some(2);
+        let stacked = !graphic && super::stack::is_stack(l);
+        // A hugging stack its pins stretched keeps that size.
+        for (k, was, now) in [("horizontalSizing", w, nw), ("verticalSizing", h, nh)] {
+            if stacked && (was - now).abs() > 1e-9 && l.get(k).and_then(Value::as_i64) == Some(1) {
+                l[k] = json!(0);
+            }
+        }
         if let Some(kids) = l.get_mut("layers").and_then(Value::as_array_mut) {
-            resize(kids, (w, h), (nw, nh), legacy || graphic, depth + 1);
+            resize(kids, (w, h), (nw, nh), (legacy || graphic, stacked), depth + 1);
         }
     }
 }

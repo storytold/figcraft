@@ -80,9 +80,14 @@ pub(crate) fn apply(l: &Value, node: &mut JsonMap<String, Value>) {
     }
 }
 
+/// Whether the layer `src` of a stack is out of its layout, placed by its pins.
+pub(super) fn ignores_layout(src: &Value) -> bool {
+    src.get("flexItem").and_then(|f| f.get("ignoreLayout")).and_then(Value::as_bool) == Some(true)
+}
+
 /// An item's place in its stack: absolute, or sized fixed, hugging or filling.
 fn item(src: &Value, m: &mut JsonMap<String, Value>, row: bool, stretch: bool) {
-    if src.get("flexItem").and_then(|f| f.get("ignoreLayout")).and_then(Value::as_bool) == Some(true) {
+    if ignores_layout(src) {
         m.insert("layoutPositioning".into(), json!("ABSOLUTE"));
         return;
     }
