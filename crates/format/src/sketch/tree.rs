@@ -1025,8 +1025,10 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             let breaks = bool_field(c, "shouldBreakMaskChain") == Some(true) || bool_field(c, "hasClippingMask") == Some(true);
             let Some(mut n) = layer(cx, c, world, depth + 1, root) else { return Vec::new() };
             // A frame on the page can leave its background out of its export. Frames inside
-            // others keep theirs in it, whatever they say.
-            if root && bool_field(c, "includeBackgroundColorInExport") == Some(false) {
+            // others keep theirs in it, whatever they say. A symbol keeps out of exports what it
+            // keeps out of its instances, too.
+            let out = |k: &str| bool_field(c, k) == Some(false);
+            if root && (out("includeBackgroundColorInExport") || out("includeBackgroundColorInInstance")) {
                 for f in n.get_mut("fills").and_then(Value::as_array_mut).into_iter().flatten() {
                     f["showInExport"] = json!(false);
                 }

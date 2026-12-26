@@ -425,8 +425,8 @@ fn layering_type_decides_tint_or_background() {
     assert_eq!(solid_of(doc.nodes().find(|n| n.name == "C").unwrap()), Some([1.0, 0.0, 0.0]));
 }
 
-/// A frame, master or artboard on the page that leaves its background out of its export keeps it on
-/// the canvas. Its tint still colours its layers, and a frame inside it keeps its own background.
+/// A frame, master or artboard on the page that leaves its background out of its export (a master, of
+/// its instances) keeps it on the canvas. Its tint still colours its layers, and a frame inside it keeps its own background.
 #[test]
 fn a_background_left_out_of_the_export_shows_on_the_canvas_only() {
     let fill = |kind: i64, c: [f64; 3]| with(solid_fill(c[0], c[1], c[2], 1.0), "layeringType", json!(kind));
@@ -440,14 +440,17 @@ fn a_background_left_out_of_the_export_shows_on_the_canvas_only() {
     let mut main = master("M", "S", "Main", 50.0, 50.0, vec![]);
     main["groupBehavior"] = json!(1);
     main["style"]["fills"] = red();
+    let mut own = with(main.clone(), "do_objectID", json!("M2"));
+    (own["name"], own["symbolID"], own["includeBackgroundColorInInstance"]) = (json!("Own"), json!("S2"), json!(false));
     let (doc, _) = open(vec![
+        with(own, "includeBackgroundColorInExport", json!(true)),
         left_out(styled(frame_group("Out", 0.0, 0.0, 50.0, 50.0, vec![dot]), "fills", both)),
         with(styled(frame_group("In", 100.0, 0.0, 50.0, 50.0, vec![inner]), "fills", red()), "includeBackgroundColorInExport", json!(true)),
         left_out(board),
         left_out(main),
     ]);
     let exported = doc.for_export();
-    for (name, shown) in [("Out", false), ("In", true), ("Board", false), ("Main", false), ("Inner", true)] {
+    for (name, shown) in [("Out", false), ("In", true), ("Board", false), ("Main", false), ("Own", false), ("Inner", true)] {
         assert_eq!(solid_of(node(&doc, name)), Some([1.0, 0.0, 0.0]), "{name} on the canvas");
         assert_eq!(node(&exported, name).fills.iter().any(|f| f.visible), shown, "{name} in an export");
     }
