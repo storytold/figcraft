@@ -3328,6 +3328,7 @@ dependencies = [
  "figcraft-format",
  "figcraft-geom",
  "figcraft-layout",
+ "figcraft-params",
  "figcraft-pathops",
  "figcraft-pdf",
  "figcraft-plugin",
@@ -3416,10 +3417,20 @@ dependencies = [
  "figcraft-engine",
  "figcraft-format",
  "figcraft-geom",
+ "figcraft-params",
  "figcraft-render",
  "image",
  "log",
  "proptest",
+ "serde_json",
+]
+
+[[package]]
+name = "figcraft-params"
+version = "0.21.0"
+dependencies = [
+ "figcraft-color",
+ "figcraft-doc",
  "serde_json",
 ]
 

@@ -16,6 +16,7 @@ test-support = []
 figcraft-geom = { workspace = true }
 figcraft-color = { workspace = true }
 figcraft-doc = { workspace = true }
+figcraft-params = { workspace = true }
 figcraft-collab = { workspace = true }
 figcraft-layout = { workspace = true }
 figcraft-text = { workspace = true }
