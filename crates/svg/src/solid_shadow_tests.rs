@@ -1,0 +1,48 @@
+//! Drop shadows cast from the layer's outline, filled solid ([`Shadow::from_outline`]), beside others.
+
+use figcraft_color::{Color, Paint};
+use figcraft_doc::{Document, Effect, EffectKind, NodeKind, Shadow};
+
+use crate::{SvgOptions, export_svg};
+
+/// A half transparent frame that shows its child outside it, with these shadows (cast from the
+/// outline or not, spread), as SVG.
+fn svg(shadows: &[(bool, f64)]) -> String {
+    let mut d = Document::new("solid");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Section { contents_hidden: false }, "F", 0.0, 0.0, 160.0, 120.0).unwrap();
+    let c = d.create(f, NodeKind::Rectangle, "C", 140.0, 30.0, 40.0, 40.0).unwrap();
+    d.get_mut(c).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    let shadow = |&(from_outline, spread): &(bool, f64)| {
+        let s = Shadow { color: Color::BLACK, offset: (0.0, 4.0), radius: 0.0, spread, from_outline, ..Shadow::default() };
+        Effect { kind: EffectKind::DropShadow(s), visible: true }
+    };
+    let n = d.get_mut(f).unwrap();
+    (n.fills, n.effects) = (vec![Paint::solid(Color::WHITE)], shadows.iter().map(shadow).collect());
+    n.fills[0].opacity = 0.5;
+    export_svg(&d, &[f], &SvgOptions::default()).unwrap()
+}
+
+/// How many shadows come from the layer's pixels.
+fn from_pixels(svg: &str) -> usize {
+    svg.matches("<feOffset").count()
+}
+
+#[test]
+fn a_shadow_from_the_outline_is_drawn_as_that_outline() {
+    for spread in [0.0, 3.0] {
+        let svg = svg(&[(true, spread)]);
+        assert_eq!(from_pixels(&svg), 0, "spread {spread}: {svg}");
+        assert!(svg.contains(r##"fill="#000000""##), "the outline, filled: {svg}");
+    }
+}
+
+/// A shadow that isn't marked is cast from the pixels, children and all, whatever another one does.
+#[test]
+fn other_shadows_beside_it_still_come_from_the_pixels() {
+    for spread in [0.0, 3.0] {
+        assert_eq!(from_pixels(&svg(&[(false, spread)])), 1);
+        assert_eq!(from_pixels(&svg(&[(false, spread), (true, 2.0)])), 1, "spread {spread}");
+        assert_eq!(from_pixels(&svg(&[(true, 0.0), (false, spread)])), 1, "spread {spread}");
+    }
+}

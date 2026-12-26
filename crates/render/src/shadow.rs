@@ -193,8 +193,10 @@ pub struct Caster<'a> {
     pub scale: f64,
     /// See [`silhouette`]; only when a shadow spreads.
     pub silhouette: Option<Vec<Outline>>,
-    /// The node's [`cover`] in the layer's pixels; only when a shadow hides behind the layer.
+    /// The node's [`hiding_cover`] in the layer's pixels: what hides the shadows cast from its
+    /// pixels, and those cast from its outline.
     pub cover: Option<Pixmap>,
+    pub solid_cover: Option<Pixmap>,
     /// See [`solid_outline`].
     pub solid: Option<Vec<Outline>>,
     /// The node's opacity, which the layer is drawn over its shadows at.
@@ -207,23 +209,25 @@ fn drop_shadows(n: &Node) -> impl Iterator<Item = &Shadow> {
 
 /// What hides node `n`'s drop shadows that don't show behind transparent areas: its [`cover`],
 /// or `None` when its pixels do that (layers that aren't one outline; effects that move the
-/// pixels past the paints) or no shadow hides. A frame whose shadows are cast from its outline
-/// hides them behind it, whatever its children paint.
-pub fn hiding_cover(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
+/// pixels past the paints) or no shadow hides. A frame hides those cast `from_outline`
+/// ([`Shadow::from_outline`]) behind its outline, whatever its children paint.
+pub fn hiding_cover(doc: &Document, n: &Node, from_outline: bool) -> Option<Vec<Outline>> {
     let moved = n.effects.iter().any(|e| matches!(e.kind, EffectKind::LayerBlur(_) | EffectKind::Texture(_)) && e.reach() > 0.0);
-    if moved || !drop_shadows(n).any(|s| !s.show_behind) {
+    if moved || !drop_shadows(n).any(|s| !s.show_behind && s.from_outline == from_outline) {
         return None;
     }
-    cover(doc, n).or_else(|| solid_outline(doc, n))
+    cover(doc, n).or_else(|| from_outline.then(|| solid_outline(doc, n)).flatten())
 }
 
 impl<'a> Caster<'a> {
     /// What casts node `n`'s drop shadows from its `layer` (local → pixels through `xf`).
     pub fn new(doc: &Document, n: &Node, layer: &'a Pixmap, xf: Affine, scale: f64) -> Self {
         let silhouette = if drop_shadows(n).any(|s| s.spread != 0.0) { silhouette(doc, n) } else { None };
-        let cover = hiding_cover(doc, n).and_then(|c| spread_alpha(&c, 0.0, xf, layer.width(), layer.height()));
+        let draw = |c: Vec<Outline>| spread_alpha(&c, 0.0, xf, layer.width(), layer.height());
+        let cover = hiding_cover(doc, n, false).and_then(draw);
+        let solid_cover = hiding_cover(doc, n, true).and_then(draw);
         let solid = solid_outline(doc, n);
-        Caster { layer, xf, scale, silhouette, cover, solid, opacity: n.opacity.clamp(0.0, 1.0) }
+        Caster { layer, xf, scale, silhouette, cover, solid_cover, solid, opacity: n.opacity.clamp(0.0, 1.0) }
     }
 }
 
@@ -248,7 +252,7 @@ pub fn drop_shadow(c: &Caster, s: &Shadow) -> Option<Pixmap> {
     fx::blur(&mut sh, s.radius / 2.0 * c.scale);
     fx::tint(&mut sh, color4(s.color));
     if !s.show_behind {
-        match &c.cover {
+        match if s.from_outline { &c.solid_cover } else { &c.cover } {
             Some(cover) => fx::hide_behind(&mut sh, cover, c.layer, c.opacity),
             None => fx::mask_by(&mut sh, c.layer, true),
         }

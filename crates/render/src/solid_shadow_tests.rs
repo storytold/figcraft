@@ -50,6 +50,27 @@ fn a_child_outside_its_frame_casts_nothing_for_it() {
     assert_eq!(alphas(&d, n, [(80, 35), (80, 85), (60, 85)]), [255, 0, 255], "the child, below it, below the frame");
 }
 
+/// Another shadow of the frame, cast from its pixels, stays behind the child as it does alone.
+#[test]
+fn a_shadow_from_the_pixels_beside_it_is_hidden_by_them() {
+    let at = |marked: bool| {
+        let mut other = shadow((6.0, 0.0), 0.0);
+        if let EffectKind::DropShadow(s) = &mut other.kind {
+            s.from_outline = false;
+        }
+        let mut fx = vec![other];
+        if marked {
+            fx.push(shadow((0.0, 60.0), 0.0));
+        }
+        let (mut d, n) = layer(NodeKind::Frame, 1.0, fx);
+        let c = d.create(n, NodeKind::Rectangle, "C", 30.0, 10.0, 25.0, 15.0).unwrap();
+        d.get_mut(c).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+        d.get_mut(c).unwrap().fills[0].opacity = 0.5;
+        alphas(&d, n, [(80, 35), (87, 35), (73, 25)])
+    };
+    assert_eq!(at(true), at(false));
+}
+
 #[test]
 fn it_spreads_and_moves_by_fractions_of_a_pixel() {
     for opacity in [0.5, 1.0] {
