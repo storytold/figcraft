@@ -1137,3 +1137,38 @@ fn sketch_overridden_text_grows_from_its_aligned_edge() {
     assert!(((centre.0 + centre.1) / 2.0 - 77.0).abs() < 0.5, "{centre:?}");
     assert!((right.1 - 84.0).abs() < 0.5, "{right:?}");
 }
+
+/// `layers` in a Sketch stack: a row with a gap of 4 that fits its content.
+fn row(class: &str, name: &str, frame: [f64; 4], extra: Value) -> Value {
+    let mut l = shape(class, name, frame, extra);
+    l["groupBehavior"] = json!(1);
+    l["groupLayout"] = json!({"_class": "MSImmutableFlexGroupLayout", "flexDirection": 0, "justifyContent": 0, "alignItems": 0, "allGuttersGap": 4, "stackingOrder": 0});
+    (l["horizontalSizing"], l["verticalSizing"]) = (json!(1), json!(1));
+    l
+}
+
+/// An override that hides an item two instances deep: the stack it was in closes up, and so does the
+/// one around that.
+#[test]
+fn sketch_stacks_close_up_over_an_item_hidden_further_in() {
+    let fill = shape("rectangle", "Fill", [0.0, 0.0, 20.0, 20.0], json!({"points": []}));
+    let icon = shape("symbolMaster", "Icon", [0.0, 0.0, 20.0, 20.0], json!({"symbolID": "I", "layers": [fill]}));
+    let one = |name: &str, x: f64| shape("symbolInstance", name, [x, 0.0, 20.0, 20.0], json!({"symbolID": "I", "overrideValues": []}));
+    let pair = row("symbolMaster", "Pair", [0.0, 50.0, 44.0, 20.0], json!({"symbolID": "P", "layers": [one("Second", 24.0), one("First", 0.0)]}));
+    let mut inner = shape("symbolInstance", "Inner", [0.0, 0.0, 44.0, 20.0], json!({"symbolID": "P", "overrideValues": []}));
+    (inner["horizontalSizing"], inner["verticalSizing"]) = (json!(1), json!(1));
+    let last = shape("rectangle", "Last", [48.0, 0.0, 10.0, 20.0], json!({"points": []}));
+    let bar = row("symbolMaster", "Bar", [0.0, 100.0, 58.0, 20.0], json!({"symbolID": "B", "layers": [last, inner]}));
+    let hide = json!([{"_class": "overrideValue", "overrideName": "Inner/Second_symbolID", "value": ""}]);
+    let mut short = shape("symbolInstance", "Short", [0.0, 200.0, 34.0, 20.0], json!({"symbolID": "B", "overrideValues": hide}));
+    (short["horizontalSizing"], short["verticalSizing"]) = (json!(1), json!(1));
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("2026.3.1", &[("A", "Page")], &[icon, pair, bar, short]));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    let short = doc.nodes().find(|n| n.name == "Short").unwrap().id;
+    let at = |name: &str| doc.world_bounds(doc.subtree(short).into_iter().find(|id| doc.node(*id).is_some_and(|n| n.name == name)).unwrap()).unwrap();
+    let (inner, last) = (at("Inner"), at("Last"));
+    assert!((inner.x1 - inner.x0 - 20.0).abs() < 1e-6, "{inner:?}");
+    assert!((last.x0 - 24.0).abs() < 1e-6, "{last:?}");
+}

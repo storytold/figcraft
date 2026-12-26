@@ -212,32 +212,70 @@ fn load_sketch(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loade
 /// re-flowing (Sketch saves layouts measured with the master's string). The rest keeps the layout
 /// Sketch saved.
 fn reflow_overridden_text(doc: &mut Document) {
+    // (An instance inside a main can already say otherwise than its own main, whose layout was saved.)
+    let mains = |n| std::iter::successors(Some(n), |n: &&figcraft_doc::Node| n.source.and_then(|s| doc.node(s))).skip(1).take(64);
     let changed: Vec<NodeId> = doc
         .nodes()
-        .filter(|n| match (&n.kind, n.source.and_then(|s| doc.node(s)).map(|s| &s.kind)) {
-            (NodeKind::Text(t), Some(NodeKind::Text(main))) => t.characters != main.characters,
+        .filter(|n| match &n.kind {
+            NodeKind::Text(t) => mains(n).any(|m| matches!(&m.kind, NodeKind::Text(main) if main.characters != t.characters)),
             _ => false,
         })
         .map(|n| n.id)
         .collect();
+    // Items shown or hidden, or of another component than their main's: the stacks around them again.
+    let swapped: Vec<NodeId> = doc
+        .nodes()
+        .filter(|n| {
+            let component = |n: &figcraft_doc::Node| match &n.kind {
+                NodeKind::Instance { component, .. } => Some(*component),
+                _ => None,
+            };
+            mains(n).any(|m| m.visible != n.visible || component(m).is_some_and(|m| Some(m) != component(n)))
+        })
+        .map(|n| n.id)
+        .collect();
+    let mut swapped: Vec<(usize, NodeId)> = swapped.into_iter().map(|id| (doc.ancestors(id).len(), id)).collect();
+    swapped.sort_by_key(|r| std::cmp::Reverse(r.0));
     let m = crate::measure::TextMeasure;
-    // Instances of a stack at another size than their main: the stack at their size, innermost first.
+    // A text as wide as its letters that fills its stack's height: the layout keeps the height.
+    let filling: Vec<NodeId> = doc.nodes().filter(|n| fills_height(doc, n)).map(|n| n.id).collect();
+    let grows = |doc: &mut Document, id: NodeId, mode| {
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            t.auto_resize = mode;
+        }
+    };
+    // Stacks at another size than their main's (instances, and those inside that these stretched):
+    // laid out at their size, innermost first.
     let mut resized: Vec<(usize, NodeId)> = doc
         .nodes()
         .filter(|n| n.layout.is_some())
-        .filter(|n| match &n.kind {
-            NodeKind::Instance { component, .. } => {
-                doc.node(*component).is_some_and(|c| (c.width - n.width).abs() > 1e-6 || (c.height - n.height).abs() > 1e-6)
-            }
-            _ => false,
+        .filter(|n| {
+            let component = match &n.kind {
+                NodeKind::Instance { component, .. } => doc.node(*component),
+                _ => None,
+            };
+            mains(n).chain(component).any(|m| (m.width - n.width).abs() > 1e-6 || (m.height - n.height).abs() > 1e-6)
         })
         .map(|n| (doc.ancestors(n.id).len(), n.id))
         .collect();
     resized.sort_by_key(|r| std::cmp::Reverse(r.0));
+    for id in &filling {
+        grows(doc, *id, figcraft_doc::TextAutoResize::None);
+    }
     for (_, id) in resized {
         figcraft_layout::layout_frame(doc, id, &m);
     }
+    for (_, id) in swapped {
+        if other_component(doc, id) {
+            layout_inside(doc, id, &m);
+        }
+        layout_instance(doc, id, &m);
+    }
     for id in changed {
+        let fills = filling.contains(&id);
+        if fills {
+            grows(doc, id, figcraft_doc::TextAutoResize::WidthAndHeight);
+        }
         if let Some((w, h)) = doc.node(id).and_then(figcraft_text::auto_size) {
             let shift = doc.node(id).map_or(0.0, |n| aligned_edge_shift(n, w));
             figcraft_layout::set_size(doc, id, w, h);
@@ -248,7 +286,75 @@ fn reflow_overridden_text(doc: &mut Document) {
                 n.transform *= figcraft_doc::geom::Affine::translate((shift, 0.0));
             }
         }
-        figcraft_layout::layout_up(doc, id, &m);
+        if fills {
+            grows(doc, id, figcraft_doc::TextAutoResize::None);
+        }
+        layout_instance(doc, id, &m);
+    }
+    for id in filling {
+        grows(doc, id, figcraft_doc::TextAutoResize::WidthAndHeight);
+    }
+}
+
+/// Whether `n` is an auto-width text that takes the height of the stack it is in.
+fn fills_height(doc: &Document, n: &figcraft_doc::Node) -> bool {
+    use figcraft_doc::Sizing;
+    let fills = matches!(&n.kind, NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight)
+        && n.child_layout.sizing_v == Sizing::Fill
+        && n.child_layout.sizing_h != Sizing::Fill;
+    fills && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some() && p.child_layout.sizing_v != Sizing::Hug)
+}
+
+/// Whether `id` is an instance of another component than one it was made from.
+fn other_component(doc: &Document, id: NodeId) -> bool {
+    let component = |n: &figcraft_doc::Node| match &n.kind {
+        NodeKind::Instance { component, .. } => Some(*component),
+        _ => None,
+    };
+    let Some(n) = doc.node(id) else { return false };
+    std::iter::successors(Some(n), |n| n.source.and_then(|s| doc.node(s)))
+        .skip(1)
+        .take(64)
+        .any(|m| component(m).is_some_and(|c| Some(c) != component(n)))
+}
+
+/// Lay out the stacks in `id`, innermost first. A stack that hugs its items along its flow and has
+/// none left to show is a pixel long there.
+fn layout_inside(doc: &mut Document, id: NodeId, m: &dyn figcraft_layout::Measure) {
+    use figcraft_doc::{LayoutMode, Sizing};
+    let mut inside = vec![id];
+    let mut at = 0;
+    while let Some(n) = inside.get(at).and_then(|id| doc.node(*id)) {
+        inside.extend(n.children.iter().copied());
+        at += 1;
+    }
+    for id in inside.into_iter().rev() {
+        let Some(n) = doc.node(id) else { continue };
+        let Some(mode) = n.layout.as_ref().map(|l| l.mode) else { continue };
+        let flows = n.children.iter().filter_map(|c| doc.node(*c)).any(|c| c.visible && !c.child_layout.absolute);
+        let (hugs_w, hugs_h) = (n.child_layout.sizing_h == Sizing::Hug, n.child_layout.sizing_v == Sizing::Hug);
+        if flows {
+            figcraft_layout::layout_frame(doc, id, m);
+        } else if let Some(n) = doc.node_mut(id) {
+            match mode {
+                LayoutMode::Horizontal if hugs_w => n.width = 1.0,
+                LayoutMode::Vertical if hugs_h => n.height = 1.0,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Lay out the stacks around `id` up to the outermost instance it is in, innermost first. What lies
+/// around that one was saved laid out for it.
+fn layout_instance(doc: &mut Document, id: NodeId, m: &dyn figcraft_layout::Measure) {
+    let chain: Vec<NodeId> = std::iter::once(id).chain(doc.ancestors(id)).collect();
+    let inside = |n: &figcraft_doc::Node| n.source.is_some() || matches!(n.kind, NodeKind::Instance { .. });
+    let outermost = chain.iter().rposition(|i| doc.node(*i).is_some_and(inside));
+    for id in chain.into_iter().take(outermost.map_or(0, |i| i + 1)) {
+        if doc.node(id).is_some_and(|n| n.layout.is_some()) {
+            figcraft_layout::layout_frame(doc, id, m);
+        }
     }
 }
 
