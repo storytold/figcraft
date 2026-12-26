@@ -26,7 +26,7 @@ when a signal ends the process. Output goes to stdout and diagnostics to stderr;
 (`figcraft-cli commands | head -1`) ends the run quietly instead of with a panic.
 
 Writing over the input is refused: `convert` and `run` with an output that is the input file
-(`--out` the same file as `--in`), and `export -o` or `render -o` naming the file they read, exit
+(`--out` the same file as `--in`), and `export` or `render` naming the file they read, exit
 with 2 and say so, rather than replacing the document. Pass `--in-place` to `convert` or `run` to
 mean it. `--in-place` with a different output file is a usage error too. `connect publish`
 saves into the design file by design, as described below.
@@ -185,7 +185,10 @@ $ figcraft-cli diff design.fig roundtrip.fig
 show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
 are identical.
 
-### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4|webm] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
+### `export <file> <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4|webm] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
+
+Give the output file or directory after the input, or use `-o <out>` or `--out <out>`.
+Choose one form. For example, `figcraft-cli export app.figcraft screens.pdf` exports a PDF.
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named
   after the frame (`Home.png`, `Settings.png`…); with no frames, one file per top-level layer.
@@ -336,10 +339,12 @@ error, even with `--in-place`: a library other files link to is never replaced b
 figcraft-cli convert screen.json screen.figcraft --library kit.figcraft --library icons.figcraft
 ```
 
-### `render <file> -o <out.png> [--scale N] [--page NAME]`
+### `render <file> <out.png> [--scale N] [--page NAME]`
 
 The whole page with its background, as png, jpg or webp. `--page` defaults to the first non-divider
 page, as for `export`. Large pages are scaled down to fit 16384 px.
+For example, `figcraft-cli render app.figcraft preview.png` writes the same image as
+`figcraft-cli render app.figcraft -o preview.png`.
 
 ### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--strict]`
 

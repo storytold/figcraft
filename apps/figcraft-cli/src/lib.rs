@@ -107,10 +107,10 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
                 strict: a.strict,
                 layout: a.layout,
             };
-            confined(&a.roots, || files::export(&a.file, &a.out, &target, io))
+            confined(&a.roots, || files::export(&a.file, a.out.as_str(), &target, io))
         }
         Command::Convert(a) => confined(&a.roots, || files::convert(&a.input, &a.output, &a.library, a.strict, io)),
-        Command::Render(a) => confined(&a.roots, || files::render(&a.file, &a.out, a.scale.scale, a.page.as_deref(), io)),
+        Command::Render(a) => confined(&a.roots, || files::render(&a.file, a.out.as_str(), a.scale.scale, a.page.as_deref(), io)),
         Command::Run(a) => confined(&a.roots, || files::run_script(&a.script, a.input.as_deref(), a.out.as_deref(), a.strict, io)),
         Command::Commands(a) => commands(&a, io),
         // `--attach` conflicts with the roots: the app runs the commands, only its own roots can confine them.
@@ -363,10 +363,12 @@ fn check(command: &Command) -> CliResult<()> {
         Err(CliError::Usage(format!("--strict checks {formats}, the formats that report what they leave out; {what} isn't one of them")))
     };
     match command {
-        Command::Export(a) if a.strict && !files::export_reports_losses(a.format.as_deref(), &a.out) => {
-            return unchecked(&format!("--out {}", a.out), "fig, jam, penpot, xml, mp4 and webm exports");
+        Command::Export(a) if a.strict && !files::export_reports_losses(a.format.as_deref(), a.out.as_str()) => {
+            return unchecked(&format!("--out {}", a.out.as_str()), "fig, jam, penpot, xml, mp4 and webm exports");
         }
-        Command::Export(a) if a.strict && a.vd_compat == figcraft_doc::VdCompat::Ignore && files::export_writes_xml(a.format.as_deref(), &a.out) => {
+        Command::Export(a)
+            if a.strict && a.vd_compat == figcraft_doc::VdCompat::Ignore && files::export_writes_xml(a.format.as_deref(), a.out.as_str()) =>
+        {
             return Err(CliError::Usage("--strict can't check --vd-compat ignore, which drops what it can't draw without saying so".into()));
         }
         // With --library, --strict also holds the conversion to linking every frame.
@@ -391,8 +393,8 @@ fn check(command: &Command) -> CliResult<()> {
                 refuse("--out", out, input, a.in_place)?;
             }
         }
-        Command::Export(a) => refuse("--out", &a.out, &a.file, false)?,
-        Command::Render(a) => refuse("--out", &a.out, &a.file, false)?,
+        Command::Export(a) => refuse("--out", a.out.as_str(), &a.file, false)?,
+        Command::Render(a) => refuse("--out", a.out.as_str(), &a.file, false)?,
         _ => {}
     }
     if let Command::Convert(a) = command
