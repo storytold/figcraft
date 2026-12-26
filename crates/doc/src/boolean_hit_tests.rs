@@ -117,3 +117,18 @@ fn a_top_level_group_is_entered_too() {
     assert_eq!(select_target(&d, r, &[g], false), g, "a click keeps the group");
     assert_eq!(enter_target(&d, r, &[g]), r, "a double click enters it");
 }
+
+#[test]
+fn fitting_a_group_around_layers_too_far_apart_changes_nothing() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let g = d.create(p, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let a = d.create(g, NodeKind::Rectangle, "A", -1e308, -1e308, 10.0, 10.0).unwrap();
+    let b = d.create(g, NodeKind::Rectangle, "B", 1e308, 1e308, 10.0, 10.0).unwrap();
+    let before = [g, a, b].map(|i| d.node(i).unwrap().clone());
+    assert!(d.fit_to_children(g).is_err());
+    for (i, was) in [g, a, b].into_iter().zip(before) {
+        let n = d.node(i).unwrap();
+        assert_eq!((n.transform, n.width, n.height), (was.transform, was.width, was.height));
+    }
+}

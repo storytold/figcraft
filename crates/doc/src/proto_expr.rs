@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::Catalog;
 use crate::{CollectionId, ModeId, VariableValue, Variables};
 
 /// Deepest expression nesting evaluated (deeper parts evaluate to nothing).
@@ -151,15 +152,16 @@ impl Expr {
     /// Readable text, variables by name (`count + 1`, `open == false`); [`Expr::parse`] reads it
     /// back.
     pub fn display(&self, vars: &Variables) -> String {
-        self.display_at(vars, 0)
+        self.display_at(&Spell::new(vars), 0)
     }
 
-    fn display_at(&self, vars: &Variables, depth: usize) -> String {
+    fn display_at(&self, sp: &Spell, depth: usize) -> String {
+        let vars = sp.vars;
         if depth > MAX_EXPR_DEPTH {
             return "…".into();
         }
         match self {
-            Expr::Value(VariableValue::Alias(id)) => vars.get_by_id(id).map_or_else(|| "(missing variable)".into(), |v| var_ref(vars, v)),
+            Expr::Value(VariableValue::Alias(id)) => vars.get_by_id(id).map_or_else(|| "(missing variable)".into(), |v| sp.var_ref(v)),
             Expr::Value(VariableValue::String(s)) => quote(s),
             // Exact numbers and `#` colours, so the text reads back as the same expression.
             Expr::Value(VariableValue::Number(n)) => format!("{n}"),
@@ -175,15 +177,15 @@ impl Expr {
                     .and_then(|v| vars.collection_by_id(&v.collection))
                     .and_then(|c| c.mode_by_id(mode))
                     .map_or("(missing mode)", |m| m.name.as_str());
-                format!("{}[{}]", Expr::var(variable.clone()).display_at(vars, depth + 1), name_arg(mode))
+                format!("{}[{}]", Expr::var(variable.clone()).display_at(sp, depth + 1), name_arg(mode))
             }
             Expr::Op { op, args } => {
                 let parts: Vec<String> = args
                     .iter()
                     .map(|a| match a {
                         // `not` binds looser than what it may sit in (`(not a) == b`).
-                        Expr::Op { op, args } if args.len() > 1 || *op == ExprOp::Not => format!("({})", a.display_at(vars, depth + 1)),
-                        _ => a.display_at(vars, depth + 1),
+                        Expr::Op { op, args } if args.len() > 1 || *op == ExprOp::Not => format!("({})", a.display_at(sp, depth + 1)),
+                        _ => a.display_at(sp, depth + 1),
                     })
                     .collect();
                 match (op, parts.as_slice()) {
@@ -191,7 +193,7 @@ impl Expr {
                     // `not (done)`.
                     (ExprOp::Not, [x]) => {
                         let bare = format!("not {x}");
-                        if x.starts_with('(') || Expr::parse(&bare, vars).is_ok_and(|e| e == *self) { bare } else { format!("not ({x})") }
+                        if x.starts_with('(') || sp.parses_as(&bare, self) { bare } else { format!("not ({x})") }
                     }
                     (ExprOp::Negate, [x]) => format!("-{x}"),
                     _ => parts.join(&format!(" {} ", op.symbol())),
@@ -201,16 +203,41 @@ impl Expr {
     }
 }
 
-/// A variable as written in an expression: its bare name when that reads back as this variable,
-/// otherwise `{name}` (or `{id}` when even the braced name wouldn't), so names like `1`, `2x` or
-/// `"q"` don't read back as literals or errors.
-fn var_ref(vars: &Variables, v: &crate::Variable) -> String {
-    let this = Expr::var(v.id.clone());
-    if Expr::parse(&v.name, vars).is_ok_and(|e| e == this) {
-        return v.name.clone();
+/// What one [`Expr::display`] reads back against: the catalog of names is listed once and each
+/// variable's spelling worked out once, however many references name it.
+struct Spell<'a> {
+    vars: &'a Variables,
+    catalog: Catalog,
+    spelled: std::cell::RefCell<BTreeMap<String, String>>,
+}
+
+impl<'a> Spell<'a> {
+    fn new(vars: &'a Variables) -> Spell<'a> {
+        Spell { vars, catalog: Catalog::of(vars), spelled: Default::default() }
     }
-    let braced = !v.name.contains('}') && v.name.trim() == v.name && vars.get(&v.name).is_some_and(|x| x.id == v.id);
-    if braced { format!("{{{}}}", v.name) } else { format!("{{{}}}", v.id) }
+
+    fn parses_as(&self, text: &str, e: &Expr) -> bool {
+        Expr::parse_with(text, self.vars, &self.catalog).is_ok_and(|p| p == *e)
+    }
+
+    /// A variable as written in an expression: its bare name when that reads back as this
+    /// variable, otherwise `{name}` (or `{id}` when even the braced name wouldn't), so names like
+    /// `1`, `2x` or `"q"` don't read back as literals or errors.
+    fn var_ref(&self, v: &crate::Variable) -> String {
+        if let Some(done) = self.spelled.borrow().get(&v.id) {
+            return done.clone();
+        }
+        let this = Expr::var(v.id.clone());
+        let vars = self.vars;
+        let text = if self.parses_as(&v.name, &this) {
+            v.name.clone()
+        } else {
+            let braced = !v.name.contains('}') && v.name.trim() == v.name && vars.get(&v.name).is_some_and(|x| x.id == v.id);
+            if braced { format!("{{{}}}", v.name) } else { format!("{{{}}}", v.id) }
+        };
+        self.spelled.borrow_mut().insert(v.id.clone(), text.clone());
+        text
+    }
 }
 
 /// A collection or mode name as written inside `mode(…)` or `[…]`: as it is, or quoted when it has

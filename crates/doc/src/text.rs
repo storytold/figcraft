@@ -1007,24 +1007,25 @@ impl TextData {
         if start >= end {
             return;
         }
-        // Expand to per-char styles, modify, re-compress.
-        let mut per: Vec<TextStyle> = (0..n).map(|i| self.style_at(i).clone()).collect();
-        for s in per.iter_mut().take(end).skip(start) {
-            f(s);
-        }
-        self.runs.clear();
-        let mut i = 0;
-        while i < n {
-            let Some(s) = per.get(i) else { break };
-            let mut j = i + 1;
-            while per.get(j).is_some_and(|t| t == s) {
-                j += 1;
+        // Split the spans at the range and restyle the pieces inside it: one style per span, not
+        // one per character, so the work follows the runs however long the text is.
+        let mut pieces: Vec<(usize, usize, TextStyle)> = Vec::new();
+        for (a, b, style) in self.spans() {
+            for (from, to, inside) in [(a, b.min(start), false), (a.max(start), b.min(end), true), (a.max(end), b, false)] {
+                if from >= to {
+                    continue;
+                }
+                let mut s = style.clone();
+                if inside {
+                    f(&mut s);
+                }
+                match pieces.last_mut() {
+                    Some((_, last_end, last)) if *last_end == from && *last == s => *last_end = to,
+                    _ => pieces.push((from, to, s)),
+                }
             }
-            if *s != self.style {
-                self.runs.push(StyleRun { start: i, end: j, style: s.clone() });
-            }
-            i = j;
         }
+        self.runs = pieces.into_iter().filter(|(_, _, s)| *s != self.style).map(|(start, end, style)| StyleRun { start, end, style }).collect();
     }
 
     /// Make chars `start..end` an @mention of `name`, styled by `look` (the base style is left as
