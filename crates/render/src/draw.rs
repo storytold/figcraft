@@ -1183,11 +1183,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         layer_effects(ctx, &mut layer, n, id, lxf);
     }
     let mut unshadowed = if casts && ctx.system_drawing { read_backdrop(pix, back_cover.is_some()) } else { None };
-    if back_first && let Some(mut b) = unshadowed.take() {
-        if let Some(cover) = &back_cover {
-            crate::fx::mask_by(&mut b, cover, false);
-        }
-        ctx.composite(pix, (lx, ly), &b, op, n.blend);
+    if back_first && let Some(b) = unshadowed.take() {
+        ctx.composite(pix, (lx, ly), &cut_by(b, back_cover.as_ref()), op, n.blend);
     }
     // Where the backdrop goes with the content instead, what shows behind the layer lies on it.
     let kept = unshadowed.as_mut().zip(back_shape.as_ref());
@@ -1296,6 +1293,14 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         return;
     }
     ctx.composite(pix, (lx, ly), &layer, op, n.blend);
+}
+
+/// `back` cut by the coverage of the shape it goes in, where it isn't yet.
+fn cut_by(mut back: Pixmap, cover: Option<&Pixmap>) -> Pixmap {
+    if let Some(cover) = cover {
+        crate::fx::mask_by(&mut back, cover, false);
+    }
+    back
 }
 
 /// A layer's backdrop effects read before its shadows, to go under its content once they are drawn.
