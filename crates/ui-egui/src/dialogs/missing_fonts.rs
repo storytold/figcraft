@@ -14,6 +14,7 @@
 //! It also lists the fonts installed in another version than the one the file recorded when it
 //! was saved (#1025), whose text may wrap or space differently here.
 
+use crate::controls::EditorUi as _;
 use egui::RichText;
 use figcraft_doc::Document;
 use figcraft_engine::fonts::{Download, FontMatch, Missing, UsedFont, allow_downloads, downloads, downloads_allowed, missing, source, used};
@@ -169,11 +170,11 @@ fn body(ui: &mut egui::Ui, t: &Tokens, shown: &Shown) -> Clicks {
     let mut clicks = Clicks::default();
     ui.set_width(380.0);
     if shown.indexing {
-        ui.label(tr("Checking the fonts installed on this computer…"));
+        ui.caption(tr("Checking the fonts installed on this computer…"));
     } else if shown.families.is_empty() {
-        ui.label(tr("All the fonts this file uses are installed"));
+        ui.caption(tr("All the fonts this file uses are installed"));
     } else {
-        ui.label(
+        ui.caption(
             RichText::new(tr(
                 "This file uses fonts that aren't installed on this computer. Their text is drawn in a fallback font until you install them.",
             ))
@@ -260,9 +261,9 @@ struct RowClicks {
 fn row(ui: &mut egui::Ui, t: &Tokens, m: &Missing, job: Option<&Download>) -> RowClicks {
     let mut clicked = RowClicks::default();
     ui.horizontal(|ui| {
-        ui.label(RichText::new(&m.family).strong());
+        ui.caption(RichText::new(&m.family).strong());
         let used = if m.layers == 0 { tr("only in a text style or variable").to_string() } else { trn("{n} text layers", m.layers, &[]) };
-        ui.label(RichText::new(used).color(t.text_secondary));
+        ui.caption(RichText::new(used).color(t.text_secondary));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // Hover names the command it runs (`font.replace`).
             let replace = crate::widgets::button(ui, tr("Replace…"), false, true).on_hover_text(tr("Replace font"));
@@ -272,21 +273,21 @@ fn row(ui: &mut egui::Ui, t: &Tokens, m: &Missing, job: Option<&Download>) -> Ro
             match job {
                 Some(Download::Running { done, total }) => {
                     let percent = if *total == 0 { 0 } else { done.saturating_mul(100) / total };
-                    ui.label(RichText::new(trf("Downloading… {percent}%", &[("percent", &percent)])).color(t.text_secondary));
+                    ui.caption(RichText::new(trf("Downloading… {percent}%", &[("percent", &percent)])).color(t.text_secondary));
                 }
                 Some(Download::Installed) => {}
                 Some(Download::Failed(_)) => *download = crate::widgets::button(ui, tr("Try again"), false, true).clicked(),
                 None => *download = crate::widgets::button(ui, tr("Download"), false, true).clicked(),
             }
-            ui.label(RichText::new(source).color(t.text_tertiary).font(regular(11.0)));
+            ui.caption(RichText::new(source).color(t.text_tertiary).font(regular(11.0)));
         });
     });
     if !m.shown_in.is_empty() {
         let families = m.shown_in.join(", ");
-        ui.label(RichText::new(trf("Shown in {family}", &[("family", &families)])).color(t.text_tertiary).font(regular(11.0)));
+        ui.caption(RichText::new(trf("Shown in {family}", &[("family", &families)])).color(t.text_tertiary).font(regular(11.0)));
     }
     if let Some(Download::Failed(error)) = job {
-        ui.add(egui::Label::new(RichText::new(error).color(t.danger).font(regular(11.0))).wrap());
+        ui.add(crate::controls::Caption::new(RichText::new(error).color(t.danger).font(regular(11.0))).wrap());
     }
     clicked
 }
@@ -297,9 +298,9 @@ fn other_versions(ui: &mut egui::Ui, t: &Tokens, fonts: &[UsedFont]) {
     ui.add_space(10.0);
     crate::widgets::separator(ui);
     ui.add_space(6.0);
-    ui.label(RichText::new(tr("Other versions installed")).strong());
+    ui.caption(RichText::new(tr("Other versions installed")).strong());
     ui.add(
-        egui::Label::new(
+        crate::controls::Caption::new(
             RichText::new(tr(
                 "This computer has other versions of these fonts than the file was saved with, so their text may wrap or space differently.",
             ))
@@ -322,9 +323,9 @@ fn other_versions(ui: &mut egui::Ui, t: &Tokens, fonts: &[UsedFont]) {
             };
             let shown = |v: Option<&String>| v.cloned().unwrap_or_else(|| tr("an unknown version").to_string());
             let (saved, installed) = (shown(saved), shown(installed));
-            ui.label(RichText::new(format!("{} {}", r.family, r.style)).strong());
+            ui.caption(RichText::new(format!("{} {}", r.family, r.style)).strong());
             ui.add(
-                egui::Label::new(
+                crate::controls::Caption::new(
                     RichText::new(trf("Saved with {saved}; this computer has {installed}", &[("saved", &saved), ("installed", &installed)]))
                         .color(t.text_secondary)
                         .font(regular(11.0)),
@@ -341,9 +342,9 @@ fn consent_prompt(ui: &mut egui::Ui, t: &Tokens) -> Option<bool> {
     ui.add_space(10.0);
     crate::widgets::separator(ui);
     ui.add_space(6.0);
-    ui.label(RichText::new(tr("Allow downloading fonts?")).strong());
+    ui.caption(RichText::new(tr("Allow downloading fonts?")).strong());
     ui.add(
-        egui::Label::new(
+        crate::controls::Caption::new(
             RichText::new(tr(
                 "Free fonts come from Google Fonts and Noto, through jsDelivr and GitHub. Each file is checked against the font index before it is installed into the font folder the Craft apps share. Nothing is downloaded until you allow it.",
             ))

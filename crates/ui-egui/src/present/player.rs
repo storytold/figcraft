@@ -10,6 +10,7 @@ use super::{
     Action, Align2, Arc, Color32, CornerRadius, Device, Icon, NodeId, NodeKind, PresentScale, Presenter, Rect, Sense, Stroke, StrokeKind, Tip,
     Tokens, Trigger, Ui, icons, pos2, regular, semibold, tr, tr_noop, vec2,
 };
+use crate::controls::EditorUi as _;
 
 /// One frame of the player in `rect`: the top bar, then the prototype (on its device) below.
 /// Returns what the bar asked for (restarting is done here).
@@ -535,7 +536,7 @@ fn options_menu(
         p.set_scale(p.view.scale.next(on_device));
         ui.close();
     }
-    ui.separator();
+    ui.rule();
     // On a device: the frame takes the screen's size, or keeps its own (clipped or scrolling).
     if changes && on_device {
         for (on, label) in [(true, tr("Responsive")), (false, tr("Fixed size"))] {
@@ -544,7 +545,7 @@ fn options_menu(
                 ui.close();
             }
         }
-        ui.separator();
+        ui.rule();
     }
     if device.is_some_and(|d| !d.colors.is_empty()) && menu_check(ui, p.view.device_frame, tr("Show device frame"), "") {
         p.view.device_frame = !p.view.device_frame;
@@ -565,7 +566,7 @@ fn options_menu(
         ui.close();
     }
     if pop_out {
-        ui.separator();
+        ui.rule();
         if menu_check(ui, false, tr("Open in new window"), "") {
             action = Some(BarAction::PopOut);
             ui.close();

@@ -6,6 +6,7 @@
 //! command's (`pref.shortcut`, kept in the preferences); Escape stops, and a key another command
 //! has asks first.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Context, CornerRadius, Event, Id, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::keymap::{self, GESTURES, Group, KEYS, Platform};
 use serde_json::json;
@@ -494,8 +495,11 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                     open = false;
                 }
                 let search_w = (width * 0.25).clamp(80.0, 150.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut app.ui.shortcuts_query).hint_text(tr("Search shortcuts")).desired_width(search_w));
-                crate::widgets::select_all_on_focus(ui, &r, &app.ui.shortcuts_query);
+                crate::controls::input(
+                    ui,
+                    crate::controls::field(&mut app.ui.shortcuts_query, tr("Search shortcuts")).placeholder(tr("Search shortcuts")).select_on_focus(),
+                    search_w,
+                );
                 if crate::widgets::button(ui, tr("Reset all"), false, !app.session.prefs.shortcuts.is_empty()).clicked()
                     && app.run("pref.shortcutsReset", json!({})).is_some()
                 {
@@ -527,7 +531,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
             }
             ui.allocate_ui(vec2(width, body_h), |ui| {
                 ui.set_min_height(body_h);
-                ui.label(egui::RichText::new(tr("No shortcuts match")).color(t.text_secondary).font(regular(12.0)));
+                ui.caption(egui::RichText::new(tr("No shortcuts match")).color(t.text_secondary).font(regular(12.0)));
             });
             return;
         }

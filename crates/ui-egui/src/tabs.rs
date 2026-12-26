@@ -2,6 +2,7 @@
 //! the title bar: its empty space drags the window (double-click maximises), and it carries the
 //! window buttons; the window's edges resize it.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Color32, CornerRadius, Key, Modifiers, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use figcraft_doc::NodeId;
 use figcraft_engine::DocState;
@@ -502,7 +503,7 @@ fn tab_menu(ui: &mut Ui, resp: &egui::Response, rect: Rect, several: bool, group
             item(ui, tr("Open in new window"), TabMenuChoice::NewWindow);
         }
         item(ui, tr("Copy file ID"), TabMenuChoice::CopyId);
-        ui.separator();
+        ui.rule();
         let tabs = &grouping.targets;
         let new = if tabs.len() > 1 { tr("Add tabs to new group") } else { tr("Add tab to new group") };
         item(ui, new, TabMenuChoice::Group(("tabGroup.create", json!({"tabs": tabs}))));
@@ -711,13 +712,14 @@ fn group_menu(ui: &mut Ui, resp: &egui::Response, rect: Rect, view: &GroupView, 
 fn group_controls(ui: &mut Ui, view: &GroupView, t: &Tokens, draft_id: egui::Id) -> Option<(&'static str, serde_json::Value)> {
     let mut out = None;
     let mut name = ui.data(|d| d.get_temp::<String>(draft_id)).unwrap_or_else(|| view.name.clone());
+    // Keep the popup’s editor in its focus chain so arrow keys still reach the following rows.
     let field = ui.add(egui::TextEdit::singleline(&mut name).hint_text(tr("Group name")).char_limit(MAX_NAME).desired_width(180.0));
     crate::a11y::text(&field, tr("Group name"), &name);
     if field.changed() {
         out = Some(("tabGroup.set", json!({"group": view.id, "name": name})));
     }
     ui.data_mut(|d| d.insert_temp(draft_id, name));
-    ui.separator();
+    ui.rule();
     crate::right::submenu(ui, tr("Colour"), |ui| {
         for c in COLORS {
             let on = view.color == c;

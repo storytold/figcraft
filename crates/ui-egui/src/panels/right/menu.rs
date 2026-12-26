@@ -1,4 +1,5 @@
 use super::{BlendMode, Color32, CornerRadius, FIELD_H, FigApp, Id, NodeId, PAD, Rect, Sense, Tokens, Ui, a11y, json, pos2, regular, tr, vec2};
+use crate::controls::EditorUi as _;
 
 /// The smallest width a popup menu is measured in (see [`menu_popup`]).
 const MENU_MIN_W: f32 = 48.0;
@@ -28,7 +29,7 @@ pub fn blend_menu(ui: &mut Ui, with_pass_through: bool, mut preview: impl FnMut(
             ui.close();
         }
         if matches!(b, BlendMode::Normal | BlendMode::ColorBurn | BlendMode::ColorDodge | BlendMode::HardLight | BlendMode::Exclusion) {
-            ui.separator();
+            ui.rule();
         }
     }
     picked

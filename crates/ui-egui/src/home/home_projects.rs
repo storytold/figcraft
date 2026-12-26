@@ -4,6 +4,7 @@
 //! files onto folders. Folders sit side by side, one level deep. Everything acts through the
 //! `projects.*` commands: a file on disk is never moved, renamed or deleted from here.
 
+use crate::controls::EditorUi as _;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -326,7 +327,7 @@ pub(crate) fn file_menu(ui: &mut Ui, p: &Projects, path: &str, missing: bool) ->
             }
         });
         if !p.folders.is_empty() {
-            ui.separator();
+            ui.rule();
         }
         if crate::right::menu_item(ui, tr("New folder…"), "") {
             picked = Some(Action::NewFolderFor(vec![path.to_string()]));
@@ -443,7 +444,7 @@ fn folder_menu(ui: &mut Ui, p: &Projects, id: &str, with_open: bool) -> Option<F
     };
     if with_open {
         item(ui, tr("Open"), FolderAction::Open(id.to_string()));
-        ui.separator();
+        ui.rule();
     }
     item(ui, tr("Rename…"), FolderAction::Rename(id.to_string()));
     let favorite = p.is_favorite(&Favorite::Folder(id.to_string()));
@@ -462,7 +463,7 @@ fn folder_menu(ui: &mut Ui, p: &Projects, id: &str, with_open: bool) -> Option<F
             }
         }
     });
-    ui.separator();
+    ui.rule();
     if crate::right::menu_item(ui, tr("Delete folder…"), "") {
         action = Some(FolderAction::Delete(id.to_string()));
         ui.close();
@@ -859,7 +860,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, t: &Tokens, page: &Page) -> Option<Fold
             if link(ui, t, tr("All folders"), "home_crumb_root") {
                 app.ui.home_view.section = Section::Folders;
             }
-            ui.label(egui::RichText::new(if rtl { "‹" } else { "›" }).font(regular(12.0)).color(t.text_tertiary));
+            ui.caption(egui::RichText::new(if rtl { "‹" } else { "›" }).font(regular(12.0)).color(t.text_tertiary));
         });
         ui.add_space(6.0);
     }
@@ -1201,7 +1202,7 @@ fn empty(app: &mut FigApp, ui: &mut Ui, t: &Tokens, page: &Page) {
             Page::Folder(_) => (tr("This folder is empty"), tr("Drag files here, or choose Move to folder in a file's menu.")),
         }
     };
-    ui.label(egui::RichText::new(title).font(semibold(13.0)).color(t.text));
+    ui.caption(egui::RichText::new(title).font(semibold(13.0)).color(t.text));
     ui.add_space(6.0);
     widgets::label(ui, line, t.text_secondary);
     ui.add_space(14.0);

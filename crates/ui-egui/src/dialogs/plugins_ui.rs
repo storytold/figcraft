@@ -4,6 +4,7 @@
 //! server's plugin directory to browse, install from and update from). Everything runs through the
 //! engine's `plugin.*`, `plugin.directory.*` and `widget.*` commands.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Context, Id, RichText, Ui};
 use figcraft_engine::plugin_directory::{PluginEntry, PluginRating, installed_version, newer_version, pending_updates, team_libraries_change};
 use figcraft_engine::plugins::{Access, InstalledPlugin, OpenPanel, Param, ParamKind, Placement};
@@ -208,10 +209,10 @@ fn import_confirm_window(app: &mut FigApp, ctx: &Context) {
     let (mut open, mut import_it, mut cancel) = (true, false, false);
     window(tr("Import plugin"), ctx).id(Id::unique("plugin_import_confirm")).open(&mut open).show(ctx, |ui| {
         ui.set_width(340.0);
-        ui.label(RichText::new(&p.manifest.name).font(semibold(13.0)).color(t.text));
+        ui.caption(RichText::new(&p.manifest.name).font(semibold(13.0)).color(t.text));
         widgets::label(ui, &summary(&p), t.text_secondary);
         let item = |ui: &mut Ui, text: String| {
-            ui.add(egui::Label::new(RichText::new(format!("•  {text}")).font(regular(11.0)).color(t.text)).wrap());
+            ui.add(crate::controls::Caption::new(RichText::new(format!("•  {text}")).font(regular(11.0)).color(t.text)).wrap());
         };
         if let Some(net) = &perms.network {
             ui.add_space(10.0);
@@ -227,7 +228,7 @@ fn import_confirm_window(app: &mut FigApp, ctx: &Context) {
                     trf("FigCraft makes each request for it ({methods}), without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Import only plugins you trust.", &[("methods", &methods)]),
                 )
             };
-            ui.label(RichText::new(heading).font(semibold(11.0)).color(t.text));
+            ui.caption(RichText::new(heading).font(semibold(11.0)).color(t.text));
             for host in &net.allowed_domains {
                 item(ui, format!("https://{host}"));
             }
@@ -236,7 +237,7 @@ fn import_confirm_window(app: &mut FigApp, ctx: &Context) {
         }
         if !perms.team_libraries.is_empty() {
             ui.add_space(10.0);
-            ui.label(RichText::new(tr("It asks permission to enable team libraries from:")).font(semibold(11.0)).color(t.text));
+            ui.caption(RichText::new(tr("It asks permission to enable team libraries from:")).font(semibold(11.0)).color(t.text));
             for link in &perms.team_libraries {
                 item(ui, figcraft_engine::library_server::shown_path(link));
             }
@@ -455,7 +456,7 @@ pub fn docked(app: &mut FigApp, ui: &mut Ui) {
             for open in window_panels(app).filter(|p| is_docked(p)) {
                 let id = open.manifest.id.as_str();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(open.title()).font(semibold(12.0)).color(t.text));
+                    ui.caption(RichText::new(open.title()).font(semibold(12.0)).color(t.text));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let close = trf("Close {name}", &[("name", &open.title())]);
                         if widgets::icon_button(ui, crate::icons::Icon::Close, &close) {
@@ -654,7 +655,7 @@ fn installed_tab(app: &FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
             plugin_tile(ui, t, &app.session, &p.manifest, tile);
             ui.vertical(|ui| {
                 ui.set_width(ROW_TEXT_W - TILE - ui.spacing().item_spacing.x);
-                ui.label(RichText::new(&p.manifest.name).font(semibold(12.0)).color(t.text));
+                ui.caption(RichText::new(&p.manifest.name).font(semibold(12.0)).color(t.text));
                 widgets::label(ui, &summary(p), t.text_secondary);
                 if let Some(u) = update {
                     let notice = if team_libraries_change(&p.manifest, &u.entry) {
@@ -664,7 +665,7 @@ fn installed_tab(app: &FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
                     } else {
                         trf("Version {version} is available.", &[("version", &u.entry.version)])
                     };
-                    ui.add(egui::Label::new(RichText::new(notice).font(semibold(11.0)).color(t.text)).wrap());
+                    ui.add(crate::controls::Caption::new(RichText::new(notice).font(semibold(11.0)).color(t.text)).wrap());
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
@@ -750,7 +751,7 @@ fn browse_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(ROW_TEXT_W);
-                    ui.label(RichText::new(&e.name).font(semibold(12.0)).color(t.text));
+                    ui.caption(RichText::new(&e.name).font(semibold(12.0)).color(t.text));
                     widgets::label(ui, &entry_summary(e), t.text_secondary);
                     if let Some(r) = e.rating {
                         ui.horizontal(|ui| {
@@ -767,7 +768,7 @@ fn browse_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
                         }
                     }
                     if !e.description.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(&e.description).font(regular(11.0)).color(t.text)).wrap());
+                        ui.add(crate::controls::Caption::new(RichText::new(&e.description).font(regular(11.0)).color(t.text)).wrap());
                     }
                 });
                 let (label, primary, ask): (&str, bool, fn(String) -> Manage) = match installed_version(&app.session, &e.id) {
@@ -936,10 +937,10 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
         // permissions and the buttons stay reachable.
         super::scrolling_body(ui, |ui| {
             ui.set_width(340.0);
-            ui.label(RichText::new(format!("{} {}", e.name, e.version)).font(semibold(13.0)).color(t.text));
+            ui.caption(RichText::new(format!("{} {}", e.name, e.version)).font(semibold(13.0)).color(t.text));
             widgets::label(ui, &trf("From {server}", &[("server", &server)]), t.text_secondary);
             ui.add_space(10.0);
-            ui.label(RichText::new(tr("It asks permission to:")).font(semibold(11.0)).color(t.text));
+            ui.caption(RichText::new(tr("It asks permission to:")).font(semibold(11.0)).color(t.text));
             let mut asks = vec![if e.access == "write" { tr("read and edit the document") } else { tr("read the document") }.to_string()];
             asks.push(if e.commands.is_empty() {
                 tr("call any command its access allows").to_string()
@@ -961,29 +962,29 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
                 asks.push(tr("enable libraries that come with it in your files, if it asks to").to_string());
             }
             for a in asks {
-                ui.add(egui::Label::new(RichText::new(format!("•  {a}")).font(regular(11.0)).color(t.text)).wrap());
+                ui.add(crate::controls::Caption::new(RichText::new(format!("•  {a}")).font(regular(11.0)).color(t.text)).wrap());
             }
             // The hosts it reads from the web, approved as an imported plugin's are.
             if !e.hosts.is_empty() {
                 ui.add_space(10.0);
-                ui.label(RichText::new(tr("It asks permission to read from the web:")).font(semibold(11.0)).color(t.text));
+                ui.caption(RichText::new(tr("It asks permission to read from the web:")).font(semibold(11.0)).color(t.text));
                 for host in &e.hosts {
-                    ui.add(egui::Label::new(RichText::new(format!("•  https://{host}")).font(regular(11.0)).color(t.text)).wrap());
+                    ui.add(crate::controls::Caption::new(RichText::new(format!("•  https://{host}")).font(regular(11.0)).color(t.text)).wrap());
                 }
             }
             // The team libraries it may enable, approved the same way.
             if !e.team_libraries.is_empty() {
                 ui.add_space(10.0);
-                ui.label(RichText::new(tr("It asks permission to enable team libraries from:")).font(semibold(11.0)).color(t.text));
+                ui.caption(RichText::new(tr("It asks permission to enable team libraries from:")).font(semibold(11.0)).color(t.text));
                 for lib in &e.team_libraries {
-                    ui.add(egui::Label::new(RichText::new(format!("•  {}", team_library_text(lib))).font(regular(11.0)).color(t.text)).wrap());
+                    ui.add(crate::controls::Caption::new(RichText::new(format!("•  {}", team_library_text(lib))).font(regular(11.0)).color(t.text)).wrap());
                 }
                 if update && let Some(have) = app.session.prefs.plugins.iter().find(|p| p.manifest.id == e.id)
                     && team_libraries_change(&have.manifest, &e)
                 {
                     ui.add_space(4.0);
                     ui.add(
-                        egui::Label::new(RichText::new(tr("This version enables other team libraries than the one installed.")).font(semibold(11.0)).color(t.text))
+                        crate::controls::Caption::new(RichText::new(tr("This version enables other team libraries than the one installed.")).font(semibold(11.0)).color(t.text))
                             .wrap(),
                     );
                 }
@@ -1152,7 +1153,7 @@ fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Valu
             // Checkboxes and buttons carry their own label; a list's sits by its first item.
             let caption = if matches!(p.kind, ParamKind::Boolean | ParamKind::Button | ParamKind::Note | ParamKind::Image) { "" } else { p.title() };
             // Unwrapped: the column is as wide as its widest caption ("Palette" wrapped otherwise).
-            let caption = egui::Label::new(RichText::new(caption).font(regular(11.0)).color(t.text_secondary)).extend();
+            let caption = crate::controls::Caption::new(RichText::new(caption).font(regular(11.0)).color(t.text_secondary)).extend();
             if p.kind == ParamKind::List {
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| ui.add(caption));
             } else {
@@ -1162,7 +1163,7 @@ fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Valu
                 ParamKind::Note => {
                     ui.vertical(|ui| {
                         ui.set_max_width(field_w);
-                        ui.add(egui::Label::new(RichText::new(&p.label).font(regular(11.0)).color(t.text)).wrap());
+                        ui.add(crate::controls::Caption::new(RichText::new(&p.label).font(regular(11.0)).color(t.text)).wrap());
                     });
                     None
                 }
@@ -1230,7 +1231,7 @@ fn image(ui: &mut Ui, p: &Param, pressable: bool, t: &Tokens, field_w: f32) -> b
         None => {
             let text: &str = if p.label.is_empty() { tr("Image") } else { &p.label };
             let color = if pressable { t.text } else { t.text_secondary };
-            let resp = ui.add(egui::Label::new(RichText::new(text).font(regular(11.0)).color(color)).sense(sense));
+            let resp = ui.caption_with_sense(RichText::new(text).font(regular(11.0)).color(color), sense);
             if !pressable {
                 return false;
             }

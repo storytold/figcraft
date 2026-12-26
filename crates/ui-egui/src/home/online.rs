@@ -11,6 +11,7 @@
 //! in it) for the app, or for the server's browser build. Files on a server… lists every file of a
 //! server you run, with its key ([`crate::home::server_files`]).
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, CornerRadius, Rect, Sense, Ui, pos2, vec2};
 use figcraft_engine::live::utc_date;
 use figcraft_engine::online::{FileState, OnlineFile, ServerProblem, server_host};
@@ -272,7 +273,7 @@ fn team_section(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &Team) {
         TeamList::Offline(_) => ("", &[][..]),
     };
     ui.add_space(14.0);
-    ui.label(egui::RichText::new(trf("Shared by your team on {server}", &[("server", &host)])).font(semibold(14.0)).color(t.text));
+    ui.caption(egui::RichText::new(trf("Shared by your team on {server}", &[("server", &host)])).font(semibold(14.0)).color(t.text));
     match &team.list {
         TeamList::Offline(_) => widgets::label(ui, &trf("Couldn't reach {server} for its team list.", &[("server", &host)]), t.danger),
         _ if files.is_empty() => widgets::label(ui, tr("Nobody shares a file there now."), t.text_secondary),

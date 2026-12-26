@@ -162,3 +162,38 @@ fn tests_have_the_explicit_default_and_monochrome_emoji_font_features() {
         assert!(f.has_glyphs(&crate::theme::regular(11.0), "\u{1F600}"), "monochrome emoji fixture glyph");
     });
 }
+
+#[test]
+fn appearance_choices_keep_their_names_and_apply_the_selected_theme_and_accent() {
+    use crate::live_tests::{Harness, has_text, text_center};
+
+    let (mut h, _) = Harness::new();
+    let mut shapes = h.preferences_showing("Automatic");
+    for (name, dark) in [("Dark", true), ("Light", false)] {
+        for label in ["Light", "Dark", "System", "Green", "Blue", "Purple", "Orange", "Automatic"] {
+            assert!(has_text(&shapes, label), "the full label {label} must fit");
+        }
+        h.click(text_center(&shapes, name));
+        h.frame(vec![egui::Event::PointerGone]);
+        shapes = h.frames(3);
+        assert_eq!(h.app.ui.dark, dark);
+        assert_eq!(h.app.session.prefs.theme, name.to_lowercase());
+        let ink = shapes
+            .iter()
+            .find_map(|shape| match shape {
+                egui::Shape::Text(t) if t.galley.text() == name => {
+                    let colour = t.galley.job.sections[0].format.color;
+                    Some(t.override_text_color.unwrap_or(if colour == egui::Color32::PLACEHOLDER { t.fallback_color } else { colour }))
+                }
+                _ => None,
+            })
+            .expect("selected theme label");
+        let style = h.ctx.global_style();
+        let fill = crate::theme::over(style.visuals.selection.bg_fill, style.visuals.panel_fill);
+        assert!(crate::theme::ratio(ink, fill) >= 4.5, "{name} must be readable on its selected fill, {ink:?} on {fill:?}");
+    }
+    h.click(text_center(&shapes, "Blue"));
+    h.frames(3);
+    assert_eq!(h.app.session.prefs.accent, "#0D99FF");
+    assert_eq!(Tokens::get(&h.ctx).accent, crate::theme::accent_color("#0D99FF"));
+}

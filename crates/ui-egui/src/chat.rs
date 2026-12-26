@@ -8,6 +8,8 @@
 //! (Claude Code, Codex, OpenCode), or paste an API key; the model list and a sensible model come
 //! from the provider. Endpoints, limits and prices stay under Advanced.
 
+use crate::controls::EditorUi as _;
+use craft_ui::contract::Show as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -1067,7 +1069,7 @@ impl Chat {
             ui.add_space(12.0);
             if let Some(e) = &self.error {
                 inset(ui, |ui| {
-                    ui.label(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
+                    ui.caption(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
                 });
             }
             if self.skill_edit.is_some() {
@@ -1081,7 +1083,7 @@ impl Chat {
                 tr("Instructions the agent follows for a kind of work. Type / in the box to add one to a request; the agent also loads one when it fits."),
             );
             inset(ui, |ui| {
-                if ui.button(tr("New skill")).clicked() {
+                if ui.action(tr("New skill")).clicked() {
                     self.skill_edit = Some(SkillDraft::default());
                 }
             });
@@ -1128,27 +1130,33 @@ impl Chat {
         let mut copy = false;
         inset(ui, |ui| {
             if !editable {
-                ui.label(
+                ui.caption(
                     RichText::new(tr("A built-in skill. Make a copy to change it; your copy replaces it."))
                         .font(regular(10.5))
                         .color(t.text_secondary),
                 );
                 ui.add_space(6.0);
             }
-            ui.label(RichText::new(tr("Name")).font(regular(10.5)).color(t.text_secondary));
-            let r = ui.add_enabled(editable, egui::TextEdit::singleline(&mut draft.name).desired_width(f32::INFINITY));
+            ui.caption(RichText::new(tr("Name")).font(regular(10.5)).color(t.text_secondary));
+            let r = ui
+                .add_enabled_ui(editable, |ui| crate::controls::input(ui, crate::controls::field(&mut draft.name, tr("Name")), ui.available_width()))
+                .inner;
             a11y::label(&r, tr("Name"));
             ui.add_space(6.0);
-            ui.label(RichText::new(tr("When to use it")).font(regular(10.5)).color(t.text_secondary));
-            let r = ui.add_enabled(
-                editable,
-                egui::TextEdit::singleline(&mut draft.description)
-                    .hint_text(tr("One line: the agent reads it to decide"))
-                    .desired_width(f32::INFINITY),
-            );
+            ui.caption(RichText::new(tr("When to use it")).font(regular(10.5)).color(t.text_secondary));
+            let r = ui
+                .add_enabled_ui(editable, |ui| {
+                    crate::controls::input(
+                        ui,
+                        crate::controls::field(&mut draft.description, tr("When to use it"))
+                            .placeholder(tr("One line: the agent reads it to decide")),
+                        ui.available_width(),
+                    )
+                })
+                .inner;
             a11y::label(&r, tr("When to use it"));
             ui.add_space(6.0);
-            ui.label(RichText::new(tr("Instructions")).font(regular(10.5)).color(t.text_secondary));
+            ui.caption(RichText::new(tr("Instructions")).font(regular(10.5)).color(t.text_secondary));
             let r = ui.add_enabled(
                 editable,
                 egui::TextEdit::multiline(&mut draft.body).font(egui::FontId::monospace(10.5)).desired_rows(14).desired_width(f32::INFINITY),
@@ -1157,12 +1165,12 @@ impl Chat {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if editable {
-                    save = ui.add_enabled(!draft.name.trim().is_empty(), egui::Button::new(tr("Save"))).clicked();
+                    save = ui.add_enabled(!draft.name.trim().is_empty(), crate::controls::Action::new(tr("Save"))).clicked();
                     if draft.file.is_some() {
-                        delete = ui.button(tr("Delete")).clicked();
+                        delete = ui.action(tr("Delete")).clicked();
                     }
                 } else {
-                    copy = ui.button(tr("Make a copy to edit")).clicked();
+                    copy = ui.action(tr("Make a copy to edit")).clicked();
                 }
             });
         });
@@ -1514,7 +1522,7 @@ impl Chat {
                 crate::right::menu_popup(&history).show(|ui| {
                     ui.set_min_width(220.0);
                     if self.past.is_empty() {
-                        ui.label(RichText::new(tr("No earlier chats for this file")).font(regular(10.5)).color(t.text_secondary));
+                        ui.caption(RichText::new(tr("No earlier chats for this file")).font(regular(10.5)).color(t.text_secondary));
                     }
                     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                         for p in &self.past {
@@ -1528,7 +1536,7 @@ impl Chat {
                         }
                     });
                     if self.past.iter().any(|p| p.current) {
-                        ui.separator();
+                        ui.rule();
                         if crate::right::menu_item(ui, tr("Delete this chat"), "") {
                             if let Some(p) = self.past.iter().find(|p| p.current) {
                                 *action = Some(Action::DeleteChat(p.key.clone()));
@@ -1665,7 +1673,7 @@ impl Chat {
                 Entry::Stats { secs, tokens } => {
                     inset(ui, |ui| {
                         let text = stats_line(*secs, *tokens);
-                        let resp = ui.label(RichText::new(&text).font(regular(9.5)).color(t.text_tertiary));
+                        let resp = ui.caption(RichText::new(&text).font(regular(9.5)).color(t.text_tertiary));
                         a11y::label(&resp, &text);
                     });
                     ui.add_space(6.0);
@@ -1701,7 +1709,7 @@ impl Chat {
             inset(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    let resp = ui.label(RichText::new(tr("Working…")).font(regular(11.0)).color(t.text_secondary));
+                    let resp = ui.caption(RichText::new(tr("Working…")).font(regular(11.0)).color(t.text_secondary));
                     a11y::status(&resp, tr("Working…"), tr("The agent is working on the canvas"));
                 });
             });
@@ -1713,23 +1721,23 @@ impl Chat {
         if self.read_only {
             inset(ui, |ui| {
                 let text = tr("Developer Mode: the agent reads the design and gives code, but doesn't change it.");
-                let resp = ui.label(RichText::new(text).font(regular(10.0)).color(t.text_secondary));
+                let resp = ui.caption(RichText::new(text).font(regular(10.0)).color(t.text_secondary));
                 a11y::label(&resp, text);
             });
             ui.add_space(4.0);
         }
         if let Some(e) = &self.error {
             inset(ui, |ui| {
-                ui.label(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
+                ui.caption(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
             });
             ui.add_space(4.0);
         }
         for (i, (q, _)) in self.queue.iter().enumerate() {
             inset(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr("Queued")).font(semibold(10.0)).color(t.text_secondary));
+                    ui.caption(RichText::new(tr("Queued")).font(semibold(10.0)).color(t.text_secondary));
                     let shown = widgets::elide_font(ui, q, (ui.available_width() - 30.0).max(40.0), regular(10.5));
-                    ui.label(RichText::new(shown).font(regular(10.5)).color(t.text));
+                    ui.caption(RichText::new(shown).font(regular(10.5)).color(t.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if small_x(ui, t, &trf("Remove queued request: {text}", &[("text", q)])) {
                             *action = Some(Action::Unqueue(i));
@@ -1764,7 +1772,7 @@ impl Chat {
                             }
                             if layers.len() > 4 {
                                 let more = trf("+{count} more", &[("count", &(layers.len() - 4))]);
-                                ui.label(RichText::new(more).font(regular(10.0)).color(t.text_secondary));
+                                ui.caption(RichText::new(more).font(regular(10.0)).color(t.text_secondary));
                             }
                             for name in &self.picked_skills {
                                 match layer_chip(ui, t, &format!("/{name}"), icons::Icon::Library, true) {
@@ -1928,9 +1936,9 @@ impl Chat {
                                 *action = Some(Action::AttachRender);
                                 ui.close();
                             }
-                            ui.separator();
+                            ui.rule();
                             let check = check_mark(self.agents.review, tr("Always check with a screenshot"));
-                            let resp = ui.add(egui::Button::new(check).frame(false));
+                            let resp = ui.add(crate::controls::Action::new(check).frame(false));
                             a11y::toggle(&resp, tr("Always check with a screenshot"), self.agents.review);
                             if resp
                                 .on_hover_text(tr(
@@ -1976,7 +1984,7 @@ impl Chat {
         if self.usage.input.saturating_add(self.usage.output) > 0 {
             inset(ui, |ui| {
                 ui.add_space(2.0);
-                ui.label(RichText::new(self.usage_line()).font(regular(9.5)).color(t.text_tertiary));
+                ui.caption(RichText::new(self.usage_line()).font(regular(9.5)).color(t.text_tertiary));
             });
         }
         ui.add_space(8.0);
@@ -2024,7 +2032,7 @@ impl Chat {
                     }
                 }
                 if !others.is_empty() {
-                    ui.separator();
+                    ui.rule();
                     for (i, label) in &others {
                         if crate::right::menu_item(ui, label, "") {
                             *action = Some(Action::Use(*i));
@@ -2032,7 +2040,7 @@ impl Chat {
                         }
                     }
                 }
-                ui.separator();
+                ui.rule();
                 if crate::right::menu_item(ui, tr("Manage connections…"), "") {
                     *action = Some(Action::OpenSettings);
                     ui.close();
@@ -2118,12 +2126,12 @@ impl Chat {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width((ui.available_width() - 84.0).max(60.0));
-                        ui.label(RichText::new(s.name).font(semibold(12.0)).color(t.text));
-                        ui.label(RichText::new(tr(s.blurb)).font(regular(10.5)).color(t.text_secondary));
+                        ui.caption(RichText::new(s.name).font(semibold(12.0)).color(t.text));
+                        ui.caption(RichText::new(tr(s.blurb)).font(regular(10.5)).color(t.text_secondary));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| match (&status, is_active) {
                         (_, true) => {
-                            ui.label(RichText::new(format!("✓ {}", tr("In use"))).font(semibold(10.5)).color(t.success));
+                            ui.caption(RichText::new(format!("✓ {}", tr("In use"))).font(semibold(10.5)).color(t.success));
                         }
                         (Some(CliStatus::Ready(_)), false) => {
                             if primary_button(ui, t, tr("Connect")) {
@@ -2134,7 +2142,7 @@ impl Chat {
                             ui.spinner();
                         }
                         _ => {
-                            if ui.small_button(tr("Check again")).clicked() {
+                            if ui.compact_action(tr("Check again")).clicked() {
                                 *action = Some(Action::RefreshCli);
                             }
                         }
@@ -2161,12 +2169,12 @@ impl Chat {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width((ui.available_width() - 84.0).max(60.0));
-                        ui.label(RichText::new(preset.name).font(semibold(12.0)).color(t.text));
-                        ui.label(RichText::new(tr(preset.blurb)).font(regular(10.5)).color(t.text_secondary));
+                        ui.caption(RichText::new(preset.name).font(semibold(12.0)).color(t.text));
+                        ui.caption(RichText::new(tr(preset.blurb)).font(regular(10.5)).color(t.text_secondary));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if is_active && !open {
-                            ui.label(RichText::new(format!("✓ {}", tr("In use"))).font(semibold(10.5)).color(t.success));
+                            ui.caption(RichText::new(format!("✓ {}", tr("In use"))).font(semibold(10.5)).color(t.success));
                         } else if !open && !preset.needs_key() {
                             if trying {
                                 ui.spinner();
@@ -2174,7 +2182,7 @@ impl Chat {
                                 *action = Some(Action::ConnectKey(i));
                             }
                         } else if !open {
-                            ui.label(RichText::new("›").font(semibold(14.0)).color(t.text_tertiary));
+                            ui.caption(RichText::new("›").font(semibold(14.0)).color(t.text_tertiary));
                         }
                     });
                 });
@@ -2187,8 +2195,9 @@ impl Chat {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if let Some(url) = preset.key_url {
-                            let resp =
-                                ui.add(egui::Button::new(RichText::new(tr("Get a key")).font(regular(10.5)).color(t.accent_text)).frame(false));
+                            let resp = ui.add(
+                                crate::controls::Action::new(RichText::new(tr("Get a key")).font(regular(10.5)).color(t.accent_text)).frame(false),
+                            );
                             a11y::link(&resp, tr("Get a key"));
                             if resp.clicked() {
                                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
@@ -2197,7 +2206,7 @@ impl Chat {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if trying {
                                 ui.spinner();
-                                ui.label(RichText::new(tr("Checking…")).font(regular(10.5)).color(t.text_secondary));
+                                ui.caption(RichText::new(tr("Checking…")).font(regular(10.5)).color(t.text_secondary));
                             } else if primary_button(ui, t, tr("Connect")) {
                                 *action = Some(Action::ConnectKey(i));
                             }
@@ -2214,7 +2223,7 @@ impl Chat {
         if let Some(e) = &self.error {
             ui.add_space(4.0);
             inset(ui, |ui| {
-                ui.label(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
+                ui.caption(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
             });
         }
     }
@@ -2223,7 +2232,7 @@ impl Chat {
     fn advanced_ui(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
         inset(ui, |ui| {
             let label = format!("{} {}", if self.advanced { "▾" } else { "▸" }, tr("Advanced"));
-            let resp = ui.add(egui::Button::new(RichText::new(label).font(regular(10.5)).color(t.text_secondary)).frame(false));
+            let resp = ui.add(crate::controls::Action::new(RichText::new(label).font(regular(10.5)).color(t.text_secondary)).frame(false));
             a11y::disclosure(&resp, tr("Advanced"), self.advanced);
             if resp.clicked() {
                 self.advanced = !self.advanced;
@@ -2238,7 +2247,7 @@ impl Chat {
         let width = (ui.available_width() - PAD * 2.0).max(80.0);
         let field_label = |ui: &mut Ui, text: &str| {
             inset(ui, |ui| {
-                ui.label(RichText::new(text).font(regular(10.0)).color(t.text_secondary));
+                ui.caption(RichText::new(text).font(regular(10.0)).color(t.text_secondary));
             });
         };
         if !p.kind.is_cli() {
@@ -2266,7 +2275,7 @@ impl Chat {
             }
         });
         inset(ui, |ui| {
-            if ui.small_button(tr("Refresh the model list")).clicked() {
+            if ui.compact_action(tr("Refresh the model list")).clicked() {
                 *action = Some(Action::FetchModels);
             }
         });
@@ -2281,7 +2290,7 @@ impl Chat {
                 }
             });
             inset(ui, |ui| {
-                if ui.checkbox(&mut p.vision, tr("The model reads images")).changed() {
+                if ui.check(&mut p.vision, tr("The model reads images")).changed() {
                     save = true;
                 }
             });
@@ -2301,7 +2310,7 @@ impl Chat {
             });
         }
         inset(ui, |ui| {
-            if ui.checkbox(&mut self.agents.review, tr("Look at the canvas after each change")).changed() {
+            if ui.check(&mut self.agents.review, tr("Look at the canvas after each change")).changed() {
                 save = true;
             }
         });
@@ -2329,23 +2338,23 @@ fn inset<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 fn heading(ui: &mut Ui, t: &Tokens, title: &str, sub: &str) {
     inset(ui, |ui| {
-        ui.label(RichText::new(title).font(semibold(15.0)).color(t.text));
+        ui.caption(RichText::new(title).font(semibold(15.0)).color(t.text));
         ui.add_space(2.0);
-        ui.label(RichText::new(sub).font(regular(11.0)).color(t.text_secondary));
+        ui.caption(RichText::new(sub).font(regular(11.0)).color(t.text_secondary));
     });
     ui.add_space(12.0);
 }
 
 fn section(ui: &mut Ui, t: &Tokens, title: &str) {
     inset(ui, |ui| {
-        ui.label(RichText::new(title).font(semibold(11.5)).color(t.text));
+        ui.caption(RichText::new(title).font(semibold(11.5)).color(t.text));
     });
     ui.add_space(2.0);
 }
 
 fn caption(ui: &mut Ui, t: &Tokens, text: &str) {
     inset(ui, |ui| {
-        ui.label(RichText::new(text).font(regular(10.0)).color(t.text_tertiary));
+        ui.caption(RichText::new(text).font(regular(10.0)).color(t.text_tertiary));
     });
     ui.add_space(6.0);
 }
@@ -2380,13 +2389,13 @@ fn card(ui: &mut Ui, t: &Tokens, name: &str, clickable: bool, add: impl FnOnce(&
 /// A command to type in a terminal, with a Copy button.
 fn command_hint(ui: &mut Ui, t: &Tokens, text: &str, command: &str) {
     ui.add_space(6.0);
-    ui.label(RichText::new(text).font(regular(10.0)).color(t.text_secondary));
+    ui.caption(RichText::new(text).font(regular(10.0)).color(t.text_secondary));
     ui.horizontal(|ui| {
         egui::Frame::NONE.fill(t.field).corner_radius(CornerRadius::same(4)).inner_margin(Margin::symmetric(6, 3)).show(ui, |ui| {
             let shown = widgets::elide_font(ui, command, (ui.available_width() - 60.0).max(40.0), egui::FontId::monospace(10.0));
-            ui.label(RichText::new(shown).font(egui::FontId::monospace(10.0)).color(t.text));
+            ui.caption(RichText::new(shown).font(egui::FontId::monospace(10.0)).color(t.text));
         });
-        if ui.small_button(tr("Copy")).on_hover_text(command).clicked() {
+        if ui.compact_action(tr("Copy")).on_hover_text(command).clicked() {
             ui.ctx().copy_text(command.to_string());
         }
     });
@@ -2457,7 +2466,7 @@ fn user_bubble(ui: &mut Ui, t: &Tokens, text: &str) {
                 ui.set_max_width(max);
                 // The bubble sits on the right; its text reads from the left.
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    ui.add(egui::Label::new(RichText::new(text).font(regular(12.0)).color(t.text)).wrap().selectable(true));
+                    craft_ui::text::SelectableText::new(tr("Message"), text).multiline().show(ui);
                 });
             });
         });
@@ -2503,13 +2512,14 @@ fn assistant_text(ui: &mut Ui, t: &Tokens, text: &str) -> Option<String> {
                 (regular(12.0), trimmed, false)
             };
             let body = body.replace("**", "").replace('`', "");
+            let role = if font.family == semibold(12.5).family { craft_ui::style::TypeRole::BodyStrong } else { craft_ui::style::TypeRole::Body };
             if bullet {
                 ui.horizontal_top(|ui| {
-                    ui.label(RichText::new("•").font(font.clone()).color(t.text_secondary));
-                    ui.add(egui::Label::new(RichText::new(body).font(font).color(t.text)).wrap().selectable(true));
+                    ui.caption(RichText::new("•").font(font.clone()).color(t.text_secondary));
+                    craft_ui::text::SelectableText::new(tr("Message"), &body).role(role).multiline().show(ui);
                 });
             } else {
-                ui.add(egui::Label::new(RichText::new(body).font(font).color(t.text)).wrap().selectable(true));
+                craft_ui::text::SelectableText::new(tr("Message"), &body).role(role).multiline().show(ui);
             }
         }
         // A block still streaming (no closing fence yet).
@@ -2533,7 +2543,7 @@ fn code_block(ui: &mut Ui, t: &Tokens, lang: &str, code: &str, n: usize) -> Opti
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let label = if lang.is_empty() { tr("Code").to_string() } else { lang.to_string() };
-                ui.label(RichText::new(label).font(regular(9.5)).color(t.text_tertiary));
+                ui.caption(RichText::new(label).font(regular(9.5)).color(t.text_tertiary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if quiet_button(ui, t, tr("Copy"), tr("Copy this code")) {
                         copy = Some(code.to_string());
@@ -2541,7 +2551,7 @@ fn code_block(ui: &mut Ui, t: &Tokens, lang: &str, code: &str, n: usize) -> Opti
                 });
             });
             egui::ScrollArea::both().id_salt(("agent-code", n, code.len())).max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(code).font(egui::FontId::monospace(10.5)).color(t.text)).extend().selectable(true));
+                craft_ui::text::SelectableText::new(tr("Code"), code).mono().show(ui);
             });
         },
     );
@@ -2611,12 +2621,12 @@ fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) -> Option<
                 };
                 ui.horizontal_top(|ui| {
                     ui.add_space(8.0);
-                    ui.label(RichText::new(m).font(semibold(10.0)).color(c));
+                    ui.caption(RichText::new(m).font(semibold(10.0)).color(c));
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(title.as_str()).font(egui::FontId::monospace(10.0)).color(t.text));
+                        ui.caption(RichText::new(title.as_str()).font(egui::FontId::monospace(10.0)).color(t.text));
                         if !summary.is_empty() {
                             let shown: String = summary.chars().take(160).collect();
-                            ui.add(egui::Label::new(RichText::new(shown).font(regular(10.0)).color(t.text_tertiary)).wrap());
+                            ui.add(crate::controls::Caption::new(RichText::new(shown).font(regular(10.0)).color(t.text_tertiary)).wrap());
                         }
                         if !layers.is_empty()
                             && quiet_button(ui, t, &layer_count(layers.len()), tr("Select the layers this step changed and zoom to them"))
@@ -2655,7 +2665,7 @@ fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo:
                 } else {
                     trf("Changed {count} layers", &[("count", &layers.len())])
                 };
-                let resp = ui.label(RichText::new(&what).font(regular(10.5)).color(t.text_secondary));
+                let resp = ui.caption(RichText::new(&what).font(regular(10.5)).color(t.text_secondary));
                 a11y::label(&resp, &what);
                 if !undone && !layers.is_empty() && quiet_button(ui, t, tr("Show"), tr("Select the changed layers and zoom to them")) {
                     picked = Some(Action::ShowLayers(layers.to_vec()));
@@ -2674,7 +2684,7 @@ fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo:
                     };
                     let resp = ui.add_enabled(
                         can_undo,
-                        egui::Button::new(RichText::new(tr("Undo")).font(regular(10.0)).color(t.text_tertiary)).small().frame(false),
+                        crate::controls::Action::new(RichText::new(tr("Undo")).font(regular(10.0)).color(t.text_tertiary)).small().frame(false),
                     );
                     a11y::named_button(&resp, tr("Undo"));
                     if resp.on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
@@ -2694,7 +2704,7 @@ const OFFER_ROWS: usize = 8;
 /// One row of an offer, wrapped onto more lines rather than cut, so a long name never hides its
 /// format.
 fn offered_row(ui: &mut Ui, t: &Tokens, line: &str) {
-    let resp = ui.add(egui::Label::new(RichText::new(line).font(regular(10.5)).color(t.text_secondary)).wrap());
+    let resp = ui.add(crate::controls::Caption::new(RichText::new(line).font(regular(10.5)).color(t.text_secondary)).wrap());
     a11y::label(&resp, line);
 }
 
@@ -2718,7 +2728,7 @@ fn exports_card(ui: &mut Ui, t: &Tokens, rows: &[String], n: usize) -> bool {
     let title = if rows.is_empty() { tr("Nothing to export") } else { tr("Ready to export") };
     let mut clicked = false;
     card(ui, t, title, false, |ui| {
-        let resp = ui.label(RichText::new(title).font(semibold(11.0)).color(t.text));
+        let resp = ui.caption(RichText::new(title).font(semibold(11.0)).color(t.text));
         a11y::label(&resp, title);
         ui.add_space(2.0);
         for line in rows.iter().take(OFFER_ROWS) {
@@ -2740,7 +2750,7 @@ fn exports_card(ui: &mut Ui, t: &Tokens, rows: &[String], n: usize) -> bool {
         ui.add_space(6.0);
         clicked = primary_button(ui, t, tr("Export"));
         let notice = tr("Nothing is written until you export.");
-        let resp = ui.label(RichText::new(notice).font(regular(10.0)).color(t.text_secondary));
+        let resp = ui.caption(RichText::new(notice).font(regular(10.0)).color(t.text_secondary));
         a11y::label(&resp, notice);
     });
     clicked
@@ -2795,7 +2805,7 @@ pub(crate) fn changed_layers(before: &figcraft_doc::Document, after: &figcraft_d
 fn note(ui: &mut Ui, t: &Tokens, text: &str) {
     inset(ui, |ui| {
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new(text).font(regular(10.5)).color(t.text_tertiary));
+            ui.caption(RichText::new(text).font(regular(10.5)).color(t.text_tertiary));
         });
     });
     ui.add_space(8.0);
@@ -2813,14 +2823,14 @@ fn error_card(ui: &mut Ui, t: &Tokens, text: &str, can_retry: bool) -> Option<bo
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(tr("Something went wrong")).font(semibold(11.0)).color(t.danger));
-                ui.add(egui::Label::new(RichText::new(text).font(regular(10.5)).color(t.text)).wrap().selectable(true));
+                ui.caption(RichText::new(tr("Something went wrong")).font(semibold(11.0)).color(t.danger));
+                craft_ui::text::SelectableText::new(tr("Something went wrong"), text).role(craft_ui::style::TypeRole::Caption).multiline().show(ui);
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if can_retry && ui.small_button(tr("Try again")).clicked() {
+                    if can_retry && ui.compact_action(tr("Try again")).clicked() {
                         picked = Some(true);
                     }
-                    if ui.small_button(tr("Check the connection")).clicked() {
+                    if ui.compact_action(tr("Check the connection")).clicked() {
                         picked = Some(false);
                     }
                 });
@@ -2844,7 +2854,7 @@ fn icon_response(ui: &mut Ui, icon: icons::Icon, name: &str) -> egui::Response {
 
 /// A small text button in the secondary colour (Copy, Edit).
 fn quiet_button(ui: &mut Ui, t: &Tokens, label: &str, hint: &str) -> bool {
-    let resp = ui.add(egui::Button::new(RichText::new(label).font(regular(10.0)).color(t.text_tertiary)).small().frame(false));
+    let resp = ui.add(crate::controls::Action::new(RichText::new(label).font(regular(10.0)).color(t.text_tertiary)).small().frame(false));
     a11y::named_button(&resp, label);
     resp.on_hover_text(hint).clicked()
 }
@@ -2958,17 +2968,17 @@ fn approval_ui(ui: &mut Ui, t: &Tokens, index: usize, approval: &Approval, actio
             |ui| {
                 ui.set_width(ui.available_width());
                 let title = trf("The agent wants to: {reason}", &[("reason", &tr(&approval.reason))]);
-                let resp = ui.add(egui::Label::new(RichText::new(&title).font(semibold(11.0)).color(t.text)).wrap());
+                let resp = ui.add(crate::controls::Caption::new(RichText::new(&title).font(semibold(11.0)).color(t.text)).wrap());
                 a11y::status(&resp, &title, &approval.name);
                 let detail = approval_detail(&approval.args);
                 let detail = if detail.is_empty() { approval.name.clone() } else { detail };
-                ui.label(RichText::new(detail).font(egui::FontId::monospace(10.0)).color(t.text_secondary));
+                ui.caption(RichText::new(detail).font(egui::FontId::monospace(10.0)).color(t.text_secondary));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if primary_button(ui, t, tr("Allow")) {
                         *action = Some(Action::Allow(index));
                     }
-                    if ui.button(RichText::new(tr("Deny")).font(regular(10.5))).clicked() {
+                    if ui.action(RichText::new(tr("Deny")).font(regular(10.5))).clicked() {
                         *action = Some(Action::Deny(index));
                     }
                 });
@@ -3928,7 +3938,8 @@ pub(crate) fn tone_dial(ui: &mut Ui, t: &Tokens, tone: &mut [f64; 2], ready: boo
     for (i, (start, end, name, key)) in axes.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let lead = ui.add_sized(vec2(side, 20.0), egui::Label::new(RichText::new(*start).font(font.clone()).color(t.text_secondary)));
+            let lead =
+                ui.add_sized(vec2(side, 20.0), crate::controls::Caption::new(RichText::new(*start).font(font.clone()).color(t.text_secondary)));
             a11y::label(&lead, start);
             let w = (ui.available_width() - side - 4.0).max(40.0);
             let id = ui.scope_id().with(*key);
@@ -3942,14 +3953,14 @@ pub(crate) fn tone_dial(ui: &mut Ui, t: &Tokens, tone: &mut [f64; 2], ready: boo
                     ui.memory_mut(|m| m.request_focus(id));
                 }
             }
-            let trail = ui.add_sized(vec2(side, 20.0), egui::Label::new(RichText::new(*end).font(font.clone()).color(t.text_secondary)));
+            let trail = ui.add_sized(vec2(side, 20.0), crate::controls::Caption::new(RichText::new(*end).font(font.clone()).color(t.text_secondary)));
             a11y::label(&trail, end);
         });
     }
     let label = tone_label(*tone);
     let mut picked = None;
     if ready {
-        let resp = ui.label(RichText::new(&label).font(regular(10.0)).color(t.text_secondary));
+        let resp = ui.caption(RichText::new(&label).font(regular(10.0)).color(t.text_secondary));
         a11y::announce(&resp, &label);
         let ask = tr("Rewrite in this tone");
         if ask_row(ui, t, ask) {
@@ -3957,7 +3968,7 @@ pub(crate) fn tone_dial(ui: &mut Ui, t: &Tokens, tone: &mut [f64; 2], ready: boo
         }
     } else {
         let why = trf("{tone}. Connect a model to rewrite the text in this tone.", &[("tone", &label)]);
-        let resp = ui.label(RichText::new(&why).font(regular(10.0)).color(t.text_secondary));
+        let resp = ui.caption(RichText::new(&why).font(regular(10.0)).color(t.text_secondary));
         a11y::announce(&resp, &why);
         let connect = tr("Connect a model…");
         if ask_row(ui, t, connect) {

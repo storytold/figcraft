@@ -4,6 +4,7 @@
 //! in place of the Design panel while the Comment tool is active (search, filter, sort, keyboard
 //! navigation) and pins on a presented frame. Every change goes through a `comment.*` command.
 
+use crate::controls::EditorUi as _;
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
 use egui::{Align2, Color32, CornerRadius, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use figcraft_doc::{Comment, Message, NodeId, mention_ranges};
@@ -781,7 +782,7 @@ fn hover_button(ui: &mut Ui, id: Id, icon: Icon, show: bool, tip: &str) -> egui:
 
 /// A message's author, with a small "Agent" label when an AI agent wrote it.
 fn author_name(ui: &mut Ui, t: &Tokens, m: &Message) {
-    ui.label(egui::RichText::new(&m.author).font(semibold(12.0)).color(t.text));
+    ui.caption(egui::RichText::new(&m.author).font(semibold(12.0)).color(t.text));
     if !m.agent {
         return;
     }
@@ -823,7 +824,7 @@ fn message(
             ui.add_space(4.0);
             author_name(ui, &t, m);
             let when = if m.edited > 0 { trf("{when} · edited", &[("when", &ago(m.created))]) } else { ago(m.created) };
-            ui.label(egui::RichText::new(when).font(regular(11.0)).color(t.text_tertiary));
+            ui.caption(egui::RichText::new(when).font(regular(11.0)).color(t.text_tertiary));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if m.author == cx.me {
                     let menu = Id::unique(("comment_msg_more_menu", id, i));
@@ -883,7 +884,7 @@ fn message(
                             p["text"] = json!(text.trim());
                             *act = Some(Act::Run("comment.edit", p));
                         }
-                        ui.label(egui::RichText::new(tr("Enter to save · Esc to cancel")).font(regular(10.5)).color(t.text_tertiary));
+                        ui.caption(egui::RichText::new(tr("Enter to save · Esc to cancel")).font(regular(10.5)).color(t.text_tertiary));
                     });
                 });
             }
@@ -892,7 +893,7 @@ fn message(
                     ui.add_space(indent);
                     let mut names: Vec<&str> = cx.people.iter().map(String::as_str).collect();
                     names.push(cx.me);
-                    ui.add(egui::Label::new(rich_text(&m.text, &names, t.text, t.accent_text, ui.available_width())).wrap());
+                    ui.add(crate::controls::Caption::new(rich_text(&m.text, &names, t.text, t.accent_text, ui.available_width())).wrap());
                 });
             }
         }
@@ -1145,9 +1146,7 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
                         }
                         let handle = ui.available_rect_before_wrap();
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(tr("Comment")).font(semibold(12.0)).color(t.text)).truncate().selectable(false),
-                            );
+                            ui.add(crate::controls::Caption::new(egui::RichText::new(tr("Comment")).font(semibold(12.0)).color(t.text)).truncate());
                         });
                         ui.interact(handle, Id::unique(("comment_thread_move", id)), egui::Sense::drag())
                     })
@@ -1379,7 +1378,7 @@ fn threads(app: &mut FigApp, ui: &mut Ui, frames: Option<&[NodeId]>) -> Option<u
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.add_space(16.0);
-        ui.label(egui::RichText::new(tr("Comments")).font(semibold(12.0)).color(t.text));
+        ui.caption(egui::RichText::new(tr("Comments")).font(semibold(12.0)).color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(8.0);
             let menu = icons::button(ui, Icon::Adjust, 24.0, app.ui.comments.filter != Filter::Open, tr("Filter and sort"));
@@ -1395,14 +1394,14 @@ fn threads(app: &mut FigApp, ui: &mut Ui, frames: Option<&[NodeId]>) -> Option<u
                         ui.close();
                     }
                 }
-                ui.separator();
+                ui.rule();
                 for s in Sort::ALL {
                     if crate::right::menu_check(ui, app.ui.comments.sort == s, tr(s.label()), "") {
                         app.ui.comments.sort = s;
                         ui.close();
                     }
                 }
-                ui.separator();
+                ui.rule();
                 if crate::right::menu_item(ui, tr("Mark all as read"), "") {
                     app.run("comment.markRead", json!({}));
                     ui.close();
@@ -1423,10 +1422,9 @@ fn threads(app: &mut FigApp, ui: &mut Ui, frames: Option<&[NodeId]>) -> Option<u
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add_space(16.0);
-            ui.label(egui::RichText::new(tr(app.ui.comments.filter.label())).font(regular(11.0)).color(t.text_secondary));
+            ui.caption(egui::RichText::new(tr(app.ui.comments.filter.label())).font(regular(11.0)).color(t.text_secondary));
             ui.add_space(4.0);
-            if ui.add(egui::Label::new(egui::RichText::new(tr("Show open")).font(regular(11.0)).color(t.accent_text)).sense(Sense::click())).clicked()
-            {
+            if ui.caption_with_sense(egui::RichText::new(tr("Show open")).font(regular(11.0)).color(t.accent_text), Sense::click()).clicked() {
                 app.ui.comments.filter = Filter::Open;
             }
         });
@@ -1454,9 +1452,9 @@ fn threads(app: &mut FigApp, ui: &mut Ui, frames: Option<&[NodeId]>) -> Option<u
         };
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
-            ui.label(egui::RichText::new(title).font(semibold(12.0)).color(t.text_secondary));
+            ui.caption(egui::RichText::new(title).font(semibold(12.0)).color(t.text_secondary));
             ui.add_space(4.0);
-            ui.label(egui::RichText::new(sub).font(regular(11.0)).color(t.text_tertiary));
+            ui.caption(egui::RichText::new(sub).font(regular(11.0)).color(t.text_tertiary));
         });
         return None;
     }
@@ -1471,7 +1469,7 @@ fn threads(app: &mut FigApp, ui: &mut Ui, frames: Option<&[NodeId]>) -> Option<u
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
                 let name = doc.node(c.page).map(|n| n.name.clone()).unwrap_or_default();
-                ui.label(egui::RichText::new(name).font(semibold(11.0)).color(t.text_secondary));
+                ui.caption(egui::RichText::new(name).font(semibold(11.0)).color(t.text_secondary));
             });
             ui.add_space(2.0);
         }

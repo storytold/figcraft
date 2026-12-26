@@ -16,6 +16,7 @@
 //! when their tile first shows (a few per frame), are cached, and re-render only when their
 //! component's layers change (compared by the document's shared layer snapshots).
 
+use crate::controls::EditorUi as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -632,9 +633,9 @@ fn update_review(app: &mut FigApp, ui: &mut Ui, listing: &Listing, id: Id, relea
                 .map(|l| shown_path(&l.path))
                 .collect();
             let name = library_label(&m.name, path, &twins);
-            ui.strong(trf("{name} v{version}", &[("name", &name), ("version", &m.version)]));
+            ui.caption(egui::RichText::new(trf("{name} v{version}", &[("name", &name), ("version", &m.version)])).strong());
             if !m.description.is_empty() {
-                ui.add(egui::Label::new(m.description.as_str()).wrap());
+                ui.add(crate::controls::Caption::new(m.description.as_str()).wrap());
             }
         });
     }
@@ -1035,13 +1036,13 @@ fn preview(
     let response = egui::Modal::new(id).show(ui.ctx(), |ui| {
         let screen = ui.ctx().content_rect();
         ui.set_width((screen.width() - 32.0).clamp(0.0, 320.0));
-        ui.add(egui::Label::new(egui::RichText::new(&set.name).strong()).truncate()).on_hover_text(&set.name);
+        ui.add(crate::controls::Caption::new(egui::RichText::new(&set.name).strong()).truncate()).on_hover_text(&set.name);
         let (rect, image) = ui.allocate_exact_size(vec2(ui.available_width(), (screen.height() * 0.3).min(200.0)), Sense::hover());
         ui.painter().rect_filled(rect, CornerRadius::same(6), Tokens::get(ui.ctx()).field);
         let previous = p.variant;
         egui::ScrollArea::vertical().max_height((screen.height() * 0.3).min(180.0)).show(ui, |ui| {
             for node in set.children.iter().filter_map(|id| doc.node(*id)).filter(|n| matches!(n.kind, NodeKind::Component { .. })) {
-                let choice = ui.selectable_value(&mut p.variant, node.id, &node.name);
+                let choice = ui.choose(&mut p.variant, node.id, &node.name);
                 if opening && node.id == previous {
                     choice.request_focus();
                     choice.scroll_to_me(None);
@@ -1144,7 +1145,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
                 egui::ScrollArea::vertical().id_salt(review_id.with(releases)).show(ui, |ui| update_review(app, ui, &listing, review_id, releases));
             }
             Err(e) => {
-                ui.label(e);
+                ui.caption(e);
             }
         }
         return;

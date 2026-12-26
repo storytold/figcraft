@@ -1,4 +1,5 @@
 use super::{Context, FigApp, Tokens, i18n, json, tr, window};
+use crate::controls::EditorUi as _;
 
 /// Values collected by a menu or Actions command before dispatching it to the engine.
 #[derive(Clone, Debug, PartialEq)]
@@ -290,7 +291,7 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                         "A GIF plays at most {max} frames a second, so it can't keep every frame of this {fps} fps timeline. Export it at a lower rate; the frames in between are left out.",
                         &[("max", &max), ("fps", &*fps)],
                     );
-                    ui.label(egui::RichText::new(why).color(t.text_secondary));
+                    ui.caption(egui::RichText::new(why).color(t.text_secondary));
                     gif_rates(*fps).into_iter().map(Some).collect()
                 } else {
                     vec![None]

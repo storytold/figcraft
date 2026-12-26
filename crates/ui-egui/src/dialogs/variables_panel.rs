@@ -9,6 +9,7 @@
 //! Everything goes through `variable.*` / `library.*` commands, so it's undoable and the same over
 //! MCP.
 
+use crate::controls::EditorUi as _;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
@@ -1449,7 +1450,7 @@ fn sort_menu(ui: &mut Ui, coll: &Collection, st: &mut Editor) {
             }
         }
         let Some(sort) = st.sort.clone() else { return };
-        ui.separator();
+        ui.rule();
         let (up, down) = if sort.mode.is_none() { (tr("A to Z"), tr("Z to A")) } else { (tr("Ascending"), tr("Descending")) };
         for (descending, label) in [(false, up), (true, down)] {
             if crate::right::menu_check(ui, sort.descending == descending, label, "") {
@@ -1600,7 +1601,7 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
         _ => None,
     };
     if let Some(text) = text {
-        bar.add(egui::Label::new(egui::RichText::new(text).font(regular(11.0)).color(t.text_secondary)).truncate());
+        bar.add(crate::controls::Caption::new(egui::RichText::new(text).font(regular(11.0)).color(t.text_secondary)).truncate());
     }
     let q = st.query.trim().to_lowercase();
     let in_group = |v: &Variable| st.group.as_ref().is_none_or(|g| v.name.starts_with(&format!("{g}/")));
@@ -2335,7 +2336,7 @@ fn details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Editor) {
             ui.add_space(6.0);
             widgets::label(ui, tr("Description"), t.text_secondary);
             if inherited {
-                ui.label(if v.description.is_empty() { tr("No description") } else { &v.description });
+                ui.caption(if v.description.is_empty() { tr("No description") } else { &v.description });
                 widgets::label(ui, tr("Edit the description and scope in the parent collection."), t.text_secondary);
             } else if let Some(d) = widgets::text_field(ui, Id::unique(("var_detail_desc", &v.id)), &v.description, 260.0, tr("What it's for")) {
                 app.run("variable.update", json!({"variable": v.id, "description": d}));
@@ -2553,7 +2554,7 @@ fn calc_editor(app: &mut FigApp, ctx: &Context, st: &mut Editor) {
                 }
                 ui.add_space(8.0);
                 let title = format!("{} · {mode_name}", v.name);
-                ui.add(egui::Label::new(egui::RichText::new(title).font(regular(11.0)).color(t.text)).truncate());
+                ui.add(crate::controls::Caption::new(egui::RichText::new(title).font(regular(11.0)).color(t.text)).truncate());
             });
             ui.add_space(8.0);
             let alpha = matches!(val, VariableValue::ColorAlpha { .. });

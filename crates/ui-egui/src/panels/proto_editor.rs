@@ -4,6 +4,7 @@
 //! set variable values given as expressions. Every edit runs a `proto.action.*` or
 //! `proto.conditional.*` command (one undo step each).
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, CornerRadius, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_doc::proto::{Action, ConditionalBlock, Expr, ExprOp};
 use figcraft_doc::{Document, NodeId, VariableType, VariableValue, Variables};
@@ -132,7 +133,7 @@ fn action_menu(ui: &mut Ui) -> Option<&'static str> {
     let mut picked = None;
     for (i, l) in ACTIONS.iter().enumerate() {
         if GROUPS.contains(&i) {
-            ui.separator();
+            ui.rule();
         }
         if menu_item(ui, tr(l), "") {
             picked = Some(*l);
@@ -321,7 +322,7 @@ fn action_item(app: &mut FigApp, ui: &mut Ui, item: ActionItem<'_, '_>) -> (Rect
                 }
                 if removable {
                     if count > 1 {
-                        ui.separator();
+                        ui.rule();
                     }
                     if menu_item(ui, tr("Remove"), "") {
                         if run_at(app, &slot, "proto.action.remove", json!({})).is_some() {

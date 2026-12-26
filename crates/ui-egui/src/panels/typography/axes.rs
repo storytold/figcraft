@@ -3,6 +3,7 @@ use super::{
     FIELD_H, FieldEdit, FigApp, Id, Lead, MIXED, NodeId, Sense, TextStyle, Tokens, Ui, Value, commit_text, json, pos2, regular, text_style_params,
     tr, trf, trim_num, uniform, vec2, widgets,
 };
+use crate::controls::EditorUi as _;
 
 /// Type settings ▸ Variable: the font's named instances, then a slider and a field per visible
 /// axis (values the style name implies show until changed; "Mixed" when the shown styles differ).
@@ -95,7 +96,7 @@ pub(super) fn variable_axes(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], style
     }
     if styles.iter().any(|s| !s.variations.is_empty()) {
         ui.add_space(8.0);
-        let r = ui.add(egui::Label::new(egui::RichText::new(tr("Reset to style")).font(regular(11.0)).color(t.accent_text)).sense(Sense::click()));
+        let r = ui.caption_with_sense(egui::RichText::new(tr("Reset to style")).font(regular(11.0)).color(t.accent_text), Sense::click());
         if r.on_hover_text(tr("Back to the values the font style implies")).clicked() {
             app.run("text.setVariations", json!({"ids": ids, "variations": {}, "replace": true}));
         }

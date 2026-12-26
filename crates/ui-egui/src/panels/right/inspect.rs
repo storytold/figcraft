@@ -1,3 +1,4 @@
+use crate::controls::EditorUi as _;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -425,7 +426,7 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::symmetric(PAD as i8, 6))
                         .show(ui, |ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(message.as_ref()).font(regular(11.0)).color(t.text)).wrap().selectable(false))
+                            ui.add(crate::controls::Caption::new(egui::RichText::new(message.as_ref()).font(regular(11.0)).color(t.text)).wrap())
                         })
                         .inner
                 })
@@ -443,16 +444,16 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
         .inner_margin(egui::Margin::same(10))
         .outer_margin(egui::Margin::symmetric(16, 0))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(preview.as_ref()).monospace().color(t.text));
+            ui.caption(egui::RichText::new(preview.as_ref()).monospace().color(t.text));
         });
     ui.add_space(8.0);
     let mut copy_clicked = copy;
     let mut export_clicked = false;
     row(ui, 32.0, |ui| {
-        copy_clicked |= ui.button(trf("Copy {value}", &[("value", &label)])).clicked();
+        copy_clicked |= ui.action(trf("Copy {value}", &[("value", &label)])).clicked();
         // Uno code refers to PNG assets: the folder export writes them beside it.
         if exportable {
-            export_clicked = ui.button(tr("Export to folder…")).clicked();
+            export_clicked = ui.action(tr("Export to folder…")).clicked();
         }
     });
     if copy_clicked {

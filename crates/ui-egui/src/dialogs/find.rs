@@ -1,4 +1,5 @@
 use super::{Align2, Context, FigApp, NodeId, RichText, Tokens, Value, json, regular, tr, tr_noop, trn, vec2};
+use crate::controls::EditorUi as _;
 
 /// Find and replace's layer types: the `edit.findReplace` `type` and its label.
 const FIND_TYPES: [(&str, &str); 10] = [
@@ -213,14 +214,14 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
                 });
             });
             ui.horizontal(|ui| {
-                find |= ui.button(tr("Find")).clicked();
-                replace_all = ui.button(tr("Replace all")).clicked();
+                find |= ui.action(tr("Find")).clicked();
+                replace_all = ui.action(tr("Replace all")).clicked();
             });
             if n == 0 {
                 return;
             }
             ui.add_space(6.0);
-            ui.label(RichText::new(trn("{n} matches", n, &[])).color(t.text_secondary));
+            ui.caption(RichText::new(trn("{n} matches", n, &[])).color(t.text_secondary));
             egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                 for (k, r) in f.results.iter().enumerate() {
                     // First line: the box that picks a text result for Replace (a name match has
@@ -241,7 +242,7 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
                     // Second line: the matched text, which steps to the result.
                     let full = r.describe();
                     let shown = shown_excerpt(ui, &r.text, r.at, ui.available_width() - 12.0);
-                    let row = ui.selectable_label(f.current == Some(k), RichText::new(shown).font(regular(11.0))).on_hover_text(&full);
+                    let row = ui.choice(f.current == Some(k), RichText::new(shown).font(regular(11.0))).on_hover_text(&full);
                     crate::a11y::list_item(&row, &full, f.current == Some(k));
                     if row.clicked() {
                         go = Some(k);

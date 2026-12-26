@@ -1,6 +1,7 @@
 //! Dialogs: About, Preferences, keyboard shortcuts, find & replace, rename layers, variables,
 //! export.
 
+use crate::controls::EditorUi as _;
 use std::path::Path;
 
 use egui::{Align2, Context, CornerRadius, RichText, Sense, Stroke, vec2};
@@ -185,25 +186,25 @@ fn about_body(ui: &mut egui::Ui, t: &Tokens) {
             let (wordmark, _) = ui.allocate_exact_size(vec2(130.0, 23.0), Sense::hover());
             crate::theme::paint_wordmark(ui.painter(), egui::pos2(wordmark.min.x, wordmark.center().y), 18.0, t);
             let version = crate::channel::version();
-            ui.label(RichText::new(trf("Version {version}", &[("version", &version)])).color(t.text_secondary));
+            ui.caption(RichText::new(trf("Version {version}", &[("version", &version)])).color(t.text_secondary));
             // Which channel this is, and where to report a problem with it: a Nightly is not the
             // stable app, and its reports need the commit it was built from.
             if crate::channel::is_nightly() {
                 let build = crate::channel::describe();
-                ui.label(RichText::new(build).color(t.text_secondary).font(regular(11.0)));
-                ui.hyperlink_to("Report a problem", "https://github.com/storytold/figcraft/issues/new/choose");
+                ui.caption(RichText::new(build).color(t.text_secondary).font(regular(11.0)));
+                ui.web_link("Report a problem", "https://github.com/storytold/figcraft/issues/new/choose");
             }
         });
     });
     ui.add_space(12.0);
-    ui.label(tr(
+    ui.caption(tr(
         "Interface design and prototyping. A free, open-source, clean-room design tool written from scratch in Rust, part of the ArtCraft Crafting Apps.",
     ));
     ui.add_space(8.0);
-    ui.hyperlink_to("getartcraft.com/apps/figcraft", "https://getartcraft.com/apps/figcraft");
-    ui.hyperlink_to(tr("Join us on Discord"), "https://discord.gg/artcraft");
+    ui.web_link("getartcraft.com/apps/figcraft", "https://getartcraft.com/apps/figcraft");
+    ui.web_link(tr("Join us on Discord"), "https://discord.gg/artcraft");
     ui.add_space(8.0);
-    ui.label(
+    ui.caption(
         RichText::new(tr("Dual-licensed MIT OR Apache-2.0. Made by the ArtCraft team and community.")).color(t.text_secondary).font(regular(11.0)),
     );
 }
@@ -351,11 +352,11 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.label(tr("Nudge amount"));
+        ui.caption(tr("Nudge amount"));
         let mut small = prefs.nudge_small;
         let mut big = prefs.nudge_big;
-        let a = ui.add(egui::DragValue::new(&mut small).range(0.1..=100.0));
-        let b = ui.add(egui::DragValue::new(&mut big).range(1.0..=1000.0));
+        let a = crate::controls::number(ui, tr("Nudge amount"), &mut small, 0.1..=100.0, 1.0);
+        let b = crate::controls::number(ui, tr("Nudge amount"), &mut big, 1.0..=1000.0, 1.0);
         if a.changed() || b.changed() {
             app.run("pref.nudge", json!({"small": small, "big": big}));
         }
@@ -365,9 +366,9 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
 
     pref_heading(ui, t, tr("Appearance"), false);
     ui.horizontal(|ui| {
-        ui.label(tr("Theme"));
+        ui.caption(tr("Theme"));
         for (l, c) in [(tr_noop("Light"), "view.themeLight"), (tr_noop("Dark"), "view.themeDark"), (tr_noop("System"), "view.themeSystem")] {
-            if ui.selectable_label(app.session.prefs.theme.eq_ignore_ascii_case(l), tr(l)).clicked() {
+            if ui.choice(app.session.prefs.theme.eq_ignore_ascii_case(l), tr(l)).clicked() {
                 app.run(c, json!({}));
             }
         }
@@ -399,7 +400,7 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
 
     pref_heading(ui, t, tr("Collaboration"), false);
     ui.horizontal(|ui| {
-        ui.label(tr("Your name"));
+        ui.caption(tr("Your name"));
         crate::live::name_field(app, ui, egui::Id::unique("pref_user_name"), 160.0);
     });
     ui.add_space(4.0);
@@ -413,7 +414,7 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        ui.label(tr("Server for online sharing"));
+        ui.caption(tr("Server for online sharing"));
         // Where Share ▸ Online keeps files and join codes are asked; no key here
         // (preferences are saved as text).
         let name = tr("Server for online sharing");
@@ -477,7 +478,7 @@ fn pref_heading(ui: &mut egui::Ui, t: &Tokens, title: &str, first: bool) {
         crate::widgets::separator(ui);
         ui.add_space(4.0);
     }
-    let resp = ui.label(RichText::new(title).font(semibold(12.0)).color(t.text));
+    let resp = ui.caption(RichText::new(title).font(semibold(12.0)).color(t.text));
     crate::a11y::heading(&resp, title);
     ui.add_space(4.0);
 }
@@ -486,7 +487,7 @@ fn pref_heading(ui: &mut egui::Ui, t: &Tokens, title: &str, first: bool) {
 /// the web). A draft translation says so under it.
 fn language(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
     ui.horizontal(|ui| {
-        ui.label(tr("Language"));
+        ui.caption(tr("Language"));
         let langs = || {
             [("system", tr("System"))].into_iter().chain(i18n::languages().iter().filter(|l| crate::cjk::can_show(l.code)).map(|l| (l.code, l.name)))
         };
@@ -564,7 +565,7 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
         // The collaboration servers agents may join and publish to, as `--automation-allow-server`
         // gives them to `figcraft-cli mcp`; none unless the person adds them.
         ui.add_space(8.0);
-        ui.label(tr("Servers agents can reach"));
+        ui.caption(tr("Servers agents can reach"));
         next_servers = crate::widgets::multiline_field(
             ui,
             egui::Id::unique("agent_servers"),
@@ -606,7 +607,7 @@ fn accent_color(app: &mut FigApp, ui: &mut egui::Ui) {
     let saved = &app.session.prefs.accent;
     let current = if saved.is_empty() { figcraft_engine::DEFAULT_ACCENT.to_string() } else { saved.clone() };
     let mut pick = None;
-    ui.label(tr("Accent color"));
+    ui.caption(tr("Accent color"));
     // The presets wrap onto more lines where their names (in a longer language, at a larger
     // interface size) don't fit the dialog's width; each keeps its dot beside its name.
     ui.horizontal_wrapped(|ui| {
@@ -620,7 +621,7 @@ fn accent_color(app: &mut FigApp, ui: &mut egui::Ui) {
             ui.horizontal(|ui| {
                 let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                 ui.painter().circle_filled(dot.center(), 5.0, crate::theme::accent_color(hex));
-                if ui.selectable_label(current == hex, label).clicked() {
+                if ui.choice(current == hex, label).clicked() {
                     pick = Some(name.to_string());
                 }
             });
@@ -631,7 +632,7 @@ fn accent_color(app: &mut FigApp, ui: &mut egui::Ui) {
             pick = Some(hex);
         }
         let name = tr("Accent color (hex)");
-        ui.label(name);
+        ui.caption(name);
         let typed = crate::widgets::text_field_named(ui, egui::Id::unique("pref_accent_color"), &current, 72.0, name);
         // A preset clicked while the field had focus ends the edit in the same frame: the click wins.
         if pick.is_none() {
@@ -645,9 +646,9 @@ fn accent_color(app: &mut FigApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let label = tr("Share and tool color");
     ui.horizontal_wrapped(|ui| {
-        ui.label(label);
+        ui.caption(label);
         let picked = theme_color_picker(ui, label, t.tool_foreground);
-        let automatic = ui.selectable_label(app.session.prefs.tool_foreground.is_empty(), tr("Automatic"));
+        let automatic = ui.choice(app.session.prefs.tool_foreground.is_empty(), tr("Automatic"));
         if let Some(color) = picked.or_else(|| automatic.clicked().then(|| "auto".to_owned())) {
             app.run("pref.toolForeground", json!({"color": color}));
             ui.ctx().request_repaint();
@@ -671,14 +672,14 @@ fn theme_color_picker(ui: &mut egui::Ui, label: &str, color: egui::Color32) -> O
 fn interface_size(app: &mut FigApp, ui: &mut egui::Ui, chosen: f64) {
     let t = Tokens::get(ui.ctx());
     if cfg!(target_arch = "wasm32") {
-        ui.label(tr("Interface size"));
+        ui.caption(tr("Interface size"));
         crate::widgets::label(ui, tr("Use your browser's zoom to change the interface size."), t.text_secondary);
         return;
     }
     let percent = |size: f64| trf("{percent}%", &[("percent", &crate::ui_scale::percent(size as f32))]);
     let shown = percent(chosen);
     ui.horizontal(|ui| {
-        ui.label(tr("Interface size"));
+        ui.caption(tr("Interface size"));
         let resp = crate::widgets::dropdown(ui, &shown, 120.0, None);
         crate::a11y::combo(&resp, tr("Interface size"), &shown, crate::a11y::menu_open(&resp));
         crate::right::menu_popup(&resp).show(|ui| {

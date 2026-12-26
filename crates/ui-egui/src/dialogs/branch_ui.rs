@@ -3,6 +3,7 @@
 //! Dev Mode's compare pieces, the conflicts with a branch / main choice each, what changed on each
 //! side, and Update from main / Merge. The Branches list is in the version history panel.
 
+use crate::controls::EditorUi as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -80,10 +81,10 @@ pub fn banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
     let (file, name, active) = (m.doc.name.clone(), b.name.clone(), b.state == BranchState::Active);
     let t = Tokens::get(ctx);
     let review = widgets::canvas_banner(ctx, Id::unique("branch_banner"), canvas, |ui| {
-        ui.label(egui::RichText::new(format!("“{name}”")).font(semibold(11.0)).color(t.text));
+        ui.caption(egui::RichText::new(format!("“{name}”")).font(semibold(11.0)).color(t.text));
         let state =
             if active { trf("Branch of {file}", &[("file", &file)]) } else { trf("Branch of {file} · merged or archived", &[("file", &file)]) };
-        ui.label(egui::RichText::new(state).font(regular(11.0)).color(t.text_secondary));
+        ui.caption(egui::RichText::new(state).font(regular(11.0)).color(t.text_secondary));
         ui.add_space(4.0);
         widgets::button(ui, tr("Review and merge"), true, active).clicked()
     });

@@ -2,6 +2,7 @@
 //! in a dialog window after the file opens, so the notes don't vanish with a toast. An export that
 //! left something out (`.fig`, `.jam`, a page file) is reported in the same window.
 
+use crate::controls::EditorUi as _;
 use egui::RichText;
 use serde_json::{Value, json};
 
@@ -186,8 +187,8 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let title = if report.exported { tr("Export report") } else { tr("Import report") };
     crate::dialogs::window(title, ctx).open(&mut open).show(ctx, |ui| {
         ui.set_width(420.0);
-        ui.label(RichText::new(&report.name).strong());
-        ui.label(if report.exported {
+        ui.caption(RichText::new(&report.name).strong());
+        ui.caption(if report.exported {
             tr("Exported as a copy; this document is unchanged")
         } else if report.appended {
             tr("Pages added to the document")
@@ -201,13 +202,13 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             .filter_map(|(label, count)| count.map(|n| format!("{label}: {n}")))
             .collect();
         if !counts.is_empty() {
-            ui.label(counts.join(" · "));
+            ui.caption(counts.join(" · "));
         }
         ui.add_space(8.0);
         if report.notes.is_empty() {
-            ui.label(tr("No compatibility warnings reported"));
+            ui.caption(tr("No compatibility warnings reported"));
         } else {
-            ui.label(RichText::new(tr("Compatibility notes")).strong());
+            ui.caption(RichText::new(tr("Compatibility notes")).strong());
             let intro = if report.exported {
                 tr("The exported file can't hold everything in this document yet. The notes list what was left out or changed in it; this document is unchanged.")
             } else {
@@ -215,7 +216,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                     "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged.",
                 )
             };
-            ui.label(
+            ui.caption(
                 RichText::new(intro)
                 .color(t.text_secondary)
                 .font(regular(11.0)),
@@ -223,14 +224,14 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             ui.add_space(4.0);
             egui::ScrollArea::vertical().id_salt("import_report_notes").max_height(260.0).show(ui, |ui| {
                 for note in &report.shown {
-                    ui.label(note);
+                    ui.caption(note);
                     ui.add_space(4.0);
                 }
             });
         }
         let omitted = report.note_count.saturating_sub(report.notes.len());
         if omitted > 0 {
-            ui.label(trn("{n} more notes omitted from this report", omitted, &[]));
+            ui.caption(trn("{n} more notes omitted from this report", omitted, &[]));
         }
         ui.add_space(12.0);
         close_clicked = crate::widgets::button(ui, tr("Close"), true, true).clicked();
@@ -277,14 +278,14 @@ pub(crate) fn show_retry(app: &mut FigApp, ctx: &egui::Context) {
     let previous_focus = ctx.memory(|m| m.focused());
     let response = egui::Modal::new(egui::Id::unique("fig_import_retry")).show(ctx, |ui| {
         ui.set_width((ui.ctx().content_rect().width() - 32.0).clamp(0.0, 420.0));
-        ui.heading(tr("Retry with higher import limits?"));
-        ui.label(&retry.pending.label);
-        ui.label(if retry.partial {
+        ui.caption(egui::RichText::new(tr("Retry with higher import limits?")).heading());
+        ui.caption(&retry.pending.label);
+        ui.caption(if retry.partial {
             tr("Some layers were left out. Retrying opens a new tab and keeps the partial copy.")
         } else {
             tr("This file reached the import limit before it could open.")
         });
-        ui.label(tr("Retrying may use significantly more memory and take longer. Save any open work first."));
+        ui.caption(tr("Retrying may use significantly more memory and take longer. Save any open work first."));
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             let keep_or_cancel = if retry.partial { tr("Keep partial import") } else { tr("Cancel") };

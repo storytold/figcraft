@@ -1,6 +1,7 @@
 //! Boards in the UI: the timer and voting pill at the top right of a board, and the vote badges on
 //! objects. Everything they change goes through `board.timer` and `board.vote`.
 
+use crate::controls::EditorUi as _;
 use std::time::Duration;
 
 use egui::{Align2, Color32, CornerRadius, Rect, RichText, Stroke, Ui, pos2, vec2};
@@ -72,7 +73,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         timer_part(app, ui, timer, now, editable, &t);
                         ui.add_space(4.0);
-                        ui.separator();
+                        ui.rule();
                         ui.add_space(4.0);
                         vote_part(app, ui, vote, editable, &t);
                         // The right panel, with its people and Share button, is hidden until asked
@@ -81,7 +82,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
                         // while the whole interface is hidden.
                         if !hidden && app.ui.right_panel_rect.is_none() {
                             ui.add_space(4.0);
-                            ui.separator();
+                            ui.rule();
                             ui.add_space(4.0);
                             people_and_share(app, ui);
                         }
@@ -166,7 +167,7 @@ fn timer_popup(app: &mut FigApp, anchor: &egui::Response) {
     crate::right::menu_popup(anchor).width(300.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
         ui.add_space(2.0);
-        ui.label(RichText::new(tr("Timer")).font(semibold(12.0)));
+        ui.caption(RichText::new(tr("Timer")).font(semibold(12.0)));
         let mut start = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -180,13 +181,13 @@ fn timer_popup(app: &mut FigApp, anchor: &egui::Response) {
             let id = egui::Id::unique("board_timer_minutes");
             let mut minutes: u32 = ui.data(|d| d.get_temp(id)).unwrap_or(5);
             widgets::label(ui, tr("Minutes"), Tokens::get(ui.ctx()).text_secondary);
-            ui.add(egui::DragValue::new(&mut minutes).range(1..=1440).speed(0.25));
+            crate::controls::number(ui, tr("Minutes"), &mut minutes, 1..=1440, 0.25);
             ui.data_mut(|d| d.insert_temp(id, minutes));
             if widgets::button(ui, tr("Start"), true, true).clicked() {
                 start = Some(minutes);
             }
         });
-        ui.separator();
+        ui.rule();
         crate::timer_music::settings(app, ui);
         if let Some(minutes) = start {
             app.run("board.timer", json!({"action": "start", "minutes": minutes}));
@@ -220,13 +221,13 @@ fn vote_part(app: &mut FigApp, ui: &mut Ui, vote: VoteView, editable: bool, t: &
             // What everyone is voting on, the whole of it on hover when it's cut.
             if !prompt.is_empty() {
                 let shown = widgets::elide_font(ui, &prompt, PROMPT_W, semibold(12.0));
-                let resp = ui.label(RichText::new(&shown).font(semibold(12.0)).color(t.text));
+                let resp = ui.caption(RichText::new(&shown).font(semibold(12.0)).color(t.text));
                 if shown != prompt {
                     resp.on_hover_text(&prompt);
                 }
                 ui.add_space(6.0);
             }
-            ui.label(RichText::new(trn("{n} votes left", left as usize, &[])).font(regular(12.0)).color(t.text)).on_hover_text(hint);
+            ui.caption(RichText::new(trn("{n} votes left", left as usize, &[])).font(regular(12.0)).color(t.text)).on_hover_text(hint);
             ui.add_space(4.0);
             if editable && widgets::button(ui, tr("End vote"), true, true).clicked() {
                 app.run("board.vote", json!({"action": "end"}));
@@ -241,7 +242,7 @@ fn vote_popup(app: &mut FigApp, anchor: &egui::Response) {
     crate::right::menu_popup(anchor).width(236.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.add_space(2.0);
-        ui.label(RichText::new(tr("Voting session")).font(semibold(12.0)));
+        ui.caption(RichText::new(tr("Voting session")).font(semibold(12.0)));
         let (votes_id, on_id) = (egui::Id::unique("board_vote_votes"), egui::Id::unique("board_vote_on"));
         let prompt_id = egui::Id::unique("board_vote_prompt");
         let mut votes: u32 = ui.data(|d| d.get_temp(votes_id)).unwrap_or(3);
@@ -259,7 +260,7 @@ fn vote_popup(app: &mut FigApp, anchor: &egui::Response) {
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.horizontal(|ui| {
             widgets::label(ui, tr("Votes per person"), Tokens::get(ui.ctx()).text_secondary);
-            ui.add(egui::DragValue::new(&mut votes).range(1..=99));
+            crate::controls::number(ui, tr("Votes per person"), &mut votes, 1..=99, 1.0);
         });
         for (i, (_, label)) in SCOPES.iter().enumerate() {
             // The selection is offered while there is one.
@@ -301,7 +302,7 @@ fn results_popup(app: &mut FigApp, anchor: &egui::Response, editable: bool) {
         // The question that vote asked, in full.
         if let Some(prompt) = sessions.get(pick).map(|s| s.vote.prompt.as_str()).filter(|p| !p.is_empty()) {
             let text = Tokens::get(ui.ctx()).text;
-            ui.add(egui::Label::new(RichText::new(prompt).font(semibold(12.0)).color(text)).wrap());
+            ui.add(crate::controls::Caption::new(RichText::new(prompt).font(semibold(12.0)).color(text)).wrap());
         }
         if sessions.get(pick).is_none_or(|s| s.rows.is_empty()) {
             widgets::label(ui, tr("No votes yet"), secondary);
@@ -321,7 +322,7 @@ fn results_popup(app: &mut FigApp, anchor: &egui::Response, editable: bool) {
 fn results_header(ui: &mut Ui, pick: usize, count: usize, secondary: Color32) -> Option<usize> {
     let mut step = None;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(tr("Results")).font(semibold(12.0)));
+        ui.caption(RichText::new(tr("Results")).font(semibold(12.0)));
         if count > 1 {
             ui.add_space(8.0);
             // Newest first: "1 of 3" is the last vote, the right arrow goes further back. Both
@@ -330,7 +331,7 @@ fn results_header(ui: &mut Ui, pick: usize, count: usize, secondary: Color32) ->
                 step = pick.checked_sub(1);
             }
             let at = trf("{n} of {total}", &[("n", &(pick + 1)), ("total", &count)]);
-            ui.label(RichText::new(at).font(regular(11.0)).color(secondary));
+            ui.caption(RichText::new(at).font(regular(11.0)).color(secondary));
             if ui.add_enabled_ui(pick + 1 < count, |ui| widgets::icon_button(ui, Icon::ChevronRight, tr("An earlier vote"))).inner {
                 step = Some(pick + 1).filter(|p| *p < count);
             }
