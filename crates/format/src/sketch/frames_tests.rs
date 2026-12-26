@@ -579,6 +579,28 @@ fn group_fills_tint_only_from_sketch_64() {
     assert_eq!(solid_of(node(&make(124), "Dot")), Some([0.0, 0.0, 0.0]));
 }
 
+/// Sketch sizes a stack that fits its content by the items that fill it too: the tallest item of a
+/// row keeps its height where it is one of those, as nothing else holds the row at that height.
+#[test]
+fn an_item_filling_a_stack_that_fits_it_keeps_its_size() {
+    use figcraft_doc::Sizing;
+    // The filling item's height, whether it is shown, the row's height → the item's sizing.
+    let cases =
+        [(36.0, true, 40.0, Sizing::Fixed), (28.0, true, 32.0, Sizing::Fill), (36.0, false, 32.0, Sizing::Fill), (36.0, true, 50.0, Sizing::Fill)];
+    for (height, shown, row_height, want) in cases {
+        for fits in [true, false] {
+            let fixed = rect("Fixed", 0.0, 4.0, 28.0, 28.0);
+            let mut fills = with(rect("Fills", 28.0, 4.0, 28.0, height), "verticalSizing", json!(2));
+            fills["isVisible"] = json!(shown);
+            let row = stack(frame_group("Row", 0.0, 0.0, 56.0, row_height, vec![fills, fixed]), 0, 0, 0, 0.0, [0.0, 4.0, 0.0, 0.0]);
+            let row = with(row, "verticalSizing", json!(i64::from(fits)));
+            let (doc, _) = open(vec![row]);
+            let want = if fits { want } else { Sizing::Fill };
+            assert_eq!(node(&doc, "Fills").child_layout.sizing_v, want, "{height} in {row_height}, shown: {shown}, fits: {fits}");
+        }
+    }
+}
+
 /// A stretching stack (`alignItems` 3) fills its items across, fixed and hugging ones too.
 #[test]
 fn stretching_stacks_fill_items_across() {
