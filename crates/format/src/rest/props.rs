@@ -740,6 +740,8 @@ pub(super) fn export_settings(v: &Value) -> Vec<ExportSetting> {
                 },
                 suffix: clip_str(text(e, "suffix").unwrap_or("")).to_string(),
                 format: text(e, "format").and_then(ExportFormat::from_ext).unwrap_or_default(),
+                // Not in the REST API; the `.sketch` import writes it.
+                trim: flag(e, "trim").unwrap_or(false),
                 ..Default::default()
             }
         })

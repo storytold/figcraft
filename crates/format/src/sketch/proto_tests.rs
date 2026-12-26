@@ -81,9 +81,14 @@ fn export_options() {
         {"_class": "exportFormat", "fileFormat": "svg", "scale": 1, "name": "", "namingScheme": 0, "absoluteSize": 0, "visibleScaleType": 0},
         {"_class": "exportFormat", "fileFormat": "png", "scale": 1, "name": "", "namingScheme": 0, "absoluteSize": 64, "visibleScaleType": 1},
     ]});
-    let (doc, _) = open(vec![artboard("A", "Board", 0.0, 0.0, 100.0, 100.0, vec![r])]);
+    let mut trimmed = r.clone();
+    (trimmed["name"], trimmed["do_objectID"]) = (json!("Trimmed"), json!("T"));
+    trimmed["exportOptions"]["shouldTrim"] = json!(true);
+    let (doc, _) = open(vec![artboard("A", "Board", 0.0, 0.0, 100.0, 100.0, vec![r, trimmed])]);
+    assert!(node(&doc, "Trimmed").exports.iter().all(|e| e.trim));
     let e = &node(&doc, "Icon").exports;
     assert_eq!(e.len(), 3);
+    assert!(e.iter().all(|e| !e.trim));
     assert_eq!(e[0].format, ExportFormat::Png);
     assert_eq!(e[0].suffix, "@2x");
     assert_eq!(e[1].format, ExportFormat::Svg);

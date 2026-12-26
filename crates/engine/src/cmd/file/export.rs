@@ -265,6 +265,7 @@ pub(in crate::cmd) fn export_setting(cmd: &str, mut e: ExportSetting, p: &Value)
     for (key, slot) in [
         ("contentsOnly", &mut e.contents_only),
         ("includeBoundingBox", &mut e.include_bounding_box),
+        ("trim", &mut e.trim),
         ("svgOutlineText", &mut e.svg_outline_text),
         ("svgIdAttribute", &mut e.svg_id_attribute),
         ("svgSimplifyStroke", &mut e.svg_simplify_stroke),
@@ -611,4 +612,24 @@ mod filename_tests {
         let files: Vec<_> = jobs_for(items, &doc).into_iter().map(|job| job.file).collect();
         assert_eq!(files, cases.map(|(_, _, expected)| expected));
     }
+}
+
+/// `pix` without the rows and columns at its edges that are fully transparent; as it is where
+/// nothing shows at all.
+pub(super) fn trimmed(pix: figcraft_render::Pixmap) -> figcraft_render::Pixmap {
+    let (w, px) = (pix.width() as usize, pix.data().as_chunks::<4>().0);
+    let shows = |p: &[u8; 4]| p[3] != 0;
+    let mut rows = px.chunks_exact(w).enumerate().filter(|(_, r)| r.iter().any(shows)).map(|(y, _)| y);
+    let Some(top) = rows.next() else { return pix };
+    let bottom = rows.next_back().unwrap_or(top);
+    let inked = || px.chunks_exact(w).skip(top).take(bottom - top + 1);
+    let left = inked().filter_map(|r| r.iter().position(shows)).min().unwrap_or(0);
+    let right = inked().filter_map(|r| r.iter().rposition(shows)).max().unwrap_or(w - 1);
+    let Some(mut out) = figcraft_render::Pixmap::new((right - left + 1) as u32, (bottom - top + 1) as u32) else { return pix };
+    for (to, from) in out.data_mut().chunks_exact_mut((right - left + 1) * 4).zip(inked()) {
+        for (to, from) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.iter().skip(left)) {
+            *to = *from;
+        }
+    }
+    out
 }

@@ -496,6 +496,7 @@ fn node_set_takes_back_the_export_settings_node_get_returns() {
         print: PrintSettings { bleed: 9.0, crop_marks: true, bleed_marks: true, cmyk: true, output_intent: true },
         contents_only: false,
         include_bounding_box: true,
+        trim: true,
         svg_outline_text: false,
         svg_id_attribute: true,
         svg_simplify_stroke: false,
@@ -509,6 +510,7 @@ fn node_set_takes_back_the_export_settings_node_get_returns() {
         ("print", expected.print != default.print),
         ("contents_only", expected.contents_only != default.contents_only),
         ("include_bounding_box", expected.include_bounding_box != default.include_bounding_box),
+        ("trim", expected.trim != default.trim),
         ("svg_outline_text", expected.svg_outline_text != default.svg_outline_text),
         ("svg_id_attribute", expected.svg_id_attribute != default.svg_id_attribute),
         ("svg_simplify_stroke", expected.svg_simplify_stroke != default.svg_simplify_stroke),
@@ -527,7 +529,7 @@ fn node_set_takes_back_the_export_settings_node_get_returns() {
         "export.add",
         json!({"ids": [a], "setting": {
             "format": "jpg", "suffix": "@3x", "bleed": 9, "cropMarks": true, "bleedMarks": true, "cmyk": true, "outputIntent": true,
-            "contentsOnly": false, "includeBoundingBox": true, "svgOutlineText": false, "svgIdAttribute": true,
+            "contentsOnly": false, "includeBoundingBox": true, "trim": true, "svgOutlineText": false, "svgIdAttribute": true,
             "svgSimplifyStroke": false, "vdCompat": "exact", "colorProfile": "displayP3", "quality": 55,
         }}),
     );
@@ -548,7 +550,7 @@ fn node_set_takes_back_the_export_settings_node_get_returns() {
         json!({"exports": [{
             "format": "jpg", "suffix": "@3x",
             "print": {"bleed": 9, "crop_marks": true, "bleed_marks": true, "cmyk": true, "output_intent": true},
-            "contents_only": false, "include_bounding_box": true, "svg_outline_text": false, "svg_id_attribute": true,
+            "contents_only": false, "include_bounding_box": true, "trim": true, "svg_outline_text": false, "svg_id_attribute": true,
             "svg_simplify_stroke": false, "vd_compat": "exact", "color_profile": "displayP3", "quality": 55,
         }]}),
     );
@@ -715,4 +717,25 @@ fn inspect_reports_a_fill_hidden_from_exports_and_it_writes_back() {
     assert_eq!(reported[0]["showInExport"], false, "{reported}");
     set(&mut s, &[b], json!({"fills": reported}));
     assert!(!s.doc().unwrap().node(b).unwrap().fills[0].show_in_export, "written back, it stays out of exports");
+}
+
+/// `trim` leaves out the rows and columns at the edges where nothing shows, at any scale; a layer that
+/// shows nothing at all keeps its size.
+#[test]
+fn trim_leaves_out_edges_where_nothing_shows() {
+    let mut s = Session::new();
+    let f = frame(&mut s, 0.0, 0.0, 100.0, 60.0, true);
+    set(&mut s, &[f], json!({"fills": []}));
+    assert_eq!(png_size(&export(&mut s, json!({"ids": [f], "trim": true}))), (100, 60), "empty");
+    rect(&mut s, 30.0, 20.0, 10.0, 5.0, "#FF0000", Some(f));
+    rect(&mut s, 50.0, 22.0, 4.0, 20.0, "#0000FF", Some(f));
+    for (format, scale, trim, size) in
+        [("png", 1, false, (100, 60)), ("png", 1, true, (24, 22)), ("png", 2, true, (48, 44)), ("jpg", 1, true, (24, 22))]
+    {
+        let data = export(&mut s, json!({"ids": [f], "format": format, "scale": scale, "trim": trim}));
+        assert_eq!(pixels(&data).dimensions(), size, "{format} at {scale}, trim {trim}");
+        if format == "png" && trim {
+            assert_eq!(pixels(&data).get_pixel(0, 0).0, [255, 0, 0, 255]);
+        }
+    }
 }
