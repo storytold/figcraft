@@ -5,8 +5,8 @@
 //! [`Inbox`]. When the host stops, the session ends for everyone.
 
 use std::io;
-use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use figcraft_collab::message::{Access, ClientMsg, Hello, PROTOCOL, Peer, Presence, ServerMsg};
@@ -15,7 +15,7 @@ use figcraft_doc::Document;
 use figcraft_engine::live::{Event, Kept, Opened, PEOPLE};
 
 pub use crate::hub::REMOVED;
-use crate::hub::{Admission, Backend, Closing, Hosting, Local, clean_name, to_local};
+use crate::hub::{Admission, Backend, Closing, Door, Hosting, Local, clean_name, to_local};
 use crate::inbox::Inbox;
 use crate::invite::Endpoint;
 pub use crate::join::ENDED;
@@ -65,8 +65,12 @@ pub struct Host {
     private: bool,
     /// The last invite's number.
     invites: AtomicU32,
-    /// Where the port is open to people on other networks, while the person hosting wants it.
+    /// Where people on other networks get in, while the person hosting wants it.
     outside: Option<Forward>,
+    /// What the router leads them to: a listener on one of [`PORTS`], which this session has at no
+    /// other time. So a port that a router kept open, for this session or any before it, leads to
+    /// nothing until someone turns this on.
+    door: Option<Door>,
     /// The number of the last time the router was asked ([`Event::Outside`] names it).
     attempt: u32,
     inbox: Inbox,
@@ -190,6 +194,7 @@ impl Host {
             private: cfg.private,
             invites: AtomicU32::new(0),
             outside: None,
+            door: None,
             attempt: 0,
             inbox,
             after: None,
@@ -265,37 +270,60 @@ impl Host {
         self.hosting.answer(request, admit)
     }
 
-    /// Open the session's port on the home router for people on other networks, or close it. Only
-    /// a private session, where an invite alone lets nobody in. Returns at once, with the number
-    /// of this attempt: what the router says arrives as [`Event::Outside`] with that number, so
-    /// news of an earlier attempt can be told apart; a mapping the router didn't remove as
+    /// Let people on other networks in, through a port the home router opens, or stop that. The
+    /// session listens on one of [`PORTS`] for them meanwhile, and stops as soon as the router says it
+    /// isn't open. Only a private session, where an invite alone lets nobody in. Returns at once, with
+    /// the number of this attempt: what the router says arrives as [`Event::Outside`] with that number,
+    /// so news of an earlier attempt can be told apart; a mapping the router didn't remove as
     /// [`Event::OutsideKept`].
     pub fn outside(&mut self, open: bool) -> Result<u32, String> {
         if !self.private {
             return Err("only a private session can be opened to other networks".into());
         }
-        if open && !PORTS.contains(&self.addr().port()) {
-            let (first, last) = (PORTS.start(), PORTS.end());
-            return Err(format!(
-                "only ports {first} to {last} can be opened to other networks: stop sharing, then share again without choosing a port, or with one of these"
-            ));
-        }
-        // Closes one that is open, or on its way, without waiting for the router: the next one
-        // for this port waits for it instead, in this session or a later one, so its late removal
-        // can't take the new mapping away.
-        self.outside = None;
+        self.shut_out();
         if !open {
             return Ok(self.attempt);
         }
         // The address others reach, when it listens on every interface.
-        let SocketAddr::V4(at) = crate::link::reachable(self.addr()) else { return Err("the router opens ports for IPv4 addresses only".into()) };
-        if at.ip().is_loopback() {
+        let SocketAddr::V4(near) = crate::link::reachable(self.addr()) else { return Err("the router opens ports for IPv4 addresses only".into()) };
+        if near.ip().is_loopback() {
             return Err("this session is shared on this computer only".into());
         }
+        self.let_in(*near.ip(), Forward::start)
+    }
+
+    /// Closes the way in for other networks, open or on its way, without waiting for the router: the
+    /// next forward for this port waits for it instead, in this session or a later one, so its late
+    /// removal can't take the new mapping away. What the router still leads here finds nobody
+    /// listening.
+    fn shut_out(&mut self) {
+        self.outside = None;
+        self.door = None;
+    }
+
+    /// Open the door, and have `forward` ask a router to lead people to it, at `ip`, this
+    /// computer's address on the router's network.
+    pub(crate) fn let_in(
+        &mut self,
+        ip: Ipv4Addr,
+        forward: impl FnOnce(SocketAddrV4, Box<dyn Fn(Report) + Send>) -> io::Result<Forward>,
+    ) -> Result<u32, String> {
         self.attempt = self.attempt.saturating_add(1);
-        let attempt = self.attempt;
-        self.outside = Some(Forward::start(at, self.reporter(attempt)).map_err(|e| format!("can't ask the router: {e}"))?);
-        Ok(attempt)
+        let door = self.open_door()?;
+        let tell = shutting(door.shut(), self.reporter(self.attempt));
+        self.outside = Some(forward(SocketAddrV4::new(ip, door.port()), Box::new(tell)).map_err(|e| format!("can't ask the router: {e}"))?);
+        self.door = Some(door);
+        Ok(self.attempt)
+    }
+
+    /// Listen for people from other networks, on the first of [`PORTS`] that is free.
+    fn open_door(&self) -> Result<Door, String> {
+        let ip = self.addr().ip();
+        let listener = PORTS.into_iter().find_map(|port| TcpListener::bind(SocketAddr::new(ip, port)).ok()).ok_or_else(|| {
+            let (first, last) = (PORTS.start(), PORTS.end());
+            format!("ports {first} to {last} are all taken on this computer: stop sharing another file with other networks first")
+        })?;
+        self.hosting.also_on(listener).map_err(|e| format!("can't listen for people on other networks: {e}"))
     }
 
     /// Where attempt `attempt`'s router news goes (see [`reporter`]).
@@ -337,10 +365,10 @@ impl Host {
         self.hosting.hold()
     }
 
-    /// The port is held open by `f`, as if [`outside`](Self::outside) had asked for it.
+    /// The port it lets people from other networks in through now, if any.
     #[cfg(test)]
-    pub(crate) fn opened_by(&mut self, f: Forward) {
-        (self.outside, self.attempt) = (Some(f), 1);
+    pub(crate) fn door(&self) -> Option<u16> {
+        self.door.as_ref().filter(|d| !d.shut().load(Ordering::SeqCst)).map(Door::port)
     }
 
     /// End the session: everyone is told and disconnected, the port is released.
@@ -357,22 +385,20 @@ impl Host {
                 }
             }
         }
-        self.outside = None;
+        self.shut_out();
         self.hosting.stop();
     }
 }
 
-/// Listen where `cfg` says. A session others reach that isn't private never takes one of [`PORTS`],
-/// chosen or by chance: a router may lead people outside there, whoever asked it and whenever. It
-/// has no lobby, and with a join code no encryption either, and whoever hosts it chose the local
-/// network only. This computer's own address is no way in from the router, and a private session
-/// holds whoever comes in its lobby: it takes any of [`PORTS`] that is free before another port,
-/// which can't be opened to other networks ([`Host::outside`]).
+/// Listen where `cfg` says. A session others reach never takes one of [`PORTS`] here, chosen or by
+/// chance, private or not: a router may lead people outside there, whoever asked it and whenever,
+/// and whoever hosts it hasn't asked for them. They get in only by [`Host::outside`]. This
+/// computer's own address is no way in from the router.
 fn listen(cfg: &HostConfig) -> io::Result<TcpListener> {
-    let kept = |port| !cfg.private && !cfg.addr.ip().is_loopback() && PORTS.contains(&port);
+    let kept = |port| !cfg.addr.ip().is_loopback() && PORTS.contains(&port);
     let refused = |port| {
         let (first, last) = (PORTS.start(), PORTS.end());
-        let why = format!("port {port} is kept for private sessions, which a router may open to the internet: choose one outside {first} to {last}");
+        let why = format!("port {port} is kept for people on other networks, whom a router may lead there: choose one outside {first} to {last}");
         io::Error::new(io::ErrorKind::AddrInUse, why)
     };
     let bind = |port: u16| {
@@ -389,14 +415,25 @@ fn listen(cfg: &HostConfig) -> io::Result<TcpListener> {
         return listener;
     }
     // Port 0 is any free one: the system could pick one that is kept, and is asked again then.
-    let others = PORTS.filter(|_| cfg.private).chain(std::iter::repeat_n(0, ANY_PORT_TRIES));
-    for port in others {
+    for _ in 0..ANY_PORT_TRIES {
         if !listener.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::AddrInUse) {
             break;
         }
-        listener = bind(port);
+        listener = bind(0);
     }
     listener
+}
+
+/// `tell`, which also shuts the door behind `shut` once the router says the port isn't open: the
+/// person hosting reads that people outside can't get in, so none must, whatever a router still
+/// leads there.
+fn shutting(shut: Arc<AtomicBool>, tell: impl Fn(Report) + Send + 'static) -> impl Fn(Report) + Send + 'static {
+    move |r: Report| {
+        if matches!(r, Report::Failed(_)) {
+            shut.store(true, Ordering::SeqCst);
+        }
+        tell(r);
+    }
 }
 
 /// Where attempt `attempt`'s router news goes: the session's `inbox` while it runs. Once it is

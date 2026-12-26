@@ -31,6 +31,8 @@ pub(super) struct Home {
     pub(super) pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     pub(super) asked: u32,
     pub(super) open: BTreeMap<u16, String>,
+    /// The port on this computer that the last mapping leads to.
+    pub(super) inside: String,
 }
 
 pub(super) fn router(home: Home) -> (Router, Arc<Mutex<Home>>) {
@@ -95,13 +97,14 @@ fn answer(request: &str, home: &mut Home) -> (u16, String) {
         return (status, String::new());
     }
     if request.contains("#GetSpecificPortMappingEntry") {
-        let (client, inside) = home.leads_to.clone().unwrap_or((LOCAL.ip().to_string(), LOCAL.port().to_string()));
+        let (client, inside) = home.leads_to.clone().unwrap_or((LOCAL.ip().to_string(), home.inside.clone()));
         let entry = format!("<NewInternalPort>{inside}</NewInternalPort><NewInternalClient>{client}</NewInternalClient>");
         return if home.open.contains_key(&port) { (200, entry) } else { refuse(714) };
     }
     assert_eq!((field("NewProtocol"), field("NewInternalClient")), ("TCP".into(), LOCAL.ip().to_string()));
     let lease = field("NewLeaseDuration");
     home.asked += 1;
+    home.inside = field("NewInternalPort");
     if home.taken.contains(&port) {
         return refuse(CONFLICT);
     }

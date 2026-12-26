@@ -18,12 +18,11 @@ use crate::inbox::{Inbox, Waker};
 use crate::invite::{Endpoint, Invite, Lookup};
 use crate::manage;
 use crate::net::NetLimits;
-use crate::portmap::PORTS;
 use crate::requests;
 use crate::sessions::Sessions;
 use crate::token;
 
-/// The port a hosted session tries first (a private one: [`PORTS`]).
+/// The port a hosted session tries first.
 pub const DEFAULT_PORT: u16 = 47900;
 
 /// How long a request to a server (outside a session) waits for its connection.
@@ -243,7 +242,7 @@ impl LiveLink for NetLink {
         let pages = doc.pages.iter().map(|p| PageInfo { id: p.0, name: doc.node(*p).map(|n| n.name.clone()).unwrap_or_default() }).collect();
         let file_name = doc.name.clone();
         let cfg = HostConfig {
-            addr: SocketAddr::new(ip, o.port.unwrap_or(if o.private { *PORTS.start() } else { DEFAULT_PORT })),
+            addr: SocketAddr::new(ip, o.port.unwrap_or(DEFAULT_PORT)),
             any_port_if_taken: o.port.is_none(),
             file: file.clone(),
             token: token.clone(),

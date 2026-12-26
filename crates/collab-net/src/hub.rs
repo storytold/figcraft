@@ -58,7 +58,7 @@ pub use backend::{Backend, Closing, Handled, OpenFile};
 pub use conn::{SIGNAL_BURST, SIGNAL_RATE};
 use conn::{encode, reason, refuse, refused};
 pub use hosting::Hosting;
-pub(crate) use hosting::{Local, clean_name};
+pub(crate) use hosting::{Door, Local, clean_name};
 pub use limits::{Admission, Block, ip_blocks, ip_key};
 pub use queue::wide_block;
 #[cfg(test)]

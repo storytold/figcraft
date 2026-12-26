@@ -106,14 +106,15 @@ pub(crate) enum Report {
     Kept { router: Ipv4Addr, port: u16, why: String },
 }
 
-/// The local ports a router is ever asked to lead people outside to, kept for private sessions: a
-/// session others on the network reach that isn't private never listens on one
-/// ([`crate::host::Host::start`]), and a private one elsewhere can't be opened to other networks.
+/// The local ports a router is ever asked to lead people outside to. A session others on the
+/// network reach never listens on one, private or not, except a private one while the person
+/// hosting lets people on other networks in ([`crate::host::Host::outside`]).
 ///
 /// A mapping can outlive its session, the app and a crash, and another window may have made it.
 /// Nothing can tell for certain that it is gone, so the ports are told apart for good instead of
-/// remembered. Changing the range, or asking for a port outside it, breaks that for the mappings
-/// earlier versions left.
+/// remembered: one left open leads to nobody, or to a session that is open to other networks anyway.
+/// Changing the range, or asking for a port outside it, breaks that for the mappings earlier versions
+/// left.
 pub(crate) const PORTS: RangeInclusive<u16> = 47901..=47916;
 
 /// A port held open on the router until this is dropped.

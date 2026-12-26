@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicU64;
+
 use super::hosting::{Open, spawn};
 use super::limits::{Counted, PerAddress, ip_key};
 use super::queue::{Blocks, HubIn, InFlight, Line, Out, wide_block};
@@ -94,10 +96,11 @@ pub(super) struct Shared {
     pub(super) readers: Readers,
     /// The TLS every connection must speak (an app hosting on the network), if any.
     pub(super) tls: Option<Arc<rustls::ServerConfig>>,
+    /// The last connection's number, whichever listener took it.
+    pub(super) last: Arc<AtomicU64>,
 }
 
 pub(super) fn accept(listener: &TcpListener, hub: &Sender<HubIn>, stop: &AtomicBool, open: &Arc<AtomicUsize>, limits: NetLimits, shared: Shared) {
-    let mut next = 0u64;
     while !stop.load(Ordering::SeqCst) {
         let (stream, from) = match listener.accept() {
             Ok(accepted) => accepted,
@@ -143,8 +146,8 @@ pub(super) fn accept(listener: &TcpListener, hub: &Sender<HubIn>, stop: &AtomicB
         };
         open.fetch_add(1, Ordering::Relaxed);
         let guard = Open(open.clone());
-        next += 1;
-        let (conn, hub, shared) = (next, hub.clone(), shared.clone());
+        let conn = shared.last.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let (hub, shared) = (hub.clone(), shared.clone());
         if let Err(e) = spawn("live-conn", move || serve(stream, conn, &hub, limits, guard, handshaking, &shared)) {
             log::warn!("live session: can't start a connection thread: {e}");
         }
