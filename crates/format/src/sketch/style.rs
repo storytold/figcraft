@@ -13,6 +13,8 @@ use super::tree::{Cx, color};
 
 /// Most paints or effects read from one list.
 const MAX_LIST: usize = 64;
+/// The largest blur a shadow is drawn with, whatever the file says.
+const MAX_SHADOW_BLUR: f64 = 100.0;
 /// Where [`apply`] leaves the borders a layer's own strokes can't carry (other widths or
 /// positions): a list of `{strokes, strokeWeight, strokeAlign, individualStrokeWeights}`, bottom to
 /// top. Not REST: `tree::border_copies` turns it into stroked copies of the layer.
@@ -300,7 +302,7 @@ pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
             out.push(json!({
                 "type": ty,
                 "visible": s.get("isEnabled").and_then(Value::as_bool).unwrap_or(true),
-                "radius": num(s, "blurRadius").unwrap_or(0.0).clamp(0.0, 1e6),
+                "radius": num(s, "blurRadius").unwrap_or(0.0).clamp(0.0, MAX_SHADOW_BLUR),
                 "spread": num(s, "spread").unwrap_or(0.0),
                 "offset": {"x": num(s, "offsetX").unwrap_or(0.0), "y": num(s, "offsetY").unwrap_or(0.0)},
                 "color": c,
