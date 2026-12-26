@@ -169,3 +169,29 @@ fn text_drawn_for_a_vector_export_has_its_letters_as_designed() {
     };
     assert!(off(Alone::Plain) <= 2 && off(Alone::WithEffects) > 20, "{} {}", off(Alone::Plain), off(Alone::WithEffects));
 }
+
+/// In an export of a page the system draws, an emoji of system text is a picture its font holds,
+/// scaled as the system scales images, from its own place between the pixels.
+#[test]
+fn an_emoji_is_scaled_from_the_picture_its_font_holds() {
+    let (mut d, p, id) = scene(20.0, 20.3, |_, t| t.system_text = true);
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(p).unwrap().kind {
+        *system_drawing = true;
+    }
+    let n = d.get_mut(id).unwrap();
+    let NodeKind::Text(t) = &mut n.kind else { panic!("not a text") };
+    t.characters = "\u{1F600}".into();
+    let n = n.clone();
+    let (layout, dy) = figcraft_text::layout_node(&n).unwrap();
+    let Some((held, place)) = layout.glyphs.first().and_then(|g| g.pixel_picture(n.transform * Affine::translate((0.0, dy)))) else {
+        return; // No emoji font with pictures.
+    };
+    let picture = tiny_skia::PixmapRef::from_bytes(&held.rgba, held.width, held.height).unwrap().to_owned();
+    let area = tiny_skia::IntRect::from_xywh(0, 0, 100, 100).unwrap();
+    let want = crate::resample::system(&picture, draw::ts_transform(place), area, area.to_rect()).unwrap();
+    let opts = Options { lod: false, background: Some(Color::TRANSPARENT), ..Options::default() };
+    let got = render_view(&d, p, &VIEW, &opts).unwrap();
+    assert!(want.pixels().iter().any(|c| c.alpha() == 255));
+    let far = got.data().iter().zip(want.data()).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(far.is_some_and(|f| f <= 1), "{far:?}");
+}

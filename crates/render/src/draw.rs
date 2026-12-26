@@ -1693,7 +1693,10 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             let on_pixels = !ctx.designed_letters && has_letters_on_pixels(n, t);
             for g in &layout.glyphs {
                 match g.color(gs) {
-                    Some(figcraft_text::ColorInk::Bitmap(bitmap, place)) => ink.push((g.style, Ink::Bitmap(bitmap, place))),
+                    Some(figcraft_text::ColorInk::Bitmap(bitmap, place)) => {
+                        let held = (on_pixels && ctx.system_edges).then(|| g.pixel_picture(gxf)).flatten();
+                        ink.push((g.style, held.map_or(Ink::Bitmap(bitmap, place), |(held, place)| Ink::Held(held, place))));
+                    }
                     Some(figcraft_text::ColorInk::Layers(layers)) => {
                         for layer in layers.iter() {
                             ink.push((g.style, Ink::Layer(g.layer_path(layer.gid), layer.rgba)));
@@ -1722,6 +1725,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                 for (_, item) in ink.iter().filter(|(style, _)| style == k) {
                     match item {
                         Ink::Bitmap(bitmap, place) => blit(pix, bitmap, ts_transform(gxf * *place)),
+                        Ink::Held(bitmap, place) => blit_held(pix, bitmap, *place),
                         Ink::Layer(path, rgba) => {
                             if let Some(tp) = ts_path(path) {
                                 let mut paint = tiny_skia::Paint::default();
@@ -1974,6 +1978,8 @@ fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, dept
 enum Ink {
     /// An embedded bitmap and the transform from its pixels into layout coordinates.
     Bitmap(Arc<figcraft_text::ColorBitmap>, Affine),
+    /// An embedded bitmap as its font holds it and the transform from its pixels to the device's.
+    Held(Arc<figcraft_text::ColorBitmap>, Affine),
     /// One COLR layer: its outline in layout coordinates and the colour to fill it with.
     Layer(BezPath, [u8; 4]),
 }
@@ -2063,4 +2069,24 @@ pub(crate) fn in_box(n: &Node, p: figcraft_geom::Point) -> bool {
         // Outside the corner's square, or (a round corner) within its arc.
         dx >= zone || dy >= zone || (smooth == 0.0 && (r - dx).powi(2) + (r - dy).powi(2) <= r * r)
     })
+}
+
+/// [`blit`] of a picture as its font holds it, scaled to its device place by `place` as the system
+/// scales images ([`crate::resample::system`]).
+fn blit_held(pix: &mut Pixmap, bitmap: &figcraft_text::ColorBitmap, place: Affine) {
+    let shown = || {
+        let image = tiny_skia::PixmapRef::from_bytes(&bitmap.rgba, bitmap.width, bitmap.height)?.to_owned();
+        let r = place.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(bitmap.width), f64::from(bitmap.height)));
+        let r = r.intersect(Rect::new(0.0, 0.0, f64::from(pix.width()), f64::from(pix.height())));
+        if r.width() <= 0.0 || r.height() <= 0.0 {
+            return None;
+        }
+        let area = tiny_skia::IntRect::from_ltrb(r.x0.floor() as i32, r.y0.floor() as i32, r.x1.ceil() as i32, r.y1.ceil() as i32)?;
+        let out = crate::resample::system(&image, ts_transform(place), area, area.to_rect())?;
+        Some((area, out))
+    };
+    match shown() {
+        Some((area, out)) => pix.draw_pixmap(area.x(), area.y(), out.as_ref(), &PixmapPaint::default(), Transform::identity(), None),
+        None => blit(pix, bitmap, ts_transform(place)),
+    }
 }

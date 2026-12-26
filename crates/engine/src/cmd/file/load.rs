@@ -410,7 +410,8 @@ const TALL_LINE_FAMILIES: [&str; 11] =
 /// at `size` px. Sketch rounds the ascent and descent to whole pixels each and leaves the font's
 /// line gap out (a fifth more for [`TALL_LINE_FAMILIES`]). 0 without metrics.
 pub(crate) fn sketch_line(ascent: f64, descent: f64, upem: f64, family: &str, size: f64) -> f64 {
-    let k = size / upem;
+    let em = if family == "Apple Color Emoji" { figcraft_text::emoji_em(size) } else { size };
+    let k = em / upem;
     let (a, d) = (ascent * k, descent * k);
     if !(a.is_finite() && d.is_finite()) || a + d <= 0.0 {
         return 0.0;

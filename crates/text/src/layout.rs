@@ -14,6 +14,7 @@ use harfrust::{Direction, Feature, ShapeOptions, ShaperInstance, Tag, UnicodeBuf
 use crate::breaks::SOFT_HYPHEN;
 use crate::color::{ColorInk, MAX_PX_PER_EM};
 use crate::fontdb::{Coords, Face, db, no_coords};
+use crate::system_emoji::SystemEmoji;
 
 /// A positioned glyph (pen position on the baseline, layout coordinates, y down).
 #[derive(Clone, Debug)]
@@ -1744,8 +1745,9 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         match faces.get(st_idx).and_then(Option::as_ref).or(default_face.as_ref()) {
             Some(f) => {
                 let k = size / f.upem;
-                // The system's text layout takes both in whole pixels.
-                let px = |v: f64| if text.system_text { (v * k).round() } else { v * k };
+                // The system's text layout takes both in whole pixels, of its emoji as drawn.
+                let grown = SystemEmoji::of(f, size).map_or(1.0, |e| e.em / size);
+                let px = |v: f64| if text.system_text { (v * k * grown).round() } else { v * k };
                 [px(f.ascent), px(f.descent), line_px(st.line_height, size, natural_ratio(f)), f.cap_height * k]
             }
             None => [size * 0.8, size * 0.2, line_px(st.line_height, size, 1.2), size * 0.7],
@@ -2399,7 +2401,11 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
         let own = face.advance_at(gid, &coords);
         let ems =
             if seg.exact { (xa + face.advance_fraction(gid, &coords)) / face.upem } else { on_grid(own, face.upem) + on_grid(xa - own, face.upem) };
-        let adv = ems * seg.size * scale + spacing;
+        // The system's emoji have a size, an advance and a place of their own.
+        let emoji = SystemEmoji::of(face, seg.size * scale).filter(|_| seg.exact);
+        let adv = emoji.map_or(ems * seg.size * scale, |e| if xa > 0.0 { e.advance } else { 0.0 }) + spacing;
+        let (inset, drop) = emoji.map_or((0.0, 0.0), |e| (e.inset, e.drop));
+        let scale = emoji.map_or(scale, |e| e.em / seg.size);
         items.push(Item {
             face: face.clone(),
             coords: coords.clone(),
@@ -2407,8 +2413,8 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
             gid,
             adv,
             spacing,
-            dx: xo * k * scale,
-            dy: yo * k * scale + script_shift * k,
+            dx: xo * k * scale + inset,
+            dy: yo * k * scale + script_shift * k - drop,
             char_start: cl,
             char_end: cend,
             style: seg.st_idx,

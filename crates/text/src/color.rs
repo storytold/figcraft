@@ -44,6 +44,8 @@ pub struct ColorBitmap {
     pub height: u32,
     pub left: f64,
     pub top: f64,
+    /// The px per em the raster is at.
+    pub em: f64,
     pub rgba: Arc<[u8]>,
 }
 
@@ -119,7 +121,24 @@ impl Face {
         if cache.known(&key) {
             return cache.get(&key);
         }
-        let made = self.read_bitmap(gid, size).map(Arc::new);
+        let made = self.read_bitmap(gid, size, false).map(Arc::new);
+        cache.insert(key, made.clone());
+        made
+    }
+
+    /// The glyph's embedded bitmap as the font holds it, of its smallest strike `size` px per em or
+    /// larger (else its largest), placed as if it were drawn at that strike's own size.
+    pub(crate) fn color_strike(&self, gid: u32, size: f64) -> Option<Arc<ColorBitmap>> {
+        if !self.bitmap_strikes || !size.is_finite() || size <= 0.0 {
+            return None;
+        }
+        // Whole sizes below nought: apart from the rasters scaled to a size.
+        let key = (gid, crate::fontdb::no_coords(), (-size.ceil()).to_bits());
+        let mut cache = self.rasters.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.known(&key) {
+            return cache.get(&key);
+        }
+        let made = self.read_bitmap(gid, size.ceil(), true).map(Arc::new);
         cache.insert(key, made.clone());
         made
     }
@@ -141,11 +160,11 @@ impl Face {
         made
     }
 
-    /// Read a strike bitmap and place it the way Skia's fontations port does
+    /// Read a strike bitmap (scaled to `size` unless wanted `as_held`) and place it the way Skia's fontations port does
     /// (`src/ports/fontations/src/bitmap.rs`): the outer bearings are in font units and scale with
     /// the em, the inner ones are pixels at the strike's ppem, and an sbix image is measured from
     /// its lower-left corner (the spec places the graphic's origin at the glyph box's xMin, yMin).
-    fn read_bitmap(&self, gid: u32, size: f64) -> Option<ColorBitmap> {
+    fn read_bitmap(&self, gid: u32, size: f64, as_held: bool) -> Option<ColorBitmap> {
         let gid = GlyphId::new(gid);
         let font = FontRef::from_index(self.bytes.data(), self.index).ok()?;
         let strike = BitmapStrikes::new(&font).glyph_for_size(Size::new(size as f32), gid)?;
@@ -153,13 +172,14 @@ impl Face {
         if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
             return None;
         }
+        let size = if as_held { f64::from(strike.ppem_y.max(1.0)) } else { size };
         let (left, top) = placement(&strike, size, self.upem);
         // Scale the strike's own pixels to the requested size (the caller blits them 1:1).
         let scale = size / f64::from(strike.ppem_y.max(1.0));
         let w = ((f64::from(width) * scale).round() as i64).clamp(1, MAX_PX_PER_EM as i64) as u32;
         let h = ((f64::from(height) * scale).round() as i64).clamp(1, MAX_PX_PER_EM as i64) as u32;
         let rgba = if (w, h) == (width, height) { rgba } else { scaled(&rgba, width, height, w, h)? };
-        Some(ColorBitmap { width: w, height: h, left, top, rgba: rgba.into() })
+        Some(ColorBitmap { width: w, height: h, left, top, em: size, rgba: rgba.into() })
     }
 
     /// Read the COLR v0 layers of a glyph (`None` for a glyph the table doesn't cover, which is

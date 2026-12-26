@@ -229,3 +229,29 @@ fn text_without_colour_ink_keeps_its_outlines() {
     assert!(gid != 0, "Inter draws A");
     assert!(face.color_layers(gid).is_none() && face.color_bitmap(gid, &no_coords(), 32.0).is_none());
 }
+
+/// System text has the system's emoji larger than their size below 24 px, further on, and lower, as
+/// Core Text answers and draws them; other text has them by the font's own numbers.
+#[test]
+fn the_systems_emoji_have_places_of_their_own_in_system_text() {
+    if emoji_face().is_none_or(|f| f.family != "Apple Color Emoji") {
+        return; // Another system.
+    }
+    // Size, side of the picture, advance, how far below the baseline it reaches.
+    for (size, em, advance, drop) in [(12.0, 15.0, 16.0, 3.0), (16.0, 20.0, 21.0, 4.0), (20.0, 22.0, 23.0, 3.5), (32.0, 32.0, 32.0, 4.0)] {
+        let mut t = TextData::new("\u{1F600}\u{1F600}");
+        t.style.font_size = size;
+        let own = layout(&t, None, None);
+        t.system_text = true;
+        let l = layout(&t, None, None);
+        let step = |l: &crate::TextLayout| l.glyphs[1].x - l.glyphs[0].x;
+        assert!((step(&l) - advance).abs() < 1e-6, "{size}: {}", step(&l));
+        assert!(size > 24.0 || (step(&own) - advance).abs() > 0.5, "{size}: {}", step(&own));
+        assert!((l.glyphs[0].size - em).abs() < 1e-6, "{size}: {}", l.glyphs[0].size);
+        assert!((l.glyphs[0].y - l.lines[0].baseline - drop).abs() < 1e-6, "{size}: {}", l.glyphs[0].y);
+        // The picture drawn is one the font holds, no smaller than the glyph, from its own place.
+        let (held, place) = l.glyphs[0].pixel_picture(figcraft_geom::Affine::IDENTITY).unwrap();
+        assert!(held.em >= em && f64::from(held.width) <= held.em * 1.01, "{size}: {} of {}", held.width, held.em);
+        assert!((place.as_coeffs()[0] - em / held.em).abs() < 1e-9);
+    }
+}

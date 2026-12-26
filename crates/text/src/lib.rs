@@ -15,6 +15,7 @@ pub mod fontdb;
 mod layout;
 mod onpath;
 mod pixels;
+mod system_emoji;
 
 pub use breaks::{backspace_step, caret_step, chars_before, grapheme_step, keep_all_matches_css};
 pub use color::{ColorBitmap, ColorInk, ColorLayer};
@@ -27,6 +28,7 @@ pub use fontdb::{
 };
 pub use layout::{Decoration, Glyph, Line, TextLayout, layout};
 pub use onpath::OnPath;
+pub use system_emoji::emoji_em;
 
 use figcraft_doc::{Node, NodeKind, TextAlignV, TextAutoResize};
 
