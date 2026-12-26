@@ -462,13 +462,38 @@ pub fn raster_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
 /// export the frame's size; the renderer's own bounds ([`Document::world_render_bounds`]) only
 /// bound how far a stroke can reach. Drop shadows count as far as their blur radius (see
 /// [`figcraft_doc::Node::own_export_bounds`]), and a layer inside that draws nothing (no visible
-/// paint, effect or children) doesn't count.
+/// paint, effect or children) doesn't count. On a page drawn as the system draws
+/// ([`Document::system_drawing`]) the area starts and ends on whole page pixels, and an unpainted
+/// frame inside counts for its children only (as a vector mask, for the outline they mask with).
 pub fn export_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
+    let system = doc.system_drawing(id);
+    let holder = |n: &figcraft_doc::Node| system && n.id != id && n.kind.is_frame_like() && !n.clip && n.paints_nothing();
     let own = |n: &figcraft_doc::Node, world: Affine| {
-        (!n.draws_nothing()).then(|| drawn_bounds(doc, n, world).unwrap_or_else(|| n.own_export_bounds(world)))
+        if holder(n) && n.is_mask && n.mask_type == figcraft_doc::MaskType::Vector {
+            use figcraft_geom::kurbo::Shape;
+            let (mut outline, _) = subtree_outline(doc, n, 0)?;
+            outline.apply_affine(world);
+            return (!outline.elements().is_empty()).then(|| outline.bounding_box());
+        }
+        (!n.draws_nothing() && !holder(n)).then(|| drawn_bounds(doc, n, world).unwrap_or_else(|| n.own_export_bounds(world)))
     };
     // A layer that draws nothing at all exports at its box.
-    doc.world_render_bounds_with(id, &own, &|n, kids| n.grow_by_export_effects(kids)).or_else(|| doc.world_render_bounds(id))
+    doc.world_render_bounds_with(id, &own, &|n, kids| n.grow_by_export_effects(kids))
+        .or_else(|| doc.world_render_bounds(id))
+        .map(|b| if system { whole_pixels(b) } else { b })
+}
+
+/// `b` grown to whole page pixels. A side that only the noise of arithmetic keeps off one is on it:
+/// files hold places worked out in single precision, a hundred-thousandth off far from the origin.
+fn whole_pixels(b: Rect) -> Rect {
+    const HAIR: f64 = 1e-4;
+    let side = |from: f64, to: f64| match ((from + HAIR).floor(), (to - HAIR).ceil()) {
+        (a, b) if a < b => (a, b),
+        // Next to nothing, on such a side: the pixels it is in.
+        _ => (from.floor(), to.ceil()),
+    };
+    let ((x0, x1), (y0, y1)) = (side(b.x0, b.x1), side(b.y0, b.y1));
+    Rect::new(x0, y0, x1, y1)
 }
 
 /// The page area `n` paints itself under `world` (its children aside), measured on the outlines
