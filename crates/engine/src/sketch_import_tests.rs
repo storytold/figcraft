@@ -984,22 +984,19 @@ fn sketch_resized_stack_instances_reflow() {
 }
 
 /// Sketch's natural line: the font's ascent and descent each rounded to whole pixels, without its
-/// line gap, the baseline at the rounded ascent; the classic Mac fonts get a fifth more, all of it
-/// above the text.
+/// line gap; the classic Mac fonts get a fifth more.
 #[test]
 fn sketch_natural_line_rule() {
     use crate::cmd::file::sketch_line;
     // Helvetica Neue Medium (975 + 217 of 1000, a gap of 29 left out) at 17 px: 16.575 → 17 and
-    // 3.689 → 4, a line of 21 with the baseline at 17. FigCraft puts the baseline at
-    // (21 − 20.264) / 2 + 16.575 = 16.943, so the text moves down 0.057.
-    let (line, down) = sketch_line(975.0, 217.0, 1000.0, "Helvetica Neue", 17.0);
-    assert!((line - 21.0).abs() < 1e-9 && (down - 0.057).abs() < 1e-9, "{line} {down}");
-    // Helvetica at 100 px: 77 + 23 and a fifth more, 120, all of it above: the baseline at 97
-    // where FigCraft centres it at 87.
-    let (line, down) = sketch_line(1577.0, 471.0, 2048.0, "helvetica", 100.0);
-    assert!((line - 120.0).abs() < 1e-9 && (down - 10.0).abs() < 0.05, "{line} {down}");
-    assert_eq!(sketch_line(0.0, 0.0, 0.0, "X", 12.0), (0.0, 0.0), "no metrics, no change");
-    assert_eq!(sketch_line(900.0, 200.0, 1000.0, "X", f64::NAN), (0.0, 0.0));
+    // 3.689 → 4, a line of 21.
+    let line = sketch_line(975.0, 217.0, 1000.0, "Helvetica Neue", 17.0);
+    assert!((line - 21.0).abs() < 1e-9, "{line}");
+    // Helvetica at 100 px: 77 + 23 and a fifth more.
+    let line = sketch_line(1577.0, 471.0, 2048.0, "helvetica", 100.0);
+    assert!((line - 120.0).abs() < 1e-9, "{line}");
+    assert_eq!(sketch_line(0.0, 0.0, 0.0, "X", 12.0), 0.0, "no metrics, no change");
+    assert_eq!(sketch_line(900.0, 200.0, 1000.0, "X", f64::NAN), 0.0);
 }
 
 /// Text without a fixed line height gets Sketch's natural line as a share of its size, in the
@@ -1023,8 +1020,9 @@ fn sketch_text_gets_sketchs_natural_line() {
     assert!((p - 116.0).abs() < 1e-9, "{p}");
 }
 
-/// A text an auto layout places isn't moved to Sketch's baseline (the next layout pass would take
-/// the move back): laying the stack out again leaves it where the import put it.
+/// A text's lines sit on Sketch's baseline (the rounded ascent, and what a tall line adds, below the
+/// top of the box) without the layer being moved, so in a stack too: laying it out again leaves the
+/// text where the import put it.
 #[test]
 fn sketch_text_in_a_stack_stays_put() {
     if !std::path::Path::new("/System/Library/Fonts/Helvetica.ttc").exists() {
@@ -1053,6 +1051,9 @@ fn sketch_text_in_a_stack_stays_put() {
     let stack = doc.nodes().find(|n| n.name == "Stack").unwrap().id;
     let label = doc.nodes().find(|n| n.name == "Label").unwrap().id;
     let before = doc.world_bounds(label).unwrap();
+    // Helvetica at 40 px: 31 + 9 and a fifth more.
+    let (lines, _) = figcraft_text::layout_node(doc.node(label).unwrap()).unwrap();
+    assert!((lines.lines[0].baseline - 39.0).abs() < 1e-9 && (before.y0 - 10.0).abs() < 1e-9, "{:?} in {before:?}", lines.lines[0]);
     figcraft_layout::layout_frame(&mut doc, stack, &crate::measure::TextMeasure);
     let after = doc.world_bounds(label).unwrap();
     assert!((before.y0 - after.y0).abs() < 1e-6, "{before:?} → {after:?}");
