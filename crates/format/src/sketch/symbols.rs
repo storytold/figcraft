@@ -223,10 +223,7 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
     }
     let used = cx.work_left().saturating_sub(budget);
     cx.spend(used);
-    if budget == 0 {
-        // The budget ran out handing overrides on: noted.
-        cx.spend(1);
-    } else if !all {
+    if !all {
         cx.warn("symbol overrides past what the import handles were skipped; those layers keep their symbol's look");
     }
     // The tint: the instance's own (a colour override on it, or its fill), else a graphic master's.
