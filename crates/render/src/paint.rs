@@ -38,7 +38,7 @@ pub fn ts_blend(b: BlendMode) -> tiny_skia::BlendMode {
 
 /// The blend modes [`composite`] draws itself rather than through a tiny-skia mode.
 pub fn own_blend(b: BlendMode) -> bool {
-    matches!(b, BlendMode::PlusDarker | BlendMode::PlusLighter)
+    matches!(b, BlendMode::PlusDarker | BlendMode::PlusLighter) || crate::tones::has(ts_blend(b))
 }
 
 /// Draw `src` (top-left at `at`) onto `dst` at `opacity`, blended by `blend`.
@@ -47,6 +47,8 @@ pub fn composite(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, b
         crate::fx::plus_darker(dst, at, src, opacity);
     } else if blend == BlendMode::PlusLighter {
         crate::fx::plus_lighter(dst, at, src, opacity);
+    } else if crate::tones::has(ts_blend(blend)) {
+        crate::tones::blend(dst, at, src, opacity, ts_blend(blend));
     } else {
         let paint = tiny_skia::PixmapPaint { opacity, blend_mode: ts_blend(blend), ..Default::default() };
         dst.draw_pixmap(at.0, at.1, src.as_ref(), &paint, Transform::identity(), None);
