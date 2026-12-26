@@ -32,6 +32,8 @@ fn card_views_cannot_hide_or_invent_actions() {
     panel["view"]["children"] = json!([card]);
     panel["view"]["children"][0]["children"] = json!([{"type":"text","text":"Nested","children":[{"type":"image"}]}]);
     assert!(parse(&panel).is_err(), "a caption cannot contain more layers");
+    panel["view"]["children"][0]["children"] = json!(vec![json!({"type":"image","name":"Sample","data":"AA=="}); 100]);
+    assert!(parse(&panel).is_err(), "a gallery cannot exceed the image budget even inside one card");
     panel["view"]["children"][0]["children"] = json!(vec![json!({"type":"text","text":"Details"}); 1000]);
     assert!(parse(&panel).is_err(), "bound the tree before constructing widget layers");
 }

@@ -17,6 +17,7 @@ use crate::cmd::{CommandSpec, find_command};
 use crate::params::{get, num, string};
 use crate::{EngineError, Result, Session, bad, spec};
 
+pub use figcraft_plugin::manifest::MAX_PANEL_IMAGES;
 pub use figcraft_plugin::widget::{WidgetKind, WidgetLayout, WidgetNode};
 pub use figcraft_plugin::{Access, MANIFEST_FILE, Manifest, Panel, Param, ParamKind, Placement};
 

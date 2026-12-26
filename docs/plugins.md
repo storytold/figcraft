@@ -738,7 +738,7 @@ For example, this panel puts two cards side by side when there is room.
 
 The root frame holds one card per button. Each card's `target` names a different button.
 The button label heads the card and names it for screen readers. Click anywhere on the
-card, or use Tab and Enter or Space. The whole tree can have up to 256 layers.
+card, or use Tab and Enter or Space. The whole tree can have up to 256 layers, including at most 64 images.
 
 - The root stacks cards vertically by default. With `horizontal`, equal columns fill the
   available width and wrap according to the largest preferred card `width` (80–320,

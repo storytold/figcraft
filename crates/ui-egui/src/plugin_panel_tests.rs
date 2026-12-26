@@ -688,6 +688,32 @@ fn card_panels_wrap_and_activate_the_same_buttons_by_pointer_and_keyboard() {
     }
 }
 
+#[test]
+fn repainting_a_full_gallery_reuses_its_preview_textures() {
+    let pictures: Vec<_> = (1..=64).map(|w| json!({"type":"image","name":"Sample","data":png(w,4)})).collect();
+    let spec = json!({
+        "controls":[{"type":"button","name":"add"}],
+        "view":{"type":"frame","children":[{"type":"frame","target":"add","children":pictures}]}
+    });
+    let mut s = Session::new();
+    open_plugin(&mut s, "org.test.gallery", 2, &module_showing(&spec));
+    let mut u = Ui::new(s);
+    let textures = |u: &Ui| {
+        u.ctx
+            .tex_manager()
+            .read()
+            .allocated()
+            .filter(|(_, meta)| meta.name == "plugin-panel-image")
+            .map(|(id, _)| *id)
+            .collect::<std::collections::HashSet<_>>()
+    };
+    u.frame(vec![]);
+    let first = textures(&u);
+    assert!(!first.is_empty());
+    u.frame(vec![]);
+    assert_eq!(textures(&u), first, "repainting an unchanged gallery should not upload any new textures");
+}
+
 /// A slider shows the value it is dragged to as it moves and calls the plugin back once, with
 /// that value, when let go.
 #[test]

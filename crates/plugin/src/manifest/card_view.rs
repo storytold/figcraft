@@ -3,7 +3,7 @@
 use serde::{Deserialize, Deserializer, de::Error};
 use serde_json::Value;
 
-use super::{MAX_CONTROLS, MAX_LABEL, MAX_PANEL_IMAGE_BYTES, MAX_TEXT, Param, ParamKind, clean, first_duplicate};
+use super::{MAX_CONTROLS, MAX_LABEL, MAX_PANEL_IMAGE_BYTES, MAX_PANEL_IMAGES, MAX_TEXT, Param, ParamKind, clean, first_duplicate};
 use crate::widget::{MAX_NODES, WidgetKind, WidgetLayout, WidgetNode};
 
 pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Box<WidgetNode>>, D::Error> {
@@ -27,6 +27,7 @@ fn shape(root: &Value) -> Result<(), &'static str> {
         return Err("expected a frame of cards");
     }
     let mut count = 1 + cards.len();
+    let mut images = 0;
     for card in cards {
         fields(card, &["type", "target", "layout", "width", "padding", "gap", "radius", "fill", "children"])?;
         if card["type"] != "frame" {
@@ -41,7 +42,13 @@ fn shape(root: &Value) -> Result<(), &'static str> {
         for item in items {
             match item["type"].as_str() {
                 Some("text") => fields(item, &["type", "text", "bold", "color"])?,
-                Some("image") => fields(item, &["type", "name", "data", "width", "height"])?,
+                Some("image") => {
+                    images += 1;
+                    if images > MAX_PANEL_IMAGES {
+                        return Err("too many images in panel view");
+                    }
+                    fields(item, &["type", "name", "data", "width", "height"])?;
+                }
                 _ => return Err("a card can only contain text and images"),
             }
         }

@@ -54,6 +54,8 @@ pub const MAX_PANEL_BYTES: usize = 1024 * 1024;
 /// Largest image in a panel (its file's bytes).
 pub const MAX_PANEL_IMAGE_BYTES: usize = 256 * 1024;
 const MAX_CONTROLS: usize = 64;
+/// Keep an entire gallery within the same image budget as an ordinary panel.
+pub const MAX_PANEL_IMAGES: usize = MAX_CONTROLS;
 /// Longest text parameter value.
 const MAX_TEXT_VALUE: usize = 10_000;
 

@@ -1225,11 +1225,12 @@ fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Valu
 /// Panel images decoded lately, by their `data` (None: it couldn't be shown); the oldest go past
 /// [`IMAGE_CACHE`], so a plugin that keeps changing its pictures doesn't keep every texture.
 type ImageCache = Vec<(Id, Option<egui::TextureHandle>)>;
-const IMAGE_CACHE: usize = 32;
+// A cyclic scan one entry larger than the cache would evict each texture before reuse.
+const IMAGE_CACHE: usize = figcraft_engine::plugins::MAX_PANEL_IMAGES;
 
 fn cached_image(ui: &Ui, data: &str) -> Option<egui::TextureHandle> {
     let (cache, key) = (Id::unique("plugin_images"), Id::unique(data));
-    let cached = ui.data(|d| d.get_temp::<ImageCache>(cache).and_then(|c| c.into_iter().find(|(k, _)| *k == key)));
+    let cached = ui.data_mut(|d| d.get_temp_mut_or_default::<ImageCache>(cache).iter().find(|(k, _)| *k == key).cloned());
     match cached {
         Some((_, tex)) => tex,
         None => {
