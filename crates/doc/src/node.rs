@@ -1330,7 +1330,9 @@ impl Node {
         let moved = if layer > 0.0 { b.inflate(layer, layer) } else { b };
         self.effects.iter().filter(|e| e.visible).fold(moved, |r, e| match &e.kind {
             EffectKind::DropShadow(s) => {
-                let g = s.radius.abs() * blur + self.shadow_spread(s).max(0.0) + miter;
+                // Cast from the outline, it is smaller by a negative spread too.
+                let spread = if s.from_outline { s.spread } else { self.shadow_spread(s).max(0.0) };
+                let g = (s.radius.abs() * blur + spread + miter).max(moved.width().min(moved.height()) / -2.0);
                 let (dx, dy) = s.offset;
                 if g.is_finite() && dx.is_finite() && dy.is_finite() {
                     r.union(moved.inflate(g, g) + figcraft_geom::kurbo::Vec2::new(dx, dy))
