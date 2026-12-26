@@ -18,6 +18,9 @@ mod frames_tests;
 mod path;
 #[cfg(test)]
 mod path_tests;
+mod pdf_image;
+#[cfg(test)]
+mod pdf_image_tests;
 mod proto;
 #[cfg(test)]
 mod proto_tests;
@@ -97,7 +100,7 @@ fn import_parts(
     if let Some(note) = embedded_fonts(&archive.document) {
         warnings.push(note);
     }
-    let images = |r: &str| archive.image(r);
+    let images = |r: &str| pdf_image::read(r, |name| archive.image(name));
     let (mut doc, more) = crate::rest::import_with_networks_plain(&map.json, &images, map.networks, max_nodes)?;
     if archive.document.get("colorSpace").and_then(Value::as_i64) == Some(2) {
         doc.color_profile = figcraft_doc::color::ColorProfile::DisplayP3;
