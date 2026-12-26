@@ -1,5 +1,6 @@
 //! Sketch symbols → components and instances with overrides.
 
+use figcraft_doc::color::BlendMode;
 use figcraft_doc::{Document, Node, NodeKind};
 use serde_json::{Value, json};
 
@@ -294,6 +295,23 @@ fn style_background_in_instances_only_when_included() {
     assert!(instance_of(&doc, "Symbol").0.fills.is_empty());
     assert!(instance_of(&doc, "Frame").0.fills.is_empty());
     assert_eq!(instance_of(&doc, "Shown").0.fills.len(), 1);
+}
+
+/// A blend mode is the layer's that has it: a multiplied master shows plain in its instances, and
+/// an instance multiplies only when it says so.
+#[test]
+fn an_instance_blends_by_its_own_mode() {
+    let blended = |mut l: Value, mode: i64| {
+        l["style"]["contextSettings"] = json!({"_class": "graphicsContextSettings", "blendMode": mode, "opacity": 1});
+        l
+    };
+    let mut m = blended(master("M", "S", "Main", 20.0, 20.0, vec![]), 2);
+    m["groupBehavior"] = json!(1);
+    let i = |id: &str| instance(id, "S", 0.0, 0.0, 20.0, 20.0, &[]);
+    let (doc, _) = open_version("2026.3.1", 196, vec![i("Bare"), blended(i("Normal"), 0), blended(i("Multiplied"), 2)], vec![m]);
+    let multiplies = |name: &str| instance_of(&doc, name).0.blend == BlendMode::Multiply;
+    assert_eq!([multiplies("Bare"), multiplies("Normal"), multiplies("Multiplied")], [false, false, true]);
+    assert_eq!(doc.nodes().find(|n| n.name == "Main").unwrap().blend, BlendMode::Multiply);
 }
 
 /// A symbol clips its layers only with `clippingBehavior` 1, whatever its `groupBehavior`.
