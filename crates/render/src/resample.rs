@@ -42,6 +42,11 @@ fn straight(m: Transform) -> Option<((f64, f64), (f64, f64))> {
     if m.kx.abs() < 1e-6 && m.ky.abs() < 1e-6 { axis(m.sx, m.tx).zip(axis(m.sy, m.ty)) } else { None }
 }
 
+/// Whether [`system`] can draw an image placed by `m`: it turns nothing.
+pub(crate) fn takes(m: Transform) -> bool {
+    straight(m).is_some()
+}
+
 /// The image whose pixel (x, y) is `src`'s pixels weighed by `cols[x]` and `rows[y]`; `None` past
 /// [`MAX_WORK`].
 fn weighted(src: &Pixmap, cols: &[Span], rows: &[Span]) -> Option<Pixmap> {
@@ -147,7 +152,7 @@ pub(crate) fn system(src: &Pixmap, m: Transform, area: IntRect, clip: Rect) -> O
         if sx.abs() > 0.5 || sy.abs() > 0.5 || w < 2 || h < 2 {
             break;
         }
-        let held = crate::layer_budget::Held::take(w / 2, h / 2, 1)?;
+        let held = crate::layer_budget::Held::take(w.div_ceil(2), h.div_ceil(2), 1)?;
         let next = halved(from)?;
         sx *= f64::from(w) / f64::from(next.width());
         sy *= f64::from(h) / f64::from(next.height());

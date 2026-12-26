@@ -200,7 +200,9 @@ fn scaled_by_the_system(ctx: &Ctx, p: &Paint, (w, h): (f64, f64), path: &tiny_sk
     if !(ctx.system_edges && !ctx.magnified_image_pixels && p.visible && p.opacity > 0.0) {
         return None;
     }
-    let (image, transform) = crate::paint::whole_image(img, w, h, ctx.time, ctx.doc)?;
+    let device = ts_transform(xf);
+    let takes = |placed| crate::resample::takes(device.pre_concat(placed));
+    let (image, transform) = crate::paint::whole_image(img, (w, h), ctx.time, ctx.doc, takes)?;
     on_device_pixels(path, xf, limit, p.opacity.clamp(0.0, 1.0), |device, area, clip| {
         crate::resample::system(&image, device.pre_concat(transform), area, clip)
     })

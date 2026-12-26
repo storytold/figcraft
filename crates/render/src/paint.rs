@@ -223,13 +223,24 @@ fn moving_frame(img: &ImagePaint, data: Option<&ImageData>, time: f64, doc: &Doc
 }
 
 /// The image of image paint `img` itself, however small it shows, and where it lies in a `w` × `h`
-/// box (its pixels → the box). `None` for tiles.
-pub(crate) fn whole_image(img: &ImagePaint, w: f64, h: f64, time: f64, doc: &Document) -> Option<(Arc<Pixmap>, Transform)> {
+/// box (its pixels → the box). `None` for tiles, and where that place isn't one the caller `takes`,
+/// before the image is read if its size is known.
+pub(crate) fn whole_image(
+    img: &ImagePaint,
+    (w, h): (f64, f64),
+    time: f64,
+    doc: &Document,
+    takes: impl FnOnce(Transform) -> bool,
+) -> Option<(Arc<Pixmap>, Transform)> {
     if img.scale_mode == ImageScaleMode::Tile {
         return None;
     }
     let (hash, filters) = doc.rendered_image(img);
     let data = doc.images.get(hash);
+    let size = data.map(|d| (f64::from(d.width), f64::from(d.height))).filter(|(iw, ih)| *iw > 0.0 && *ih > 0.0);
+    if size.is_some_and(|(iw, ih)| !takes(image_transform(img, iw, ih, w, h))) {
+        return None;
+    }
     let pm = moving_frame(img, data, time, doc).or_else(|| crate::images::get(hash, data, filters, doc.color_profile))?;
     let (pw, ph) = (f64::from(pm.width()), f64::from(pm.height()));
     let (iw, ih) = crate::images::source_size(data, &pm);

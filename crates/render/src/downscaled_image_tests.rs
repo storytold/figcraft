@@ -253,3 +253,36 @@ fn an_image_of_odd_size_is_halved_from_its_own_pixels() {
         assert_eq!((0..4).map(|y| pix.pixel(1, y).unwrap().red()).collect::<Vec<u8>>(), [0, 0, 0, 64], "{mode:?}");
     }
 }
+
+/// The half an image is drawn from counts for the budget with the odd row and column it keeps.
+#[test]
+fn the_half_of_an_odd_image_counts_whole() {
+    let mut img = Pixmap::new(9, 9).unwrap();
+    img.fill(tiny_skia::Color::WHITE);
+    let (area, clip) = (tiny_skia::IntRect::from_xywh(0, 0, 1, 1).unwrap(), tiny_skia::Rect::from_xywh(0.0, 0.0, 1.0, 1.0).unwrap());
+    let half = tiny_skia::Transform::from_scale(0.5, 0.5);
+    // Five by five pixels of it, and the one drawn.
+    for (limit, fits) in [(103, false), (104, true)] {
+        let (drawn, held) = crate::layer_budget::within(limit, || crate::resample::system(&img, half, area, clip).is_some());
+        assert_eq!(drawn, fits, "{limit} bytes, {held} held");
+    }
+}
+
+/// A turned image isn't scaled as the system does, so the whole of it isn't read for that: only
+/// the copy it is drawn from.
+#[test]
+fn a_turned_image_is_drawn_from_its_small_copy_alone() {
+    let mut img = Pixmap::new(256, 256).unwrap();
+    img.fill(tiny_skia::Color::WHITE);
+    for (key, turn, sides) in [("system-turned", 0.3, vec![64]), ("system-straight", 0.0, vec![16_384])] {
+        let (mut d, page) = image_doc(key, &img, ImageScaleMode::Fill);
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = true;
+        }
+        let id = d.node(page).unwrap().children[0];
+        let n = d.get_mut(id).unwrap();
+        n.transform *= Affine::rotate(turn);
+        render_view(&d, page, &View { origin: (0.0, 0.0), scale: 0.2, width: 60, height: 60 }, &Options::default()).unwrap();
+        assert_eq!(crate::images::cached_sides(key), sides, "{key}");
+    }
+}
