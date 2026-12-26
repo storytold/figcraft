@@ -13,6 +13,8 @@ rust-version = "1.95"
 repository = "https://github.com/storytold/figcraft"
 
 [workspace.dependencies]
+craft-geom = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "d4d1ef7687474a45a8201b3b75aaedfb707306f5" }
+craft-pathops = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "d4d1ef7687474a45a8201b3b75aaedfb707306f5" }
 craft-xml = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "d4d1ef7687474a45a8201b3b75aaedfb707306f5" }
 craft-svg = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "d4d1ef7687474a45a8201b3b75aaedfb707306f5", default-features = false, features = ["tree"] }
 craft-vectordrawable = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "d4d1ef7687474a45a8201b3b75aaedfb707306f5" }

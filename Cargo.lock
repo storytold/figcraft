@@ -3427,6 +3427,8 @@ dependencies = [
 name = "figcraft-pathops"
 version = "0.21.0"
 dependencies = [
+ "craft-geom",
+ "craft-pathops",
  "figcraft-doc",
  "figcraft-geom",
  "linesweeper",

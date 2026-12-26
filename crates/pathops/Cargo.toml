@@ -10,6 +10,8 @@ description = "FigCraft path operations: booleans (union, subtract, intersect, e
 workspace = true
 
 [dependencies]
+craft-geom = { workspace = true }
+craft-pathops = { workspace = true }
 figcraft-geom = { workspace = true }
 figcraft-doc = { workspace = true }
 linesweeper = { workspace = true }
