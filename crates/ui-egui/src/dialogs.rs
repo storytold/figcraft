@@ -226,7 +226,7 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
     }
     let u = &mut app.ui;
     #[cfg(not(target_arch = "wasm32"))]
-    if std::mem::take(&mut u.watchface_open) {
+    if !u.confirm_close && !matches!(u.close_tab, Some(crate::windows::TabClose::Ask(_))) && std::mem::take(&mut u.watchface_open) {
         return;
     }
     if u.menu_input.take().is_some()
