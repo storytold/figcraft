@@ -49,6 +49,8 @@ pub struct Invocation {
     /// The arguments; `Value::Null` when the model sent text that is not JSON.
     pub args: Value,
     pub args_raw: String,
+    /// Opaque continuation data attached to this call by its provider.
+    pub signature: Option<String>,
 }
 
 /// One streamed model step: its text, its tool calls and what it used.
@@ -393,7 +395,24 @@ fn fetch_models(http: &http::Http, provider: &Provider) -> Result<Value, String>
     if provider.api_key.trim().is_empty() {
         headers.retain(|(k, _)| *k == "anthropic-version");
     }
-    http.get_json(&url, &headers)
+    let mut list = http.get_json(&url, &headers)?;
+    if provider.is_gemini() {
+        gemini_models(&mut list);
+    }
+    Ok(list)
+}
+
+/// Google lists resource names as well as bare ids. Use the chat id for both the
+/// model picker and the limits lookup, and keep specialist endpoints out of chat.
+fn gemini_models(list: &mut Value) {
+    let Some(models) = list.get_mut("data").and_then(Value::as_array_mut) else { return };
+    models.retain_mut(|m| {
+        let Some(Value::String(id)) = m.get_mut("id") else { return false };
+        if let Some(bare) = id.strip_prefix("models/") {
+            *id = bare.to_string();
+        }
+        id.starts_with("gemini-") && !["embed", "image", "audio", "tts", "live", "robotics"].iter().any(|kind| id.contains(kind))
+    });
 }
 
 /// Whether a saved conversation exists at `path`. A missing file is the normal first-chat case
@@ -451,6 +470,18 @@ mod history_present_tests {
 mod model_limits_tests {
     use super::{ModelLimits, limits_in};
     use serde_json::json;
+
+    #[test]
+    fn gemini_discovery_keeps_chat_models_and_their_limits() {
+        let mut list = json!({"data": [
+            {"id":"models/gemini-flash-latest", "context_window": 32000},
+            {"id":"gemini-pro-latest"}, {"id":"models/gemini-embedding-001"},
+            {"id":"gemini-3-pro-image-preview"}, {"id":"gemini-live-test"}, {"id":"veo-3"}, {}
+        ]});
+        super::gemini_models(&mut list);
+        assert_eq!(list["data"], json!([{"id":"gemini-flash-latest", "context_window":32000}, {"id":"gemini-pro-latest"}]));
+        assert_eq!(limits_in(&list, "gemini-flash-latest").context_window, Some(32000));
+    }
 
     #[test]
     fn the_selected_models_window_and_output_limit_are_read() {

@@ -314,9 +314,7 @@ impl Agent {
                 }
                 return Err("the answer hit the model's output limit before it finished; ask the agent to continue".into());
             }
-            for call in &step.calls {
-                blocks.push(Block::ToolCall { id: call.id.clone(), name: call.name.clone(), args: call.args.clone() });
-            }
+            blocks.extend(step.calls.iter().map(Block::from));
             if !blocks.is_empty() {
                 self.messages.push(Message { role: Role::Assistant, blocks });
             }
@@ -988,7 +986,7 @@ fn message_chars(m: &Message) -> usize {
         .map(|b| match b {
             Block::Text(t) | Block::Context(t) => t.len(),
             Block::Image(_) => IMAGE_CHARS,
-            Block::ToolCall { name, args, .. } => name.len() + args.to_string().len(),
+            Block::ToolCall { name, args, signature, .. } => name.len() + args.to_string().len() + signature.as_ref().map_or(0, String::len),
             Block::ToolResult { text, images, .. } => text.len() + images.len() * IMAGE_CHARS,
         })
         .sum()
@@ -1683,7 +1681,10 @@ mod tests {
         agent.messages.push(Message::user_text("look at the whole file"));
         agent.messages.push(Message {
             role: Role::Assistant,
-            blocks: ids.iter().map(|id| Block::ToolCall { id: (*id).into(), name: "inspect_document".into(), args: json!({}) }).collect(),
+            blocks: ids
+                .iter()
+                .map(|id| Block::ToolCall { id: (*id).into(), name: "inspect_document".into(), args: json!({}), signature: None })
+                .collect(),
         });
         agent.messages.push(Message {
             role: Role::User,
