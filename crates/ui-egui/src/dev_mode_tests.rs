@@ -641,3 +641,30 @@ fn the_annotation_button_shows_in_developer_mode_and_chooses_the_tool() {
     }
     assert_eq!(button(&mut u).unwrap().toggled(), Some(egui::accesskit::Toggled::False));
 }
+
+#[test]
+fn annotation_comments_toggle_in_the_inspect_code_preview() {
+    use egui::accesskit::Toggled;
+    let mut s = Session::new();
+    let r = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 80, "height": 40, "name": "Target"})).unwrap());
+    s.execute("annotation.add", &json!({"id": r, "label": "Tap here"})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.screen.y = 2200.0;
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let toggle = |u: &mut crate::layers_drag_tests::Ui| {
+        tree(u).into_iter().find(|n| n.role() == Role::CheckBox && n.label() == Some("Include annotations")).unwrap()
+    };
+    let annotated = |u: &mut crate::layers_drag_tests::Ui| {
+        // AccessKit splits the snippet into wrapped lines. Check the complete painted comment.
+        use crate::live_tests::{flat, texts};
+        texts(&flat(&u.frame_output(vec![]).shapes)).iter().any(|(s, _, _)| s.contains("Tap here */"))
+    };
+    assert!(!annotated(&mut u));
+    let checkbox = toggle(&mut u);
+    assert_eq!(checkbox.toggled(), Some(Toggled::False));
+    click(&mut u, centre(&checkbox));
+    assert_eq!(toggle(&mut u).toggled(), Some(Toggled::True));
+    assert!(annotated(&mut u));
+}

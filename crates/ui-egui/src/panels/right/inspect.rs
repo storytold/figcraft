@@ -274,6 +274,7 @@ fn save_original(app: &mut FigApp, id: NodeId, index: usize, stem: &str) {
 /// Write layer `id`'s Uno code and the PNG assets it refers to into a folder the user picks
 /// (`inspect.exportUno`); in the browser, which has no folders, as one zip download.
 pub(crate) fn export_uno(app: &mut FigApp, id: NodeId) {
+    let include = app.ui.dev.include_annotations;
     let done = |app: &mut FigApp, r: &serde_json::Value| {
         let files = r["files"].as_array().map_or(0, Vec::len);
         let skipped = r["skipped"].as_array().map_or(0, Vec::len);
@@ -286,7 +287,7 @@ pub(crate) fn export_uno(app: &mut FigApp, id: NodeId) {
     if app.services.downloads() {
         let name = format!("{}.zip", app.session.doc().ok().and_then(|d| d.node(id)).map_or("Uno", |n| n.name.as_str()));
         let name = figcraft_engine::cmd::file::safe_file_name(&name);
-        if let Some(r) = app.run("inspect.exportUno", serde_json::json!({"id": id, "zip": true}))
+        if let Some(r) = app.run("inspect.exportUno", serde_json::json!({"id": id, "zip": true, "includeAnnotations": include}))
             && app.download(&name, &r)
         {
             done(app, &r);
@@ -294,7 +295,7 @@ pub(crate) fn export_uno(app: &mut FigApp, id: NodeId) {
         return;
     }
     app.pick_folder(tr("Export to folder…"), move |app, dir| {
-        if let Some(r) = app.run("inspect.exportUno", serde_json::json!({"id": id, "dir": dir.to_string_lossy()})) {
+        if let Some(r) = app.run("inspect.exportUno", serde_json::json!({"id": id, "dir": dir.to_string_lossy(), "includeAnnotations": include})) {
             done(app, &r);
         }
     });
@@ -304,6 +305,7 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let Ok(ds) = app.session.ds() else { return };
     let doc = ds.doc.clone();
+    let revision = (ds.uid, ds.revision);
     let sel = ds.selection.clone();
     let Some(first) = sel.first().copied() else {
         widgets::section_header(ui, tr("Inspect"), &[], false);
@@ -406,13 +408,32 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
             });
         }
     });
+    let can_annotate = plugin.is_none() && lang != CodeLang::Raw;
+    if can_annotate {
+        row(ui, 32.0, |ui| {
+            if widgets::checkbox(ui, app.ui.dev.include_annotations, tr("Include annotations")) {
+                app.ui.dev.include_annotations = !app.ui.dev.include_annotations;
+            }
+        });
+    }
     // A component tried with other values isn't what the folder export writes.
     let exportable = plugin.is_none() && lang == CodeLang::Uno && played.is_none();
     let code = match generated {
         Some(Ok(code)) => code,
         None if plugin.is_none() => {
             let code = played.unwrap_or_else(|| crate::dev_mode::code(app, ui, first, lang));
-            Arc::new(if rem { figcraft_engine::codegen::px_to_rem(&code, 16.0) } else { code })
+            let code = if rem { figcraft_engine::codegen::px_to_rem(&code, 16.0) } else { code };
+            Arc::new(if can_annotate && app.ui.dev.include_annotations {
+                let key = (revision.0, revision.1, first, lang);
+                let cache = &mut app.ui.dev.comments;
+                if cache.as_ref().is_some_and(|(k, _)| *k != key) {
+                    *cache = None;
+                }
+                let (_, comments) = cache.get_or_insert_with(|| (key, figcraft_engine::codegen::CodeComments::new(&doc, first, lang)));
+                comments.insert(code)
+            } else {
+                code
+            })
         }
         pending_or_failed => {
             let error = pending_or_failed.and_then(Result::err);
