@@ -50,6 +50,9 @@ pub struct Ctx<'a, 'd> {
     /// Drawing a mask's pixels: a shown mask in it masks without drawing itself too (nested shown
     /// masks would otherwise draw twice at each level).
     pub masking: bool,
+    /// Letters are drawn as designed, not where the system's text drawing puts them
+    /// ([`has_letters_on_pixels`]): for what lies under or over text an export has as vectors.
+    pub designed_letters: bool,
     /// [`crate::Options::dark_sections`].
     pub dark_sections: bool,
 }
@@ -1091,11 +1094,11 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let Some(_held) = crate::layer_budget::Held::take(lw, lh, 1) else { return };
     let Some(mut layer) = Pixmap::new(lw, lh) else { return };
     let lxf = Affine::translate((-f64::from(lx), -f64::from(ly))) * xf;
-    let letters = letters_on_pixels(n, lxf);
+    let letters = if ctx.designed_letters { None } else { letters_on_pixels(n, lxf) };
     let shape = letters.clone().or_else(|| node_outline(ctx.doc, n));
     // Background blur and glass: the whole backdrop under the layer (every surface below this
     // one, composited), through the shape, under the content.
-    let back_shape = if backdrop::has_effects(n) { backdrop::outline(ctx.doc, n) } else { None };
+    let back_shape = if backdrop::has_effects(n) { letters.clone().or_else(|| backdrop::outline(ctx.doc, n)) } else { None };
     let read_backdrop = |pix: &Pixmap| back_shape.as_ref().and_then(|sh| backdrop_layer(ctx, pix, n, sh, (lx, ly), (lw, lh), lxf));
     // With drop shadows too, the layer casts them from what it paints, not from the backdrop, and
     // the backdrop is read again once they lie under it (a shadow showing behind is seen through
@@ -1598,7 +1601,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             let mut by_style: HashMap<usize, BezPath> = HashMap::new();
             // Letters on the pixels the system's text drawing puts them on. A stroke follows the
             // outline as designed, so stroked text keeps it.
-            let on_pixels = has_letters_on_pixels(n, t);
+            let on_pixels = !ctx.designed_letters && has_letters_on_pixels(n, t);
             for g in &layout.glyphs {
                 match g.color(gs) {
                     Some(figcraft_text::ColorInk::Bitmap(bitmap, place)) => ink.push((g.style, Ink::Bitmap(bitmap, place))),

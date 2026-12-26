@@ -7,6 +7,18 @@ use figcraft_doc::{NodeKind, TextData};
 
 /// A black `H` of `size` at `y` on a grey page, changed by `edit`.
 fn letter(size: f64, y: f64, edit: impl FnOnce(&mut figcraft_doc::Node, &mut TextData)) -> Pixmap {
+    let (d, p, _) = scene(size, y, edit);
+    whole(&d, p)
+}
+
+const VIEW: View = View { origin: (0.0, 0.0), scale: 1.0, width: 100, height: 100 };
+
+fn whole(d: &Document, p: NodeId) -> Pixmap {
+    render_view(d, p, &VIEW, &Options::default()).unwrap()
+}
+
+/// [`letter`]'s document, page and text.
+fn scene(size: f64, y: f64, edit: impl FnOnce(&mut figcraft_doc::Node, &mut TextData)) -> (Document, NodeId, NodeId) {
     figcraft_text::scan_system_fonts();
     let (mut d, p) = page();
     let id = d.create(p, NodeKind::Text(TextData::new("H").into()), "T", 20.0, y, 1.0, 1.0).unwrap();
@@ -18,7 +30,7 @@ fn letter(size: f64, y: f64, edit: impl FnOnce(&mut figcraft_doc::Node, &mut Tex
     if let Some(size) = figcraft_text::auto_size(n) {
         (n.width, n.height) = size;
     }
-    render_view(&d, p, &View { origin: (0.0, 0.0), scale: 1.0, width: 100, height: 100 }, &Options::default()).unwrap()
+    (d, p, id)
 }
 
 /// The rows of a black `H` (of `size`) at `y` that are neither all background nor as dark as its
@@ -108,4 +120,52 @@ fn letters_on_a_path_are_as_designed() {
     };
     let off = draw(true).data().iter().zip(draw(false).data()).map(|(a, b)| a.abs_diff(*b)).max();
     assert!(off <= Some(2), "{off:?}");
+}
+
+/// A blurred backdrop shows through the letters as they are drawn: letters on the same pixels
+/// have the same behind them wherever their box falls between pixels.
+#[test]
+fn a_blurred_backdrop_shows_through_the_letters_as_drawn() {
+    use figcraft_color::{Color, Paint};
+    use figcraft_doc::{Blur, Effect, EffectKind};
+    let pane = |y: f64, blurred: bool| {
+        let (mut d, p, id) = scene(40.0, y, |n, t| {
+            t.system_text = true;
+            if blurred {
+                n.fills = vec![Paint { opacity: 0.1, ..Paint::solid(Color::WHITE) }];
+                n.effects = vec![Effect { kind: EffectKind::BackgroundBlur(Blur::uniform(8.0)), visible: true }];
+            }
+        });
+        for x in 0..25 {
+            let s = d.create(p, NodeKind::Rectangle, "Stripe", f64::from(x) * 4.0, 0.0, 2.0, 100.0).unwrap();
+            d.get_mut(s).unwrap().fills = vec![Paint::solid(Color::from_hex("#ff0000").unwrap())];
+        }
+        d.reorder(id, 25).unwrap();
+        whole(&d, p)
+    };
+    let off = |a: &Pixmap, b: &Pixmap| a.data().iter().zip(b.data()).map(|(a, b)| a.abs_diff(*b)).max();
+    let ys: Vec<f64> = (0..10).map(|i| 20.0 + f64::from(i) / 10.0).collect();
+    let mut pairs = 0;
+    for w in ys.windows(2).filter(|w| off(&pane(w[0], false), &pane(w[1], false)) == Some(0)) {
+        pairs += 1;
+        let worst = off(&pane(w[0], true), &pane(w[1], true));
+        assert!(worst <= Some(1), "at {w:?}: {worst:?}");
+    }
+    assert!(pairs > 5, "{pairs}");
+}
+
+/// What a text casts in an export that has it as vectors is drawn from its letters as designed.
+#[test]
+fn text_drawn_for_a_vector_export_has_its_letters_as_designed() {
+    let (d, _, id) = scene(40.0, 20.3, |_, t| t.system_text = true);
+    let n = d.node(id).unwrap();
+    let mut want = Pixmap::new(100, 100).unwrap();
+    let (path, rule) = node_outline(&d, n).unwrap();
+    let xf = tiny_skia::Transform::from_translate(20.0, 20.3);
+    want.fill_path(&draw::ts_path(&path).unwrap(), &tiny_skia::Paint { anti_alias: true, ..Default::default() }, rule, xf, None);
+    let off = |how| {
+        let got = render_alone(&d, id, &VIEW, how, false).unwrap();
+        want.pixels().iter().zip(got.pixels()).map(|(a, b)| a.alpha().abs_diff(b.alpha())).max().unwrap()
+    };
+    assert!(off(Alone::Plain) <= 2 && off(Alone::WithEffects) > 20, "{} {}", off(Alone::Plain), off(Alone::WithEffects));
 }
