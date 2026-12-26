@@ -1110,7 +1110,8 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
     out
 }
 
-/// A plain copy of outline mask `n` when its style shows something (fills, borders or effects).
+/// A plain copy of outline mask `n` when its style shows something (fills, borders or effects), or,
+/// for an instance, its layers do.
 /// An alpha mask only masks.
 fn drawn_mask(n: &Value) -> Option<Value> {
     if n.get("isMask").and_then(Value::as_bool) != Some(true) || n.get("maskType").and_then(Value::as_str) == Some("ALPHA") {
@@ -1118,7 +1119,8 @@ fn drawn_mask(n: &Value) -> Option<Value> {
     }
     let shows =
         |key: &str| n.get(key).and_then(Value::as_array).is_some_and(|l| l.iter().any(|p| p.get("visible").and_then(Value::as_bool) != Some(false)));
-    if !(shows("fills") || shows("strokes") || shows("effects")) {
+    let holds = n.get("type").and_then(Value::as_str) == Some("INSTANCE") && shows("children");
+    if !(holds || shows("fills") || shows("strokes") || shows("effects")) {
         return None;
     }
     let mut copy = n.clone();

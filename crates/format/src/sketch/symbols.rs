@@ -262,6 +262,7 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
     for k in node.get_mut("children").and_then(Value::as_array_mut).into_iter().flatten() {
         prefix_ids(k, &prefix, 0);
     }
+    super::tree::mask(l, &mut node);
     Some(Value::Object(node))
 }
 

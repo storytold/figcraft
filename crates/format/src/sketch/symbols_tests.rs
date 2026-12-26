@@ -445,3 +445,20 @@ fn swap_to_a_missing_symbol_keeps_the_original() {
     assert!(doc.subtree(inst.id).into_iter().filter_map(|i| doc.node(i)).any(|n| n.name == "Dot A"));
     assert!(!warnings.iter().any(|w| w.contains("empty frames")), "{warnings:?}");
 }
+
+/// An instance can be the mask of the layers after it: it clips them by what it draws, and shows
+/// itself under them as other masks do.
+#[test]
+fn an_instance_masks_the_layers_after_it() {
+    let mut clip = instance("Clip", "S1", 0.0, 0.0, 40.0, 40.0, &[]);
+    clip["hasClippingMask"] = json!(true);
+    clip["clippingMaskMode"] = json!(0);
+    let dot = styled(rect("Dot", 0.0, 0.0, 10.0, 10.0), "fills", json!([solid_fill(1.0, 0.0, 0.0, 1.0)]));
+    let under = styled(rect("Under", 0.0, 0.0, 40.0, 40.0), "fills", json!([solid_fill(0.0, 0.0, 1.0, 1.0)]));
+    let (doc, _) = open(vec![group("G", 0.0, 0.0, 40.0, 40.0, vec![clip, under])], vec![master("M1", "S1", "Shape", 40.0, 40.0, vec![dot])]);
+    let clip = named(&doc, "Clip").into_iter().find(|n| n.is_mask).expect("the instance masks");
+    assert_eq!(clip.mask_type, figcraft_doc::MaskType::Vector);
+    let drawn = named(&doc, "Clip (drawn)");
+    assert_eq!(drawn.len(), 1, "and shows itself");
+    assert!(!drawn[0].is_mask);
+}
