@@ -81,6 +81,24 @@ fn it_spreads_and_moves_by_fractions_of_a_pixel() {
     }
 }
 
+/// The fill and an outside stroke shrink as one shape: a square 40 wide with a stroke of 4 casts one 48
+/// wide, 42 when shrunk by 3.
+#[test]
+fn a_stroked_layer_shrinks_as_one_shape() {
+    for (kind, marked) in [(NodeKind::Rectangle, true), (NodeKind::Frame, true), (NodeKind::Rectangle, false)] {
+        let (mut d, n) = layer(kind.clone(), 1.0, vec![shadow((0.0, 60.0), -3.0)]);
+        let node = d.get_mut(n).unwrap();
+        if let EffectKind::DropShadow(s) = &mut node.effects[0].kind {
+            s.from_outline = marked;
+        }
+        node.clip = true;
+        node.strokes = vec![Paint::solid(Color::WHITE)];
+        (node.stroke.weight, node.stroke.align) = (4.0, figcraft_doc::StrokeAlign::Outside);
+        let at = alphas(&d, n, [(50, 78), (50, 79), (50, 81), (50, 100), (50, 120), (50, 121), (28, 100), (29, 100), (70, 100), (71, 100)]);
+        assert_eq!(at, [0, 255, 255, 255, 255, 0, 0, 255, 255, 0], "{kind:?}, from the outline {marked}");
+    }
+}
+
 /// An export takes in the spread an unclipped frame's shadow is drawn with.
 #[test]
 fn an_unclipped_frames_export_takes_in_the_spread() {

@@ -72,6 +72,9 @@ impl Default for SvgOptions {
 struct Casters {
     /// Of the shadows marked [`Shadow::from_outline`].
     solid: Option<Vec<Outline>>,
+    /// The layer's own pixels, moved past its paints, hide its shadows (see
+    /// [`shadow::hiding_cover`](figcraft_render::shadow::hiding_cover)): only its filter has them.
+    blurred: bool,
     /// Of the others, those with a spread.
     silhouette: Option<Vec<Outline>>,
 }
@@ -79,10 +82,11 @@ struct Casters {
 impl Casters {
     fn new(doc: &Document, n: &Node) -> Self {
         let solid = figcraft_render::shadow::solid_outline(doc, n);
-        let spreads = |s: &Shadow| s.spread != 0.0 && !(s.from_outline && solid.is_some());
+        let blurred = n.effects.iter().any(|e| matches!(e.kind, EffectKind::LayerBlur(_)) && e.reach() > 0.0);
+        let spreads = |s: &Shadow| s.spread != 0.0 && !(s.from_outline && solid.is_some() && (s.show_behind || !blurred));
         let any = n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if spreads(s)));
         let silhouette = if any { figcraft_render::shadow::silhouette(doc, n) } else { None };
-        Casters { solid, silhouette }
+        Casters { solid, blurred, silhouette }
     }
 
     fn is_empty(&self) -> bool {
@@ -91,7 +95,7 @@ impl Casters {
 
     /// What casts `s`; `None`: the layer's pixels.
     fn of(&self, s: &Shadow) -> Option<&[Outline]> {
-        let solid = self.solid.as_deref().filter(|_| s.from_outline);
+        let solid = self.solid.as_deref().filter(|_| s.from_outline && (s.show_behind || !self.blurred));
         solid.or_else(|| self.silhouette.as_deref().filter(|_| s.spread != 0.0))
     }
 }

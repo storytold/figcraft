@@ -14,7 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use figcraft_color::{Paint, PaintKind};
-use figcraft_doc::{Document, EffectKind, Node, NodeKind, SPREAD_MITER_LIMIT, Shadow};
+use figcraft_doc::{BoolOp, Document, EffectKind, Node, NodeKind, SPREAD_MITER_LIMIT, Shadow};
 use figcraft_geom::{Affine, BezPath};
 use tiny_skia::{FillRule, Pixmap, PixmapPaint, Transform};
 
@@ -41,6 +41,13 @@ pub fn silhouette(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
 /// patterns for fills: those cast from their pixels.
 pub fn solid_outline(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
     drop_shadows(n).any(|s| s.from_outline).then(|| outlines_with(doc, n, |f| f.visible && f.opacity > 0.0, true)).flatten()
+}
+
+/// `outlines` as one; `None` where they are too complex for that.
+fn union(outlines: &[Outline]) -> Option<Outline> {
+    let simple = |(p, rule): &Outline| Some((figcraft_pathops::simplify_with_rule(p, *rule == FillRule::EvenOdd).ok()?, BoolOp::Union));
+    let operands = outlines.iter().map(simple).collect::<Option<Vec<_>>>()?;
+    crate::boolean::fold_cached(&operands).map(|p| (p, FillRule::EvenOdd))
 }
 
 /// The area a node's paints cover, in local space: the outline of its visible fills (translucent
@@ -102,6 +109,13 @@ fn outlines_with(doc: &Document, n: &Node, fill_counts: fn(&Paint) -> bool, kids
         if let Some(g) = geom {
             out.push(((*stroke_area(n, &g, closed)).clone(), stroke_rule(n, closed)));
         }
+    }
+    // Shrunk, the fill and the stroke are one shape: not each by itself, from the edge they share too.
+    if out.len() > 1
+        && drop_shadows(n).any(|s| s.spread < 0.0)
+        && let Some(one) = union(&out)
+    {
+        out = vec![one];
     }
     (!out.is_empty()).then_some(out)
 }

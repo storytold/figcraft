@@ -46,3 +46,21 @@ fn other_shadows_beside_it_still_come_from_the_pixels() {
         assert_eq!(from_pixels(&svg(&[(true, 0.0), (false, spread)])), 1, "spread {spread}");
     }
 }
+
+/// Under a blurred layer that hides it, a shadow comes from the pixels: they are what hides it.
+#[test]
+fn a_shadow_hidden_by_a_blurred_layer_is_cut_out_by_its_pixels() {
+    for (show_behind, pixels) in [(false, 1), (true, 0)] {
+        let mut d = Document::new("blurred");
+        let p = d.first_page().unwrap();
+        let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 40.0, 40.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        let s = Shadow { color: Color::BLACK, offset: (0.0, 4.0), from_outline: true, show_behind, ..Shadow::default() };
+        let blur = figcraft_doc::Blur { radius: 6.0, ..Default::default() };
+        n.effects = [EffectKind::DropShadow(s), EffectKind::LayerBlur(blur)].map(|kind| Effect { kind, visible: true }).into();
+        n.fills = vec![Paint::solid(Color::WHITE)];
+        n.fills[0].opacity = 0.5;
+        let svg = export_svg(&d, &[r], &SvgOptions::default()).unwrap();
+        assert_eq!((from_pixels(&svg), svg.matches(r#"operator="out""#).count()), (pixels, pixels), "shows behind {show_behind}: {svg}");
+    }
+}
