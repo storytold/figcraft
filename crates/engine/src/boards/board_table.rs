@@ -328,8 +328,13 @@ fn make_cell(doc: &mut Document, row: NodeId, index: Option<usize>, width: f64, 
         n.child_layout.min_h = Some(CELL_H);
         n.child_layout.min_w = Some(MIN_CELL);
     })?;
-    add_text(doc, cell, text, TEXT_SIZE, INK, TextAlignH::Left, (width - CELL_PAD[1] - CELL_PAD[3]).max(1.0))?;
+    add_cell_text(doc, cell, width, text)?;
     Ok(cell)
+}
+
+/// Cell `cell`'s text layer of `text`, `width` being the cell's.
+fn add_cell_text(doc: &mut Document, cell: NodeId, width: f64, text: &str) -> Result<NodeId> {
+    add_text(doc, cell, text, TEXT_SIZE, INK, TextAlignH::Left, (width - CELL_PAD[1] - CELL_PAD[3]).max(1.0))
 }
 
 /// A row of `texts` in columns of `widths` (as many).
@@ -985,10 +990,69 @@ pub fn active_cells(s: &Session) -> Vec<NodeId> {
 /// cell (a column line, the table's edge).
 pub(crate) fn edit_cell(s: &mut Session, doc: &Document, leaf: NodeId) -> Result<bool> {
     let Some(cell) = cell_of(doc, leaf) else { return Ok(false) };
-    let Some(text) = cells(doc, cell).into_iter().find(|c| doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))) else {
-        return Ok(false);
+    type_in(s, cell)?;
+    Ok(true)
+}
+
+/// Cell `cell`'s text layer.
+fn text_in(doc: &Document, cell: NodeId) -> Option<NodeId> {
+    cells(doc, cell).into_iter().find(|c| doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))))
+}
+
+/// Typing in cell `cell`'s text, all of it selected. A cell without a text layer (one emptied
+/// before emptied cell text was kept) gets a new one, in the typing's undo step.
+fn type_in(s: &mut Session, cell: NodeId) -> Result<()> {
+    s.begin_interaction("Edit text")?;
+    let text = match text_in(s.doc()?, cell) {
+        Some(t) => t,
+        None => {
+            let ds = s.ds_mut()?;
+            let before = ds.doc.clone();
+            let width = before.get(cell)?.width;
+            let doc = ds.doc_mut();
+            let t = add_cell_text(doc, cell, width, "")?;
+            crate::normalize(doc, &before);
+            t
+        }
     };
     textedit::begin(s, text, None, false)?;
-    textedit::key(s, "SelectAll", false, false, false)?;
+    textedit::key(s, "SelectAll", false, false, false)
+}
+
+/// The table cell whose text text layer `id` is.
+pub(crate) fn cell_of_text(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let cell = doc.node(id)?.parent?;
+    (cell_of(doc, cell) == Some(cell) && text_in(doc, cell) == Some(id)).then_some(cell)
+}
+
+/// Tab (Shift+Tab: `back`) while typing in table cell text `text`: typing ends as Escape ends it
+/// and goes on in the next (previous) cell in reading order, all of its text selected, from a
+/// row's last cell to the next row's first (and back). Tab in the table's last cell adds a row
+/// (`board.tableEdit {action: addRow}`, one undo step) and types in its first cell; Shift+Tab in
+/// the first cell, or Tab in the last of a table that has the most rows, does nothing. False when
+/// `text` isn't a cell's text.
+pub(crate) fn tab_cell(s: &mut Session, text: NodeId, back: bool) -> Result<bool> {
+    let doc = s.doc()?;
+    let Some(cell) = cell_of_text(doc, text) else { return Ok(false) };
+    let Some(table) = table_of(doc, cell) else { return Ok(false) };
+    let rows = parts(doc, table).0;
+    let order: Vec<NodeId> = rows.iter().flat_map(|r| cells(doc, *r)).collect();
+    let Some(at) = order.iter().position(|c| *c == cell) else { return Ok(false) };
+    let next = if back { at.checked_sub(1) } else { Some(at + 1) }.and_then(|i| order.get(i).copied());
+    if next.is_none() && (back || rows.len() >= MAX_ROWS) {
+        return Ok(true);
+    }
+    textedit::end(s)?;
+    let next = match next {
+        Some(c) => Some(c),
+        None => {
+            s.execute("board.tableEdit", &json!({"id": table, "action": "addRow"}))?;
+            let doc = s.doc()?;
+            parts(doc, table).0.last().and_then(|r| cells(doc, *r).first().copied())
+        }
+    };
+    if let Some(c) = next {
+        type_in(s, c)?;
+    }
     Ok(true)
 }

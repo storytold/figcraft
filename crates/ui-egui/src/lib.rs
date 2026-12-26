@@ -85,6 +85,8 @@ mod board_picker_tests;
 #[cfg(test)]
 mod board_stack_ui_tests;
 #[cfg(test)]
+mod board_table_ui_tests;
+#[cfg(test)]
 mod board_ui_tests;
 #[cfg(test)]
 mod bound_paint_chip_tests;
