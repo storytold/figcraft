@@ -57,10 +57,28 @@ pub(crate) fn clip(mask: &mut Mask, path: &tiny_skia::Path, rule: FillRule, xf: 
 
 /// [`fill`] with finer edges, or `None` (nothing drawn) for a path that keeps tiny-skia's.
 fn fill_finer(pix: &mut Pixmap, path: &tiny_skia::Path, paint: &Paint, rule: FillRule, xf: Transform) -> Option<()> {
-    // Only these give the same from the paint alone, already cut to the edges.
+    use tiny_skia::BlendMode as B;
+    // The paint alone, already cut to the edges, gives the same by these: what they give goes from
+    // the backdrop to the blend in step with the paint's coverage. Clearing is taking it out.
     let onto = match paint.blend_mode {
-        tiny_skia::BlendMode::SourceOver => tiny_skia::BlendMode::SourceOver,
-        tiny_skia::BlendMode::Clear => tiny_skia::BlendMode::DestinationOut,
+        b @ (B::SourceOver
+        | B::Plus
+        | B::Multiply
+        | B::Screen
+        | B::Overlay
+        | B::Darken
+        | B::Lighten
+        | B::ColorDodge
+        | B::ColorBurn
+        | B::HardLight
+        | B::SoftLight
+        | B::Difference
+        | B::Exclusion
+        | B::Hue
+        | B::Saturation
+        | B::Color
+        | B::Luminosity) => b,
+        B::Clear => B::DestinationOut,
         _ => return None,
     };
     if !paint.anti_alias {
@@ -68,7 +86,7 @@ fn fill_finer(pix: &mut Pixmap, path: &tiny_skia::Path, paint: &Paint, rule: Fil
     }
     let Some((edges, (x, y))) = finer(path, rule, xf, (pix.width() as i32, pix.height() as i32))? else { return Some(()) };
     let mut alone = Pixmap::new(edges.width(), edges.height())?;
-    let mut paint = Paint { blend_mode: tiny_skia::BlendMode::SourceOver, ..paint.clone() };
+    let mut paint = Paint { blend_mode: B::SourceOver, ..paint.clone() };
     paint.shader.transform(xf.post_translate(-(x as f32), -(y as f32)));
     let all = PathBuilder::from_rect(Rect::from_xywh(0.0, 0.0, edges.width() as f32, edges.height() as f32)?);
     alone.fill_path(&all, &paint, FillRule::Winding, Transform::identity(), Some(&edges));
@@ -111,6 +129,8 @@ fn on_pixels(path: &tiny_skia::Path, xf: Transform) -> bool {
             let b = path.bounds();
             (p.x == b.left() || p.x == b.right()) && (p.y == b.top() || p.y == b.bottom())
         })
+        // Each side along one of the box's: a triangle has corners of it too.
+        && path.points().iter().zip(path.points().iter().cycle().skip(1)).all(|(a, b)| a.x == b.x || a.y == b.y)
 }
 
 /// Each pixel of `to` as the mean of its [`FINER`] × [`FINER`] pixels of `from`.
@@ -151,6 +171,61 @@ mod tests {
             let got = f32::from(pix.pixel(10, 10).unwrap().alpha()) / 255.0;
             assert!((got - part).abs() <= 1.0 / 32.0 + 0.01, "{part}: {got}");
             assert_eq!([3, 4, 9, 11].map(|x| pix.pixel(x, 10).unwrap().alpha()), [0, 255, 255, 0]);
+        }
+    }
+
+    /// Three corners of a box on whole pixels are no box: the slanted side has edges.
+    #[test]
+    fn a_triangle_on_whole_pixels_has_an_edge() {
+        let mut pb = PathBuilder::new();
+        pb.move_to(2.0, 2.0);
+        pb.line_to(9.0, 2.0);
+        pb.line_to(2.0, 5.0);
+        pb.close();
+        let path = pb.finish().unwrap();
+        let mut pix = Pixmap::new(12, 8).unwrap();
+        fill(&mut pix, &path, &black(), FillRule::Winding, Transform::identity(), true);
+        // The side runs from 9 to 2 as it goes from 2 to 5 down.
+        for y in 2..5u32 {
+            let ink: f32 = (0..12).map(|x| f32::from(pix.pixel(x, y).unwrap().alpha()) / 255.0).sum();
+            let want = 7.0 - 7.0 * (y as f32 - 1.5) / 3.0;
+            assert!((ink - want).abs() < 0.05, "row {y}: {ink}, not {want}");
+        }
+        assert!(on_pixels(&slab(4.0, 10.0), Transform::identity()));
+    }
+
+    /// Whatever a paint blends by, a side covering part of a pixel takes it that part of the way.
+    #[test]
+    fn an_edge_covers_its_share_whatever_the_blend() {
+        use tiny_skia::{BlendMode, Color};
+        let (part, back) = (0.3, Color::from_rgba8(180, 120, 60, 255));
+        for blend_mode in [
+            BlendMode::Multiply,
+            BlendMode::Screen,
+            BlendMode::Overlay,
+            BlendMode::Darken,
+            BlendMode::Lighten,
+            BlendMode::ColorDodge,
+            BlendMode::ColorBurn,
+            BlendMode::HardLight,
+            BlendMode::SoftLight,
+            BlendMode::Difference,
+            BlendMode::Exclusion,
+            BlendMode::Hue,
+            BlendMode::Saturation,
+            BlendMode::Color,
+            BlendMode::Luminosity,
+        ] {
+            let mut pix = Pixmap::new(20, 20).unwrap();
+            pix.fill(back);
+            let mut paint = Paint { blend_mode, ..black() };
+            paint.set_color_rgba8(90, 200, 240, 255);
+            fill(&mut pix, &slab(4.0, 10.0 + part), &paint, FillRule::Winding, Transform::identity(), true);
+            let at = |x: u32| pix.pixel(x, 10).map(|p| [p.red(), p.green(), p.blue()].map(f32::from)).unwrap();
+            for ((under, all), edge) in at(15).into_iter().zip(at(7)).zip(at(10)) {
+                let want = under + (all - under) * part;
+                assert!((edge - want).abs() <= 1.5 + (all - under).abs() * 0.04, "{blend_mode:?}: {edge}, not {want} ({under} to {all})");
+            }
         }
     }
 
