@@ -1,0 +1,451 @@
+use super::*;
+use figcraft_doc::{Document, NodeId, NodeKind, TextData};
+use figcraft_engine::{
+    DocState, Session,
+    cmd::file::watchface_resources::{PixelCell, SampleMode, SampleRole},
+};
+use std::path::PathBuf;
+struct Pick(Option<PathBuf>);
+impl crate::Services for Pick {
+    fn pick_save(&mut self, _: &str, name: &str, exts: &[&str]) -> crate::DialogFuture {
+        assert_eq!(name, "watchface-resources.zip");
+        assert_eq!(exts, &["zip"]);
+        Box::pin(std::future::ready(self.0.clone()))
+    }
+}
+fn session() -> (Session, NodeId, NodeId) {
+    let mut d = Document::new("synthetic pair");
+    let page = d.pages[0];
+    let a = d.create(page, NodeKind::Frame, "Day", 0., 0., 466., 466.).unwrap();
+    let b = d.create(page, NodeKind::Frame, "Night", 500., 0., 466., 466.).unwrap();
+    for root in [a, b] {
+        d.create(root, NodeKind::Text(TextData::new("10:08").into()), "Time", 172., 206., 120., 54.).unwrap();
+    }
+    let mut ds = DocState::new(d, None);
+    ds.selection = vec![a, b];
+    let mut s = Session::new();
+    s.docs[s.active] = ds;
+    (s, a, b)
+}
+fn ready(app: &mut FigApp, a: NodeId) -> Vec<u8> {
+    let ds = app.session.ds().unwrap();
+    let mut setup = WatchfaceSetup::capture(ds).unwrap();
+    setup.assign_active(a).unwrap();
+    for mode in [SampleMode::Active, SampleMode::Aod] {
+        for (i, role) in
+            [SampleRole::HourHigh, SampleRole::HourLow, SampleRole::Colon, SampleRole::MinuteHigh, SampleRole::MinuteLow].into_iter().enumerate()
+        {
+            setup.set_cell(mode, role, PixelCell { x: 172 + i as u32 * 24, y: 195, width: 24, height: 76 }).unwrap();
+        }
+    }
+    let prepared = Arc::new(setup.prepare(ds).unwrap());
+    let origin = app.windows.current;
+    let (uid, presentation) = app.windows.presentation(&app.session, origin);
+    let stamp = ExportStamp { token: 1, origin, uid, presentation, selection_revision: app.session.document_selection_revision() };
+    let bytes = figcraft_format::zip_files([("manifest.json", b"synthetic test only".as_slice())]).unwrap();
+    app.watchface_export = Some(WatchfaceExportState {
+        stamp,
+        phase: Phase::Ready { prepared, roots: None, archive: WatchfaceKitArchive { bytes: bytes.clone(), source_sha256: "test-only".into() } },
+    });
+    app.ui.watchface_open = true;
+    bytes
+}
+struct Temp(PathBuf);
+impl Temp {
+    fn new(tag: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        for _ in 0..16 {
+            let p = std::env::temp_dir().join(format!(
+                "figcraft-watchface-ui-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&p) {
+                Ok(()) => return Self(p),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("private test directory: {e}"),
+            }
+        }
+        panic!("no unused private test directory")
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+#[test]
+fn native_export_dialog_has_real_watchface_row_and_click_opens_setup() {
+    let (s, _, _) = session();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.app.ui.export_preview = true;
+    let labels = crate::export_preview_tests::labelled(&mut u);
+    let row = labels.iter().find(|(s, _)| s == "Watchface resource ZIP (HWHD09)").expect("watchface export row").1;
+    crate::export_preview_tests::click(&mut u, row);
+    assert!(u.app.ui.watchface_open);
+    assert!(matches!(u.app.watchface_export.as_ref().map(|s| &s.phase), Some(Phase::Setup(_))));
+    assert!(!u.app.ui.export_preview);
+}
+#[test]
+fn direct_person_launch_allowed_synthetic_not_allowed_and_no_duplicate() {
+    let (s, _, _) = session();
+    let mut app = FigApp::new(s, Box::new(Pick(None)));
+    assert!(!figcraft_engine::file_access::from_automation(|| begin(&mut app)));
+    assert!(app.watchface_export.is_none());
+    assert!(begin(&mut app));
+    assert!(app.ui.watchface_open);
+    assert!(!begin(&mut app));
+}
+#[test]
+fn ready_save_uses_native_picker_and_exact_bytes_without_editing_source() {
+    let f = Temp::new("save");
+    let path = f.0.join("kit.zip");
+    let (s, a, _) = session();
+    let mut app = FigApp::new(s, Box::new(Pick(Some(path.clone()))));
+    let source = app.session.ds().unwrap().doc.clone();
+    let bytes = ready(&mut app, a);
+    assert!(queue_save(&mut app));
+    assert!(app.pending_dialog.is_some());
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(Arc::ptr_eq(&source, &app.session.ds().unwrap().doc));
+}
+#[test]
+fn cancellation_and_edit_during_picker_are_no_write() {
+    let f = Temp::new("cancel-edit");
+    let path = f.0.join("kit.zip");
+    let (s, a, _) = session();
+    let mut app = FigApp::new(s, Box::new(Pick(None)));
+    ready(&mut app, a);
+    assert!(queue_save(&mut app));
+    app.poll_dialog(&egui::Context::default());
+    poll(&mut app);
+    assert!(matches!(app.watchface_export.as_ref().map(|s| &s.phase), Some(Phase::Ready { .. })));
+    assert!(!path.exists());
+    let (s, a, _) = session();
+    let mut app = FigApp::new(s, Box::new(Pick(Some(path.clone()))));
+    ready(&mut app, a);
+    assert!(queue_save(&mut app));
+    app.session.execute("node.set", &serde_json::json!({"id":a,"props":{"name":"edited"}})).unwrap();
+    assert!(app.session.undo().unwrap());
+    app.poll_dialog(&egui::Context::default());
+    assert!(!path.exists());
+}
+#[test]
+fn switch_front_while_picker_open_refuses_forced_pin_and_occupied_file_stays() {
+    let f = Temp::new("switch-existing");
+    let path = f.0.join("kit.zip");
+    let (s, a, _) = session();
+    let mut app = FigApp::new(s, Box::new(Pick(Some(path.clone()))));
+    app.session.execute("file.new", &serde_json::json!({})).unwrap();
+    app.session.active = 0;
+    app.observe_presentation();
+    ready(&mut app, a);
+    assert!(queue_save(&mut app));
+    app.session.active = 1;
+    app.observe_presentation();
+    app.poll_dialog(&egui::Context::default());
+    assert!(!path.exists());
+    assert_eq!(app.session.active, 1);
+    let (s, a, _) = session();
+    let mut app = FigApp::new(s, Box::new(Pick(Some(path.clone()))));
+    std::fs::write(&path, b"unrelated").unwrap();
+    ready(&mut app, a);
+    assert!(queue_save(&mut app));
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(std::fs::read(&path).unwrap(), b"unrelated");
+}
+
+fn prepared_pair(app: &mut FigApp, a: NodeId) -> PreparedWatchface {
+    let ds = app.session.ds().unwrap();
+    let Some(Phase::Setup(setup)) = app.watchface_export.as_mut().map(|s| &mut s.phase) else {
+        panic!("actual setup expected");
+    };
+    setup.assign_active(a).unwrap();
+    for mode in [SampleMode::Active, SampleMode::Aod] {
+        for (i, role) in
+            [SampleRole::HourHigh, SampleRole::HourLow, SampleRole::Colon, SampleRole::MinuteHigh, SampleRole::MinuteLow].into_iter().enumerate()
+        {
+            setup.set_cell(mode, role, PixelCell { x: 172 + i as u32 * 24, y: 195, width: 24, height: 76 }).unwrap();
+        }
+    }
+    setup.prepare(ds).unwrap()
+}
+#[test]
+fn stale_prepared_state_is_refused_before_worker_launch() {
+    let (s, a, _) = session();
+    let mut app = FigApp::new(s, Box::new(Pick(None)));
+    assert!(begin(&mut app));
+    let prepared = prepared_pair(&mut app, a);
+    app.session.execute("node.set", &serde_json::json!({"id":a,"props":{"name":"edited"}})).unwrap();
+    assert!(app.session.undo().unwrap());
+    start_worker(&mut app, &egui::Context::default(), prepared);
+    assert!(!app.watchface_export.as_ref().is_some_and(|s| matches!(s.phase, Phase::Running { .. })));
+}
+#[test]
+fn abandoned_worker_cannot_publish_or_start_duplicate_and_late_result_is_discarded() {
+    let (s, a, _) = session();
+    let mut app = FigApp::new(s, Box::new(Pick(None)));
+    assert!(begin(&mut app));
+    let prepared = Arc::new(prepared_pair(&mut app, a));
+    let (tx, result) = mpsc::channel();
+    app.watchface_export.as_mut().unwrap().phase = Phase::Running { prepared, roots: None, result };
+    app.ui.watchface_open = false;
+    poll(&mut app);
+    assert!(matches!(app.watchface_export.as_ref().map(|s| &s.phase), Some(Phase::Abandoned { .. })));
+    assert!(!begin(&mut app));
+    assert!(!queue_save(&mut app));
+    tx.send(Ok(WatchfaceKitArchive { bytes: vec![], source_sha256: "late".into() })).unwrap();
+    poll(&mut app);
+    assert!(app.watchface_export.is_none());
+    assert!(app.pending_dialog.is_none());
+    assert!(begin(&mut app));
+}
+fn real_pair_session() -> (Session, NodeId, NodeId) {
+    use figcraft_doc::color::{Color, Paint};
+    use figcraft_doc::{AutoLayout, ChildLayout, CrossAlign, MainAlign, Sizing, TextAutoResize, Variables};
+    use serde_json::json;
+    let mut d = Document::new("public synthetic digital pair");
+    let original = d.clone();
+    let page = d.pages[0];
+    d.variables=serde_json::from_value::<Variables>(json!({
+        "collections":[
+            {"id":"extent","name":"Extent","modes":[{"id":"one","name":"One"}]},
+            {"id":"palette","name":"Palette","modes":[{"id":"day","name":"Day"},{"id":"night","name":"Night"}]}
+        ],
+        "variables":[
+            {"id":"extent","name":"Extent","collection":"extent","resolvedType":"number","values":{"one":{"type":"number","value":466.0}}},
+            {"id":"radius","name":"Radius","collection":"extent","resolvedType":"number","values":{"one":{"type":"number","value":233.0}}},
+            {"id":"bg","name":"BG","collection":"palette","resolvedType":"color","values":{"day":{"type":"color","value":"#17233F"},"night":{"type":"color","value":"#08090B"}}},
+            {"id":"fg","name":"FG","collection":"palette","resolvedType":"color","values":{"day":{"type":"color","value":"#C8A170"},"night":{"type":"color","value":"#5E665D"}}}
+        ]
+    })).unwrap();
+    let mut make = |x, theme: &str, bg: &str, fg: &str| {
+        let root = d.create(page, NodeKind::Frame, "Synthetic Dial", x, 25., 466., 466.).unwrap();
+        let mut t = TextData::new("08:15");
+        t.style.font_family = "Liberation Mono".into();
+        t.style.font_style = "Regular".into();
+        t.style.font_size = 40.;
+        t.auto_resize = TextAutoResize::WidthAndHeight;
+        let clock = d.create(root, NodeKind::Text(t.into()), "Time", 172., 206., 122., 54.).unwrap();
+        let n = d.node_mut(root).unwrap();
+        n.clip = true;
+        n.layout =
+            Some(AutoLayout { gap: 0., padding: [0.; 4], main_align: MainAlign::Center, cross_align: CrossAlign::Center, ..Default::default() });
+        n.corners.radii = [233.; 4];
+        n.fills = vec![Paint::solid(Color::from_hex(bg).unwrap())];
+        n.var_modes.insert("palette".into(), theme.into());
+        n.bound = [("width", "extent"), ("height", "extent"), ("cornerRadius", "radius"), ("fill", "bg")]
+            .into_iter()
+            .map(|(a, b)| (a.into(), b.into()))
+            .collect();
+        let n = d.node_mut(clock).unwrap();
+        n.child_layout = ChildLayout { sizing_h: Sizing::Hug, sizing_v: Sizing::Hug, ..Default::default() };
+        n.fills = vec![Paint::solid(Color::from_hex(fg).unwrap())];
+        n.bound.insert("fill".into(), "fg".into());
+        root
+    };
+    let a = make(15., "day", "17233F", "C8A170");
+    let b = make(500., "night", "08090B", "5E665D");
+    figcraft_engine::normalize(&mut d, &original);
+    let mut ds = DocState::new(d, None);
+    ds.selection = vec![a, b];
+    let mut s = Session::new();
+    s.docs[s.active] = ds;
+    (s, a, b)
+}
+#[test]
+#[ignore = "Exact installed Liberation Mono; actual native 2880-minute background worker to picker ZIP"]
+fn native_ui_worker_rendered_2880_minutes_then_writes_verified_archive() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+    figcraft_text::scan_system_fonts();
+    let f = Temp::new("native-worker");
+    let path = f.0.join("native.zip");
+    let (s, a, _) = real_pair_session();
+    let mut app = FigApp::new(s, Box::new(Pick(Some(path.clone()))));
+    let source = app.session.ds().unwrap().doc.clone();
+    let before = serde_json::to_vec(source.as_ref()).unwrap();
+    assert!(begin(&mut app));
+    let prepared = prepared_pair(&mut app, a);
+    let ctx = egui::Context::default();
+    let start = Instant::now();
+    start_worker(&mut app, &ctx, prepared);
+    assert!(matches!(app.watchface_export.as_ref().map(|s| &s.phase), Some(Phase::Running { .. })));
+    loop {
+        poll(&mut app);
+        match app.watchface_export.as_ref().map(|s| &s.phase) {
+            Some(Phase::Ready { .. }) => break,
+            Some(Phase::Failed(e)) => panic!("native worker rejected: {e}"),
+            Some(Phase::Running { .. }) => {}
+            _ => panic!("native worker state disappeared"),
+        }
+        assert!(start.elapsed() < Duration::from_secs(420), "native worker timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let Some(Phase::Ready { archive, .. }) = app.watchface_export.as_ref().map(|s| &s.phase) else {
+        panic!("expected ready");
+    };
+    let bytes = archive.bytes.clone();
+    let source_hash = archive.source_sha256.clone();
+    assert!(queue_save(&mut app));
+    app.poll_dialog(&ctx);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(Arc::ptr_eq(&source, &app.session.ds().unwrap().doc));
+    assert_eq!(serde_json::to_vec(source.as_ref()).unwrap(), before);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    assert_eq!(zip.len(), 63);
+    let mut meta = String::new();
+    zip.by_name("manifest.json").unwrap().read_to_string(&mut meta).unwrap();
+    let m: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    assert_eq!(m["stage"], "A_NATIVE_REFERENCE");
+    assert_eq!(m["vendor_hwt"], false);
+    assert_eq!(m["source_document_sha256"], source_hash);
+    let mut expected = std::collections::BTreeSet::new();
+    expected.insert("manifest.json".to_string());
+    for (mode, role) in [("active", &m["modes"][0]), ("aod", &m["modes"][1])] {
+        assert_eq!(role["mode"], mode);
+        assert_eq!(role["observed_minutes"], 1440);
+        assert_eq!(role["exhaustive_hhmm"], true);
+        let items = role["resources"].as_array().unwrap();
+        assert_eq!(items.len(), 31);
+        for item in items {
+            let name = item["path"].as_str().unwrap();
+            assert!(expected.insert(name.to_string()));
+            let kind = item["role"].as_str().unwrap();
+            if kind == "background" {
+                assert_eq!(name, format!("{mode}/background.png"));
+                assert!(item["value"].is_null());
+                assert_eq!(item["samples"], 1440);
+                assert_eq!(item["x"], 0);
+                assert_eq!(item["y"], 0);
+                assert_eq!(item["width"], 466);
+                assert_eq!(item["height"], 466);
+                assert_eq!(item["opaque_cell"], false);
+            } else {
+                let slot = ["hour_high", "hour_low", "colon", "minute_high", "minute_low"].iter().position(|&k| k == kind).unwrap();
+                let value = item["value"].as_u64().unwrap();
+                assert!(value < [3, 10, 1, 6, 10][slot]);
+                let count = match slot {
+                    0 => {
+                        if value < 2 {
+                            600
+                        } else {
+                            240
+                        }
+                    }
+                    1 => {
+                        if value < 4 {
+                            180
+                        } else {
+                            120
+                        }
+                    }
+                    2 => 1440,
+                    3 => 240,
+                    _ => 144,
+                };
+                assert_eq!(item["samples"], count);
+                assert_eq!(name, format!("{mode}/{kind}/{value:02}.png"));
+                assert_eq!(item["x"], 172 + slot as u64 * 24);
+                assert_eq!(item["y"], 195);
+                assert_eq!(item["width"], 24);
+                assert_eq!(item["height"], 76);
+                assert_eq!(item["opaque_cell"], true);
+            }
+            let mut data = Vec::new();
+            zip.by_name(name).unwrap().read_to_end(&mut data).unwrap();
+            assert_eq!(item["bytes"], data.len());
+            let img = image::load_from_memory_with_format(&data, image::ImageFormat::Png).unwrap();
+            assert_eq!(item["width"], img.width());
+            assert_eq!(item["height"], img.height());
+        }
+    }
+    let actual = (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(actual, expected);
+    eprintln!("native UI background worker + actual ZIP save completed {} bytes in {:?}", std::fs::metadata(&path).unwrap().len(), start.elapsed());
+}
+
+#[test]
+fn stale_other_pane_modal_flag_clears_while_real_owner_stays_open() {
+    let (s, _, _) = session();
+    let mut app = FigApp::new(s, Box::new(Pick(None)));
+    let (mut other, _, _) = session();
+    let ds = other.docs.remove(other.active);
+    let uid = ds.uid;
+    app.session.docs.push(ds);
+    let window = crate::windows::push(&mut app, crate::UiState::default(), crate::restore::Geometry::default());
+    crate::windows::take_tabs(&mut app, window, &[uid], Some(uid));
+    assert_eq!(crate::windows::as_window(&mut app, window, |app| begin(app)), Some(true));
+    app.ui.watchface_open = true; // stale flag in the previous pane, not the new global owner
+    show(&mut app, &egui::Context::default());
+    assert!(!app.ui.watchface_open);
+    assert!(app.watchface_export.as_ref().is_some_and(|s| s.stamp.origin == window));
+}
+
+#[test]
+fn stale_configuration_is_refused_before_launch() {
+    let (s, a, _) = session();
+    let mut app = FigApp::new(s, Box::new(Pick(None)));
+    assert!(begin(&mut app));
+    let prepared = prepared_pair(&mut app, a);
+    let Some(Phase::Setup(setup)) = app.watchface_export.as_mut().map(|s| &mut s.phase) else { panic!() };
+    setup.set_cell(SampleMode::Active, SampleRole::HourHigh, PixelCell { x: 172, y: 195, width: 23, height: 76 }).unwrap();
+    start_worker(&mut app, &egui::Context::default(), prepared);
+    assert!(matches!(app.watchface_export.as_ref().map(|s| &s.phase), Some(Phase::Setup(_))));
+}
+
+#[test]
+fn actual_accesskit_has_40_distinct_named_watchface_pixel_fields() {
+    let (s, a, _) = session();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    assert!(begin(&mut u.app));
+    let Some(Phase::Setup(setup)) = u.app.watchface_export.as_mut().map(|s| &mut s.phase) else { panic!() };
+    setup.assign_active(a).unwrap();
+    u.ctx.enable_accesskit();
+    let mut names = std::collections::BTreeSet::new();
+    for _ in 0..4 {
+        let out = u.frame_output(vec![]);
+        if let Some(update) = out.platform_output.accesskit_update {
+            names.extend(update.nodes.into_iter().filter_map(|(_, node)| node.label().map(str::to_owned)));
+        }
+    }
+    assert!(u.app.ui.watchface_open, "setup dialog stayed open");
+    for mode in ["ACTIVE", "AOD"] {
+        for role in ["Hour tens", "Hour ones", "Colon", "Minute tens", "Minute ones"] {
+            for field in ["X", "Y", "Width", "Height"] {
+                let name = format!("{mode} {role} {field}");
+                assert!(names.contains(&name), "missing accessible name {name}; observed labels {names:?}");
+            }
+        }
+    }
+}
+#[test]
+fn clicking_watchface_export_while_abandoned_work_drains_keeps_dialog_open() {
+    let (s, a, _) = session();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    assert!(begin(&mut u.app));
+    let prepared = Arc::new(prepared_pair(&mut u.app, a));
+    let (_tx, result) = mpsc::channel();
+    u.app.watchface_export.as_mut().unwrap().phase = Phase::Running { prepared, roots: None, result };
+    u.app.ui.watchface_open = false;
+    poll(&mut u.app);
+    u.app.ui.export_preview = true;
+    let labels = crate::export_preview_tests::labelled(&mut u);
+    let row = labels.iter().find(|(s, _)| s == "Watchface resource ZIP (HWHD09)").expect("watchface export row").1;
+    crate::export_preview_tests::click(&mut u, row);
+    assert!(u.app.ui.export_preview);
+    assert!(matches!(u.app.watchface_export.as_ref().map(|s| &s.phase), Some(Phase::Abandoned { .. })));
+}
+#[test]
+fn permission_change_during_picker_never_writes() {
+    let f = Temp::new("scope");
+    let path = f.0.join("kit.zip");
+    let roots = Arc::new(Roots::new(&[], &[f.0.to_string_lossy().into_owned()]).unwrap());
+    let (s, a, _) = session();
+    let mut app = FigApp::new(s, Box::new(Pick(Some(path.clone()))));
+    ready(&mut app, a);
+    assert!(queue_save(&mut app));
+    file_access::confined(Some(&roots), || file_access::by_person(|| app.poll_dialog(&egui::Context::default())));
+    assert!(!path.exists());
+}

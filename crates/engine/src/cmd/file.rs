@@ -22,6 +22,9 @@ mod load;
 mod open;
 mod save;
 mod version;
+pub mod watchface_kit;
+pub mod watchface_resources;
+pub mod watchface_variants;
 
 pub(crate) use export::FORBIDDEN_FILE_NAME_CHARS;
 #[cfg(test)]

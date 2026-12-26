@@ -212,6 +212,42 @@ instance, can paint past the estimate's corners while the flag stays true —
 so verify placements against the actual exports in every case, not only where
 the flag is `false`.
 
+## Export a digital watchface resource ZIP (466×466)
+
+For a narrow digital 24-hour reference workflow, the desktop editor can
+render a paired ACTIVE and AOD resource archive from native FigCraft layers.
+This is separate from the manual analog slicing workflow above.
+
+1. Select exactly two top-level 466×466 watchface frames on the same page.
+   Each needs a supported centred, variable-bound `HH:MM` text layer as its
+   only direct child in the native export subset. Use an installed font whose
+   exact glyphs can be resolved; unsupported layout, styling, bindings or
+   font substitution are refused.
+2. Choose **File ▸ Export… ▸ Watchface resource ZIP (HWHD09)**. Assign ACTIVE
+   explicitly (the second frame becomes AOD); the frame names are only hints.
+3. For each mode, enter the local pixel X, Y, Width and Height of five
+   distinct opaque cells: hour tens, hour ones, colon, minute tens and minute
+   ones. All 40 fields need explicit whole-pixel values; positions can be
+   zero, sizes must be positive, and the cells must fit and be ordered
+   left to right without overlap. Each field has a mode, role and coordinate
+   accessibility name. No values are inferred.
+4. Choose **Build resource ZIP**. The native renderer checks all 1,440
+   minutes of a day in each mode (2,880 samples). It requires the same
+   static backing and exact pixel reconstruction from the collected cell
+   variants at every sampled time. A mismatch or unsupported input refuses
+   the build rather than approximating it. The source design is unchanged.
+5. When the build is ready, save a new `.zip` in a trusted local directory
+   on a filesystem supporting hard links. Existing destinations are not
+   replaced; changes to the source document or export setup invalidate a
+   pending result. The archive contains its reference manifest, full-frame
+   static backing PNGs and the two modes' digit and colon cell PNGs.
+
+This is a user-initiated desktop export, not a new CLI or MCP command.
+It does **not** create a Huawei HWT file, animate a watch, package analog
+hands or complications, implement 12-hour time or verify a device or
+vendor submission. Use the separate handoff workflow for those tasks.
+The existing analog starter is not an eligible digital export pair.
+
 ## The AOD twin rule
 
 - The AOD face is a **separate frame** (`S01_AOD` next to `S01_ACTIVE`) with a
