@@ -2,7 +2,63 @@ use super::*;
 use figcraft_doc::color::{Color, Paint};
 use figcraft_geom::Affine;
 
+// All tests in this module wait for its bundled-font initialization. Other engine tests may
+// still add a different font (or race the same load), so generation-sensitive successful
+// renders below also retry only the explicit FontChanged refusal.
+fn bundled_font() -> &'static str {
+    static FAMILY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FAMILY.get_or_init(|| {
+        figcraft_text::scan_system_fonts();
+        figcraft_text::load_font_bytes(epaint_default_fonts::HACK_REGULAR.to_vec()).into_iter().next().expect("bundled Hack font")
+    })
+}
+
+// A native render refuses if a concurrent test changes the process-wide font generation.
+// Start a fresh complete render, at most three more times; never accept a stale result or
+// retry any geometry, font availability, or pixel-parity failure.
+fn retry_font_change<T>(mut render: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut retries = 3;
+    loop {
+        match render() {
+            Err(ResourceRenderError::FontChanged) if retries > 0 => retries -= 1,
+            result => return result,
+        }
+    }
+}
+
+#[test]
+fn test_render_retries_only_font_change_and_is_bounded() {
+    let mut calls = 0;
+    assert_eq!(
+        retry_font_change(|| {
+            calls += 1;
+            if calls < 4 { Err(ResourceRenderError::FontChanged) } else { Ok(7) }
+        }),
+        Ok(7)
+    );
+    assert_eq!(calls, 4);
+    calls = 0;
+    assert_eq!(
+        retry_font_change(|| {
+            calls += 1;
+            Err::<(), _>(ResourceRenderError::FontChanged)
+        }),
+        Err(ResourceRenderError::FontChanged)
+    );
+    assert_eq!(calls, 4);
+    calls = 0;
+    assert_eq!(
+        retry_font_change(|| {
+            calls += 1;
+            Err::<(), _>(ResourceRenderError::FrameParity)
+        }),
+        Err(ResourceRenderError::FrameParity)
+    );
+    assert_eq!(calls, 1);
+}
+
 fn fixture() -> (Document, NodeId, NodeId, NodeId, NodeId) {
+    bundled_font();
     let mut doc = Document::new("synthetic watchface");
     let page = doc.pages[0];
     // Fractional page placement must not move the pixel grid of the 466x466 dial.
@@ -33,7 +89,7 @@ fn decode(bytes: &[u8]) -> RgbaImage {
 fn full_frame_native_export_excludes_overlapping_other_page_layer_and_does_not_mutate_source() {
     let (doc, page, frame, _, _) = fixture();
     let before = serde_json::to_vec(&doc).unwrap();
-    let sample = render_watchface_frame(&doc, page, frame_key(&doc, frame), SampleMode::Active).unwrap();
+    let sample = retry_font_change(|| render_watchface_frame(&doc, page, frame_key(&doc, frame), SampleMode::Active)).unwrap();
     assert_eq!(sample.mode, SampleMode::Active);
     let img = decode(&sample.png);
     assert_eq!(img.dimensions(), (466, 466));
@@ -49,7 +105,7 @@ fn role_cells_match_native_source_and_exact_recomposition_with_opaque_backing() 
     let (doc, page, frame, glyph, second) = fixture();
     let before = serde_json::to_vec(&doc).unwrap();
     let bindings = [binding(&doc, glyph, SampleRole::HourHigh, 95), binding(&doc, second, SampleRole::HourLow, 135)];
-    let sample = render_opaque_watchface_cells(&doc, page, frame_key(&doc, frame), SampleMode::Aod, &bindings).unwrap();
+    let sample = retry_font_change(|| render_opaque_watchface_cells(&doc, page, frame_key(&doc, frame), SampleMode::Aod, &bindings)).unwrap();
     assert_eq!(sample.preview.mode, SampleMode::Aod);
     assert_eq!(sample.cells.len(), 2);
     let mut reconstructed = decode(&sample.background_png);
@@ -120,15 +176,14 @@ fn hidden_from_export_glyph_paint_is_not_a_real_cell() {
 #[test]
 fn actual_native_text_sample_produces_visible_pixels_and_opaque_cell_parity() {
     use figcraft_doc::{TextAutoResize, TextData};
+    let family = bundled_font();
     let mut doc = Document::new("synthetic text resource");
     let page = doc.pages[0];
     let frame = doc.create(page, NodeKind::Frame, "dial", 10.0, 20.0, 466.0, 466.0).unwrap();
     doc.node_mut(frame).unwrap().fills = vec![Paint::solid(Color::new(0.1, 0.2, 0.3, 1.0))];
     // Same pinned bundled font used by upstream PDF quality tests; does not depend on OS fonts.
-    let families = figcraft_text::load_font_bytes(epaint_default_fonts::HACK_REGULAR.to_vec());
-    let family = families.first().expect("bundled Hack font");
     let mut t = TextData::new("8");
-    t.style.font_family = family.clone();
+    t.style.font_family = family.to_owned();
     t.style.font_size = 48.0;
     t.auto_resize = TextAutoResize::None;
     let glyph = doc.create(frame, NodeKind::Text(t.into()), "explicit-digit-role", 100.0, 130.0, 80.0, 90.0).unwrap();
@@ -140,7 +195,7 @@ fn actual_native_text_sample_produces_visible_pixels_and_opaque_cell_parity() {
     let before = serde_json::to_vec(&doc).unwrap();
     let binding =
         CellBinding { role: SampleRole::HourHigh, node: frame_key(&doc, glyph), cell: PixelCell { x: 90, y: 120, width: 110, height: 120 } };
-    let sample = render_opaque_watchface_cells(&doc, page, frame_key(&doc, frame), SampleMode::Active, &[binding]).unwrap();
+    let sample = retry_font_change(|| render_opaque_watchface_cells(&doc, page, frame_key(&doc, frame), SampleMode::Active, &[binding])).unwrap();
     let mut reconstructed = decode(&sample.background_png);
     let image = decode(&sample.cells[0].png);
     assert!(image.pixels().all(|p| p.0[3] == 255));
