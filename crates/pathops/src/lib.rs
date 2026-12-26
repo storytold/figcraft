@@ -513,6 +513,9 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
     } else if let Some(heads) = brush_heads {
         out = with_heads(out, heads, align != StrokeAlign::Center);
     } else if !closed_shape {
+        if props.profile().is_none() && props.brush.is_none() {
+            trim_triangle_shaft(&mut out, path, props);
+        }
         for (at_end, cap) in [(false, props.cap_start), (true, props.cap_end)] {
             if cap.is_arrow()
                 && let Some(head) = arrowhead(path, cap, w, at_end)
@@ -522,6 +525,43 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
         }
     }
     out
+}
+
+/// A straight line's butt corners poke through the sloping sides of a triangle. Tuck the
+/// shaft one stroke width inside the head, where the head is wider than the line. Trim after
+/// dashing to keep every dash in place. Both heads still use the original endpoints.
+fn trim_triangle_shaft(out: &mut BezPath, path: &BezPath, props: &StrokeProps) {
+    let [PathEl::MoveTo(a), PathEl::LineTo(b)] = path.elements() else { return };
+    let start = props.cap_start == StrokeCap::TriangleArrow;
+    let end = props.cap_end == StrokeCap::TriangleArrow;
+    if !start && !end {
+        return;
+    }
+    let length = a.distance(*b);
+    if !length.is_finite() || length < 1e-12 {
+        return;
+    }
+    let dir = (*b - *a) / length;
+    let inset = props.weight.min(if start && end { length * 0.5 } else { length });
+    let trim = |p: Point| {
+        let along = (p - *a).dot(dir);
+        if start && along < inset {
+            p + dir * (inset - along)
+        } else if end && along > length - inset {
+            p + dir * (length - inset - along)
+        } else {
+            p
+        }
+    };
+    for el in out.elements_mut() {
+        *el = match *el {
+            PathEl::MoveTo(p) => PathEl::MoveTo(trim(p)),
+            PathEl::LineTo(p) => PathEl::LineTo(trim(p)),
+            PathEl::QuadTo(p, q) => PathEl::QuadTo(trim(p), trim(q)),
+            PathEl::CurveTo(p, q, r) => PathEl::CurveTo(trim(p), trim(q), trim(r)),
+            PathEl::ClosePath => PathEl::ClosePath,
+        };
+    }
 }
 
 /// Stroke area `stroke` (filled even-odd when `even_odd`, as aligned strokes of closed shapes are,
@@ -906,6 +946,36 @@ mod tests {
         line.line_to((100.0, 0.0));
         let head = arrowhead(&line, StrokeCap::CircleFilled, 1e300, true).unwrap();
         assert!(head.elements().len() < 10_000, "{}", head.elements().len());
+    }
+
+    #[test]
+    fn triangle_arrow_hides_the_line_corners_without_moving_the_tip() {
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((60.0, 80.0));
+        let dir = Vec2::new(0.6, 0.8);
+        let normal = Vec2::new(-0.8, 0.6);
+        for weight in [0.5, 2.0, 12.0] {
+            for dashes in [vec![], vec![8.0, 2.0]] {
+                let props =
+                    StrokeProps { weight, dashes, cap_start: StrokeCap::TriangleArrow, cap_end: StrokeCap::TriangleArrow, ..Default::default() };
+                let outline = stroke_outline(&line, &props, false);
+                // Neither the solid shaft nor the dash pattern should shift between the heads.
+                let shaft = stroke_center(&line, weight, &props);
+                for i in 40..60 {
+                    let sample = Point::ORIGIN + dir * (f64::from(i) + 0.25);
+                    assert_eq!(outline.contains(sample), shaft.contains(sample));
+                }
+                for (end, outward) in [(Point::ORIGIN, -dir), (Point::new(60.0, 80.0), dir)] {
+                    for side in [-1.0, 1.0] {
+                        let corner = end - outward * (weight * 0.05) + normal * (side * weight * 0.45);
+                        assert!(!outline.contains(corner));
+                    }
+                    assert!(outline.contains(end + outward * (weight * 0.49)));
+                    assert!(!outline.contains(end + outward * (weight * 0.51)));
+                }
+            }
+        }
     }
 
     #[test]
