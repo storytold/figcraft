@@ -435,6 +435,14 @@ impl Session {
             .and_then(|()| self.check_finite_geometry(id, &before))
     }
 
+    /// The checks a command's edit goes through, for an edit the command records itself once it is
+    /// normalised: [`Self::check_grouped_edit`]'s and the repeats'. `before` is the file before it.
+    pub(crate) fn check_recorded_edit(&self, id: &str, before: Arc<Document>) -> Result<()> {
+        self.check_grouped_edit(id, before.clone())?;
+        let ds = self.ds()?;
+        self.check_repeats(id, &Some((before, ds.selection.clone(), ds.page, ds.uid)))
+    }
+
     /// A version shown in place of the document is read-only: refuse an edit (it is rolled back).
     fn check_preview(&self, id: &str, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) -> Result<()> {
         let Some((bdoc, _, _, uid)) = before else { return Ok(()) };
@@ -613,6 +621,15 @@ impl Session {
             _ if bind.is_some() || !links.is_empty() || props.is_some() => super::params::req_targets(id, self, &params).unwrap_or_default(),
             _ => Vec::new(),
         };
+        // Paste properties on the chars of the text being edited styles chars, no edit of the layer:
+        // it stays in its variant with what it moved or resized (centred text growing about its
+        // middle). The typing before it went over as the paste ended the edit.
+        if id == "edit.pasteProperties"
+            && crate::textedit::selected_range(self)
+                .is_some_and(|(t, _, _)| super::params::req_targets(id, self, &params).is_ok_and(|ids| ids == [t]))
+        {
+            return Ok(());
+        }
         // Styling a text's chars or paragraphs: a range given, the selected chars of the text being
         // edited (even all of them), or, while editing, the paragraphs a list, direction or wrap
         // command acts on.
