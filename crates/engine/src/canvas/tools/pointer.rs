@@ -97,13 +97,22 @@ impl Session {
                     .is_none_or(|p| !crate::widgets::is_widget(p))
             });
         }
-        // Shift toggles: what was selected and is touched again comes out.
-        let mut sel: Vec<NodeId> = base.iter().copied().filter(|b| !(additive && hits.contains(b))).collect();
-        for h in hits {
-            if !base.contains(&h) && !sel.contains(&h) {
-                sel.push(h);
+        // A marquee walks each layer once. With no prior selection the hits are already
+        // the result, even for a drag across thousands of layers (#3768).
+        if base.is_empty() {
+            return Ok(hits);
+        }
+        // Keep the original selection order and append new hits in layer order. Use the
+        // set only for membership, so a Shift drag does not scan both lists for every hit.
+        let mut new_hits: std::collections::HashSet<NodeId> = hits.iter().copied().collect();
+        let mut sel = Vec::with_capacity(base.len());
+        for &id in base {
+            let touched = new_hits.remove(&id);
+            if !additive || !touched {
+                sel.push(id);
             }
         }
+        sel.extend(hits.into_iter().filter(|h| new_hits.contains(h)));
         Ok(sel)
     }
 
