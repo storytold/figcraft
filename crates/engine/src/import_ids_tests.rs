@@ -170,3 +170,17 @@ fn importing_the_same_file_again_shares_what_it_brought() {
     assert_eq!((doc.variables.variables.len(), doc.variables.collections.len(), doc.styles.len()), (3, 1, 1));
     assert!(layers_after(doc, 1).iter().flat_map(|n| n.bound.values()).all(|v| doc.variables.get_by_id(v).is_some()));
 }
+
+#[test]
+fn a_file_cannot_claim_a_style_of_the_document_it_didnt_bring() {
+    let (mut s, _) = host();
+    let mut file = other();
+    // The file says its `Brand` is a library copy under the id the document uses for its own `Host`.
+    let local = s.doc().unwrap().styles[0].id.clone();
+    assert_eq!(file.doc().unwrap().styles[0].id, local, "the ids must collide for this test");
+    let record = figcraft_doc::ImportedRecord { library: "lib".into(), key: "k".into(), local, version: 1 };
+    file.doc_mut().unwrap().libraries_mut().styles.push(record);
+    import(&mut s, &file);
+    assert!(s.doc().unwrap().libraries.styles.is_empty(), "{:?}", s.doc().unwrap().libraries.styles);
+    assert_eq!(s.doc().unwrap().styles[0].name, "Host");
+}

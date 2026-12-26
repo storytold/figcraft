@@ -1427,31 +1427,52 @@ pub fn accept_updates(doc: &mut Document, lib: &PublishedLibrary) -> Result<Pend
 /// Drop copies of `library`'s components, styles, variables and collections that nothing in the
 /// document uses any more.
 pub fn prune(doc: &mut Document, library: &str) -> Result<()> {
-    for _ in 0..MAX_ASSETS {
-        // Which copies instances outside them use.
-        let mut used: BTreeSet<NodeId> = BTreeSet::new();
-        for n in doc.nodes() {
-            if let NodeKind::Instance { component, .. } = &n.kind
-                && let Some(root) = asset_root(doc, *component)
-                && !doc.is_ancestor(root, n.id)
-            {
-                used.insert(root);
+    // How many instances outside a copy use it, counted once; removing a copy takes the instances
+    // inside it away, which may leave the copies they used with none: those follow, so a chain of
+    // copies each used only by the one before costs one scan of the document, not one per link.
+    let roots: BTreeSet<NodeId> = doc.libraries.components.iter().filter(|r| r.library == library).map(|r| r.root).collect();
+    let mut uses: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut holds: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    for n in doc.nodes() {
+        if let NodeKind::Instance { component, .. } = &n.kind
+            && let Some(root) = asset_root(doc, *component)
+            && !doc.is_ancestor(root, n.id)
+        {
+            *uses.entry(root).or_default() += 1;
+            // The copy of this library the instance sits in goes when that copy does.
+            if let Some(holder) = doc.ancestors(n.id).into_iter().find(|a| roots.contains(a)) {
+                holds.entry(holder).or_default().push(root);
             }
         }
-        let unused: Vec<ImportedComponent> =
-            doc.libraries.components.iter().filter(|r| r.library == library && !used.contains(&r.root)).cloned().collect();
-        if unused.is_empty() {
-            break;
+    }
+    let mut gone: BTreeSet<NodeId> = BTreeSet::new();
+    let mut queue: Vec<NodeId> = roots.iter().copied().filter(|r| !uses.contains_key(r)).collect();
+    while let Some(root) = queue.pop() {
+        if !gone.insert(root) {
+            continue;
         }
-        for r in &unused {
-            if doc.contains(r.root) && doc.is_remote(r.root) {
-                doc.remove(r.root)?;
+        for used in holds.remove(&root).into_iter().flatten() {
+            if let Some(count) = uses.get_mut(&used) {
+                *count -= 1;
+                if *count == 0 {
+                    uses.remove(&used);
+                    if roots.contains(&used) {
+                        queue.push(used);
+                    }
+                }
             }
         }
-        doc.libraries_mut().components.retain(|r| !unused.contains(r));
+    }
+    for root in &gone {
+        if doc.contains(*root) && doc.is_remote(*root) {
+            doc.remove(*root)?;
+        }
+    }
+    if !gone.is_empty() {
+        doc.libraries_mut().components.retain(|r| r.library != library || !gone.contains(&r.root));
     }
     let linked: BTreeSet<String> = doc.nodes().flat_map(|n| style_links(n).cloned()).collect();
-    let unused: Vec<String> =
+    let unused: BTreeSet<String> =
         doc.libraries.styles.iter().filter(|r| r.library == library && !linked.contains(&r.local)).map(|r| r.local.clone()).collect();
     if !unused.is_empty() {
         doc.styles.retain(|s| !unused.contains(&s.id));
@@ -1506,9 +1527,16 @@ pub fn prune(doc: &mut Document, library: &str) -> Result<()> {
     Ok(())
 }
 
-/// `theirs` records of copies `exists` in this document that `mine` doesn't list yet.
-fn new_records(mine: &[ImportedRecord], theirs: &[ImportedRecord], exists: impl Fn(&str) -> bool) -> Vec<ImportedRecord> {
-    theirs.iter().filter(|s| exists(&s.local) && !mine.iter().any(|x| x.library == s.library && x.key == s.key)).cloned().collect()
+/// `theirs` records of copies `same` says this document has (an asset under that id that is the
+/// very one the other file carries) that `mine` doesn't list yet. A record naming an id `mine`
+/// already gives to a copy of another asset, or an asset of this document that is something else,
+/// is not adopted: a file can't claim what it didn't bring.
+fn new_records(mine: &[ImportedRecord], theirs: &[ImportedRecord], same: impl Fn(&str) -> bool) -> Vec<ImportedRecord> {
+    theirs
+        .iter()
+        .filter(|s| same(&s.local) && !mine.iter().any(|x| (x.library == s.library && x.key == s.key) || x.local == s.local))
+        .cloned()
+        .collect()
 }
 
 /// When pages of `other` are appended to `doc` (`map`: their ids → the pasted ids): the library
@@ -1522,9 +1550,17 @@ pub fn merge_store(doc: &mut Document, other: &Document, map: &BTreeMap<NodeId, 
     if other.library_store().is_some() {
         merge_components(doc, other, map, None)?;
     }
-    let styles = new_records(&doc.libraries.styles, &other.libraries.styles, |l| doc.styles.iter().any(|s| s.id == l));
-    let colls = new_records(&doc.libraries.collections, &other.libraries.collections, |l| doc.variables.collections.iter().any(|c| c.id == l));
-    let vars = new_records(&doc.libraries.variables, &other.libraries.variables, |l| doc.variables.variables.iter().any(|v| v.id == l));
+    let theirs_styles: BTreeMap<&str, &Style> = other.styles.iter().map(|s| (s.id.as_str(), s)).collect();
+    let theirs_colls: BTreeMap<&str, &Collection> = other.variables.collections.iter().map(|c| (c.id.as_str(), c)).collect();
+    let theirs_vars: BTreeMap<&str, &Variable> = other.variables.variables.iter().map(|v| (v.id.as_str(), v)).collect();
+    let mine_styles: BTreeMap<&str, &Style> = doc.styles.iter().map(|s| (s.id.as_str(), s)).collect();
+    let mine_colls: BTreeMap<&str, &Collection> = doc.variables.collections.iter().map(|c| (c.id.as_str(), c)).collect();
+    let mine_vars: BTreeMap<&str, &Variable> = doc.variables.variables.iter().map(|v| (v.id.as_str(), v)).collect();
+    let styles = new_records(&doc.libraries.styles, &other.libraries.styles, |l| mine_styles.get(l).is_some_and(|m| theirs_styles.get(l) == Some(m)));
+    let colls =
+        new_records(&doc.libraries.collections, &other.libraries.collections, |l| mine_colls.get(l).is_some_and(|m| theirs_colls.get(l) == Some(m)));
+    let vars = new_records(&doc.libraries.variables, &other.libraries.variables, |l| mine_vars.get(l).is_some_and(|m| theirs_vars.get(l) == Some(m)));
+    drop((mine_styles, mine_colls, mine_vars));
     let libs = doc.libraries_mut();
     libs.styles.extend(styles);
     libs.collections.extend(colls);
