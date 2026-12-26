@@ -379,6 +379,7 @@ Ranked; detail and milestones in [`docs/roadmap.md`](docs/roadmap.md).
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-25 | patch | #3785. Small labels in Preferences, context menus and the rest of the light interface use the same edge opacity as in the dark theme. Font sizes and document text are unchanged. |
 | 2026-12-22 | minor | M9: a page of the browser build can be for one document (`data-document-key` and `data-document-name` on the canvas). It opens from the browser's storage in place of the home screen and is saved as it changes, typed text included; a tab never saves over what another tab saved, a failed save says why and is tried again, a document that can't be opened can be downloaded, and one whose page stopped on an error comes back ([README](packaging/web/README.md)). Pages without the attribute are unchanged. |
 | 2026-12-18 | minor | #3796: Preferences includes an accent colour picker alongside hex entry. The local profile circle follows the accent outside live sessions. Share and active tools can use a custom foreground colour or automatic contrast. |
 | 2026-12-17 | minor | M7: the desktop Icons tab also offers Hugeicons Free (Stroke Rounded, MIT). Search by name or drawing and place editable vectors after downloading the library. Numbers unchanged |

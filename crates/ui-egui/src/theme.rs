@@ -604,6 +604,9 @@ fn visuals(t: Tokens) -> Visuals {
     // over two in the next: a line of 11 px text reads ragged, worst as light text on the dark
     // theme at 100% scale.
     v.text_options.subpixel_binning = false;
+    // Keep the same opacity on partially covered pixels in both themes. The light default
+    // thins the edges of small menu labels even with identical fonts and pixel placement.
+    v.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::DARK_MODE_DEFAULT;
     v
 }
 
@@ -1346,6 +1349,29 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn small_menu_text_has_the_same_edge_coverage_in_both_themes() {
+        let coverage = |tokens: Tokens| {
+            let ctx = Context::default();
+            install_fonts(&ctx, false, 0);
+            apply(&ctx, tokens);
+            // Discard the initial atlas so we only measure the label's new glyphs.
+            ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                ui.label(egui::RichText::new("Preferences").font(regular(11.0)).color(tokens.text));
+            });
+            let mut alpha = Vec::new();
+            for delta in out.textures_delta.set.values().flatten() {
+                let egui::ImageData::Color(img) = &delta.image;
+                alpha.extend(img.pixels.iter().map(|pixel| pixel.a()).filter(|&a| a > 0));
+            }
+            out.textures_delta.clear();
+            assert!(alpha.iter().any(|&a| a < 255), "the label has anti-aliased edges");
+            alpha
+        };
+        assert_eq!(coverage(Tokens::light()), coverage(Tokens::dark()));
     }
 
     /// A letter is drawn from the same pixels wherever it falls on a line, in both themes: its stems
