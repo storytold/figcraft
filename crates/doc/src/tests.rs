@@ -660,6 +660,24 @@ fn is_ancestor_holds_for_very_deep_chains() {
 }
 
 #[test]
+fn hidden_section_contents_do_not_expand_its_render_bounds_or_its_parents() {
+    let mut d = Document::new("x");
+    let section = NodeKind::Section { contents_hidden: false };
+    let outer = d.create(page(&d), section.clone(), "Outer", 0.0, 0.0, 400.0, 300.0).unwrap();
+    let inner = d.create(outer, section.clone(), "Inner", 20.0, 10.0, 300.0, 200.0).unwrap();
+    let bounds = |doc: &Document| [inner, outer].map(|id| doc.world_render_bounds(id).unwrap());
+    let empty = bounds(&d);
+    d.create(inner, NodeKind::Rectangle, "Overflow", 5000.0, 0.0, 100.0, 100.0).unwrap();
+    d.node_mut(inner).unwrap().kind = NodeKind::Section { contents_hidden: true };
+    assert_eq!(bounds(&d), empty);
+
+    d.node_mut(inner).unwrap().kind = section;
+    for (shown, before) in bounds(&d).into_iter().zip(empty) {
+        assert!(shown.x1 > before.x1);
+    }
+}
+
+#[test]
 fn render_bounds_of_a_doubled_child_list_end_at_once() {
     // A file can list a child twice at every level: 2^40 visits if each is walked.
     let mut d = Document::new("x");
