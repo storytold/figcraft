@@ -138,3 +138,151 @@ fn a_layer_squeezed_on_one_axis_keeps_the_pixels_its_other_axis_shows() {
     let (lo, hi) = reds[4..reds.len() - 4].iter().fold((255, 0), |(lo, hi), &r| (lo.min(r), hi.max(r)));
     assert!(hi - lo > 64, "columns {lo}..={hi}: blended away, though each shows a device pixel wide");
 }
+
+/// The system scales an image down with a curve that reaches past the area under a pixel: either
+/// side of an edge between dark and light takes in a little of the other, where an average has
+/// none. At half the size and less the pixels are averaged by twos first (an even grey for a
+/// one-pixel checkerboard). Enlarged, the pixel either side of an edge takes an eighth of the other
+/// one, not the quarter it lies towards it. Only in exports.
+#[test]
+fn an_export_of_a_page_drawn_as_the_system_draws_scales_images_as_the_system_does() {
+    // Dark, then light from the middle on.
+    let mut img = Pixmap::new(80, 8).unwrap();
+    for (i, c) in (0u32..).zip(img.data_mut().chunks_exact_mut(4)) {
+        c.copy_from_slice(if i % 80 < 40 { &[64, 64, 64, 255] } else { &[192, 192, 192, 255] });
+    }
+    let (mut d, page) = image_doc("step", &img, ImageScaleMode::Fill);
+    let row = |d: &Document, scale: f64, lod| {
+        let (width, height) = ((80.0 * scale) as u32, (8.0 * scale) as u32);
+        let pix = render_view(d, page, &View { origin: (0.0, 0.0), scale, width, height }, &Options { lod, ..Default::default() }).unwrap();
+        (0..width).map(|x| pix.pixel(x, height / 2).unwrap().red()).collect::<Vec<u8>>()
+    };
+    let averaged = row(&d, 0.75, false);
+    assert_eq!(averaged[28..32], [64, 64, 192, 192]);
+    let on_canvas = row(&d, 0.75, true);
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let smaller = row(&d, 0.75, false);
+    let taken = [i32::from(smaller[29]) - 64, 192 - i32::from(smaller[30])];
+    assert!((2..32).contains(&taken[0]) && taken[0] == taken[1], "{smaller:?}");
+    assert!(smaller[..26].iter().all(|r| *r == 64) && smaller[34..].iter().all(|r| *r == 192), "{smaller:?}");
+    assert_eq!(row(&d, 0.75, true), on_canvas, "the canvas");
+    let larger = row(&d, 2.0, false);
+    assert_eq!(larger[78..82], [64, 80, 176, 192]);
+
+    let (mut d, page, _) = checkerboard_doc();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    for scale in [0.5, 0.37, 0.23] {
+        let (lo, hi) = red_range(&d, page, scale, (0.3, 0.7), &Options::default());
+        assert!(lo >= 126 && hi <= 129, "at {scale}: reds {lo}..={hi}");
+    }
+}
+
+/// Only the halves an image is brought down through take room from the layers' budget: shown at
+/// three quarters, a large image has none, and a budget with room for the pixels drawn is enough.
+#[test]
+fn an_image_shown_over_half_its_size_needs_no_room_for_halves() {
+    let img = Pixmap::new(400, 400).unwrap();
+    let area = tiny_skia::IntRect::from_xywh(0, 0, 10, 10).unwrap();
+    let clip = tiny_skia::Rect::from_xywh(0.0, 0.0, 10.0, 10.0).unwrap();
+    let draw = |scale: f32, limit: u64| {
+        let m = tiny_skia::Transform::from_scale(scale, scale);
+        crate::layer_budget::within(limit, || crate::resample::system(&img, m, area, clip).is_some())
+    };
+    assert_eq!(draw(0.75, 10 * 10 * 4), (true, 10 * 10 * 4));
+    // At a quarter: a half and then its half, with the first let go once the second is made.
+    let halves = (200 * 200 + 100 * 100) * 4;
+    assert_eq!(draw(0.25, halves), (true, halves));
+    assert!(!draw(0.25, halves - 1).0);
+}
+
+/// `img` on a page drawn as the system draws, exported at `scale` on nothing, a pixel past its size.
+fn system_export(key: &str, img: &Pixmap, mode: ImageScaleMode, scale: f64) -> Pixmap {
+    let (mut d, page) = image_doc(key, img, mode);
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let side = |v: u32| (f64::from(v) * scale).ceil() as u32 + 1;
+    let opts = Options { background: Some(figcraft_color::Color::TRANSPARENT), ..Default::default() };
+    render_view(&d, page, &View { origin: (0.0, 0.0), scale, width: side(img.width()), height: side(img.height()) }, &opts).unwrap()
+}
+
+/// The system scales the image itself: one fitted in its box has no soft edge of its own there.
+#[test]
+fn a_fitted_image_scaled_as_the_system_does_is_opaque_to_its_edges() {
+    let mut img = Pixmap::new(4, 4).unwrap();
+    img.fill(tiny_skia::Color::BLACK);
+    let alphas = |mode| system_export("four", &img, mode, 0.75).pixels().iter().map(|p| p.alpha()).collect::<Vec<u8>>();
+    let whole = [255, 255, 255, 0];
+    assert_eq!(alphas(ImageScaleMode::Fit), [whole, whole, whole, [0; 4]].concat());
+    assert_eq!(alphas(ImageScaleMode::Fit), alphas(ImageScaleMode::Fill));
+
+    // In a wider box it ends inside it, between pixels: half of each pixel there.
+    let (mut d, page) = image_doc("four", &img, ImageScaleMode::Fit);
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let r = d.node(page).unwrap().children[0];
+    d.get_mut(r).unwrap().width = 8.0;
+    let opts = Options { background: Some(figcraft_color::Color::TRANSPARENT), ..Default::default() };
+    let pix = render_view(&d, page, &View { origin: (0.0, 0.0), scale: 0.75, width: 6, height: 1 }, &opts).unwrap();
+    assert_eq!(pix.pixels().iter().map(|p| p.alpha()).collect::<Vec<u8>>(), [0, 128, 255, 255, 128, 0]);
+}
+
+/// Halving an image, an odd last row or column is a pixel of its own: shown at half its size, it is
+/// not mixed with the one before it, and takes its share of the edge.
+#[test]
+fn an_image_of_odd_size_is_halved_from_its_own_pixels() {
+    let nine = |lit: fn(usize) -> bool| {
+        let mut img = Pixmap::new(9, 9).unwrap();
+        for (i, c) in img.data_mut().chunks_exact_mut(4).enumerate() {
+            let v = if lit(i) { 255 } else { 0 };
+            c.copy_from_slice(&[v, v, v, 255]);
+        }
+        img
+    };
+    let (column, row) = (nine(|i| i % 9 == 8), nine(|i| i / 9 == 8));
+    for mode in [ImageScaleMode::Fill, ImageScaleMode::Fit] {
+        // Five pixels over four and a half: the fourth is 3/8 of the way to the last (a quarter of it).
+        let pix = system_export("column", &column, mode, 0.5);
+        assert_eq!((0..4).map(|x| pix.pixel(x, 1).unwrap().red()).collect::<Vec<u8>>(), [0, 0, 0, 64], "{mode:?}");
+        let pix = system_export("row", &row, mode, 0.5);
+        assert_eq!((0..4).map(|y| pix.pixel(1, y).unwrap().red()).collect::<Vec<u8>>(), [0, 0, 0, 64], "{mode:?}");
+    }
+}
+
+/// The half an image is drawn from counts for the budget with the odd row and column it keeps.
+#[test]
+fn the_half_of_an_odd_image_counts_whole() {
+    let mut img = Pixmap::new(9, 9).unwrap();
+    img.fill(tiny_skia::Color::WHITE);
+    let (area, clip) = (tiny_skia::IntRect::from_xywh(0, 0, 1, 1).unwrap(), tiny_skia::Rect::from_xywh(0.0, 0.0, 1.0, 1.0).unwrap());
+    let half = tiny_skia::Transform::from_scale(0.5, 0.5);
+    // Five by five pixels of it, and the one drawn.
+    for (limit, fits) in [(103, false), (104, true)] {
+        let (drawn, held) = crate::layer_budget::within(limit, || crate::resample::system(&img, half, area, clip).is_some());
+        assert_eq!(drawn, fits, "{limit} bytes, {held} held");
+    }
+}
+
+/// A turned image isn't scaled as the system does, so the whole of it isn't read for that: only
+/// the copy it is drawn from.
+#[test]
+fn a_turned_image_is_drawn_from_its_small_copy_alone() {
+    let mut img = Pixmap::new(256, 256).unwrap();
+    img.fill(tiny_skia::Color::WHITE);
+    for (key, turn, sides) in [("system-turned", 0.3, vec![64]), ("system-straight", 0.0, vec![16_384])] {
+        let (mut d, page) = image_doc(key, &img, ImageScaleMode::Fill);
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = true;
+        }
+        let id = d.node(page).unwrap().children[0];
+        let n = d.get_mut(id).unwrap();
+        n.transform *= Affine::rotate(turn);
+        render_view(&d, page, &View { origin: (0.0, 0.0), scale: 0.2, width: 60, height: 60 }, &Options::default()).unwrap();
+        assert_eq!(crate::images::cached_sides(key), sides, "{key}");
+    }
+}

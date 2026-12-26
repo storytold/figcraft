@@ -34,6 +34,8 @@ pub struct Ctx<'a, 'd> {
     /// A canvas preview at any zoom ([`crate::Options::lod`]): large images shown smaller than
     /// their pixels draw from smaller copies (see [`crate::images::shown`]).
     pub preview: bool,
+    /// For the canvas: `preview`, or a pattern's cell in one, whose images are an export's.
+    pub canvas: bool,
     pub magnified_image_pixels: bool,
     /// The surfaces under the one being drawn into, when it is an isolated layer (for backdrops).
     pub under: Option<&'a Under<'a>>,
@@ -52,6 +54,19 @@ pub struct Ctx<'a, 'd> {
     pub masking: bool,
     /// [`crate::Options::dark_sections`].
     pub dark_sections: bool,
+    /// The page drawn is one the system's own graphics draw ([`Document::system_drawing`]).
+    pub system_drawing: bool,
+    /// It is, and not for the canvas: its edges lie on the pixels where the system puts them.
+    pub system_edges: bool,
+}
+
+impl Ctx<'_, '_> {
+    /// This render for layer `id`, drawn as its page is ([`Document::system_drawing`]).
+    #[must_use]
+    pub fn on_page_of(self, id: NodeId) -> Self {
+        let system_drawing = self.doc.system_drawing(id);
+        Self { system_drawing, system_edges: system_drawing && !self.canvas, ..self }
+    }
 }
 
 /// What one render works out about layers with children, which a walk down their subtree finds:
@@ -172,21 +187,47 @@ fn pixels_when_magnified(prep: Prepared, device_scale: f64) -> Prepared {
 /// of the image under it (see [`crate::resample`]), laid on the pixel grid. Others as they are.
 fn averaged_when_shrunk(prep: Prepared, path: &tiny_skia::Path, xf: Affine, limit: (u32, u32)) -> Prepared {
     let Prepared::Pattern { pixmap, mode: tiny_skia::SpreadMode::Pad, opacity, transform, .. } = &prep else { return prep };
+    on_device_pixels(path, xf, limit, *opacity, |device, area, clip| {
+        crate::resample::area_averaged(pixmap, device.pre_concat(*transform), area, clip)
+    })
+    .unwrap_or(prep)
+}
+
+/// Image paint `p` of a `w` × `h` box, straight, drawn into `path` under `xf` (local → device) on a
+/// `limit`-sized pixmap as the system scales it ([`crate::resample::system`]). `None` for others.
+fn scaled_by_the_system(ctx: &Ctx, p: &Paint, (w, h): (f64, f64), path: &tiny_skia::Path, xf: Affine, limit: (u32, u32)) -> Option<Prepared> {
+    let PaintKind::Image(img) = &p.kind else { return None };
+    if !(ctx.system_edges && !ctx.magnified_image_pixels && p.visible && p.opacity > 0.0) {
+        return None;
+    }
     let device = ts_transform(xf);
-    let area = path
-        .bounds()
-        .transform(device)
-        .and_then(|b| int_rect(Rect::new(b.left().into(), b.top().into(), b.right().into(), b.bottom().into()), limit));
-    let (Some(area), Some(back)) = (area, device.invert()) else { return prep };
-    let Some(clip) = path.bounds().transform(device) else { return prep };
-    let Some(avg) = crate::resample::area_averaged(pixmap, device.pre_concat(*transform), area, clip) else { return prep };
-    Prepared::Pattern {
-        pixmap: std::sync::Arc::new(avg),
+    let takes = |placed| crate::resample::takes(device.pre_concat(placed));
+    let (image, transform) = crate::paint::whole_image(img, (w, h), ctx.time, ctx.doc, takes)?;
+    on_device_pixels(path, xf, limit, p.opacity.clamp(0.0, 1.0), |device, area, clip| {
+        crate::resample::system(&image, device.pre_concat(transform), area, clip)
+    })
+}
+
+/// The device pixels `path` covers under `xf` (local → device) on a `limit`-sized pixmap, as
+/// `draw`n: given local → device, their area, and the path's bounds there.
+fn on_device_pixels(
+    path: &tiny_skia::Path,
+    xf: Affine,
+    limit: (u32, u32),
+    opacity: f32,
+    draw: impl FnOnce(Transform, IntRect, tiny_skia::Rect) -> Option<Pixmap>,
+) -> Option<Prepared> {
+    let device = ts_transform(xf);
+    let clip = path.bounds().transform(device)?;
+    let area = int_rect(Rect::new(clip.left().into(), clip.top().into(), clip.right().into(), clip.bottom().into()), limit)?;
+    let back = device.invert()?;
+    Some(Prepared::Pattern {
+        pixmap: std::sync::Arc::new(draw(device, area, clip)?),
         mode: tiny_skia::SpreadMode::Pad,
         quality: FilterQuality::Nearest,
-        opacity: *opacity,
+        opacity,
         transform: back.pre_translate(area.x() as f32, area.y() as f32),
-    }
+    })
 }
 
 /// Paint `paints` over `path`, bottom first. Each blends by its own mode with what lies under it:
@@ -234,10 +275,16 @@ fn paint_each(
     let [a, b, c, d, ..] = xf.as_coeffs();
     let stretch = crate::paint::max_stretch(a, b, c, d);
     for p in paints {
-        let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
-        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), ctx.preview) else { continue };
-        let prep = if ctx.magnified_image_pixels && matches!(p.kind, PaintKind::Image(_)) { pixels_when_magnified(prep, scale) } else { prep };
-        let prep = if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, path, xf, (pix.width(), pix.height())) } else { prep };
+        let limit = (pix.width(), pix.height());
+        let prep = if let Some(prep) = scaled_by_the_system(ctx, p, (w, h), path, xf, limit) {
+            prep
+        } else {
+            let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
+            let preview = if matches!(p.kind, PaintKind::Pattern(_)) { ctx.canvas } else { ctx.preview };
+            let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), preview) else { continue };
+            let prep = if ctx.magnified_image_pixels && matches!(p.kind, PaintKind::Image(_)) { pixels_when_magnified(prep, scale) } else { prep };
+            if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, path, xf, limit) } else { prep }
+        };
         let paint = tiny_skia::Paint { shader: prep.shader(), anti_alias: true, blend_mode: ts_blend(p.blend), ..Default::default() };
         if crate::paint::own_blend(p.blend) {
             // No tiny-skia mode: the paint alone over its pixels, then blended in.
@@ -1481,8 +1528,13 @@ fn covering(edges: &Edges, side: usize, at: f64, (lo, hi): (f64, f64), tol: f64)
 /// what lies under them show through (#544). Sides whose stretches match round to the nearest
 /// pixel alike; a side meeting part of a longer one, which keeps its place, rounds outward over
 /// it when both are [`opaque_box`]es (translucent, the strip drawn twice would show darker) and
-/// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage.
+/// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage. An
+/// export of a page the system draws ([`Ctx::system_edges`]) moves none: its graphics fill each
+/// box where it lies, hairline and all.
 pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
+    if ctx.system_edges {
+        return None;
+    }
     let b = snapping_box(n)?;
     let parent = n.parent?;
     if !lod::axis_aligned(xf) {
