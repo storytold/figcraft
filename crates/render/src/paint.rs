@@ -140,7 +140,8 @@ pub fn prepare(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document) -> Opt
 
 /// [`prepare`] `times.0` seconds into animated GIFs (0: their first frame), with a pattern
 /// source's code shaders `times.1` seconds into theirs; on the canvas (`preview`) a large image
-/// shown smaller than its pixels draws from a smaller copy (see [`still`]).
+/// shown smaller than its pixels draws from a smaller copy (see [`still`]), and a pattern as the canvas
+/// has it ([`crate::pattern::cell_pixmap`]).
 pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, times: (f64, f64), preview: bool) -> Option<Prepared> {
     let (time, shader_time) = times;
     if !paint.visible || paint.opacity <= 0.0 {
@@ -211,7 +212,7 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
             let transform = Transform::from_translate(-1.0, -1.0).post_concat(transform);
             Some(Prepared::Pattern { pixmap: padded, mode: SpreadMode::Pad, quality: FilterQuality::Bicubic, opacity: op, transform })
         }
-        PaintKind::Pattern(pt) => crate::pattern::prepare(doc, pt, w, h, scale, time, shader_time, op),
+        PaintKind::Pattern(pt) => crate::pattern::prepare(doc, pt, w, h, scale, (time, shader_time), preview, op),
     }
 }
 

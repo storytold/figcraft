@@ -127,6 +127,11 @@ pub enum NodeKind {
         /// The sound files the page's Motion timeline plays (see [`AudioTrack`](crate::anim::motion::AudioTrack)).
         #[serde(default, skip_serializing_if = "crate::anim::motion::no_audio", deserialize_with = "crate::anim::motion::read_audio")]
         audio: crate::anim::motion::PageAudio,
+        /// The page is drawn as the system's own graphics draw it, which the app it was designed
+        /// in used, where that differs from how FigCraft draws a design (see
+        /// [`Document::system_drawing`](crate::Document::system_drawing)). Set by the import.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        system_drawing: bool,
     },
     Frame,
     Group,
@@ -1123,17 +1128,18 @@ impl Node {
     /// region's or a text run's), stroke or effect and no children (a placeholder box whose image was taken out,
     /// an empty frame).
     pub fn draws_nothing(&self) -> bool {
+        self.children.is_empty() && self.paints_nothing()
+    }
+
+    /// [`draws_nothing`](Self::draws_nothing), its children aside: an unpainted frame.
+    pub fn paints_nothing(&self) -> bool {
         let shows = |f: &Option<Vec<Paint>>| f.as_deref().is_some_and(|f| f.iter().any(|p| p.visible));
         let region_fill = match &self.kind {
             NodeKind::Vector { network } => network.regions.iter().any(|r| shows(&r.fills)),
             NodeKind::Text(t) => shows(&t.style.fills) || t.runs.iter().any(|r| shows(&r.style.fills)),
             _ => false,
         };
-        self.children.is_empty()
-            && !self.fills.iter().any(|f| f.visible)
-            && !region_fill
-            && !self.has_visible_stroke()
-            && !self.effects.iter().any(crate::Effect::shows)
+        !self.fills.iter().any(|f| f.visible) && !region_fill && !self.has_visible_stroke() && !self.effects.iter().any(crate::Effect::shows)
     }
 
     /// Why each of the layer's code shaders that can't be drawn draws nothing, naming the layer.
