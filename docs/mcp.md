@@ -1311,12 +1311,13 @@ one undo step and returns the ids it made:
   truncate (`textAutoResize`) is left as it is.
 - `board.shapes {query?}` → `[{set, name, shapes: [{id, name}]}]`: the sets of shapes with text, in order:
   `basic`, `flowchart`, `architecture` (architecture and network: server, database, cloud, user, queue, firewall,
-  browser window, mobile device), `uml` (UML activity and state: action, decision diamond, state, final node, send
-  and receive signal) and `journey` (journey and site map: user, web page, page group, milestone, chevron, speech
+  browser window, mobile device, ERD entity), `uml` (UML diagrams with action, decision diamond, state, final node,
+  send and receive signal and UML class) and `journey` (journey and site map: user, web page, page group, milestone, chevron, speech
   bubble, arrow). A shape can be in more than one set. `query` keeps the shapes whose English name, other words for
   them (`data` finds the database, `person` the user) or the name of the set being listed hold every word of it, any
   case (a set's name finds only the shapes under it), and leaves out sets with none; every `id` is a kind
-  `board.shape` takes.
+  `board.shape` takes. The `umlClass` and `erdEntity` boxes have one editable title in the top compartment.
+  The other compartments are part of the drawing.
 - `board.moreShapes {}` → `{}`: opens the More shapes panel beside the board in the app; boards only. A minimized
   interface (`view.minimize`) shows its sidebars again, so the panel shows. The panel searches the same sets; a click on a shape places it in the middle of the view, and a drag places it
   where it is let go.

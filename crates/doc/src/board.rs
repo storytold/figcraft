@@ -369,6 +369,8 @@ pub enum BoardShape {
     Page,
     PageGroup,
     Milestone,
+    UmlClass,
+    ErdEntity,
 }
 
 impl BoardShape {
@@ -408,7 +410,7 @@ impl BoardShape {
     ];
 
     /// The outlines only the More shapes panel offers (with the others, in their [`ShapeSet`]).
-    pub const MORE: [BoardShape; 14] = [
+    pub const MORE: [BoardShape; 16] = [
         BoardShape::Server,
         BoardShape::Cloud,
         BoardShape::User,
@@ -423,6 +425,8 @@ impl BoardShape {
         BoardShape::Page,
         BoardShape::PageGroup,
         BoardShape::Milestone,
+        BoardShape::UmlClass,
+        BoardShape::ErdEntity,
     ];
 
     /// Every outline: [`BoardShape::ALL`], then [`BoardShape::MORE`].
@@ -477,6 +481,8 @@ impl BoardShape {
             BoardShape::Page => ("page", "Web page"),
             BoardShape::PageGroup => ("pageGroup", "Page group"),
             BoardShape::Milestone => ("milestone", "Milestone"),
+            BoardShape::UmlClass => ("umlClass", "UML class"),
+            BoardShape::ErdEntity => ("erdEntity", "ERD entity"),
         }
     }
 
@@ -618,6 +624,12 @@ impl BoardShape {
             BoardShape::Page => with_lines(Rect::new(0.0, 0.0, w, h).to_path(0.1), w, h, &[[0.0, 0.2, 1.0, 0.2]]),
             BoardShape::PageGroup => sets::page_group(w, h),
             BoardShape::Milestone => sets::milestone(w, h),
+            // Both symbols keep the label in the header. The class has separate compartments
+            // for attributes and operations, the entity a key column beside the attributes.
+            BoardShape::UmlClass => {
+                with_lines(Rect::new(0.0, 0.0, w, h).to_path(0.1), w, h, &[[0.0, THIRD, 1.0, THIRD], [0.0, 2.0 * THIRD, 1.0, 2.0 * THIRD]])
+            }
+            BoardShape::ErdEntity => with_lines(Rect::new(0.0, 0.0, w, h).to_path(0.1), w, h, &[[0.0, THIRD, 1.0, THIRD], [0.2, THIRD, 0.2, 1.0]]),
         }
     }
 
@@ -681,6 +693,7 @@ impl BoardShape {
             BoardShape::Page => [0.26, 0.08, 0.08, 0.08],
             BoardShape::PageGroup => [0.16, 0.16, 0.08, 0.08],
             BoardShape::Milestone => [0.06, 0.2, 0.46, 0.08],
+            BoardShape::UmlClass | BoardShape::ErdEntity => [0.04, 0.06, 1.0 - THIRD + 0.04, 0.06],
         }
     }
 }

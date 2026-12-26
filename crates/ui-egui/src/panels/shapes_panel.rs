@@ -1,5 +1,5 @@
 //! The More shapes tab, on boards: the sets of shapes with text (basic, flowchart, architecture
-//! and network, UML activity and state, journey and site map) as tiles under a search field. A
+//! and network, UML diagrams, journey and site map) as tiles under a search field. A
 //! click places the shape in the middle of the view; dragging a tile onto the board places it
 //! where it is let go (`board.shape`). The sets and their search come from the engine
 //! (`figcraft_doc::ShapeSet`, as `board.shapes` lists them); the names are also searched as the
@@ -89,7 +89,12 @@ pub(crate) fn found(query: &str) -> Vec<(ShapeSet, Vec<BoardShape>)> {
     ShapeSet::ALL
         .into_iter()
         .map(|set| {
-            let shapes = set.shapes().iter().copied().filter(|b| set.finds(*b, &q) || shown(b.label()) || shown(set.label())).collect::<Vec<_>>();
+            let shapes = set
+                .shapes()
+                .iter()
+                .copied()
+                .filter(|b| set.finds(*b, &q) || shown(b.label()) || shown(set.label()) || set.search_alias(*b).is_some_and(shown))
+                .collect::<Vec<_>>();
             (set, shapes)
         })
         .filter(|(_, shapes)| !shapes.is_empty())

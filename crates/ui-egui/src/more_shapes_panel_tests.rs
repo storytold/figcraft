@@ -52,6 +52,27 @@ fn searching_data_shows_the_database_and_hides_the_rest() {
 }
 
 #[test]
+fn the_keyboard_can_place_a_named_diagram_box_from_search_results() {
+    for (query, expected) in [("uml class", BoardShape::UmlClass), ("erd entity", BoardShape::ErdEntity)] {
+        let mut u = panel();
+        let field = find(&mut u, "Search shapes").unwrap();
+        click(&mut u, field);
+        u.frame(vec![Event::Text(query.into())]);
+        u.frame(vec![]);
+        assert!(find(&mut u, expected.label()).is_some());
+        press(&mut u, Key::Tab, Modifiers::NONE);
+        u.frame(vec![]);
+        assert_eq!(crate::a11y::focused_name(&u.ctx), expected.label());
+        press(&mut u, Key::Enter, Modifiers::NONE);
+        u.frame(vec![]);
+        let placed = shapes(&u);
+        let [(id, shape)] = placed[..] else { panic!("expected a single {query} on the board") };
+        assert_eq!(shape, expected);
+        assert_eq!(u.app.session.selection(), [id]);
+    }
+}
+
+#[test]
 fn a_click_on_a_tile_places_the_shape_in_the_middle_of_the_view() {
     let mut u = panel();
     let tile = find(&mut u, "Cloud").expect("the cloud tile");
