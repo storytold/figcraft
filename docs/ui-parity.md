@@ -99,7 +99,7 @@ interaction feel only partly compared: the interactions measured so far, case by
 | Tool | Status | Notes |
 |---|---|---|
 | Move, hand (Space), zoom (hold Z, Alt out, drag area) | done | the middle mouse button and a mouse's side buttons (4 and 5) pan as Space does (#1758) |
-| Frame (presets panel, swap orientation), section, slice | done | The Design panel header's preset menu resizes one or several selected frames and searches presets by name or size ("1920", "1920x1080"), #3851 |
+| Frame (presets panel, swap orientation), section, slice | done | The Design panel header's preset menu resizes one or several selected frames and searches presets by name or size ("1920", "1920x1080"), #3851. With the Frame tool, hover a page frame for copy handles on all four sides. Multiple selected frames are copied as a set. Alt creates empty frames, #3850 |
 | Rectangle, ellipse (arc handles and Design panel arc fields), polygon, star, line, arrow; Shift/Alt | done | Alt draws lines from the centre too (`shapes_behaviour_tests`) |
 | Corner radius handles (inside each corner of a rectangle or frame, a polygon's or star's top point; Alt: one corner), star ratio handle; Count and Ratio fields | done | handles hide under 48 px on screen; a Count handle sits on a polygon's first vertex or a star's first outer point clockwise from the top, and the count follows the pointer's angle about the centre, `round(360 / angle)` clockwise from the top point, clamped to 3 to 60, in one undo step (measured in Figma's web app, 2026-11-12; a polygon's maximum wasn't read and is clamped at 60 like the star's, the help center's range); corner smoothing rounds rectangles and frames only |
 | Font size handle on a selected text (Move tool) | done | beyond parity (#1563): a round handle on the middle of a selected text's bottom edge, at least 16 px tall on screen; dragging it down makes the text bigger and up smaller, the bottom edge following the pointer and the top-left corner staying, as the Scale tool scales text (font size, pixel line height and letter spacing in proportion; runs keep their share), the font size on whole pixels from 1 to 5000, with a Font size readout while dragging and one undo step (`shape_handles_tests`) |
@@ -258,6 +258,7 @@ This audit records candidates for subsequent fixes; their behaviour is unchanged
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-25 | minor | #3850 extended `frame.addBeside` to four sides and multiple frames. The Frame tool shows dots that become plus buttons on hover or focus. Covered by `frame_tests` and `frame_add_tests`. |
 | 2026-12-24 | minor | #3799: Shift+3 fits selected layers or the current page. The zoom menu and Actions offer the same command. |
 | 2026-12-18 | patch | #3801: Paste properties now works after copying layers with Cmd/Ctrl+C. |
 | 2026-12-14 | patch | #3620: small interface text looked jagged at 100% scale, most of all light text on the dark theme. Each letter was drawn at one of four quarter-pixel offsets, so the same letter's stems were sharp in one place and smeared over two pixel columns in the next. Every glyph now starts on a whole pixel, so a letter looks the same wherever it falls and labels read evenly, in both themes (`theme::visuals`). Test: `theme::tests::a_letter_looks_the_same_wherever_it_falls_on_a_line`. |

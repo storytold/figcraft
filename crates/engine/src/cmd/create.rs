@@ -132,38 +132,47 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "frame.addBeside",
             "Add frame beside",
-            "{id? (a frame placed on the page; default: the one selected), empty? (true: an empty frame of its size instead of a copy)} → {id}  the copy (edit.duplicate) or empty frame goes to its right at its spacing (the gap to its nearest neighbour in its row, right side first, else 100) and is selected; the layers to its right that share its row move right by its width plus that gap; one undo step",
+            "{id?, ids?, side? (right by default, left, above or below), empty?} → {id} or {ids}  copy page frames or add empty ones of their sizes, at the nearest gap on that side, else opposite, else 100. Push neighbours and select the new frames as one undo step",
             true,
             add_beside
         ),
     ]
 }
 
-/// `frame.addBeside`, the "+" beside a frame on the page: a copy of it (or, `empty`, a frame of its
-/// size) to its right, its neighbours on that side pushed aside to make room.
-fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
+/// Project the requested direction onto increasing x, so spacing, obstacles and neighbour
+/// movement follow the same rules on all four sides of a frame or set of frames.
+fn make_room(s: &mut Session, page: NodeId, ids: &[NodeId], p: &Value) -> Result<(f64, f64)> {
     const CMD: &str = "frame.addBeside";
-    let [id] = req_targets(CMD, s, p)?[..] else { return Err(bad(CMD, "takes one frame")) };
+    let (vertical, reverse) = match get(p, "side") {
+        None | Some(Value::Null) => (false, false),
+        Some(v) => match v.as_str() {
+            Some("right") => (false, false),
+            Some("left") => (false, true),
+            Some("above") => (true, true),
+            Some("below") => (true, false),
+            _ => return Err(bad(CMD, "side must be right, left, above or below")),
+        },
+    };
+    let project = |r: figcraft_geom::Rect| {
+        let (x0, x1, y0, y1) = if vertical { (r.y0, r.y1, r.x0, r.x1) } else { (r.x0, r.x1, r.y0, r.y1) };
+        let (x0, x1) = if reverse { (-x1, -x0) } else { (x0, x1) };
+        figcraft_geom::Rect::new(x0, y0, x1, y1)
+    };
     let doc = s.doc()?;
-    let n = doc.get(id)?;
-    let page = n.parent.filter(|q| doc.node(*q).is_some_and(Node::is_page));
-    let (Some(page), NodeKind::Frame) = (page, &n.kind) else { return Err(bad(CMD, "takes a frame placed directly on the page")) };
-    let b = doc.world_bounds(id).ok_or_else(|| bad(CMD, "the frame has no bounds"))?;
-    // The other visible layers of its row: those that overlap it from top to bottom. Hidden ones
-    // neither set the spacing nor move.
-    let row: Vec<(NodeId, figcraft_geom::Rect)> = doc
+    let b = project(doc.bounds_of(ids).ok_or_else(|| bad(CMD, "the frames have no bounds"))?);
+    let sources: std::collections::HashSet<_> = ids.iter().copied().collect();
+    if sources.len() != ids.len() {
+        return Err(bad(CMD, "name each frame once"));
+    }
+    let row: Vec<_> = doc
         .get(page)?
         .children
         .iter()
-        .filter(|c| **c != id && doc.node(**c).is_some_and(|n| n.visible))
-        .filter_map(|c| Some((*c, doc.world_bounds(*c)?)))
+        .copied()
+        .filter(|c| !sources.contains(c) && doc.node(*c).is_some_and(|n| n.visible))
+        .filter_map(|c| Some((c, project(doc.world_bounds(c)?))))
         .filter(|(_, r)| r.y0 < b.y1 && r.y1 > b.y0)
         .collect();
-    let right: Vec<NodeId> = row.iter().filter(|(_, r)| r.x0 >= b.x1).map(|(c, _)| *c).collect();
-    // A locked layer is never moved for another; pushing the rest past it would overlap it.
-    if right.iter().any(|c| doc.node(*c).is_some_and(|n| n.locked)) {
-        return Err(EngineError::Disabled(CMD.into(), "a locked layer to its right is in the way".into()));
-    }
     let gap = row
         .iter()
         .filter_map(|(_, r)| (r.x0 >= b.x1).then_some(r.x0 - b.x1))
@@ -171,29 +180,67 @@ fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
         .or_else(|| row.iter().filter_map(|(_, r)| (r.x1 <= b.x0).then_some(b.x0 - r.x1)).min_by(f64::total_cmp))
         .unwrap_or(100.0);
     let step = b.width() + gap;
-    // A layer that stays (it starts left of the frame's right edge) but reaches into the new
-    // frame's place would end up under it.
-    if row.iter().any(|(c, r)| !right.contains(c) && r.x0 < b.x1 + step && r.x1 > b.x0 + step) {
-        return Err(EngineError::Disabled(CMD.into(), "a layer reaching past its right edge is in the way".into()));
+    // A locked layer is never moved. A layer straddling the edge stays in place, so
+    // refuse the insertion if the new frames would cover it.
+    for (c, r) in &row {
+        if r.x0 >= b.x1 && doc.get(*c)?.locked {
+            return Err(EngineError::Disabled(CMD.into(), "a locked layer is in the way".into()));
+        }
+        if r.x0 < b.x1 && r.x1 > b.x0 + step {
+            return Err(EngineError::Disabled(CMD.into(), "a layer reaching past the edge is in the way".into()));
+        }
     }
-    let index = doc.index_in_parent(id).map(|i| i + 1);
-    let (w, h, transform) = (n.width, n.height, n.transform);
-    let empty = boolean(p, "empty") == Some(true);
+    let step = if reverse { -step } else { step };
+    let (dx, dy) = if vertical { (0.0, step) } else { (step, 0.0) };
     let doc = s.doc_mut()?;
-    for c in &right {
-        super::arrange::move_world(doc, *c, step, 0.0)?;
+    for (c, r) in row {
+        if r.x0 >= b.x1 {
+            super::arrange::move_world(doc, c, dx, dy)?;
+        }
     }
-    // Run in this command, not through `execute`, so the push and the new frame are one undo step.
-    let made = if empty {
-        let made = frame_create(s, &json!({"x": 0, "y": 0, "width": w, "height": h, "parent": page, "index": index}))?["id"].clone();
-        // The frame's size and turn, where a copy would go.
-        let nid = crate::params::id_of(&made).ok_or_else(|| bad(CMD, "no frame made"))?;
-        s.doc_mut()?.get_mut(nid)?.transform = figcraft_geom::Affine::translate((step, 0.0)) * transform;
-        made
+    Ok((dx, dy))
+}
+
+/// Add the whole set at once, keeping the copies, neighbour moves and selection in one undo step.
+fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "frame.addBeside";
+    let ids = req_targets(CMD, s, p)?;
+    let doc = s.doc()?;
+    let first = *ids.first().ok_or_else(|| EngineError::nothing_selected(CMD))?;
+    let page = doc.get(first)?.parent.filter(|q| doc.node(*q).is_some_and(Node::is_page)).ok_or_else(|| bad(CMD, "takes page frames"))?;
+    for id in &ids {
+        let n = doc.get(*id)?;
+        if n.parent != Some(page) || !matches!(n.kind, NodeKind::Frame) {
+            return Err(bad(CMD, "takes frames placed directly on the same page"));
+        }
+    }
+    let (dx, dy) = make_room(s, page, &ids, p)?;
+    // The selection only contains layers on the active page. Automation can create
+    // frames on another page, so return the creation result even when none can be selected.
+    let result = if boolean(p, "empty") == Some(true) {
+        let mut made = Vec::with_capacity(ids.len());
+        for id in ids {
+            let doc = s.doc()?;
+            let n = doc.get(id)?;
+            let index = doc.index_in_parent(id).map(|i| i + 1);
+            let transform = figcraft_geom::Affine::translate((dx, dy)) * n.transform;
+            let params = json!({"x":0,"y":0,"width":n.width,"height":n.height,"parent":page,"index":index,"select":false});
+            let result = frame_create(s, &params)?;
+            let nid = crate::params::id_of(&result["id"]).ok_or_else(|| bad(CMD, "no frame made"))?;
+            s.doc_mut()?.get_mut(nid)?.transform = transform;
+            made.push(nid);
+        }
+        let result = json!({"ids": made});
+        s.set_selection(made);
+        result
     } else {
-        super::edit::duplicate(s, &json!({"ids": [id], "dx": step, "dy": 0}))?["ids"][0].clone()
+        super::edit::duplicate(s, &json!({"ids": ids, "dx": dx, "dy": dy}))?
     };
-    Ok(json!({"id": made}))
+    match result["ids"].as_array().map(Vec::as_slice) {
+        Some([id]) => Ok(json!({"id": id})),
+        Some([]) | None => Err(bad(CMD, "no frames made")),
+        _ => Ok(result),
+    }
 }
 
 /// The top-most frame-like (or section) node on the page containing page point `pt`,
