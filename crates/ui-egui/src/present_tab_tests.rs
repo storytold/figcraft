@@ -38,17 +38,60 @@ fn click_label(u: &mut Ui, label: &str) {
     click(u, centre(n));
 }
 
-/// The presenter bar's Options button: it has no label, and sits right of Show comments.
+/// Open the presenter menu through its named button.
 pub(crate) fn open_options(u: &mut Ui) {
     let all = nodes(u);
-    let comments = all.iter().find(|n| n.label() == Some("Show comments (Shift+C)")).unwrap().bounds().unwrap();
-    let options = all
-        .iter()
-        .filter(|n| n.role() == Role::Unknown && n.label().is_none())
-        .filter(|n| n.bounds().is_some_and(|b| b.y0 == comments.y0 && b.x0 > comments.x1))
-        .min_by(|a, b| a.bounds().unwrap().x0.total_cmp(&b.bounds().unwrap().x0))
-        .expect("the Options button");
+    let options = all.iter().find(|n| n.role() == Role::Button && n.label() == Some("Options")).expect("the Options button");
     click(u, centre(options));
+}
+
+#[test]
+fn the_laser_pointer_follows_the_presented_screen_and_clicks_still_navigate() {
+    let (mut u, a, b, card) = setup();
+    u.run("proto.interaction.add", json!({"id": card, "dest": b}));
+    u.run("proto.present", json!({"start": a}));
+    let spot = u.app.inspect()["presenter"]["hotspots"][0]["rect"].clone();
+    let r: Vec<f32> = spot.as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+    let at = pos2((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
+    let ring = |u: &mut Ui, pos| {
+        let out = u.frame_output(vec![egui::Event::PointerMoved(pos)]);
+        out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.center == pos && c.stroke.width > 0.0))
+    };
+    assert!(!ring(&mut u, at));
+    open_options(&mut u);
+    let all = nodes(&mut u);
+    let item = all.iter().find(|n| n.role() == Role::MenuItemCheckBox && n.label() == Some("Laser pointer")).unwrap();
+    assert_eq!(item.toggled(), Some(egui::accesskit::Toggled::False));
+    click(&mut u, centre(item));
+    assert_eq!(u.app.inspect()["presentOptions"]["laserPointer"], true);
+    assert!(ring(&mut u, at));
+    assert!(!ring(&mut u, pos2(20.0, at.y)), "outside the device");
+    click(&mut u, at);
+    assert_eq!(u.app.inspect()["presenter"]["current"], json!(b));
+    u.run("proto.presentOptions", json!({"laserPointer": false}));
+    assert_eq!(u.app.inspect()["presenter"]["laserPointer"], false);
+    assert!(!ring(&mut u, at));
+}
+
+#[test]
+fn the_keyboard_can_toggle_the_presenter_pointer() {
+    let (mut u, a, ..) = setup();
+    u.run("proto.present", json!({"start": a}));
+    let at = pos2(700.0, 500.0);
+    for label in ["Options", "Laser pointer"] {
+        for _ in 0..40 {
+            if crate::a11y::focused_name(&u.ctx) == label {
+                break;
+            }
+            u.key(at, Key::Tab);
+            u.frame(vec![]);
+        }
+        assert_eq!(crate::a11y::focused_name(&u.ctx), label);
+        u.key(at, Key::Enter);
+        u.frames(2, Vec::new);
+    }
+    assert_eq!(u.app.inspect()["presenter"]["laserPointer"], true);
+    assert!(!egui::Popup::is_any_open(&u.ctx));
 }
 
 fn front_settings(u: &Ui) -> PrototypeSettings {

@@ -270,6 +270,8 @@ pub struct PresentView {
     pub comments: bool,
     /// A click where nothing reacts flashes the hotspots (the layers with interactions).
     pub hotspot_hints: bool,
+    /// Mark the local pointer over the presented screen, without changing its input.
+    pub laser_pointer: bool,
     /// A panel beside the prototype shows the Inspect properties of the layer under the pointer.
     pub inspect: bool,
     /// Hide UI: the bar above the prototype and the navigation bar under it are gone, so the
@@ -279,7 +281,15 @@ pub struct PresentView {
 
 impl Default for PresentView {
     fn default() -> Self {
-        Self { scale: PresentScale::Fit, device_frame: true, comments: false, hotspot_hints: true, inspect: false, hide_ui: false }
+        Self {
+            scale: PresentScale::Fit,
+            device_frame: true,
+            comments: false,
+            hotspot_hints: true,
+            laser_pointer: false,
+            inspect: false,
+            hide_ui: false,
+        }
     }
 }
 

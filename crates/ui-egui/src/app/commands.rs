@@ -341,23 +341,23 @@ impl FigApp {
                     if let Some(s) = r.data.get("scale").and_then(|s| s.as_str()).and_then(present::PresentScale::parse) {
                         v.scale = s;
                     }
-                    if let Some(f) = r.data.get("deviceFrame").and_then(|f| f.as_bool()) {
-                        v.device_frame = f;
-                    }
-                    if let Some(h) = r.data.get("hotspotHints").and_then(|h| h.as_bool()) {
-                        v.hotspot_hints = h;
-                    }
-                    if let Some(i) = r.data.get("inspect").and_then(|i| i.as_bool()) {
-                        v.inspect = i;
-                    }
-                    if let Some(h) = r.data.get("hideUi").and_then(|h| h.as_bool()) {
-                        v.hide_ui = h;
+                    for (key, option) in [
+                        ("deviceFrame", &mut v.device_frame),
+                        ("hotspotHints", &mut v.hotspot_hints),
+                        ("laserPointer", &mut v.laser_pointer),
+                        ("inspect", &mut v.inspect),
+                        ("hideUi", &mut v.hide_ui),
+                    ] {
+                        if let Some(on) = r.data.get(key).and_then(Value::as_bool) {
+                            *option = on;
+                        }
                     }
                     // The presenter on screen and the one in a window of its own both take them.
                     let window = self.ui.present_window.as_mut().map(|w| &mut w.pres);
                     for p in self.ui.present.as_mut().into_iter().chain(window) {
                         p.view.device_frame = v.device_frame;
                         p.view.hotspot_hints = v.hotspot_hints;
+                        p.view.laser_pointer = v.laser_pointer;
                         p.view.inspect = v.inspect;
                         p.view.hide_ui = v.hide_ui;
                         p.set_scale(v.scale);

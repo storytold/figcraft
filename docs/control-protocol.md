@@ -319,10 +319,10 @@ was resized to (`responsive`: `[w, h]`, else `null`), the size option (`scale`:
 far the view is panned (`pan`, `panRange`), whether a scroll is still coasting (`flinging`), the
 active screen's `hotspots` (`[{id, rect: [x0, y0, x1, y1]}]` in window points, bottom-most first),
 whether a click where nothing reacts flashes them (`hotspotHints`) and they are flashing now
-(`hotspotFlash`), and whether the Inspect panel shows (`inspect`) with the layer it shows
+(`hotspotFlash`), whether the local pointer is highlighted (`laserPointer`), and whether the Inspect panel shows (`inspect`) with the layer it shows
 (`inspected`), whether its bars are hidden (`hideUi`), and the link an Open link notice waits to open (`linkNotice`, else `null`) (`null`
 when nothing plays). `presentOptions` holds the options the next presentation
-starts with (`scale`, `deviceFrame`, `comments`, `hotspotHints`, `inspect`, `hideUi`).
+starts with (`scale`, `deviceFrame`, `comments`, `hotspotHints`, `laserPointer`, `inspect`, `hideUi`).
 `viewOnly` is set when the window only presents one file (the browser build's `#present=`): the
 `file`, and the `note` that says why there is nothing to present (`null` while it presents).
 `textPreview` is true while a live text preview shows on the canvas (a hovered style, colour variable or named

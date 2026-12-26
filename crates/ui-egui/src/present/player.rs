@@ -110,6 +110,21 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     if let Some((d, _)) = body {
         device_glass(&painter, d.name, l.screen, l.landscape);
     }
+    // A paint-only marker: the prototype keeps receiving hover, drag and activation.
+    if p.view.laser_pointer
+        && !chrome.pane
+        && over
+        && !menu_open
+        && p.link_notice.is_none()
+        && p.field_edit.is_none()
+        && let Some(at) = ctx.pointer_hover_pos().filter(|at| l.screen.contains(*at))
+    {
+        let marker = painter.with_clip_rect(l.screen);
+        let accent = Tokens::get(&ctx).accent;
+        marker.circle_stroke(at, 10.0, Stroke::new(5.0, crate::theme::ink_on(accent)));
+        marker.circle_stroke(at, 10.0, Stroke::new(2.5, accent));
+        marker.circle_filled(at, 3.0, accent);
+    }
     field_editor(p, ui, &l);
     // Timers: wake up for the soonest pending "after delay" of the layer that can fire it (they
     // wait while a transition plays, which draws every frame anyway).
@@ -437,6 +452,7 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
             let menu = crate::right::menu_popup(&resp)
                 .width(220.0)
                 .show(|ui| options_menu(p, ui, device, settings.responsive, !chrome.view_only, pop_out, now));
+            crate::a11y::menu_button(&resp, shown, crate::a11y::menu_open(&resp));
             action = action.or(menu.and_then(|m| m.inner));
         } else if resp.clicked() {
             action = Some(act);
@@ -552,6 +568,10 @@ fn options_menu(
     }
     if menu_check(ui, p.view.hotspot_hints, tr("Show hotspot hints"), "") {
         p.view.hotspot_hints = !p.view.hotspot_hints;
+        ui.close();
+    }
+    if menu_check(ui, p.view.laser_pointer, tr("Laser pointer"), "") {
+        p.view.laser_pointer = !p.view.laser_pointer;
         ui.close();
     }
     // Hide UI, as the reference tool's Options menu has it (#1820): the bars go away, the key
