@@ -22,7 +22,9 @@ pub(crate) const MORE_BORDERS: &str = "sketchMoreBorders";
 /// `w`×`h`. Lists the style doesn't have are left as they are.
 pub(crate) fn apply(cx: &mut Cx, style: &Value, w: f64, h: f64, node: &mut JsonMap<String, Value>) {
     let fills = fills(cx, style, w, h);
-    if !fills.is_empty() {
+    // A text without a fill that is on keeps its own colour.
+    let on = || fills.iter().any(|f| f.get("visible").and_then(Value::as_bool) != Some(false));
+    if !fills.is_empty() && (node.get("type").and_then(Value::as_str) != Some("TEXT") || on()) {
         node.insert("fills".into(), Value::Array(fills));
     }
     borders(cx, style, w, h, node);
