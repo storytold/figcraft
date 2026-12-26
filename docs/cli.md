@@ -341,6 +341,12 @@ figcraft-cli convert screen.json screen.figcraft --library kit.figcraft --librar
 The whole page with its background, as png, jpg or webp. `--page` defaults to the first non-divider
 page, as for `export`. Large pages are scaled down to fit 16384 px.
 
+### `guide`
+
+Print the [scripting guide](../apps/figcraft-cli/src/guide.md) from the installed binary, even
+offline. Its example builds a two-page document, changes a button instance's text, audits the
+document, previews each page and exports the card to PDF.
+
 ### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--strict]`
 
 Runs commands in a headless session (a new document, or `--in`), printing one JSON line per step:

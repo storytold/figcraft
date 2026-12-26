@@ -35,12 +35,13 @@ fn usage_error(args: &[&str]) -> String {
     got.err
 }
 
-const SUBCOMMANDS: [&[&str]; 10] = [
+const SUBCOMMANDS: [&[&str]; 11] = [
     &["info"],
     &["export"],
     &["convert"],
     &["render"],
     &["run"],
+    &["guide"],
     &["commands"],
     &["mcp"],
     &["plugin", "publish"],
