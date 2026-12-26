@@ -2,7 +2,7 @@
 //! shared edge falls inside a device pixel (#544). Edges, and parts of edges, that touch nothing
 //! keep their exact coverage.
 
-use figcraft_color::{Color, Paint};
+use figcraft_color::{Color, Paint, PaintKind};
 use figcraft_doc::{Document, NodeKind};
 
 use super::*;
@@ -73,6 +73,34 @@ fn an_export_of_a_page_drawn_as_the_system_draws_keeps_touching_boxes_where_they
     };
     assert!((60..=68).contains(&seam(false)), "{}", seam(false));
     assert_eq!(seam(true), 0);
+
+    // In a pattern of the two as well, and each layer as its own page is drawn.
+    let source = d.create(page, NodeKind::Frame, "Tile", 100.0, 0.0, 12.0, 12.0).unwrap();
+    d.get_mut(source).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    for x in [2.0, 6.5] {
+        let n = d.create(source, NodeKind::Rectangle, "Box", x, 2.0, 4.5, 8.0).unwrap();
+        d.get_mut(n).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    }
+    let other = d.add_page("Other");
+    let copy = d.duplicate_all_into(&[source], other).unwrap()[0];
+    d.get_mut(copy).unwrap().transform = figcraft_geom::Affine::translate((112.0, 0.0));
+    let mut pix = new_pixmap(24, 12).unwrap();
+    render_nodes_into(&d, &[source, copy], &View { origin: (100.0, 0.0), scale: 1.0, width: 24, height: 12 }, &mut pix);
+    assert_eq!([6, 18].map(|x| (60..=68).contains(&pix.pixel(x, 6).unwrap().red())), [true, false], "each page's layer in one export");
+    let filled = d.create(other, NodeKind::Rectangle, "Filled", 0.0, 0.0, 12.0, 12.0).unwrap();
+    let pattern = figcraft_color::PatternPaint {
+        source: source.0,
+        tile: figcraft_color::PatternTile::Grid,
+        scale: 1.0,
+        spacing: (0.0, 0.0),
+        align: figcraft_color::PatternAlign::default(),
+    };
+    d.get_mut(filled).unwrap().fills = vec![Paint { kind: PaintKind::Pattern(pattern), ..Paint::solid(Color::BLACK) }];
+    let tile = |lod| {
+        let opts = Options { background: Some(Color::WHITE), lod, ..Default::default() };
+        render_view_single(&d, other, &view, &opts).unwrap().pixel(6, 6).unwrap().red()
+    };
+    assert_eq!([false, true].map(|lod| (60..=68).contains(&tile(lod))), [true, false], "a pattern");
 }
 
 #[test]

@@ -185,6 +185,7 @@ fn exports_never_use_lod() {
         masking: false,
         dark_sections: false,
         system_drawing: false,
+        system_edges: false,
         bounds: &bounds,
     };
     let parent = d.world_transform(p);
