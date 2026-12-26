@@ -360,6 +360,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         casting: false,
         masking: false,
         dark_sections: opts.dark_sections,
+        system_drawing: doc.system_drawing(page),
         bounds: &bounds,
     };
     let xf = view.transform();
@@ -400,6 +401,7 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, liv
         casting: false,
         masking,
         dark_sections: false,
+        system_drawing: ids.first().is_some_and(|id| doc.system_drawing(*id)),
         bounds: &bounds,
     };
     // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
@@ -463,13 +465,25 @@ pub fn raster_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
 /// export the frame's size; the renderer's own bounds ([`Document::world_render_bounds`]) only
 /// bound how far a stroke can reach. Drop shadows count as far as their blur radius (see
 /// [`figcraft_doc::Node::own_export_bounds`]), and a layer inside that draws nothing (no visible
-/// paint, effect or children) doesn't count.
+/// paint, effect or children) doesn't count. On a page drawn as the system draws
+/// ([`Document::system_drawing`]) the area starts and ends on whole page pixels, and an unpainted
+/// frame inside counts for its children only.
 pub fn export_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
+    let system = doc.system_drawing(id);
+    let holder = |n: &figcraft_doc::Node| system && n.id != id && n.kind.is_frame_like() && !n.clip && n.paints_nothing();
     let own = |n: &figcraft_doc::Node, world: Affine| {
-        (!n.draws_nothing()).then(|| drawn_bounds(doc, n, world).unwrap_or_else(|| n.own_export_bounds(world)))
+        (!n.draws_nothing() && !holder(n)).then(|| drawn_bounds(doc, n, world).unwrap_or_else(|| n.own_export_bounds(world)))
     };
     // A layer that draws nothing at all exports at its box.
-    doc.world_render_bounds_with(id, &own, &|n, kids| n.grow_by_export_effects(kids)).or_else(|| doc.world_render_bounds(id))
+    doc.world_render_bounds_with(id, &own, &|n, kids| n.grow_by_export_effects(kids))
+        .or_else(|| doc.world_render_bounds(id))
+        .map(|b| if system { whole_pixels(b) } else { b })
+}
+
+/// `b` grown to whole page pixels. A side a hair off one (rounding) is on it.
+fn whole_pixels(b: Rect) -> Rect {
+    const HAIR: f64 = 1e-3;
+    Rect::new((b.x0 + HAIR).floor(), (b.y0 + HAIR).floor(), (b.x1 - HAIR).ceil(), (b.y1 - HAIR).ceil())
 }
 
 /// The page area `n` paints itself under `world` (its children aside), measured on the outlines

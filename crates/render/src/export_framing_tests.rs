@@ -49,6 +49,48 @@ fn a_layer_that_draws_nothing_stays_out_of_the_export() {
     assert!(export_bounds(&d, f).unwrap().width() > 1000.0);
 }
 
+/// `page` drawn as the system's own graphics draw it, or not.
+fn set_system_drawing(d: &mut Document, page: figcraft_doc::NodeId, on: bool) {
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = on;
+    }
+}
+
+#[test]
+fn a_page_drawn_as_the_system_draws_exports_whole_page_pixels() {
+    let (mut d, p) = page();
+    let r = d.create(p, NodeKind::Rectangle, "Between pixels", 10.5, 20.25, 60.0, 40.0).unwrap();
+    d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    let size = |d: &Document| render_node(d, r, 1.0).map(|x| (x.width(), x.height())).unwrap();
+    assert_eq!(size(&d), (60, 40), "another page exports from the layer's own corner");
+    set_system_drawing(&mut d, p, true);
+    let pix = render_node(&d, r, 1.0).unwrap();
+    assert_eq!((pix.width(), pix.height()), (61, 41));
+    // The layer keeps its place in the image: half of the first column is its own.
+    let a = |x, y| pix.pixel(x, y).unwrap().alpha();
+    assert!((100..156).contains(&a(0, 20)) && a(1, 20) == 255 && (100..156).contains(&a(60, 20)), "{} {} {}", a(0, 20), a(1, 20), a(60, 20));
+}
+
+#[test]
+fn an_unpainted_frame_adds_nothing_to_an_export_of_a_page_drawn_as_the_system_draws() {
+    let (mut d, p) = page();
+    let f = d.create(p, NodeKind::Frame, "Card", 0.0, 0.0, 100.0, 60.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    (n.fills, n.clip) = (vec![Paint::solid(Color::WHITE)], false);
+    let holder = d.create(f, NodeKind::Frame, "Holder", 50.0, 10.0, 80.0, 20.0).unwrap();
+    let n = d.get_mut(holder).unwrap();
+    (n.fills, n.clip) = (vec![], false);
+    let label = d.create(holder, NodeKind::Rectangle, "Label", 5.0, 5.0, 20.0, 10.0).unwrap();
+    d.get_mut(label).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    assert_eq!(export_bounds(&d, f).unwrap().x1, 130.0);
+    set_system_drawing(&mut d, p, true);
+    assert_eq!(export_bounds(&d, f).unwrap().x1, 100.0);
+    // Exported by itself, it is its box; painted, it counts.
+    assert_eq!(export_bounds(&d, holder).unwrap().width(), 80.0);
+    d.get_mut(holder).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    assert_eq!(export_bounds(&d, f).unwrap().x1, 130.0);
+}
+
 /// A 160 × 160 white image with one black column of pixels (x = 81), on a 100 × 100 layer at
 /// `(x, 0)` in a white 120 × 100 frame; returns the frame.
 fn line_at(x: f64) -> (Document, figcraft_doc::NodeId) {
