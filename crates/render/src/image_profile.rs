@@ -95,7 +95,7 @@ fn working(p: ColorProfile) -> moxcms::ColorProfile {
 
 /// An ICC profile's colour space; RGB and grey display/input profiles only.
 fn from_icc(icc: &[u8]) -> Source {
-    if icc.len() > MAX_ICC_BYTES {
+    if icc.len() > MAX_ICC_BYTES || !tag_table_is_sane(icc) {
         return Source::default();
     }
     let options = ParsingOptions { max_profile_size: MAX_ICC_BYTES + 1, ..Default::default() };
@@ -103,6 +103,35 @@ fn from_icc(icc: &[u8]) -> Source {
         Ok(p) => managed(name(&p), p),
         Err(_) => Source::default(),
     }
+}
+
+/// Most tags an ICC profile's tag table may list (real profiles hold a few dozen).
+const MAX_ICC_TAGS: usize = 1024;
+
+/// Whether the tag table of `icc` (a count at byte 128, then a signature, offset and size for each
+/// tag) is one the parser can read in time proportional to the profile: no signature twice, and the
+/// tags' sizes together at most a few times the profile's own (the red, green and blue curves may
+/// share one, and nothing else needs more). The parser reads every entry's data afresh, so a table
+/// of many entries over one large curve would otherwise multiply its work. A table that can't be
+/// read this way is left to the parser, which refuses it.
+pub(crate) fn tag_table_is_sane(icc: &[u8]) -> bool {
+    let Some(count) = icc.get(128..132).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes) else { return true };
+    let Ok(count) = usize::try_from(count) else { return false };
+    if count > MAX_ICC_TAGS {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0u64;
+    for i in 0..count {
+        let at = 132 + i * 12;
+        let Some(entry) = icc.get(at..at + 12) else { return true };
+        let size = u64::from(u32::from_be_bytes([entry[8], entry[9], entry[10], entry[11]]));
+        total = total.saturating_add(size);
+        if !seen.insert([entry[0], entry[1], entry[2], entry[3]]) {
+            return false;
+        }
+    }
+    total <= 4 * icc.len() as u64
 }
 
 /// `p` as a source when it converts into the working spaces (finite colorants, a supported colour
@@ -137,7 +166,10 @@ const SRGB_CHRM: [(f32, f32); 4] = [(0.3127, 0.3290), (0.64, 0.33), (0.30, 0.60)
 
 /// A PNG's `sRGB` chunk, or its `gAMA` chunk with `cHRM` primaries (sRGB's when missing or invalid).
 fn png_chunks(bytes: &[u8]) -> Source {
-    let Ok(reader) = png::Decoder::new(Cursor::new(bytes)).read_info() else { return Source::default() };
+    // Only the colour-space chunks matter here: a profile's compressed data isn't inflated.
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_ignore_iccp_chunk(true);
+    let Ok(reader) = decoder.read_info() else { return Source::default() };
     let info = reader.info();
     if info.srgb.is_some() {
         return Source::srgb();
