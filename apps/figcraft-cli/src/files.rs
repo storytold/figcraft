@@ -1,5 +1,6 @@
 //! The file subcommands: info, export, convert, render and run.
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::path::Path;
 
@@ -217,6 +218,11 @@ fn page_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> CliResult<Ve
     r.map_err(|e| CliError::Failed(e.to_string()))
 }
 
+/// The fonts a document uses that aren't installed, as `info --json` and `run --summary` list them.
+fn missing_fonts(missing: &[figcraft_engine::fonts::Missing]) -> Vec<Value> {
+    missing.iter().map(|m| json!({"family": m.family, "layers": m.layers, "shownIn": m.shown_in})).collect()
+}
+
 pub fn info(path: &str, as_json: bool, io: &mut Io) -> CliResult<i32> {
     let (doc, notes) = load_noted(path)?;
     let pages: Vec<Value> = doc
@@ -246,7 +252,7 @@ pub fn info(path: &str, as_json: bool, io: &mut Io) -> CliResult<i32> {
         "variables": doc.variables.variables.len(),
         "images": doc.images.len(),
         "notes": notes,
-        "missingFonts": missing.iter().map(|m| json!({"family": m.family, "layers": m.layers, "shownIn": m.shown_in})).collect::<Vec<_>>(),
+        "missingFonts": missing_fonts(&missing),
         "fallbackChars": fallbacks.found.iter().map(figcraft_engine::fonts::Fallback::to_json).collect::<Vec<_>>(),
         "fallbackCharsComplete": fallbacks.complete,
     });
@@ -598,7 +604,7 @@ pub fn parse_script(text: &str) -> Result<Vec<BatchStep>, String> {
 /// file is refused before it is read (#1114).
 pub const MAX_SCRIPT: u64 = 1 << 30;
 
-pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, io: &mut Io) -> CliResult<i32> {
+pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, summary: bool, io: &mut Io) -> CliResult<i32> {
     let bytes = figcraft_engine::file_access::read_capped(script, MAX_SCRIPT).map_err(|e| CliError::Failed(e.to_string()))?;
     let text = String::from_utf8(bytes).map_err(|_| CliError::Failed(format!("{script}: not UTF-8")))?;
     let steps = parse_script(&text).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
@@ -618,13 +624,26 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     // them reports work that was rolled back.
     let mut scope = BatchScope::new(&steps).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
     let mut failed_at = 0;
+    // Each step's warnings from batches that failed inside an `onError: "continue"` batch.
+    let mut caught = Vec::with_capacity(steps.len());
+    let mut missing = Vec::new();
     let outcome = s.grouped(&format!("run {script}"), |s| {
-        for (i, step) in steps.iter().enumerate() {
+        let ran = steps.iter().enumerate().try_for_each(|(i, step)| {
             failed_at = i;
-            s.batch_step(&mut scope, &step.command, &step.params)?;
+            let ran = s.batch_step(&mut scope, &step.command, &step.params);
+            caught.push(std::mem::take(&mut s.caught_warnings));
+            ran?;
             s.ui_requests.clear();
-        }
-        Ok(())
+            Ok(())
+        });
+        // Before the group ends, while the tabs the script closed can still be read; also when a
+        // step failed, as the warnings reported then are those of the steps before it. A batch that
+        // ran and failed has rolled its own back already, so as it left them before that (one
+        // refused before it ran left none).
+        let batch_failed = ran.is_err() && steps.get(failed_at).is_some_and(|step| step.command == "command.batch");
+        let docs = if batch_failed && !s.aborted_docs.is_empty() { std::mem::take(&mut s.aborted_docs) } else { s.reported_docs() };
+        missing = missing_fonts_in(docs.iter().map(|(path, doc)| (path.as_deref(), &**doc)));
+        ran
     });
     if let Err(e) = outcome {
         let cmd = steps.get(failed_at).map_or("", |step| step.command.as_str());
@@ -633,30 +652,301 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         // Plugin-supplied text: escape terminal controls and line breaks.
         errln!(io, "error: step {i} ({}) failed: {}", plain(cmd), plain(&e.to_string()));
         errln!(io, "the script's document changes were rolled back");
+        // The steps before it ran (and warned) before the rollback, and so did a failed batch's first ones.
+        let mut ran = scope.into_results();
+        if cmd == "command.batch" {
+            ran.push(json!({"warnings": std::mem::take(&mut s.aborted_warnings)}));
+        }
+        report_warnings(&grouped_warnings(&ran, &caught), &missing, io);
         return Ok(1);
     }
     // A plugin panel the script's end closed (its widget is gone) reports as closed.
-    for (i, (step, v)) in steps.iter().zip(s.batch_results(scope)).enumerate() {
-        outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
+    let results = s.batch_results(scope);
+    for (i, (step, v)) in steps.iter().zip(&results).enumerate() {
+        let shown = if !summary {
+            Some(Cow::Borrowed(v))
+        } else if step.command == "command.batch" {
+            Some(batch_data(v, &step.params["commands"])).filter(|kept| !kept.is_empty()).map(|kept| Cow::Owned(Value::Array(kept)))
+        } else {
+            has_data(v, reads(&step.command)).then_some(Cow::Borrowed(v))
+        };
+        if let Some(v) = shown {
+            outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
+        }
     }
+    let warnings = grouped_warnings(&results, &caught);
+    // A script may close its last document: then there are no pages to report.
+    let doc = s.doc().ok();
     // The script's text as it draws: a character its font lacks shows in another one. A script
     // that closed the last document left no text to check.
-    let fallbacks = s.doc().map(figcraft_engine::fonts::fallback_chars).map(|f| f.messages()).unwrap_or_default();
-    for line in fallbacks {
-        errln!(io, "warning: {}", plain(&line));
+    let fallbacks = doc.map(figcraft_engine::fonts::fallback_chars).map(|f| f.messages()).unwrap_or_default();
+    if summary {
+        outln!(io, "{}", json!({"summary": run_summary(&steps, &results, doc, &missing, &warnings, &fallbacks)}));
     }
-    if let Some(out) = out {
-        let ds = s.ds().map_err(|e| CliError::Failed(e.to_string()))?;
-        refuse_dropping_images_from_script(input.map(|input| (input, input_images_left_out)), ds, out)?;
-        if ext(out) == "figcraft" {
-            // Through the engine, so the version history is kept.
-            write(out, &figcraft_engine::cmd::file::file_bytes_at(ds, out).map_err(|e| CliError::Failed(e.to_string()))?)?;
-        } else {
-            write_doc(&ds.doc, ds.page, out, strict, io)?;
+    // A save that fails says so before the warnings, so they still end stderr.
+    let saved = match out {
+        Some(out) => (|| {
+            let ds = s.ds().map_err(|e| CliError::Failed(e.to_string()))?;
+            refuse_dropping_images_from_script(input.map(|input| (input, input_images_left_out)), ds, out)?;
+            if ext(out) == "figcraft" {
+                // Through the engine, so the version history is kept.
+                write(out, &figcraft_engine::cmd::file::file_bytes_at(ds, out).map_err(|e| CliError::Failed(e.to_string()))?)?;
+            } else {
+                write_doc(&ds.doc, ds.page, out, strict, io)?;
+            }
+            errln!(io, "wrote {out}");
+            Ok(())
+        })(),
+        None => Ok(()),
+    };
+    let code = saved.map_or_else(|e| crate::report_error(&e, io), |()| 0);
+    report_warnings(&warnings, &missing, io);
+    for line in &fallbacks {
+        errln!(io, "warning: {}", plain(line));
+    }
+    Ok(code)
+}
+
+/// Each warning once at the end, so one that a long output scrolled away (or `tail` cut) still shows,
+/// then each missing family a layer uses that no step warned about ([`unwarned_fonts`]).
+fn report_warnings(warnings: &[(&str, usize, usize)], missing: &[figcraft_engine::fonts::Missing], io: &mut Io) {
+    for (w, count, first) in warnings {
+        let times = if *count == 1 { format!("step {first}") } else { format!("{count} times, first in step {first}") };
+        // A missing font's warning names the family (a Penpot import's, several); the documents say
+        // how many layers draw in what.
+        let fonts: Vec<_> = missing.iter().filter(|m| names_font(w, m)).collect();
+        let drawn: String = match fonts[..] {
+            [m] => format!("; {}", drawn_in(m)),
+            _ => fonts.iter().map(|m| format!("; {}: {}", m.family, drawn_in(m))).collect(),
+        };
+        // Font names come from font files: the whole line is made plain, not only the warning.
+        errln!(io, "warning: {}", plain(&format!("{w} ({times}{drawn})")));
+    }
+    for (w, m) in unwarned_fonts(warnings, missing) {
+        errln!(io, "warning: {}", plain(&format!("{w} ({})", drawn_in(m))));
+    }
+}
+
+/// How many of a missing family's layers draw in which font.
+fn drawn_in(m: &figcraft_engine::fonts::Missing) -> String {
+    let shown_in = if m.shown_in.is_empty() { "a fallback font".to_string() } else { m.shown_in.join(", ") };
+    format!("{} layers draw in {shown_in}", m.layers)
+}
+
+/// The missing families text layers use that no step's warning names (a command such as
+/// `text.style` sets one without warning), each with the warning a step setting it gives.
+fn unwarned_fonts<'a>(
+    warnings: &[(&str, usize, usize)],
+    missing: &'a [figcraft_engine::fonts::Missing],
+) -> Vec<(String, &'a figcraft_engine::fonts::Missing)> {
+    missing
+        .iter()
+        .filter(|m| m.layers > 0 && !warnings.iter().any(|(w, ..)| names_font(w, m)))
+        .map(|m| {
+            let w = figcraft_engine::fonts::missing_warning(&m.family, &[])
+                .unwrap_or_else(|| format!("{} isn't installed: its text draws in a fallback font", m.family));
+            (w, m)
+        })
+        .collect()
+}
+
+/// The fonts the open documents and the ones the script closed use that aren't installed, each
+/// family once (in any capitalization, as a document counts them): a script may have set text in
+/// one document and gone on in another, or saved and closed it. A file reopened counts once, as
+/// it was last.
+fn missing_fonts_in<'a>(docs: impl Iterator<Item = (Option<&'a str>, &'a figcraft_engine::doc::Document)>) -> Vec<figcraft_engine::fonts::Missing> {
+    let mut all: Vec<figcraft_engine::fonts::Missing> = Vec::new();
+    let mut files: Vec<&str> = Vec::new();
+    // By file, not spelling: a file saved by one path and reopened by another is still one.
+    let docs = docs.filter(|(path, _)| {
+        let Some(p) = *path else { return true };
+        let first = !files.iter().any(|f| figcraft_engine::file_access::same_file(f, p));
+        if first {
+            files.push(p);
         }
-        errln!(io, "wrote {out}");
+        first
+    });
+    for m in docs.flat_map(|(_, doc)| figcraft_engine::fonts::missing(doc)) {
+        match all.iter_mut().find(|k| k.family.to_lowercase() == m.family.to_lowercase()) {
+            Some(k) => {
+                k.layers += m.layers;
+                for f in m.shown_in {
+                    if !k.shown_in.contains(&f) {
+                        k.shown_in.push(f);
+                    }
+                }
+            }
+            None => all.push(m),
+        }
     }
-    Ok(0)
+    all
+}
+
+/// What `--summary` prints of a `command.batch` step's result: the children that return data and
+/// the failed ones (`onError: "continue"`), each with its step, and of a nested batch the same;
+/// layers made or changed are left out. `commands`: the batch's `commands` param.
+fn batch_data(v: &Value, commands: &Value) -> Vec<Value> {
+    let mut kept = Vec::new();
+    for (j, child) in v.as_array().into_iter().flatten().enumerate() {
+        let (outcome, result) = child_result(child);
+        // A failed child (no result) is kept whole.
+        let Some(result) = result else {
+            kept.push(child.clone());
+            continue;
+        };
+        let shown = if commands[j]["command"] == "command.batch" {
+            Some(batch_data(result, &commands[j]["params"]["commands"])).filter(|k| !k.is_empty()).map(Value::Array)
+        } else {
+            has_data(result, commands[j]["command"].as_str().is_none_or(reads)).then(|| result.clone())
+        };
+        if let Some(shown) = shown {
+            let mut out = if outcome { child.clone() } else { json!({"step": j}) };
+            out["result"] = shown;
+            kept.push(out);
+        }
+    }
+    kept
+}
+
+/// A `command.batch` child's result, and whether it came wrapped in an outcome (`onError:
+/// "continue"`); a failed child has none.
+fn child_result(child: &Value) -> (bool, Option<&Value>) {
+    let outcome = child.get("ok").is_some() && child.get("step").is_some();
+    (outcome, if outcome { child.get("result") } else { Some(child) })
+}
+
+/// A step's id (or ids), for the summary's `named`.
+fn id_of(v: &Value) -> Value {
+    v.get("id").or_else(|| v.get("ids")).cloned().unwrap_or(Value::Null)
+}
+
+/// The ids of a `command.batch` result's children named with `as`, by name under the batch's
+/// `path`: the steps down to it (`3/0` for the batch that is child 0 of script step 3). Paths are
+/// only numbers, so no name (`3/card` included) can stand for another batch's. `commands`: the
+/// batch's `commands` param.
+fn batch_named(path: &str, v: &Value, commands: &Value, named: &mut serde_json::Map<String, Value>) {
+    let mut own = serde_json::Map::new();
+    for (j, child) in v.as_array().into_iter().flatten().enumerate() {
+        let Some(result) = child_result(child).1 else { continue };
+        let command = &commands[j];
+        if command["command"] == "command.batch" {
+            batch_named(&format!("{path}/{j}"), result, &command["params"]["commands"], named);
+        } else if let Some(name) = command["as"].as_str() {
+            own.insert(name.to_string(), id_of(result));
+        }
+    }
+    if !own.is_empty() {
+        named.insert(path.to_string(), Value::Object(own));
+    }
+}
+
+/// Whether `command` only reads (it makes no undo step), or is none the engine knows (a plug-in's).
+fn reads(command: &str) -> bool {
+    figcraft_engine::find_command(command).is_none_or(|c| !c.history)
+}
+
+/// A step's result that is more than the layers it made or changed and its warnings (which the
+/// summary lists): what `node.find`, `design.audit` and other reading steps return. The layers
+/// `node.create` made under one (`children`) are only data when one of them is. `reads`: the step
+/// only reads, so the ids it returns are its data (`node.get` with `fields: []`).
+fn has_data(v: &Value, reads: bool) -> bool {
+    match v {
+        Value::Object(o) => o.iter().any(|(k, v)| match k.as_str() {
+            "id" | "ids" => reads,
+            "ok" | "warnings" => false,
+            "children" => v.as_array().is_none_or(|kids| kids.iter().any(|kid| has_data(kid, reads))),
+            _ => true,
+        }),
+        Value::Null | Value::Bool(_) => false,
+        _ => true,
+    }
+}
+
+/// The steps' warnings, each once in the order they first came: its text, how many times it came
+/// and the first script step that gave it (a `command.batch` step for its children's). `caught`:
+/// each step's [`Session::caught_warnings`].
+fn grouped_warnings<'a>(results: &'a [Value], caught: &'a [Vec<Vec<String>>]) -> Vec<(&'a str, usize, usize)> {
+    let mut out: Vec<(&str, usize, usize)> = Vec::new();
+    // A missing family's warnings are one, in any capitalization and style (the first one's text
+    // names its fallback), and join a Penpot import's that listed the family before them; any
+    // other warning groups by its exact text.
+    let mut keys: Vec<(bool, String)> = Vec::new();
+    for (i, v) in results.iter().enumerate() {
+        let mut entries = caught.get(i).into_iter().flatten();
+        let mut found = Vec::new();
+        figcraft_engine::warnings_in(v, &mut entries, &mut found);
+        // Each entry belongs to a failed batch in the results; one that none took still counts.
+        found.extend(entries.flatten().map(String::as_str));
+        for w in found {
+            let key = missing_family(w).map_or_else(|| (false, w.to_string()), |f| (true, f));
+            match keys.iter().position(|k| *k == key || (key.0 && !k.0 && penpot_lists(&k.1, &key.1))) {
+                Some(g) => out[g].1 += 1,
+                None => {
+                    keys.push(key);
+                    out.push((w, 1, i));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The family, in lowercase, that a missing-font warning (`fonts::missing_warning`) names.
+fn missing_family(w: &str) -> Option<String> {
+    w.split_once(" isn't installed: its text draws in a fallback font").map(|(family, _)| family.to_lowercase())
+}
+
+/// Whether warning `w` is about missing family `m`: a font warning that names it, or a Penpot
+/// import's, which lists the families it lacks as `'Family' (e.g. 'Layer')` (controls left out).
+fn names_font(w: &str, m: &figcraft_engine::fonts::Missing) -> bool {
+    let family = m.family.to_lowercase();
+    missing_family(w).map_or_else(|| penpot_lists(w, &family), |f| f == family)
+}
+
+/// Whether `w` is a Penpot import's warning that lists `family` (in lowercase) among the ones it
+/// lacks.
+fn penpot_lists(w: &str, family: &str) -> bool {
+    let listed: String = family.chars().filter(|c| !c.is_control()).take(160).collect();
+    w.starts_with("Penpot: ") && w.to_lowercase().contains(&format!("'{listed}' (e.g. '"))
+}
+
+/// `run --summary`'s line: steps run, layers per page, the ids of the steps named with `as`, the
+/// fonts the open documents lack and each warning once, then the characters the final document's
+/// fonts lack (`fallbacks`), which no step gave. No document (the script closed it): no pages.
+fn run_summary(
+    steps: &[BatchStep],
+    results: &[Value],
+    doc: Option<&Document>,
+    missing: &[figcraft_engine::fonts::Missing],
+    warnings: &[(&str, usize, usize)],
+    fallbacks: &[String],
+) -> Value {
+    let pages: Vec<Value> = doc
+        .into_iter()
+        .flat_map(|doc| doc.pages.iter().filter_map(|p| Some(json!({"name": doc.node(*p)?.name, "layers": doc.subtree(*p).len().saturating_sub(1)}))))
+        .collect();
+    let (mut named, mut in_batches) = (serde_json::Map::new(), serde_json::Map::new());
+    for (i, (step, v)) in steps.iter().zip(results).enumerate() {
+        if let Some(name) = &step.name {
+            named.insert(name.clone(), id_of(v));
+        }
+        if step.command == "command.batch" {
+            batch_named(&i.to_string(), v, &step.params["commands"], &mut in_batches);
+        }
+    }
+    json!({
+        "steps": steps.len(),
+        "pages": pages,
+        "named": named,
+        "namedInBatches": in_batches,
+        "missingFonts": missing_fonts(missing),
+        "warnings": warnings
+            .iter()
+            .map(|(w, count, first)| json!({"warning": w, "count": count, "firstStep": first}))
+            .chain(unwarned_fonts(warnings, missing).iter().map(|(w, m)| json!({"warning": format!("{w} ({})", drawn_in(m)), "count": 1, "firstStep": null})))
+            .chain(fallbacks.iter().map(|w| json!({"warning": w, "count": 1, "firstStep": null})))
+            .collect::<Vec<_>>(),
+    })
 }
 
 /// Link the components of `file` (a `.figcraft`) to their code as `mappings` (a
@@ -707,7 +997,7 @@ mod tests {
         std::fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#).unwrap();
         std::fs::write(&script, r#"[{"command":"no.such\u001b"}]"#).unwrap();
         assert_eq!(info(svg.to_str().unwrap(), false, io!()).unwrap(), 0);
-        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, io!()).unwrap(), 1);
+        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, false, io!()).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -743,7 +1033,7 @@ mod tests {
 
         std::fs::write(&script, json!([text, {"command": "file.fontReport"}]).to_string()).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run_script(script.to_str().unwrap(), None, Some(file.to_str().unwrap()), false, &mut Io { out: &mut out, err: &mut err });
+        let code = run_script(script.to_str().unwrap(), None, Some(file.to_str().unwrap()), false, false, &mut Io { out: &mut out, err: &mut err });
         assert_eq!(code.unwrap(), 0);
         let report: Value = String::from_utf8_lossy(&out).lines().last().map(|l| serde_json::from_str(l).unwrap()).unwrap();
         assert_eq!(
@@ -754,16 +1044,23 @@ mod tests {
         assert_eq!(lines(&err, "warning: "), std::slice::from_ref(&expected));
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(info(file.to_str().unwrap(), false, &mut Io { out: &mut out, err: &mut err }).unwrap(), 0);
-        assert_eq!(lines(&err, "note: "), [expected]);
+        assert_eq!(lines(&err, "note: "), std::slice::from_ref(&expected));
+        // The summary lists it with the steps' warnings, and stderr still ends with it once.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, true, &mut Io { out: &mut out, err: &mut err }).unwrap(), 0);
+        let summary: Value = String::from_utf8_lossy(&out).lines().last().map(|l| serde_json::from_str(l).unwrap()).unwrap();
+        let listed: Vec<&Value> = summary["summary"]["warnings"].as_array().unwrap().iter().filter(|w| w["warning"] == expected.as_str()).collect();
+        assert_eq!(listed.len(), 1, "{summary}");
+        assert_eq!(lines(&err, "warning: "), [expected]);
 
         std::fs::write(&script, json!([text_in("ok")]).to_string()).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, &mut Io { out: &mut out, err: &mut err }).unwrap(), 0);
+        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, false, &mut Io { out: &mut out, err: &mut err }).unwrap(), 0);
         assert!(lines(&err, "warning: ").is_empty(), "text the font has: {}", String::from_utf8_lossy(&err));
 
         std::fs::write(&script, json!([text, {"command": "file.close", "params": {"force": true}}]).to_string()).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run_script(script.to_str().unwrap(), None, None, false, &mut Io { out: &mut out, err: &mut err });
+        let code = run_script(script.to_str().unwrap(), None, None, false, false, &mut Io { out: &mut out, err: &mut err });
         assert_eq!(code.unwrap(), 0, "{}", String::from_utf8_lossy(&err));
         assert!(lines(&err, "warning: ").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -927,7 +1224,7 @@ mod tests {
         };
         let steps = [r#"{"command":"shape.rectangle","params":{"x":0,"y":0,"width":20,"height":20},"as":"r"}"#.to_string(), key(0, 0), key(1000, 80)];
         std::fs::write(&script, steps.join("\n")).unwrap();
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(file.to_str().unwrap()), false, io!()).unwrap(), 0);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(file.to_str().unwrap()), false, false, io!()).unwrap(), 0);
         let out = dir.join("new").join("folder").join("clip.mp4");
         let t = Target {
             format: None,
@@ -1036,7 +1333,7 @@ mod tests {
             bad.push("/dev/zero".into());
         }
         for path in bad {
-            let Err(CliError::Failed(e)) = run_script(&path, None, None, false, io!()) else { panic!("{path} ran") };
+            let Err(CliError::Failed(e)) = run_script(&path, None, None, false, false, io!()) else { panic!("{path} ran") };
             assert!(e.contains("is a folder, not a file") || e.contains("isn't a regular file"), "{path}: {e}");
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -1094,7 +1391,7 @@ mod tests {
         )
         .unwrap();
         let out = dir.join("out.figcraft");
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 0);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, false, io!()).unwrap(), 0);
 
         let mut s = Session::empty();
         s.execute("file.open", &json!({"path": out.to_str().unwrap()})).unwrap();
@@ -1124,7 +1421,7 @@ mod tests {
         )
         .unwrap();
         let out = dir.join("out.figcraft");
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 0);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, false, io!()).unwrap(), 0);
 
         let mut s = Session::empty();
         s.execute("file.open", &json!({"path": out.to_str().unwrap()})).unwrap();
@@ -1133,6 +1430,590 @@ mod tests {
         let names: Vec<_> = top.iter().map(|id| doc.node(*id).unwrap().name.clone()).collect();
         assert_eq!(names, ["Card", "Copy"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `--summary` keeps a long script's output short: one line with the counts and the named ids,
+    /// plus the lines of the steps that return data, where a line per step runs to tens of thousands.
+    #[test]
+    fn a_summary_replaces_the_line_per_step_but_keeps_data() {
+        let dir = temp_dir("run-summary");
+        let script = dir.join("script.jsonl");
+        let mut lines =
+            vec![r#"{"command": "node.create", "as": "card", "params": {"type": "frame", "x": 0, "y": 0, "width": 200, "height": 100}}"#.to_string()];
+        lines.extend((1..900).map(|i| format!(r#"{{"command": "shape.rectangle", "params": {{"x": {i}, "y": 0, "width": 10, "height": 10}}}}"#)));
+        lines.push(r#"{"command": "node.find", "params": {"type": "frame"}}"#.into());
+        std::fs::write(&script, lines.join("\n")).unwrap();
+        let run = |summary: bool| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_script(script.to_str().unwrap(), None, None, false, summary, &mut Io { out: &mut out, err: &mut err }).unwrap();
+            assert_eq!(code, 0);
+            String::from_utf8(out).unwrap()
+        };
+        let (every, short) = (run(false), run(true));
+        assert_eq!(every.lines().count(), 901, "a line per step stays the default");
+        assert!(short.len() < 2000, "{} characters", short.len());
+
+        let lines: Vec<Value> = short.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2, "{short}");
+        assert_eq!(lines[0]["command"], "node.find", "a step that returns data keeps its line");
+        let summary = &lines[1]["summary"];
+        assert_eq!(summary["steps"], 901);
+        assert!(summary["pages"][0]["layers"].as_u64().unwrap() >= 900, "{summary}");
+        assert_eq!(summary["named"]["card"], lines[0]["result"]["ids"][0], "the named frame is the one found");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A reading step's result stays in the summary even when it is only an id (`node.get` with
+    /// `fields: []`), in the script and in a batch; the editing step before it prints nothing.
+    #[test]
+    fn a_summary_keeps_a_reading_step_that_returns_only_an_id() {
+        let dir = temp_dir("run-summary-id");
+        let script = dir.join("script.json");
+        let rect = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}});
+        let get = json!({"command": "node.get", "params": {"id": {"$step": 0}, "fields": []}});
+        std::fs::write(&script, json!([rect, get, {"command": "command.batch", "params": {"commands": [rect, get]}}]).to_string()).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, true, &mut Io { out: &mut out, err: &mut err }).unwrap(), 0);
+        let lines: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0]["step"], 1, "{lines:?}");
+        assert!(lines[0]["result"]["id"].is_u64(), "{lines:?}");
+        let kept = lines[1]["result"].as_array().unwrap();
+        assert_eq!((kept.len(), &kept[0]["step"]), (1, &json!(1)), "{lines:?}");
+        assert!(kept[0]["result"]["id"].is_u64(), "{lines:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    const NO_SUCH_FONT: &str = "Nonexistent Sans 3956";
+
+    /// `run` on `lines` (a script, one step a line) in both output forms: the call's result, stdout
+    /// and stderr of each.
+    fn run_both(name: &str, lines: &[String], out: Option<&str>) -> [(CliResult<i32>, String, String); 2] {
+        let dir = temp_dir(name);
+        let script = dir.join("script.jsonl");
+        std::fs::write(&script, lines.join("\n")).unwrap();
+        // As the CLI's entry does, so a missing font is known to be missing.
+        figcraft_text::scan_system_fonts();
+        let runs = [false, true].map(|summary| {
+            let (mut o, mut e) = (Vec::new(), Vec::new());
+            let out = out.map(|f| dir.join(f).to_str().unwrap().to_string());
+            let r = run_script(script.to_str().unwrap(), None, out.as_deref(), false, summary, &mut Io { out: &mut o, err: &mut e });
+            (r, String::from_utf8(o).unwrap(), String::from_utf8(e).unwrap())
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+        runs
+    }
+
+    fn text_in(font: &str) -> String {
+        format!(r#"{{"command": "text.create", "params": {{"text": "Hi", "x": 0, "y": 0, "props": {{"fontFamily": "{font}"}}}}}}"#)
+    }
+
+    /// `n` text layers made from script step `first` on, then one step that sets `font` on them all.
+    fn texts_set_to(first: usize, n: usize, font: &str) -> Vec<String> {
+        // In the default font, whichever this build has, so only the missing family warns.
+        let mut lines: Vec<String> = (0..n).map(|_| r#"{"command": "text.create", "params": {"text": "Hi", "x": 0, "y": 0}}"#.to_string()).collect();
+        let ids: Vec<String> = (first..first + n).map(|i| format!(r#"{{"$step": {i}}}"#)).collect();
+        lines.push(format!(r#"{{"command": "node.set", "params": {{"ids": [{}], "props": {{"fontFamily": "{font}"}}}}}}"#, ids.join(", ")));
+        lines
+    }
+
+    /// One step that sets a missing family on 40 layers ends either output with one warning that
+    /// names the family, the 40 layers and the font they draw in, also when the script then goes on
+    /// in another document, or sets the family on half of them in another capitalization there.
+    #[test]
+    fn a_missing_font_ends_the_run_with_its_layers_and_fallback() {
+        let mut lines = texts_set_to(0, 40, NO_SUCH_FONT);
+        let mut runs = Vec::from(run_both("run-missing-font", &lines, None));
+        lines.push(r#"{"command": "file.new"}"#.into());
+        runs.extend(run_both("run-missing-font-new", &lines, None));
+        let mut cases = texts_set_to(0, 20, NO_SUCH_FONT);
+        cases.push(r#"{"command": "file.new"}"#.into());
+        cases.extend(texts_set_to(22, 20, &NO_SUCH_FONT.to_lowercase()));
+        runs.extend(run_both("run-missing-font-case", &cases, None));
+        // What this machine draws the family in.
+        let mut s = Session::new();
+        s.execute("text.create", &json!({"text": "Hi", "props": {"fontFamily": NO_SUCH_FONT}})).unwrap();
+        let fallback = figcraft_engine::fonts::missing(s.doc().unwrap()).remove(0).shown_in;
+        for (r, out, err) in runs {
+            assert_eq!(r.unwrap(), 0);
+            let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+            assert_eq!(warned.len(), 1, "{err}");
+            assert!(warned[0].contains(NO_SUCH_FONT) && warned[0].contains("40 layers draw in "), "{err}");
+            assert!(!fallback.is_empty() && fallback.iter().all(|f| warned[0].contains(f.as_str())), "{fallback:?}: {err}");
+            assert!(err.trim_end().ends_with(warned[0]), "the warning comes last: {err}");
+            if let Some(summary) = out.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v.get("summary").is_some()) {
+                let missing = summary["summary"]["missingFonts"].as_array().unwrap();
+                assert_eq!((missing.len(), &missing[0]["layers"]), (1, &json!(40)), "{out}");
+            }
+        }
+    }
+
+    /// A script that saves and closes the document it set a missing family in still ends with the
+    /// family's 40 layers and fallback, in either output, also when a later step (or a batch refused
+    /// before it runs) fails, or a batch (or a batch in a batch) that did all that fails, even when
+    /// another batch catches that and goes on; reopening the file, by its path or another spelling
+    /// of it, or the caught batch moving a layer the restored tab holds too, doesn't count them
+    /// twice, and layers set in another missing family in the tab the caught batch's rollback
+    /// restored count as well.
+    #[test]
+    fn a_missing_font_in_a_closed_document_keeps_its_layers() {
+        let dir = temp_dir("run-missing-font-closed-file");
+        let path = dir.join("saved.figcraft").to_str().unwrap().to_string();
+        let other_spelling = dir.join(".").join("saved.figcraft").to_str().unwrap().to_string();
+        let mut lines = texts_set_to(0, 40, NO_SUCH_FONT);
+        lines.push(json!({"command": "file.save", "params": {"path": path}}).to_string());
+        let close = r#"{"command": "file.close"}"#.to_string();
+        lines.push(close.clone());
+        let then = |more: &[String]| [lines.as_slice(), more].concat();
+        let fail = r#"{"command": "no.such.command"}"#.to_string();
+        // The batch has rolled itself back before the script does.
+        let batch = |steps: &[String]| format!(r#"{{"command": "command.batch", "params": {{"commands": [{}]}}}}"#, steps.join(", "));
+        let in_batch = batch(&then(std::slice::from_ref(&fail)));
+        let select = r#"{"command": "select.none"}"#.to_string();
+        let in_nested = batch(&[select.clone(), in_batch.clone()]);
+        // A batch that catches the failure goes on, but the file keeps what the failed one wrote.
+        let caught = format!(r#"{{"command": "command.batch", "params": {{"onError": "continue", "commands": [{in_batch}]}}}}"#);
+        let reopen = json!({"command": "file.open", "params": {"path": other_spelling}}).to_string();
+        let mut runs: Vec<_> = run_both("run-missing-font-closed", &lines, None).into_iter().map(|r| (r, 0)).collect();
+        for (name, script, code) in [
+            ("run-missing-font-closed-batch", vec![in_batch], 1),
+            ("run-missing-font-closed-nested", vec![in_nested], 1),
+            ("run-missing-font-closed-caught", vec![caught.clone(), select.clone()], 0),
+            ("run-missing-font-caught-reopened", vec![caught.clone(), reopen.clone()], 0),
+        ] {
+            runs.extend(run_both(name, &script, None).into_iter().map(|r| (r, code)));
+        }
+        for (name, more, code) in [
+            ("run-missing-font-reopened", vec![r#"{"command": "file.reopenClosed"}"#.to_string(), close.clone()], 0),
+            ("run-missing-font-respelled", vec![reopen], 0),
+            ("run-missing-font-closed-failed", vec![fail.clone()], 1),
+            // Refused before it runs, so it has rolled nothing back of its own.
+            (
+                "run-missing-font-closed-refused",
+                vec![format!(r#"{{"command": "command.batch", "params": {{"onError": "bogus", "commands": [{select}]}}}}"#)],
+                1,
+            ),
+        ] {
+            runs.extend(run_both(name, &then(&more), None).into_iter().map(|r| (r, code)));
+        }
+        // Made before the caught batch, which moves and renames one before it saves: still 40.
+        let find = r#"{"command": "node.find", "as": "found", "params": {"type": "text"}}"#.to_string();
+        let moved = r#"{"command": "node.set", "params": {"ids": [{"$ref": "found", "field": "ids/0"}], "props": {"x": 50, "name": "Moved"}}}"#;
+        let save = json!({"command": "file.save", "params": {"path": path}}).to_string();
+        let moved = batch(&[find, moved.to_string(), save, close.clone(), fail.clone()]);
+        let caught_moved = format!(r#"{{"command": "command.batch", "params": {{"onError": "continue", "commands": [{moved}]}}}}"#);
+        let script = [texts_set_to(0, 40, NO_SUCH_FONT), vec![caught_moved, select.clone()]].concat();
+        runs.extend(run_both("run-missing-font-caught-moved", &script, None).into_iter().map(|r| (r, 0)));
+        for ((r, out, err), code) in runs {
+            assert_eq!(r.unwrap(), code, "{err}");
+            let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+            assert_eq!(warned.len(), 1, "{err}");
+            assert!(warned[0].contains(NO_SUCH_FONT) && warned[0].contains("40 layers draw in "), "{err}");
+            if let Some(summary) = out.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v.get("summary").is_some()) {
+                assert_eq!(summary["summary"]["missingFonts"][0]["layers"], 40, "{out}");
+            }
+        }
+        // The tab the caught batch's rollback restored is edited further: its layers count too,
+        // next to the ones its file keeps.
+        const OTHER_FONT: &str = "Nonexistent Serif 3956";
+        let edited = [vec![caught], texts_set_to(1, 40, OTHER_FONT)].concat();
+        for (r, out, err) in run_both("run-missing-font-caught-edited", &edited, None) {
+            assert_eq!(r.unwrap(), 0, "{err}");
+            let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+            assert_eq!(warned.len(), 2, "{err}");
+            for font in [NO_SUCH_FONT, OTHER_FONT] {
+                assert!(warned.iter().any(|w| w.contains(font) && w.contains("40 layers draw in ")), "{font}: {err}");
+            }
+            if let Some(summary) = out.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v.get("summary").is_some()) {
+                let missing = summary["summary"]["missingFonts"].as_array().unwrap();
+                assert!(missing.len() == 2 && missing.iter().all(|m| m["layers"] == 40), "{out}");
+            }
+        }
+        // Each layer also sets its first letter in another family; the caught batch sets all of them
+        // Bold and one layer's letter in a third family before it saves. The layer's two copies
+        // share only the first family: it still counts 40 layers, the second all 40 and the third
+        // the one, and the first draws in the fallbacks of both its styles. Those are two families
+        // of their own here, one per style (a weight installed as a family of its own), so neither
+        // copy's can stand for the other's.
+        const RESTYLED_FONT: &str = "Nonexistent Restyled 3956";
+        const STAND_IN: &str = "FigCraft Stand-in Fixture 3956";
+        let stand_ins = [STAND_IN.to_string(), format!("{STAND_IN} Bold")];
+        let base = figcraft_text::find_face(RESTYLED_FONT, "Regular").expect("a font to draw text in");
+        {
+            let mut db = figcraft_text::fontdb::db().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for family in &stand_ins {
+                db.add(figcraft_text::fontdb::Face::from_bytes(base.bytes.clone(), base.index, Some(family), Some("Regular")).unwrap());
+            }
+        }
+        figcraft_text::set_stand_in(RESTYLED_FONT, &[STAND_IN.to_string()]).unwrap();
+        let drawn = ["Regular", "Bold"].map(|style| figcraft_text::stand_in_family(RESTYLED_FONT, style));
+        assert_eq!(drawn, stand_ins.clone().map(Some));
+        const THIRD_FONT: &str = "Nonexistent Mono 3956";
+        let ids: Vec<String> = (0..40).map(|i| format!(r#"{{"$step": {i}}}"#)).collect();
+        let letter = |ids: &str, font: &str| {
+            format!(r#"{{"command": "text.style", "params": {{"ids": [{ids}], "start": 0, "end": 1, "fontFamily": "{font}"}}}}"#)
+        };
+        let find = r#"{"command": "node.find", "as": "found", "params": {"type": "text"}}"#.to_string();
+        let restyled = batch(&[
+            find,
+            r#"{"command": "node.set", "params": {"ids": {"$ref": "found", "field": "ids"}, "props": {"fontStyle": "Bold"}}}"#.to_string(),
+            letter(r#"{"$ref": "found", "field": "ids/0"}"#, THIRD_FONT),
+            json!({"command": "file.save", "params": {"path": path}}).to_string(),
+            close,
+            fail,
+        ]);
+        let caught_restyled = format!(r#"{{"command": "command.batch", "params": {{"onError": "continue", "commands": [{restyled}]}}}}"#);
+        let script = [texts_set_to(0, 40, RESTYLED_FONT), vec![letter(&ids.join(", "), OTHER_FONT), caught_restyled, select]].concat();
+        let runs = run_both("run-missing-font-caught-restyled", &script, None);
+        figcraft_text::clear_stand_ins(Some(RESTYLED_FONT));
+        for (r, out, err) in runs {
+            assert_eq!(r.unwrap(), 0, "{err}");
+            let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+            assert_eq!(warned.len(), 3, "{err}");
+            for (font, layers) in [(RESTYLED_FONT, 40), (OTHER_FONT, 40), (THIRD_FONT, 1)] {
+                let line = warned.iter().find(|w| w.contains(font)).unwrap_or_else(|| panic!("{font}: {err}"));
+                assert!(line.contains(&format!("{layers} layers draw in ")), "{font}: {err}");
+                if let Some(summary) = out.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v.get("summary").is_some()) {
+                    let missing = summary["summary"]["missingFonts"].as_array().unwrap();
+                    let m = missing.iter().find(|m| m["family"] == font).unwrap_or_else(|| panic!("{font}: {out}"));
+                    assert_eq!(m["layers"], layers, "{font}: {out}");
+                    if font == RESTYLED_FONT {
+                        let mut shown: Vec<&str> = m["shownIn"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+                        shown.sort_unstable();
+                        assert_eq!(shown, stand_ins, "{out}");
+                    }
+                }
+                if font == RESTYLED_FONT {
+                    let [regular, bold] = &stand_ins;
+                    let both = [format!("{regular}, {bold}"), format!("{bold}, {regular}")];
+                    assert!(both.iter().any(|b| line.contains(&format!("40 layers draw in {b}"))), "{err}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A command that sets a missing family without warning (`text.style`) still ends either
+    /// output with one warning naming the family, its 40 layers and what they draw in.
+    #[test]
+    fn a_missing_font_no_step_warned_about_still_warns() {
+        let mut lines: Vec<String> = (0..40).map(|_| r#"{"command": "text.create", "params": {"text": "Hi", "x": 0, "y": 0}}"#.to_string()).collect();
+        let ids: Vec<String> = (0..40).map(|i| format!(r#"{{"$step": {i}}}"#)).collect();
+        lines.push(format!(r#"{{"command": "text.style", "params": {{"ids": [{}], "fontFamily": "{NO_SUCH_FONT}"}}}}"#, ids.join(", ")));
+        for (r, out, err) in run_both("run-missing-font-unwarned", &lines, None) {
+            assert_eq!(r.unwrap(), 0, "{err}");
+            let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+            assert_eq!(warned.len(), 1, "{err}");
+            assert!(warned[0].contains(NO_SUCH_FONT) && warned[0].contains("(40 layers draw in "), "{err}");
+            if let Some(summary) = out.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v.get("summary").is_some()) {
+                let listed = summary["summary"]["warnings"].as_array().unwrap();
+                assert!(listed.len() == 1 && listed[0]["warning"].as_str().unwrap().contains("40 layers draw in "), "{out}");
+            }
+        }
+    }
+
+    /// A Penpot file that opens with a missing family on 40 layers ends either output with the
+    /// import's warning once, for its step, with the layers and what they draw in; no other line
+    /// names the family again, also when a later step sets the family's layers in another style
+    /// and warns about it too.
+    #[test]
+    fn a_penpot_files_missing_font_warns_once() {
+        figcraft_text::scan_system_fonts();
+        let mut s = Session::new();
+        for _ in 0..40 {
+            s.execute("text.create", &json!({"text": "Hi", "props": {"fontFamily": NO_SUCH_FONT}})).unwrap();
+        }
+        let dir = temp_dir("run-penpot-missing-font");
+        let file = dir.join("in.penpot");
+        std::fs::write(&file, figcraft_engine::cmd::file::penpot_bytes(s.doc().unwrap()).unwrap().0).unwrap();
+        let open = json!({"command": "file.open", "params": {"path": file}}).to_string();
+        let find = r#"{"command": "node.find", "as": "found", "params": {"type": "text"}}"#.to_string();
+        let bold = r#"{"command": "node.set", "params": {"ids": {"$ref": "found", "field": "ids"}, "props": {"fontStyle": "Bold"}}}"#.to_string();
+        for (script, times) in [(vec![open.clone()], 1), (vec![open, find, bold], 2)] {
+            for (r, out, err) in run_both("run-penpot-missing-font-script", &script, None) {
+                assert_eq!(r.unwrap(), 0, "{err}");
+                let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:") && l.contains(NO_SUCH_FONT)).collect();
+                assert_eq!(warned.len(), 1, "{err}");
+                let first = if times == 1 { "(step 0".to_string() } else { format!("({times} times, first in step 0") };
+                assert!(warned[0].contains("Penpot: ") && warned[0].contains(&first) && warned[0].contains("40 layers draw in "), "{err}");
+                if let Some(summary) = out.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v.get("summary").is_some()) {
+                    let listed: Vec<&Value> = summary["summary"]["warnings"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|w| w["warning"].as_str().unwrap().contains(NO_SUCH_FONT))
+                        .collect();
+                    assert!(listed.len() == 1 && listed[0]["firstStep"] == 0 && listed[0]["count"] == times, "{out}");
+                    let missing = &summary["summary"]["missingFonts"][0];
+                    assert_eq!(missing["layers"], 40, "{out}");
+                    let shown: Vec<&str> = missing["shownIn"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+                    assert!(!shown.is_empty() && shown.iter().all(|f| warned[0].contains(f)), "{out}\n{err}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A fallback's name comes from a font file: a line break or a terminal control in it can't
+    /// split the warning or reach the terminal.
+    #[test]
+    fn a_warning_stays_one_plain_line() {
+        let warning = format!("{NO_SUCH_FONT} isn't installed: its text draws in a fallback font. No font source has it");
+        let shown_in = vec!["Evil\nwarning: forged\x1b[2J".to_string()];
+        let missing = [figcraft_engine::fonts::Missing { family: NO_SUCH_FONT.into(), layers: 40, source: None, shown_in }];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        report_warnings(&[(warning.as_str(), 1, 0)], &missing, &mut Io { out: &mut out, err: &mut err });
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(err.contains("40 layers draw in Evil") && !err.contains('\x1b'), "{err}");
+    }
+
+    /// A step that fails takes the script back, but the warnings of the steps before it still end
+    /// stderr, grouped, also when they ran in a batch (or a batch in a batch) that the failure aborted.
+    #[test]
+    fn a_failed_script_still_reports_earlier_warnings() {
+        let steps = [text_in(NO_SUCH_FONT), text_in(NO_SUCH_FONT), r#"{"command": "no.such.command"}"#.to_string()];
+        let batch = format!(r#"{{"command": "command.batch", "params": {{"commands": [{}]}}}}"#, steps.join(", "));
+        let nested = format!(r#"{{"command": "command.batch", "params": {{"commands": [{}, {batch}]}}}}"#, r#"{"command": "select.none"}"#);
+        for (name, lines) in [("run-fail-warnings", steps.to_vec()), ("run-fail-batch", vec![batch]), ("run-fail-nested", vec![nested])] {
+            for (r, out, err) in run_both(name, &lines, None) {
+                assert_eq!(r.unwrap(), 1);
+                assert!(out.contains(r#""rolledBack":true"#), "{out}");
+                assert!(err.contains("rolled back"), "{err}");
+                let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+                assert_eq!(warned.len(), 1, "{name}: {err}");
+                assert!(warned[0].contains(NO_SUCH_FONT) && warned[0].contains("2 times, first in step 0"), "{name}: {err}");
+            }
+        }
+    }
+
+    /// A batch that aborts keeps its finished steps' warnings, in order, but not their results: an
+    /// export's bytes are let go with the rollback, also when later commands are not batches.
+    #[test]
+    fn an_aborted_batch_keeps_only_its_warnings() {
+        figcraft_text::scan_system_fonts();
+        let mut s = Session::new();
+        let text = json!({"command": "text.create", "params": {"text": "Hi", "props": {"fontFamily": NO_SUCH_FONT}}});
+        let export = json!({"command": "file.export", "params": {"format": "png"}});
+        let failing = json!({"command": "no.such.command"});
+        let inner = json!({"command": "command.batch", "params": {"commands": [text, failing]}});
+        let batch = json!({"commands": [text, export, inner]});
+        assert!(s.execute("command.batch", &batch).is_err());
+        s.execute("select.none", &json!({})).unwrap();
+        assert_eq!(s.aborted_warnings.len(), 2, "{:?}", s.aborted_warnings);
+        assert!(s.aborted_warnings.iter().all(|w| w.contains(NO_SUCH_FONT)), "{:?}", s.aborted_warnings);
+    }
+
+    /// `--summary` leaves out the layers a batch made, in either error mode and in a batch in a
+    /// batch, but keeps what a child found and a child that failed.
+    #[test]
+    fn a_summary_keeps_only_a_batchs_data_and_failures() {
+        let rect = r#"{"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}}"#;
+        let batch = |mode: &str, extra: &str| {
+            let mut children = vec![rect; 900];
+            children.push(extra);
+            format!(r#"{{"command": "command.batch", "params": {{"onError": "{mode}", "commands": [{}]}}}}"#, children.join(", "))
+        };
+        let nested = |mode: &str, extra: &str| format!(r#"{{"command": "command.batch", "params": {{"commands": [{}]}}}}"#, batch(mode, extra));
+        let find = r#"{"command": "node.find", "params": {"type": "rectangle", "limit": 1}}"#;
+        let fail = r#"{"command": "no.such.command"}"#;
+        let lines = [batch("abort", rect), batch("continue", rect), nested("abort", rect), nested("continue", rect)];
+        let [(_, every, _), (r, short, _)] = run_both("run-batch-summary", &lines, None);
+        assert_eq!(r.unwrap(), 0);
+        assert!(every.len() > short.len());
+        assert!(short.len() < 2000, "{} characters", short.len());
+        assert_eq!(short.lines().count(), 1, "only the summary: {short}");
+
+        let lines = [batch("abort", find), batch("continue", fail), nested("abort", find), nested("continue", fail)];
+        let [_, (r, short, _)] = run_both("run-batch-summary-data", &lines, None);
+        assert_eq!(r.unwrap(), 0);
+        let lines: Vec<Value> = short.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 5, "{short}");
+        // The nested batches' lines hold their inner batch's kept children, at its step 0.
+        let kept = |line: &Value, nested: bool| if nested { line["result"][0]["result"].clone() } else { line["result"].clone() };
+        for (line, nested) in [(&lines[0], false), (&lines[2], true)] {
+            let found = kept(line, nested);
+            assert_eq!(found, json!([{"step": 900, "result": found[0]["result"]}]), "{short}");
+            assert!(found[0]["result"]["ids"].is_array(), "the find's result: {short}");
+        }
+        for (line, nested) in [(&lines[1], false), (&lines[3], true)] {
+            let failed = kept(line, nested);
+            assert_eq!(failed.as_array().unwrap().len(), 1, "{short}");
+            assert_eq!((&failed[0]["step"], &failed[0]["ok"]), (&json!(900), &json!(false)), "the failed child: {short}");
+        }
+        assert_eq!((&lines[2]["result"][0]["step"], &lines[3]["result"].as_array().unwrap().len()), (&json!(0), &1), "{short}");
+    }
+
+    /// Warnings inside a `command.batch`, either error mode, count once each, on the script step
+    /// that ran the batch.
+    #[test]
+    fn warnings_inside_a_batch_are_grouped() {
+        let batch = |mode: &str| {
+            format!(r#"{{"command": "command.batch", "params": {{"onError": "{mode}", "commands": [{0}, {0}]}}}}"#, text_in(NO_SUCH_FONT))
+        };
+        let lines = [r#"{"command": "select.none"}"#.to_string(), batch("abort"), batch("continue")];
+        for (r, out, err) in run_both("run-batch-warnings", &lines, None) {
+            assert_eq!(r.unwrap(), 0);
+            let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+            assert_eq!(warned.len(), 1, "{err}");
+            assert!(warned[0].contains("4 times, first in step 1"), "{err}");
+            if let Some(summary) = out.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v.get("summary").is_some()) {
+                let w = &summary["summary"]["warnings"];
+                assert_eq!((w.as_array().unwrap().len(), &w[0]["count"], &w[0]["firstStep"]), (1, &json!(4), &json!(1)), "{out}");
+            }
+        }
+    }
+
+    /// A batch that aborted inside an `onError: "continue"` batch keeps its warnings on the outer
+    /// batch's step, without changing that batch's outcome for it, and a later batch refused for
+    /// its params adds none of them again. Its warnings come first, in the order they ran: the
+    /// group shows the text of the first one (the family as the aborted batch spelled it), not that
+    /// of a sibling that ran after it.
+    #[test]
+    fn a_caught_batchs_warnings_stay_on_its_step() {
+        let inner = format!(
+            r#"{{"command": "command.batch", "params": {{"commands": [{0}, {0}, {{"command": "no.such.command"}}]}}}}"#,
+            text_in(NO_SUCH_FONT)
+        );
+        let later = text_in(&NO_SUCH_FONT.to_lowercase());
+        let outer = format!(r#"{{"command": "command.batch", "params": {{"onError": "continue", "commands": [{inner}, {later}]}}}}"#);
+        let refused = r#"{"command": "command.batch", "params": {"noSuchParam": 1, "commands": []}}"#.to_string();
+        for (lines, code) in [(vec![outer.clone()], 0), (vec![outer, refused], 1)] {
+            for (r, out, err) in run_both("run-caught-batch", &lines, None) {
+                assert_eq!(r.unwrap(), code, "{err}");
+                if code == 0 {
+                    // The failed child's outcome, as a continue-mode batch gives it (both forms keep it whole).
+                    let first: Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+                    let failed = &first["result"][0];
+                    let mut fields: Vec<&str> = failed.as_object().into_iter().flat_map(|o| o.keys().map(String::as_str)).collect();
+                    fields.sort_unstable();
+                    assert_eq!(fields, ["command", "error", "ok", "step"], "{first}");
+                    assert!(failed["error"].as_str().is_some_and(|e| e.contains("no.such.command")), "{first}");
+                }
+                let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+                assert_eq!(warned.len(), 1, "{err}");
+                assert!(warned[0].contains(NO_SUCH_FONT) && warned[0].contains("3 times, first in step 0"), "{err}");
+            }
+        }
+    }
+
+    /// The warnings of results inside a result count too: a frame made with 40 text children in a
+    /// missing family ends with one line for the family, on the frame's step. `--summary` leaves
+    /// out what `node.create` made, children (none, too) and their warnings included.
+    #[test]
+    fn warnings_of_created_children_are_reported() {
+        let kid = json!({"type": "text", "text": "Hi", "props": {"fontFamily": NO_SUCH_FONT}});
+        let frame = json!({"command": "node.create", "params": {"type": "frame", "children": vec![kid; 40]}});
+        let empty = json!({"command": "node.create", "params": {"type": "frame", "children": []}}).to_string();
+        let in_batch = json!({"command": "command.batch", "params": {"commands": [{"command": "node.create", "params": {"type": "frame", "children": [{"type": "frame"}]}}]}});
+        let lines = [r#"{"command": "select.none"}"#.to_string(), frame.to_string(), empty.clone(), empty, in_batch.to_string()];
+        let runs = run_both("run-children-warnings", &lines, None);
+        assert_eq!(runs[0].1.lines().count(), lines.len(), "{}", runs[0].1);
+        assert_eq!(runs[1].1.lines().count(), 1, "only the summary: {}", runs[1].1);
+        for (r, out, err) in runs {
+            assert_eq!(r.unwrap(), 0);
+            let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+            assert_eq!(warned.len(), 1, "{err}");
+            assert!(
+                warned[0].contains(NO_SUCH_FONT) && warned[0].contains("40 times, first in step 1") && warned[0].contains("40 layers draw in "),
+                "{err}"
+            );
+            if let Some(summary) = out.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v.get("summary").is_some()) {
+                let w = &summary["summary"]["warnings"];
+                assert_eq!((w.as_array().unwrap().len(), &w[0]["count"], &w[0]["firstStep"]), (1, &json!(40), &json!(1)), "{out}");
+            }
+        }
+    }
+
+    /// `--summary` names the children of batches that have an `as`, under each batch's path, so two
+    /// batches may use the same name, and a name with a slash in it stands for no other layer.
+    #[test]
+    fn a_summary_names_batch_children_by_their_batch() {
+        let rect =
+            |name: &str| format!(r#"{{"command": "shape.rectangle", "params": {{"x": 0, "y": 0, "width": 10, "height": 10}}, "as": "{name}"}}"#);
+        let batch = |mode: &str, more: &str| {
+            format!(
+                r#"{{"command": "command.batch", "params": {{"onError": "{mode}", "commands": [{{"command": "select.none"}}, {}{more}]}}}}"#,
+                rect("card")
+            )
+        };
+        // Step 2's batch has a nested batch (child 0) that names a `card` too, and a child named `0/card`.
+        let nested = format!(r#"{{"command": "command.batch", "params": {{"commands": [{}, {}]}}}}"#, batch("abort", ""), rect("0/card"));
+        // Step 3 is named `1/card`, like the child `card` of the batch at step 1.
+        let lines = [batch("abort", ""), batch("continue", ""), nested, rect("1/card")];
+        let [_, (r, out, _)] = run_both("run-named-children", &lines, None);
+        assert_eq!(r.unwrap(), 0);
+        let summary: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        let (named, in_batches) = (&summary["summary"]["named"], &summary["summary"]["namedInBatches"]);
+        let ids = [&in_batches["0"]["card"], &in_batches["1"]["card"], &in_batches["2/0"]["card"], &in_batches["2"]["0/card"], &named["1/card"]];
+        assert!(ids.iter().all(|id| id.is_string() || id.is_number()), "{summary}");
+        for (i, a) in ids.iter().enumerate() {
+            assert!(ids[i + 1..].iter().all(|b| a != b), "{summary}");
+        }
+    }
+
+    /// A missing family's warnings are one line whatever style each layer asked for; other
+    /// warnings group only when their text is the same.
+    #[test]
+    fn warnings_group_by_missing_family_or_exact_text() {
+        let font = |style: &str| format!("{NO_SUCH_FONT} isn't installed: its text draws in a fallback font{style}. No font source has it");
+        let results = [
+            json!({"warnings": [font(""), "Frame Card has no auto layout", font(", in Regular (Bold not available)")]}),
+            json!({"warnings": [font("").to_lowercase(), "Frame card has no auto layout"]}),
+        ];
+        let grouped = grouped_warnings(&results, &[]);
+        let counts: Vec<(usize, usize)> = grouped.iter().map(|(_, count, first)| (*count, *first)).collect();
+        assert_eq!(counts, [(3, 0), (1, 0), (1, 1)], "{grouped:?}");
+
+        // Through a run: 40 layers in one missing family, half of them asking for another style.
+        let mut lines: Vec<String> = (0..40).map(|_| r#"{"command": "text.create", "params": {"text": "Hi", "x": 0, "y": 0}}"#.to_string()).collect();
+        for (half, style) in [(0..20, "Regular"), (20..40, "Black Italic")] {
+            let ids: Vec<String> = half.map(|i| format!(r#"{{"$step": {i}}}"#)).collect();
+            lines.push(format!(
+                r#"{{"command": "node.set", "params": {{"ids": [{}], "props": {{"fontFamily": "{NO_SUCH_FONT}", "fontStyle": "{style}"}}}}}}"#,
+                ids.join(", ")
+            ));
+        }
+        for (r, _, err) in run_both("run-font-styles", &lines, None) {
+            assert_eq!(r.unwrap(), 0);
+            let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("warning:")).collect();
+            assert_eq!(warned.len(), 1, "{err}");
+            assert!(warned[0].contains("2 times, first in step 40") && warned[0].contains("40 layers draw in "), "{err}");
+        }
+    }
+
+    /// A script that ran but whose file can't be saved fails, and its stderr says so and then ends
+    /// with the warnings.
+    #[test]
+    fn warnings_show_when_saving_fails() {
+        let dir = temp_dir("run-save-fails");
+        let script = dir.join("script.jsonl");
+        std::fs::write(&script, text_in(NO_SUCH_FONT)).unwrap();
+        // A folder where the file would go.
+        let out = dir.join("out.figcraft");
+        std::fs::create_dir(&out).unwrap();
+        let (script, out) = (script.to_str().unwrap(), out.to_str().unwrap());
+        for summary in [None, Some("--summary")] {
+            let args = ["run", script, "--out", out].into_iter().chain(summary);
+            let (mut o, mut e) = (Vec::new(), Vec::new());
+            assert_eq!(crate::run(args, &mut o, &mut e), 1);
+            let err = String::from_utf8(e).unwrap();
+            let lines: Vec<&str> = err.lines().collect();
+            let failed = lines.iter().position(|l| l.starts_with("error:")).unwrap_or_else(|| panic!("no error: {err}"));
+            assert!(lines[failed + 1..].iter().any(|l| l.starts_with("warning:")), "{err}");
+            assert!(lines.last().is_some_and(|l| l.starts_with("warning:") && l.contains(NO_SUCH_FONT)), "{err}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A script that closes its document runs with a summary too: no pages left to count.
+    #[test]
+    fn a_summary_without_a_document() {
+        let [plain, (r, out, _)] = run_both("run-closed", &[r#"{"command": "file.close"}"#.to_string()], None);
+        assert_eq!(plain.0.unwrap(), 0);
+        assert_eq!(r.unwrap(), 0);
+        let summary: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!((&summary["summary"]["steps"], &summary["summary"]["pages"]), (&json!(1), &json!([])), "{out}");
     }
 
     /// The script `run --help` shows is one that runs, and its second step uses the first.
@@ -1145,7 +2026,7 @@ mod tests {
         let script = dir.join("script.json");
         std::fs::write(&script, example).unwrap();
         let out = dir.join("out.figcraft");
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 0);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, false, io!()).unwrap(), 0);
 
         let mut s = Session::empty();
         s.execute("file.open", &json!({"path": out.to_str().unwrap()})).unwrap();
@@ -1162,7 +2043,9 @@ mod tests {
         let dir = temp_dir("run-dup-name");
         let script = dir.join("script.json");
         std::fs::write(&script, r#"[{"command": "select.none", "as": "a"}, {"command": "select.none", "as": "a"}]"#).unwrap();
-        let Err(CliError::Failed(e)) = run_script(script.to_str().unwrap(), None, None, false, io!()) else { panic!("a name twice must fail") };
+        let Err(CliError::Failed(e)) = run_script(script.to_str().unwrap(), None, None, false, false, io!()) else {
+            panic!("a name twice must fail")
+        };
         assert!(e.contains("step 1: `as` \"a\" is already step 0's name"), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1182,7 +2065,7 @@ mod tests {
         .unwrap();
         let out = dir.join("out.figcraft");
         // The failure is the script's, not the call's: the CLI reports it and exits non-zero.
-        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 1);
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, false, io!()).unwrap(), 1);
         assert!(!out.exists(), "a script that failed writes nothing");
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -540,12 +540,49 @@ impl Session {
     /// except inside a nested `command.batch` step: its references are to its own steps.
     pub fn batch(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
-        let (reported, results) = self.grouped(label, |s| {
+        self.clear_caught_warnings();
+        let caught_before = self.caught_warnings.len();
+        // What the files held at the start, to tell the saves it makes from earlier ones.
+        let saved_before: Vec<_> = self.docs.iter().chain(&self.closed_in_group).map(|d| d.saved_doc.clone()).collect();
+        let outcome = self.grouped(label, |s| {
             for step in steps {
-                s.batch_step(&mut scope, &step.command, &step.params)?;
+                let ran = s.batch_step(&mut scope, &step.command, &step.params);
+                if ran.is_err() {
+                    // A failed nested batch's are further along; otherwise as the step left them.
+                    if s.aborted_docs.is_empty() {
+                        s.aborted_docs = s.reported_docs();
+                    }
+                    // The rollback takes back its tabs (and drops those it opened), not the files it wrote;
+                    // a failed nested batch's saves are in already.
+                    let earlier: Vec<_> = saved_before.iter().chain(s.aborted_saves.iter().map(|(_, doc)| doc)).cloned().collect();
+                    let tabs = s.docs.iter().chain(&s.closed_in_group);
+                    let saves: Vec<_> = tabs
+                        .filter(|d| !earlier.iter().any(|b| Arc::ptr_eq(b, &d.saved_doc)))
+                        .filter_map(|d| Some((d.path.clone()?, d.saved_doc.clone())))
+                        .collect();
+                    s.aborted_saves.extend(saves);
+                }
+                ran?;
             }
-            Ok((scope.reported(), scope.into_results()))
-        })?;
+            Ok(scope.reported())
+        });
+        let reported = match outcome {
+            Ok(reported) => reported,
+            Err(e) => {
+                // Only the warnings stay, not the results (an export's bytes): the finished steps' with
+                // those of the batches they caught, then a failed nested batch's own.
+                let failed_batch = steps.get(scope.next_step()).is_some_and(|step| step.command == "command.batch");
+                let nested = if failed_batch { std::mem::take(&mut self.aborted_warnings) } else { Vec::new() };
+                let inner = self.caught_warnings.split_off(caught_before.min(self.caught_warnings.len()));
+                let ran = Value::Array(scope.into_results());
+                let (mut entries, mut found) = (inner.iter(), Vec::new());
+                warnings_in(&ran, &mut entries, &mut found);
+                found.extend(entries.flatten().map(String::as_str));
+                self.aborted_warnings = found.into_iter().map(str::to_string).chain(nested).collect();
+                return Err(e);
+            }
+        };
+        let results = scope.into_results();
         self.plugins.reported = Some(crate::plugins::Reported::Steps(reported));
         Ok(results)
     }
@@ -553,6 +590,7 @@ impl Session {
     /// Run every step, rolling back failed steps and returning each outcome, still as one undo step.
     pub(crate) fn batch_continue(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
+        self.clear_caught_warnings();
         let (outcomes, reported) = self.grouped(label, |s| {
             let mut outcomes = Vec::with_capacity(steps.len());
             for (i, step) in steps.iter().enumerate() {
@@ -565,6 +603,14 @@ impl Session {
                     Err(EngineError::Waiting) => return Err(EngineError::Waiting),
                     Err(e) => {
                         scope.push_failed();
+                        // A failed batch's finished steps warned before the rollback; its outcome stays as
+                        // it is, and its warnings (with those of the batches it caught) are one entry.
+                        if step.command == "command.batch" {
+                            let found = std::mem::take(&mut s.aborted_warnings);
+                            s.caught_warnings.push(found);
+                            let saves = std::mem::take(&mut s.aborted_saves);
+                            s.caught_saves.extend(saves);
+                        }
                         json!({"step": i, "command": step.command, "ok": false, "error": e.to_string()})
                     }
                 };
@@ -602,7 +648,20 @@ impl Session {
         }
     }
 
+    /// A batch outside any group starts [`Session::caught_warnings`] afresh: only a caller that
+    /// groups its own steps (the CLI's script runner) takes them, so nobody took the last ones.
+    fn clear_caught_warnings(&mut self) {
+        if self.group_depth == 0 {
+            self.caught_warnings.clear();
+            self.caught_saves.clear();
+        }
+    }
+
     fn execute_batch_step(&mut self, scope: &BatchScope, cmd: &str, params: &Value) -> Result<Value> {
+        // Only this step's batch may fill it, also when its params are refused before it runs.
+        self.aborted_warnings.clear();
+        self.aborted_docs.clear();
+        self.aborted_saves.clear();
         let p = if cmd == "command.batch" { params.clone() } else { scope.resolve(params)? };
         // Say which step failed; a nested batch names its own steps.
         self.execute(cmd, &p).map_err(|e| if cmd == "command.batch" { e } else { e.at_step(scope.next_step()) })
@@ -618,6 +677,29 @@ impl Session {
         } else if self.at_outermost() && !gone.is_empty() {
             self.plugins.prune_panels(&self.docs);
         }
+    }
+
+    /// The documents a caller reports on, each with its file: the open tabs, then those closed in
+    /// the open group (the last closed first), then the files a caught batch wrote that no tab
+    /// holds now (the last written first). A tab whose file still holds what a caught batch wrote
+    /// there is that file's content: the rollback took the tab back, not the file. What the tab holds
+    /// apart from it (edits made since the rollback) follows with no file, without the text layers
+    /// the two share.
+    pub fn reported_docs(&self) -> Vec<(Option<String>, Arc<Document>)> {
+        let mut caught: Vec<_> = self.caught_saves.iter().map(Some).collect();
+        let tabs = self.docs.iter().chain(self.closed_in_group.iter().rev());
+        let mut docs: Vec<_> = tabs
+            .flat_map(|d| {
+                let save = caught.iter_mut().find(|c| c.is_some_and(|(_, saved)| Arc::ptr_eq(saved, &d.saved_doc)));
+                match save.and_then(Option::take) {
+                    Some((_, saved)) if Arc::ptr_eq(saved, &d.doc) => vec![(d.path.clone(), saved.clone())],
+                    Some((_, saved)) => vec![(d.path.clone(), saved.clone()), (None, Arc::new(text_apart(&d.doc, saved)))],
+                    None => vec![(d.path.clone(), d.doc.clone())],
+                }
+            })
+            .collect();
+        docs.extend(caught.into_iter().rev().flatten().map(|(path, saved)| (Some(path.clone()), saved.clone())));
+        docs
     }
 
     /// Run `f` as one undo step called `label`: the commands it executes push no steps of their
@@ -981,6 +1063,62 @@ pub(crate) fn pick_for_page(
         Some(j) => first(j).map_or(PagePick::Nothing, PagePick::After),
         None => PagePick::Step(i),
     }
+}
+
+/// The warnings in batch results `v`, in the order their steps ran: each result's own, those of the
+/// results inside it (a frame's created children, exported files) and those of the batches in it.
+/// `caught` holds the [`Session::caught_warnings`] entries those steps added, one for each failed
+/// `command.batch` outcome in `v`, in the same order.
+pub fn warnings_in<'a>(v: &'a Value, caught: &mut impl Iterator<Item = &'a Vec<String>>, out: &mut Vec<&'a str>) {
+    match v {
+        Value::Array(items) => items.iter().for_each(|item| warnings_in(item, caught, out)),
+        Value::Object(o) if o.get("ok") == Some(&Value::Bool(false)) && o.get("command").and_then(Value::as_str) == Some("command.batch") => {
+            out.extend(caught.next().into_iter().flatten().map(String::as_str));
+        }
+        Value::Object(o) => {
+            out.extend(o.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str));
+            o.iter().filter(|(k, _)| *k != "warnings").for_each(|(_, item)| warnings_in(item, caught, out));
+        }
+        _ => {}
+    }
+}
+
+/// `doc` with the fonts of its text layers that `other` holds too in the same families, moved or
+/// renamed or not, taken off those layers, so the two together count each text layer once per
+/// family: a shared layer keeps only the families `other`'s copy doesn't use (the others are
+/// blanked, so no font scan counts the layer for them). The styles they were set in stay as text
+/// styles, which a font scan names with no layer, so each style's fallback is still listed. A layer
+/// is the same one by its id and generation token (an id alone could be one reused after a
+/// rollback); without a token, only when it is identical.
+fn text_apart(doc: &Document, other: &Document) -> Document {
+    use figcraft_doc::{NodeKind, Style, StyleKind, TextData};
+    let family = |s: &figcraft_doc::TextStyle| s.font_family.trim().to_lowercase();
+    let mut apart = doc.clone();
+    let mut kept = Vec::new();
+    for n in doc.nodes() {
+        let Some(o) = other.node(n.id).filter(|o| *o == n || (!n.guid.is_zero() && o.guid == n.guid)) else { continue };
+        let NodeKind::Text(ot) = &o.kind else { continue };
+        // As a font scan names them: the layer's own style and its ranges' styles.
+        let shared: std::collections::BTreeSet<String> =
+            std::iter::once(&ot.style).chain(ot.spans().into_iter().map(|(_, _, style)| style)).map(family).collect();
+        let Some(NodeKind::Text(t)) = apart.node_mut(n.id).map(|n| &mut n.kind) else { continue };
+        let TextData { style, runs, .. } = &mut **t;
+        for style in std::iter::once(style).chain(runs.iter_mut().map(|r| &mut r.style)) {
+            if shared.contains(&family(style)) {
+                kept.push(style.clone());
+                style.font_family.clear();
+            }
+        }
+    }
+    let as_style = |style| Style {
+        id: String::new(),
+        name: String::new(),
+        description: String::new(),
+        kind: StyleKind::Text { style, paragraph: Default::default() },
+        bound: Default::default(),
+    };
+    apart.styles.extend(kept.into_iter().map(as_style));
+    apart
 }
 
 /// [`pick_for_page`] over a document's own undo or redo steps.

@@ -111,7 +111,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
         }
         Command::Convert(a) => confined(&a.roots, || files::convert(&a.input, &a.output, &a.library, a.strict, io)),
         Command::Render(a) => confined(&a.roots, || files::render(&a.file, &a.out, a.scale.scale, a.page.as_deref(), io)),
-        Command::Run(a) => confined(&a.roots, || files::run_script(&a.script, a.input.as_deref(), a.out.as_deref(), a.strict, io)),
+        Command::Run(a) => confined(&a.roots, || files::run_script(&a.script, a.input.as_deref(), a.out.as_deref(), a.strict, a.summary, io)),
         Command::Commands(a) => commands(&a, io),
         // `--attach` conflicts with the roots: the app runs the commands, only its own roots can confine them.
         Command::Mcp(_) => mcp(mcp_plan.ok_or_else(|| CliError::Failed("no MCP plan".into()))?, io),
@@ -438,11 +438,18 @@ where
     // Paths and imported/plugin errors may carry terminal controls; keep diagnostics printable.
     match dispatch(cli, &mut io) {
         Ok(code) => code,
-        Err(e @ CliError::Usage(_)) => {
+        Err(e) => report_error(&e, &mut io),
+    }
+}
+
+/// Print `e` on stderr and return its exit code: 2 for a usage error, 1 for a failure.
+pub(crate) fn report_error(e: &CliError, io: &mut Io) -> i32 {
+    match e {
+        CliError::Usage(_) => {
             errln!(io, "error: {}\n\nFor more information, try '--help'.", files::plain(&e.to_string()));
             2
         }
-        Err(e @ CliError::Failed(_)) => {
+        CliError::Failed(_) => {
             errln!(io, "error: {}", files::plain(&e.to_string()));
             1
         }

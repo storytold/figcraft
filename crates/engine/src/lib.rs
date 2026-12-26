@@ -113,6 +113,7 @@ pub use cmd::{CommandSpec, all_commands, find_command};
 pub use figcraft_collab;
 pub use figcraft_doc as doc;
 pub use figcraft_svg::{looks_like_svg, svg_input_byte_limit};
+pub use session::undo::warnings_in;
 pub use tools::{PointerEvent, PointerKind, ToolId};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -234,6 +235,28 @@ pub struct Session {
     pub(crate) return_point: Option<cmd::component::ReturnPoint>,
     /// The view follows that agent (`agent.follow`, [`Session::agent_following`]).
     pub(crate) agent_follow: Option<agent::AgentFollow>,
+    /// The warnings of the steps the last `command.batch` that aborted ran before its step failed
+    /// (then those of a failed nested batch), in the order they came, so a caller can still report
+    /// them after the rollback; the results themselves are not kept. Cleared as each batch step
+    /// starts; `onError: "continue"` moves a failed child batch's to [`Session::caught_warnings`].
+    pub aborted_warnings: Vec<String>,
+    /// The documents (each with its file) as the last `command.batch` that aborted left them when its
+    /// step failed, before the rollback: the open tabs, then those closed in the group, the last
+    /// closed first; a failed nested batch's, which are further along. A caller can still read what
+    /// a step saved to a file. Cleared as each batch step starts.
+    pub aborted_docs: Vec<(Option<String>, Arc<Document>)>,
+    /// The files the last `command.batch` that aborted (and the batches it ran) wrote, with what
+    /// they wrote: its rollback doesn't take them back. Cleared as each batch step starts.
+    pub(crate) aborted_saves: Vec<(String, Arc<Document>)>,
+    /// The files written by batches that failed inside an `onError: "continue"` batch, with what
+    /// they wrote, in the order they were caught ([`Session::reported_docs`]); cleared with
+    /// [`Session::caught_warnings`].
+    pub(crate) caught_saves: Vec<(String, Arc<Document>)>,
+    /// The warnings of the steps a batch ran before it failed inside an `onError: "continue"` batch,
+    /// which that batch's outcome for it leaves out: one entry per failed batch, in the order they
+    /// failed ([`warnings_in`] reads them along with the results). A caller that groups its own
+    /// steps takes them after each step; a batch outside any group clears them.
+    pub caught_warnings: Vec<Vec<String>>,
 }
 
 impl Default for Session {
