@@ -299,6 +299,13 @@ pub struct ArrangementFace {
 /// The most inputs [`faces`] accepts, and the most faces it returns.
 pub const MAX_ARRANGEMENT_INPUTS: usize = 256;
 const MAX_FACES: usize = 4096;
+/// Most segment visits [`faces`] spends extracting the faces of every coverage (coverages × segments).
+const MAX_EXTRACTION_WORK: usize = 200_000_000;
+
+/// Whether extracting `covers` coverages from a topology of `segments` segments is past the allowance.
+fn extraction_too_large(covers: usize, segments: usize) -> bool {
+    covers.saturating_mul(segments) > MAX_EXTRACTION_WORK
+}
 
 /// Split the plane by the outlines of `paths` (each filled with its own rule: `true` = even-odd)
 /// into faces: the connected areas covered by the same inputs. Areas no input covers are left
@@ -358,6 +365,13 @@ fn arrange(closed_paths: &[BezPath], eps: f64) -> Result<Vec<ArrangementFace>, P
         }
     }
     let mut out = Vec::new();
+    // Each coverage walks the whole topology once more: together they stay within
+    // `MAX_EXTRACTION_WORK` segment visits, so many coverages over a large topology are refused
+    // rather than multiplied.
+    let segments = topo.segment_indices().count().max(1);
+    if extraction_too_large(covers.len(), segments) {
+        return Err(PathOpsError::TooComplex);
+    }
     for cover in covers {
         let contours = topo.contours(|w| cover_of(w) == cover);
         let all: Vec<&linesweeper::topology::Contour> = contours.contours().collect();
@@ -839,6 +853,13 @@ mod tests {
         let x = boolean(&[a, b], BoolOp::Exclude).unwrap();
         let bb = x.bounding_box();
         assert_eq!((bb.x0, bb.y0, bb.x1, bb.y1), (0.0, 0.0, 15.0, 15.0));
+    }
+
+    #[test]
+    fn many_coverages_over_a_large_topology_are_refused_without_building_one() {
+        assert!(!extraction_too_large(4096, 1000));
+        assert!(extraction_too_large(4096, MAX_SEGMENTS));
+        assert!(extraction_too_large(usize::MAX, usize::MAX));
     }
 
     #[test]
