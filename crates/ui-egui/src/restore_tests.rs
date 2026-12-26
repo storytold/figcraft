@@ -956,7 +956,7 @@ fn refuse(r: &mut Run, script: &Arc<Mutex<Script>>, n: usize) {
 
 /// The online files of the session the app would keep now, window by window.
 fn kept_tabs(r: &Run) -> Vec<Vec<Option<String>>> {
-    crate::restore::snapshot(&r.app).windows.iter().map(|w| w.tabs.iter().map(|t| t.file.clone()).collect()).collect()
+    crate::restore::snapshot(&r.app, None).windows.iter().map(|w| w.tabs.iter().map(|t| t.file.clone()).collect()).collect()
 }
 
 #[test]

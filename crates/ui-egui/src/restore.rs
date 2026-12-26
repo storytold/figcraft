@@ -364,11 +364,20 @@ fn panels(ui: &mut UiState, saved: &SavedWindow) {
 }
 
 /// The windows and tabs open now (the main window draws: `app.ui` is its own).
-pub(crate) fn snapshot(app: &FigApp) -> SavedSession {
+pub fn snapshot(app: &FigApp, copies: Option<(&str, &std::collections::HashSet<u64>)>) -> SavedSession {
     let wins = &app.windows;
     let window = |id: u64, geo: &Geometry, ui: &UiState, active: Option<u64>| {
-        let open: Vec<(u64, SavedTab)> =
-            app.session.docs.iter().filter(|d| wins.of(d.uid) == id).filter_map(|d| Some((d.uid, app.session.saved_tab(d)?))).collect();
+        let open: Vec<(u64, SavedTab)> = app
+            .session
+            .docs
+            .iter()
+            .filter(|d| wins.of(d.uid) == id)
+            .filter_map(|d| {
+                let main = d.branch_of.as_ref().map_or(d.uid, |(uid, _)| *uid);
+                let run = copies.filter(|(_, kept)| kept.contains(&main)).map(|(run, _)| run);
+                Some((d.uid, app.session.saved_tab_with_copy(d, run)?))
+            })
+            .collect();
         // Online files still on their way back stay tabs of their windows, in their places (of the
         // main window, when theirs is gone), and in their groups.
         let (mut tabs, front, groups) = app.session.saved_window_tabs(open, active, |k| wins.restored(k) == id);
@@ -414,7 +423,7 @@ pub(crate) fn keep(app: &mut FigApp, ctx: &Context) {
     if app.ui.quit || app.session.restore.placing.is_some() {
         return;
     }
-    let session = snapshot(app);
+    let session = snapshot(app, None);
     // While the last run's session is on offer, a run with no tabs of its own keeps it: a quit
     // before the offer is taken mustn't lose it. Opening a file (or the offer) replaces it.
     let keeps_offer = session.tabs() == 0 && app.restore_offered();
