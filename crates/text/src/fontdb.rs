@@ -333,10 +333,15 @@ impl Face {
     /// part of its change from the default instance under a font unit.
     pub fn advance_fraction(&self, gid: u32, coords: &Coords) -> f64 {
         use skrifa::raw::TableProvider;
-        skrifa::FontRef::from_index(self.bytes.data(), self.index)
-            .ok()
-            .and_then(|f| f.hvar().ok()?.advance_delta(GlyphId::new(gid), coords))
-            .map_or(0.0, |d| d.to_f64() - f64::from(d.to_i32()))
+        let gid = GlyphId::new(gid);
+        let Ok(f) = skrifa::FontRef::from_index(self.bytes.data(), self.index) else { return 0.0 };
+        if let Ok(hvar) = f.hvar() {
+            return hvar.advance_delta(gid, coords).map_or(0.0, |d| d.to_f64() - f64::from(d.to_i32()));
+        }
+        // Without that table the glyph's own variations move the points its advance lies between,
+        // each rounded.
+        let moved = || f.gvar().ok()?.phantom_point_deltas(&f.glyf().ok()?, &f.loca(None).ok()?, coords, gid).ok()?;
+        moved().map_or(0.0, |[left, right, ..]| (right.x.to_f64() - left.x.to_f64()) - f64::from(right.x.to_i32().saturating_sub(left.x.to_i32())))
     }
 
     /// Horizontal advance in font units at variation `coords`.
