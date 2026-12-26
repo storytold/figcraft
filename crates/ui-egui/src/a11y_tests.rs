@@ -654,3 +654,23 @@ fn the_mask_button_is_a_toggle_pressed_while_it_releases_masks() {
     let nodes = tree(&mut u);
     assert_eq!(find(&nodes, Role::Button, "Use as mask").toggled(), Some(Toggled::False));
 }
+
+#[test]
+fn the_eraser_end_cap_can_be_selected_from_the_keyboard() {
+    let (mut u, ..) = setup();
+    u.app.session.execute("vector.edit.begin", &json!({})).unwrap();
+    u.app.session.execute("vector.edit.tool", &json!({"tool":"eraser"})).unwrap();
+    assert_eq!(find(&tree(&mut u), Role::Button, "Square").toggled(), Some(Toggled::False));
+    f6(&mut u, false);
+    for _ in 0..100 {
+        if name(&u) == "Square" {
+            break;
+        }
+        press(&mut u, Key::Tab, Modifiers::NONE);
+    }
+    assert_eq!(name(&u), "Square");
+    press(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(find(&tree(&mut u), Role::Button, "Square").toggled(), Some(Toggled::True));
+    let state = u.app.session.execute("vector.edit.state", &json!({})).unwrap();
+    assert_eq!(state["eraserCap"], "square");
+}

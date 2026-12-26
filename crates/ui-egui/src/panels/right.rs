@@ -356,7 +356,12 @@ fn design(app: &mut FigApp, ui: &mut Ui) {
     let points_selected = vector_edit.as_ref().is_some_and(|ve| !ve.vertices.is_empty() || !ve.segments.is_empty());
     let vector_edit_none = vector_edit.is_none();
     match vector_edit {
-        Some(ve) => crate::vector_panel::points(app, ui, &shown, &ve),
+        Some(ve) => {
+            if ve.tool == figcraft_engine::vectoredit::VTool::Eraser {
+                crate::vector_panel::eraser_caps(app, ui, &ve);
+            }
+            crate::vector_panel::points(app, ui, &shown, &ve);
+        }
         None => {
             crate::section_panel::section(app, ui, &shown, &sel);
             if app.session.tool.tool == figcraft_engine::ToolId::Scale {

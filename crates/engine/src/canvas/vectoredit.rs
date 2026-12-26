@@ -123,6 +123,8 @@ pub struct VectorEdit {
     /// The other layers in edit mode (several vectors edited at once), each with its own points.
     pub others: Vec<EditPart>,
     pub tool: VTool,
+    /// Stroke cap at new ends left by the eraser during this edit. None inherits the layer's.
+    pub eraser_cap: Option<StrokeCap>,
     /// Rotation of the selection's canvas box in page space, in counter-clockwise degrees.
     pub(crate) box_angle: f64,
     /// Pen: the point the next click continues from.
@@ -209,6 +211,7 @@ impl VectorEdit {
             handles: vec![],
             others: vec![],
             tool: VTool::Move,
+            eraser_cap: None,
             box_angle: 0.0,
             anchor: None,
             pen_out: None,
@@ -392,6 +395,7 @@ impl VectorEdit {
             vertices: part.vertices.clone(),
             segments: part.segments.clone(),
             tool: self.tool,
+            eraser_cap: self.eraser_cap,
             regions: part.regions.clone(),
             region_vertices: part.region_vertices.clone(),
             region_hover: part.region_hover,
@@ -1100,7 +1104,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 .collect();
             Ok(json!({"id": ve.id, "tool": ve.tool.id(), "overlay": o, "network": net, "mirroring": mirroring,
                 "widthPoints": width_handles(doc, &ve, 1.0), "widthPoint": ve.width_point, "layers": layers, "others": others,
-                "handles": ve.handles, "regions": ve.regions, "regionVertices": ve.region_vertices, "regionHover": ve.region_hover}))
+                "eraserCap": ve.eraser_cap, "handles": ve.handles, "regions": ve.regions, "regionVertices": ve.region_vertices, "regionHover": ve.region_hover}))
         }),
         spec!("vector.edit.tool", "Vector edit tool", "{tool: move|pen|bend|paint|lasso|cut|eraser|width}", false, |s, p| {
             editing(s)?;
@@ -1440,6 +1444,15 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"vertices": ends}))
         }
         ),
+        spec!("vector.edit.eraserCap", "Eraser end caps", "{cap: round|square|null (inherit the layer's)}", false, |s, p| {
+            editing(s)?;
+            let cap = point_style::<StrokeCap>("vector.edit.eraserCap", p, "cap")?;
+            if !matches!(cap, None | Some(StrokeCap::Round | StrokeCap::Square)) {
+                return Err(bad("vector.edit.eraserCap", "expected round, square or null"));
+            }
+            set_state(s, |ve| ve.eraser_cap = cap)?;
+            Ok(json!({"cap": cap}))
+        }),
         spec!(
             "vector.edit.erase",
             "Erase",
@@ -1457,7 +1470,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     _ => vec![],
                 };
-                let changed = edit(s.doc_mut()?, ve.id, |net| pts.iter().fold(false, |acc, c| ops::erase(net, *c, r) | acc))?;
+                let changed = edit(s.doc_mut()?, ve.id, |net| pts.iter().fold(false, |acc, c| ops::erase_with_cap(net, *c, r, ve.eraser_cap) | acc))?;
                 set_state(s, |ve| {
                     ve.vertices.clear();
                     ve.segments.clear();

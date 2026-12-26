@@ -1898,6 +1898,11 @@ layer's),
 `vector.edit.end`. Point indices refer to `network.vertices` in `vector.edit.state`; local
 coordinates are the layer's own.
 
+During vector editing, `vector.edit.eraserCap {cap: "round" | "square" | null}` sets the cap
+for new ends exposed by the eraser, including `vector.edit.erase`. The initial value, `null`,
+inherits the layer’s stroke cap. Read it as `eraserCap` in `vector.edit.state`. In Design, select
+the Eraser and choose **Layer**, **Round** or **Square** under **Eraser end caps**.
+
 Several layers at once: with more than one layer in edit mode, a press on another layer's point,
 handle or segment makes it the active layer; Shift-click and marquee or lasso select points in any of
 them; dragging a selected point, the arrows, Delete, `vector.edit.nudge`, `vector.edit.moveVertices`,
