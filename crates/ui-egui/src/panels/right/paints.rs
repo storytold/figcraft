@@ -534,6 +534,26 @@ fn finish_range_opacity(app: &mut FigApp, (id, start, end): (NodeId, usize, usiz
     let _ = figcraft_engine::textedit::resume(&mut app.session);
 }
 
+/// After one handle moves the gradients differ. Reopen them without replacing the layers'
+/// paints. Only offer slots that are gradients on every layer.
+fn mixed_gradients(app: &mut FigApp, ui: &mut Ui, doc: &Document, ids: &[NodeId], fills: bool) {
+    let &[first, _, ..] = ids else { return };
+    let paints = |id| doc.node(id).map(|n| if fills { &n.fills } else { &n.strokes });
+    let Some(list) = paints(first) else { return };
+    for i in (0..list.len()).rev() {
+        let gradient = |&id| matches!(paints(id).and_then(|list| list.get(i)).map(|p| &p.kind), Some(PaintKind::Gradient(_)));
+        if !ids.iter().all(gradient) {
+            continue;
+        }
+        let label = format!("{} {}", tr("Gradient"), i + 1);
+        let response = widgets::button(ui, &label, false, true);
+        app.picker_control(crate::colorpicker::PickerTarget::Paint { fills, index: i, ids: ids.to_vec() }, &response);
+        if response.clicked() && app.ui.picker.is_some() {
+            app.ui.gradient_layer = Some(first);
+        }
+    }
+}
+
 /// Draw a selected-text range fill, or the fill/stroke paint rows with add, style, reorder,
 /// stroke align/weight, per-side weights and advanced stroke settings.
 /// `keyframe` is the layer whose motion keys this list (Motion mode): the first solid paint's row
@@ -612,6 +632,9 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
         None => {
             if source == PaintSource::Characters {
                 row(ui, 24.0, |ui| widgets::label(ui, tr("Mixed"), t.text_secondary));
+            }
+            if source == PaintSource::Layer {
+                mixed_gradients(app, ui, doc, sel, fills);
             }
             widgets::note(ui, tr("Click + to replace mixed content"), t.text_secondary);
         }

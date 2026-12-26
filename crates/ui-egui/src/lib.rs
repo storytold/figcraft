@@ -826,6 +826,8 @@ pub struct UiState {
     /// The window only presents one file, with no editor ([`view_only`]).
     pub view_only: Option<view_only::ViewOnly>,
     pub picker: Option<colorpicker::PickerTarget>,
+    /// An individual gradient within the paint picker's selection. None keeps shared edits.
+    pub(crate) gradient_layer: Option<NodeId>,
     /// The picker target and document/page it belongs to, for safe retargeting across tabs.
     pub(crate) picker_context: Option<(colorpicker::PickerTarget, u64, NodeId, bool)>,
     /// Crop mode (`image.crop`): the layer and the index of the image fill whose crop handles
@@ -1100,6 +1102,7 @@ impl Default for UiState {
             view_only: None,
             picker: None,
             picker_context: None,
+            gradient_layer: None,
             crop: None,
             crop_ratio: None,
             video_preview: None,
