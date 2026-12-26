@@ -42,8 +42,25 @@ pub(crate) fn apply(cx: &mut Cx, style: &Value, w: f64, h: f64, node: &mut JsonM
 
 /// A style's fills as REST paints.
 pub(crate) fn fills(cx: &mut Cx, style: &Value, w: f64, h: f64) -> Vec<Value> {
-    // Tints (`layeringType` 1) colour the layers inside; they aren't paints of the layer.
-    list(style, "fills").iter().filter(|f| f.get("layeringType").and_then(Value::as_i64) != Some(1)).filter_map(|f| paint(cx, f, w, h)).collect()
+    let glass = has_glass(style);
+    let painted = |f: &&Value| match f.get("layeringType").and_then(Value::as_i64) {
+        // A tint colours the layers inside; it isn't a paint of the layer.
+        Some(1) => false,
+        // Kept in the file, but not drawn on a layer without glass.
+        Some(2 | 3) => glass,
+        _ => true,
+    };
+    list(style, "fills").iter().filter(painted).filter_map(|f| paint(cx, f, w, h)).collect()
+}
+
+/// Whether a style's layer is glass: an enabled blur of `type` 4.
+fn has_glass(style: &Value) -> bool {
+    let many = style.get("blurs").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().take(MAX_LIST);
+    style
+        .get("blur")
+        .into_iter()
+        .chain(many)
+        .any(|b| b.get("isEnabled").and_then(Value::as_bool) == Some(true) && b.get("type").and_then(Value::as_i64) == Some(4))
 }
 
 /// A style's borders as REST paints.
