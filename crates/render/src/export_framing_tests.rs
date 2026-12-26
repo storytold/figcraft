@@ -89,6 +89,25 @@ fn an_unpainted_frame_adds_nothing_to_an_export_of_a_page_drawn_as_the_system_dr
     assert_eq!(export_bounds(&d, holder).unwrap().width(), 80.0);
     d.get_mut(holder).unwrap().fills = vec![Paint::solid(Color::WHITE)];
     assert_eq!(export_bounds(&d, f).unwrap().x1, 130.0);
+    // Unpainted again, but a mask: what lies in its outline shows.
+    let n = d.get_mut(holder).unwrap();
+    (n.fills, n.is_mask, n.mask_type) = (vec![], true, figcraft_doc::MaskType::Vector);
+    let photo = d.create(f, NodeKind::Rectangle, "Photo", 50.0, 10.0, 80.0, 20.0).unwrap();
+    d.get_mut(photo).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    assert_eq!(export_bounds(&d, f).unwrap().x1, 130.0);
+}
+
+/// A layer thinner than the rounding allowed for keeps the pixels it is in.
+#[test]
+fn a_hair_of_a_layer_exports_the_pixels_it_is_in() {
+    let (mut d, p) = page();
+    set_system_drawing(&mut d, p, true);
+    for (x, w, want) in [(10.9995, 0.0004, (10.0, 11.0)), (0.9995, 0.001, (0.0, 2.0)), (3.0005, 19.9995, (3.0, 23.0))] {
+        let r = d.create(p, NodeKind::Rectangle, "R", x, 0.0, w, 40.0).unwrap();
+        d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+        let b = export_bounds(&d, r).unwrap();
+        assert_eq!((b.x0, b.x1), want, "{x}, {w}");
+    }
 }
 
 /// A 160 × 160 white image with one black column of pixels (x = 81), on a 100 × 100 layer at
