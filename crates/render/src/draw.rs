@@ -1312,26 +1312,33 @@ struct Kept<'a> {
     uncut: bool,
     /// Where they lie on the canvas.
     at: (i32, i32),
+    /// The cover's share of the layers' budget.
+    _held: crate::layer_budget::Held,
 }
 
 impl<'a> Kept<'a> {
-    /// The backdrop `back` of `n`, whose `shape` is placed by `lxf`; `None` where no shadow shows behind `n`.
+    /// The backdrop `back` of `n`, whose `shape` is placed by `lxf`; `None` where no shadow shows
+    /// behind `n`, and past the layers' budget.
     fn new(n: &Node, back: &'a mut Pixmap, shape: &shadow::Outline, uncut: bool, lxf: Affine, at: (i32, i32)) -> Option<Self> {
         if !n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.show_behind)) {
             return None;
         }
+        let held = crate::layer_budget::Held::take(back.width(), back.height(), 1)?;
         let cover = shadow::spread_alpha(std::slice::from_ref(shape), 0.0, lxf, back.width(), back.height())?;
-        Some(Kept { back, cover, uncut, at })
+        Some(Kept { back, cover, uncut, at, _held: held })
     }
 
     /// Draw what of `shadow` (`s`, `at` a place on the canvas) shows behind the layer onto the
-    /// backdrop, which would hide it, and leave the rest of it for the canvas.
+    /// backdrop, which would hide it, and leave the rest of it for the canvas. Past the layers'
+    /// budget all of it is left.
     fn take(&mut self, ctx: &Ctx, shadow: &mut Pixmap, at: (i32, i32), s: &figcraft_doc::Shadow) {
         if !s.show_behind {
             return;
         }
         let (x, y) = (at.0 - self.at.0, at.1 - self.at.1);
-        let Some(mut behind) = Pixmap::new(self.cover.width(), self.cover.height()) else { return };
+        let (w, h) = (self.cover.width(), self.cover.height());
+        let Some(_held) = crate::layer_budget::Held::take(w, h, 1) else { return };
+        let Some(mut behind) = Pixmap::new(w, h) else { return };
         crate::paint::composite(&mut behind, (x, y), shadow, 1.0, BlendMode::Normal);
         if !self.uncut {
             crate::fx::mask_by(&mut behind, &self.cover, false);
