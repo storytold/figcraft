@@ -191,10 +191,15 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
         cx.warn("scaled symbol instances were imported at their size, unscaled");
     }
     let overrides = overrides(l);
-    // An override of a fill of the instance itself is one of its master's: handed on by the instance
+    // An override of the style of the instance itself, or of a colour in it, is one of its master's: handed on by the instance
     // around it, or its own by its id.
     let id = str_field(l, "do_objectID").unwrap_or("");
-    fill_colors(&mut m, |prop| overrides.get(&format!("_{prop}")).or_else(|| overrides.get(&format!("{id}_{prop}"))));
+    let own = |prop: &str| overrides.get(&format!("_{prop}")).or_else(|| overrides.get(&format!("{id}_{prop}")));
+    if let Some((sid, style)) = own("layerStyle").and_then(Value::as_str).and_then(|sid| shared_style(&cx.shared, false, sid)) {
+        m["style"] = linked(style, sid);
+    }
+    fill_colors(&mut m, own);
+    line_and_shadow_colors(&mut m, own);
     let mut node = base(l, "INSTANCE", parent, world, w, h, root);
     node.insert("componentId".into(), json!(str_field(&m, "do_objectID").unwrap_or(sid)));
     frame_look(cx, &m, w, h, &mut node);
@@ -368,6 +373,11 @@ pub(super) fn apply(
     for l in layers {
         let Some(id) = str_field(l, "do_objectID").map(str::to_string) else { continue };
         let get = |prop: &str| ov.get(&format!("{id}_{prop}"));
+        for sizing in ["horizontalSizing", "verticalSizing"] {
+            if let Some(v) = get(sizing).filter(|v| v.is_i64()) {
+                l[sizing] = v.clone();
+            }
+        }
         match str_field(l, "_class") {
             Some("symbolInstance") => {
                 match get("symbolID").map(|v| v.as_str().unwrap_or("")) {
@@ -383,6 +393,11 @@ pub(super) fn apply(
                     .range(of_fill.clone()..)
                     .take_while(|(k, _)| k.starts_with(&of_fill))
                     .filter(|(k, _)| k.get(of_fill.len()..).and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n >= tints))
+                    // So are its borders' and shadows' colours and its style.
+                    .chain([BORDER_COLOR, SHADOW_COLOR, "layerStyle"].into_iter().flat_map(|prop| {
+                        let of = format!("{id}_{prop}");
+                        ov.range(of.clone()..).take_while(move |(k, _)| k.starts_with(&of))
+                    }))
                     .filter_map(|(k, v)| Some((k.get(id.len()..)?, v)))
                     .collect();
                 let handed = nested.get(id.as_str()).map(Vec::as_slice).unwrap_or_default();
@@ -451,14 +466,8 @@ pub(super) fn apply(
             }
         }
         for (prop, text) in [("layerStyle", false), ("textStyle", true)] {
-            let sid = get(prop).and_then(Value::as_str);
-            // Shared styles that aren't objects are junk: left alone.
-            let Some((sid, style)) = sid.and_then(|sid| Some((sid, shared.style(text, sid).filter(|s| s.is_object())?))) else { continue };
-            let mut style = style.clone();
-            if let Some(m) = style.as_object_mut() {
-                // The layer now uses that shared style: it links to it.
-                m.insert("sharedObjectID".into(), json!(sid));
-            }
+            let Some((sid, style)) = get(prop).and_then(Value::as_str).and_then(|sid| shared_style(shared, text, sid)) else { continue };
+            let style = linked(style, sid);
             if text
                 && let Some(enc) = style.get("textStyle").and_then(|t| t.get("encodedAttributes"))
                 && let Some(runs) = l.get_mut("attributedString").and_then(|a| a.get_mut("attributes")).and_then(Value::as_array_mut)
@@ -474,6 +483,10 @@ pub(super) fn apply(
         // The colours of a shape's or group's fills, also of those a layer style override brought.
         if !matches!(str_field(l, "_class"), Some("text" | "bitmap")) {
             fill_colors(l, get);
+        }
+        line_and_shadow_colors(l, get);
+        if str_field(l, "_class") == Some("text") {
+            super::text::restyle(l, get);
         }
         // An image override on a shape: its top image fill's image (after a layer style override,
         // which would replace the fills).
@@ -499,8 +512,42 @@ pub(super) fn apply(
     all
 }
 
+/// Shared style `sid` with its id; `None` for one the file doesn't have, or junk.
+fn shared_style<'s>(shared: &'s Shared, text: bool, sid: &'s str) -> Option<(&'s str, &'s Value)> {
+    shared.style(text, sid).filter(|s| s.is_object()).map(|s| (sid, s))
+}
+
+/// Shared style `style` as a layer's own, linked to it by its id.
+fn linked(style: &Value, sid: &str) -> Value {
+    let mut style = style.clone();
+    if let Some(m) = style.as_object_mut() {
+        m.insert("sharedObjectID".into(), json!(sid));
+    }
+    style
+}
+
 /// The property that overrides the colour of a layer's fill, less the fill's index.
 const FILL_COLOR: &str = "color:fill-";
+/// The same of a border and a shadow.
+const BORDER_COLOR: &str = "color:border-";
+const SHADOW_COLOR: &str = "color:shadow-";
+
+/// Give the borders and shadows of `l` (Sketch JSON) the colours `get` has for them.
+fn line_and_shadow_colors<'v>(l: &mut Value, get: impl Fn(&str) -> Option<&'v Value>) {
+    for (list, prop) in [("borders", BORDER_COLOR), ("shadows", SHADOW_COLOR)] {
+        let each = l.get_mut("style").and_then(|s| s.get_mut(list)).and_then(Value::as_array_mut);
+        for (i, p) in each.into_iter().flatten().enumerate() {
+            if let Some(c) = get(&format!("{prop}{i}")).filter(|c| c.is_object())
+                && let Some(p) = p.as_object_mut()
+            {
+                if list == "borders" {
+                    p.insert("fillType".into(), json!(0));
+                }
+                p.insert("color".into(), c.clone());
+            }
+        }
+    }
+}
 
 /// Give the fills of `l` (Sketch JSON) the colours `get` has for them; how many fills it has.
 fn fill_colors<'v>(l: &mut Value, get: impl Fn(&str) -> Option<&'v Value>) -> usize {

@@ -172,6 +172,67 @@ pub(crate) fn type_style(cx: &mut Cx, a: &Value) -> Value {
     s
 }
 
+/// Text layer `l` (Sketch JSON) with the size, weight and alignment `get` has for all of it.
+pub(super) fn restyle<'v>(l: &mut Value, get: impl Fn(&str) -> Option<&'v Value>) {
+    let number = |v: &Value| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()).filter(|s: &f64| s.is_finite() && *s > 0.0);
+    let size = get("textSize").and_then(number);
+    let weight = get("textWeight").and_then(|w| w.get("NSCTFontWeightTrait")).and_then(Value::as_f64).map(weight_name);
+    let align = get("textHAlign").and_then(Value::as_str).and_then(|a| ["left", "right", "center", "justified"].iter().position(|n| *n == a));
+    if size.is_none() && weight.is_none() && align.is_none() {
+        return;
+    }
+    // Text without runs has its look in the style alone.
+    let style = l.get_mut("style").and_then(|s| s.get_mut("textStyle")).and_then(|t| t.get_mut("encodedAttributes")).map(std::mem::take);
+    let mut style = style.unwrap_or_default();
+    let runs = l.get_mut("attributedString").and_then(|a| a.get_mut("attributes")).and_then(Value::as_array_mut);
+    let each = runs.into_iter().flatten().filter_map(|r| r.get_mut("attributes"));
+    for a in each.chain([&mut style]).filter_map(Value::as_object_mut) {
+        if let Some(font) = a.get_mut("MSAttributedStringFontAttribute").and_then(|f| f.get_mut("attributes")).and_then(Value::as_object_mut) {
+            if let Some(size) = size {
+                font.insert("size".into(), json!(size));
+            }
+            if let Some(weight) = weight
+                && let Some(name) = font.get("name").and_then(Value::as_str).map(|n| with_weight(n, weight))
+            {
+                font.insert("name".into(), json!(name));
+            }
+        }
+        if let Some(align) = align {
+            let p = a.entry("paragraphStyle").or_insert_with(|| json!({"_class": "paragraphStyle"}));
+            if let Some(p) = p.as_object_mut() {
+                p.insert("alignment".into(), json!(align));
+            }
+        }
+    }
+    if let Some(s) = l.get_mut("style").and_then(|s| s.get_mut("textStyle")).and_then(|t| t.get_mut("encodedAttributes")) {
+        *s = style;
+    }
+}
+
+/// The name of the weight a font trait names on Apple's scale from -1 to 1.
+fn weight_name(trait_value: f64) -> &'static str {
+    const WEIGHTS: [(f64, &str); 9] = [
+        (-0.8, "Ultralight"),
+        (-0.6, "Thin"),
+        (-0.4, "Light"),
+        (0.0, "Regular"),
+        (0.23, "Medium"),
+        (0.3, "Semibold"),
+        (0.4, "Bold"),
+        (0.56, "Heavy"),
+        (0.62, "Black"),
+    ];
+    let off = |w: f64| (w - trait_value).abs();
+    WEIGHTS.iter().min_by(|a, b| off(a.0).total_cmp(&off(b.0))).map_or("Regular", |w| w.1)
+}
+
+/// PostScript name `ps` in another weight: "SFPro-RegularItalic" in Bold is "SFPro-BoldItalic".
+fn with_weight(ps: &str, weight: &str) -> String {
+    let (family, style) = ps.split_once('-').unwrap_or((ps, ""));
+    let slant = ["Italic", "Oblique"].into_iter().find(|s| style.ends_with(s)).unwrap_or("");
+    format!("{family}-{weight}{slant}")
+}
+
 /// A font's `variation` (axis values keyed by the axis tag read as a big-endian number, as Apple's
 /// text engine keys them: 2003265652 is `wght`) as `{tag: value}`; `None` when it has none.
 fn variations(v: &Value) -> Option<Value> {
