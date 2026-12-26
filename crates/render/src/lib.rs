@@ -352,6 +352,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         skip: &opts.skip,
         lod,
         preview: opts.lod,
+        canvas: opts.lod,
         magnified_image_pixels: opts.magnified_image_pixels,
         under: None,
         time: 0.0,
@@ -359,8 +360,11 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         casting: false,
         masking: false,
         dark_sections: opts.dark_sections,
+        system_drawing: false,
+        system_edges: false,
         bounds: &bounds,
-    };
+    }
+    .on_page_of(page);
     let xf = view.transform();
     let Some(p) = doc.node(page) else { return Some(pix) };
     match opts.solo.filter(|id| *id != page && doc.page_of(*id) == Some(page)) {
@@ -392,6 +396,7 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, liv
         skip: &[],
         lod: false,
         preview: false,
+        canvas: false,
         magnified_image_pixels: false,
         under,
         time: live.time,
@@ -399,12 +404,14 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, liv
         casting: false,
         masking,
         dark_sections: false,
+        system_drawing: false,
+        system_edges: false,
         bounds: &bounds,
     };
     // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
     let depth = draw::layer_depth();
     for id in ids {
-        draw::draw_node(&ctx, pix, *id, view.transform() * parent_transform(doc, *id), depth);
+        draw::draw_node(&ctx.on_page_of(*id), pix, *id, view.transform() * parent_transform(doc, *id), depth);
     }
 }
 
@@ -462,13 +469,37 @@ pub fn raster_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
 /// export the frame's size; the renderer's own bounds ([`Document::world_render_bounds`]) only
 /// bound how far a stroke can reach. Drop shadows count as far as their blur radius (see
 /// [`figcraft_doc::Node::own_export_bounds`]), and a layer inside that draws nothing (no visible
-/// paint, effect or children) doesn't count.
+/// paint, effect or children) doesn't count. On a page drawn as the system draws
+/// ([`Document::system_drawing`]) the area starts and ends on whole page pixels, and an unpainted
+/// frame inside counts for its children only (as a vector mask, for the outline they mask with).
 pub fn export_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
+    let system = doc.system_drawing(id);
+    let holder = |n: &figcraft_doc::Node| system && n.id != id && n.kind.is_frame_like() && !n.clip && n.paints_nothing();
     let own = |n: &figcraft_doc::Node, world: Affine| {
-        (!n.draws_nothing()).then(|| drawn_bounds(doc, n, world).unwrap_or_else(|| n.own_export_bounds(world)))
+        if holder(n) && n.is_mask && n.mask_type == figcraft_doc::MaskType::Vector {
+            use figcraft_geom::kurbo::Shape;
+            let (mut outline, _) = subtree_outline(doc, n, 0)?;
+            outline.apply_affine(world);
+            return (!outline.elements().is_empty()).then(|| outline.bounding_box());
+        }
+        (!n.draws_nothing() && !holder(n)).then(|| drawn_bounds(doc, n, world).unwrap_or_else(|| n.own_export_bounds(world)))
     };
     // A layer that draws nothing at all exports at its box.
-    doc.world_render_bounds_with(id, &own, &|n, kids| n.grow_by_export_effects(kids)).or_else(|| doc.world_render_bounds(id))
+    doc.world_render_bounds_with(id, &own, &|n, kids| n.grow_by_export_effects(kids))
+        .or_else(|| doc.world_render_bounds(id))
+        .map(|b| if system { whole_pixels(b) } else { b })
+}
+
+/// `b` grown to whole page pixels. A side that only the noise of arithmetic keeps off one is on it.
+fn whole_pixels(b: Rect) -> Rect {
+    const HAIR: f64 = 1e-6;
+    let side = |from: f64, to: f64| match ((from + HAIR).floor(), (to - HAIR).ceil()) {
+        (a, b) if a < b => (a, b),
+        // Next to nothing, on such a side: the pixels it is in.
+        _ => (from.floor(), to.ceil()),
+    };
+    let ((x0, x1), (y0, y1)) = (side(b.x0, b.x1), side(b.y0, b.y1));
+    Rect::new(x0, y0, x1, y1)
 }
 
 /// The page area `n` paints itself under `world` (its children aside), measured on the outlines
@@ -873,6 +904,8 @@ mod spread_tests;
 mod stroke_fringe_tests;
 #[cfg(test)]
 mod stroke_reach_tests;
+#[cfg(test)]
+mod system_shadow_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
