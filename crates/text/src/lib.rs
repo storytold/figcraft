@@ -14,6 +14,7 @@ mod embedded;
 pub mod fontdb;
 mod layout;
 mod onpath;
+mod pixels;
 
 pub use breaks::{backspace_step, caret_step, chars_before, grapheme_step, keep_all_matches_css};
 pub use color::{ColorBitmap, ColorInk, ColorLayer};
@@ -193,6 +194,8 @@ mod list_tests;
 mod metrics_tests;
 #[cfg(test)]
 mod onpath_tests;
+#[cfg(test)]
+mod pixels_tests;
 #[cfg(test)]
 mod rtl_list_tests;
 #[cfg(test)]

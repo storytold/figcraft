@@ -377,6 +377,7 @@ fn draw_roots(scene: &Document, roots: &[NodeId], view: &View, under: Option<&ba
         live: figcraft_render::Live::default(),
         casting: false,
         masking: false,
+        designed_letters: false,
         dark_sections: false,
         bounds: &bounds,
     };

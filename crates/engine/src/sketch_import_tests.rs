@@ -899,12 +899,60 @@ fn sketch_text_keeps_the_platform_tracking() {
     s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
     let doc = s.doc().unwrap();
     let NodeKind::Text(td) = &doc.nodes().find(|n| n.name == "Label").unwrap().kind else { panic!("not text") };
+    assert!(td.system_text, "measured as the system measures it");
     let ls = td.style.letter_spacing.resolve(13.0);
     assert!((ls - (-12.0 * 13.0 / 2048.0)).abs() < 1e-6, "{ls}");
     // A named style's optical size follows the size there: the text carries it.
     let f = figcraft_text::fontdb::find_face(&td.style.font_family, &td.style.font_style).unwrap();
     let named = f.axis("opsz").is_some() && f.instance(&td.style.font_style).is_some();
     assert_eq!(td.style.variations.get("opsz").copied(), named.then_some(13.0), "{:?}", td.style);
+}
+
+/// Apple's text engine counts the letter spacing after a line's last letter when it fits the line:
+/// a tightly set word stays on its line in a box a little too narrow without it, a widely set one
+/// needs that much more room. No saved line breaks are needed for it.
+#[test]
+fn sketch_text_wraps_with_its_last_letter_spacing() {
+    figcraft_text::fontdb::scan_system_fonts();
+    // A font this computer has: a stand-in for a missing one keeps saved lines however wide they are.
+    let fonts = [
+        ("Inter", "Inter-Regular"),
+        ("Helvetica", "Helvetica"),
+        ("Arial", "ArialMT"),
+        ("Liberation Sans", "LiberationSans"),
+        ("DejaVu Sans", "DejaVuSans"),
+    ];
+    let Some((_, name)) = fonts.into_iter().find(|(family, _)| figcraft_text::find_face(family, "Regular").is_some()) else { return };
+    let open = |kerning: f64, width: f64| {
+        let font = json!({"MSAttributedStringFontAttribute": {"attributes": {"name": name, "size": 20}}, "kerning": kerning});
+        let run = json!({"location": 0, "length": 7, "attributes": font});
+        let sizes = json!({"attributedString": {"string": "one two", "attributes": [run]}, "horizontalSizing": 0, "verticalSizing": 1});
+        let t = shape("text", "Label", [0.0, 0.0, width, 24.0], sizes);
+        let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("64", &[("A", "Page")], &[t]));
+        let mut s = Session::new();
+        s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+        s
+    };
+    let lines = |s: &Session| {
+        let n = s.doc().unwrap().nodes().find(|n| n.name == "Label").unwrap();
+        figcraft_text::layout_node(n).unwrap().0.lines.len()
+    };
+    for kerning in [-5.0, -1.0, 1.0] {
+        // The line's own width: with the spacing between its seven letters, without the one after them.
+        let s = open(0.0, 1000.0);
+        let n = s.doc().unwrap().nodes().find(|n| n.name == "Label").unwrap();
+        let bare = figcraft_text::layout_node(n).unwrap().0.lines[0].width + 6.0 * kerning;
+        assert!(bare > 30.0, "{bare}");
+        for (off, want) in [(-0.4, 2), (0.0, 1), (0.4, 1)] {
+            let mut s = open(kerning, bare + kerning + off);
+            assert_eq!(lines(&s), want, "kerning {kerning}, {off} px past the line");
+            let id = s.doc().unwrap().nodes().find(|n| n.name == "Label").unwrap().id.to_string();
+            s.execute("text.set", &json!({"id": id, "characters": "one  two"})).unwrap();
+            let t = s.doc().unwrap().nodes().find(|n| n.name == "Label").unwrap();
+            let NodeKind::Text(td) = &t.kind else { panic!("not text") };
+            assert!(td.saved_breaks_for(t.width).is_none(), "an edited text wraps by its own measure");
+        }
+    }
 }
 
 /// A text an override changed is measured again, and the stack around it re-flows: a hugging chip
@@ -983,22 +1031,19 @@ fn sketch_resized_stack_instances_reflow() {
 }
 
 /// Sketch's natural line: the font's ascent and descent each rounded to whole pixels, without its
-/// line gap, the baseline at the rounded ascent; the classic Mac fonts get a fifth more, all of it
-/// above the text.
+/// line gap; the classic Mac fonts get a fifth more.
 #[test]
 fn sketch_natural_line_rule() {
     use crate::cmd::file::sketch_line;
     // Helvetica Neue Medium (975 + 217 of 1000, a gap of 29 left out) at 17 px: 16.575 → 17 and
-    // 3.689 → 4, a line of 21 with the baseline at 17. FigCraft puts the baseline at
-    // (21 − 20.264) / 2 + 16.575 = 16.943, so the text moves down 0.057.
-    let (line, down) = sketch_line(975.0, 217.0, 1000.0, "Helvetica Neue", 17.0);
-    assert!((line - 21.0).abs() < 1e-9 && (down - 0.057).abs() < 1e-9, "{line} {down}");
-    // Helvetica at 100 px: 77 + 23 and a fifth more, 120, all of it above: the baseline at 97
-    // where FigCraft centres it at 87.
-    let (line, down) = sketch_line(1577.0, 471.0, 2048.0, "helvetica", 100.0);
-    assert!((line - 120.0).abs() < 1e-9 && (down - 10.0).abs() < 0.05, "{line} {down}");
-    assert_eq!(sketch_line(0.0, 0.0, 0.0, "X", 12.0), (0.0, 0.0), "no metrics, no change");
-    assert_eq!(sketch_line(900.0, 200.0, 1000.0, "X", f64::NAN), (0.0, 0.0));
+    // 3.689 → 4, a line of 21.
+    let line = sketch_line(975.0, 217.0, 1000.0, "Helvetica Neue", 17.0);
+    assert!((line - 21.0).abs() < 1e-9, "{line}");
+    // Helvetica at 100 px: 77 + 23 and a fifth more.
+    let line = sketch_line(1577.0, 471.0, 2048.0, "helvetica", 100.0);
+    assert!((line - 120.0).abs() < 1e-9, "{line}");
+    assert_eq!(sketch_line(0.0, 0.0, 0.0, "X", 12.0), 0.0, "no metrics, no change");
+    assert_eq!(sketch_line(900.0, 200.0, 1000.0, "X", f64::NAN), 0.0);
 }
 
 /// Text without a fixed line height gets Sketch's natural line as a share of its size, in the
@@ -1022,8 +1067,9 @@ fn sketch_text_gets_sketchs_natural_line() {
     assert!((p - 116.0).abs() < 1e-9, "{p}");
 }
 
-/// A text an auto layout places isn't moved to Sketch's baseline (the next layout pass would take
-/// the move back): laying the stack out again leaves it where the import put it.
+/// A text's lines sit on Sketch's baseline (the rounded ascent, and what a tall line adds, below the
+/// top of the box) without the layer being moved, so in a stack too: laying it out again leaves the
+/// text where the import put it.
 #[test]
 fn sketch_text_in_a_stack_stays_put() {
     if !std::path::Path::new("/System/Library/Fonts/Helvetica.ttc").exists() {
@@ -1052,6 +1098,9 @@ fn sketch_text_in_a_stack_stays_put() {
     let stack = doc.nodes().find(|n| n.name == "Stack").unwrap().id;
     let label = doc.nodes().find(|n| n.name == "Label").unwrap().id;
     let before = doc.world_bounds(label).unwrap();
+    // Helvetica at 40 px: 31 + 9 and a fifth more.
+    let (lines, _) = figcraft_text::layout_node(doc.node(label).unwrap()).unwrap();
+    assert!((lines.lines[0].baseline - 39.0).abs() < 1e-9 && (before.y0 - 10.0).abs() < 1e-9, "{:?} in {before:?}", lines.lines[0]);
     figcraft_layout::layout_frame(&mut doc, stack, &crate::measure::TextMeasure);
     let after = doc.world_bounds(label).unwrap();
     assert!((before.y0 - after.y0).abs() < 1e-6, "{before:?} → {after:?}");

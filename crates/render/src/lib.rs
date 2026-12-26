@@ -358,6 +358,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         live: opts.live,
         casting: false,
         masking: false,
+        designed_letters: false,
         dark_sections: opts.dark_sections,
         bounds: &bounds,
     };
@@ -376,12 +377,21 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
 
 /// Render several nodes (in z-order) into an existing pixmap through `view`.
 pub fn render_nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap) {
-    nodes_into(doc, ids, view, pix, Live::default(), None, false);
+    nodes_into(doc, ids, view, pix, Live::default(), None, (false, false));
 }
 
 /// [`render_nodes_into`] `live.time` seconds into animated GIFs, with code shaders reading `live`.
-/// `masking`: they are part of a mask being drawn ([`draw::Ctx::masking`]).
-fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, live: Live, under: Option<&backdrop::Under>, masking: bool) {
+/// `masking`: they are part of a mask being drawn ([`draw::Ctx::masking`]); `designed`: see
+/// [`draw::Ctx::designed_letters`].
+fn nodes_into(
+    doc: &Document,
+    ids: &[NodeId],
+    view: &View,
+    pix: &mut Pixmap,
+    live: Live,
+    under: Option<&backdrop::Under>,
+    (masking, designed): (bool, bool),
+) {
     let bounds = draw::Bounds::default();
     let ctx = draw::Ctx {
         doc,
@@ -398,6 +408,7 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, liv
         live,
         casting: false,
         masking,
+        designed_letters: designed,
         dark_sections: false,
         bounds: &bounds,
     };
@@ -419,7 +430,8 @@ pub enum Alone {
     /// With its effects, opacity and blend, but its backdrop effects (background blur and glass
     /// read what lies under it: see [`backdrop::effects_beneath`]).
     WithEffects,
-    /// Its content only: no effects, opacity or blend.
+    /// Its content only: no effects, opacity or blend, and letters as designed, as the export that
+    /// draws what they cast has them.
     Plain,
 }
 
@@ -441,7 +453,7 @@ pub fn render_alone(doc: &Document, id: NodeId, view: &View, how: Alone, in_mask
         }
     }
     let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
-    nodes_into(&tmp, &[id], view, &mut pix, Live::default(), None, in_mask);
+    nodes_into(&tmp, &[id], view, &mut pix, Live::default(), None, (in_mask, how == Alone::Plain));
     Some(pix)
 }
 
@@ -591,7 +603,7 @@ fn area_at(doc: &Document, ids: &[NodeId], over: Option<(&[NodeId], (f64, f64))>
         _ => None,
     };
     let under = beneath.as_ref().map(|(back, m)| backdrop::Under::new(back, (*m, *m), None));
-    nodes_into(doc, ids, &view, &mut pix, live, under.as_ref(), false);
+    nodes_into(doc, ids, &view, &mut pix, live, under.as_ref(), (false, false));
     Some(pix)
 }
 
@@ -873,6 +885,8 @@ mod spread_tests;
 mod stroke_fringe_tests;
 #[cfg(test)]
 mod stroke_reach_tests;
+#[cfg(test)]
+mod system_text_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
