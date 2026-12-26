@@ -753,7 +753,7 @@ fn clipped_content(node: &mut JsonMap<String, Value>, abs: &Value) {
     content.insert("constraints".into(), json!({"horizontal": "LEFT_RIGHT", "vertical": "TOP_BOTTOM"}));
     content.insert("clipsContent".into(), json!(true));
     content.insert("fills".into(), json!([]));
-    for k in ["cornerRadius", "rectangleCornerRadii", "cornerSmoothing", "cornerStyle"] {
+    for k in ["cornerRadius", "rectangleCornerRadii", "cornerSmoothing", "cornerSmoothingBySide", "cornerStyle"] {
         if let Some(v) = node.get(k) {
             content.insert(k.into(), v.clone());
         }

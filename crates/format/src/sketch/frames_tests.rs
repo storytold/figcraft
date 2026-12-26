@@ -278,7 +278,7 @@ fn clipping_masters_clip_their_layers_not_their_borders() {
     m["groupBehavior"] = json!(1);
     m["clippingBehavior"] = json!(1);
     m["style"]["borders"] = json!([border(2, 6.0), border(0, 2.0), border(2, 3.0), border(1, 1.0)]);
-    m["style"]["corners"] = json!({"_class": "MSImmutableStyleCorners", "radii": [8], "style": 0});
+    m["style"]["corners"] = json!({"_class": "MSImmutableStyleCorners", "radii": [8], "style": 1, "smoothing": 0.6});
     let mut m = stack(m, 0, 0, 0, 0.0, [10.0; 4]);
     m["horizontalSizing"] = json!(1);
     m["verticalSizing"] = json!(1);
@@ -302,6 +302,7 @@ fn clipping_masters_clip_their_layers_not_their_borders() {
         assert_eq!(names, ["Content", copy.as_str(), copy.as_str(), copy.as_str(), copy.as_str()], "{}", n.name);
         let content = kids[0];
         assert!(content.clip && content.corners.radii == [8.0; 4], "{}: {content:?}", n.name);
+        assert_eq!(content.corners, n.corners, "{}: the clip is the shape's", n.name);
         assert!(content.layout.is_some() && !content.child_layout.absolute, "{}: the stack is the frame's", n.name);
         assert_eq!(content.layout.as_ref().unwrap().padding, [10.0; 4]);
         assert_eq!(doc.node(content.children[0]).unwrap().name, "Dot");

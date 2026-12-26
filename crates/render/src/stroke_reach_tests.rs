@@ -52,3 +52,28 @@ fn a_stroke_with_corners_paints_within_its_bounds() {
         }
     }
 }
+
+/// A border with a width for each side runs along corners smoothed on each side as far as it has
+/// room, not past them.
+#[test]
+fn a_border_by_side_follows_corners_smoothed_by_side() {
+    let mut d = Document::new("capsule");
+    let page = d.first_page().unwrap();
+    let id = d.create(page, NodeKind::Rectangle, "R", 10.0, 10.0, 100.0, 40.0).unwrap();
+    let n = d.get_mut(id).unwrap();
+    (n.corners.radii, n.corners.smoothing, n.corners.smooth_by_side) = ([20.0; 4], 0.6, true);
+    let draw = |d: &Document| {
+        let opts = Options { background: Some(Color::TRANSPARENT), ..Default::default() };
+        render_view(d, page, &View { origin: (0.0, 0.0), scale: 2.0, width: 240, height: 120 }, &opts).unwrap()
+    };
+    d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    let shape = draw(&d);
+    let n = d.get_mut(id).unwrap();
+    (n.fills, n.strokes) = (vec![], vec![Paint::solid(Color::BLACK)]);
+    (n.stroke.align, n.stroke.sides) = (figcraft_doc::StrokeAlign::Inside, Some([1.0, 2.0, 3.0, 4.0]));
+    let border = draw(&d);
+    assert!(border.pixels().iter().any(|p| p.alpha() == 255));
+    let past = shape.pixels().iter().zip(border.pixels()).map(|(s, b)| b.alpha().saturating_sub(s.alpha())).max().unwrap();
+    // The sides are cut from the shape's outline, which moves its edge by an eighth of a pixel.
+    assert!(past <= 48, "the border passes the shape by {past} of 255");
+}
