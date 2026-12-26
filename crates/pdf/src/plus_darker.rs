@@ -378,14 +378,15 @@ fn draw_roots(scene: &Document, roots: &[NodeId], view: &View, under: Option<&ba
         casting: false,
         masking: false,
         dark_sections: false,
-        system_drawing: roots.first().is_some_and(|r| scene.system_drawing(*r)),
+        system_drawing: false,
+        system_edges: false,
         bounds: &bounds,
     };
     // Counting depth from the page, as the export's own walk does.
     figcraft_render::at_layer_depth(0, || {
         for r in roots {
             let parent = scene.node(*r).and_then(|n| n.parent).map_or(figcraft_geom::Affine::IDENTITY, |p| scene.world_transform(p));
-            figcraft_render::draw::draw_node(&ctx, &mut pix, *r, view.transform() * parent, figcraft_render::layer_depth());
+            figcraft_render::draw::draw_node(&ctx.on_page_of(*r), &mut pix, *r, view.transform() * parent, figcraft_render::layer_depth());
         }
     });
     Some(pix)

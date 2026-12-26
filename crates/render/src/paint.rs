@@ -211,7 +211,7 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
             let transform = Transform::from_translate(-1.0, -1.0).post_concat(transform);
             Some(Prepared::Pattern { pixmap: padded, mode: SpreadMode::Pad, quality: FilterQuality::Bicubic, opacity: op, transform })
         }
-        PaintKind::Pattern(pt) => crate::pattern::prepare(doc, pt, w, h, scale, time, shader_time, op),
+        PaintKind::Pattern(pt) => crate::pattern::prepare(doc, pt, w, h, scale, (time, shader_time), preview, op),
     }
 }
 
