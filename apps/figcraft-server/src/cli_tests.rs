@@ -122,6 +122,28 @@ fn managing_through_the_running_server() {
 }
 
 #[test]
+fn file_usage_agrees_with_the_store_online_and_offline() {
+    let dir = TempDir::new("cli-usage");
+    let usage = || {
+        let args = args(&["files", "usage", "--data", dir.path().to_str().unwrap()]);
+        cli::run(&parse_env(&args, |_| None).unwrap()).unwrap()
+    };
+    let bytes = {
+        let mut store = Store::open(dir.path(), config(dir.path()).store()).unwrap();
+        let snapshot = Replica::new(Document::new("Board")).snapshot().unwrap();
+        let first = store.publish("Private title", &snapshot).unwrap().0;
+        let second = store.publish("Other title", &snapshot).unwrap().0;
+        first.bytes + second.bytes
+    };
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let report = usage();
+    assert!(report.contains("2 files") && report.contains(&format!("{bytes} bytes")), "{report}");
+    assert!(!report.contains("Private title") && !report.contains("Other title"));
+    server.stop();
+    assert_eq!(usage(), report);
+}
+
+#[test]
 fn adding_a_file_from_disk() {
     let dir = TempDir::new("cli-add");
     let design = dir.path().join("Landing page.figcraft");

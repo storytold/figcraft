@@ -36,7 +36,7 @@ impl Store {
                 return Err(format!("the files published from this file's address have reached their {} MiB: that change wasn't kept", cap >> 20));
             }
         }
-        let used_all: u64 = self.files.keys().map(|id| self.bytes(id)).sum();
+        let used_all = self.total_bytes();
         if used_all.saturating_add(n) > max_all {
             return Err("this server is full: that change wasn't kept".into());
         }
@@ -245,6 +245,7 @@ impl Store {
     /// again from what is on disk.
     pub(super) fn flush_all(&mut self) -> Vec<String> {
         let mut failed = std::mem::take(&mut self.cut_short);
+        let mut bytes = 0u64;
         for (id, e) in &mut self.files {
             if let Some(log) = e.log.as_mut() {
                 match flush_log(id, log) {
@@ -255,6 +256,11 @@ impl Store {
                     }
                 }
             }
+            bytes = bytes.saturating_add(e.bytes);
+        }
+        // This walk already visits every file. Count the bytes actually kept after each sync.
+        if self.cfg.hosting.open {
+            self.capacity.check_bytes(bytes, self.cfg.hosting.max_total_bytes);
         }
         failed
     }

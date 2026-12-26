@@ -249,6 +249,57 @@ fn damaged_files_are_skipped_and_reported() {
 }
 
 #[test]
+fn capacity_warns_once_per_crossing_and_again_after_space_is_freed() {
+    let dir = TempDir::new("capacity");
+    let mut settings = cfg(dir.path());
+    settings.max_files = 13;
+    let mut store = Store::open(dir.path(), settings).unwrap();
+    let (_, lines) = crate::test_log::capture(|| {
+        for _ in 0..11 {
+            publish(&mut store, "Small");
+        }
+        let (id, _, _) = publish(&mut store, "Near");
+        store.flush();
+        store.remove(&id).unwrap();
+        publish(&mut store, "Near again");
+        publish(&mut store, "Full");
+        store.flush();
+    });
+    let alerts: Vec<_> = lines.iter().filter(|l| l.contains("max_files") && l.contains("limit=13 ")).collect();
+    assert_eq!(alerts.len(), 3, "{alerts:?}");
+    assert!(alerts[0].contains("used=12 ") && alerts[1].contains("used=12 ") && alerts[2].contains("used=13 "), "{alerts:?}");
+}
+
+#[test]
+fn public_storage_warning_includes_log_growth_and_operator_files() {
+    let dir = TempDir::new("log-capacity");
+    let mut settings = cfg(dir.path());
+    let (id, used) = {
+        let mut store = Store::open(dir.path(), settings.clone()).unwrap();
+        let file = store.publish("Board", &snapshot(doc("Board"))).unwrap().0;
+        (file.id, file.bytes)
+    };
+    // Just below 90%. The next issued client id in the log will take it above.
+    let limit = used + used / 9 + 1;
+    settings.hosting.max_total_bytes = limit;
+    settings.hosting.open = true;
+    let (mut store, before) = crate::test_log::capture(|| Store::open(dir.path(), settings.clone()).unwrap());
+    let warning = |lines: &[String]| lines.iter().any(|l| l.contains("max_total_mb") && l.contains(&format!("limit={limit} ")));
+    assert!(!warning(&before));
+    let mut server = store.open(&id).unwrap();
+    let (_, after) = crate::test_log::capture(|| {
+        join(&mut server, Access::View);
+        store.changed(&id, &mut server);
+        assert!(store.flush().is_empty());
+    });
+    assert!(warning(&after), "{after:?}");
+    drop(store);
+    settings.hosting.open = false;
+    let (_, private) = crate::test_log::capture(|| Store::open(dir.path(), settings).unwrap());
+    assert!(!warning(&private));
+}
+
+#[test]
 fn caps_hold() {
     let dir = TempDir::new("caps");
     let c = StoreConfig { max_files: 1, max_links: 3, ..cfg(dir.path()) };
