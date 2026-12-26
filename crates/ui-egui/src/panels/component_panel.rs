@@ -41,6 +41,21 @@ pub fn instance_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[No
     };
     let Some(n) = doc.node(*id) else { return };
     match &n.kind {
+        NodeKind::Frame if figcraft_engine::library_relink::can_replace_missing(doc, n.id) => {
+            widgets::separator(ui);
+            let comps = local_components(app, ui, doc);
+            row(ui, 32.0, |ui| {
+                let w = ui.available_width();
+                let label = tr("Choose replacement component");
+                let resp = widgets::dropdown(ui, label, w, Some(Icon::Instance));
+                crate::a11y::combo(&resp, label, tr("Missing component"), crate::a11y::menu_open(&resp));
+                let groups = || swap_groups(app, doc, &comps);
+                if let Some(target) = component_menu(ui, &resp, w.max(200.0), groups, |_| false) {
+                    let (command, params) = swap_command(n.id, target);
+                    app.run(command, params);
+                }
+            });
+        }
         NodeKind::Instance { .. } => instance_ui(app, ui, doc, n),
         NodeKind::ComponentSet { description } => {
             properties_ui(app, ui, doc, n.id);
@@ -1161,16 +1176,8 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
             SwapTarget::Library(lib, key) => source == Some((lib, key)),
         };
         if let Some(target) = component_menu(ui, &resp, w.max(200.0), groups, current).filter(|c| !current(*c)) {
-            match target {
-                SwapTarget::Local(c) => {
-                    app.run("instance.swap", json!({"ids": [id], "component": c.0}));
-                }
-                SwapTarget::Library(lib, key) => {
-                    // The same override rules as a local pick.
-                    let params = with_library_component(tr("Swap instance"), lib, key, "instance.swap", json!({"ids": [id]}));
-                    app.run("command.batch", params);
-                }
-            }
+            let (command, params) = swap_command(id, target);
+            app.run(command, params);
         }
         if missing {
             if icons::button(ui, Icon::Component, 24.0, false, tr("Restore main component")).clicked() {
@@ -1416,6 +1423,16 @@ pub(crate) type CompGroups<'a, T> = Vec<(Option<&'a str>, Vec<(T, &'a str)>)>;
 enum SwapTarget<'a> {
     Local(NodeId),
     Library(&'a str, NodeId),
+}
+
+/// Importing a library main and choosing it are one undo step.
+fn swap_command(id: NodeId, target: SwapTarget<'_>) -> (&'static str, Value) {
+    match target {
+        SwapTarget::Local(c) => ("instance.swap", json!({"ids": [id], "component": c.0})),
+        SwapTarget::Library(lib, key) => {
+            ("command.batch", with_library_component(tr("Swap instance"), lib, key, "instance.swap", json!({"ids": [id]})))
+        }
+    }
 }
 
 /// Local components by page, then [`library_groups`].

@@ -2312,6 +2312,9 @@ most when it can't be reached).
   swapped on their own (an override of the instance they're in); a swapped nested instance keeps
   what its outer main overrode on matching layers as its own, so later edits of those in the main
   don't reach it.
+  An empty frame left by a missing component when opening a .fig file also accepts a replacement.
+  It keeps its placement, size and compatible text and boolean properties. Adding child layers
+  disables replacement to protect the new content.
 - `instance.swapAt {component, x, y, nested?}` swaps the instance at a page point: of the instances under
   it (innermost first), the first showing a variant of the same component set, else the innermost
   (never one inside the dropped component); with `nested: true`, the innermost one. Only text

@@ -370,3 +370,33 @@ fn relinking_a_button_whose_library_label_was_renamed_takes_the_library_name() {
         label.plugin_data.get(FIGMA_LIBRARY_LAYER)
     );
 }
+
+#[test]
+fn replacing_a_missing_component_keeps_placement_and_recovers_properties() {
+    let mut s = Session::new();
+    open(&mut s, &kit(), "Kit.json");
+    let button = layer(s.doc().unwrap(), "Button", |n| matches!(n.kind, NodeKind::Component { .. })).id;
+    let frame = NodeId(ex(&mut s, "frame.create", json!({"x": 180, "y": 45, "width": 130, "height": 55}))["id"].as_u64().unwrap());
+    let swap = json!({"ids":[frame],"component":button});
+    assert!(s.execute("instance.swap", &swap).is_err());
+    let n = s.doc_mut().unwrap().get_mut(frame).unwrap();
+    let bounds = (n.transform, n.width, n.height);
+    n.plugin_data.insert(figcraft_format::rest::MISSING_COMPONENT.into(), "true".into());
+    n.plugin_data.insert(FIGMA_MAIN_PROPS.into(), json!({"Label#5:6":"Continue", "Shown":false}).to_string());
+    ex(&mut s, "instance.swap", swap.clone());
+    let doc = s.doc().unwrap();
+    let restored = doc.get(frame).unwrap();
+    assert_eq!(main_of(restored), Some(button));
+    assert_eq!((restored.transform, restored.width, restored.height), bounds);
+    assert_eq!(shown_text(doc, frame), "Continue");
+    assert!(!doc.get(restored.children[0]).unwrap().visible);
+    assert!(!restored.plugin_data.contains_key(figcraft_format::rest::MISSING_COMPONENT));
+    healthy(&s);
+    ex(&mut s, "edit.undo", json!({}));
+    let original = s.doc().unwrap().get(frame).unwrap();
+    assert!(matches!(original.kind, NodeKind::Frame) && original.children.is_empty());
+    assert!(original.plugin_data.contains_key(FIGMA_MAIN_PROPS));
+    ex(&mut s, "text.create", json!({"parent":frame,"text":"Keep me","x":0,"y":0}));
+    assert!(s.execute("instance.swap", &swap).is_err());
+    assert_eq!(shown_text(s.doc().unwrap(), frame), "Keep me");
+}

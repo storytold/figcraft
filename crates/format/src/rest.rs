@@ -71,6 +71,8 @@ pub use variables::export as export_variables;
 
 /// Most layers imported from one file. The `.fig` import sets its own, from the file's size.
 pub const MAX_NODES: usize = 200_000;
+/// Marks an empty frame left by an unavailable component when opening a design archive.
+pub const MISSING_COMPONENT: &str = "fig.missingComponent";
 /// Deepest layer nesting followed.
 const MAX_DEPTH: usize = 256;
 /// The `.fig` mapping's private handoffs, read only by the `.fig` import ([`import_with_networks`]).
@@ -1481,12 +1483,14 @@ impl<'a> Ctx<'a> {
     /// ([`figcraft_doc::FIGMA_MAIN_PROPS`]), so `library.relink` can make it an instance again.
     /// Whether the response gave the main a key.
     fn keep_main_key(&mut self, frame: NodeId, main: Option<&str>, j: &Value) -> bool {
-        if self.fig_sources.is_some() && !self.keep_identity {
+        let archive = self.fig_sources.is_some() && !self.keep_identity;
+        let placeholder = archive && self.doc.node(frame).is_some_and(|n| n.children.is_empty());
+        if archive && !placeholder {
             return false;
         }
         let key = main.and_then(|m| library_key(&self.component_meta, m)).map(str::to_string);
         let pasted_main = main.filter(|m| self.keep_identity && !m.is_empty() && m.len() <= 41);
-        if key.is_none() && pasted_main.is_none() {
+        if !placeholder && key.is_none() && pasted_main.is_none() {
             return false;
         }
         // Text and boolean values only: an instance swap value names a layer by its id in this
@@ -1494,6 +1498,9 @@ impl<'a> Ctx<'a> {
         let props: serde_json::Map<String, Value> =
             self.instance_props(j).into_iter().filter(|(_, v)| matches!(v, Value::String(_) | Value::Bool(_))).collect();
         let Some(n) = self.doc.node_mut(frame) else { return false };
+        if placeholder {
+            n.plugin_data.insert(MISSING_COMPONENT.into(), "true".into());
+        }
         if let Some(m) = pasted_main {
             n.plugin_data.insert("fig.main".into(), m.into());
         }

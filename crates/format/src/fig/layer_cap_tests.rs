@@ -68,6 +68,23 @@ fn linked_to(doc: &Document, main_name: &str) -> usize {
 }
 
 #[test]
+fn only_empty_unresolved_instances_offer_a_replacement() {
+    let msg = o(vec![(
+        "nodeChanges",
+        Kv::Array(vec![
+            node(1, None, "DOCUMENT", "Document", vec![]),
+            node(2, Some(1), "CANVAS", "Screens", vec![]),
+            instance(3, 2, 20),
+            node(4, Some(2), "FRAME", "Blank", vec![]),
+        ]),
+    )]);
+    let (doc, _) = import_at(&msg, 100);
+    let marked = |name: &str| doc.nodes().find(|n| n.name.ends_with(name)).unwrap().plugin_data.contains_key(crate::rest::MISSING_COMPONENT);
+    assert!(marked("Instance"));
+    assert!(!marked("Blank"));
+}
+
+#[test]
 fn a_design_system_sized_canvas_gets_room() {
     // The file in #981 stopped at 244 248 layers: a 7.8 MB canvas at 32 bytes a layer.
     let reported = 244_248 * 32;
