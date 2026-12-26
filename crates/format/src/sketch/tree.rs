@@ -1030,7 +1030,8 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             // draws: `bordered` wraps it with its border copies (a shape group's here, a layer's
             // already in `layer`).
             // The copy ends an earlier mask's chain as the mask itself would.
-            let copy = match drawn_mask(&n) {
+            // A copy of an instance holds a copy of all in it: one inside another each time doubles that.
+            let copy = match drawn_mask(&n).filter(|_| afford_mask(cx, &n)) {
                 Some(Value::Object(m)) => Some(Value::Object(bordered(cx, m))),
                 _ => None,
             };
@@ -1131,6 +1132,21 @@ fn drawn_mask(n: &Value) -> Option<Value> {
     let name = m.get("name").and_then(Value::as_str).unwrap_or("Mask").to_string();
     m.insert("name".into(), json!(format!("{name} (drawn)")));
     Some(copy)
+}
+
+/// Charge the copy of the instance `n` drawn under what it masks against the file's work budget:
+/// whether it may be made. Other masks hold no layers.
+fn afford_mask(cx: &mut Cx, n: &Value) -> bool {
+    if n.get("type").and_then(Value::as_str) != Some("INSTANCE") {
+        return true;
+    }
+    let cost = super::symbols::weight(n, 0);
+    if cost > cx.work_left() {
+        cx.warn("instances used as masks past what the import handles only mask, without being drawn");
+        return false;
+    }
+    cx.work += cost;
+    true
 }
 
 /// A text layer whose string is a binary property list (Sketch 43–47).

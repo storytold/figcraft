@@ -462,3 +462,21 @@ fn an_instance_masks_the_layers_after_it() {
     assert_eq!(drawn.len(), 1, "and shows itself");
     assert!(!drawn[0].is_mask);
 }
+
+/// Masks inside masks: each one's drawn copy holds the copies in it, so thirty symbols would come to
+/// a billion layers. The work budget ends that.
+#[test]
+fn instances_that_mask_inside_one_another_stop_at_the_budget() {
+    let masking = |id: &str| {
+        let mut l = instance("Clip", id, 0.0, 0.0, 40.0, 40.0, &[]);
+        (l["hasClippingMask"], l["clippingMaskMode"]) = (json!(true), json!(0));
+        l
+    };
+    let dot = styled(rect("Dot", 0.0, 0.0, 10.0, 10.0), "fills", json!([solid_fill(1.0, 0.0, 0.0, 1.0)]));
+    let mut masters = vec![master("M0", "S0", "Shape", 40.0, 40.0, vec![dot])];
+    for i in 1..30 {
+        masters.push(master(&format!("M{i}"), &format!("S{i}"), "Shape", 40.0, 40.0, vec![masking(&format!("S{}", i - 1))]));
+    }
+    let (_, warnings) = open(vec![masking("S29")], masters);
+    assert!(warnings.iter().any(|w| w.contains("only mask")), "{warnings:?}");
+}
