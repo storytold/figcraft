@@ -227,6 +227,21 @@ fn system_text_advances_by_the_fonts_exact_widths() {
     assert!((width(&t) - 40.0 * own - 39.0 * kerned).abs() < 0.05 && (width(&t) - grid).abs() > 0.1, "{} against {grid} on the grid", width(&t));
 }
 
+/// So too in a variable font that keeps its advances' variations with its outlines.
+#[test]
+fn system_text_advances_by_exact_widths_varied_with_the_outlines() {
+    let family = "System Exact Variable";
+    load_font_bytes(crate::fontdb::fallback_tests::synthetic_variable_font(family, 500, 52));
+    let f = find_face(family, "Regular").unwrap();
+    let mut t = text("n", &f, 100.0);
+    t.system_text = true;
+    // A fifth of the way: 10.4 font units wider, which shaping rounds.
+    t.style.variations.insert("wght".into(), 500.0);
+    let g = &layout(&t, None, None).glyphs[0];
+    assert_eq!(g.face.advance_at(g.gid, &g.coords).round(), 510.0);
+    assert!((g.advance - 51.04).abs() < 1e-3, "{}", g.advance);
+}
+
 /// The system's lines end past the last letter's own spacing: right-aligned text stops that far
 /// from its edge and a box around it is that much wider.
 #[test]

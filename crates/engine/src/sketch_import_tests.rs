@@ -913,6 +913,7 @@ fn sketch_text_keeps_the_platform_tracking() {
 /// needs that much more room. No saved line breaks are needed for it.
 #[test]
 fn sketch_text_wraps_with_its_last_letter_spacing() {
+    figcraft_text::fontdb::scan_system_fonts();
     // A font this computer has: a stand-in for a missing one keeps saved lines however wide they are.
     let fonts = [
         ("Inter", "Inter-Regular"),

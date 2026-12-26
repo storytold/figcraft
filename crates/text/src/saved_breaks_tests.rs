@@ -415,3 +415,21 @@ fn a_saved_size_stops_applying_after_a_size_edit() {
     t.save_size(f64::NAN, 40.0);
     assert_eq!(t.saved_size_for(100.0), None, "an unusable size");
 }
+
+/// A saved line of tightly spaced text wider than its box by more than the slack is wrapped anew,
+/// its last letter's spacing not counted; the system's text, measured with it, fits.
+#[test]
+fn saved_lines_of_tight_text_are_measured_as_the_text_is() {
+    let family = "Saved Tight Test";
+    crate::load_font_bytes(crate::fontdb::fallback_tests::synthetic_font_with(family, 500, &[], &[]));
+    let mut t = TextData::new("aaa aaa");
+    (t.style.font_family, t.style.font_style, t.style.font_size) = (family.into(), "Regular".into(), 40.0);
+    (t.style.letter_spacing, t.auto_resize) = (figcraft_doc::LetterSpacing::Pixels(-4.0), TextAutoResize::Height);
+    // Three letters are 52 wide to the last one's end, 48 with its spacing; the slack ends at 49.4.
+    let w = 47.0;
+    for (system, held) in [(false, false), (true, true)] {
+        t.system_text = system;
+        t.save_breaks(vec![4], w);
+        assert_eq!(lines(&t, w) == ["aaa ", "aaa"], held, "system {system}: {:?}", lines(&t, w));
+    }
+}
