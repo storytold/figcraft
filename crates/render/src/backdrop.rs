@@ -37,6 +37,9 @@ pub struct EffectFrame<'a> {
     /// Leave the effects at full strength all over the layer, for a caller that cuts them by the
     /// shape together with what is drawn over them.
     pub uncut: bool,
+    /// What a background blur takes in, in layer pixels, if not all of `back`: the pixels at the
+    /// edges of it go on past them ([`seen`]).
+    pub seen: Option<Rect>,
 }
 
 /// One isolated surface of a render, and how it will be composited onto the surface below.
@@ -149,9 +152,67 @@ pub(crate) fn replace(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, clip: Opti
     });
 }
 
+/// What a background blur takes in on a page the system's own graphics draw
+/// ([`Document::system_drawing`]): what lies in the box of its layer's `shape`, drawn through `xf`.
+pub fn seen(shape: &Outline, xf: Affine) -> Rect {
+    use figcraft_geom::kurbo::Shape;
+    xf.transform_rect_bbox(shape.0.bounding_box())
+}
+
+/// The whole canvas of a render, in pixels of `pix`, a surface of it over what is `under` it.
+pub fn canvas(pix: &Pixmap, under: Option<&Under>) -> Rect {
+    let (mut pix, mut under, mut at) = (pix, under, (0.0, 0.0));
+    while let Some(u) = under {
+        (pix, under, at) = (u.pix, u.below, (at.0 - f64::from(u.at.0), at.1 - f64::from(u.at.1)));
+    }
+    Rect::from_origin_size(at, (f64::from(pix.width()), f64::from(pix.height())))
+}
+
+/// Give the pixels of `p` outside `r` (in its pixels) the colour of the nearest one inside.
+fn extend_from(p: &mut Pixmap, r: Rect) {
+    let (w, h) = (p.width() as usize, p.height() as usize);
+    // The first and last pixel with its middle inside.
+    let span = |a: f64, b: f64, n: usize| {
+        let (a, b) = ((a - 0.5).ceil().max(0.0), (b - 0.5).ceil().min(n as f64));
+        (b > a).then_some((a as usize, b as usize - 1))
+    };
+    let (Some((x0, x1)), Some((y0, y1))) = (span(r.x0, r.x1, w), span(r.y0, r.y1, h)) else { return };
+    let px = p.data_mut().as_chunks_mut::<4>().0;
+    for row in px.chunks_exact_mut(w).take(y1 + 1).skip(y0) {
+        if let (Some(a), Some(b)) = (row.get(x0).copied(), row.get(x1).copied()) {
+            row.iter_mut().take(x0).for_each(|v| *v = a);
+            row.iter_mut().skip(x1 + 1).for_each(|v| *v = b);
+        }
+    }
+    for y in 0..y0 {
+        px.copy_within(y0 * w..(y0 + 1) * w, y * w);
+    }
+    for y in y1 + 1..h {
+        px.copy_within(y1 * w..(y1 + 1) * w, y * w);
+    }
+}
+
 /// Whether a node has a visible background blur or glass.
 pub fn has_effects(n: &Node) -> bool {
     n.effects.iter().any(|e| (e.visible && matches!(e.kind, EffectKind::Glass(_))) || e.backdrop_radius() > 0.0)
+}
+
+/// Whether `n`'s backdrop effects only blur, in no blend mode of their own.
+pub fn only_blurs(n: &Node) -> bool {
+    use figcraft_color::BlendMode;
+    matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough)
+        && n.effects.iter().any(|e| e.backdrop_radius() > 0.0)
+        && !n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::Glass(_)))
+}
+
+/// Put the blurred `back` in the place of the pixels of `dst` at `at`, `opacity` of it, through the
+/// layer's `shape` (`xf`: local → the pixels of `back`).
+pub fn put_through(dst: &mut Pixmap, at: (i32, i32), back: &Pixmap, (shape, xf): (&Outline, Affine), opacity: f32) {
+    let Some(cover) = spread_alpha(std::slice::from_ref(shape), 0.0, xf, back.width(), back.height()) else { return };
+    let Some(size) = tiny_skia::IntSize::from_wh(cover.width(), cover.height()) else { return };
+    let part = |c: &[u8; 4]| (f32::from(c[3]) * opacity).round() as u8;
+    let Some(mask) = Mask::from_vec(cover.data().as_chunks::<4>().0.iter().map(part).collect(), size) else { return };
+    replace(dst, at, back, Some((&mask, (0, 0))));
 }
 
 /// Pixels around a layer its backdrop effects read at `scale`.
@@ -164,7 +225,7 @@ pub fn pad(n: &Node, scale: f64) -> u32 {
 /// from `back`: its backdrop around the layer, `pad` pixels more each way. `shape` maps through
 /// `xf` (local → layer pixels) at `scale` device pixels per unit. `None` when nothing shows.
 pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen } = frame;
     let pad_i = i32::try_from(pad).ok()?;
     let mut out: Option<Pixmap> = None;
     let mut cov: Option<Pixmap> = None;
@@ -172,6 +233,9 @@ pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
         let layer = match &e.kind {
             EffectKind::BackgroundBlur(blur) if blur.max_radius() > 0.0 => {
                 let mut b = back.clone();
+                if let Some(r) = seen {
+                    extend_from(&mut b, r + figcraft_geom::kurbo::Vec2::new(f64::from(pad), f64::from(pad)));
+                }
                 crate::blur::apply(&mut b, blur, (n.width, n.height), Affine::translate((f64::from(pad), f64::from(pad))) * xf, scale);
                 let mut l = Pixmap::new(w, h)?;
                 let copy = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
@@ -270,6 +334,7 @@ pub fn effects_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View
         let (ox, oy) = around.origin;
         keep_inside(&mut back, Rect::new((k.x0 - ox) * s, (k.y0 - oy) * s, (k.x1 - ox) * s, (k.y1 - oy) * s));
     }
+    let xf = view.transform() * doc.world_transform(id);
     effects(
         n,
         EffectFrame {
@@ -277,9 +342,10 @@ pub fn effects_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View
             back: &back,
             pad,
             size: (view.width, view.height),
-            xf: view.transform() * doc.world_transform(id),
+            xf,
             scale: view.scale,
             uncut: false,
+            seen: doc.system_drawing(id).then(|| seen(&shape, xf)),
         },
     )
 }

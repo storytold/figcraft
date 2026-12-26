@@ -1133,7 +1133,10 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     // With drop shadows too, the layer casts them from what it paints, not from the backdrop, and
     // the backdrop is read again once they lie under it (a shadow showing behind is seen through
     // it). Until then, the layer's content sees the backdrop read first under it (#255).
-    let casts = back_shape.is_some() && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::DropShadow(_)));
+    // The system's graphics put a blurred backdrop in the place of the sharp one before anything
+    // else is drawn, so it goes the same way.
+    let swaps = ctx.system_drawing && backdrop::only_blurs(n);
+    let casts = back_shape.is_some() && (swaps || n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::DropShadow(_))));
     // Kept apart, the first read is only what backdrop effects inside the content see: without
     // any, the backdrop (blur or glass, the costly part) is computed once, after the shadows.
     let nested = || ctx.doc.subtree(id).iter().skip(1).any(|c| ctx.doc.node(*c).is_some_and(backdrop::has_effects));
@@ -1182,9 +1185,12 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     if !casts {
         layer_effects(ctx, &mut layer, n, id, lxf);
     }
-    let mut unshadowed = if casts && ctx.system_drawing { read_backdrop(pix, back_cover.is_some()) } else { None };
+    let mut unshadowed = if casts && ctx.system_drawing { read_backdrop(pix, back_cover.is_some() || (back_first && swaps)) } else { None };
     if back_first && let Some(b) = unshadowed.take() {
-        ctx.composite(pix, (lx, ly), &cut_by(b, back_cover.as_ref()), op, n.blend);
+        match back_shape.as_ref().filter(|_| swaps) {
+            Some(shape) => backdrop::put_through(pix, (lx, ly), &b, (shape, lxf), op),
+            None => ctx.composite(pix, (lx, ly), &cut_by(b, back_cover.as_ref()), op, n.blend),
+        }
     }
     // Where the backdrop goes with the content instead, what shows behind the layer lies on it.
     let kept = unshadowed.as_mut().zip(back_shape.as_ref());
@@ -1447,7 +1453,9 @@ fn backdrop_layer(
     let pad = backdrop::pad(n, ctx.scale);
     let p = i32::try_from(pad).unwrap_or(0);
     let back = backdrop::backdrop(pix, ctx.under, lx.saturating_sub(p), ly.saturating_sub(p), lw + pad * 2, lh + pad * 2)?;
-    backdrop::effects(n, backdrop::EffectFrame { shape: sh, back: &back, pad, size: (lw, lh), xf: lxf, scale: ctx.scale, uncut })
+    let canvas = || backdrop::canvas(pix, ctx.under) - figcraft_geom::kurbo::Vec2::new(f64::from(lx), f64::from(ly));
+    let seen = ctx.system_drawing.then(|| backdrop::seen(sh, lxf).intersect(canvas()));
+    backdrop::effects(n, backdrop::EffectFrame { shape: sh, back: &back, pad, size: (lw, lh), xf: lxf, scale: ctx.scale, uncut, seen })
 }
 
 /// Node `n`'s layer blur, noise, texture and shader on its `layer`, in list order.

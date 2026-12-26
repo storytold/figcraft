@@ -354,10 +354,10 @@ fn hostile_backdrop_values_do_not_crash() {
 
 /// A pane inside a plus lighter group reads what the group makes of what is under it. On a page
 /// drawn as the system draws, that adds the alphas up: half of a half on a half is 75%, not 62.5%.
-/// The pane puts that over the group's half (87.5%), and half of it adds to the half below.
+/// The pane puts that in the place of the group's half, and half of it adds to the half below.
 #[test]
 fn background_blur_in_a_plus_lighter_group_reads_the_groups_own_sum() {
-    for (system, want) in [(false, 180), (true, 239)] {
+    for (system, want) in [(false, 180), (true, 224)] {
         let mut d = Document::new("pane");
         let p = d.first_page().unwrap();
         if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(p).unwrap().kind {
