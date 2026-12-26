@@ -1190,11 +1190,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         ctx.composite(pix, (lx, ly), &b, op, n.blend);
     }
     // Where the backdrop goes with the content instead, what shows behind the layer lies on it.
-    let shows_behind = n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.show_behind));
-    let mut kept = unshadowed.as_mut().filter(|_| shows_behind).and_then(|back| {
-        let cover = shadow::spread_alpha(std::slice::from_ref(back_shape.as_ref()?), 0.0, lxf, lw, lh)?;
-        Some(Kept { back, cover, uncut: back_cover.is_some(), at: (lx, ly) })
-    });
+    let kept = unshadowed.as_mut().zip(back_shape.as_ref());
+    let mut kept = kept.and_then(|(back, shape)| Kept::new(n, back, shape, back_cover.is_some(), lxf, (lx, ly)));
     // Drop shadows go under the layer, in effect-list order. A layer in a blend mode of its own
     // (Normal included) is a group: its shadows blend by their own modes among themselves, then
     // lie under it as one (two linear-burn shadows darken where they overlap, not the backdrop
@@ -1212,9 +1209,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             .filter_map(|e| match &e.kind {
                 EffectKind::DropShadow(s) => {
                     let (mut sh, at) = shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), op)?;
-                    if let Some(kept) = kept.as_mut().filter(|_| s.show_behind) {
-                        kept.take(ctx, &mut sh, at, s.blend);
-                    }
+                    kept.iter_mut().for_each(|k| k.take(ctx, &mut sh, at, s));
                     Some(((sh, at), s.blend))
                 }
                 _ => None,
@@ -1262,9 +1257,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             if let EffectKind::DropShadow(s) = &e.kind
                 && let Some(mut sh) = shadow::drop_shadow(&caster, s)
             {
-                if let Some(kept) = kept.as_mut().filter(|_| s.show_behind) {
-                    kept.take(ctx, &mut sh, (lx, ly), s.blend);
-                }
+                kept.iter_mut().for_each(|k| k.take(ctx, &mut sh, (lx, ly), s));
                 match group.as_mut() {
                     Some(g) => ctx.composite(g, (0, 0), &sh, 1.0, s.blend),
                     None => ctx.composite(pix, (lx, ly), &sh, op, s.blend),
@@ -1316,17 +1309,29 @@ struct Kept<'a> {
     at: (i32, i32),
 }
 
-impl Kept<'_> {
-    /// Draw what of `shadow` (`at` a place on the canvas) lies behind the layer onto the backdrop,
-    /// which would hide it, and leave the rest of it for the canvas.
-    fn take(&mut self, ctx: &Ctx, shadow: &mut Pixmap, at: (i32, i32), blend: BlendMode) {
+impl<'a> Kept<'a> {
+    /// The backdrop `back` of `n`, whose `shape` is placed by `lxf`; `None` where no shadow shows behind `n`.
+    fn new(n: &Node, back: &'a mut Pixmap, shape: &shadow::Outline, uncut: bool, lxf: Affine, at: (i32, i32)) -> Option<Self> {
+        if !n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.show_behind)) {
+            return None;
+        }
+        let cover = shadow::spread_alpha(std::slice::from_ref(shape), 0.0, lxf, back.width(), back.height())?;
+        Some(Kept { back, cover, uncut, at })
+    }
+
+    /// Draw what of `shadow` (`s`, `at` a place on the canvas) shows behind the layer onto the
+    /// backdrop, which would hide it, and leave the rest of it for the canvas.
+    fn take(&mut self, ctx: &Ctx, shadow: &mut Pixmap, at: (i32, i32), s: &figcraft_doc::Shadow) {
+        if !s.show_behind {
+            return;
+        }
         let (x, y) = (at.0 - self.at.0, at.1 - self.at.1);
         let Some(mut behind) = Pixmap::new(self.cover.width(), self.cover.height()) else { return };
         crate::paint::composite(&mut behind, (x, y), shadow, 1.0, BlendMode::Normal);
         if !self.uncut {
             crate::fx::mask_by(&mut behind, &self.cover, false);
         }
-        ctx.composite(self.back, (0, 0), &behind, 1.0, blend);
+        ctx.composite(self.back, (0, 0), &behind, 1.0, s.blend);
         let cut = tiny_skia::PixmapPaint { blend_mode: tiny_skia::BlendMode::DestinationOut, ..Default::default() };
         shadow.draw_pixmap(-x, -y, self.cover.as_ref(), &cut, Transform::identity(), None);
     }
