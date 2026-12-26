@@ -208,9 +208,10 @@ pub(crate) fn keep_within(p: &mut Pixmap, area: figcraft_geom::Rect) {
     }
 }
 
-/// How the system's own graphics blur a shadow: its radius in pixels, and the width of the box they
+/// How soft a shadow is in what an app that draws with the system's graphics exports (softer than
+/// Core Graphics' own shadows are): its radius in pixels, and the width of the box they
 /// average it over three times each way, a pixel at either end counting in part. Measured on the
-/// edges of black shadows; between two radii, and past the last, the width goes on in a line.
+/// edges of black shadows in such exports; between two radii, and past the last, the width goes on in a line.
 const SHADOW_BOXES: [(f64, f64); 17] = [
     (0.0, 1.3),
     (1.0, 1.4),

@@ -45,8 +45,8 @@ fn step(width: f64) -> [f64; 6] {
     std::array::from_fn(|i| line[197 + i])
 }
 
-/// The system averages a shadow three times each way over one box. The radii, and the width of the
-/// box measured on black shadows Core Graphics draws at each.
+/// A shadow is averaged three times each way over one box. The radii, and the width of the box
+/// measured on black shadows in the source app's exports at each.
 #[test]
 fn shadows_are_as_soft_as_the_systems() {
     for (radius, width) in [(1.0, 1.4), (2.0, 1.6), (4.0, 3.05), (10.0, 9.87), (30.0, 26.62)] {
