@@ -17,6 +17,12 @@ use crate::theme::{Tokens, regular, semibold};
 mod batch_rename;
 mod color_profile;
 mod export;
+#[cfg(not(target_arch = "wasm32"))]
+mod watchface_export;
+#[cfg(not(target_arch = "wasm32"))]
+mod watchface_setup;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use watchface_export::{WatchfaceExportState, poll as poll_watchface};
 mod find;
 mod menu_input;
 
@@ -219,6 +225,10 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
         return;
     }
     let u = &mut app.ui;
+    #[cfg(not(target_arch = "wasm32"))]
+    if !u.confirm_close && !matches!(u.close_tab, Some(crate::windows::TabClose::Ask(_))) && std::mem::take(&mut u.watchface_open) {
+        return;
+    }
     if u.menu_input.take().is_some()
         || u.color_profile.take().is_some()
         || u.find.take().is_some()
@@ -241,6 +251,10 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
 
 /// Whether one of the dialogs Escape closes ([`keys`]) is open.
 pub(crate) fn open(u: &crate::UiState) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if u.watchface_open {
+        return true;
+    }
     u.color_profile.is_some()
         || u.menu_input.is_some()
         || u.find.is_some()
@@ -316,6 +330,8 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     if app.ui.export_preview {
         export_dialog(app, ctx);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    watchface_export::show(app, ctx);
     color_profile_dialog(app, ctx);
     crate::plugins_ui::show(app, ctx);
     crate::live::join_dialog(app, ctx);
