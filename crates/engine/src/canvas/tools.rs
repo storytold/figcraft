@@ -706,6 +706,8 @@ pub struct ToolState {
     /// removes; Alt merges).
     pub shape_builder: Option<std::sync::Arc<crate::shapebuilder::Arrangement>>,
     pub builder_remove: bool,
+    /// Last diameter chosen for the vector eraser, independent of the board eraser.
+    pub(crate) vector_eraser_size: Option<f64>,
     /// Dev Mode: the canvas inspects. Hovering shows distances from the selection without Alt, and
     /// presses select, pan and comment but never edit the design (no moving, resizing, drawing,
     /// or editing text or vectors).
@@ -774,6 +776,11 @@ impl Default for Ink {
 }
 
 impl ToolState {
+    /// Diameter of the vector eraser in screen pixels.
+    pub fn vector_eraser_size(&self) -> f64 {
+        self.vector_eraser_size.unwrap_or(16.0)
+    }
+
     /// The ink `tool` draws with now; `None` for a tool that draws no ink.
     pub fn ink(&self, tool: ToolId) -> Option<Ink> {
         let b = &self.board;

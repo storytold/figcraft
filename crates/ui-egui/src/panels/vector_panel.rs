@@ -93,6 +93,26 @@ fn width_point(app: &mut FigApp, ui: &mut Ui, doc: &Document, ve: &VectorEdit) {
 /// Draw the selected points' position, dimensions, corner radius, mirroring and per-point
 /// stroke cap/join controls; the width tool delegates to its own panel.
 pub fn points(app: &mut FigApp, ui: &mut Ui, doc: &Document, ve: &VectorEdit) {
+    if ve.tool == vectoredit::VTool::Eraser {
+        widgets::section_header(ui, tr("Eraser size"), &[], false);
+        row(ui, 32.0, |ui| {
+            let size = app.session.tool.vector_eraser_size();
+            let edit = widgets::number_field(
+                ui,
+                Id::unique("vector_eraser_size"),
+                Lead::Named(tr("Eraser size")),
+                Some(size),
+                "px",
+                ui.available_width(),
+                1.0,
+            );
+            if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, _)) = edit {
+                let (min, max) = vectoredit::ERASER_SIZE.into_inner();
+                app.run("vector.edit.tool", json!({"tool": "eraser", "size": v.clamp(min, max)}));
+            }
+        });
+        return;
+    }
     if ve.tool == vectoredit::VTool::Width {
         width_point(app, ui, doc, ve);
         return;
