@@ -191,8 +191,10 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
         cx.warn("scaled symbol instances were imported at their size, unscaled");
     }
     let overrides = overrides(l);
-    // An override of a fill of the instance itself is one of its master's.
-    fill_colors(&mut m, |prop| overrides.get(&format!("_{prop}")));
+    // An override of a fill of the instance itself is one of its master's: handed on by the instance
+    // around it, or its own by its id.
+    let id = str_field(l, "do_objectID").unwrap_or("");
+    fill_colors(&mut m, |prop| overrides.get(&format!("_{prop}")).or_else(|| overrides.get(&format!("{id}_{prop}"))));
     let mut node = base(l, "INSTANCE", parent, world, w, h, root);
     node.insert("componentId".into(), json!(str_field(&m, "do_objectID").unwrap_or(sid)));
     frame_look(cx, &m, w, h, &mut node);
