@@ -556,6 +556,9 @@ impl Session {
                 let doc = self.doc()?.clone();
                 if handle == crate::shape_handles::ShapeHandle::FontSize {
                     self.preview(|doc, _| crate::shape_handles::scale_text(doc, id, start, ev.p(), ev.zoom))?;
+                    if let Some(text) = self.doc()?.node(id).and_then(|n| n.kind.text()) {
+                        self.remember_text_size(text.style.font_size);
+                    }
                 } else if let Some(props) = crate::shape_handles::drag(&doc, id, handle, ev.p(), ev.alt) {
                     self.preview_props(id, &props)?;
                 }

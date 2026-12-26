@@ -1691,6 +1691,9 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   `page.add` gives the new page the current page's colour, wherever it runs. Text made with `text.create` or `node.create` is black whatever the page here; in the
   app (the control channel, `--attach`) it is white on a dark page unless `props` name a `fill`,
   as the Text tool (`pointer` with `tool.text`) makes it everywhere.
+- The Text tool remembers the last font size chosen in this session for new point text and text
+  boxes. A size change keeps the other properties set by `edit.setDefaultProperties`. Creating
+  text directly with `text.create` or `node.create` still uses the command's own defaults.
 - `transform.rotationOrigin {on?}` (`Alt+R`): show or hide the selection's rotation origin handle
   (toggles without `on`); `transform.setRotationOrigin {x, y}` moves the origin (page coordinates),
   `{reset: true}` puts it back at the centre. Both return `{editing, moved, x, y}`. The corner

@@ -16,6 +16,46 @@ fn finite(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// Read the size a formatting command actually applied, including clamping and range edits.
+/// Creating a layer, selecting existing text and hovering a preview never choose a new size.
+pub(crate) fn chosen_size(s: &Session, cmd: &str, p: &Value) -> Option<f64> {
+    let (cmd, p) = match &s.last_command {
+        Some((last, params)) if cmd == "edit.repeat" => (last.as_str(), params),
+        _ => (cmd, p),
+    };
+    let start = match cmd {
+        "node.set" if get(p, "props").unwrap_or(p).get("fontSize").is_some() => 0,
+        "text.style" if get(p, "fontSize").is_some() => num(p, "start").unwrap_or(0.0) as usize,
+        "text.sizeUp" | "text.sizeDown" => {
+            if let Some((id, a, b)) = textedit::selected_range(s) {
+                let t = s.doc().ok()?.node(id)?.kind.text()?;
+                return Some(t.style_at(if a == b { 0 } else { a }).font_size);
+            }
+            0
+        }
+        _ => return None,
+    };
+    let doc = s.doc().ok()?;
+    let t = targets(s, p).into_iter().find_map(|id| doc.node(id)?.kind.text())?;
+    if cmd == "text.style" && !t.characters.is_empty() {
+        let end = num(p, "end").map_or(usize::MAX, |v| v as usize);
+        if start >= end.min(t.char_count()) {
+            return None;
+        }
+    }
+    Some(t.style_at(start).font_size)
+}
+
+impl Session {
+    pub(crate) fn remember_text_size(&mut self, size: f64) {
+        if let Some(it) = self.ds_mut().ok().and_then(|ds| ds.interaction.as_mut()) {
+            it.text_size = Some(size);
+        } else {
+            self.default_props.set_text_size(size);
+        }
+    }
+}
+
 /// Apply a style change to the edited range, or to whole text layers in the selection.
 fn style(s: &mut Session, p: &Value, f: impl Fn(&mut TextStyle)) -> Result<Value> {
     style_range(s, p, textedit::selected_range(s), f)

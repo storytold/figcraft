@@ -250,6 +250,13 @@ impl Session {
         self.exec_depth -= 1;
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
         board::settle_sticker_recents(self, recents, result.is_ok());
+        // Each batch step has its own resolved targets. A failed group restores the defaults.
+        if result.is_ok()
+            && (self.at_outermost() || self.group_depth > 0)
+            && let Some(size) = cmd::text::chosen_size(self, id, params)
+        {
+            self.remember_text_size(size);
+        }
         if self.at_outermost() {
             self.plugins.prune_panels(&self.docs);
             // A callback whose widget is gone (it deleted it) reports its panel closed. Inside a

@@ -34,6 +34,8 @@ struct GroupCheckpoint {
     ui_requests: usize,
     document_selection_revision: u64,
     last_command: Option<(String, Value)>,
+    /// Font size edits can change the Text tool defaults, including style and variable links.
+    text_defaults: Option<Value>,
     /// Widget timers pending at the start: a failed group brings back the ones it fired or
     /// cancelled and drops the ones it asked for (an undo of the user's never does).
     widget_timers: Vec<crate::widgets::PendingTimer>,
@@ -101,6 +103,7 @@ impl Session {
                 moved_by: None,
                 settles: false,
                 edits_text: None,
+                text_size: None,
                 control_click: None,
             });
         }
@@ -360,6 +363,9 @@ impl Session {
         let (uid, page) = (ds.uid, made_on.unwrap_or(ds.page));
         ds.revision += 1;
         if !Arc::ptr_eq(&it.doc, &ds.doc) && *it.doc != *ds.doc {
+            if let Some(size) = it.text_size {
+                self.default_props.set_text_size(size);
+            }
             self.record(uid, Some(&it.label), it.doc, it.selection, page);
         } else {
             ds.doc = it.doc;
@@ -774,6 +780,7 @@ impl Session {
             ui_requests: self.ui_requests.len(),
             document_selection_revision: self.document_selection_revision,
             last_command: self.last_command.clone(),
+            text_defaults: self.default_props.text.clone(),
             widget_timers: self.plugins.timers.clone(),
             read_only_files: self.plugins.panels.iter().map(|p| (p.serial, p.read_only_files.clone())).collect(),
             closed_tabs: self.closed_tabs.clone(),
@@ -826,6 +833,7 @@ impl Session {
         // UI requests are deferred group effects, just like collaboration events.
         self.ui_requests.truncate(before.ui_requests);
         self.document_selection_revision = before.document_selection_revision;
+        self.default_props.text = before.text_defaults;
         self.closed_tabs = before.closed_tabs;
         self.return_point = before.return_point;
         self.tab_groups = before.tab_groups;
