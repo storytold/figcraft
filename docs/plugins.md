@@ -739,8 +739,10 @@ canvas) or `sidebar` (docked in the left sidebar's Plugins tab). Controls are th
 base64, at most 256 KB and 4,096 pixels on a side; `label` is what screen readers say, and what
 shows if the picture can't be; no `name` needed), in order, each `name` unique. A field shows its `value`; a
 field without one keeps what the user entered before the panel was updated, so a plugin can update
-a note without resetting the other fields. Buttons next to each other share a row; the first button
-is the primary one. FigCraft checks the whole spec (sizes, kinds, options, bounds) and drops values
+a note without resetting the other fields. Consecutive buttons share a row, with the first button
+in the panel shown as primary. In the sidebar, buttons wrap to the next line as needed. If no
+control needs a separate caption, previews and notes can use the whole inner width of the panel.
+FigCraft checks the whole spec (sizes, kinds, options, bounds) and drops values
 that don't fit their field.
 
 With API 10 an image that has a `name` is pressed like a button: a click on it (on its label when
