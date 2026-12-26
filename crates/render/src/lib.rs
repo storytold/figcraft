@@ -488,7 +488,7 @@ pub fn export_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
 }
 
 /// `b` grown to whole page pixels. A side that only the noise of arithmetic keeps off one is on it:
-/// files hold places worked out in single precision, a hundred-thousandth off far from the origin.
+/// files hold places rounded to a few decimals, or worked out in single precision.
 fn whole_pixels(b: Rect) -> Rect {
     const HAIR: f64 = 0.01;
     let side = |from: f64, to: f64| match ((from + HAIR).floor(), (to - HAIR).ceil()) {

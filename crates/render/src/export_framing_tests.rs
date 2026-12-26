@@ -130,7 +130,7 @@ fn an_unpainted_frame_that_clips_adds_what_shows_in_it() {
 }
 
 /// A layer exports every pixel it is in, however little of one; a side that arithmetic left a
-/// billionth (or a file's single precision a hundred-thousandth) off a pixel's is on it.
+/// billionth (or a file's rounding less than a hundredth) off a pixel's is on it.
 #[test]
 fn a_hair_of_a_layer_exports_the_pixels_it_is_in() {
     let (mut d, p) = page();
@@ -139,8 +139,9 @@ fn a_hair_of_a_layer_exports_the_pixels_it_is_in() {
         (10.9995, 0.0004, (10.0, 11.0)),
         (0.9995, 0.001, (0.0, 2.0)),
         (3.0005, 19.9995, (3.0, 23.0)),
-        (10.0, 1.0005, (10.0, 12.0)),
-        (9.9995, 1.0005, (9.0, 11.0)),
+        (10.0, 1.02, (10.0, 12.0)),
+        (9.98, 1.02, (9.0, 11.0)),
+        (10.0, 1.005, (10.0, 11.0)),
         (10.0 - 1e-9, 1.0 + 2e-9, (10.0, 11.0)),
         (8000.0 + 1e-5, 466.0, (8000.0, 8466.0)),
         (8000.0 - 1e-5, 466.0, (8000.0, 8466.0)),
