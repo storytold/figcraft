@@ -1,7 +1,7 @@
 //! Drop shadows cast from the layer's outline, filled solid ([`Shadow::from_outline`]), beside others.
 
 use base64::Engine;
-use figcraft_color::{Color, Paint};
+use figcraft_color::{BlendMode, Color, Paint};
 use figcraft_doc::{Document, Effect, EffectKind, NodeKind, Shadow};
 
 use crate::{SvgOptions, export_svg};
@@ -136,5 +136,58 @@ fn a_blended_shadow_hidden_by_a_blurred_layer_keeps_its_blend_mode() {
         assert!(pix.pixel(w / 2, h / 2).unwrap().alpha() > 250, "the layer");
         // Black would be the shadow; the blurred layer is white, and fades out.
         assert!(pix.pixels().iter().all(|p| p.red() == p.alpha()) && pix.pixels().iter().any(|p| (1..200).contains(&p.alpha())));
+    }
+}
+
+/// A white square with these shadows (fill, blend mode, showing behind, cast from the outline),
+/// each cast right of it, blurred or not, as SVG.
+fn stacked(layer: BlendMode, blurred: bool, shadows: &[(&str, BlendMode, bool, bool)]) -> String {
+    let mut d = Document::new("stacked");
+    let p = d.first_page().unwrap();
+    let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 40.0, 40.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    (n.blend, n.opacity, n.fills) = (layer, 0.5, vec![Paint::solid(Color::WHITE)]);
+    for &(color, blend, show_behind, from_outline) in shadows {
+        let color = Color::from_hex(color).unwrap();
+        let s = Shadow { color, offset: (60.0, 0.0), radius: 0.0, spread: 0.0, blend, show_behind, from_outline, ..Shadow::default() };
+        n.effects.push(Effect { kind: EffectKind::DropShadow(s), visible: true });
+    }
+    if blurred {
+        n.effects.push(Effect { kind: EffectKind::LayerBlur(figcraft_doc::Blur { radius: 6.0, ..Default::default() }), visible: true });
+    }
+    let bounds = Some(figcraft_geom::Rect::new(-60.0, -60.0, 160.0, 100.0));
+    export_svg(&d, &[r], &SvgOptions { bounds, ..SvgOptions::default() }).unwrap()
+}
+
+/// Shadows lie over one another in the order of the effects: those of a blurred layer are all
+/// drawn in its filter, or none is.
+#[test]
+fn a_blurred_layers_shadows_keep_their_order() {
+    let (normal, multiply) = (BlendMode::Normal, BlendMode::Multiply);
+    for second in [("#0000ff", multiply, false, true), ("#0000ff", normal, true, true)] {
+        let svg = stacked(BlendMode::PassThrough, true, &[("#ff0000", normal, false, true), second]);
+        let (red, blue) = (svg.rfind("#FF0000"), svg.rfind("#0000FF"));
+        assert!(red.is_some() && red < blue, "{svg}");
+        assert_eq!(from_pixels(&svg), 0, "{svg}");
+    }
+    // One cast from the pixels is in the filter, and so are the others then.
+    for second in [("#0000ff", normal, false, true), ("#0000ff", normal, true, true)] {
+        assert_eq!(from_pixels(&stacked(BlendMode::PassThrough, true, &[("#ff0000", normal, false, false), second])), 2);
+    }
+}
+
+/// Under a layer that is a group (a blend mode of its own, Normal included) blended shadows blend
+/// among themselves, not with what is under the layer; a pass-through layer's do.
+#[test]
+fn blended_shadows_are_a_group_under_a_layer_that_is_one() {
+    for blurred in [false, true] {
+        for (layer, grouped) in [(BlendMode::Normal, true), (BlendMode::PassThrough, false)] {
+            let svg = stacked(layer, blurred, &[("#ff0000", BlendMode::Multiply, false, true), ("#0000ff", BlendMode::Multiply, false, true)]);
+            let group = svg.find(r#"<g opacity="0.5" style="isolation:isolate">"#);
+            assert_eq!(group.is_some(), grouped, "{layer:?}, blurred {blurred}: {svg}");
+            assert_eq!(svg.matches("mix-blend-mode:multiply").count(), 2);
+            // The group carries the layer's opacity, or each shadow does.
+            assert_eq!(svg.matches(r#"<g opacity="1" style="mix-blend-mode:multiply""#).count(), if grouped { 2 } else { 0 }, "{svg}");
+        }
     }
 }
