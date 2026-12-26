@@ -225,7 +225,7 @@ impl Exporter<'_> {
         let mut out: Vec<Level> = Vec::new();
         for (j, scope) in self.scopes.iter().enumerate() {
             let (opacity, blend, clip) = scope.onto(doc, around)?;
-            out.push(Level { pix: below, opacity, blend, clip });
+            out.push(Level { pix: below, opacity, blend, system_drawing: doc.system_drawing(first), clip });
             let Some(next) = self.scopes.get(j + 1) else { break };
             let start = next.start()?;
             let layers = scope.layers();
@@ -343,6 +343,7 @@ pub(crate) struct Level {
     pix: Pixmap,
     opacity: f32,
     blend: BlendMode,
+    system_drawing: bool,
     clip: Option<tiny_skia::Mask>,
 }
 
@@ -351,7 +352,8 @@ fn within<R>(levels: &[Level], below: Option<&backdrop::Under<'_>>, f: &dyn Fn(O
     match levels.split_first() {
         None => f(below),
         Some((l, rest)) => {
-            let u = backdrop::Under { pix: &l.pix, at: (0, 0), opacity: l.opacity, blend: l.blend, clip: l.clip.as_ref(), replaces: false, below };
+            let (opacity, blend, clip) = (l.opacity, l.blend, l.clip.as_ref());
+            let u = backdrop::Under { opacity, blend, system_drawing: l.system_drawing, clip, ..backdrop::Under::new(&l.pix, (0, 0), below) };
             within(rest, Some(&u), f)
         }
     }
@@ -378,14 +380,15 @@ fn draw_roots(scene: &Document, roots: &[NodeId], view: &View, under: Option<&ba
         casting: false,
         masking: false,
         dark_sections: false,
-        system_drawing: roots.first().is_some_and(|r| scene.system_drawing(*r)),
+        system_drawing: false,
+        system_edges: false,
         bounds: &bounds,
     };
     // Counting depth from the page, as the export's own walk does.
     figcraft_render::at_layer_depth(0, || {
         for r in roots {
             let parent = scene.node(*r).and_then(|n| n.parent).map_or(figcraft_geom::Affine::IDENTITY, |p| scene.world_transform(p));
-            figcraft_render::draw::draw_node(&ctx, &mut pix, *r, view.transform() * parent, figcraft_render::layer_depth());
+            figcraft_render::draw::draw_node(&ctx.on_page_of(*r), &mut pix, *r, view.transform() * parent, figcraft_render::layer_depth());
         }
     });
     Some(pix)
