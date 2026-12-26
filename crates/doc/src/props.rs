@@ -1516,6 +1516,12 @@ pub struct LayoutGrid {
     pub gutter: f64,
     pub offset: f64,
     pub align: GridAlign,
+    /// Optional bounds on the total width of Stretch columns or height of Stretch rows.
+    /// Zero leaves that side unconstrained.
+    #[serde(alias = "minSpan", skip_serializing_if = "crate::node::is_default")]
+    pub min_span: f64,
+    #[serde(alias = "maxSpan", skip_serializing_if = "crate::node::is_default")]
+    pub max_span: f64,
     pub color: Color,
     pub visible: bool,
 }
@@ -1529,6 +1535,8 @@ impl Default for LayoutGrid {
             gutter: 20.0,
             offset: 0.0,
             align: GridAlign::Stretch,
+            min_span: 0.0,
+            max_span: 0.0,
             color: Color::new(1.0, 0.0, 0.0, 0.1),
             visible: true,
         }
@@ -1536,6 +1544,10 @@ impl Default for LayoutGrid {
 }
 
 impl LayoutGrid {
+    pub fn has_span_limits(&self) -> bool {
+        self.min_span > 0.0 || self.max_span > 0.0
+    }
+
     pub fn columns() -> Self {
         Self { kind: GridKind::Columns, count: 5, gutter: 20.0, size: 0.0, ..Self::default() }
     }

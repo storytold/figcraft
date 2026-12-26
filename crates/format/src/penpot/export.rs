@@ -1108,7 +1108,10 @@ impl<'a> Exporter<'a> {
         }
     }
 
-    fn grids(&self, node: &Node) -> Value {
+    fn grids(&mut self, node: &Node) -> Value {
+        if node.grids.iter().any(figcraft_doc::LayoutGrid::has_span_limits) {
+            self.warn("Layout grid span limits have no Penpot equivalent and were left out");
+        }
         let grids: Vec<Value> = node
             .grids
             .iter()

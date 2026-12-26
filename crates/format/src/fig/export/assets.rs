@@ -231,6 +231,9 @@ impl<'d> Exporter<'d> {
                     f.extend([("fillPaints", arr(Vec::new())), ("effects", arr(list))]);
                 }
                 StyleKind::Grid { grids } => {
+                    if grids.iter().any(figcraft_doc::LayoutGrid::has_span_limits) {
+                        self.warn("layout grid span limits were left out");
+                    }
                     let list = grids.iter().enumerate().map(|(i, g)| layout_grid(g, i, &none)).collect();
                     f.extend([("fillPaints", arr(Vec::new())), ("layoutGrids", arr(list))]);
                 }

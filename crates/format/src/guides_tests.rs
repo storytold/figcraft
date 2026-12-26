@@ -43,3 +43,18 @@ fn a_file_with_a_page_guides_list_written_twice_opens() {
     let (back, _) = from_json(&broken).unwrap();
     assert_eq!(back.node(page).unwrap().guides(), &[guide(true, 5.0), guide(false, 7.0)]);
 }
+
+#[test]
+fn responsive_grid_limits_survive_native_save_and_warn_on_lossy_exports() {
+    let mut doc = Document::new("Grid");
+    let page = doc.first_page().unwrap();
+    let frame = doc.create(page, NodeKind::Frame, "Grid", 0.0, 0.0, 800.0, 400.0).unwrap();
+    let grid = figcraft_doc::LayoutGrid { min_span: 300.0, max_span: 600.0, ..figcraft_doc::LayoutGrid::columns() };
+    doc.node_mut(frame).unwrap().grids.push(grid.clone());
+    let (back, issues) = load_bytes(&save_bytes(&doc, None).unwrap()).unwrap();
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(back.node(frame).unwrap().grids, [grid]);
+    for warnings in [fig::export(&back, None).unwrap().1, penpot::export(&back).unwrap().1] {
+        assert!(warnings.iter().any(|w| w.contains("grid span limits")), "{warnings:?}");
+    }
+}

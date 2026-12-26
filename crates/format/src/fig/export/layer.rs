@@ -292,6 +292,9 @@ impl<'d> Exporter<'d> {
             if let Some(l) = &n.layout {
                 self.auto_layout(n, l, f);
             }
+            if n.grids.iter().any(figcraft_doc::LayoutGrid::has_span_limits) {
+                self.warn("layout grid span limits were left out");
+            }
             if !n.grids.is_empty() {
                 f.push(("layoutGrids", arr(n.grids.iter().enumerate().map(|(i, g)| layout_grid(g, i, &bound)).collect())));
             }
