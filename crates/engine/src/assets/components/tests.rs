@@ -56,6 +56,29 @@ pub(crate) fn card(s: &mut Session) -> (NodeId, NodeId, NodeId, NodeId) {
 }
 
 #[test]
+fn resetting_a_hidden_instance_restores_its_mains_visibility() {
+    let mut s = Session::new();
+    let (main, ..) = card(&mut s);
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 300, "y": 0})));
+    ex(&mut s, "node.set", json!({"id": inst, "props": {"visible": false, "opacity": 0.5}}));
+    ex(&mut s, "node.set", json!({"id": main, "props": {"layout": "horizontal"}}));
+    assert!(!node(&s, inst).visible, "a main edit keeps the override");
+
+    ex(&mut s, "component.resetInstance", json!({"ids": [inst]}));
+    assert!(node(&s, inst).visible);
+    assert_eq!(node(&s, inst).opacity, node(&s, main).opacity);
+    s.undo().unwrap();
+    assert!(!node(&s, inst).visible);
+    ex(&mut s, "component.resetOverride", json!({"id": inst, "group": "visible"}));
+    assert!(node(&s, inst).visible);
+    assert_ne!(node(&s, inst).opacity, node(&s, main).opacity);
+
+    ex(&mut s, "node.set", json!({"id": main, "props": {"visible": false, "layout": "vertical"}}));
+    assert!(node(&s, inst).visible, "ordinary rebuilds keep the placed instance's visibility");
+    healthy(&s);
+}
+
+#[test]
 fn overrides_survive_main_edits() {
     let mut s = Session::new();
     let (c, bg, title, dot) = card(&mut s);
