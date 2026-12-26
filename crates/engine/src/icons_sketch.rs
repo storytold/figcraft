@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use figcraft_color::Color;
 use serde_json::{Value, json};
 
-use super::{LIBRARIES, Library, installed, lib_param, names, preview, search};
+use super::{Library, installed, lib_param, libraries, names, preview, search};
 use crate::cmd::CommandSpec;
 use crate::params::{f64_of, get, num, string};
 use crate::{Result, Session, bad};
@@ -303,7 +303,11 @@ pub fn shapes(lib: &'static Library, variant: &str) -> Arc<[(String, Shape)]> {
     // Kept once there were icons to build from, even when none of them rendered: building again
     // would give the same. Without icons it isn't kept: the library may be installing.
     if !all.is_empty() {
-        SHAPES.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).insert(key, built.clone());
+        let mut cache = SHAPES.lock().unwrap_or_else(PoisonError::into_inner);
+        // A reload can finish while this background job is still rendering the old icons.
+        if Arc::ptr_eq(&all, &names(lib, variant)) {
+            cache.get_or_insert_with(HashMap::new).insert(key, built.clone());
+        }
     }
     built
 }
@@ -393,7 +397,7 @@ fn sketch_cmd(_: &mut Session, p: &Value) -> Result<Value> {
     let sketch = sketch_shape(&strokes_param(CMD, p)?).map_err(|e| bad(CMD, e.to_string()))?;
     let libs: Vec<&'static Library> = match p.get("library") {
         Some(_) => vec![lib_param(CMD, p)?],
-        None => LIBRARIES.iter().filter(|l| installed(l)).collect(),
+        None => libraries().filter(|l| installed(l)).collect(),
     };
     let query = string(p, "query").unwrap_or_default();
     let limit = num(p, "limit").map_or(50, |n| n.clamp(1.0, 2000.0) as usize);
