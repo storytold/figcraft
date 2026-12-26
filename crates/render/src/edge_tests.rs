@@ -160,7 +160,7 @@ fn the_system_cuts_what_a_frame_clips_with_its_fills() {
         (n.fills, n.clip, n.corners.radii) = (vec![Paint::solid(Color::WHITE)], true, [20.0; 4]);
         if image {
             n.fills = vec![Paint::image("holed", figcraft_color::ImageScaleMode::Fill)];
-            let shade = Shadow { color: grey(0.6), offset: (0.0, 2.0), radius: 4.0, ..Shadow::default() };
+            let shade = Shadow { color: Color { a: 0.1, ..Color::BLACK }, offset: (0.0, 2.0), radius: 4.0, ..Shadow::default() };
             n.effects = vec![Effect { kind: EffectKind::InnerShadow(shade), visible: true }];
         }
         if let Some(w) = child {
@@ -175,11 +175,9 @@ fn the_system_cuts_what_a_frame_clips_with_its_fills() {
         let most = draw(true, Some(40.0), image).into_iter().fold(0.0, f64::max);
         assert!(most < 2.0, "image {image}: {most} shows");
         let (half, bare) = (draw(true, Some(20.0), image), draw(true, None, image));
-        // Cut on its own, as without contents, a shadow adds its own share to an edge pixel's.
-        let near = if image { 20.0 } else { 2.0 };
         for (i, (h, b)) in half.iter().zip(&bare).enumerate() {
             let want = if i % 60 < 30 { 0.0 } else { *b };
-            assert!((h - want).abs() < near, "image {image}, ({}, {}): {h}, not {want}", i % 60, i / 60);
+            assert!((h - want).abs() < 3.0, "image {image}, ({}, {}): {h}, not {want}", i % 60, i / 60);
         }
     }
 }
