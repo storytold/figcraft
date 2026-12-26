@@ -81,6 +81,8 @@ pub struct Line {
     pub height: f64,
     pub baseline: f64,
     pub width: f64,
+    /// Room justification added between its words, which `width` leaves out.
+    pub justified: f64,
     pub x: f64,
     /// The line ends a paragraph (hard break or end of text).
     pub para_end: bool,
@@ -1406,6 +1408,8 @@ fn drop_end_hyphen(out: &mut TextLayout, lines: &[LineRange], items: &[Item]) {
     let end = out.lines.len().checked_sub(1).and_then(|li| lines.get(li)).and_then(|l| items.get(l.1.checked_sub(1)?));
     let Some(line) = out.lines.last_mut() else { return };
     line.splits_word = false;
+    // The ellipsis ends the line; its width is then measured from the glyphs as they stand.
+    line.justified = 0.0;
     let Some(it) = end.filter(|it| it.hyphen.is_some() && it.gid != 0) else { return };
     let glyphs = out.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]);
     let Some(at) = glyphs.iter().position(|g| g.char_start == it.char_start && g.char_end > g.char_start) else { return };
@@ -1910,6 +1914,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             height: lh,
             baseline,
             width: width + line_indent - hang_l - hang_r,
+            justified: justify_extra * gaps as f64,
             x: 0.0,
             para_end: *para_end,
             break_after: line_break_after(&items, *e),
@@ -2469,6 +2474,11 @@ impl TextLayout {
     pub fn drawn_text(&self, line: &Line, chars: &[char], range: std::ops::Range<usize>) -> String {
         let drawn = |(k, &c): (usize, &char)| if c != SOFT_HYPHEN { Some(c) } else { self.ends_drawn(line, k).then_some('-') };
         (range.start..).zip(chars.get(range).unwrap_or(&[])).filter_map(drawn).collect()
+    }
+
+    /// The width of the text as drawn: `width`, with the room justification adds to a line.
+    pub fn drawn_width(&self) -> f64 {
+        self.lines.iter().map(|l| l.width + l.justified).fold(self.width, f64::max)
     }
 
     /// The words of the laid-out text `chars` that a line breaks in the middle, where neither a space
