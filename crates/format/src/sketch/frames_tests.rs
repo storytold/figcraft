@@ -647,3 +647,23 @@ fn stretching_stacks_fill_items_across() {
     assert_eq!(sizing("Stretch", "Fixed"), LayoutSizing::Fill);
     assert_eq!(sizing("Stretch", "Hug"), LayoutSizing::Fill);
 }
+
+/// A background blur keeps how colourful it makes what it blurs, a progressive one too.
+#[test]
+fn background_blurs_keep_their_saturation() {
+    let blur = |extra: serde_json::Value| {
+        let mut b = json!({"_class": "blur", "isEnabled": true, "type": 3, "radius": 10, "center": "{0.5, 0.5}", "motionAngle": 0});
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!([b])
+    };
+    let gradient = json!({"_class": "gradient", "from": "{0.5, 0}", "to": "{0.5, 1}", "stops": []});
+    let (doc, _) = open(vec![
+        styled(rect("Plain", 0.0, 0.0, 40.0, 40.0), "blurs", blur(json!({}))),
+        styled(rect("Vivid", 50.0, 0.0, 40.0, 40.0), "blurs", blur(json!({"saturation": 1.8}))),
+        styled(rect("Fading", 100.0, 0.0, 40.0, 40.0), "blurs", blur(json!({"saturation": 0.5, "isProgressive": true, "gradient": gradient}))),
+    ]);
+    for (name, want) in [("Plain", 1.0), ("Vivid", 1.8), ("Fading", 0.5)] {
+        let figcraft_doc::EffectKind::BackgroundBlur(b) = &node(&doc, name).effects[0].kind else { panic!("not a background blur") };
+        assert_eq!(b.saturation, want, "{name}");
+    }
+}

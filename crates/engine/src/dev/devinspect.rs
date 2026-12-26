@@ -452,6 +452,10 @@ pub fn properties_with(doc: &Document, id: NodeId, fmt: ColorFormat) -> Vec<Sect
                 } else {
                     num(b.radius)
                 };
+                let v = match b.sanitized().saturation {
+                    s if s != 1.0 && matches!(e.kind, EffectKind::BackgroundBlur(_)) => format!("{v} saturation {}%", pct(s)),
+                    _ => v,
+                };
                 prop(label, v)
             }
             EffectKind::Noise(nz) => {

@@ -367,7 +367,8 @@ fn glass(b: &Value, frost: f64, w: f64, h: f64) -> Value {
 /// opacity scales the radius at each end.
 fn background_blur(b: &Value, radius: f64) -> Value {
     let g = b.get("gradient").filter(|_| b.get("isProgressive").and_then(Value::as_bool) == Some(true));
-    let Some(g) = g else { return json!({"type": "BACKGROUND_BLUR", "visible": true, "radius": radius}) };
+    let saturation = num(b, "saturation").unwrap_or(1.0);
+    let Some(g) = g else { return json!({"type": "BACKGROUND_BLUR", "visible": true, "radius": radius, "saturation": saturation}) };
     let stops = g.get("stops").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let at = |s: Option<&Value>| s.and_then(|s| s.get("color")).and_then(|c| num(c, "alpha")).unwrap_or(1.0).clamp(0.0, 1.0) * radius;
     let end = |k: &str, d: (f64, f64)| {
@@ -382,6 +383,7 @@ fn background_blur(b: &Value, radius: f64) -> Value {
         "radius": at(stops.last()),
         "startOffset": end("from", (0.5, 0.0)),
         "endOffset": end("to", (0.5, 1.0)),
+        "saturation": saturation,
     })
 }
 

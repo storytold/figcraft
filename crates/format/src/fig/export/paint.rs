@@ -240,7 +240,12 @@ impl<'d> Exporter<'d> {
                 ]);
             }
             EffectKind::LayerBlur(bl) => blur(&mut f, "FOREGROUND_BLUR", bl),
-            EffectKind::BackgroundBlur(bl) => blur(&mut f, "BACKGROUND_BLUR", bl),
+            EffectKind::BackgroundBlur(bl) => {
+                if bl.sanitized().saturation != 1.0 {
+                    self.warn("background blur saturation is left out: the format has none");
+                }
+                blur(&mut f, "BACKGROUND_BLUR", bl);
+            }
             EffectKind::Noise(nz) => {
                 let mode = match nz.mode {
                     NoiseMode::Mono => "MONOTONE",

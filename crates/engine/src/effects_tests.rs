@@ -239,3 +239,19 @@ fn negative_or_fractional_index_is_refused_not_item_zero() {
         assert_eq!(n.exports, before.exports, "index {index}");
     }
 }
+
+/// Dev mode and CSS show how colourful a background blur makes what it blurs, where it changes it.
+#[test]
+fn inspect_and_css_show_a_background_blurs_saturation() {
+    let mut s = Session::new();
+    let r = rect(&mut s);
+    s.execute("effect.add", &json!({"ids": [r], "type": "backgroundBlur"})).unwrap();
+    for (saturation, row, css) in [(1.0, "10", "blur(5px);"), (1.8, "10 saturation 180%", "blur(5px) saturate(1.8);")] {
+        s.execute("effect.set", &json!({"ids": [r], "index": 0, "effect": {"type": "backgroundBlur", "radius": 10, "saturation": saturation}}))
+            .unwrap();
+        let sections = crate::devinspect::properties(s.doc().unwrap(), r);
+        assert_eq!(sections.iter().find(|s| s.title == "Effects").unwrap().rows[0].value, row);
+        let code = code_for(s.doc().unwrap(), r, CodeLang::Css);
+        assert!(code.contains(&format!("backdrop-filter: {css}")), "{code}");
+    }
+}

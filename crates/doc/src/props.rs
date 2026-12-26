@@ -1017,11 +1017,14 @@ pub struct Blur {
     /// Progressive: where the ramp ends, in the layer's unit box.
     #[serde(alias = "endOffset")]
     pub end: (f64, f64),
+    /// Background blurs only: how colourful the blurred backdrop is. 1 leaves it, 0 is grey.
+    #[serde(skip_serializing_if = "is_one")]
+    pub saturation: f64,
 }
 
 impl Default for Blur {
     fn default() -> Self {
-        Self { radius: 4.0, blur_type: BlurType::Uniform, start_radius: 0.0, start: (0.5, 0.0), end: (0.5, 1.0) }
+        Self { radius: 4.0, blur_type: BlurType::Uniform, start_radius: 0.0, start: (0.5, 0.0), end: (0.5, 1.0), saturation: 1.0 }
     }
 }
 
@@ -1050,6 +1053,7 @@ impl Blur {
             start_radius: radius(self.start_radius),
             start: point(self.start, d.start),
             end: point(self.end, d.end),
+            saturation: if self.saturation.is_finite() { self.saturation.clamp(0.0, Glass::MAX_SATURATION) } else { d.saturation },
         }
     }
 
