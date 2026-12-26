@@ -390,6 +390,8 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
             (tr("Highlight layers on hover"), prefs.highlight_on_hover, "pref.highlightHover"),
             (tr("Show dimensions on objects"), prefs.show_dimensions, "pref.showDimensions"),
             (tr("Redraw layers while dragging"), prefs.live_drag, "pref.liveDrag"),
+            (tr("Show Undo and Redo when minimized"), prefs.minimized_history, "pref.minimizedHistory"),
+            (tr("Show zoom controls when minimized"), prefs.minimized_zoom, "pref.minimizedZoom"),
             (tr("Scroll wheel zoom"), prefs.scroll_wheel_zoom, "pref.scrollWheelZoom"),
             (tr("Invert zoom direction"), prefs.invert_zoom, "pref.invertZoom"),
         ],

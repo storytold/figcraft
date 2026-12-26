@@ -82,6 +82,8 @@ const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("pref.showDimensions", |p| p.show_dimensions),
     ("pref.numberKeysOpacity", |p| p.number_keys_opacity),
     ("pref.liveDrag", |p| p.live_drag),
+    ("pref.minimizedHistory", |p| p.minimized_history),
+    ("pref.minimizedZoom", |p| p.minimized_zoom),
     ("pref.scrollWheelZoom", |p| p.scroll_wheel_zoom),
     ("pref.invertZoom", |p| p.invert_zoom),
     ("pref.wheelStepsFields", |p| p.wheel_steps_fields),
@@ -650,6 +652,12 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             |s, p| pref(s, p, |x| &mut x.live_drag)
         ),
+        spec!("pref.minimizedHistory", "Show Undo and Redo when minimized", "{on?} → {on}", false, |s, p| {
+            kept_bool_pref(s, p, "pref.minimizedHistory", |x| &mut x.minimized_history)
+        }),
+        spec!("pref.minimizedZoom", "Show zoom controls when minimized", "{on?} → {on}", false, |s, p| {
+            kept_bool_pref(s, p, "pref.minimizedZoom", |x| &mut x.minimized_zoom)
+        }),
         spec!(
             "pref.scrollWheelZoom",
             "Scroll wheel zoom",

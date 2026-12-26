@@ -441,6 +441,54 @@ impl FigApp {
         });
     }
 
+    /// Leave room for Expand and the rulers. The strip stays within the canvas when
+    /// selecting a layer brings the properties panel back.
+    pub(super) fn minimized_actions(&mut self, ctx: &egui::Context, canvas: egui::Rect, mirrored: bool) {
+        use i18n::tr;
+        use icons::Icon;
+        let prefs = &self.session.prefs;
+        let (undo, redo) = self.session.undo_depth();
+        let history = [(Icon::Undo, tr("Undo"), "edit.undo", undo > 0), (Icon::Redo, tr("Redo"), "edit.redo", redo > 0)];
+        let zoom = [
+            (Icon::Minus, tr("Zoom out"), "view.zoomOut", true),
+            (Icon::Plus, tr("Zoom in"), "view.zoomIn", true),
+            (Icon::FitContents, tr("Zoom to fit"), "view.zoomFit", true),
+        ];
+        let buttons = history
+            .into_iter()
+            .take(if prefs.minimized_history { history.len() } else { 0 })
+            .chain(zoom.into_iter().take(if prefs.minimized_zoom { zoom.len() } else { 0 }));
+        let count = buttons.clone().count();
+        let inset = self.ruler_inset();
+        let width = 8.0 + 26.0 * count as f32;
+        if count == 0 || canvas.width() < inset + 56.0 + width || canvas.height() < inset + 48.0 {
+            return;
+        }
+        let x = if mirrored { canvas.right() - 48.0 - width } else { canvas.left() + inset + 48.0 };
+        let at = egui::pos2(x, canvas.top() + inset + 8.0);
+        let t = theme::Tokens::get(ctx);
+        egui::Area::new(egui::Id::unique("minimized_actions")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
+            a11y::container(ui, egui::accesskit::Role::Toolbar, tr("Minimized canvas controls"));
+            let (bar, _) = ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::hover());
+            ui.painter().rect(bar, 16.0, t.panel, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+            for (index, (icon, label, command, enabled)) in buttons.enumerate() {
+                let col = if mirrored { count - 1 - index } else { index };
+                let r = egui::Rect::from_min_size(bar.min + egui::vec2(5.0 + 26.0 * col as f32, 4.0), egui::vec2(24.0, 24.0));
+                let id = ui.scope_id().with(command);
+                if enabled {
+                    if crate::widgets::icon_button_at(ui, id, r, icon, crate::shortcuts::tip(label, command)) {
+                        self.run(command, json!({}));
+                    }
+                } else {
+                    let resp = ui.interact(r, id, egui::Sense::hover());
+                    a11y::button(&resp, label);
+                    a11y::disabled(&resp);
+                    icons::paint(ui.painter(), r.shrink(4.0), icon, t.icon_secondary);
+                }
+            }
+        });
+    }
+
     /// The way back from a minimized interface by mouse: a small Panels button at the top left of
     /// the canvas, where the navigation bar was (the shortcut works too).
     /// How far the rulers reach in from the canvas's top and left edges: 0 while they're hidden.
