@@ -455,8 +455,8 @@ pub fn outline_drop_shadow(
     let (dx, dy) = (s.offset.0 * scale, s.offset.1 * scale);
     let (dx, dy) = if spread != 0.0 && dx.is_finite() && dy.is_finite() { (dx, dy) } else { (f64::from(whole_px(dx)), f64::from(whole_px(dy))) };
     let cast = Affine::translate((dx, dy)) * xf;
-    // Where the shadow can show: its outlines, spread and blurred, on the pixmap.
-    // (six pixels round the system's softer small ones).
+    // Where the shadow can show: its outlines, spread and blurred, on the pixmap (six pixels
+    // round the system's softer small ones).
     let reach = (sigma * 4.0).ceil() + 2.0;
     let reach = if system { reach.max(6.0) } else { reach };
     // A spread grows the outline in local units: on the pixmap, as far as the transform
@@ -481,7 +481,8 @@ pub fn outline_drop_shadow(
         span(((f64::from(y0) - reach - ay) / k).floor() - 1.0, ((f64::from(y0) + f64::from(h) + reach - ay) / k).ceil() + 1.0, MAX_SIDE + BLUR_ROOM)?;
     let small = Affine::new([c[0] / k, c[1] / k, c[2] / k, c[3] / k, (c[4] - ax) / k - f64::from(i0), (c[5] - ay) / k - f64::from(j0)]);
     let mut low = spread_alpha(outlines, spread, small, lw, lh, system)?;
-    fx::blur_shadow(&mut low, (s.radius * scale).min(2.0 * fx::MAX_SIGMA) / k, system);
+    // One drawn smaller is past the small ones, however few of the small pixels it spans.
+    fx::blur_shadow(&mut low, (s.radius * scale).min(2.0 * fx::MAX_SIGMA) / k, system && smaller == 1);
     let mut out = Pixmap::new(w, h)?;
     let tints = fx::tints(color4(s.color));
     if smaller > 1 {

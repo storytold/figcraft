@@ -200,6 +200,10 @@ pub fn blur(p: &mut Pixmap, sigma: f64) {
 /// the radius.
 const SMALL_SHADOWS: [(f64, f64); 7] = [(0.0, 0.75), (1.0, 0.83), (2.0, 1.04), (4.0, 1.47), (6.0, 2.31), (8.0, 3.28), (10.0, 5.0)];
 
+/// How many pixels further than one and a half times its radius ([`figcraft_doc::Shadow::reach`])
+/// a shadow blurred by [`SMALL_SHADOWS`] can show.
+pub(crate) const SMALL_SHADOW_TAIL: f64 = 3.0;
+
 /// Blur a shadow of `radius` pixels: [`blur`] at half the radius, or as the `system`'s own graphics
 /// blur one (see [`SMALL_SHADOWS`]).
 pub fn blur_shadow(p: &mut Pixmap, radius: f64, system: bool) {
