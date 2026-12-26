@@ -29,6 +29,7 @@ mod resample;
 pub mod retained;
 pub mod shader;
 pub mod shadow;
+mod steps;
 mod system_curves;
 
 pub use dots::Dots;
@@ -367,6 +368,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         dark_sections: opts.dark_sections,
         system_drawing: false,
         system_edges: false,
+        cut: None,
         bounds: &bounds,
     }
     .on_page_of(page);
@@ -411,6 +413,7 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, liv
         dark_sections: false,
         system_drawing: false,
         system_edges: false,
+        cut: None,
         bounds: &bounds,
     };
     // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
@@ -911,6 +914,8 @@ mod spread_tests;
 mod stroke_fringe_tests;
 #[cfg(test)]
 mod stroke_reach_tests;
+#[cfg(test)]
+mod system_clip_tests;
 #[cfg(test)]
 mod system_edge_tests;
 #[cfg(test)]

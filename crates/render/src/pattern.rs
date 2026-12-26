@@ -84,6 +84,7 @@ pub fn cell_pixmap(
         dark_sections: false,
         system_drawing: false,
         system_edges: false,
+        cut: None,
         bounds: &bounds,
     }
     .on_page_of(src.id);
