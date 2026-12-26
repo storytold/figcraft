@@ -42,6 +42,24 @@ fn a_translucent_fill_casts_at_full_strength() {
     }
 }
 
+/// A shape without fill and stroke casts its shadow as if it were filled, and shows all of it, under
+/// itself too: design files draw elevation with such a layer below a surface. One whose fill is at 0%
+/// casts it too, but hides what lies behind it. A frame that shows nothing has no outline to cast from.
+#[test]
+fn a_shape_that_paints_nothing_casts_its_shadow() {
+    let bare = |kind: NodeKind, fx| {
+        let (mut d, n) = layer(kind, 1.0, fx);
+        d.get_mut(n).unwrap().fills.clear();
+        (d, n)
+    };
+    let (d, n) = bare(NodeKind::Rectangle, vec![shadow((0.0, 10.0), 0.0)]);
+    assert_eq!(alphas(&d, n, [(50, 25), (50, 40), (50, 65), (50, 75)]), [0, 255, 255, 0]);
+    let (d, n) = layer(NodeKind::Rectangle, 0.0, vec![shadow((0.0, 10.0), 0.0)]);
+    assert_eq!(alphas(&d, n, [(50, 25), (50, 40), (50, 65), (50, 75)]), [0, 0, 255, 0]);
+    let (d, n) = bare(NodeKind::Frame, vec![shadow((0.0, 10.0), 0.0)]);
+    assert_eq!(alphas(&d, n, [(50, 40), (50, 65)]), [0, 0]);
+}
+
 #[test]
 fn a_child_outside_its_frame_casts_nothing_for_it() {
     let (mut d, n) = layer(NodeKind::Frame, 1.0, vec![shadow((0.0, 50.0), 0.0)]);

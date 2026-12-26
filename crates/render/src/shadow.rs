@@ -36,15 +36,25 @@ pub fn silhouette(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
 }
 
 /// The outline that casts a node's shadows marked [`Shadow::from_outline`], in local space: that of
-/// its visible fills, however translucent, and its stroke area, whatever its children paint. `None`
-/// for layers with none (groups, frames that show no fill or stroke), with only images or patterns
+/// its visible fills, however translucent (at 0% too), and its stroke area, whatever its children
+/// paint; of a closed shape without either, its own. `None` for layers with none (groups, frames
+/// that show no fill or stroke), with only images or patterns
 /// for fills, or with colour glyphs (emoji), whose ink isn't their outline: those cast from their
 /// pixels.
 pub fn solid_outline(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
     if !drop_shadows(n).any(|s| s.from_outline) || has_color_glyphs(n) {
         return None;
     }
-    outlines_with(doc, n, |f| f.visible && f.opacity > 0.0, true)
+    if bare(n) {
+        return node_outline(doc, n).map(|o| vec![o]);
+    }
+    outlines_with(doc, n, |f| f.visible, true)
+}
+
+/// Whether `n` is a closed shape that paints nothing of its own, neither fill nor stroke: it casts
+/// the shadows marked [`Shadow::from_outline`] as if it were filled, and hides none of them.
+fn bare(n: &Node) -> bool {
+    n.kind.is_shape() && figcraft_doc::geometry::is_closed(n) && !n.fills.iter().any(|f| f.visible) && !n.has_visible_stroke()
 }
 
 /// Whether `n` is a text with a glyph that carries its own colours (emoji).
@@ -235,10 +245,11 @@ fn drop_shadows(n: &Node) -> impl Iterator<Item = &Shadow> {
 /// What hides node `n`'s drop shadows that don't show behind transparent areas: its [`cover`],
 /// or `None` when its pixels do that (layers that aren't one outline; effects that move the
 /// pixels past the paints) or no shadow hides. A frame hides those cast `from_outline`
-/// ([`Shadow::from_outline`]) behind its outline, whatever its children paint.
+/// ([`Shadow::from_outline`]) behind its outline, whatever its children paint. A shape that paints
+/// nothing hides none of them.
 pub fn hiding_cover(doc: &Document, n: &Node, from_outline: bool) -> Option<Vec<Outline>> {
     let moved = n.effects.iter().any(|e| matches!(e.kind, EffectKind::LayerBlur(_) | EffectKind::Texture(_)) && e.reach() > 0.0);
-    if moved || !drop_shadows(n).any(|s| !s.show_behind && s.from_outline == from_outline) {
+    if moved || bare(n) || !drop_shadows(n).any(|s| !s.show_behind && s.from_outline == from_outline) {
         return None;
     }
     cover(doc, n).or_else(|| from_outline.then(|| solid_outline(doc, n)).flatten())
