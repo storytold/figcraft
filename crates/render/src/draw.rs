@@ -1091,7 +1091,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let Some(_held) = crate::layer_budget::Held::take(lw, lh, 1) else { return };
     let Some(mut layer) = Pixmap::new(lw, lh) else { return };
     let lxf = Affine::translate((-f64::from(lx), -f64::from(ly))) * xf;
-    let shape = node_outline(ctx.doc, n);
+    let shape = letters_on_pixels(n, lxf).or_else(|| node_outline(ctx.doc, n));
     // Background blur and glass: the whole backdrop under the layer (every surface below this
     // one, composited), through the shape, under the content.
     let back_shape = if backdrop::has_effects(n) { backdrop::outline(ctx.doc, n) } else { None };
@@ -1545,6 +1545,32 @@ fn fill_outline(ctx: &Ctx, pix: &mut Pixmap, n: &Node, paints: &[Paint], path: &
     }
 }
 
+/// Whether text `n` has its letters on the pixels the system's text drawing puts them on: not where
+/// they follow a path or have a stroke, which follows the outline as designed.
+fn has_letters_on_pixels(n: &Node, t: &figcraft_doc::TextData) -> bool {
+    t.system_text && t.path.is_none() && !n.has_visible_stroke()
+}
+
+/// The outline of text `n` as its fills draw it at `xf`, where that isn't as designed
+/// ([`has_letters_on_pixels`]).
+fn letters_on_pixels(n: &Node, xf: Affine) -> Option<(BezPath, FillRule)> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    if !has_letters_on_pixels(n, t) {
+        return None;
+    }
+    let (layout, dy) = figcraft_text::layout_node(n)?;
+    let to_box = Affine::translate((0.0, dy));
+    let mut all = BezPath::new();
+    for g in &layout.glyphs {
+        all.extend(g.pixel_path(xf * to_box).unwrap_or_else(|| g.path()));
+    }
+    for d in &layout.decorations {
+        all.extend(d.path());
+    }
+    all.apply_affine(to_box);
+    Some((all, FillRule::Winding))
+}
+
 /// Fills, `over_fills`, children (clipped), strokes and text of a node, without opacity/effects.
 fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize, over_fills: OverFills) {
     let doc = ctx.doc;
@@ -1571,7 +1597,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             let mut by_style: HashMap<usize, BezPath> = HashMap::new();
             // Letters on the pixels the system's text drawing puts them on. A stroke follows the
             // outline as designed, so stroked text keeps it.
-            let on_pixels = t.system_text && !n.has_visible_stroke();
+            let on_pixels = has_letters_on_pixels(n, t);
             for g in &layout.glyphs {
                 match g.color(gs) {
                     Some(figcraft_text::ColorInk::Bitmap(bitmap, place)) => ink.push((g.style, Ink::Bitmap(bitmap, place))),

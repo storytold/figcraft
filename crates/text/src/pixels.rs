@@ -116,7 +116,8 @@ pub(crate) fn whole_heights(small: f64, capital: f64, px: f64) -> (f64, f64) {
     if keeps_apart(up, capital_up, 0.0) {
         return (up, capital_up);
     }
-    (if barely { nearest } else { up }, capital)
+    // Small letters aren't taller than the capitals.
+    (if barely || up > capital { nearest } else { up }, capital)
 }
 
 /// `p` with every point moved by `f`.

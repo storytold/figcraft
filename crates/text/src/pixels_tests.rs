@@ -85,6 +85,21 @@ fn heights_are_drawn_as_measured() {
     }
 }
 
+/// Small letters stay below the capitals, however close a face has the two.
+#[test]
+fn small_letters_never_pass_the_capitals() {
+    for px in 6..=18 {
+        let px = f64::from(px);
+        for (small, apart) in (20..80).flat_map(|s| (1..40).map(move |a| (f64::from(s) / 100.0 * px, f64::from(a) / 100.0 * px))) {
+            let capital = small + apart;
+            if small > 1.0 && apart > 0.5 {
+                let (s, c) = crate::pixels::whole_heights(small, capital, px);
+                assert!(s <= c, "{small} and {capital} at {px} px: {s} and {c}");
+            }
+        }
+    }
+}
+
 #[test]
 fn curves_are_drawn_as_chords() {
     let Some(g) = glyph('O', 40.0) else { return };
