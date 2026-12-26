@@ -165,3 +165,20 @@ fn for_export_turns_off_text_fills_hidden_from_exports() {
     let orig = d.node(t).unwrap().kind.text().unwrap();
     assert_eq!(shown(&orig.runs[0].style.fills), [true], "the document itself is untouched");
 }
+
+/// A fill hidden from exports stays at 0% where the layer casts shadows from its outline: they don't
+/// go with it.
+#[test]
+fn for_export_keeps_the_fill_an_outline_shadow_is_cast_from() {
+    for from_outline in [true, false] {
+        let mut d = Document::new("hidden");
+        let page = d.first_page().unwrap();
+        let r = d.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.fills = vec![Paint { show_in_export: false, ..Paint::solid(RED) }];
+        n.effects = vec![crate::Effect { kind: EffectKind::DropShadow(crate::Shadow { from_outline, ..Default::default() }), visible: true }];
+        let e = d.for_export();
+        let fill = &e.node(r).unwrap().fills[0];
+        assert_eq!((fill.visible, fill.opacity), if from_outline { (true, 0.0) } else { (false, 1.0) });
+    }
+}

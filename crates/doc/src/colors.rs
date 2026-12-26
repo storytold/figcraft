@@ -192,7 +192,17 @@ impl Document {
         let mut d = self.clone();
         for i in ids {
             if let Some(n) = d.node_mut(i) {
-                n.fill_lists_mut(&mut |ps| ps.iter_mut().filter(|p| !p.show_in_export).for_each(|p| p.visible = false));
+                // Shadows cast from its outline still are, whatever fills it: at 0% it is one.
+                let casts = n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.from_outline));
+                n.fill_lists_mut(&mut |ps| {
+                    for p in ps.iter_mut().filter(|p| !p.show_in_export) {
+                        if casts {
+                            p.opacity = 0.0;
+                        } else {
+                            p.visible = false;
+                        }
+                    }
+                });
             }
         }
         std::borrow::Cow::Owned(d)

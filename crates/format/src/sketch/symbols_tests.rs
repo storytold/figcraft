@@ -445,3 +445,28 @@ fn swap_to_a_missing_symbol_keeps_the_original() {
     assert!(doc.subtree(inst.id).into_iter().filter_map(|i| doc.node(i)).any(|n| n.name == "Dot A"));
     assert!(!warnings.iter().any(|w| w.contains("empty frames")), "{warnings:?}");
 }
+
+/// An instance of a symbol that keeps its background out of its instances still casts the symbol's
+/// shadows, from a fill at 0%. Without shadows it has no fill.
+#[test]
+fn an_instance_without_its_symbols_background_casts_its_shadows() {
+    let m = |id: &str, sid: &str, shadows: Value| {
+        let mut m = styled(master(id, sid, id, 20.0, 20.0, vec![]), "fills", json!([solid_fill(1.0, 1.0, 1.0, 1.0)]));
+        m["style"]["shadows"] = shadows;
+        m["groupBehavior"] = json!(1);
+        (m["includeBackgroundColorInInstance"], m["includeBackgroundColorInExport"]) = (json!(false), json!(false));
+        m
+    };
+    let shadow = json!({"_class": "shadow", "isEnabled": true, "blurRadius": 4, "offsetX": 0, "offsetY": 2, "spread": 0,
+        "color": {"_class": "color", "red": 0, "green": 0, "blue": 0, "alpha": 0.5}});
+    let (doc, _) = open_version(
+        "2026.3.1",
+        196,
+        vec![instance("Raised", "S0", 0.0, 0.0, 20.0, 20.0, &[]), instance("Flat", "S1", 40.0, 0.0, 20.0, 20.0, &[])],
+        vec![m("M0", "S0", json!([shadow])), m("M1", "S1", json!([]))],
+    );
+    let raised = instance_of(&doc, "Raised").0;
+    assert_eq!(raised.fills.iter().map(|f| f.opacity).collect::<Vec<_>>(), [0.0]);
+    assert_eq!(raised.effects.len(), 1);
+    assert!(instance_of(&doc, "Flat").0.fills.is_empty());
+}
