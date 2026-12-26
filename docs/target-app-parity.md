@@ -248,7 +248,7 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    closed area (faces with holes), point/segment selection, handle mirroring (none/angle/angle and
    length) with a Point panel (position, corner radius, mirroring), smooth/sharp points, join and
    merge (joining the two ends of a path broken open by a deleted point closes it again, so its
-   fill follows the new segment, and a rounded loop left open where a segment joins its ends is cut by arcs at them too, and Delete closes such a loop through that segment, #1951), delete vs delete-and-heal, a cut piece's fill closed across the cut (edit mode draws that edge faintly, so the piece's outline is closed, #3104), nudging, one undo step per gesture, eraser (⇧E), shape builder
+   fill follows the new segment, and a rounded loop left open where a segment joins its ends is cut by arcs at them too, and Delete closes such a loop through that segment, #1951; a section cut out of a filled ring whose cut edges are drawn fills through them, the outline's part and the hole's one loop, #3703), delete vs delete-and-heal, a cut piece's fill closed across the cut (edit mode draws that edge faintly, so the piece's outline is closed, #3104), nudging, one undo step per gesture, eraser (⇧E), shape builder
    (⇧M: the regions of overlapping shapes, click or drag to merge, Alt to remove, curves kept),
    variable width strokes (width profile presets with previews in the stroke settings, the Variable
    width tool ⇧W: drag the path to add a width point, slide points, drag their handles, Delete;
@@ -791,6 +791,7 @@ Carried over from the ROADMAP's "Shipped so far" (2026-10-10). The test count th
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-22 | patch | #3703: a section cut out of a filled ring (an outlined stroke: one region, the outline and the hole) left both loops broken open, each closed by a straight line across the gap, so the fill covered the cut-out section. When segments drawn across the cut join the broken loops end to end into one ring, they become one loop through them (`join_bridged_loops`, after a deletion and after the pen connects two ends); a cut without drawn edges fills as before. Tests: `ring_cut_tests` |
 | 2026-12-18 | minor | #3788: Preferences can enable **Show mask** when a layer becomes a mask, including the bottom layer of a new mask group. Opening a file keeps each mask's saved visibility. |
 | 2026-12-11 | minor | A feature-by-feature review against the reference tool's public help center, its release notes of 1 June to 10 December 2026 and its developer documentation: [Found feature by feature](#found-feature-by-feature-2026-12-11) lists what FigCraft lacks (gaps 35–45, and new items in gaps 19, 20 and 24); the release table gains 1–22 June, the October conference's design-system items, 23 October and 10 December; the 2026-12-09 tables and areas 20 and Hardware follow what landed 2026-12-09 and 2026-12-10. Numbers unchanged until the area table is re-measured. |
 | 2026-12-10 | minor | The 30 September 2026 timeline release (audio tracks, text animated by character, word or line, saved styles, Lottie export) reconciled: audio and text animation are gap 33. The AI releases of October to December listed under gap 19. Numbers unchanged. |
