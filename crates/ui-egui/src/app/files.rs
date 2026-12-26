@@ -205,7 +205,15 @@ impl FigApp {
             if self.session.doc().is_ok_and(figcraft_engine::board::is_board) {
                 exts.push("csv");
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            exts.push("psd");
             self.pick_file(i18n::tr("Import"), &exts, true, |app, file| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(path) = file["path"].as_str()
+                    && super::psd_transfer::offer_file(app, std::path::Path::new(path), None)
+                {
+                    return;
+                }
                 app.run_user("file.import", file);
             });
             return;

@@ -352,6 +352,8 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     // Dropped files import onto the canvas, behind a card while they do ([`crate::pending_open`]);
     // a dropped document opens as a file of its own, as on the home screen. Dev Mode imports
     // nothing into the design, and says so once for the whole drop.
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::app::psd_transfer::take_drop(app, &ctx, hover_pos, ui.layer_id());
     import_dropped(app, &ctx, hover_pos);
     // The press and the release carry their own positions: both in one frame (a quick click or a
     // slow frame) would otherwise send the press from the hover position the pointer ended at. The

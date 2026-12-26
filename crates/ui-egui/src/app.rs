@@ -17,6 +17,8 @@ mod control;
 mod files;
 mod frame;
 mod ime;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod psd_transfer;
 
 #[cfg(test)]
 pub(crate) use commands::TOGGLE_NOTES;
@@ -65,6 +67,8 @@ impl FigApp {
             monitors_ppp: None,
             restore: crate::restore::Restore::default(),
             pending_dialog: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            psd_transfer: Default::default(),
             dialog_front: None,
             ui_context: None,
             automation_roots: None,
