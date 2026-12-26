@@ -5,6 +5,7 @@
 //! runs identically on desktop, in tests and in the browser.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod area;
 pub mod backdrop;
 pub mod blur;
 pub mod boolean;
@@ -20,6 +21,7 @@ pub mod image_profile;
 mod image_stats;
 pub mod images;
 mod layer_budget;
+mod levels;
 pub mod lod;
 pub mod paint;
 pub mod pattern;
