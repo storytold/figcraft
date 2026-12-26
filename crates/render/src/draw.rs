@@ -1160,7 +1160,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let content_under = over_back.as_ref().unwrap_or(&under);
         let sub = Ctx { under: Some(content_under), casting: ctx.casting || through || onto_backdrop, ..*ctx };
         let back = first_back.as_ref().filter(|_| !casts).map(|b| (b, back_cover.as_ref()));
-        draw_content(&sub, &mut layer, n, lxf, depth, Surface { back, inner: has_inner.then_some(&inner) });
+        draw_content(&sub, &mut layer, n, lxf, depth, Surface { back, inner: has_inner.then_some(&inner), contents: None });
     }
     // A group is no outline of its own: its inner shadows are cast from around what its layers
     // draw together, over them.
@@ -1260,7 +1260,14 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
                 let inner = |p: &mut Pixmap, at: (i32, i32), uncut: bool| draw_inner_shadows(ctx, p, n, shape.as_ref(), at, (lw, lh), lxf, uncut);
                 let under = Under { opacity: op, blend: n.blend, ..Under::new(pix, (lx, ly), ctx.under) };
                 layer.fill(tiny_skia::Color::TRANSPARENT);
-                draw_content(&Ctx { under: Some(&under), ..*ctx }, &mut layer, n, lxf, depth, Surface { back: Some(back), inner: Some(&inner) });
+                draw_content(
+                    &Ctx { under: Some(&under), ..*ctx },
+                    &mut layer,
+                    n,
+                    lxf,
+                    depth,
+                    Surface { back: Some(back), inner: Some(&inner), contents: None },
+                );
             } else {
                 edge::lay_under(&mut layer, back);
             }
@@ -1273,7 +1280,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         // (the layer above was what the shadows were cast from).
         let inner =
             |p: &mut Pixmap, (x, y): (i32, i32), uncut: bool| draw_inner_shadows(ctx, p, n, shape.as_ref(), (x + lx, y + ly), (lw, lh), lxf, uncut);
-        draw_content(ctx, pix, n, xf, depth, Surface { back: None, inner: has_inner.then_some(&inner) });
+        draw_content(ctx, pix, n, xf, depth, Surface { back: None, inner: has_inner.then_some(&inner), contents: None });
         return;
     }
     composite(pix, (lx, ly), &layer, op, n.blend);
@@ -1617,7 +1624,7 @@ fn cut_surface(ctx: &Ctx, pix: &mut Pixmap, n: &Node, surface: Surface, path: &B
     let under = fill_to_stroke_middle(n, path, rule);
     let (path, rule) = under.as_ref().map_or((path, rule), |(p, r)| (&**p, *r));
     let Some(tp) = ts_path(path) else { return true };
-    surface.draw_cut(pix, path, rule, xf, |p, all, at| {
+    surface.draw_cut(pix, (path, rule), xf, ctx.system_edges(), |p, all, at| {
         let area = PaintArea { path: all, rule: FillRule::Winding, within: tp.bounds() };
         fill_with(p, area, &n.fills, n.width, n.height, at, ctx, isolates_paints(n));
     })
@@ -1707,6 +1714,21 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             // The outline fills, clips children to rounded corners and strokes booleans.
             let outline =
                 if styled_network.is_some() || (splatted && !(clips && n.corners.uniform() != Some(0.0))) { None } else { node_outline(doc, n) };
+            let strokes_under = n.strokes_under_children();
+            // What a frame clips ends at the same edge as its fills. The system's graphics cut them
+            // together: a photo filling a rounded frame lets none of its fill through at the corners.
+            let contents = |p: &mut Pixmap, at: Affine, below: &Pixmap, place: (i32, i32), clip: &Mask| {
+                let under = Under { clip: Some(clip), replaces: true, ..Under::new(below, place, ctx.under) };
+                draw_children(&Ctx { under: Some(&under), ..*ctx }, p, n, at, depth);
+            };
+            let with_contents = ctx.system_drawing
+                && clips
+                && !n.children.is_empty()
+                && !n.hides_contents()
+                && !(strokes_under && n.has_visible_stroke())
+                && n.fills.iter().any(|f| f.visible && f.opacity > 0.0)
+                && !clip_covers(n, xf, (pix.width(), pix.height()));
+            let surface = Surface { contents: with_contents.then_some(&contents), ..surface };
             // One outline cuts the whole surface at once, unless the shadows are cast from what it cuts.
             let cut = surface.shares_edge()
                 && !splatted
@@ -1743,11 +1765,10 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                     }
                 }
             };
-            let strokes_under = n.strokes_under_children();
             if strokes_under {
                 stroke(pix);
             }
-            if !matches!(n.kind, NodeKind::BooleanOp { .. }) && !n.children.is_empty() && !n.hides_contents() {
+            if !(cut && with_contents) && !matches!(n.kind, NodeKind::BooleanOp { .. }) && !n.children.is_empty() && !n.hides_contents() {
                 if clips {
                     draw_children_clipped(ctx, pix, n, xf, depth, outline.as_ref().map(|(p, _)| p));
                 } else {

@@ -4,7 +4,7 @@
 //! past the edge at full strength, and the outline then cuts what they come to.
 
 use figcraft_geom::{Affine, BezPath, Shape};
-use tiny_skia::{FillRule, IntRect, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
+use tiny_skia::{FillRule, IntRect, Mask, MaskType, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
 
 use crate::draw::ts_transform;
 
@@ -16,6 +16,10 @@ pub(crate) type Inner<'a> = &'a dyn Fn(&mut Pixmap, (i32, i32), bool);
 /// coverage of the shape to cut them by, or already cut with none.
 pub(crate) type Back<'a> = (&'a Pixmap, Option<&'a Pixmap>);
 
+/// Draws what a frame clips onto a pixmap (placed by the transform) that started as the pixels at
+/// the given place of the one below, and goes back there through the mask.
+pub(crate) type Contents<'a> = &'a dyn Fn(&mut Pixmap, Affine, &Pixmap, (i32, i32), &Mask);
+
 /// What a layer paints besides its fills, within the same outline.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Surface<'a> {
@@ -23,12 +27,14 @@ pub(crate) struct Surface<'a> {
     pub back: Option<Back<'a>>,
     /// Its inner shadows, over the fills.
     pub inner: Option<Inner<'a>>,
+    /// What it clips, over all that, where the outline cuts it with the rest.
+    pub contents: Option<Contents<'a>>,
 }
 
 impl Surface<'_> {
     /// Whether there is more than the fills to cut by the outline.
     pub fn shares_edge(&self) -> bool {
-        self.back.is_some_and(|(_, cover)| cover.is_some()) || self.inner.is_some()
+        self.back.is_some_and(|(_, cover)| cover.is_some()) || self.inner.is_some() || self.contents.is_some()
     }
 
     /// The backdrop effects alone, cut by the shape, onto the layer's empty pixmap.
@@ -45,12 +51,21 @@ impl Surface<'_> {
         }
     }
 
-    /// Draw the backdrop effects, `fills` and inner shadows onto `pix`, cut together by `path`
+    /// Draw the backdrop effects, `fills`, inner shadows and contents onto `pix`, cut together by `path`
     /// (by `rule`, placed by `xf`). `fills` paints the path it is given, which covers all of the
     /// pixmap it draws into, placed by the transform. False, with nothing drawn, when it can't
-    /// (past the layer budget).
-    pub fn draw_cut(&self, pix: &mut Pixmap, path: &BezPath, rule: FillRule, xf: Affine, fills: impl FnOnce(&mut Pixmap, &Path, Affine)) -> bool {
-        let Some(edge) = lines(path, xf) else { return true };
+    /// (past the layer budget). `system`: the edge is as the system's graphics draw it
+    /// ([`crate::fine_edges`]).
+    pub fn draw_cut(
+        &self,
+        pix: &mut Pixmap,
+        (path, rule): (&BezPath, FillRule),
+        xf: Affine,
+        system: bool,
+        fills: impl FnOnce(&mut Pixmap, &Path, Affine),
+    ) -> bool {
+        let edge = if system { crate::draw::ts_path(&(xf * path.clone())) } else { lines(path, xf) };
+        let Some(edge) = edge else { return true };
         let Some(area) = pixels(edge.bounds(), pix) else { return true };
         let (x, y, w, h) = (area.x(), area.y(), area.width(), area.height());
         let at = Affine::translate((-f64::from(x), -f64::from(y))) * xf;
@@ -62,13 +77,17 @@ impl Surface<'_> {
         };
         let Some(_held) = crate::layer_budget::Held::take(w, h, 3) else { return false };
         let (Some(mut drawn), Some(mut cover)) = (copy(pix, area), Pixmap::new(w, h)) else { return false };
-        cover.fill_path(&edge, &white(), rule, Transform::from_translate(-x as f32, -y as f32), None);
+        let to = Transform::from_translate(-x as f32, -y as f32);
+        crate::fine_edges::fill(&mut cover, &edge, &white(), rule, to, system);
         if let Some((b, _)) = self.back {
             drawn.draw_pixmap(-x, -y, b.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
         fills(&mut drawn, &everywhere, at);
         if let Some(f) = self.inner {
             f(&mut drawn, (-x, -y), true);
+        }
+        if let Some(f) = self.contents {
+            f(&mut drawn, at, pix, (x, y), &Mask::from_pixmap(cover.as_ref(), MaskType::Alpha));
         }
         mix(pix, (x as u32, y as u32), &drawn, &cover);
         true

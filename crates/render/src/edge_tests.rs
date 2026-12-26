@@ -137,3 +137,33 @@ fn a_child_outside_a_blurring_frame_sees_the_backdrop_unblurred() {
     let worst = draw(false).iter().zip(&draw(true)).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
     assert!(worst <= 2.0, "a pixel is {worst} levels off");
 }
+
+/// The system cuts a frame's fills and what it clips together: a dark photo filling a round white
+/// frame on a dark page lets none of the white through at the edge, and what only covers half of
+/// the frame leaves the other half's edge as it is without it.
+#[test]
+fn the_system_cuts_what_a_frame_clips_with_its_fills() {
+    let draw = |system: bool, child: Option<f64>| {
+        let mut d = Document::new("contents");
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, background, .. } = &mut d.get_mut(page).unwrap().kind {
+            (*system_drawing, *background) = (system, Color::BLACK);
+        }
+        let f = d.create(page, NodeKind::Frame, "Round", 10.0, 10.0, 40.0, 40.0).unwrap();
+        let n = d.get_mut(f).unwrap();
+        (n.fills, n.clip, n.corners.radii) = (vec![Paint::solid(Color::WHITE)], true, [20.0; 4]);
+        if let Some(w) = child {
+            let c = d.create(f, NodeKind::Rectangle, "Photo", 0.0, 0.0, w, 40.0).unwrap();
+            d.get_mut(c).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+        }
+        let opts = Options { background: Some(Color::BLACK), ..Default::default() };
+        red(&render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 60, height: 60 }, &opts).unwrap())
+    };
+    assert!(draw(false, Some(40.0)).iter().any(|v| *v > 40.0), "elsewhere each is cut on its own");
+    assert!(draw(true, Some(40.0)).iter().all(|v| *v < 2.0));
+    let (half, bare) = (draw(true, Some(20.0)), draw(true, None));
+    for (i, (h, b)) in half.iter().zip(&bare).enumerate() {
+        let want = if i % 60 < 30 { 0.0 } else { *b };
+        assert!((h - want).abs() < 2.0, "({}, {}): {h}, not {want}", i % 60, i / 60);
+    }
+}
