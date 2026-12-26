@@ -195,6 +195,57 @@ pub fn blur(p: &mut Pixmap, sigma: f64) {
     transpose(&a, p.data_mut().as_chunks_mut::<4>().0, h, w);
 }
 
+/// How wide the system's own graphics blur a small shadow: its radius in pixels, and the Gaussian
+/// deviation of what they draw. Measured on edges they shade; from the last radius on it is half
+/// the radius.
+const SMALL_SHADOWS: [(f64, f64); 7] = [(0.0, 0.75), (1.0, 0.83), (2.0, 1.04), (4.0, 1.47), (6.0, 2.31), (8.0, 3.28), (10.0, 5.0)];
+
+/// Blur a shadow of `radius` pixels: [`blur`] at half the radius, or as the `system`'s own graphics
+/// blur one (see [`SMALL_SHADOWS`]).
+pub fn blur_shadow(p: &mut Pixmap, radius: f64, system: bool) {
+    let small = SMALL_SHADOWS.windows(2).find_map(|w| match *w {
+        [(from, low), (to, high)] if system && radius > 0.0 && (from..to).contains(&radius) => {
+            Some(low + (high - low) * (radius - from) / (to - from))
+        }
+        _ => None,
+    });
+    match small {
+        Some(sigma) => small_gaussian(p, sigma),
+        None => blur(p, radius / 2.0),
+    }
+}
+
+/// A true Gaussian blur of the whole pixmap: for a `sigma` of a pixel or two, where the box passes
+/// of [`blur`] are too coarse.
+fn small_gaussian(p: &mut Pixmap, sigma: f64) {
+    let reach = (sigma * 3.0).ceil() as usize;
+    let weights: Vec<f32> = (0..=2 * reach).map(|i| (-0.5 * ((i as f64 - reach as f64) / sigma).powi(2)).exp() as f32).collect();
+    let sum: f32 = weights.iter().sum();
+    let (w, h) = (p.width() as usize, p.height() as usize);
+    // Transparent all round, as `blur` has it.
+    let rows = |src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize| {
+        let mut wide = vec![[0.0_f32; 4]; w + 2 * reach];
+        for (src, dst) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+            for (to, from) in wide.iter_mut().skip(reach).zip(src) {
+                *to = from.map(f32::from);
+            }
+            for (under, out) in wide.windows(weights.len()).zip(dst) {
+                let mut at = [0.0_f32; 4];
+                for (px, k) in under.iter().zip(&weights) {
+                    at.iter_mut().zip(px).for_each(|(a, v)| *a += v * k);
+                }
+                *out = at.map(|v| (v / sum).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+    };
+    let mut a = vec![[0u8; 4]; w * h];
+    let mut b = vec![[0u8; 4]; w * h];
+    rows(p.data().as_chunks::<4>().0, &mut a, w);
+    transpose(&a, &mut b, w, h);
+    rows(&b, &mut a, h);
+    transpose(&a, p.data_mut().as_chunks_mut::<4>().0, h, w);
+}
+
 /// For each `x`, the largest (`grow`) or smallest value of `src` over `x - r ..= x + r` (clipped
 /// to its ends) into `out`, in constant time per value whatever `r` (van Herk / Gil-Werman: the
 /// window spans at most two blocks of `2r + 1`, from the running extremes within each block).
