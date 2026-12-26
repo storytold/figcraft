@@ -583,6 +583,20 @@ pub(super) fn paint_set(s: &mut Session, p: &Value, fills: bool) -> Result<Value
     paint_set_in(s, p, fills, true)
 }
 
+/// A shared gradient starts in the selection's unit square. Each layer stores ordinary
+/// local handles, so moving a layer later takes its part of the gradient with it.
+fn gradient_span(doc: &figcraft_doc::Document, ids: &[NodeId]) -> Result<figcraft_geom::Affine> {
+    use figcraft_geom::Affine;
+    let invalid = || bad("fill.set", "spanGradient needs at least two layers on one page with non-empty combined bounds");
+    let Some(&first) = ids.first() else { return Err(invalid()) };
+    let page = doc.page_of(first).ok_or_else(invalid)?;
+    if ids.iter().all(|id| *id == first) || ids.iter().any(|id| *id == page || doc.page_of(*id) != Some(page)) {
+        return Err(invalid());
+    }
+    let bounds = doc.bounds_of(ids).filter(|r| r.is_finite() && r.width() > 0.0 && r.height() > 0.0).ok_or_else(invalid)?;
+    Ok(Affine::translate(bounds.origin().to_vec2()) * Affine::scale_non_uniform(bounds.width(), bounds.height()))
+}
+
 /// [`paint_set`]; `to_regions`: whether the regions selected (or named) on a vector take the
 /// edit in their own fills (#1875), as for `fill.set`; `fill.pattern` always sets the layer's.
 fn paint_set_in(s: &mut Session, p: &Value, fills: bool, to_regions: bool) -> Result<Value> {
@@ -594,6 +608,14 @@ fn paint_set_in(s: &mut Session, p: &Value, fills: bool, to_regions: bool) -> Re
         None => None,
     };
     let col = color(p, "color");
+    let span = if parse::<bool>(cmd, p, "spanGradient")?.unwrap_or(false) {
+        if col.is_some() || !matches!(new_paint.as_ref().map(|p| &p.kind), Some(figcraft_color::PaintKind::Gradient(_))) {
+            return Err(bad(cmd, "spanGradient needs a gradient paint without a color override"));
+        }
+        Some(gradient_span(s.doc()?, &ids)?)
+    } else {
+        None
+    };
     // The edit of one paint slot, the same for a layer's list and a region's.
     let edit_slot = |slot: &mut figcraft_color::Paint| {
         if let Some(np) = &new_paint {
@@ -621,6 +643,9 @@ fn paint_set_in(s: &mut Session, p: &Value, fills: bool, to_regions: bool) -> Re
         }
     };
     if let Some(sets) = fill_regions(s, cmd, p, &ids)?.filter(|_| fills && to_regions) {
+        if span.is_some() {
+            return Err(bad(cmd, "spanGradient applies to whole layers, not vector regions"));
+        }
         let image_dims = s.doc().ok().and_then(|d| match &new_paint {
             Some(figcraft_color::Paint { kind: figcraft_color::PaintKind::Image(img), .. })
                 if img.scale_mode == figcraft_color::ImageScaleMode::Crop =>
@@ -676,6 +701,7 @@ fn paint_set_in(s: &mut Session, p: &Value, fills: bool, to_regions: bool) -> Re
     });
     let doc = s.doc_mut()?;
     for i in &ids {
+        let local = span.map(|frame| doc.world_transform(*i).inverse() * frame);
         let n = doc.get_mut(*i)?;
         if fills {
             crate::cmd::lists::take_character_fills(n);
@@ -688,6 +714,16 @@ fn paint_set_in(s: &mut Session, p: &Value, fills: bool, to_regions: bool) -> Re
         let Some(slot) = list.get_mut(at) else { return Err(bad(cmd, format!("no paint at index {at}"))) };
         let old = slot.clone();
         edit_slot(slot);
+        if let (Some(local), figcraft_color::PaintKind::Gradient(g)) = (local, &mut slot.kind) {
+            use figcraft_render::paint::paint_side;
+            for handle in [&mut g.from, &mut g.to, &mut g.width] {
+                let p = local * figcraft_geom::Point::from(*handle);
+                *handle = (p.x / paint_side(n.width), p.y / paint_side(n.height));
+                if !handle.0.is_finite() || !handle.1.is_finite() {
+                    return Err(bad(cmd, "cannot span a gradient across a singular layer transform"));
+                }
+            }
+        }
         if let Some((iw, ih)) = image_dims
             && let figcraft_color::PaintKind::Image(img) = &mut slot.kind
             && img.scale_mode == figcraft_color::ImageScaleMode::Crop
