@@ -1784,7 +1784,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                 && !n.hides_contents()
                 && (!(strokes_under && n.has_visible_stroke()) || border == Some(Border::Together))
                 && n.fills.iter().any(|f| f.visible && f.opacity > 0.0)
-                && !clip_covers(n, xf, (pix.width(), pix.height()));
+                && !clip_covers(n, xf, (pix.width(), pix.height()), ctx.system_edges);
             let contents = |p: &mut Pixmap, at: Affine, below: &Pixmap, place: (i32, i32), clip: &Mask| {
                 let under = Under { clip: Some(clip), replaces: true, ..Under::new(below, place, ctx.under) };
                 if with_contents {
