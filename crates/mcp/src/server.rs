@@ -119,6 +119,10 @@ impl Backend for AsAgent<'_> {
         self.inner.describe()
     }
 
+    fn applies_roots(&self) -> bool {
+        self.inner.applies_roots()
+    }
+
     fn render_png(&mut self, ids: &[u64], scale: f64) -> Result<Vec<u8>, String> {
         self.inner.render_png(ids, scale)
     }
@@ -295,6 +299,15 @@ impl Server {
     }
 
     fn request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        if self.roots.is_some() && !self.backend.applies_roots() {
+            return Err((
+                INTERNAL_ERROR,
+                format!(
+                    "automation roots are set but {} runs files under its own policy, so they can't be enforced here: nothing was done (use the app's own agent folders, or a headless server)",
+                    self.backend.describe()
+                ),
+            ));
+        }
         match method {
             "initialize" => {
                 self.agent = client_name(params);

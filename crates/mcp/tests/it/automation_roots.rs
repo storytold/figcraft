@@ -135,3 +135,30 @@ fn agent_folders_names_the_roots() {
     assert_eq!(answer["confined"], true, "{answer}");
     assert!(answer["write_folder"].as_str().is_some_and(|w| w.ends_with("out")), "{answer}");
 }
+
+/// A backend that runs in another process, under a policy of its own (as an attached app does).
+struct Elsewhere;
+
+impl figcraft_mcp::Backend for Elsewhere {
+    fn call(&mut self, _: &str, _: Value) -> Result<Value, String> {
+        panic!("a request must not reach a backend the roots can't confine");
+    }
+    fn has_ui(&self) -> bool {
+        false
+    }
+    fn describe(&self) -> String {
+        "another app".into()
+    }
+    fn applies_roots(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn roots_over_a_backend_that_cannot_apply_them_refuse_every_request() {
+    let d = Dirs::new("elsewhere");
+    let mut s = Server::new(Box::new(Elsewhere)).with_roots(Some(Roots::new(&[d.p("in")], &[d.p("out")]).unwrap()));
+    let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).to_string();
+    let reply = s.handle_line(&line).unwrap();
+    assert!(reply.contains("can't be enforced"), "{reply}");
+}
