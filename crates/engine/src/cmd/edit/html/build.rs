@@ -38,6 +38,17 @@ pub(super) enum Whole {
     PaddingBox,
 }
 
+/// How a grid column follows its content.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Follows {
+    /// As wide as the content, less where there is no room, more where some is left.
+    Auto,
+    /// As before, but never more.
+    AutoAtMost,
+    Narrowest,
+    Widest,
+}
+
 /// The percentages in a layer's padding: its container may get another width than was expected.
 pub(super) struct Padding {
     pub holder: NodeId,
@@ -72,6 +83,8 @@ pub(super) struct Made {
     pub absolute: Vec<Absolute>,
     /// Layers with percentages in their padding.
     pub padding: BTreeMap<NodeId, Padding>,
+    /// The columns of grids that have some that follow their content.
+    pub columns: BTreeMap<NodeId, Vec<Option<Follows>>>,
     /// Borders, and the padding that is no percentage, on the left and right of each container.
     pub insides: BTreeMap<NodeId, f64>,
     /// Backgrounds, painted once the box has its size: (layer, images, size, element).
@@ -1111,12 +1124,26 @@ impl Builder<'_> {
             layout.cross_gap = if flow == Flow::Row { gaps[1] } else { gaps[0] };
         } else if flow == Flow::Grid {
             layout.cross_gap = gaps[1];
+            let align = s.get("justify-content").unwrap_or("normal");
             for (columns, name) in [(true, "grid-template-columns"), (false, "grid-template-rows")] {
-                let found = tracks(s.get(name), room.size[usize::from(!columns)], gaps[usize::from(!columns)]);
+                let found = track_list(s.get(name), room.size[usize::from(!columns)], gaps[usize::from(!columns)], false);
                 let found = found.unwrap_or_else(|why| {
                     self.note(&format!("`{name}`: {why}"), el);
-                    if columns { vec![GridTrack::fill(1.0)] } else { Vec::new() }
+                    if columns { vec![(GridTrack::fill(1.0), None)] } else { Vec::new() }
                 });
+                let (found, mut follows): (Vec<GridTrack>, Vec<Option<Follows>>) = found.into_iter().unzip();
+                if columns && !matches!(align, "normal" | "stretch") {
+                    let fills = found.iter().any(|t| t.sizing == figcraft_doc::Sizing::Fill);
+                    if found.is_empty() || (!fills && !matches!(align, "start" | "flex-start" | "left")) {
+                        self.note(&format!("`justify-content: {align}` of a grid is ignored"), el);
+                    }
+                    for f in follows.iter_mut().filter(|f| **f == Some(Follows::Auto)) {
+                        *f = Some(Follows::AutoAtMost);
+                    }
+                }
+                if columns && follows.iter().any(Option::is_some) {
+                    self.made.columns.insert(node, follows);
+                }
                 if columns {
                     layout.grid_columns = found.len().max(1) as u32;
                     layout.column_tracks = found;
@@ -1230,6 +1257,10 @@ impl Builder<'_> {
         self.doc.reparent(item, around, None)?;
         let own = self.doc.get(item)?.child_layout.clone();
         let n = self.doc.get_mut(around)?;
+        if flow == Flow::Grid {
+            // A cell asks what is directly in it for its least width.
+            n.child_layout.min_w = own.min_w.map(|w| w + pad[1] + pad[3]);
+        }
         (n.child_layout.grid_align_h, n.child_layout.grid_align_v) = (own.grid_align_h, own.grid_align_v);
         if let Some(l) = &mut n.layout {
             l.padding = pad;
@@ -1374,11 +1405,14 @@ fn cell(v: Option<&str>, tracks: usize) -> (Option<usize>, usize) {
 
 /// A `grid-template-*` list. `whole` is the room the tracks share, for percentages and `auto-fit`.
 fn tracks(v: Option<&str>, whole: Option<f64>, gap: f64) -> std::result::Result<Vec<GridTrack>, String> {
-    track_list(v, whole, gap, false)
+    Ok(track_list(v, whole, gap, false)?.into_iter().map(|(t, _)| t).collect())
 }
 
+/// A track, and how it follows its content where it does.
+type Track = (GridTrack, Option<Follows>);
+
 /// [`tracks`], or the ones inside a `repeat()`, which CSS doesn't let nest.
-fn track_list(v: Option<&str>, whole: Option<f64>, gap: f64, repeated: bool) -> std::result::Result<Vec<GridTrack>, String> {
+fn track_list(v: Option<&str>, whole: Option<f64>, gap: f64, repeated: bool) -> std::result::Result<Vec<Track>, String> {
     let mut out = Vec::new();
     for t in parts(v.filter(|v| *v != "none").unwrap_or(""), b' ') {
         if let Some(args) = super::function(t, "repeat") {
@@ -1407,10 +1441,14 @@ fn track_list(v: Option<&str>, whole: Option<f64>, gap: f64, repeated: bool) -> 
         } else {
             let t = super::function(t, "minmax").and_then(|a| a.split_once(',')).map_or(t, |(_, max)| max.trim());
             out.push(match (t.strip_suffix("fr").and_then(number), length(t).and_then(|l| l.of(whole))) {
-                (Some(fr), _) => GridTrack::fill(fr.max(0.0)),
-                (_, Some(px)) => GridTrack::fixed(px.max(0.0)),
-                _ if matches!(t, "auto" | "min-content" | "max-content") => GridTrack::hug(),
-                _ => return Err(format!("the track `{t}` is not supported")),
+                (Some(fr), _) => (GridTrack::fill(fr.max(0.0)), None),
+                (_, Some(px)) => (GridTrack::fixed(px.max(0.0)), None),
+                _ => match t {
+                    "auto" => (GridTrack::hug(), Some(Follows::Auto)),
+                    "min-content" => (GridTrack::hug(), Some(Follows::Narrowest)),
+                    "max-content" => (GridTrack::hug(), Some(Follows::Widest)),
+                    _ => return Err(format!("the track `{t}` is not supported")),
+                },
             });
         }
         if out.len() > 100 {
@@ -1442,6 +1480,7 @@ pub(super) fn page(
         leveled: BTreeSet::new(),
         absolute: Vec::new(),
         padding: BTreeMap::new(),
+        columns: BTreeMap::new(),
         insides: BTreeMap::new(),
         backgrounds: Vec::new(),
         radii: Vec::new(),

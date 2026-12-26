@@ -495,7 +495,35 @@ fn auto_columns_are_as_wide_as_their_content() {
     is(grid("1fr auto", &part(10), &part(60)), 220.0, 240.0, 60.0);
     // 280 px less 60 and 40: each gets half of what is left.
     is(grid("auto auto", &part(60), &part(40)), 150.0, 170.0, 130.0);
+    let sized = |w: u32| format!("<div style='width:{w}px;height:10px'></div>");
+    let row = |style: &str, a: &str, b: &str| {
+        let p = Page::html(&format!("<div style='display:grid;width:300px;{style}'><div id=a>{a}</div><div id=b>{b}</div></div>"));
+        ((p.at("a").width(), p.at("b").x0 - p.at("a").x0, p.at("b").width()), p.left_out())
+    };
+    let (got, left_out) = row("grid-template-columns:max-content 100px", &sized(60), &sized(100));
+    is(got, 60.0, 60.0, 100.0);
+    assert!(left_out.is_empty(), "{left_out:?}");
+    let (got, left_out) = row("grid-template-columns:auto auto;justify-content:start", &sized(100), &sized(50));
+    is(got, 100.0, 100.0, 50.0);
+    assert!(left_out.is_empty(), "{left_out:?}");
+    let (got, left_out) = row("grid-template-columns:auto auto;justify-content:center", &sized(100), &sized(50));
+    is(got, 100.0, 100.0, 50.0);
+    assert!(left_out.iter().any(|w| w.contains("justify-content: center")), "{left_out:?}");
+    let p = Page::html(
+        "<div style='display:grid;width:200px;grid-template-columns:1fr 1fr'><div id=a style='min-width:120px;margin:0 10px;padding:10%'><div id=ka style='height:9px'></div></div>
+         <div id=b style='box-sizing:border-box;padding:10%'><div id=kb style='height:9px'></div></div></div>",
+    );
+    let (a, b) = (p.at("ka").x0 - p.at("a").x0, p.at("kb").x0 - p.at("b").x0);
+    assert!(close(a, 14.0) && close(b, 6.0) && close(p.at("a").width(), 148.0), "margins count for the cell: {a} {b}");
     if has_fonts() {
+        let nowrap = |text: &str| {
+            Page::html(&format!(
+                "<div style='display:grid;width:300px;grid-template-columns:auto 1fr'><div id=a style='width:60px;height:9px'></div><div id=b style='white-space:nowrap;text-align:right'>{text}</div></div>"
+            ))
+        };
+        assert!(close(nowrap("short").at("b").width(), 240.0));
+        let p = nowrap(&"long ".repeat(40));
+        assert!(p.at("b").width() > 300.0 && p.at("b").height() < 40.0, "{:?}", p.at("b"));
         let words = "word ".repeat(80);
         let (a, _, b) = grid("auto 100px", &words, "x");
         assert!(close(a, 180.0) && close(b, 100.0), "text wraps in the room there is: {a} {b}");
