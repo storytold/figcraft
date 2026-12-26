@@ -302,6 +302,8 @@ pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
                 "visible": s.get("isEnabled").and_then(Value::as_bool).unwrap_or(true),
                 "radius": num(s, "blurRadius").unwrap_or(0.0).clamp(0.0, 1e6),
                 "spread": num(s, "spread").unwrap_or(0.0),
+                // Sketch casts a shadow from the layer's outline, filled solid (measured).
+                "shadowFromOutline": ty == "DROP_SHADOW",
                 "offset": {"x": num(s, "offsetX").unwrap_or(0.0), "y": num(s, "offsetY").unwrap_or(0.0)},
                 "color": c,
             }));

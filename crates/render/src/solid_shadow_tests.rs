@@ -1,0 +1,166 @@
+//! Drop shadows cast from the layer's outline, filled solid ([`Shadow::from_outline`]).
+
+use figcraft_color::{Color, Paint};
+use figcraft_doc::{Document, Effect, EffectKind, NodeId, NodeKind, Shadow};
+
+use crate::{Pixmap, View, render_node, render_nodes_into};
+
+/// A sharp black shadow cast from the outline, by `offset`, grown by `spread`.
+fn shadow(offset: (f64, f64), spread: f64) -> Effect {
+    let s = Shadow { color: Color::BLACK, offset, radius: 0.0, spread, from_outline: true, ..Shadow::default() };
+    Effect { kind: EffectKind::DropShadow(s), visible: true }
+}
+
+/// A 40 × 40 layer of `kind` at (30, 20) with a grey fill at `opacity`.
+fn layer(kind: NodeKind, opacity: f32, fx: Vec<Effect>) -> (Document, NodeId) {
+    let mut d = Document::new("solid");
+    let p = d.first_page().unwrap();
+    let n = d.create(p, kind, "L", 30.0, 20.0, 40.0, 40.0).unwrap();
+    let node = d.get_mut(n).unwrap();
+    (node.fills, node.clip, node.effects) = (vec![Paint::solid(Color::from_hex("787878").unwrap())], false, fx);
+    node.fills[0].opacity = opacity;
+    (d, n)
+}
+
+/// The alpha at each page point of node `id`, drawn alone.
+fn alphas<const N: usize>(d: &Document, id: NodeId, at: [(u32, u32); N]) -> [u8; N] {
+    let mut pix = Pixmap::new(140, 140).unwrap();
+    render_nodes_into(d, &[id], &View { origin: (0.0, 0.0), scale: 1.0, width: 140, height: 140 }, &mut pix);
+    at.map(|(x, y)| pix.pixel(x, y).unwrap().alpha())
+}
+
+#[test]
+fn a_translucent_fill_casts_at_full_strength() {
+    for kind in [NodeKind::Rectangle, NodeKind::Frame] {
+        for opacity in [0.01, 0.5, 1.0] {
+            let (d, n) = layer(kind.clone(), opacity, vec![shadow((0.0, 50.0), 0.0)]);
+            assert_eq!(alphas(&d, n, [(50, 69), (50, 90), (50, 110)]), [0, 255, 0], "{kind:?}, a fill at {opacity}");
+        }
+        // Behind the layer it stays hidden: only the fill shows there.
+        let (d, n) = layer(kind.clone(), 0.5, vec![shadow((10.0, 10.0), 0.0)]);
+        assert_eq!(alphas(&d, n, [(50, 40), (75, 65)]), [128, 255], "{kind:?}");
+    }
+}
+
+#[test]
+fn a_child_outside_its_frame_casts_nothing_for_it() {
+    let (mut d, n) = layer(NodeKind::Frame, 1.0, vec![shadow((0.0, 50.0), 0.0)]);
+    let c = d.create(n, NodeKind::Rectangle, "C", 30.0, 10.0, 25.0, 15.0).unwrap();
+    d.get_mut(c).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    assert_eq!(alphas(&d, n, [(80, 35), (80, 85), (60, 85)]), [255, 0, 255], "the child, below it, below the frame");
+}
+
+/// Another shadow of the frame, cast from its pixels, stays behind the child as it does alone.
+#[test]
+fn a_shadow_from_the_pixels_beside_it_is_hidden_by_them() {
+    let at = |marked: bool| {
+        let mut other = shadow((6.0, 0.0), 0.0);
+        if let EffectKind::DropShadow(s) = &mut other.kind {
+            s.from_outline = false;
+        }
+        let mut fx = vec![other];
+        if marked {
+            fx.push(shadow((0.0, 60.0), 0.0));
+        }
+        let (mut d, n) = layer(NodeKind::Frame, 1.0, fx);
+        let c = d.create(n, NodeKind::Rectangle, "C", 30.0, 10.0, 25.0, 15.0).unwrap();
+        d.get_mut(c).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+        d.get_mut(c).unwrap().fills[0].opacity = 0.5;
+        alphas(&d, n, [(80, 35), (87, 35), (73, 25)])
+    };
+    assert_eq!(at(true), at(false));
+}
+
+#[test]
+fn it_spreads_and_moves_by_fractions_of_a_pixel() {
+    for opacity in [0.5, 1.0] {
+        let (d, n) = layer(NodeKind::Frame, opacity, vec![shadow((0.0, 0.0), 0.5)]);
+        assert_eq!(alphas(&d, n, [(50, 18), (50, 19)]).map(|a| a.div_ceil(4)), [0, 32], "spread, a fill at {opacity}");
+        let (d, n) = layer(NodeKind::Frame, opacity, vec![shadow((0.5, 50.5), 0.0)]);
+        assert_eq!(alphas(&d, n, [(50, 70), (50, 71), (30, 90), (70, 90)]).map(|a| a.div_ceil(4)), [32, 64, 32, 32], "moved, a fill at {opacity}");
+    }
+}
+
+/// The fill and an outside stroke shrink as one shape: a square 40 wide with a stroke of 4 casts one 48
+/// wide, 42 when shrunk by 3.
+#[test]
+fn a_stroked_layer_shrinks_as_one_shape() {
+    for (kind, marked) in [(NodeKind::Rectangle, true), (NodeKind::Frame, true), (NodeKind::Rectangle, false)] {
+        let (mut d, n) = layer(kind.clone(), 1.0, vec![shadow((0.0, 60.0), -3.0)]);
+        let node = d.get_mut(n).unwrap();
+        if let EffectKind::DropShadow(s) = &mut node.effects[0].kind {
+            s.from_outline = marked;
+        }
+        node.clip = true;
+        node.strokes = vec![Paint::solid(Color::WHITE)];
+        (node.stroke.weight, node.stroke.align) = (4.0, figcraft_doc::StrokeAlign::Outside);
+        let at = alphas(&d, n, [(50, 78), (50, 79), (50, 81), (50, 100), (50, 120), (50, 121), (28, 100), (29, 100), (70, 100), (71, 100)]);
+        assert_eq!(at, [0, 255, 255, 255, 255, 0, 0, 255, 255, 0], "{kind:?}, from the outline {marked}");
+    }
+}
+
+/// An export takes in the spread an unclipped frame's shadow is drawn with.
+#[test]
+fn an_unclipped_frames_export_takes_in_the_spread() {
+    let (d, n) = layer(NodeKind::Frame, 1.0, vec![shadow((0.0, 0.0), 6.0)]);
+    let p = render_node(&d, n, 1.0).unwrap();
+    assert_eq!((p.width(), p.height()), (52, 52));
+}
+
+/// An export makes room for a frame's shadow round the frame, not round its children: theirs are
+/// taken in by themselves.
+#[test]
+fn an_export_grows_by_the_shadow_round_the_frame_alone() {
+    let size = |own: bool, child_shadow: bool| {
+        let (mut d, n) = layer(NodeKind::Frame, 1.0, if own { vec![shadow((0.0, 20.0), 0.0)] } else { vec![] });
+        let c = d.create(n, NodeKind::Rectangle, "C", 30.0, 25.0, 20.0, 10.0).unwrap();
+        let c = d.get_mut(c).unwrap();
+        c.fills = vec![Paint::solid(Color::WHITE)];
+        if child_shadow {
+            c.effects = vec![shadow((0.0, 9.0), 0.0)];
+        }
+        let p = render_node(&d, n, 1.0).unwrap();
+        (p.width(), p.height())
+    };
+    // The child reaches 10 past the right edge, and its shadow 4 past the bottom one.
+    assert_eq!([size(false, false), size(false, true)], [(50, 40), (50, 44)]);
+    // The frame's shadow reaches 20 below the frame, past the child's.
+    assert_eq!([size(true, false), size(true, true)], [(50, 60), (50, 60)]);
+}
+
+/// A group has no outline of its own: its pixels cast the shadow, as without the mark.
+#[test]
+fn a_group_casts_from_its_pixels() {
+    let mut d = Document::new("group");
+    let p = d.first_page().unwrap();
+    let g = d.create(p, NodeKind::Group, "G", 30.0, 20.0, 40.0, 40.0).unwrap();
+    let r = d.create(g, NodeKind::Rectangle, "R", 0.0, 0.0, 25.0, 40.0).unwrap();
+    d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    d.get_mut(g).unwrap().effects = vec![shadow((0.0, 50.0), 0.0)];
+    assert_eq!(alphas(&d, g, [(40, 90), (60, 90)]), [255, 0]);
+}
+
+/// A colour emoji has no outline to cast from, or one that isn't what it draws: its shadow comes from
+/// its pixels. (Skips where the machine has no colour emoji face: no font ships here.)
+#[test]
+fn a_colour_emoji_casts_from_its_pixels() {
+    figcraft_text::scan_system_fonts();
+    let face =
+        figcraft_text::db().write().unwrap().emoji_fallbacks().into_iter().find(|f| f.has_color()).map(|f| (f.family.clone(), f.style.clone()));
+    let Some((family, style)) = face else { return };
+    let shadowed = |from_outline| {
+        let mut d = Document::new("emoji");
+        let p = d.first_page().unwrap();
+        let mut t = figcraft_doc::TextData::new("\u{1F600}");
+        (t.style.font_family, t.style.font_style, t.style.font_size) = (family.clone(), style.clone(), 40.0);
+        let n = d.create(p, NodeKind::Text(t.into()), "T", 10.0, 0.0, 100.0, 60.0).unwrap();
+        let s = Shadow { color: Color::BLACK, offset: (0.0, 70.0), radius: 0.0, from_outline, ..Shadow::default() };
+        d.get_mut(n).unwrap().effects = vec![Effect { kind: EffectKind::DropShadow(s), visible: true }];
+        let mut pix = Pixmap::new(140, 140).unwrap();
+        render_nodes_into(&d, &[n], &View { origin: (0.0, 0.0), scale: 1.0, width: 140, height: 140 }, &mut pix);
+        pix.pixels()[140 * 70..].iter().map(|p| p.alpha()).collect::<Vec<_>>()
+    };
+    let marked = shadowed(true);
+    assert!(marked.iter().filter(|a| **a == 255).count() > 200, "the emoji's shadow");
+    assert!(marked == shadowed(false), "cast from the pixels");
+}
