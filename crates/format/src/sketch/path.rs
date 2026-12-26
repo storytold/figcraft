@@ -32,8 +32,11 @@ pub(crate) enum Shape {
 pub(crate) fn fills_box(l: &Value) -> bool {
     let Some(points) = l.get("points").and_then(Value::as_array).filter(|p| p.len() == 4) else { return true };
     let points: Option<Vec<_>> = points.iter().map(|p| p.get("point").and_then(Value::as_str).and_then(parse_point)).collect();
-    let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
-    points.is_none_or(|ps| [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].iter().all(|c| ps.iter().any(|p| near(p.0, c.0) && near(p.1, c.1))))
+    // Within a hundredth of a unit, but never by more than a thousandth of the side.
+    let (w, h) = super::tree::size(l);
+    let near = |a: f64, b: f64, side: f64| (a - b).abs() < 1e-3 && (a - b).abs() * side < 0.01;
+    let at = |p: &(f64, f64), c: &(f64, f64)| near(p.0, c.0, w) && near(p.1, c.1, h);
+    points.is_none_or(|ps| [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].iter().all(|c| ps.iter().any(|p| at(p, c))))
 }
 
 /// `"{x, y}"` → `(x, y)`, both finite.

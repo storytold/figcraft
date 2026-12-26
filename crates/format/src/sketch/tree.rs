@@ -218,7 +218,8 @@ pub(crate) fn layer(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, root: 
         super::text::node(cx, l, &mut node);
     }
     if ty == "VECTOR" {
-        let shape = super::path::shape(cx, l, w, h)?;
+        let rounded = (class == "rectangle").then(|| style_radii(l)).flatten();
+        let shape = super::path::shape(cx, rounded.as_ref().unwrap_or(l), w, h)?;
         super::path::put_shape(cx, shape, &mut node);
     }
     mask(l, &mut node);
@@ -341,6 +342,17 @@ fn fade(cx: &mut Cx, l: &Value, node: JsonMap<String, Value>, world: Affine, w: 
 /// A Sketch 2025+ group that is a frame: it behaves as a frame or a graphic, or clips.
 pub(crate) fn is_frame(l: &Value) -> bool {
     matches!(l.get("groupBehavior").and_then(Value::as_i64), Some(1 | 2)) || l.get("clippingBehavior").and_then(Value::as_i64) == Some(1)
+}
+
+/// Rectangle `l` with the radii its style has for its corners on its points, where those have them in
+/// files without such a style. `None` for one without.
+fn style_radii(l: &Value) -> Option<Value> {
+    let radii: Vec<f64> = l.get("style")?.get("corners")?.get("radii")?.as_array()?.iter().filter_map(Value::as_f64).collect();
+    let mut l = l.clone();
+    for (i, p) in l.get_mut("points")?.as_array_mut()?.iter_mut().enumerate() {
+        p["cornerRadius"] = json!(radii.get(i).or(radii.first())?);
+    }
+    Some(l)
 }
 
 /// Corners kept in the style (Sketch 2025+: one radius for all, or one per corner from the top
