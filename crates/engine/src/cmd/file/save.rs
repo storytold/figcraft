@@ -477,7 +477,7 @@ fn check_destination(s: &Session, i: usize, path: &str, overwrite: bool) -> Resu
     // Refuse before preparing a background save. The writer still checks the path at use.
     crate::file_access::allow(path, crate::file_access::Access::Write).map_err(|e| {
         EngineError::Other(format!(
-            "{e}. To save the original in an open FigCraft window, ask the user to choose File ▸ Save in that tab. Saving elsewhere changes the tab's path."
+            "{e}. If only the agent is restricted, ask the user to choose File ▸ Save in that tab. If the window was started with write roots, manual saves must also stay within them. Saving elsewhere changes the tab's path."
         ))
     })?;
     if s.docs.iter().enumerate().any(|(j, d)| j != i && d.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, path))) {
