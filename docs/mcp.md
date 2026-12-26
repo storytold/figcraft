@@ -3451,7 +3451,7 @@ that isn't a component is refused. The document doesn't change.
 `style.bind {style, field, variable?}` binds a variable inside a shared style (no `variable`:
 unbinds): `fill` or `fills/<i>/color` and `fills/<i>/stops/<j>/color` on a paint style,
 `effects/<i>/<color|radius|spread|offsetX|offsetY|startRadius>` on an effect style,
-`layoutGrids/<i>/<size|count|gutter|offset>` on a grid style, `fontSize`, `lineHeight`,
+`layoutGrids/<i>/<size|count|gutter|offset|minSpan|maxSpan>` on a grid style, `fontSize`, `lineHeight`,
 `letterSpacing`, `fontWeight` (numbers; a weight picks the family's face nearest it and sets the
 `wght` axis of a variable font), `fontFamily`, `fontStyle` (strings; a bound weight and a bound style
 name replace each other) on a text style. Each layer using the style shows the
@@ -3664,8 +3664,15 @@ first, the last one is on top (the Design panel lists them the other way round, 
   (`fill.remove`, `stroke.remove`, `effect.remove`, `grid.remove`); a removed item's bindings go
   with it. Binding fields (`variable.bind {field}`): `fill` / `stroke` (the first paint's colour) or
   `fills/<i>/color` / `strokes/<i>/color`, `effects/<i>/<offsetX|offsetY|radius|startRadius|spread|color>`,
-  `layoutGrids/<i>/<size|count|gutter|offset>` (number variables; count is kept to 1–1000, size and
+  `layoutGrids/<i>/<size|count|gutter|offset|minSpan|maxSpan>` (number variables; count is kept to 1–1000, size and
   gutter are never negative). Moving a bound paint rewrites its key (`fill` becomes `fills/2/color`).
+- **Responsive layout guides.** For example, `grid.add` with
+  `{"grid":{"kind":"columns","align":"stretch","count":12,"gutter":24,"minSpan":1000,"maxSpan":2000}}`
+  centers the columns on the selected frame. Their combined width, including gutters, follows the
+  frame width less both margins (`offset`), down to 1000 and up to 2000. Rows use height instead.
+  Zero or Auto removes a limit. The minimum takes precedence over a smaller maximum, and fixed
+  gutters can never shrink. When the frame is too small, the grid extends equally past both sides.
+  The native document keeps the limits. Exports to `.fig` and Penpot warn that they omit them.
 - **Instance properties:** `variable.bind {ids: [instance], field: "componentProperties/<name>",
   variable}` drives a boolean property from a boolean variable and a text property from a string
   variable (other types are refused); the value follows the variable's modes like any binding, the

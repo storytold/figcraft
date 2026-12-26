@@ -1218,12 +1218,16 @@ fn effect_number_fields(fx: &figcraft_doc::Effect, i: usize) -> Vec<(&'static st
 /// use shows only while bound, so its chip can detach it.
 fn grid_number_fields(style: &Style, g: &figcraft_doc::LayoutGrid, i: usize) -> Vec<(&'static str, String, String)> {
     let lines = g.kind != GridKind::Grid;
+    let stretch = lines && g.align == figcraft_doc::GridAlign::Stretch;
+    let (min, max) = if g.kind == GridKind::Rows { (tr("Min H"), tr("Max H")) } else { (tr("Min W"), tr("Max W")) };
     let num = widgets::fmt_num_local;
     // A stretched grid has at least one band.
     let count = if crate::right::effects::auto_count(g) { tr("Auto").to_string() } else { num(f64::from(g.count.max(1))) };
     let all = [
         (tr("Count"), format!("layoutGrids/{i}/count"), count, lines),
         (tr("Gutter"), format!("layoutGrids/{i}/gutter"), num(g.gutter), lines),
+        (min, format!("layoutGrids/{i}/minSpan"), if g.min_span > 0.0 { num(g.min_span) } else { tr("Auto").to_string() }, stretch),
+        (max, format!("layoutGrids/{i}/maxSpan"), if g.max_span > 0.0 { num(g.max_span) } else { tr("Auto").to_string() }, stretch),
         (tr("Offset"), format!("layoutGrids/{i}/offset"), num(g.offset), lines && g.align != figcraft_doc::GridAlign::Center),
     ];
     all.into_iter()

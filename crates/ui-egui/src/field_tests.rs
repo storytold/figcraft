@@ -1780,6 +1780,24 @@ fn scroll_to(u: &mut Ui, id: Id) {
     }
 }
 
+#[test]
+fn a_stretched_rows_height_limit_can_be_cleared_and_undone() {
+    let (mut u, f) = grid_ui(json!({"kind": "rows", "align": "stretch", "count": 2, "gutter": 10}));
+    let max = Id::unique(("grid_field", "maxSpan", 0usize));
+    let height = |u: &Ui| {
+        let (_, ys) = figcraft_layout::grid_snap_lines(u.app.session.doc().unwrap(), f);
+        ys[3] - ys[0]
+    };
+    scroll_to(&mut u, max);
+    let initial = height(&u);
+    type_at(&mut u, max, "160");
+    assert_eq!(height(&u), 160.0);
+    type_at(&mut u, max, "Auto");
+    assert_eq!(height(&u), initial);
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(height(&u), 160.0);
+}
+
 /// The word for Auto types 0 only where 0 *is* the automatic value: a fixed layout grid's count
 /// does, an auto layout's gap (Auto there is "Space between") does not. Keying it on the field's
 /// placeholder said 0 everywhere, which turned the gap's mode off.

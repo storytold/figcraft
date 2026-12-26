@@ -380,7 +380,7 @@ pub(crate) fn remove_item(n: &mut Node, list: BoundList, index: usize) -> bool {
     true
 }
 
-/// Set `field` (`size|count|gutter|offset`) of layout grid `i` to a bound number.
+/// Set `field` (`size|count|gutter|offset|minSpan|maxSpan`) of layout grid `i` to a bound number.
 pub(crate) fn set_grid_field(grids: &mut [LayoutGrid], i: usize, field: &str, x: f64) {
     let Some(g) = grids.get_mut(i).filter(|_| x.is_finite()) else { return };
     match field {
@@ -388,11 +388,13 @@ pub(crate) fn set_grid_field(grids: &mut [LayoutGrid], i: usize, field: &str, x:
         "count" => g.count = x.round().clamp(1.0, 1000.0) as u32,
         "gutter" => g.gutter = x.max(0.0),
         "offset" => g.offset = x,
+        "minSpan" => g.min_span = x.max(0.0),
+        "maxSpan" => g.max_span = x.max(0.0),
         _ => {}
     }
 }
 
-/// Write bound numbers into a node's layout grids (`layoutGrids/<i>/<size|count|gutter|offset>`;
+/// Write bound numbers into a node's layout grids (`layoutGrids/<i>/<size|count|gutter|offset|minSpan|maxSpan>`;
 /// only what changed, so unchanged layers stay shared).
 pub(crate) fn apply_grid_bindings(doc: &mut Document, id: NodeId, sets: &[(usize, String, f64)]) {
     let Some(mut grids) = doc.node(id).map(|n| n.grids.clone()) else { return };

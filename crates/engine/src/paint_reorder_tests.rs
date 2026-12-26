@@ -188,6 +188,28 @@ fn inspect_names_the_variable_of_each_paint() {
 }
 
 #[test]
+fn responsive_grid_limits_follow_the_frame_and_variable_modes() {
+    let mut s = Session::new();
+    let f = id(ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 600, "height": 300})));
+    vars(&mut s);
+    ex(&mut s, "grid.add", json!({"ids": [f], "grid": {"kind": "columns", "count": 3, "gutter": 12, "offset": 20, "minSpan": 200, "maxSpan": 400}}));
+    let edges = |s: &Session, left: f64, right: f64| {
+        let (xs, _) = figcraft_layout::grid_snap_lines(s.doc().unwrap(), f);
+        assert!((xs[0] - left).abs() < 1e-8 && (xs[5] - right).abs() < 1e-8, "{xs:?}");
+    };
+    edges(&s, 100.0, 500.0); // the maximum centers the grid
+    ex(&mut s, "node.set", json!({"ids": [f], "props": {"width": 360}}));
+    edges(&s, 20.0, 340.0); // between bounds it follows the margins
+    ex(&mut s, "node.set", json!({"ids": [f], "props": {"width": 160}}));
+    edges(&s, -20.0, 180.0); // the minimum overflows evenly
+    ex(&mut s, "variable.set", json!({"variable": "gap", "mode": "Dark", "value": 240}));
+    ex(&mut s, "variable.bind", json!({"ids": [f], "field": "layoutGrids/0/minSpan", "variable": "gap"}));
+    edges(&s, 20.0, 140.0);
+    ex(&mut s, "variable.setMode", json!({"collection": "T", "mode": "Dark", "ids": [f]}));
+    edges(&s, -40.0, 200.0);
+}
+
+#[test]
 fn layout_grid_fields_bind_to_number_variables_and_follow_moves() {
     let mut s = Session::new();
     let f = id(ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300})));

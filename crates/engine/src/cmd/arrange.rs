@@ -531,6 +531,8 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
         for g in &mut n.grids {
             g.size *= k;
             g.gutter *= k;
+            g.min_span *= k;
+            g.max_span *= k;
             g.offset *= k;
         }
         for g in &mut n.guides {

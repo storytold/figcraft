@@ -569,7 +569,7 @@ fn grids_with(list: &[LayoutGrid], i: usize, f: impl FnOnce(&mut LayoutGrid)) ->
 
 /// Layout grid `i`'s settings: size (grids); count, type, width or height, margin or offset and
 /// gutter (columns and rows); colour. The numbers can be bound to number variables
-/// (`layoutGrids/<i>/<size|count|gutter|offset>`).
+/// (`layoutGrids/<i>/<size|count|gutter|offset|minSpan|maxSpan>`).
 fn grid_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], list: &[LayoutGrid], i: usize, g: &LayoutGrid) {
     let col = widgets::col_width(ui.available_width());
     let set = |f: &dyn Fn(&mut LayoutGrid)| json!({"ids": ids, "props": {"grids": grids_with(list, i, f)}});
@@ -642,6 +642,34 @@ fn grid_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], list: &[LayoutGr
                 });
                 widgets::sublabels(ui, tr("Gutter"), None);
                 row(ui, 32.0, |ui| field(app, ui, "gutter", g.gutter, &gutter));
+                let (min, max) = if cols { (tr("Min W"), tr("Max W")) } else { (tr("Min H"), tr("Max H")) };
+                widgets::sublabels(ui, min, Some(max));
+                row(ui, 32.0, |ui| {
+                    for (name, label, value) in [("minSpan", min, g.min_span), ("maxSpan", max, g.max_span)] {
+                        let key = format!("layoutGrids/{i}/{name}");
+                        let id = Id::unique(("grid_field", name, i));
+                        let e = crate::variable_ui::number_field_auto(
+                            app,
+                            ui,
+                            ids,
+                            &key,
+                            id,
+                            (value > 0.0).then_some(value),
+                            col,
+                            Lead::Named(label),
+                            "",
+                        );
+                        app.field_run(e, "node.set", |v| {
+                            set(&|x| {
+                                if name == "minSpan" {
+                                    x.min_span = v.max(0.0);
+                                } else {
+                                    x.max_span = v.max(0.0);
+                                }
+                            })
+                        });
+                    }
+                });
             }
             GridAlign::Center => {
                 widgets::sublabels(ui, span, Some(tr("Gutter")));
