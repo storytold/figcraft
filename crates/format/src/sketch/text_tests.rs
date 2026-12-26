@@ -225,6 +225,17 @@ fn font_variations() {
     assert_eq!(v.len(), 2, "{v:?}");
 }
 
+/// A kerning of 0 turns the font's own kerning off; with another one, or none, it stays on.
+#[test]
+fn a_kerning_of_zero_turns_the_fonts_off() {
+    for (kerning, kern) in [(json!(null), None), (json!(0), Some(false)), (json!(0.5), None)] {
+        let mut t = text("T", 0.0, 0.0, 200.0, 50.0, "AVATAR", &[(0, 6, "Helvetica", 40.0, BLACK)]);
+        t["attributedString"]["attributes"][0]["attributes"]["kerning"] = kerning.clone();
+        let (doc, _) = open(vec![t]);
+        assert_eq!(data(&doc, "T").features.get("kern").copied(), kern, "{kerning}");
+    }
+}
+
 /// Font references without font data are only the fonts the document uses: no note.
 #[test]
 fn font_references_without_data_are_no_embedded_fonts() {
