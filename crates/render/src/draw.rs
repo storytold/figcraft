@@ -53,6 +53,15 @@ pub struct Ctx<'a, 'd> {
     pub masking: bool,
     /// [`crate::Options::dark_sections`].
     pub dark_sections: bool,
+    /// The page drawn is one the system's own graphics draw ([`Document::system_drawing`]).
+    pub system_drawing: bool,
+}
+
+impl Ctx<'_, '_> {
+    /// Whether edges and images are drawn as the system draws them: in what isn't a quick preview.
+    fn system_edges(&self) -> bool {
+        self.system_drawing && !self.preview
+    }
 }
 
 /// What one render works out about layers with children, which a walk down their subtree finds:
@@ -258,11 +267,15 @@ fn paint_each(pix: &mut Pixmap, on: PaintArea, paints: &[Paint], w: f64, h: f64,
                 continue;
             };
             let t = ts_transform(Affine::translate((-f64::from(r.x()), -f64::from(r.y()))) * xf);
-            alone.fill_path(path, &tiny_skia::Paint { blend_mode: tiny_skia::BlendMode::SourceOver, ..paint }, rule, t, None);
+            let over = tiny_skia::Paint { blend_mode: tiny_skia::BlendMode::SourceOver, ..paint };
+            crate::fine_edges::fill(&mut alone, path, &over, rule, t, ctx.system_edges());
             crate::paint::composite(pix, (r.x(), r.y()), &alone, 1.0, p.blend);
             continue;
         }
-        pix.fill_path(path, &paint, rule, ts_transform(xf), mask);
+        match mask {
+            None => crate::fine_edges::fill(pix, path, &paint, rule, ts_transform(xf), ctx.system_edges()),
+            _ => pix.fill_path(path, &paint, rule, ts_transform(xf), mask),
+        }
     }
 }
 
@@ -1529,8 +1542,13 @@ fn covering(edges: &Edges, side: usize, at: f64, (lo, hi): (f64, f64), tol: f64)
 /// what lies under them show through (#544). Sides whose stretches match round to the nearest
 /// pixel alike; a side meeting part of a longer one, which keeps its place, rounds outward over
 /// it when both are [`opaque_box`]es (translucent, the strip drawn twice would show darker) and
-/// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage.
+/// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage. An
+/// export of a page the system draws ([`Ctx::system_drawing`]) moves none: its graphics fill each
+/// box where it lies, hairline and all.
 pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
+    if ctx.system_edges() {
+        return None;
+    }
     let b = snapping_box(n)?;
     let parent = n.parent?;
     if !lod::axis_aligned(xf) {
@@ -1899,7 +1917,7 @@ fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, dept
         let own_box = (square_aligned && clip.is_none()).then(|| n.local_rect().to_path(0.1));
         clip.or(own_box.as_ref()).and_then(ts_path).and_then(|cp| {
             let mut m = Mask::new(ir.width(), ir.height())?;
-            m.fill_path(&cp, FillRule::Winding, true, ts_transform(lxf));
+            crate::fine_edges::clip(&mut m, &cp, FillRule::Winding, ts_transform(lxf), ctx.system_edges());
             Some(m)
         })
     };

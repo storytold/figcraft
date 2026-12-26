@@ -79,6 +79,7 @@ pub fn cell_pixmap(
         casting: false,
         masking: false,
         dark_sections: false,
+        system_drawing: doc.system_drawing(src.id),
         bounds: &bounds,
     };
     let unrotated = src.transform.inverse();
