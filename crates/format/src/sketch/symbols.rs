@@ -173,7 +173,7 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
         node.insert("children".into(), json!([]));
         return Some(Value::Object(node));
     }
-    let Some(m) = cx.symbols.master(sid).cloned() else {
+    let Some(mut m) = cx.symbols.master(sid).cloned() else {
         cx.warn("instances of symbols that aren't in the file were imported as empty frames");
         let mut node = base(l, "FRAME", parent, world, w, h, root);
         node.insert("children".into(), json!([]));
@@ -184,9 +184,11 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
         cx.warn(format!("symbol {name} contains itself; the inner copy was left out"));
         return None;
     }
-    // Sketch 50 stores "not scaled" as 0.
-    if l.get("scale").and_then(Value::as_f64).is_some_and(|s| s.is_finite() && s != 0.0 && (s - 1.0).abs() > 1e-9) {
-        cx.warn("scaled symbol instances were imported at their size, unscaled");
+    // Scaled, the instance is laid out as its master at that scale; its layers follow once they
+    // have their overrides, which are in the master's lengths.
+    let scale = super::scale::of(l);
+    if let Some(k) = scale {
+        super::scale::lengths(&mut m, k, false);
     }
     let mut node = base(l, "INSTANCE", parent, world, w, h, root);
     node.insert("componentId".into(), json!(str_field(&m, "do_objectID").unwrap_or(sid)));
@@ -233,6 +235,11 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
         && let Some(layers) = copy.get_mut("layers").and_then(Value::as_array_mut)
     {
         super::style::tint_layers(layers, &t, 0);
+    }
+    if let Some(k) = scale {
+        for l in copy.get_mut("layers").and_then(Value::as_array_mut).into_iter().flatten() {
+            super::scale::lengths(l, k, true);
+        }
     }
     // The master's layers laid out for the instance's size, as Sketch does it.
     let (mw, mh) = size(&copy);
