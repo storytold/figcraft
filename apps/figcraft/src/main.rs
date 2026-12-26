@@ -612,13 +612,15 @@ fn main() -> eframe::Result {
     // The main window opens where it was (the first frame moves it onto a screen if none shows it).
     // One kept with its screen's scale opens neither maximized nor full screen: the restore moves
     // it onto that screen first (the system may open it at another screen's scale), then it takes
-    // its state.
+    // its state. No window opens full screen: one created full screen kept its windowed place on
+    // Windows, with the desktop showing above and left of it (#3141); the restore enters full
+    // screen on the first frame, once the window is placed.
     if let Some(w) = saved_main.filter(|_| start == services::Start::Restore) {
         if let Some([x, y, width, height]) = w.rect {
             viewport = viewport.with_position([x, y]).with_inner_size([width, height]);
         }
         if w.scale.is_none() {
-            viewport = viewport.with_maximized(w.maximized).with_fullscreen(w.fullscreen);
+            viewport = viewport.with_maximized(w.maximized);
         }
     }
     // Who draws the window frame is decided once, before the viewport is built, by the shared
