@@ -57,6 +57,11 @@ const MAX_ENTRIES: u64 = 100_000;
 /// Most bytes all members read may expand to together, and most one JSON member may.
 const MAX_TOTAL: u64 = 1 << 30;
 const MAX_JSON: u64 = 256 << 20;
+/// Most JSON values (containers and members) all parsed members may hold together.
+const MAX_JSON_VALUES: usize = 4_000_000;
+/// The note on an import that left a part of the file out because of [`MAX_JSON_VALUES`], so a
+/// caller can refuse to write the partial document over the file.
+pub const OVER_BUDGET_NOTE: &str = "parts of the file were left out: its JSON structure exceeds the import value budget";
 const MAX_NOTES: usize = 100;
 /// Longest SVG path data read for one shape.
 const MAX_PATH: usize = 4 << 20;
@@ -83,9 +88,18 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
     if !zip.read("mimetype", 256).ok().flatten().is_some_and(|m| m.starts_with(MIME)) {
         return Err(corrupt("not an XD file (no XD project type in `mimetype`)"));
     }
-    let manifest = read_json(&mut zip, "manifest")?.ok_or_else(|| corrupt("the file has no `manifest`"))?;
-    let resources = read_json(&mut zip, "resources/graphics/graphicContent.agc").ok().flatten().unwrap_or(Value::Null);
-    let interactions = read_json(&mut zip, "interactions/interactions.json");
+    let mut json_values = JsonBudget { left: MAX_JSON_VALUES, exceeded: false };
+    let manifest = read_json(&mut zip, "manifest", &mut json_values)?.ok_or_else(|| corrupt("the file has no `manifest`"))?;
+    let mut warnings = Vec::new();
+    let resources = match read_json(&mut zip, "resources/graphics/graphicContent.agc", &mut json_values) {
+        Ok(found) => found.unwrap_or(Value::Null),
+        Err(e) => {
+            warnings.push(format!("the shared colors, gradients, clip paths and text styles were skipped ({e})"));
+            Value::Null
+        }
+    };
+    let interactions = read_json(&mut zip, "interactions/interactions.json", &mut json_values);
+    let unread_links = interactions.as_ref().err().map(ToString::to_string);
     // A links file that isn't JSON, isn't an object (even `null`), or whose `interactions` isn't one, is damaged.
     let mut damaged_links = !matches!(interactions, Ok(None | Some(Value::Object(_))));
     let interactions = interactions.ok().flatten().unwrap_or(Value::Null);
@@ -94,7 +108,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
     let max_nodes = crate::fig::layer_budget(bytes.len());
     let mut cx = Cx {
         resources: &resources,
-        warnings: Vec::new(),
+        warnings,
         seen: BTreeSet::new(),
         ids: 0,
         nodes: 0,
@@ -105,7 +119,9 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
         board_order: Vec::new(),
         text_styles: BTreeMap::new(),
     };
-    if damaged_links {
+    if let Some(e) = unread_links {
+        cx.warn(format!("prototype links were not imported: their file could not be read ({e})"));
+    } else if damaged_links {
         cx.warn("prototype links were not imported: their file is damaged");
     }
     let definitions = cx.assets();
@@ -116,7 +132,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
             cx.warn("artboards with an unreadable folder name were skipped");
             continue;
         };
-        let agc = match read_json(&mut zip, &format!("artwork/{folder}/graphics/graphicContent.agc")) {
+        let agc = match read_json(&mut zip, &format!("artwork/{folder}/graphics/graphicContent.agc"), &mut json_values) {
             Ok(Some(agc)) => agc,
             _ => {
                 cx.warn("artboards whose layers are missing or damaged were skipped");
@@ -138,6 +154,10 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
     let (doc, more) = crate::rest::import_with_networks_plain(&json, &images, Vec::new(), max_nodes)?;
     let mut warnings = cx.warnings;
     warnings.extend(more);
+    // Past `MAX_NOTES` too: this one decides whether the file may be written over.
+    if json_values.exceeded {
+        warnings.push(OVER_BUDGET_NOTE.to_string());
+    }
     Ok((doc, warnings))
 }
 
@@ -885,8 +905,38 @@ fn argb_color(v: u64) -> Value {
     json!({"r": ch(16), "g": ch(8), "b": ch(0), "a": ch(24)})
 }
 
-fn read_json(zip: &mut craft_zip::Archive<'_>, name: &str) -> Result<Option<Value>, FormatError> {
+/// The JSON values the members still to parse may hold, and whether one was refused for holding more.
+struct JsonBudget {
+    left: usize,
+    exceeded: bool,
+}
+
+/// Read a JSON member, refusing it before serde builds its tree when it would take `budget` (the
+/// import-wide one) below zero. Outside strings each container, comma and colon covers at least
+/// one value or key, and the root counts one, so this overestimates; serde still checks the syntax.
+fn read_json(zip: &mut craft_zip::Archive<'_>, name: &str, budget: &mut JsonBudget) -> Result<Option<Value>, FormatError> {
     let Some(bytes) = zip.read(name, MAX_JSON).map_err(|e| corrupt(e.to_string()))? else { return Ok(None) };
+    let (mut count, mut quoted, mut escaped) = (1_usize, false, false);
+    for &byte in &bytes {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+        } else if byte == b'"' {
+            quoted = true;
+        } else if matches!(byte, b'[' | b'{' | b',' | b':') {
+            count += 1;
+        }
+    }
+    if count > budget.left {
+        budget.exceeded = true;
+        return Err(corrupt(format!("{name}: JSON structure exceeds import value budget")));
+    }
+    budget.left -= count;
     serde_json::from_slice(&bytes).map(Some).map_err(|e| corrupt(format!("{name}: {e}")))
 }
 

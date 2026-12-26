@@ -53,6 +53,82 @@ fn penpot_import_notes_reach_convert_export_and_render() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// Converting, exporting, rendering and `run --in` on an XD file report what the import left out.
+#[test]
+fn xd_import_notes_reach_convert_export_render_and_run() {
+    let d = tmp("xd-notes");
+    let pad = |n: usize| format!(r#""pad": [{}0]"#, "0,".repeat(n));
+    let bounds = r#""uxdesign#bounds": {"x": 0, "y": 0, "width": 400, "height": 300}"#;
+    let boards = format!(r#"[{{"path": "artboard-a1", "name": "Home", {bounds}}}, {{"path": "artboard-a2", "name": "About", {bounds}}}]"#);
+    let manifest = format!(r#"{{"children": [{{"path": "artwork", "children": {boards}}}], {}}}"#, pad(500_000));
+    let board = |extra: usize| format!(r#"{{"children": [{{"type": "artboard", "artboard": {{"children": []}}}}], {}}}"#, pad(extra));
+    // "Home" is kept; "About", together with the manifest, holds more JSON values than one import reads.
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, body) in [
+        ("mimetype", "application/vnd.adobe.sparkler.project+dcxucf".to_string()),
+        ("manifest", manifest),
+        ("artwork/artboard-a1/graphics/graphicContent.agc", board(0)),
+        ("artwork/artboard-a2/graphics/graphicContent.agc", board(3_900_000)),
+    ] {
+        z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(body.as_bytes()).unwrap();
+    }
+    let input = d.join("source.xd");
+    std::fs::write(&input, z.finish().unwrap().into_inner()).unwrap();
+    for (command, name) in [("convert", "out.figcraft"), ("export", "out.svg"), ("render", "out.png")] {
+        let mut cmd = bin();
+        cmd.arg(command).arg(&input);
+        if command != "convert" {
+            cmd.arg("-o");
+        }
+        let out = cmd.arg(d.join(name)).output().unwrap();
+        let notes = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{command}: {notes}");
+        assert!(notes.contains("note: artboards whose layers are missing or damaged were skipped"), "{command}: {notes}");
+    }
+    let (script, saved) = (d.join("s.json"), d.join("run.figcraft"));
+    std::fs::write(&script, r#"[{"command": "select.all"}]"#).unwrap();
+    let out = bin().arg("run").arg(&script).arg("--in").arg(&input).arg("--out").arg(&saved).output().unwrap();
+    let notes = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "run: {notes}");
+    assert!(notes.contains("note: artboards whose layers are missing or damaged were skipped"), "run: {notes}");
+    // Stdout holds only the step results.
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["ok"], true);
+    let info = bin().args(["info", "--json"]).arg(&saved).output().unwrap();
+    let info = String::from_utf8_lossy(&info.stdout);
+    assert!(info.contains(r#""Home""#) && !info.contains(r#""About""#), "{info}");
+    // A script step that saves over the source is refused too.
+    let source = std::fs::read(&input).unwrap();
+    let save = d.join("save.json");
+    std::fs::write(&save, serde_json::json!([{"command": "file.save", "params": {"path": input.to_str().unwrap()}}]).to_string()).unwrap();
+    let out = bin().arg("run").arg(&save).arg("--in").arg(&input).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("parts of this input weren't imported"), "{err}");
+    assert!(std::fs::read(&input).unwrap() == source, "the source is unchanged");
+    // An output that is a link to the source would replace the only copy of "About".
+    #[cfg(unix)]
+    {
+        let alias = d.join("alias.json");
+        std::os::unix::fs::symlink(&input, &alias).unwrap();
+        let source = std::fs::read(&input).unwrap();
+        let mut convert = bin();
+        convert.arg("convert").arg(&input).arg(&alias).arg("--in-place");
+        let mut run = bin();
+        run.arg("run").arg(&script).arg("--in").arg(&input).arg("--out").arg(&alias).arg("--in-place");
+        for mut cmd in [convert, run] {
+            let out = cmd.output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{err}");
+            assert!(err.contains("wasn't written: parts of"), "{err}");
+            assert!(std::fs::read(&input).unwrap() == source, "the source is unchanged");
+        }
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 #[test]
 fn option_terminator_allows_dash_prefixed_filenames() {
     let dir = tmp("option-terminator");
