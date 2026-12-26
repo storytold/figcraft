@@ -4,7 +4,7 @@
 //! from first principles: the scene rendered without the layer, blurred, through the shape.
 
 use figcraft_color::{BlendMode, Color, Paint};
-use figcraft_doc::{Document, Effect, EffectKind, Glass, NodeId, NodeKind};
+use figcraft_doc::{Blur, Document, Effect, EffectKind, Glass, NodeId, NodeKind};
 use tiny_skia::{PixmapPaint, Transform};
 
 use super::*;
@@ -383,4 +383,48 @@ fn background_blur_in_a_plus_lighter_group_reads_the_groups_own_sum() {
         let got = render_node(&d, frame, 1.0).unwrap().pixel(40, 40).unwrap().alpha();
         assert!(got.abs_diff(want) <= 2, "{system}: {got}, not {want}");
     }
+
+/// A glass's saturation moves the backdrop's colours away from (or to) their grey and leaves greys
+/// and alpha alone; 1 changes nothing.
+#[test]
+fn glass_saturation_moves_colours_from_their_grey() {
+    let centre = |hex: &str, saturation: f64| {
+        let mut d = Document::new("t");
+        let p = d.first_page().unwrap();
+        let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 200.0, 200.0).unwrap();
+        d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::from_hex(hex).unwrap())];
+        let r = d.create(f, NodeKind::Rectangle, "R", 40.0, 40.0, 120.0, 120.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.fills = vec![];
+        n.effects = vec![Effect { kind: EffectKind::Glass(Glass { saturation, ..Glass::default() }), visible: true }];
+        px(&render_node(&d, f, 1.0).unwrap(), 100, 100)
+    };
+    // Its grey: .299 × 180 + .587 × 90 + .114 × 90 = 117.
+    assert_eq!(centre("B45A5A", 1.0), [180, 90, 90, 255]);
+    assert_eq!(centre("B45A5A", 2.0), [243, 63, 63, 255]);
+    assert_eq!(centre("B45A5A", 0.0), [117, 117, 117, 255]);
+    assert_eq!(centre("B45A5A", 4.0), [255, 9, 9, 255], "red stops at full");
+    assert_eq!(centre("808080", 3.0), [128, 128, 128, 255]);
+}
+
+/// A background blur's saturation moves the backdrop's colours away from (or to) their grey, as it
+/// does behind glass; 1 changes nothing. Its grey counts green more, as CSS does.
+#[test]
+fn background_blur_saturation_moves_colours_from_their_grey() {
+    let centre = |hex: &str, saturation: f64| {
+        let mut d = Document::new("t");
+        let p = d.first_page().unwrap();
+        let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 200.0, 200.0).unwrap();
+        d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::from_hex(hex).unwrap())];
+        let r = d.create(f, NodeKind::Rectangle, "R", 40.0, 40.0, 120.0, 120.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.fills = vec![];
+        n.effects = vec![Effect { kind: EffectKind::BackgroundBlur(Blur { saturation, ..Blur::uniform(8.0) }), visible: true }];
+        px(&render_node(&d, f, 1.0).unwrap(), 100, 100)
+    };
+    // Its grey: .2126 × 180 + .7152 × 90 + .0722 × 90 = 109.
+    assert_eq!(centre("B45A5A", 1.0), [180, 90, 90, 255]);
+    assert_eq!(centre("B45A5A", 0.0), [109, 109, 109, 255]);
+    assert_eq!(centre("B45A5A", 2.0), [251, 71, 71, 255]);
+    assert_eq!(centre("808080", 3.0), [128, 128, 128, 255]);
 }

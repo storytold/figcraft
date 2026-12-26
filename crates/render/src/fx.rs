@@ -195,6 +195,28 @@ pub fn blur(p: &mut Pixmap, sigma: f64) {
     transpose(&a, p.data_mut().as_chunks_mut::<4>().0, h, w);
 }
 
+/// How much each channel counts for a colour's grey, by the two standards in use.
+pub(crate) const REC_601: [f32; 3] = [0.299, 0.587, 0.114];
+pub(crate) const REC_709: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
+/// Moves each colour away from its grey (by `luma`) by `s`: 1 leaves it, 0 is that grey. Alpha
+/// stays, and no channel leaves its range.
+pub(crate) fn saturate(p: &mut Pixmap, s: f32, luma: [f32; 3]) {
+    if (s - 1.0).abs() < 1e-3 {
+        return;
+    }
+    let w = p.width() as usize;
+    rows_mut(p.data_mut(), w, |_, rows| {
+        for px in rows.as_chunks_mut::<4>().0 {
+            let [r, g, b, a] = px.map(f32::from);
+            let grey = luma[0] * r + luma[1] * g + luma[2] * b;
+            // Premultiplied: a channel is at most its alpha.
+            let [r, g, b] = [r, g, b].map(|c| (grey + s * (c - grey)).round().clamp(0.0, a) as u8);
+            *px = [r, g, b, px[3]];
+        }
+    });
+}
+
 /// The deviation (pixels) from which the system's graphics blur a backdrop at half its size, and
 /// the widest one drawn before halving again: a deviation so many small pixels wide has no detail
 /// left that a smaller size would lose.

@@ -944,6 +944,7 @@ pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Op
     } else {
         fx::blur(&mut frosted, sigma);
     }
+    fx::saturate(&mut frosted, g.saturation as f32, fx::REC_601);
     let ang = g.light_angle.to_radians();
     let light = (ang.sin() as f32, -ang.cos() as f32);
     // The centre of the layer's bounds in its own frame (see `own_frame`), which `splay` bends away
