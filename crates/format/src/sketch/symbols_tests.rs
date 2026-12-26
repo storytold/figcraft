@@ -555,3 +555,43 @@ fn a_layer_style_override_of_an_instance_restyles_its_symbol() {
     let nested = instance_of(&doc, "I").0.children.iter().filter_map(|c| doc.node(*c)).find(|n| n.name == "Nested").unwrap();
     assert!(is_red(instance_of(&doc, "Own").0) && is_red(nested));
 }
+
+/// An instance's image override without a layer's name is for the image its master is filled with; so
+/// is one an outer instance has for it.
+#[test]
+fn image_overrides_on_an_instance_are_its_masters() {
+    let file = |r: &str| json!({"_class": "MSJSONFileReference", "_ref_class": "MSImageData", "_ref": r});
+    let mut avatar = master("M", "S", "Avatar", 20.0, 20.0, vec![]);
+    avatar["style"]["fills"] =
+        json!([{"_class": "fill", "isEnabled": true, "fillType": 4, "patternFillType": 1, "patternTileScale": 1, "image": file("images/a.png")}]);
+    avatar["groupBehavior"] = json!(1);
+    (avatar["includeBackgroundColorInInstance"], avatar["includeBackgroundColorInExport"]) = (json!(true), json!(true));
+    let card = master("N", "T", "Card", 40.0, 40.0, vec![instance("Inner", "S", 0.0, 0.0, 20.0, 20.0, &[])]);
+    let (a, b) = (png(1), png(2));
+    let z = sketch_zip(
+        "2026.3.1",
+        196,
+        document(&["P", "S"]),
+        &[
+            page(
+                "P",
+                "Page",
+                vec![
+                    instance("Plain", "S", 0.0, 0.0, 20.0, 20.0, &[]),
+                    instance("Own", "S", 30.0, 0.0, 20.0, 20.0, &[("Own_image", file("images/b.png"))]),
+                    instance("Outer", "T", 60.0, 0.0, 40.0, 40.0, &[("Inner_image", file("images/b.png"))]),
+                ],
+            ),
+            page("S", "Symbols", vec![avatar, card]),
+        ],
+        &[("images/a.png", &a), ("images/b.png", &b)],
+    );
+    let (doc, _) = import(&z, "f").unwrap();
+    let image = |n: &Node| match n.fills.first().map(|p| &p.kind) {
+        Some(figcraft_doc::color::PaintKind::Image(i)) => i.image.clone(),
+        other => panic!("{other:?}"),
+    };
+    let (plain, own, outer) = (instance_of(&doc, "Plain").0, instance_of(&doc, "Own").0, instance_of(&doc, "Outer").0);
+    assert_ne!(image(own), image(plain));
+    assert_eq!(image(inside(&doc, outer, "Inner")), image(own));
+}

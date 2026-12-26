@@ -191,7 +191,7 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
         cx.warn("scaled symbol instances were imported at their size, unscaled");
     }
     let overrides = overrides(l);
-    // An override of the style of the instance itself, or of a colour in it, is one of its master's: handed on by the instance
+    // An override of the style of the instance itself, or of a colour or image in it, is one of its master's: handed on by the instance
     // around it, or its own by its id.
     let id = str_field(l, "do_objectID").unwrap_or("");
     let own = |prop: &str| overrides.get(&format!("_{prop}")).or_else(|| overrides.get(&format!("{id}_{prop}")));
@@ -199,6 +199,7 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
         m["style"] = linked(style, sid);
     }
     fill_colors(&mut m, own);
+    swap_image(&mut m, own("image"));
     line_and_shadow_colors(&mut m, own);
     let mut node = base(l, "INSTANCE", parent, world, w, h, root);
     node.insert("componentId".into(), json!(str_field(&m, "do_objectID").unwrap_or(sid)));
@@ -393,8 +394,8 @@ pub(super) fn apply(
                     .range(of_fill.clone()..)
                     .take_while(|(k, _)| k.starts_with(&of_fill))
                     .filter(|(k, _)| k.get(of_fill.len()..).and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n >= tints))
-                    // So are its borders' and shadows' colours and its style.
-                    .chain([BORDER_COLOR, SHADOW_COLOR, "layerStyle"].into_iter().flat_map(|prop| {
+                    // So are its borders' and shadows' colours, its image and its style.
+                    .chain([BORDER_COLOR, SHADOW_COLOR, "image", "layerStyle"].into_iter().flat_map(|prop| {
                         let of = format!("{id}_{prop}");
                         ov.range(of.clone()..).take_while(move |(k, _)| k.starts_with(&of))
                     }))
@@ -490,26 +491,25 @@ pub(super) fn apply(
         }
         // An image override on a shape: its top image fill's image (after a layer style override,
         // which would replace the fills).
-        if str_field(l, "_class") != Some("bitmap")
-            && let Some(img) = get("image").filter(|v| v.get("_ref").is_some())
-            && let Some(f) = l
-                .get_mut("style")
-                .and_then(|s| s.get_mut("fills"))
-                .and_then(Value::as_array_mut)
-                .and_then(|f| {
-                    f.iter_mut()
-                        .rev()
-                        .find(|p| p.get("fillType").and_then(Value::as_i64) == Some(4) && p.get("isEnabled").and_then(Value::as_bool) != Some(false))
-                })
-                .and_then(Value::as_object_mut)
-        {
-            f.insert("image".into(), img.clone());
+        if str_field(l, "_class") != Some("bitmap") {
+            swap_image(l, get("image"));
         }
         if let Some(kids) = l.get_mut("layers").and_then(Value::as_array_mut) {
             all &= apply(kids, ov, nested, shared, symbols, depth + 1, budget);
         }
     }
     all
+}
+
+/// Give the top image fill of `l` (Sketch JSON) the image `to`, when there is one.
+fn swap_image(l: &mut Value, to: Option<&Value>) {
+    let shown = |p: &Value| p.get("fillType").and_then(Value::as_i64) == Some(4) && p.get("isEnabled").and_then(Value::as_bool) != Some(false);
+    if let Some(img) = to.filter(|v| v.get("_ref").is_some())
+        && let Some(fills) = l.get_mut("style").and_then(|s| s.get_mut("fills")).and_then(Value::as_array_mut)
+        && let Some(f) = fills.iter_mut().rev().find(|p| shown(p)).and_then(Value::as_object_mut)
+    {
+        f.insert("image".into(), img.clone());
+    }
 }
 
 /// Shared style `sid` with its id; `None` for one the file doesn't have, or junk.
