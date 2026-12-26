@@ -354,6 +354,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         skip: &opts.skip,
         lod,
         preview: opts.lod,
+        canvas: opts.lod,
         magnified_image_pixels: opts.magnified_image_pixels,
         under: None,
         time: 0.0,
@@ -397,6 +398,7 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, liv
         skip: &[],
         lod: false,
         preview: false,
+        canvas: false,
         magnified_image_pixels: false,
         under,
         time: live.time,
@@ -471,11 +473,17 @@ pub fn raster_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
 /// [`figcraft_doc::Node::own_export_bounds`]), and a layer inside that draws nothing (no visible
 /// paint, effect or children) doesn't count. On a page drawn as the system draws
 /// ([`Document::system_drawing`]) the area starts and ends on whole page pixels, and an unpainted
-/// frame inside counts for its children only (but for a mask: its outline shows what it masks).
+/// frame inside counts for its children only (as a vector mask, for the outline they mask with).
 pub fn export_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
     let system = doc.system_drawing(id);
-    let holder = |n: &figcraft_doc::Node| system && n.id != id && n.kind.is_frame_like() && !n.clip && !n.is_mask && n.paints_nothing();
+    let holder = |n: &figcraft_doc::Node| system && n.id != id && n.kind.is_frame_like() && !n.clip && n.paints_nothing();
     let own = |n: &figcraft_doc::Node, world: Affine| {
+        if holder(n) && n.is_mask && n.mask_type == figcraft_doc::MaskType::Vector {
+            use figcraft_geom::kurbo::Shape;
+            let (mut outline, _) = subtree_outline(doc, n, 0)?;
+            outline.apply_affine(world);
+            return (!outline.elements().is_empty()).then(|| outline.bounding_box());
+        }
         (!n.draws_nothing() && !holder(n)).then(|| drawn_bounds(doc, n, world).unwrap_or_else(|| n.own_export_bounds(world)))
     };
     // A layer that draws nothing at all exports at its box.
