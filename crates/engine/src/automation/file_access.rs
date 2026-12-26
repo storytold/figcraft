@@ -20,6 +20,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -625,6 +626,44 @@ pub fn network_refused() -> Option<String> {
 /// What a confined command that would reach the network says.
 pub const NETWORK_REFUSED: &str = "automation roots are set: commands don't reach the network (publishing, live sessions, team libraries, plugin directories, link previews and plugin web requests are off)";
 
+thread_local! {
+    static USED: RefCell<Option<BTreeSet<PathBuf>>> = const { RefCell::new(None) };
+}
+
+/// Run `f`, and return with its result the files this thread read or wrote in it: whichever
+/// parameter named them, and none that a command only mentions. Files read by a thread `f` starts
+/// aren't among them.
+pub fn recorded<R>(f: impl FnOnce() -> R) -> (R, Vec<PathBuf>) {
+    /// Puts the outer recording back, also when `f` panics, with the files of this one added.
+    struct Restore(Option<BTreeSet<PathBuf>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let outer = self.0.take();
+            USED.with(|u| {
+                let inner = std::mem::replace(&mut *u.borrow_mut(), outer);
+                if let Some(outer) = u.borrow_mut().as_mut() {
+                    outer.extend(inner.into_iter().flatten());
+                }
+            });
+        }
+    }
+    let _restore = Restore(USED.with(|u| u.borrow_mut().replace(BTreeSet::new())));
+    let result = f();
+    let used = USED.with(|u| u.borrow().iter().flatten().cloned().collect());
+    (result, used)
+}
+
+/// [`allow`] for a file whose contents are read or written now, which [`recorded`] reports.
+fn use_file(path: &Path, access: Access) -> Result<PathBuf> {
+    let file = allow(path, access)?;
+    USED.with(|u| {
+        if let Some(used) = u.borrow_mut().as_mut() {
+            used.insert(file.clone());
+        }
+    });
+    Ok(file)
+}
+
 /// The path to use for `access` to `path`: resolved when confined, else as given.
 pub fn allow(path: impl AsRef<Path>, access: Access) -> Result<PathBuf> {
     let path = path.as_ref();
@@ -663,7 +702,7 @@ fn size(bytes: u64) -> String {
 pub fn read_capped(path: impl AsRef<Path>, max: u64) -> Result<Vec<u8>> {
     use std::io::Read as _;
     let path = path.as_ref();
-    let p = allow(path, Access::Read)?;
+    let p = use_file(path, Access::Read)?;
     let refuse = |why: String| EngineError::Other(format!("{}: {why}", path.display()));
     // Looked at before opening: opening a pipe waits for whoever writes it.
     let meta = std::fs::metadata(&p).map_err(io(path))?;
@@ -697,7 +736,7 @@ pub fn read_capped(path: impl AsRef<Path>, max: u64) -> Result<Vec<u8>> {
 /// File `path` opened for reading.
 pub fn open(path: impl AsRef<Path>) -> Result<std::fs::File> {
     let path = path.as_ref();
-    std::fs::File::open(allow(path, Access::Read)?).map_err(io(path))
+    std::fs::File::open(use_file(path, Access::Read)?).map_err(io(path))
 }
 
 /// What the file system says about `path` itself (a link is not followed).
@@ -740,7 +779,7 @@ pub fn read_dir(path: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_capped(path: impl AsRef<Path>, max: u64) -> Result<(PathBuf, std::fs::File, u64)> {
     let path = path.as_ref();
-    let p = allow(path, Access::Read)?;
+    let p = use_file(path, Access::Read)?;
     let refuse = |why: String| EngineError::Other(format!("{}: {why}", path.display()));
     let meta = std::fs::metadata(&p).map_err(io(path))?;
     if meta.is_dir() {
@@ -793,7 +832,7 @@ pub fn save_native_file<Held>(
     before_replace: impl FnOnce() -> Result<Held>,
 ) -> Result<u64> {
     let path = path.as_ref();
-    let dest = allow(path, Access::Write)?;
+    let dest = use_file(path, Access::Write)?;
     let mut refused = None;
     let check = || {
         before_replace().map_err(|e| {
@@ -830,7 +869,7 @@ fn missing_folder(path: &Path) -> Option<PathBuf> {
 /// of leaving the caller with a raw OS error (#3559); nothing is created for it.
 pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     let path = path.as_ref();
-    let resolved = allow(path, Access::Write)?;
+    let resolved = use_file(path, Access::Write)?;
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(missing) = missing_folder(&resolved) {
         return Err(EngineError::Other(format!("{}: folder does not exist: {} (create it first)", shown(path), shown(&missing))));
@@ -924,7 +963,7 @@ pub fn remove_dir_all(path: impl AsRef<Path>) -> Result<()> {
 /// Rename `from` to `to` (both written).
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     let from = from.as_ref();
-    std::fs::rename(allow(from, Access::Write)?, allow(to, Access::Write)?).map_err(io(from))
+    std::fs::rename(use_file(from, Access::Write)?, use_file(to.as_ref(), Access::Write)?).map_err(io(from))
 }
 
 #[cfg(test)]

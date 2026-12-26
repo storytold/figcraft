@@ -29,6 +29,7 @@ mod diff;
 mod files;
 mod live;
 mod perf;
+mod preview;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -106,12 +107,19 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
                 node: a.node,
                 strict: a.strict,
                 layout: a.layout,
+                sheet: a.sheet,
             };
             confined(&a.roots, || files::export(&a.file, &a.out, &target, io))
         }
         Command::Convert(a) => confined(&a.roots, || files::convert(&a.input, &a.output, &a.library, a.strict, io)),
         Command::Render(a) => confined(&a.roots, || files::render(&a.file, &a.out, a.scale.scale, a.page.as_deref(), io)),
-        Command::Run(a) => confined(&a.roots, || files::run_script(&a.script, a.input.as_deref(), a.out.as_deref(), a.strict, io)),
+        Command::Run(a) => confined(&a.roots, || {
+            let (input, out) = (a.input.as_deref(), a.out.as_deref());
+            match &a.preview {
+                None => files::run_script(&a.script, input, out, a.strict, io),
+                Some(dir) => files::run_script_then(&a.script, input, out, a.strict, |s, used, io| preview::write(s, dir, used, io), io),
+            }
+        }),
         Command::Commands(a) => commands(&a, io),
         // `--attach` conflicts with the roots: the app runs the commands, only its own roots can confine them.
         Command::Mcp(_) => mcp(mcp_plan.ok_or_else(|| CliError::Failed("no MCP plan".into()))?, io),

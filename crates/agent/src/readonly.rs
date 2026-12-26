@@ -37,8 +37,8 @@ pub const READ_COMMANDS: &[&str] = &[
 ];
 
 /// The engine commands the reading tools run beside [`READ_COMMANDS`] (`design_context`,
-/// `component_mappings`, `design_documents`).
-const HELPER_COMMANDS: &[&str] = &["codeConnect.list", "library.list"];
+/// `component_mappings`, `design_documents`, `screenshot` with `sheet`).
+const HELPER_COMMANDS: &[&str] = &["codeConnect.list", "library.list", "design.sheet"];
 
 /// The window methods the reading tools call beside `engine.execute` and `ui.render`.
 const READ_METHODS: &[&str] = &["document.inspect", "node.get", "ui.screenshot", "ui.inspect"];

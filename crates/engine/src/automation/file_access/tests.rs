@@ -432,6 +432,27 @@ fn a_parent_after_a_link_is_taken_by_name() {
     assert_eq!(std::fs::read(&through).unwrap(), b"in", "Windows opens the file in the root");
 }
 
+/// A recording holds the files read and written, not those only looked at or refused, and an outer
+/// one also those of a recording inside it.
+#[test]
+fn a_recording_holds_the_files_read_and_written() {
+    let f = Fixture::new("recorded");
+    let (input, output) = (f.p("root/in.txt"), f.p("root/sub/out.txt"));
+    let roots = Arc::new(f.rw());
+    let ((inner, refused), outer) = super::recorded(|| {
+        super::write(&output, b"x").unwrap();
+        let ((), inner) = super::recorded(|| {
+            super::read_capped(&input, 100).unwrap();
+            assert!(super::exists(f.p("root/sub")));
+        });
+        (inner, confined(Some(&roots), || super::read_capped(f.p("outside/linked.txt"), 100)).is_err())
+    });
+    assert_eq!(inner, [PathBuf::from(&input)]);
+    assert!(refused);
+    assert_eq!(outer, [PathBuf::from(&input), PathBuf::from(&output)]);
+    assert!(super::USED.with(|u| u.borrow().is_none()), "nothing is recorded afterwards");
+}
+
 /// Comparing two files opens both, so a path the roots don't allow is not compared: it is not the
 /// same file as one inside, even when it is another name for it (a hard link outside the roots).
 #[test]
