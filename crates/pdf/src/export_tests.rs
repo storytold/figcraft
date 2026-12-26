@@ -355,3 +355,22 @@ fn a_shown_mask_inside_a_mask_also_masks_for_it() {
     };
     assert!(export(true) > export(false));
 }
+
+/// The hyphen drawn at a soft hyphen reads as the soft hyphen (U+00AD) in the PDF, so copied or
+/// searched text has no hyphen the document lacks (#3973).
+#[test]
+fn a_drawn_soft_hyphen_is_no_hyphen_in_the_text() {
+    if !crate::tests::has_inter() {
+        return;
+    }
+    let mut d = Document::new("t");
+    let p = d.first_page().unwrap_or(NodeId(0));
+    let mut t = TextData::new("Donau\u{AD}dampfschiff");
+    t.style.font_family = "Inter".into();
+    t.style.font_size = 24.0;
+    t.auto_resize = figcraft_doc::TextAutoResize::Height;
+    let id = d.create(p, NodeKind::Text(t.into()), "T", 0.0, 0.0, 140.0, 80.0).unwrap();
+    d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    let all = inflated(&export_nodes_pdf(&d, &[id]).unwrap());
+    assert!(all.contains("<00AD>") && !all.contains("<002D>"), "the hyphen maps to U+00AD");
+}
