@@ -716,12 +716,18 @@ fn keep_laid_out(doc: &Document, orig: &Node, o: &Node, n: &mut Node) {
     }
     // Only layers whose shape is their box (a vector's points scale with it).
     let boxed = n.kind.is_frame_like() || matches!(n.kind, NodeKind::Text(_) | NodeKind::Rectangle | NodeKind::Ellipse { .. });
+    let main = figcraft_layout::bounds(n);
     let derived = |s: Sizing| boxed && ((s == Sizing::Hug && n.layout.is_some()) || (s == Sizing::Fill && flows));
     if derived(n.child_layout.sizing_h) {
         n.width = o.width;
     }
     if derived(n.child_layout.sizing_v) {
         n.height = o.height;
+    }
+    // It has the main's place: a hugging copy of another size keeps the side it is constrained to.
+    if let Some(p) = orig.parent.and_then(|p| doc.node(p)).and_then(|p| figcraft_layout::pinned_place(p, n, main)) {
+        let now = figcraft_layout::bounds(n);
+        n.transform = Affine::translate((p.x - now.x0, p.y - now.y0)) * n.transform;
     }
 }
 
