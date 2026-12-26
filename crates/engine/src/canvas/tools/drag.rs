@@ -97,6 +97,8 @@ impl Session {
         // selected; stepping out from a selected descendant is handled by the marquee below.
         // An empty frame (or a widget, or a board object such as a sticky) is picked and dragged.
         let in_section = |n: &figcraft_doc::Node| n.parent.and_then(|p| doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Section { .. }));
+        // Only the part of it inside its box counts as background: a border outside the box is
+        // the frame's own edge, where a press picks the frame.
         let board_background = |leaf: NodeId| {
             (ev.cmd || !sel.contains(&leaf))
                 && doc.node(leaf).is_some_and(|n| {
@@ -104,7 +106,11 @@ impl Session {
                         NodeKind::Section { contents_hidden } => !contents_hidden,
                         ref k => k.is_frame_like() && (n.parent == Some(page) || in_section(n)),
                     };
-                    board && !n.children.is_empty() && !crate::widgets::is_widget(n) && !n.is_board_atom()
+                    board
+                        && n.local_rect().contains(doc.world_transform(leaf).inverse() * ev.p())
+                        && !n.children.is_empty()
+                        && !crate::widgets::is_widget(n)
+                        && !n.is_board_atom()
                 })
         };
         let label = label_at(&doc, page, &self.tool.labels, ev.p());
