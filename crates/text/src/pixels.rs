@@ -6,9 +6,9 @@
 //! - the baseline is on a whole pixel, the first at or below its place;
 //! - a letter starts on a whole pixel or, at small sizes, on a fraction of one no coarser than 3%
 //!   of the size, but never on more than five places in a pixel;
-//! - at whole sizes up to 18 pixels the small letters' and the capitals' heights are stretched to
-//!   whole pixels, where that changes them little;
-//! - curves are drawn as chords at most a quarter of a pixel off.
+//! - at whole sizes from 7 to 18 pixels the small letters' and the capitals' heights are stretched to
+//!   whole pixels, where that changes them little; only of a font that names a glyph `o`;
+//! - curves are drawn as chords at most a fifth of a pixel off, across and down.
 
 use figcraft_geom::kurbo::{ParamCurve, PathEl, QuadBez, Shape};
 use figcraft_geom::{Affine, BezPath, Point};
@@ -16,13 +16,19 @@ use figcraft_geom::{Affine, BezPath, Point};
 use crate::fontdb::{Coords, Face};
 use crate::layout::Glyph;
 
-/// The largest size (device pixels) letters' heights are fitted at.
-const FITTED_UP_TO: f64 = 18.0;
-/// How far a chord may lie from its curve (device pixels), and the most chords a curve takes.
-const CHORD_OFF: f64 = 0.25;
+/// The sizes (device pixels) letters' heights are fitted at.
+const FITTED: std::ops::RangeInclusive<f64> = 7.0..=18.0;
+/// How far above the baseline a letter stays as designed, and how far below their height the
+/// capitals move as one, in font sizes.
+const KEPT: f64 = 0.0387;
+/// How far a chord may lie from its curve, across and down (device pixels), and the most chords a
+/// curve takes.
+const CHORD_OFF: f64 = 0.2;
 const MAX_CHORDS: u32 = 256;
 /// Rounding slack for positions that should sit exactly on a step.
-const HAIR: f64 = 1e-6;
+const HAIR: f64 = 1e-3;
+/// How far short of a step across (device pixels) a letter still starts on it.
+const SHORT: f64 = 1e-3;
 
 impl Glyph {
     /// The glyph's outline in layout coordinates, moved and fitted to the pixels `xf` (layout to
@@ -37,11 +43,11 @@ impl Glyph {
             return None;
         }
         let steps = steps(px);
-        let at = Point::new((at.x * steps + HAIR).floor() / steps, (at.y - HAIR).ceil());
+        let at = Point::new(((at.x + SHORT) * steps).floor() / steps, (at.y - HAIR).ceil());
         let mut p = (*self.face.outline_at(self.gid, &self.coords)).clone();
         p.apply_affine(Affine::scale(px / self.face.upem));
-        if px < FITTED_UP_TO + 0.5
-            && (px - px.round()).abs() < 1e-3
+        if (px - px.round()).abs() < 1e-3
+            && FITTED.contains(&px.round())
             && let Some(h) = Heights::of(&self.face, &self.coords, px)
         {
             p = moved(&p, |q| Point::new(q.x, -h.fitted(-q.y)));
@@ -60,37 +66,49 @@ fn steps(px: f64) -> f64 {
 /// The heights (device pixels above the baseline) of a face's small letters and capitals, as
 /// designed and as drawn.
 struct Heights {
+    kept: f64,
     small: f64,
     capital: f64,
     drawn_small: f64,
     drawn_capital: f64,
+    /// The top of the font's tallest glyph.
+    top: f64,
 }
 
 impl Heights {
     /// The heights of `face` at `px` pixels, off its round `o` and flat `X`. `None` for a face
-    /// without both, one taller than the other.
+    /// without both, one taller than the other, and for one that doesn't name its `o`.
     fn of(face: &Face, coords: &Coords, px: f64) -> Option<Self> {
+        if !face.names_small_o() {
+            return None;
+        }
         let top = |c: char| face.has_char(c).then(|| -face.outline_at(face.glyph_for(c), coords).bounding_box().y0 * px / face.upem);
         let (small, capital) = (top('o')?, top('X')?);
         if !(small > 1.0 && capital > small + 0.5) {
             return None;
         }
         let (drawn_small, drawn_capital) = whole_heights(small, capital, px);
-        Some(Self { small, capital, drawn_small, drawn_capital })
+        Some(Self { kept: KEPT * px, top: face.top * px / face.upem, small, capital, drawn_small, drawn_capital })
     }
 
-    /// Where height `y` is drawn: below the baseline as it is, up to the small letters' height and
-    /// from there to the capitals' in proportion, and above them moved along.
+    /// Where height `y` is drawn. What moves the tops of the small letters and of the capitals
+    /// grows evenly from just above the baseline, and between the two; from the capitals to the top of the
+    /// font's tallest glyph it fades.
     fn fitted(&self, y: f64) -> f64 {
-        if y <= 0.0 {
-            y
-        } else if y <= self.small {
-            y * self.drawn_small / self.small
-        } else if y <= self.capital {
-            self.drawn_small + (y - self.small) * (self.drawn_capital - self.drawn_small) / (self.capital - self.small)
-        } else {
-            y + self.drawn_capital - self.capital
+        let (small, capital) = (self.drawn_small - self.small, self.drawn_capital - self.capital);
+        let stops = [
+            (self.kept, 0.0),
+            (self.small, small),
+            ((self.capital - self.kept).max(self.small), capital),
+            (self.capital, capital),
+            (self.top.max(self.capital), 0.0),
+        ];
+        let Some(next) = stops.iter().position(|&(at, _)| y < at) else { return y };
+        if next == 0 {
+            return y;
         }
+        let ((from, a), (to, b)) = (stops[next - 1], stops[next]);
+        y + a + (b - a) * (y - from) / (to - from)
     }
 }
 
@@ -100,17 +118,16 @@ impl Heights {
 /// close to the designed one. The limits are what separated the measured cases.
 pub(crate) fn whole_heights(small: f64, capital: f64, px: f64) -> (f64, f64) {
     let near = |v: f64| (v + 0.5).floor();
-    // Heights round up from 0.5 less 3% of the size.
-    let lift = 0.0302 * px;
-    let (up, nearest, capital_up) = (near(small + lift), near(small), near(capital + lift));
+    // Heights round up from 0.5 less about 3% of the size.
+    let (up, nearest, capital_up) = (near(small + 0.0304 * px), near(small), near(capital + 0.0272 * px));
     let apart = capital - small;
     let keeps_apart =
-        |s: f64, c: f64, less: f64| c - s >= 1.0 && apart - (c - s) <= 0.0225 * px + 0.061 - less && (c - s) - apart <= 0.0445 * px - 0.14;
+        |s: f64, c: f64, less: f64| c - s >= 1.0 && apart - (c - s) <= 0.0233 * px + 0.057 - less && (c - s) - apart <= 0.0386 * px - 0.07;
     if up == nearest {
         return (up, if keeps_apart(up, capital_up, 0.0) { capital_up } else { capital });
     }
-    let barely = small - nearest < 0.225 + 1.1 / px;
-    if barely && keeps_apart(nearest, near(capital), 0.0087 * px) {
+    let barely = small - nearest < 0.225 + 1.115 / px;
+    if barely && keeps_apart(nearest, near(capital), 0.0153 * px) {
         return (nearest, near(capital));
     }
     if keeps_apart(up, capital_up, 0.0) {
@@ -142,7 +159,7 @@ fn chords(p: &BezPath) -> BezPath {
     for e in p.elements() {
         match *e {
             PathEl::QuadTo(c, to) => {
-                let (mut n, mut off) = (1, (from.x - 2.0 * c.x + to.x).hypot(from.y - 2.0 * c.y + to.y) / 4.0);
+                let (mut n, mut off) = (1, (from.x - 2.0 * c.x + to.x).abs().max((from.y - 2.0 * c.y + to.y).abs()) / 4.0);
                 while off > CHORD_OFF && n < MAX_CHORDS {
                     (n, off) = (n * 2, off / 4.0);
                 }

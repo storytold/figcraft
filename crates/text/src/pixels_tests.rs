@@ -30,11 +30,43 @@ fn letters_start_on_a_step_and_stand_on_a_whole_pixel() {
             let (drawn, designed) = boxes(&g, xf);
             let start = xf * figcraft_geom::Point::new(g.x, g.y);
             // The step at or before the designed start, and the whole pixel at or below the baseline.
-            let moved = ((start.x * steps + 1e-6).floor() / steps - start.x, (start.y - 1e-6).ceil() - start.y);
+            let moved = (((start.x + 1e-3) * steps).floor() / steps - start.x, (start.y - 1e-3).ceil() - start.y);
             assert!((drawn.x0 - designed.x0 - moved.0).abs() < 1e-6, "{size} at {dx}: {} from {}", drawn.x0, designed.x0);
             assert!((drawn.y1 - designed.y1 - moved.1).abs() < 1e-6, "{size} at {dy}: {} from {}", drawn.y1, designed.y1);
         }
     }
+}
+
+/// One a thousandth of a pixel short of a step starts on it; one further short, on the step before.
+#[test]
+fn letters_a_hair_short_of_a_step_take_it() {
+    let Some(g) = glyph('H', 20.0) else { return };
+    let start = |x: f64| {
+        let (drawn, designed) = boxes(&g, Affine::translate((x - g.x, 0.0)));
+        x + drawn.x0 - designed.x0
+    };
+    assert!((start(4.4991) - 4.5).abs() < 1e-6, "{}", start(4.4991));
+    assert!((start(4.4988) - 4.0).abs() < 1e-6, "{}", start(4.4988));
+}
+
+/// Only a font that names a glyph `o` has its letters' heights fitted. Webfonts often leave the
+/// names out: then the `post` table is of version 3.
+#[test]
+fn letters_of_a_font_without_glyph_names_keep_their_heights() {
+    use skrifa::raw::TableProvider;
+    let Some(g) = glyph('o', 14.0) else { return };
+    let mut bytes = g.face.bytes.data().to_vec();
+    let font = skrifa::FontRef::from_index(&bytes, g.face.index).unwrap();
+    if font.glyf().is_err() || !g.face.names_small_o() {
+        return;
+    }
+    let post = font.data_for_tag(skrifa::Tag::new(b"post")).unwrap().as_bytes().as_ptr() as usize - bytes.as_ptr() as usize;
+    bytes[post..post + 4].copy_from_slice(&0x0003_0000_u32.to_be_bytes());
+    let bare = Face::from_bytes(crate::fontdb::FontBytes::Shared(std::sync::Arc::new(bytes)), g.face.index, None, None).unwrap();
+    assert!(!bare.names_small_o());
+    let g = Glyph { face: std::sync::Arc::new(bare), ..g };
+    let (drawn, designed) = boxes(&g, Affine::IDENTITY);
+    assert!((drawn.height() - designed.height()).abs() < 0.05, "{drawn:?} from {designed:?}");
 }
 
 /// Capitals are a whole number of pixels tall at a small whole size, where the small letters allow

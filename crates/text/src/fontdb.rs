@@ -115,6 +115,8 @@ pub struct Face {
     pub ascent: f64,
     pub descent: f64,
     pub line_gap: f64,
+    /// How high the font says its tallest glyph reaches, in font units (`head`'s bounds).
+    pub top: f64,
     pub cap_height: f64,
     pub x_height: f64,
     pub underline_pos: f64,
@@ -133,6 +135,8 @@ pub struct Face {
     pub instances: Vec<NamedInstance>,
     /// The `trak` table's normal track: (size in points, tracking in font units), by size.
     track: Vec<(f64, f64)>,
+    /// See [`Face::names_small_o`].
+    small_o: OnceLock<bool>,
     charmap: HashMap<u32, u32>,
     outlines: Mutex<HashMap<(u32, Coords), Arc<BezPath>>>,
     advances: Mutex<HashMap<(u32, Coords), f64>>,
@@ -235,6 +239,7 @@ impl Face {
             ascent,
             descent,
             line_gap: f64::from(m.leading),
+            top: m.bounds.map_or(ascent, |b| f64::from(b.y_max)),
             cap_height: m.cap_height.map(f64::from).filter(|v| *v > 0.0).unwrap_or(ascent * 0.72),
             x_height: m.x_height.map(f64::from).filter(|v| *v > 0.0).unwrap_or(ascent * 0.5),
             underline_pos: under.0,
@@ -247,6 +252,7 @@ impl Face {
             track,
             axes,
             instances,
+            small_o: OnceLock::new(),
             charmap,
             bytes,
             outlines: Mutex::new(HashMap::new()),
@@ -269,6 +275,17 @@ impl Face {
     /// Whether the face's GSUB or GPOS table has feature `tag` (e.g. `b"smcp"`, `b"kern"`).
     pub fn has_feature(&self, tag: &[u8; 4]) -> bool {
         self.layout_features.binary_search(tag).is_ok()
+    }
+
+    /// Whether the font names a glyph `o`: fonts can leave their glyphs' names out (`post` table,
+    /// version 3). Fonts with PostScript outlines count as naming theirs.
+    pub(crate) fn names_small_o(&self) -> bool {
+        *self.small_o.get_or_init(|| {
+            let Ok(f) = skrifa::FontRef::from_index(self.bytes.data(), self.index) else { return false };
+            let named =
+                |g: u32| f.post().ok().and_then(|p| p.glyph_name(skrifa::raw::types::GlyphId16::new(u16::try_from(g).ok()?)).map(|n| n == "o"));
+            f.glyf().is_err() || named(self.glyph_for('o')) == Some(true)
+        })
     }
 
     /// The face's GSUB and GPOS feature tags.
