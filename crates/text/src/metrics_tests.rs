@@ -252,6 +252,22 @@ fn system_text_counts_the_spacing_after_the_last_letter() {
     assert!((spaced.lines[0].width - all).abs() < 1e-3, "{} for letters {all} wide", spaced.lines[0].width);
 }
 
+/// Text set in the width it was measured at stays on one line, and breaks in anything narrower:
+/// the spacing after a line's last letter takes room there too.
+#[test]
+fn system_text_wraps_at_the_width_it_measures() {
+    let Some(f) = face() else { return };
+    for spacing in [-2.0, 0.0, 3.0] {
+        let mut t = text("abcd efgh", &f, 20.0);
+        (t.style.letter_spacing, t.system_text) = (LetterSpacing::Pixels(spacing), true);
+        t.auto_resize = TextAutoResize::WidthAndHeight;
+        let width = layout(&t, None, None).lines[0].width;
+        t.auto_resize = TextAutoResize::Height;
+        let lines = |w: f64| layout(&t, Some(w), None).lines.len();
+        assert_eq!((lines(width), lines(width - 0.5)), (1, 2), "spacing {spacing}, {width} wide");
+    }
+}
+
 /// Typing on an empty last line leaves its baseline where it was, however its height is set.
 #[test]
 fn a_system_texts_empty_line_stands_where_its_letters_will() {

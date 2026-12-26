@@ -815,9 +815,16 @@ impl SavedStarts<'_> {
 struct BreakPolicy<'a> {
     words: &'a [bool],
     held: &'a [bool],
+    /// Lines end past their last letter's own spacing ([`TextData::system_text`]).
+    spaced_ends: bool,
 }
 
 impl BreakPolicy<'_> {
+    /// The spacing after `it` that takes no room where a line ends at it.
+    fn end_spacing(self, it: &Item) -> f64 {
+        if self.spaced_ends { 0.0 } else { it.spacing }
+    }
+
     /// Whether keep-all holds `b` to the char before it.
     fn holds(self, b: &Item) -> bool {
         self.held.get(b.char_start).copied().unwrap_or(false)
@@ -888,7 +895,7 @@ fn break_lines(
             && i > line_start
             && !it.is_space()
         {
-            let (width, room) = (x + w - it.spacing, maxw - line_indent + hung);
+            let (width, room) = (x + w - policy.end_spacing(it), maxw - line_indent + hung);
             let line_char = items.get(line_start).map_or(0, |f| f.char_start);
             let any_width = saved.as_ref().is_some_and(|s| s.any_width);
             let brk = match saved.as_mut().map(|s| s.due(line_char, it.char_start)) {
@@ -1020,7 +1027,7 @@ impl Hang {
 
 /// The width of the line's text, its trailing spaces and line break aside, as the breaker
 /// measures it.
-fn line_width(items: &[Item], (start, end, _, _): LineRange) -> f64 {
+fn line_width(items: &[Item], policy: BreakPolicy, (start, end, _, _): LineRange) -> f64 {
     let mut x = 0.0;
     let mut width = 0.0;
     for it in items.get(start..end).unwrap_or(&[]) {
@@ -1029,7 +1036,7 @@ fn line_width(items: &[Item], (start, end, _, _): LineRange) -> f64 {
         }
         x += it.adv;
         if !it.is_space() {
-            width = x - it.spacing;
+            width = x - policy.end_spacing(it);
         }
     }
     width
@@ -1110,7 +1117,7 @@ fn restyle_breaks(
                 'lines: for j in (n.saturating_sub(4)..n - 1).rev() {
                     let Some(&line) = para.get(j) else { continue };
                     let indent = line_indent_of(p, j == 0, items.get(line.0).map_or(0, |it| it.char_start));
-                    let mut narrow = line_width(items, line) - hung_of(line);
+                    let mut narrow = line_width(items, policy, line) - hung_of(line);
                     for _ in 0..3 {
                         narrow -= 0.5;
                         if narrow <= 0.0 {
@@ -1129,7 +1136,7 @@ fn restyle_breaks(
                             }
                             break 'lines;
                         }
-                        narrow = after.get(j).map_or(0.0, |l| line_width(items, *l) - hung_of(*l));
+                        narrow = after.get(j).map_or(0.0, |l| line_width(items, policy, *l) - hung_of(*l));
                     }
                 }
             }
@@ -1557,7 +1564,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         _ => box_width.filter(|w| w.is_finite() && *w > 0.0),
     };
     let held = if text.word_break == WordBreak::KeepAll { crate::breaks::keep_all_holds(&chars) } else { Vec::new() };
-    let policy = BreakPolicy { words: &word_breaks, held: &held };
+    let policy = BreakPolicy { words: &word_breaks, held: &held, spaced_ends: text.system_text };
     let breaks = breaker(|wrap_of, saved| {
         let saved = saved.map(|s| SavedStarts { any_width: stand_in, ..s });
         break_lines(&items, &chars, &cluster_start, policy, wrap_of, &line_indent_of, &rtl_para_at, hang, saved)
