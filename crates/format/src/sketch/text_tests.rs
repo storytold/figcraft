@@ -281,3 +281,82 @@ fn runs_that_overlap_a_great_deal_stop_being_applied() {
     let (_, warnings) = open(vec![text("Long", 0.0, 0.0, 200.0, 20.0, &"a".repeat(n), &runs)]);
     assert!(warnings.iter().any(|w| w.contains("overlap a great deal")), "{warnings:?}");
 }
+
+/// `runs` of the text "H2O" by their length, each with its font's `featureSettings`.
+fn featured(runs: &[(usize, Value)]) -> (TextData, Vec<String>) {
+    let mut at = 0;
+    let spans: Vec<_> = runs
+        .iter()
+        .map(|(len, _)| {
+            at += len;
+            (at - len, *len, "Helvetica", 14.0, BLACK)
+        })
+        .collect();
+    let mut t = text("Water", 0.0, 0.0, 200.0, 20.0, "H2O", &spans);
+    for (i, (_, settings)) in runs.iter().enumerate() {
+        t["attributedString"]["attributes"][i]["attributes"]["MSAttributedStringFontAttribute"]["attributes"]["featureSettings"] = settings.clone();
+    }
+    let (doc, warnings) = open(vec![t]);
+    (data(&doc, "Water").clone(), warnings)
+}
+
+/// A registry feature, as the file writes it.
+fn feature(kind: u32, selector: u32) -> Value {
+    json!({"CTFeatureTypeIdentifier": kind, "CTFeatureSelectorIdentifier": selector})
+}
+
+#[test]
+fn font_features_are_kept() {
+    let (td, warnings) = featured(&[(
+        3,
+        json!([
+            feature(35, 32),
+            feature(6, 0),
+            feature(1, 3),
+            {"CTFeatureOpenTypeTag": "zero", "CTFeatureOpenTypeValue": 1},
+            {"CTFeatureOpenTypeTag": "calt", "CTFeatureOpenTypeValue": 0},
+            // None of these name a feature.
+            feature(35, 0),
+            feature(9999, 1),
+            {"CTFeatureOpenTypeTag": "too long"},
+            "junk"
+        ]),
+    )]);
+    let got: Vec<(&str, bool)> = td.features.iter().map(|(t, on)| (t.as_str(), *on)).collect();
+    assert_eq!(got, [("calt", false), ("liga", false), ("ss16", true), ("tnum", true), ("zero", true)]);
+    assert!(!warnings.iter().any(|w| w.contains("font features")), "{warnings:?}");
+}
+
+/// Raised and lowered characters are a run's own; the rest is one set for the text, which says so.
+#[test]
+fn font_features_of_later_runs() {
+    use figcraft_doc::TextPosition;
+    let (td, warnings) = featured(&[(1, json!([feature(10, 1)])), (1, json!([feature(10, 2)])), (1, json!([]))]);
+    let at = |i: usize| td.runs.iter().find(|r| r.start <= i && i < r.end).map_or(&td.style, |r| &r.style).position;
+    assert_eq!([at(0), at(1), at(2)], [TextPosition::Superscript, TextPosition::Subscript, TextPosition::None]);
+    assert!(!warnings.iter().any(|w| w.contains("font features")), "{warnings:?}");
+    let (td, warnings) = featured(&[(1, json!([feature(35, 2)])), (2, json!([]))]);
+    assert_eq!(td.features.get("ss01"), Some(&true));
+    assert!(warnings.iter().any(|w| w.contains("font features")), "{warnings:?}");
+    // Turned off and not set aren't the same.
+    let (td, warnings) = featured(&[(1, json!([feature(1, 3)])), (2, json!([]))]);
+    assert_eq!(td.features.get("liga"), Some(&false));
+    assert!(warnings.iter().any(|w| w.contains("font features")), "{warnings:?}");
+}
+
+/// A run with more features than a text keeps, or many settings that name none, still has its
+/// superscript, wherever it is in the list.
+#[test]
+fn many_font_features_leave_the_position() {
+    let tag = |i: usize| json!({"CTFeatureOpenTypeTag": format!("aa{i:02}"), "CTFeatureOpenTypeValue": 1});
+    let raised = std::iter::once(feature(10, 1));
+    let features: Vec<Vec<Value>> = vec![
+        raised.clone().chain((0..70).map(tag)).collect(),
+        (0..70).map(tag).chain(raised.clone()).collect(),
+        (0..70).map(|_| feature(9999, 1)).chain(raised).collect(),
+    ];
+    for f in features {
+        let (td, _) = featured(&[(1, json!(f))]);
+        assert_eq!(td.style.position, figcraft_doc::TextPosition::Superscript, "{f:?}");
+    }
+}

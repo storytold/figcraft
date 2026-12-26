@@ -80,6 +80,9 @@ pub(crate) fn node(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
     if let Some(f) = fills {
         node.insert("fills".into(), f);
     }
+    if styles.iter().any(|(_, _, s)| super::font_features::differ(s, &base)) {
+        cx.warn("text whose runs turn on different font features takes the first run's throughout");
+    }
     // Runs that differ from the first: a style id per UTF-16 unit.
     let mut ids = vec![0u64; units];
     let mut table = JsonMap::new();
@@ -141,6 +144,7 @@ pub(crate) fn type_style(cx: &mut Cx, a: &Value) -> Value {
     // Every field is written, neutral when the run has none: a run's style starts from the text's
     // (its first run's), and an unwritten field would keep that one's value.
     s["fontVariations"] = font.and_then(|f| f.get("variation")).and_then(variations).unwrap_or_else(|| json!({}));
+    s["opentypeFlags"] = super::font_features::flags(font.and_then(|f| f.get("featureSettings")));
     let p = a.get("paragraphStyle");
     let line = |k: &str| p.and_then(|p| p.get(k)).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
     if let Some(lh) = line("maximumLineHeight").or_else(|| line("minimumLineHeight")) {
