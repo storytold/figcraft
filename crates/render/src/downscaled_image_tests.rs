@@ -138,3 +138,45 @@ fn a_layer_squeezed_on_one_axis_keeps_the_pixels_its_other_axis_shows() {
     let (lo, hi) = reds[4..reds.len() - 4].iter().fold((255, 0), |(lo, hi), &r| (lo.min(r), hi.max(r)));
     assert!(hi - lo > 64, "columns {lo}..={hi}: blended away, though each shows a device pixel wide");
 }
+
+/// The system scales an image down with a curve that reaches past the area under a pixel: either
+/// side of an edge between dark and light takes in a little of the other, where an average has
+/// none. At half the size and less the pixels are averaged by twos first (an even grey for a
+/// one-pixel checkerboard). Enlarged, the pixel either side of an edge takes an eighth of the other
+/// one, not the quarter it lies towards it. Only in exports.
+#[test]
+fn an_export_of_a_page_drawn_as_the_system_draws_scales_images_as_the_system_does() {
+    // Dark, then light from the middle on.
+    let mut img = Pixmap::new(80, 8).unwrap();
+    for (i, c) in (0u32..).zip(img.data_mut().chunks_exact_mut(4)) {
+        c.copy_from_slice(if i % 80 < 40 { &[64, 64, 64, 255] } else { &[192, 192, 192, 255] });
+    }
+    let (mut d, page) = image_doc("step", &img, ImageScaleMode::Fill);
+    let row = |d: &Document, scale: f64, lod| {
+        let (width, height) = ((80.0 * scale) as u32, (8.0 * scale) as u32);
+        let pix = render_view(d, page, &View { origin: (0.0, 0.0), scale, width, height }, &Options { lod, ..Default::default() }).unwrap();
+        (0..width).map(|x| pix.pixel(x, height / 2).unwrap().red()).collect::<Vec<u8>>()
+    };
+    let averaged = row(&d, 0.75, false);
+    assert_eq!(averaged[28..32], [64, 64, 192, 192]);
+    let on_canvas = row(&d, 0.75, true);
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let smaller = row(&d, 0.75, false);
+    let taken = [i32::from(smaller[29]) - 64, 192 - i32::from(smaller[30])];
+    assert!((2..32).contains(&taken[0]) && taken[0] == taken[1], "{smaller:?}");
+    assert!(smaller[..26].iter().all(|r| *r == 64) && smaller[34..].iter().all(|r| *r == 192), "{smaller:?}");
+    assert_eq!(row(&d, 0.75, true), on_canvas, "the canvas");
+    let larger = row(&d, 2.0, false);
+    assert_eq!(larger[78..82], [64, 80, 176, 192]);
+
+    let (mut d, page, _) = checkerboard_doc();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    for scale in [0.5, 0.37, 0.23] {
+        let (lo, hi) = red_range(&d, page, scale, (0.3, 0.7), &Options::default());
+        assert!(lo >= 126 && hi <= 129, "at {scale}: reds {lo}..={hi}");
+    }
+}
