@@ -91,21 +91,18 @@ impl Surface<'_> {
 
     /// Draw the contents over the rest of the surface, which `layer` (the layer's own pixels)
     /// already holds, cut by the same outline: one cut for both, for inner shadows cast from what
-    /// the outline left of the fills. Arguments and result as for [`Surface::draw_cut`].
+    /// the outline left of the fills. Pixels the contents don't change stay as they are. Arguments
+    /// and result as for [`Surface::draw_cut`].
     pub fn draw_contents_over(&self, layer: &mut Pixmap, (path, rule): (&BezPath, FillRule), xf: Affine, system: bool) -> bool {
         let Some(contents) = self.contents else { return true };
         let Some((edge, area)) = placed(layer, path, xf, system) else { return true };
         let (x, y) = (area.x(), area.y());
-        let Some(_held) = crate::layer_budget::Held::take(area.width(), area.height(), 3) else { return false };
-        let (Some(mut drawn), Some(cover)) = (copy(layer, area), covered(&edge, rule, area, system)) else { return false };
+        let Some(_held) = crate::layer_budget::Held::take(area.width(), area.height(), 4) else { return false };
+        let (Some(was), Some(cover)) = (copy(layer, area), covered(&edge, rule, area, system)) else { return false };
+        let mut drawn = was.clone();
         // What the outline left of an edge pixel, back at full strength.
         for (d, c) in drawn.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(cover.data().as_chunks::<4>().0) {
-            let c = alpha(c);
-            if c > 0 {
-                let whole = |v: u8| ((u32::from(v) * 255 + c / 2) / c).min(255) as u8;
-                let a = whole(d[3]);
-                *d = [whole(d[0]).min(a), whole(d[1]).min(a), whole(d[2]).min(a), a];
-            }
+            *d = whole(*d, alpha(c));
         }
         // The layer is empty there again, as before the surface.
         let clear = PixmapPaint { blend_mode: tiny_skia::BlendMode::Clear, ..Default::default() };
@@ -113,8 +110,30 @@ impl Surface<'_> {
         let at = Affine::translate((-f64::from(x), -f64::from(y))) * xf;
         contents(&mut drawn, at, layer, (x, y), &Mask::from_pixmap(cover.as_ref(), MaskType::Alpha));
         mix(layer, (x as u32, y as u32), &drawn, &cover);
+        // Where the contents paint nothing the two cuts make no difference, but an inner shadow can
+        // have left more in an edge pixel than the outline covers of it.
+        let (w, stride) = (area.width() as usize, layer.width() as usize);
+        let rows = layer.data_mut().as_chunks_mut::<4>().0.chunks_exact_mut(stride).skip(y as usize);
+        let (was, drawn, cover) = (was.data().as_chunks::<4>().0, drawn.data().as_chunks::<4>().0, cover.data().as_chunks::<4>().0);
+        for (((row, was), drawn), cover) in rows.zip(was.chunks_exact(w)).zip(drawn.chunks_exact(w)).zip(cover.chunks_exact(w)) {
+            for (((to, was), drawn), c) in row.iter_mut().skip(x as usize).zip(was).zip(drawn).zip(cover) {
+                if *drawn == whole(*was, alpha(c)) {
+                    *to = *was;
+                }
+            }
+        }
         true
     }
+}
+
+/// Pixel `px` with what an edge that covers `c` of 255 of it left out put back.
+fn whole(px: [u8; 4], c: u32) -> [u8; 4] {
+    if c == 0 {
+        return px;
+    }
+    let whole = |v: u8| ((u32::from(v) * 255 + c / 2) / c).min(255) as u8;
+    let a = whole(px[3]);
+    [whole(px[0]).min(a), whole(px[1]).min(a), whole(px[2]).min(a), a]
 }
 
 /// `path` placed by `xf`, and the pixels of `pix` it touches; `None` where there are none.

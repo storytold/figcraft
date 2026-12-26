@@ -181,3 +181,41 @@ fn the_system_cuts_what_a_frame_clips_with_its_fills() {
         }
     }
 }
+
+/// A frame's edge stays exactly as it is where what it clips paints nothing: a hidden child, or
+/// one that reaches only half of it. A light inner shadow, cast from an image with a hole in it,
+/// leaves more in an edge pixel than the outline covers of it.
+#[test]
+fn what_a_frame_clips_leaves_the_edge_alone_where_it_paints_nothing() {
+    let mut img = Pixmap::new(40, 40).unwrap();
+    img.fill(tiny_skia::Color::WHITE);
+    img.data_mut()[(20 * 40 + 10) * 4..][..4].fill(0);
+    let holed = std::sync::Arc::new(encode_png(&img).unwrap());
+    let draw = |child: Option<bool>, back: Color| {
+        let mut d = Document::new("hidden");
+        d.images.insert("holed".into(), figcraft_doc::ImageData::new(holed.clone(), 40, 40));
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = true;
+        }
+        let f = d.create(page, NodeKind::Frame, "Round", 10.0, 10.0, 40.0, 40.0).unwrap();
+        let light = Shadow { color: Color::WHITE, offset: (100.0, 0.0), radius: 0.0, ..Shadow::default() };
+        let n = d.get_mut(f).unwrap();
+        (n.fills, n.clip, n.corners.radii) = (vec![Paint::image("holed", figcraft_color::ImageScaleMode::Fill)], true, [20.0; 4]);
+        n.effects = vec![Effect { kind: EffectKind::InnerShadow(light), visible: true }];
+        if let Some(visible) = child {
+            let c = d.create(f, NodeKind::Rectangle, "Photo", 0.0, 0.0, 20.0, 40.0).unwrap();
+            let n = d.get_mut(c).unwrap();
+            (n.fills, n.visible) = (vec![Paint::solid(Color::BLACK)], visible);
+        }
+        let opts = Options { background: Some(back), ..Default::default() };
+        render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 60, height: 60 }, &opts).unwrap()
+    };
+    for back in [Color::BLACK, Color::TRANSPARENT] {
+        let bare = draw(None, back);
+        assert_eq!(bare.data(), draw(Some(false), back).data(), "a hidden child");
+        let half = draw(Some(true), back);
+        let right = |p: &Pixmap| (0..60).flat_map(|y| (30..60).map(move |x| (x, y))).map(|(x, y)| p.pixel(x, y)).collect::<Vec<_>>();
+        assert_eq!(right(&bare), right(&half), "the half its child leaves");
+    }
+}
