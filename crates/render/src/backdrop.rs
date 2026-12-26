@@ -171,7 +171,7 @@ pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
                 let copy = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
                 l.draw_pixmap(-pad_i, -pad_i, b.as_ref(), &copy, Transform::identity(), None);
                 if cov.is_none() {
-                    cov = spread_alpha(std::slice::from_ref(shape), 0.0, xf, w, h);
+                    cov = spread_alpha(std::slice::from_ref(shape), 0.0, xf, w, h, false);
                 }
                 fx::mask_by(&mut l, cov.as_ref()?, false);
                 l

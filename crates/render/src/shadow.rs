@@ -138,13 +138,23 @@ fn white(blend: tiny_skia::BlendMode) -> tiny_skia::Paint<'static> {
 
 /// The coverage of `outlines` grown (`spread > 0`) or shrunk (`spread < 0`) by `spread` local
 /// units, drawn through `xf` (local → pixels) into a `w` × `h` pixmap (white, premultiplied).
-pub fn spread_alpha(outlines: &[Outline], spread: f64, xf: Affine, w: u32, h: u32) -> Option<Pixmap> {
+/// `system`: as the system's graphics draw it ([`Document::system_drawing`]), a rounded box as one
+/// larger or smaller one and curves as straight pieces.
+pub fn spread_alpha(outlines: &[Outline], spread: f64, xf: Affine, w: u32, h: u32, system: bool) -> Option<Pixmap> {
     let mut p = Pixmap::new(w, h)?;
     let t = ts_transform(xf);
     let fill = white(tiny_skia::BlendMode::SourceOver);
+    if system
+        && spread != 0.0
+        && let [(path, rule)] = outlines
+        && let Some(tp) = crate::system_curves::grown(path, spread).as_ref().and_then(ts_path)
+    {
+        crate::fine_edges::fill(&mut p, &tp, &fill, *rule, t, true);
+        return Some(p);
+    }
     for (path, rule) in outlines {
         if let Some(tp) = ts_path(path) {
-            p.fill_path(&tp, &fill, *rule, t, None);
+            crate::fine_edges::fill(&mut p, &tp, &fill, *rule, t, system);
         }
     }
     // Past a million pixels every spread looks the same, and the rasteriser needs sane coordinates.
@@ -159,7 +169,7 @@ pub fn spread_alpha(outlines: &[Outline], spread: f64, xf: Affine, w: u32, h: u3
     let paint = white(if spread > 0.0 { tiny_skia::BlendMode::SourceOver } else { tiny_skia::BlendMode::Clear });
     for (path, rule) in outlines {
         if let Some(b) = band(path, *rule, half, spread < 0.0, res) {
-            p.fill_path(&b, &paint, FillRule::Winding, t, None);
+            crate::fine_edges::fill(&mut p, &b, &paint, FillRule::Winding, t, system);
         }
     }
     Some(p)
@@ -212,8 +222,9 @@ impl<'a> Caster<'a> {
     /// What casts node `n`'s drop shadows from its `layer` (local → pixels through `xf`).
     pub fn new(doc: &Document, n: &Node, layer: &'a Pixmap, xf: Affine, scale: f64) -> Self {
         let silhouette = if drop_shadows(n).any(|s| s.spread != 0.0) { silhouette(doc, n) } else { None };
-        let cover = hiding_cover(doc, n).and_then(|c| spread_alpha(&c, 0.0, xf, layer.width(), layer.height()));
-        Caster { layer, xf, scale, silhouette, cover, opacity: n.opacity.clamp(0.0, 1.0), system: doc.system_drawing(n.id) }
+        let system = doc.system_drawing(n.id);
+        let cover = hiding_cover(doc, n).and_then(|c| spread_alpha(&c, 0.0, xf, layer.width(), layer.height(), system));
+        Caster { layer, xf, scale, silhouette, cover, opacity: n.opacity.clamp(0.0, 1.0), system }
     }
 }
 
@@ -225,7 +236,9 @@ pub fn drop_shadow(c: &Caster, s: &Shadow) -> Option<Pixmap> {
     let (dx, dy) = (s.offset.0 * c.scale, s.offset.1 * c.scale);
     let spread = if s.spread.is_finite() { s.spread } else { 0.0 };
     let mut sh = match c.silhouette.as_deref() {
-        Some(sil) if spread != 0.0 && dx.is_finite() && dy.is_finite() => spread_alpha(sil, spread, Affine::translate((dx, dy)) * c.xf, w, h)?,
+        Some(sil) if spread != 0.0 && dx.is_finite() && dy.is_finite() => {
+            spread_alpha(sil, spread, Affine::translate((dx, dy)) * c.xf, w, h, c.system)?
+        }
         _ => {
             let mut base = c.layer.clone();
             fx::morph(&mut base, whole_px(spread * c.scale));
@@ -261,8 +274,8 @@ pub fn inner_shadow(shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64, sys
     let reach = s.radius.abs() / 2.0 * scale * 3.0 + spread.abs() * scale * SPREAD_MITER_LIMIT + dx.abs().max(dy.abs());
     let pad = if reach.is_finite() { reach.ceil().clamp(0.0, 2048.0) as u32 + 2 } else { 2 };
     let at = Affine::translate((f64::from(pad) + dx, f64::from(pad) + dy)) * xf;
-    let big = spread_alpha(std::slice::from_ref(shape), -spread, at, w + pad * 2, h + pad * 2)?;
-    inner_from(big, pad, &spread_alpha(std::slice::from_ref(shape), 0.0, xf, w, h)?, scale, system, s)
+    let big = spread_alpha(std::slice::from_ref(shape), -spread, at, w + pad * 2, h + pad * 2, system)?;
+    inner_from(big, pad, &spread_alpha(std::slice::from_ref(shape), 0.0, xf, w, h, system)?, scale, system, s)
 }
 
 /// An inner shadow for a layer that isn't one outline (a group): cast inwards from everything
@@ -467,7 +480,7 @@ pub fn outline_drop_shadow(
     let (j0, lh) =
         span(((f64::from(y0) - reach - ay) / k).floor() - 1.0, ((f64::from(y0) + f64::from(h) + reach - ay) / k).ceil() + 1.0, MAX_SIDE + BLUR_ROOM)?;
     let small = Affine::new([c[0] / k, c[1] / k, c[2] / k, c[3] / k, (c[4] - ax) / k - f64::from(i0), (c[5] - ay) / k - f64::from(j0)]);
-    let mut low = spread_alpha(outlines, spread, small, lw, lh)?;
+    let mut low = spread_alpha(outlines, spread, small, lw, lh, system)?;
     fx::blur_shadow(&mut low, (s.radius * scale).min(2.0 * fx::MAX_SIGMA) / k, system);
     let mut out = Pixmap::new(w, h)?;
     let tints = fx::tints(color4(s.color));
@@ -479,7 +492,7 @@ pub fn outline_drop_shadow(
         fx::copy_alpha(&low, &mut out, (x0 - i0, y0 - j0), &tints);
     }
     if !s.show_behind {
-        let hides = spread_alpha(cover, 0.0, Affine::translate((-f64::from(x0), -f64::from(y0))) * xf, w, h)?;
+        let hides = spread_alpha(cover, 0.0, Affine::translate((-f64::from(x0), -f64::from(y0))) * xf, w, h, system)?;
         fx::hide_behind(&mut out, &hides, &hides, opacity);
     }
     Some((out, (x0, y0)))
