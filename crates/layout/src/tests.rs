@@ -503,6 +503,25 @@ fn a_fixed_frame_cut_to_its_maximum_stays() {
     }
 }
 
+/// A turned frame can reach further without being any wider: its side stays all the same.
+#[test]
+fn a_turned_hugging_frame_keeps_the_side_it_is_constrained_to() {
+    let mut d = Document::new("t");
+    let p = d.first_page().unwrap();
+    let outer = d.create(p, NodeKind::Frame, "Outer", 0.0, 0.0, 300.0, 300.0).unwrap();
+    let f = d.create(outer, NodeKind::Frame, "Pill", 0.0, 0.0, 40.0, 80.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.transform = figcraft_geom::Affine::new([0.8, 0.6, -0.6, 0.8, 100.0, 100.0]);
+    n.layout = Some(AutoLayout { padding: [0.0; 4], ..Default::default() });
+    (n.child_layout.sizing_h, n.child_layout.sizing_v) = (Sizing::Hug, Sizing::Hug);
+    n.constraints = figcraft_doc::Constraints { horizontal: HConstraint::Right, vertical: VConstraint::Bottom };
+    d.create(f, NodeKind::Rectangle, "R", 0.0, 0.0, 70.0, 40.0).unwrap();
+    let was = bounds(d.node(f).unwrap());
+    layout_frame(&mut d, f, &NoMeasure);
+    let now = bounds(d.node(f).unwrap());
+    assert!((now.width() - was.width()).abs() < 1e-9 && (now.x1 - was.x1).abs() < 1e-9 && (now.y1 - was.y1).abs() < 1e-9, "{was:?} {now:?}");
+}
+
 /// "Set the constraint to the right": a hugging frame grows away from the side it is pinned to.
 #[test]
 fn a_hugging_frame_keeps_the_side_it_is_constrained_to() {

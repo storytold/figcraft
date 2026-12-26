@@ -709,10 +709,10 @@ pub fn pinned_place(parent: &figcraft_doc::Node, n: &figcraft_doc::Node, was: Re
     let now = bounds(n);
     let hugs = |s: Sizing| n.layout.is_some() && s == Sizing::Hug;
     let (mut x, mut y) = (now.x0, now.y0);
-    if hugs(n.child_layout.sizing_h) && n.constraints.horizontal == HConstraint::Right && (now.width() - was.width()).abs() >= 1e-9 {
+    if hugs(n.child_layout.sizing_h) && n.constraints.horizontal == HConstraint::Right && (now.x1 - was.x1).abs() >= 1e-9 {
         x = was.x1 - now.width();
     }
-    if hugs(n.child_layout.sizing_v) && n.constraints.vertical == VConstraint::Bottom && (now.height() - was.height()).abs() >= 1e-9 {
+    if hugs(n.child_layout.sizing_v) && n.constraints.vertical == VConstraint::Bottom && (now.y1 - was.y1).abs() >= 1e-9 {
         y = was.y1 - now.height();
     }
     ((x, y) != (now.x0, now.y0)).then_some(Point::new(x, y))
