@@ -284,14 +284,15 @@ impl Columns {
         // Without flexible columns these share what is left; without room they give way.
         let more = if flexible { 0.0 } else { (room - widest).max(0.0) / by_content().count().max(1) as f64 };
         let part = if widest <= room { 1.0 } else { ((room - narrowest) / (widest - narrowest).max(1e-9)).clamp(0.0, 1.0) };
-        let track = |((t, (most, least)), (lead, padded)): ((&GridTrack, &(f64, f64)), &(Option<NodeId>, bool))| {
+        let columns = self.tracks.iter().zip(&self.content).zip(&self.leads);
+        let tracks = columns.map(|((t, (most, least)), (lead, padded))| {
             if t.sizing != Sizing::Hug || (flexible && widest <= room && lead.is_some() && !padded) {
                 return *t;
             }
             let least = least.min(*most);
             GridTrack::fixed(least + (most - least) * part + more)
-        };
-        self.tracks.iter().zip(&self.content).zip(&self.leads).map(track).collect()
+        });
+        tracks.collect()
     }
 }
 
