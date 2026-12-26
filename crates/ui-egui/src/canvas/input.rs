@@ -260,8 +260,8 @@ fn pan_view(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, mods: &egui::Modif
 /// field commits to the layers it was edited for. Drawn after the panels, the press would first
 /// select another layer, and the field would commit to that one (or into the move the press
 /// starts, which an unmoved release puts back).
-pub(crate) fn release_fields_for_press(ctx: &egui::Context) {
-    let Some(canvas) = crate::a11y::canvas_id(ctx).and_then(|id| ctx.read_response(id)) else { return };
+pub(crate) fn release_fields_for_press(ctx: &egui::Context) -> Option<egui::Id> {
+    let canvas = ctx.read_response(crate::a11y::canvas_id(ctx)?)?;
     let press = ctx.input(|i| {
         i.events.iter().find_map(|e| match e {
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
@@ -269,13 +269,14 @@ pub(crate) fn release_fields_for_press(ctx: &egui::Context) {
         })
     });
     let on_canvas = press.is_some_and(|p| canvas.rect.contains(p) && ctx.layer_id_at(p) == Some(canvas.layer_id));
-    if on_canvas && crate::a11y::field_focused(ctx) {
-        ctx.memory_mut(|m| {
-            if let Some(f) = m.focused() {
-                m.surrender_focus(f);
-            }
-        });
+    if !on_canvas || !crate::a11y::field_focused(ctx) {
+        return None;
     }
+    ctx.memory_mut(|m| {
+        let field = m.focused()?;
+        m.surrender_focus(field);
+        Some(field)
+    })
 }
 
 /// A vector edit click that added a point at a segment's midpoint waits out the double-click time

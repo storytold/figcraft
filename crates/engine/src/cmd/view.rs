@@ -82,6 +82,7 @@ const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("pref.showDimensions", |p| p.show_dimensions),
     ("pref.numberKeysOpacity", |p| p.number_keys_opacity),
     ("pref.liveDrag", |p| p.live_drag),
+    ("pref.keepColorPickerOpen", |p| p.keep_color_picker_open),
     ("pref.scrollWheelZoom", |p| p.scroll_wheel_zoom),
     ("pref.invertZoom", |p| p.invert_zoom),
     ("pref.wheelStepsFields", |p| p.wheel_steps_fields),
@@ -643,6 +644,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("pref.renameDuplicates", "Rename duplicated layers", "{on?}", false, |s, p| pref(s, p, |x| &mut x.rename_duplicates)),
         spec!("pref.showDimensions", "Show dimensions on objects", "{on?}", false, |s, p| pref(s, p, |x| &mut x.show_dimensions)),
         spec!("pref.numberKeysOpacity", "Use number keys for opacity", "{on?}", false, |s, p| pref(s, p, |x| &mut x.number_keys_opacity)),
+        spec!(
+            "pref.keepColorPickerOpen",
+            "Keep color picker open",
+            "{on?}  keep a fill or stroke color picker open across selections on the same page. Off by default → {on}",
+            false,
+            |s, p| pref(s, p, |x| &mut x.keep_color_picker_open)
+        ),
         spec!(
             "pref.liveDrag",
             "Redraw layers while dragging",

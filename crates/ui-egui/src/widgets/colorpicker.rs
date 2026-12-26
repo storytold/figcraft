@@ -23,6 +23,11 @@ use crate::widgets;
 #[derive(Clone, Debug, PartialEq)]
 pub enum PickerTarget {
     PageBackground,
+    /// A kept picker with no compatible selection. It owns no editable layer ids.
+    WaitingForPaint {
+        fills: bool,
+        index: usize,
+    },
     SelectionColor {
         targets: Vec<figcraft_engine::selection_colors::PaintTarget>,
         selection: Vec<NodeId>,
@@ -184,6 +189,7 @@ pub fn range_fills(doc: &figcraft_doc::Document, id: NodeId, start: usize) -> Op
 fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
     let doc = app.session.doc().ok()?;
     match target {
+        PickerTarget::WaitingForPaint { .. } => None,
         PickerTarget::SelectionColor { targets, selection, document } => {
             let ds = app.session.ds().ok()?;
             if ds.uid != *document || ds.selection != *selection {
@@ -241,7 +247,7 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
 /// The command and its params that write `paint` to `target`, when the target can take it.
 fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(&'static str, serde_json::Value)> {
     Some(match target {
-        PickerTarget::PluginField { .. } => return None,
+        PickerTarget::PluginField { .. } | PickerTarget::WaitingForPaint { .. } => return None,
         PickerTarget::SelectionColor { targets, .. } => ("selection.setPaint", json!({"targets": targets, "paint": paint})),
         PickerTarget::PageBackground => {
             let c = paint.solid_color().unwrap_or(Color::DEFAULT_PAGE);
@@ -436,6 +442,51 @@ fn clear_picker_ui(app: &mut FigApp) {
 fn close_picker(app: &mut FigApp) {
     finish_with(app, false);
     clear_picker_ui(app);
+}
+
+/// Keep the same fill or stroke slot when the user selects another layer. Never carry
+/// an edit to another file or page, or apply a colour to a mixed selection implicitly.
+fn follow_layer_color(app: &mut FigApp, ctx: &egui::Context) {
+    let Some(target) = app.ui.picker.as_ref() else { return };
+    let (fills, index) = match target {
+        PickerTarget::Paint { fills, index, .. } if app.session.prefs.keep_color_picker_open => (*fills, *index),
+        PickerTarget::WaitingForPaint { fills, index } => (*fills, *index),
+        _ => return,
+    };
+    let Ok(ds) = app.session.ds() else { return };
+    let (uid, page) = (ds.uid, ds.page);
+    if let Some((_, owner, old_page, _)) = &app.ui.picker_context
+        && (*owner, *old_page) != (uid, page)
+    {
+        finish_document(app, *owner);
+        clear_picker_ui(app);
+        return;
+    }
+    if !app.session.prefs.keep_color_picker_open {
+        close_picker(app);
+        return;
+    }
+    if let PickerTarget::Paint { ids, .. } = target
+        && let Some(paint) = current_paint(app, target)
+        && (same_layers(ids, &ds.selection) || matches!(paint.kind, PaintKind::Image(_) | PaintKind::Pattern(_)))
+    {
+        return;
+    }
+    let next = match ds.selection.as_slice() {
+        [id] => {
+            let paint = PickerTarget::Paint { fills, index, ids: vec![*id] };
+            current_paint(app, &paint).filter(|p| matches!(p.kind, PaintKind::Solid { .. } | PaintKind::Gradient(_))).map(|_| paint)
+        }
+        _ => None,
+    }
+    .unwrap_or(PickerTarget::WaitingForPaint { fills, index });
+    if *target != next {
+        finish_with(app, false);
+        app.session.tool.picked = None;
+        set_image_pending(ctx, None);
+        app.ui.picker_button_id = None;
+        app.ui.picker = Some(next);
+    }
 }
 
 /// Keep an open image-adjustment picker attached to the selected image layer.
@@ -1386,6 +1437,35 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     super::video_fill::end_unseen(app, ctx);
 }
 
+/// Draw a following picker early only when the canvas took focus from its own field.
+pub(crate) fn show_on_blur(app: &mut FigApp, ctx: &egui::Context, field: Id) -> bool {
+    if !app.session.prefs.keep_color_picker_open || !ctx.read_response(field).is_some_and(|r| r.layer_id.id == window_id()) {
+        return false;
+    }
+    let Some(target @ PickerTarget::Paint { .. }) = &app.ui.picker else { return false };
+    if !current_paint(app, target).is_some_and(|p| matches!(p.kind, PaintKind::Solid { .. } | PaintKind::Gradient(_))) {
+        return false;
+    }
+    show(app, ctx);
+    ctx.request_repaint();
+    true
+}
+
+fn waiting_for_paint(app: &mut FigApp, ctx: &egui::Context, fills: bool) {
+    let top = app.ui.picker_button.map_or(140.0, |r| r.min.y);
+    let open = beside_design_panel(app, ctx.content_rect(), top);
+    let mut pop = app.ui.picker_popover.take().unwrap_or_else(|| Popover::with_id(window_id(), tr("Custom"))).close_on_outside(false).pad(16.0);
+    pop.tab = None;
+    let message = if fills { tr("Select one layer with a matching fill.") } else { tr("Select one layer with a matching stroke.") };
+    if pop.show(ctx, open, Hold { rects: &[], escape: false }, |ui| {
+        crate::a11y::announce(&ui.label(message), message);
+    }) {
+        close_picker(app);
+    } else {
+        app.ui.picker_popover = Some(pop.pad(0.0));
+    }
+}
+
 fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     if app.ui.picker.is_none() {
         // A colour sampled for a picker that has closed has no paint to go to.
@@ -1397,6 +1477,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         return;
     }
     let before = app.ui.picker.clone();
+    follow_layer_color(app, ctx);
     if !sync_picker_target(app) {
         if app.ui.picker.is_none() {
             app.session.tool.picked = None;
@@ -1407,7 +1488,11 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         return;
     }
     let Some(target) = app.ui.picker.clone() else { return };
-    // The press that selected another image this frame moved the image popup onto it.
+    if let PickerTarget::WaitingForPaint { fills, .. } = target {
+        waiting_for_paint(app, ctx, fills);
+        return;
+    }
+    // The press that selected another layer this frame moved the popup onto it.
     let retargeted = before.as_ref() != Some(&target);
     // A layer's picker belongs to the selection it was opened for: once that changes, close it
     // rather than keep editing layers that are no longer selected. Image-adjustment paints are
@@ -1491,7 +1576,10 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     // Nor may one on the crop of an image paint held in Crop mode (#2307), nor the press that
     // selected another image and moved the image popup onto it (#618).
     let own = picking || retargeted || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(app, ctx);
-    pop = pop.close_on_outside(!own);
+    let keep = app.session.prefs.keep_color_picker_open
+        && matches!(target, PickerTarget::Paint { .. })
+        && matches!(paint.kind, PaintKind::Solid { .. } | PaintKind::Gradient(_));
+    pop = pop.close_on_outside(!own && !keep);
     // Only the opening control is held out: any other sidebar or canvas press dismisses it.
     let mut held: Vec<Rect> = app.ui.picker_button.into_iter().collect();
     held.extend(crate::variable_ui::picker_rect(ctx));
