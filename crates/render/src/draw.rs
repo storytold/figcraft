@@ -1569,6 +1569,9 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             let mut ink: Vec<(usize, Ink)> = Vec::new();
             // Group glyphs by style so runs with their own fills paint with them.
             let mut by_style: HashMap<usize, BezPath> = HashMap::new();
+            // Letters on the pixels the system's text drawing puts them on. A stroke follows the
+            // outline as designed, so stroked text keeps it.
+            let on_pixels = t.system_text && !n.has_visible_stroke();
             for g in &layout.glyphs {
                 match g.color(gs) {
                     Some(figcraft_text::ColorInk::Bitmap(bitmap, place)) => ink.push((g.style, Ink::Bitmap(bitmap, place))),
@@ -1577,7 +1580,10 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                             ink.push((g.style, Ink::Layer(g.layer_path(layer.gid), layer.rgba)));
                         }
                     }
-                    None => by_style.entry(g.style).or_default().extend(g.path().elements().iter().copied()),
+                    None => {
+                        let path = on_pixels.then(|| g.pixel_path(gxf)).flatten().unwrap_or_else(|| g.path());
+                        by_style.entry(g.style).or_default().extend(path.elements().iter().copied());
+                    }
                 }
             }
             for d in &layout.decorations {

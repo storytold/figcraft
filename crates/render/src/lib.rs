@@ -874,6 +874,8 @@ mod stroke_fringe_tests;
 #[cfg(test)]
 mod stroke_reach_tests;
 #[cfg(test)]
+mod system_text_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod unclipped_spread_tests;
