@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use figcraft_color::{Paint, PaintKind};
 use figcraft_doc::{BoolOp, Document, EffectKind, Node, NodeKind, SPREAD_MITER_LIMIT, Shadow};
-use figcraft_geom::{Affine, BezPath};
+use figcraft_geom::{Affine, BezPath, Shape};
 use tiny_skia::{FillRule, Pixmap, PixmapPaint, Transform};
 
 use crate::draw::{fill_to_stroke_middle, hash_path, node_outline, stroke_area, stroke_rule, ts_path, ts_transform};
@@ -215,6 +215,8 @@ pub struct Caster<'a> {
     pub solid: Option<Vec<Outline>>,
     /// The node's opacity, which the layer is drawn over its shadows at.
     pub opacity: f32,
+    /// No fill paints the node's box at full alpha.
+    pub translucent: bool,
 }
 
 fn drop_shadows(n: &Node) -> impl Iterator<Item = &Shadow> {
@@ -241,8 +243,15 @@ impl<'a> Caster<'a> {
         let cover = hiding_cover(doc, n, false).and_then(draw);
         let solid_cover = hiding_cover(doc, n, true).and_then(draw);
         let solid = solid_outline(doc, n);
-        Caster { layer, xf, scale, silhouette, cover, solid_cover, solid, opacity: n.opacity.clamp(0.0, 1.0) }
+        let translucent = solid.is_some() && n.fills.iter().any(|f| f.visible) && !n.fills.iter().any(|f| fills_opaque(doc, n, f));
+        Caster { layer, xf, scale, silhouette, cover, solid_cover, solid, opacity: n.opacity.clamp(0.0, 1.0), translucent }
     }
+}
+
+/// The box round `outlines` grown by `reach`.
+fn box_round(outlines: &[Outline], reach: f64) -> Option<Outline> {
+    let b = outlines.iter().map(|(p, _)| Shape::bounding_box(p)).reduce(|a, b| a.union(b))?.inflate(reach, reach);
+    Some((b.to_path(0.1), FillRule::Winding))
 }
 
 /// A drop shadow in the layer's pixels: offset, spread, blurred, tinted and (unless it shows
@@ -265,7 +274,13 @@ pub fn drop_shadow(c: &Caster, s: &Shadow) -> Option<Pixmap> {
     };
     fx::blur(&mut sh, s.radius / 2.0 * c.scale);
     fx::tint(&mut sh, color4(s.color));
-    if !s.show_behind {
+    if let (false, true, Some(outline), Some(cover)) = (s.show_behind, c.translucent, solid, &c.solid_cover) {
+        // Such a shadow comes out as if cut by one path, of the box it can reach and the outline,
+        // filled even-odd: a pixel both cover in part keeps the difference.
+        let area = [box_round(outline, spread + s.radius.max(0.0))?];
+        let area = spread_alpha(&area, 0.0, Affine::translate((dx, dy)) * c.xf, w, h)?;
+        fx::mask_by_difference(&mut sh, &area, cover);
+    } else if !s.show_behind {
         match if s.from_outline { &c.solid_cover } else { &c.cover } {
             Some(cover) => fx::hide_behind(&mut sh, cover, c.layer, c.opacity),
             None => fx::mask_by(&mut sh, c.layer, true),

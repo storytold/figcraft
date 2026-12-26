@@ -392,6 +392,18 @@ pub fn mask_by(p: &mut Pixmap, m: &Pixmap, invert: bool) {
     }
 }
 
+/// Multiply `p` by how far the alphas of `a` and `b` (all the same size) are apart: the coverage of
+/// both as one even-odd path.
+pub fn mask_by_difference(p: &mut Pixmap, a: &Pixmap, b: &Pixmap) {
+    for ((px, a), b) in p.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(a.data().chunks_exact(4)).zip(b.data().chunks_exact(4)) {
+        let alpha = |m: &[u8]| m.get(3).copied().unwrap_or(0);
+        let apart = u32::from(alpha(a).abs_diff(alpha(b)));
+        for c in px.iter_mut() {
+            *c = ((u32::from(*c) * apart + 127) / 255) as u8;
+        }
+    }
+}
+
 /// Hide the drop shadow `p` behind a layer that covers `cover` and draws `over` (alpha, times
 /// `opacity`) on top of it, all the same size: a pixel keeps the part of the shadow outside the
 /// cover, scaled up by what the layer lets through there. The layer's own pixel already shows its
