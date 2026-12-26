@@ -893,7 +893,8 @@ fn break_lines(
             let any_width = saved.as_ref().is_some_and(|s| s.any_width);
             let brk = match saved.as_mut().map(|s| s.due(line_char, it.char_start)) {
                 Some(true) => Some(i),
-                Some(false) if !any_width && width > room * SAVED_LINE_SLACK + 1.0 => return None,
+                // The engine that saved them may count tight letter spacing after the line's last letter.
+                Some(false) if !any_width && width + it.spacing.min(0.0) > room * SAVED_LINE_SLACK + 1.0 => return None,
                 Some(false) => None,
                 None => (width > room + 1e-6).then(|| {
                     safe_break_index(items, chars, cluster_start, line_start, last_break.filter(|b| *b >= line_start).map(|b| b + 1).unwrap_or(i))

@@ -926,12 +926,12 @@ fn sketch_text_wraps_with_its_last_letter_spacing() {
         let n = s.doc().unwrap().nodes().find(|n| n.name == "Label").unwrap();
         figcraft_text::layout_node(n).unwrap().0.lines.len()
     };
-    for kerning in [-1.0, 1.0] {
+    for kerning in [-5.0, -1.0, 1.0] {
         // The line's own width, without the spacing after it.
         let s = open(kerning, 1000.0);
         let n = s.doc().unwrap().nodes().find(|n| n.name == "Label").unwrap();
         let bare = figcraft_text::layout_node(n).unwrap().0.lines[0].width;
-        assert!(bare > 40.0, "{bare}");
+        assert!(bare > 30.0, "{bare}");
         for (off, want) in [(-0.4, 2), (0.0, 1), (0.4, 1)] {
             let mut s = open(kerning, bare + kerning + off);
             assert_eq!(lines(&s), want, "kerning {kerning}, {off} px past the line");
