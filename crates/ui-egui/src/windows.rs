@@ -1033,4 +1033,5 @@ pub(crate) fn draw(app: &mut FigApp, id: u64, ui: &mut egui::Ui) {
     }
     leave(app, e, Some(&ctx));
     app.wake_for_widget_timers(&ctx);
+    app.wake_consoles(&ctx);
 }

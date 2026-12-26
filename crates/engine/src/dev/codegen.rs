@@ -76,7 +76,7 @@ pub fn plugin_code_job(
         let bytes = crate::file_access::confined(roots.as_ref(), || crate::plugins::load_module(memory, install_dir.as_deref(), &plugin))?;
         let layer = crate::inspect::node_json(&doc, id, 0);
         let limits = figcraft_plugin::Limits { fuel: CODEGEN_FUEL, ..Default::default() };
-        let code = figcraft_plugin::generate_code(&bytes, layer, &limits).map_err(|e| crate::plugins::plugin_error(&plugin.manifest.name, e))?;
+        let code = figcraft_plugin::generate_code(&bytes, layer, &limits).map_err(|e| crate::plugins::plugin_failure(&plugin.manifest.name, e))?;
         Ok((code, generator.extension.clone()))
     })
 }

@@ -10,7 +10,10 @@ mod sandbox;
 pub mod widget;
 
 pub use manifest::{API_VERSION, Access, MANIFEST_FILE, Manifest, Network, Panel, Param, ParamKind, Permissions, Placement, PluginCommand};
-pub use sandbox::{ENTRY, Host, IMPORT_MODULE, Instance, Limits, PluginError, RunOutput, UiChange, check_module, run};
+pub use sandbox::{
+    CONSOLE_LINES, CONSOLE_MESSAGE_BYTES, ENTRY, Host, IMPORT_MODULE, Instance, Limits, PluginError, RunOutput, UiChange, bounded_text, check_module,
+    run,
+};
 pub use widget::{FieldOptions, MenuItem, MenuKind, WidgetHover, WidgetKind, WidgetNode, WidgetRender, WidgetTimer};
 
 /// Generate a snippet from one inspected layer. Automatic callbacks have no access

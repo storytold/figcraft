@@ -461,8 +461,9 @@ fn command_row(id: &str, label: String) -> ActionRow {
 const MAX_HITS: usize = 60;
 
 /// Commands whose results the palette would discard. Their UI counterparts are
-/// `designSystem.open` for `component.map` and `file.versionHistory` for `version.list`.
-const DATA_ONLY: &[&str] = &["component.map", "version.list"];
+/// `designSystem.open` for `component.map`, `file.versionHistory` for `version.list` and
+/// `plugins.console` for `plugin.console`.
+const DATA_ONLY: &[&str] = &["component.map", "version.list", "plugin.console"];
 
 /// Commands grouped by top-level menu, filtered by the query. Without one, the menus' items in
 /// catalog order; a search covers every command (the engine's and the UI's own, "Other" for those
