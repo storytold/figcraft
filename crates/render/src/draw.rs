@@ -55,6 +55,17 @@ pub struct Ctx<'a, 'd> {
     pub dark_sections: bool,
     /// The page drawn is one the system's own graphics draw ([`Document::system_drawing`]).
     pub system_drawing: bool,
+    /// It is, and not in a canvas preview: its edges lie on the pixels where the system puts them.
+    pub system_edges: bool,
+}
+
+impl Ctx<'_, '_> {
+    /// This render for layer `id`, drawn as its page is ([`Document::system_drawing`]).
+    #[must_use]
+    pub fn on_page_of(self, id: NodeId) -> Self {
+        let system_drawing = self.doc.system_drawing(id);
+        Self { system_drawing, system_edges: system_drawing && !self.preview, ..self }
+    }
 }
 
 /// What one render works out about layers with children, which a walk down their subtree finds:
@@ -1487,10 +1498,10 @@ fn covering(edges: &Edges, side: usize, at: f64, (lo, hi): (f64, f64), tol: f64)
 /// pixel alike; a side meeting part of a longer one, which keeps its place, rounds outward over
 /// it when both are [`opaque_box`]es (translucent, the strip drawn twice would show darker) and
 /// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage. An
-/// export of a page the system draws ([`Ctx::system_drawing`]) moves none: its graphics fill each
+/// export of a page the system draws ([`Ctx::system_edges`]) moves none: its graphics fill each
 /// box where it lies, hairline and all.
 pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
-    if ctx.system_drawing && !ctx.preview {
+    if ctx.system_edges {
         return None;
     }
     let b = snapping_box(n)?;
