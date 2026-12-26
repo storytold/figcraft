@@ -938,7 +938,8 @@ impl Builder<'_> {
         let flow = room.flow;
         let mut loose = Vec::new();
         let groups = self.groups(el, &mut loose);
-        if let Some(w) = room.size[0] {
+        // In a grid it is the cell's, known from `item_widths` or not at all.
+        if let Some(w) = room.size[0].filter(|_| flow != Flow::Grid) {
             let boxes = groups.iter().filter_map(|g| if let Group::Box(c) = g { Some((*c, w)) } else { None });
             self.within.extend(boxes);
         }

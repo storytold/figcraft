@@ -459,10 +459,45 @@ fn percentage_padding_follows_the_final_width() {
     let p = wide("box-sizing:border-box;min-width:150px;padding:10%");
     assert!(close(p.at("kid").x0 - p.at("pad").x0, 10.0) && close(p.at("pad").height(), 30.0), "wider than its cell: {:?}", p.at("pad"));
     let p = wide("grid-column:2;min-width:150px;padding:60%");
-    assert!(p.at("pad").width() < 1000.0, "its padding widens its own column: {:?}", p.at("pad"));
+    assert!(close(p.at("pad").width(), 330.0), "padding doesn't count for its own column: {:?}", p.at("pad"));
+    // The numbers are a browser's.
+    let two = |columns: &str, first: &str, second: &str| {
+        let p = Page::html(&format!(
+            "<div style='display:grid;width:200px;grid-template-columns:{columns}'><div id=a style='{first}'><div id=ka style='height:10px'></div></div>
+             <div id=b style='box-sizing:border-box;{second}'><div id=kb style='height:10px'></div></div></div>"
+        ));
+        (p.at("ka").x0 - p.at("a").x0, p.at("kb").x0 - p.at("b").x0)
+    };
+    let (a, b) = two("auto 100px", "box-sizing:border-box;min-width:150px;padding:10%", "");
+    assert!(close(a, 15.0) && b == 0.0, "{a} {b}");
+    let (a, b) = two("1fr 1fr", "min-width:150px;padding:10%", "padding:10%");
+    assert!(close(a, 15.0) && close(b, 5.0), "{a} {b}");
     // Known only once the row is laid out: no warning.
     let p = row("flex:1", "<div id=pad style='padding:10%'><div id=kid style='height:20px'></div></div>");
     assert!(close(p.at("kid").x0 - p.at("pad").x0, p.at("a").width() / 10.0) && p.left_out().is_empty(), "{}", p.out);
     let p = Page::html("<div style='display:flex'><div><div style='padding:10%'><div style='width:9px;height:9px'></div></div></div></div>");
     assert!(p.warnings().contains("percentage `padding`"), "{}", p.out);
+}
+
+#[test]
+fn auto_columns_are_as_wide_as_their_content() {
+    let grid = |columns: &str, a: &str, b: &str| {
+        let p = Page::html(&format!(
+            "<div style='display:grid;width:300px;gap:20px;grid-template-columns:{columns}'><div id=a>{a}</div><div id=b>{b}</div></div>"
+        ));
+        assert!(p.left_out().is_empty(), "{}", p.out);
+        (p.at("a").width(), p.at("b").x0 - p.at("a").x0, p.at("b").width())
+    };
+    let part = |w: u32| format!("<div style='width:{w}px;height:10px'></div>");
+    let is =
+        |got: (f64, f64, f64), a: f64, x: f64, b: f64| assert!(close(got.0, a) && close(got.1, x) && close(got.2, b), "{got:?}, not {a} {x} {b}");
+    is(grid("auto 1fr", &part(60), &part(10)), 60.0, 80.0, 220.0);
+    is(grid("1fr auto", &part(10), &part(60)), 220.0, 240.0, 60.0);
+    // 280 px less 60 and 40: each gets half of what is left.
+    is(grid("auto auto", &part(60), &part(40)), 150.0, 170.0, 130.0);
+    if has_fonts() {
+        let words = "word ".repeat(80);
+        let (a, _, b) = grid("auto 100px", &words, "x");
+        assert!(close(a, 180.0) && close(b, 100.0), "text wraps in the room there is: {a} {b}");
+    }
 }

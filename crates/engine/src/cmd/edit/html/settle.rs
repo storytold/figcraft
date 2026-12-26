@@ -1,9 +1,10 @@
 //! What a page only knows once its content is measured: which layers fill and which hug, items
 //! that give way in a full row, equal heights, absolute parts, gradients. Widths come first (text
 //! wraps by them), then heights, then the parts placed against finished boxes.
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
-use figcraft_doc::{Document, HConstraint, LayoutMode, Node, NodeId, NodeKind, Sizing, TextAutoResize, VConstraint};
+use figcraft_doc::{Document, GridTrack, HConstraint, LayoutMode, Node, NodeId, NodeKind, Sizing, TextAutoResize, VConstraint};
 use figcraft_geom::Affine;
 use figcraft_layout::{flow_children, grid_geometry, insets, layout_page};
 
@@ -198,19 +199,126 @@ fn padding_box(n: &Node) -> ([f64; 4], [f64; 2]) {
     (border, [n.width - border[1] - border[3], n.height - border[0] - border[2]])
 }
 
-/// The room inside a grid's padding, and the width of the cells each of its items covers.
-type Cells = (f64, BTreeMap<NodeId, f64>);
+/// The width of the cells each item of `grid` covers. As in CSS, percentages in the items'
+/// paddings don't count for the columns, so no padding can widen the cell it refers to.
+fn cells(doc: &mut Document, made: &Made, grid: NodeId) -> BTreeMap<NodeId, f64> {
+    let mut least = Vec::new();
+    for k in flow_children(doc, grid) {
+        let Some(p) = made.padding.get(&k).filter(|p| p.content_box) else { continue };
+        let Some(n) = doc.node_mut(k).filter(|n| n.child_layout.min_w.is_some()) else { continue };
+        least.push((k, n.child_layout.min_w));
+        let padding = (p.percent[1] + p.percent[3]) * p.used.unwrap_or(0.0) / 100.0;
+        n.child_layout.min_w = n.child_layout.min_w.map(|w| (w - padding).max(0.0));
+    }
+    let found = grid_geometry(doc, grid).map(|g| g.cells.iter().map(|c| (c.id, g.cell_rect(c).width())).collect());
+    for (k, min) in least {
+        if let Some(n) = doc.node_mut(k) {
+            n.child_layout.min_w = min;
+        }
+    }
+    found.unwrap_or_default()
+}
 
-/// The cells of `grid`, but none in a column as wide as its content.
-fn cells(doc: &Document, grid: &Node) -> BTreeMap<NodeId, f64> {
-    let Some((g, al)) = grid_geometry(doc, grid.id).zip(grid.layout.as_ref()) else { return BTreeMap::new() };
-    let by_content = |column: &usize| al.column_tracks.get(*column).is_some_and(|t| t.sizing == Sizing::Hug);
-    let known = g.cells.iter().filter(|c| !(c.column..c.column + c.column_span).any(|i| by_content(&i)));
-    known.map(|c| (c.id, g.cell_rect(c).width())).collect()
+/// The columns of a grid that has some as wide as their content (`auto`).
+struct Columns {
+    tracks: Vec<GridTrack>,
+    /// Per column: the widest and the narrowest its content gets.
+    content: Vec<(f64, f64)>,
+    /// Per column: the item as wide as the content, and whether some padding refers to the column.
+    leads: Vec<(Option<NodeId>, bool)>,
+    /// The room inside the grid they were made for.
+    inner: Option<f64>,
+}
+
+impl Columns {
+    /// Measure the content while every item still hugs its own.
+    fn new(doc: &Document, made: &Made, grid: NodeId, gap: f64) -> Option<Self> {
+        let tracks = doc.node(grid)?.layout.as_ref()?.column_tracks.clone();
+        let mut out = Self { content: vec![(0.0, 0.0); tracks.len()], leads: vec![(None, false); tracks.len()], tracks, inner: None };
+        let mut cells = grid_geometry(doc, grid)?.cells;
+        cells.sort_by_key(|c| c.column_span);
+        for c in cells {
+            let columns = c.column..c.column + c.column_span;
+            let padded = doc.subtree(c.id).into_iter().any(|id| made.padding.get(&id).is_some_and(|p| p.holder == grid));
+            let widest = extent(doc, c.id, 0);
+            let floor = doc.node(c.id).and_then(|n| n.child_layout.min_w).unwrap_or(0.0);
+            let narrowest = least_width(doc, made, c.id, false).max(floor);
+            if c.column_span == 1 {
+                let Some((content, lead)) = out.content.get_mut(c.column).zip(out.leads.get_mut(c.column)) else { continue };
+                if lead.0.is_none() || widest > content.0 {
+                    (content.0, lead.0) = (widest, Some(c.id));
+                }
+                content.1 = content.1.max(narrowest);
+                lead.1 |= padded;
+                continue;
+            }
+            // What an item over several columns needs more is shared by those that follow content.
+            let spanned: Vec<GridTrack> = out.tracks.iter().skip(c.column).take(c.column_span).copied().collect();
+            let count = spanned.iter().filter(|t| t.sizing == Sizing::Hug).count();
+            if count == 0 || spanned.iter().any(|t| t.sizing == Sizing::Fill) {
+                continue;
+            }
+            let set = spanned.iter().filter(|t| t.sizing == Sizing::Fixed).map(|t| t.value).sum::<f64>() + gap * (c.column_span - 1) as f64;
+            let own = || columns.clone().filter(|i| out.tracks.get(*i).is_some_and(|t| t.sizing == Sizing::Hug));
+            let have = own().filter_map(|i| out.content.get(i)).fold((0.0, 0.0), |sum, c| (sum.0 + c.0, sum.1 + c.1));
+            let more = ((widest - set - have.0).max(0.0) / count as f64, (narrowest - set - have.1).max(0.0) / count as f64);
+            for i in own().collect::<Vec<_>>() {
+                let Some((content, lead)) = out.content.get_mut(i).zip(out.leads.get_mut(i)) else { continue };
+                *content = (content.0 + more.0, content.1 + more.1);
+                if more.0 > 0.0 {
+                    lead.0 = None;
+                }
+                lead.1 |= padded;
+            }
+        }
+        Some(out)
+    }
+
+    /// The tracks for a grid with `inner` px of room.
+    fn fit(&self, inner: f64, gap: f64) -> Vec<GridTrack> {
+        let by_content = || self.tracks.iter().zip(&self.content).filter(|(t, _)| t.sizing == Sizing::Hug).map(|(_, c)| *c);
+        let set: f64 = self.tracks.iter().filter(|t| t.sizing == Sizing::Fixed).map(|t| t.value).sum();
+        let room = (inner - set - gap * self.tracks.len().saturating_sub(1) as f64).max(0.0);
+        let (widest, narrowest) = by_content().fold((0.0, 0.0), |sum, c| (sum.0 + c.0, sum.1 + c.1.min(c.0)));
+        let flexible = self.tracks.iter().any(|t| t.sizing == Sizing::Fill);
+        // Without flexible columns these share what is left; without room they give way.
+        let more = if flexible { 0.0 } else { (room - widest).max(0.0) / by_content().count().max(1) as f64 };
+        let part = if widest <= room { 1.0 } else { ((room - narrowest) / (widest - narrowest).max(1e-9)).clamp(0.0, 1.0) };
+        let track = |((t, (most, least)), (lead, padded)): ((&GridTrack, &(f64, f64)), &(Option<NodeId>, bool))| {
+            if t.sizing != Sizing::Hug || (flexible && widest <= room && lead.is_some() && !padded) {
+                return *t;
+            }
+            let least = least.min(*most);
+            GridTrack::fixed(least + (most - least) * part + more)
+        };
+        self.tracks.iter().zip(&self.content).zip(&self.leads).map(track).collect()
+    }
+}
+
+/// Size the columns of a grid that follow their content, and let its items fill their cells. The
+/// widest item of a column that stays that way keeps hugging and gives it its width.
+fn columns(doc: &mut Document, made: &Made, id: NodeId, f: &Frame, seen: &mut Seen) -> bool {
+    if let Entry::Vacant(free) = seen.columns.entry(id) {
+        let Some(new) = Columns::new(doc, made, id, f.gap) else { return false };
+        free.insert(new);
+    }
+    let Some(columns) = seen.columns.get_mut(&id).filter(|c| c.inner.is_none_or(|w| (w - f.inner).abs() > 0.01)) else { return false };
+    columns.inner = Some(f.inner);
+    let tracks = columns.fit(f.inner, f.gap);
+    let leads: BTreeSet<NodeId> =
+        columns.leads.iter().zip(&tracks).filter(|(_, t)| t.sizing == Sizing::Hug).filter_map(|((lead, _), _)| *lead).collect();
+    if let Some(l) = doc.node_mut(id).and_then(|n| n.layout.as_mut()) {
+        l.column_tracks = tracks;
+    }
+    for k in f.kids.iter().filter(|k| made.fill[0].contains(k)) {
+        let hugs = leads.contains(k) || made.nowrap.contains(k);
+        set_sizing(doc, *k, 0, if hugs { Sizing::Hug } else { Sizing::Fill });
+    }
+    true
 }
 
 /// The width the percentages in the padding `p` of `id` refer to, unless it depends on the content.
-fn whole_width(doc: &Document, made: &Made, id: NodeId, p: &Padding, grids: &mut BTreeMap<NodeId, Cells>) -> Option<f64> {
+fn whole_width(doc: &Document, made: &Made, id: NodeId, p: &Padding, grids: &BTreeMap<NodeId, BTreeMap<NodeId, f64>>) -> Option<f64> {
     let holder = doc.node(p.holder)?;
     let inside = made.insides.get(&p.holder)?;
     if p.whole == Whole::PaddingBox {
@@ -228,19 +336,17 @@ fn whole_width(doc: &Document, made: &Made, id: NodeId, p: &Padding, grids: &mut
     while top.parent != Some(p.holder) {
         top = doc.node(top.parent?)?;
     }
-    // Once for each width inside the grid: a padding that widens its own column must not grow by that.
-    let (_, right, _, left) = insets(holder, holder.layout.as_ref()?);
-    let inner = holder.width - left - right;
-    let (width, found) = grids.entry(p.holder).or_insert_with(|| (inner, cells(doc, holder)));
-    if (*width - inner).abs() > 0.01 {
-        (*width, *found) = (inner, cells(doc, holder));
-    }
-    found.get(&top.id).copied()
+    grids.get(&p.holder)?.get(&top.id).copied()
 }
 
 /// Fit percentages in the padding of `id` to the width its container has now.
 fn repad(doc: &mut Document, made: &mut Made, id: NodeId, seen: &mut Seen) -> bool {
-    let Some(w) = made.padding.get(&id).and_then(|p| whole_width(doc, made, id, p, &mut seen.grids)) else { return false };
+    if let Some(grid) = made.padding.get(&id).filter(|p| p.whole == Whole::Cell).map(|p| p.holder)
+        && let Entry::Vacant(free) = seen.grids.entry(grid)
+    {
+        free.insert(cells(doc, made, grid));
+    }
+    let Some(w) = made.padding.get(&id).and_then(|p| whole_width(doc, made, id, p, &seen.grids)) else { return false };
     let Some((p, n)) = made.padding.get_mut(&id).zip(doc.node_mut(id)) else { return false };
     let wider = w - p.used.unwrap_or(0.0);
     if wider.abs() <= 0.01 {
@@ -285,13 +391,19 @@ struct Seen {
     led: BTreeSet<NodeId>,
     /// The widths items had before they shared their row's free space.
     bases: BTreeMap<NodeId, f64>,
-    /// The cells of grids whose items have percentages in their padding.
-    grids: BTreeMap<NodeId, Cells>,
+    /// This pass's cells of grids whose items have percentages in their padding.
+    grids: BTreeMap<NodeId, BTreeMap<NodeId, f64>>,
+    /// Grids with columns that follow their content.
+    columns: BTreeMap<NodeId, Columns>,
 }
 
 /// One frame's children across. `measured`: its own width is final for this pass.
 fn widths_of(doc: &mut Document, made: &Made, id: NodeId, measured: bool, seen: &mut Seen) -> bool {
     let Some(f) = frame(doc, id) else { return false };
+    let by_content = |n: &Node| n.layout.as_ref().is_some_and(|l| l.column_tracks.iter().any(|t| t.sizing == Sizing::Hug));
+    if f.mode == LayoutMode::Grid && !f.hugs[0] && (seen.columns.contains_key(&id) || doc.node(id).is_some_and(by_content)) {
+        return measured && columns(doc, made, id, &f, seen);
+    }
     let mut changed = false;
     if !f.hugs[0] {
         for k in f.kids.iter().filter(|k| made.fill[0].contains(k) && !made.shares.contains_key(k)) {
@@ -330,6 +442,7 @@ fn widths_of(doc: &mut Document, made: &Made, id: NodeId, measured: bool, seen: 
 fn widths(doc: &mut Document, made: &mut Made, seen: &mut Seen) {
     for _ in 0..MAX_PASSES {
         layout_page(doc, made.root, &TextMeasure);
+        seen.grids.clear();
         // Below a frame that changed, this pass's measurements no longer hold.
         let mut stale = BTreeSet::new();
         for id in doc.subtree(made.root) {
