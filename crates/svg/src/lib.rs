@@ -1258,8 +1258,9 @@ impl W<'_> {
     }
 
     /// A Gaussian blur filter over `region` (page units), cut out by `cover` (a filter input
-    /// named `cover`, see [`W::cover_input`]); `None` for no blur and no cover.
-    fn blur_filter(&mut self, radius: f64, region: Rect, cover: Option<&str>) -> Option<String> {
+    /// named `cover`, see [`W::cover_input`]) or, `inside`, down to it; `None` for no blur and no
+    /// cover.
+    fn blur_filter(&mut self, radius: f64, region: Rect, cover: Option<&str>, inside: bool) -> Option<String> {
         let blur = radius.is_finite() && radius > 0.0;
         if !blur && cover.is_none() {
             return None;
@@ -1280,7 +1281,12 @@ impl W<'_> {
         }
         if let Some(c) = cover {
             self.defs.raw(c);
-            self.defs.tag("feComposite").attr("in", if blur { "b" } else { "SourceGraphic" }).attr("in2", "cover").attr("operator", "out").empty();
+            self.defs
+                .tag("feComposite")
+                .attr("in", if blur { "b" } else { "SourceGraphic" })
+                .attr("in2", "cover")
+                .attr("operator", if inside { "in" } else { "out" })
+                .empty();
         }
         self.defs.close();
         Some(fid)
@@ -1341,6 +1347,7 @@ impl W<'_> {
     /// Drop shadows cast from an outline ([`Casters`]), as geometry under the layer: the outline
     /// offset by the spread (exactly, like the renderer), moved, blurred and faded.
     fn drop_shadows(&mut self, n: &Node, cast: &Casters, xf: Affine, clip: Option<&str>) {
+        let translucent = figcraft_render::shadow::translucent_cover(self.doc, n);
         for e in n.effects.iter().filter(|e| e.visible) {
             let EffectKind::DropShadow(s) = &e.kind else { continue };
             let Some(sil) = cast.of(s).filter(|_| s.offset.0.is_finite() && s.offset.1.is_finite()) else { continue };
@@ -1356,8 +1363,15 @@ impl W<'_> {
             let [a, b_, c, d, _, _] = xf.as_coeffs();
             let blur = s.radius.abs() * 1.5 + 2.0;
             let region = b.inflate(spread * a.hypot(c) + blur, spread * b_.hypot(d) + blur);
-            let cover = if s.show_behind { None } else { self.cover_input(n, xf, s.from_outline) };
-            let filter = self.blur_filter(s.radius, region, cover.as_deref());
+            // Round translucent fills, what shows of it is one path, not all but the cover.
+            let shown = translucent.as_ref().filter(|_| s.from_outline && !s.show_behind);
+            let shown = shown.and_then(|c| figcraft_render::shadow::cut(c, sil, s, xf, s.offset, 1.0));
+            let (cover, inside) = match shown {
+                Some(p) => (self.outline_input(&[(p, figcraft_render::FillRule::EvenOdd)], 0.0, Affine::IDENTITY, "cover"), true),
+                None if s.show_behind => (None, false),
+                None => (self.cover_input(n, xf, s.from_outline), false),
+            };
+            let filter = self.blur_filter(s.radius, region, cover.as_deref(), inside);
             let op = f64::from(s.color.a * n.opacity.clamp(0.0, 1.0));
             let style = blend_css(s.blend).map(|b| format!("mix-blend-mode:{b}"));
             let body = self.spread_paths(sil, s.spread, at, &hex(s.color));
@@ -1406,7 +1420,7 @@ impl W<'_> {
         rect(&mut self.defs, "white");
         self.defs.raw(&hole);
         self.defs.close();
-        let filter = self.blur_filter(s.radius, r, None);
+        let filter = self.blur_filter(s.radius, r, None, false);
         self.body.tag("g").attr("clip-path", clip_url(&cid)).open();
         self.body.tag("g").attr("opacity", num(f64::from(s.color.a))).attr_opt("filter", filter.as_deref().map(clip_url)).open();
         self.body.tag("g").attr("mask", clip_url(&mid)).open();

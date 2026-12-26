@@ -86,3 +86,25 @@ fn a_shadow_hidden_by_a_blurred_layer_is_cut_out_by_its_pixels() {
         }
     }
 }
+
+/// Round a translucent fill one even-odd path shows the shadow, as on the canvas; an opaque one is
+/// cut out of it.
+#[test]
+fn a_shadow_round_a_translucent_fill_shows_through_one_path() {
+    for (opacity, inside) in [(0.5, 1), (1.0, 0)] {
+        let mut d = Document::new("translucent");
+        let p = d.first_page().unwrap();
+        let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 40.0, 40.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        let s = Shadow { color: Color::BLACK, offset: (0.0, 0.0), radius: 0.0, spread: 0.5, from_outline: true, ..Shadow::default() };
+        n.effects = vec![Effect { kind: EffectKind::DropShadow(s), visible: true }];
+        n.fills = vec![Paint::solid(Color::WHITE)];
+        n.fills[0].opacity = opacity;
+        let svg = export_svg(&d, &[r], &SvgOptions::default()).unwrap();
+        let count = |op: &str| svg.matches(&format!("in2=\"cover\" operator=\"{op}\"")).count();
+        assert_eq!((count("in"), count("out")), (inside, 1 - inside), "a fill at {opacity}: {svg}");
+        // The images' sides are on whole units.
+        let image = svg.split_once("<feImage ").unwrap().1;
+        assert!(image.contains(r#"x="-2" y="-2""#) || image.contains(r#"x="-1" y="-1""#), "{image}");
+    }
+}

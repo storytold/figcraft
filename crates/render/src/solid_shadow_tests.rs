@@ -132,6 +132,41 @@ fn a_shadow_past_a_side_between_pixels_shows_outside_it() {
     assert!(above == 255 && edge.abs_diff(160) <= 2 && inside == 128, "{above}, {edge}, {inside}");
 }
 
+/// A pixel whose upper left corner the layer covers and whose lower right one its shadow does: the
+/// two have nothing in common there, so neither takes from the other.
+#[test]
+fn a_shadow_and_its_layer_at_opposite_corners_of_a_pixel_both_show() {
+    let (mut d, n) = layer(NodeKind::Rectangle, 0.5, vec![shadow((40.0, 40.0), 0.0)]);
+    d.get_mut(n).unwrap().transform = figcraft_geom::Affine::translate((30.5, 20.5));
+    let [corner, layer_only] = alphas(&d, n, [(70, 60), (70, 20)]);
+    assert!(layer_only.abs_diff(32) <= 2 && corner >= layer_only + 24, "{corner}, {layer_only}");
+}
+
+/// Nothing of a translucent fill's shadow is cut off outside the layer: neither the faint end of its
+/// blur nor the points its corners grow to.
+#[test]
+fn a_translucent_fills_shadow_is_whole_past_the_layer() {
+    let shadow = |radius, spread, show_behind| {
+        let s = Shadow { color: Color::BLACK, offset: (0.0, 0.0), radius, spread, show_behind, from_outline: true, ..Shadow::default() };
+        Effect { kind: EffectKind::DropShadow(s), visible: true }
+    };
+    for (kind, radius, spread) in [(NodeKind::Rectangle, 20.0, 0.0), (NodeKind::Polygon { count: 3 }, 0.0, 8.0), (NodeKind::Rectangle, 6.0, 4.0)] {
+        let draw = |show_behind| {
+            let (mut d, n) = layer(kind.clone(), 0.5, vec![shadow(radius, spread, show_behind)]);
+            d.get_mut(n).unwrap().transform = figcraft_geom::Affine::translate((50.0, 50.0));
+            let mut pix = Pixmap::new(140, 140).unwrap();
+            render_nodes_into(&d, &[n], &View { origin: (0.0, 0.0), scale: 1.0, width: 140, height: 140 }, &mut pix);
+            pix
+        };
+        let (cut, whole) = (draw(false), draw(true));
+        let outside = (0..140 * 140).filter(|i| !(49..91).contains(&(i % 140)) || !(49..91).contains(&(i / 140)));
+        let alpha = |p: &Pixmap, i: usize| p.pixels()[i].alpha();
+        assert!(outside.clone().any(|i| alpha(&whole, i) > 0));
+        let lost = outside.map(|i| alpha(&whole, i).abs_diff(alpha(&cut, i))).max().unwrap();
+        assert_eq!(lost, 0, "{kind:?}, radius {radius}, spread {spread}");
+    }
+}
+
 /// The fill and an outside stroke shrink as one shape: a square 40 wide with a stroke of 4 casts one 48
 /// wide, 42 when shrunk by 3.
 #[test]
