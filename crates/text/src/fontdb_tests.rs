@@ -577,6 +577,68 @@ fn trak_tracking_by_size() {
     }
 }
 
+/// `font` (one face) with `tables` added.
+fn with_tables(font: &[u8], tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let u32_at = |o: usize| u32::from_be_bytes(font[o..o + 4].try_into().unwrap()) as usize;
+    let count = usize::from(u16::from_be_bytes([font[4], font[5]]));
+    let mut all: Vec<([u8; 4], Vec<u8>)> = (0..count)
+        .map(|i| 12 + i * 16)
+        .map(|r| (font[r..r + 4].try_into().unwrap(), font[u32_at(r + 8)..u32_at(r + 8) + u32_at(r + 12)].to_vec()))
+        .filter(|(tag, _)| tables.iter().all(|(t, _)| *t != tag))
+        .collect();
+    all.extend(tables.iter().map(|(tag, data)| (**tag, data.clone())));
+    all.sort();
+    let mut out = font[..4].to_vec();
+    out.extend((all.len() as u16).to_be_bytes());
+    out.extend([0; 6]);
+    let mut at = 12 + all.len() * 16;
+    for (tag, data) in &all {
+        out.extend(tag);
+        out.extend([0; 4]);
+        out.extend((at as u32).to_be_bytes());
+        out.extend((data.len() as u32).to_be_bytes());
+        at += data.len().next_multiple_of(4);
+    }
+    for (_, data) in &all {
+        out.extend(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    out
+}
+
+/// The advances the shaper gives the letters of `text` in `face`, in font units.
+fn shaped_advances(face: &Face, text: &str) -> Vec<i32> {
+    let hb = face.hb().unwrap();
+    let mut buf = harfrust::UnicodeBuffer::new();
+    buf.push_str(text);
+    buf.guess_segment_properties();
+    let shaped = face.shaper.shaper(&hb).build().shape(buf, harfrust::ShapeOptions::new());
+    shaped.glyph_positions().iter().map(|p| p.x_advance).collect()
+}
+
+/// Shaping leaves a font's own tracking out ([`Face::tracking`] tells it), whatever other tables
+/// say the font is a modern one, and a font inside a collection's too.
+#[test]
+fn shaping_adds_no_tracking() {
+    let font = super::fallback_tests::synthetic_font_with_advance("Tracked", 500);
+    let mut stat = vec![0; 20];
+    stat[..4].copy_from_slice(&0x0001_0001u32.to_be_bytes());
+    let tracked = with_tables(&font, &[(b"STAT", stat), (b"trak", synthetic_trak())]);
+    // A collection of it alone: every table 16 bytes on.
+    let mut collection = b"ttcf\0\x01\0\0\0\0\0\x01\0\0\0\x10".to_vec();
+    collection.extend(&tracked);
+    for i in 0..usize::from(u16::from_be_bytes([tracked[4], tracked[5]])) {
+        let at = 16 + 12 + i * 16 + 8;
+        let offset = u32::from_be_bytes(collection[at..at + 4].try_into().unwrap()) + 16;
+        collection[at..at + 4].copy_from_slice(&offset.to_be_bytes());
+    }
+    for bytes in [tracked, collection] {
+        let face = Face::from_bytes(FontBytes::Shared(std::sync::Arc::new(bytes)), 0, None, None).unwrap();
+        assert!((face.tracking(10.0) + 0.08).abs() < 1e-9, "{}", face.tracking(10.0));
+        assert_eq!(shaped_advances(&face, "Wide"), [500; 4]);
+    }
+}
+
 /// A face is found by its PostScript name (ignoring case), loaded or only scanned: the family and
 /// style it is offered under.
 #[test]
