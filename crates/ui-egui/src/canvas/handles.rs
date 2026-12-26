@@ -266,19 +266,32 @@ pub fn end_released_drag(app: &mut FigApp, ctx: &egui::Context) -> bool {
     true
 }
 
-/// The gradient being edited (single node, picker open on a gradient paint).
-fn gradient_target(app: &FigApp) -> Option<(NodeId, bool, usize, figcraft_color::Gradient)> {
-    let Some(PickerTarget::Paint { fills, index, ids }) = &app.ui.picker else { return None };
-    let id = *ids.first()?;
-    if ids.len() != 1 {
-        return None;
+/// The picker keeps the selection even when the user chooses one layer's gradient.
+fn gradient_layers(app: &FigApp) -> &[NodeId] {
+    match &app.ui.picker {
+        Some(PickerTarget::Paint { ids, .. }) => ids,
+        _ => &[],
     }
+}
+
+fn gradient_at(app: &FigApp, id: NodeId) -> Option<(bool, usize, figcraft_color::Gradient)> {
+    let Some(PickerTarget::Paint { fills, index, .. }) = &app.ui.picker else { return None };
     let n = app.session.doc().ok()?.node(id)?;
     let list = edited_list(app, n, *fills)?;
     match &list.get(*index)?.kind {
-        PaintKind::Gradient(g) => Some((id, *fills, *index, g.clone())),
+        PaintKind::Gradient(g) => Some((*fills, *index, g.clone())),
         _ => None,
     }
+}
+
+/// A stop belongs to the active gradient only.
+fn gradient_target(app: &FigApp) -> Option<(NodeId, bool, usize, figcraft_color::Gradient)> {
+    let id = match gradient_layers(app) {
+        [id] => *id,
+        ids => app.ui.gradient_layer.filter(|id| ids.contains(id))?,
+    };
+    let (fills, index, g) = gradient_at(app, id)?;
+    Some((id, fills, index, g))
 }
 
 /// The progressive blur being edited: a single selected layer's first visible progressive blur
@@ -571,7 +584,7 @@ fn draw_gradient(app: &FigApp, painter: &egui::Painter, id: NodeId, g: &figcraft
         let r = Rect::from_center_size(p, vec2(12.0, 12.0));
         painter.rect_filled(r, CornerRadius::same(2), crate::theme::doc_c32(painter.ctx(), s.color.with_alpha(1.0)));
         painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
-        if i == selected {
+        if i == selected && app.ui.gradient_layer.is_none_or(|active| active == id) {
             painter.rect_stroke(
                 r.expand(2.0),
                 CornerRadius::same(3),
@@ -615,8 +628,14 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
         app.ui.crop = None;
     }
     let app = &*app;
-    if let Some((id, _, _, g)) = gradient_target(app) {
-        draw_gradient(app, painter, id, &g);
+    let mut drew_gradient = false;
+    for &id in gradient_layers(app) {
+        if let Some((_, _, g)) = gradient_at(app, id) {
+            draw_gradient(app, painter, id, &g);
+            drew_gradient = true;
+        }
+    }
+    if drew_gradient {
         return;
     }
     if let Some((id, _, e)) = blur_target(app, painter.ctx()) {
@@ -722,7 +741,9 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
         return Input::Captured;
     }
     // Hover cursors / press to start.
-    if let Some((id, fills, index, g)) = gradient_target(app) {
+    // Visit the last painted layer first. A miss must leave the others reachable.
+    for &id in gradient_layers(app).iter().rev() {
+        let Some((fills, index, g)) = gradient_at(app, id) else { continue };
         let pts = [unit_to_screen(app, id, g.from), unit_to_screen(app, id, g.to), unit_to_screen(app, id, g.width)];
         for (which, p) in pts.iter().enumerate() {
             if which == 2 && g.kind == figcraft_color::GradientKind::Linear {
@@ -734,21 +755,28 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
                 ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 if pressed {
                     let _ = app.session.begin_interaction("Edit gradient");
+                    if gradient_layers(app).len() > 1 {
+                        app.ui.gradient_layer = Some(id);
+                        ctx.data_mut(|d| d.insert_temp(crate::colorpicker::stop_id(), 0usize));
+                    }
                     ctx.data_mut(|d| d.insert_temp(drag_id(), Drag::Gradient { id, fills, index, which }));
                 }
                 return Input::Captured;
             }
         }
         // Stops: select and slide them; a click elsewhere on the line adds one there.
-        let (Some(a), Some(b)) = (pts[0], pts[1]) else { return Input::Ignored };
+        let (Some(a), Some(b)) = (pts[0], pts[1]) else { continue };
         let stop_hit = g.stops.iter().position(|st| (a + (b - a) * st.position - pos).length() <= 8.0);
         let t = line_param(a, b, pos);
         let on_line = t.is_some_and(|(_, d)| d <= 5.0);
         if stop_hit.is_none() && !on_line {
-            return Input::Ignored;
+            continue;
         }
         ctx.set_cursor_icon(if stop_hit.is_some() { egui::CursorIcon::Grab } else { egui::CursorIcon::Copy });
         if pressed {
+            if gradient_layers(app).len() > 1 {
+                app.ui.gradient_layer = Some(id);
+            }
             let stop = match stop_hit {
                 Some(i) => {
                     let _ = app.session.begin_interaction("Edit gradient");

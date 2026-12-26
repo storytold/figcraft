@@ -426,6 +426,7 @@ fn same_layers(a: &[NodeId], b: &[NodeId]) -> bool {
 
 fn clear_picker_ui(app: &mut FigApp) {
     app.ui.picker = None;
+    app.ui.gradient_layer = None;
     app.ui.picker_context = None;
     app.ui.picker_popover = None;
     app.ui.picker_button = None;
@@ -930,7 +931,7 @@ fn image_params(app: &FigApp, target: &PickerTarget) -> Option<serde_json::Value
 /// that does it: the picker, while it shows an image paint or the Image tab's placeholder. A
 /// platform doesn't say where a dragged file is until it can: an unknown position is the picker's.
 pub(crate) fn image_drop_target(app: &FigApp, ctx: &egui::Context) -> Option<(Rect, serde_json::Value)> {
-    let target = app.ui.picker.as_ref()?;
+    let target = &edit_target(app, app.ui.picker.clone()?);
     // A paint `image.replace` doesn't reach (a region's own) takes no drop; the file goes to the
     // canvas as it would without the picker.
     let params = image_params(app, target)?;
@@ -1090,6 +1091,48 @@ fn paint_type_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &
             }
         }
     });
+}
+
+fn edit_target(app: &FigApp, mut target: PickerTarget) -> PickerTarget {
+    if let PickerTarget::Paint { ids, .. } = &mut target
+        && let Some(id) = app.ui.gradient_layer
+        && ids.contains(&id)
+    {
+        ids.retain(|&layer| layer == id);
+    }
+    target
+}
+
+/// Choosing a layer here has the same effect as pressing its gradient on the canvas.
+/// A mixed selection never offers a shared write that could flatten its different paints.
+fn gradient_layer_row(ui: &mut Ui, app: &mut FigApp) {
+    let Some(PickerTarget::Paint { ids, .. }) = &app.ui.picker else { return };
+    if ids.len() < 2 {
+        return;
+    }
+    let Ok(doc) = app.session.doc() else { return };
+    let label = |i: usize, id: NodeId| format!("{}. {}", i + 1, doc.node(id).map_or("", |n| n.name.as_str()));
+    let active = app.ui.gradient_layer;
+    let name = ids.iter().enumerate().find(|(_, id)| Some(**id) == active).map_or_else(|| tr("All").to_string(), |(i, id)| label(i, *id));
+    let mut picked = None;
+    widgets::start_row(ui, 16.0, |ui| {
+        let resp = widgets::start_dropdown(ui, &format!("{} · {name}", tr("Layer")), 208.0, None);
+        crate::a11y::combo(&resp, tr("Layer"), &name, crate::a11y::menu_open(&resp));
+        crate::right::menu_popup(&resp).width(208.0).show(|ui| {
+            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                for (i, &id) in ids.iter().enumerate() {
+                    if crate::right::menu_check(ui, active == Some(id), &label(i, id), "") {
+                        picked = Some(id);
+                        ui.close();
+                    }
+                }
+            });
+        });
+    });
+    if let Some(id) = picked {
+        app.ui.gradient_layer = Some(id);
+        ui.data_mut(|d| d.insert_temp(stop_id(), 0usize));
+    }
 }
 
 /// The paint's own blend mode dropdown.
@@ -1435,6 +1478,9 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         PickerTarget::Ink { tool } => *tool != app.session.tool.tool,
         _ => false,
     };
+    // Keep ownership with the full selection, but send every picker edit (including
+    // variables and stop colours) to the layer whose handles the user chose.
+    let target = edit_target(app, target);
     let current = if stale {
         None
     } else if let PickerTarget::TextRange { id, start, .. } = &target {
@@ -1503,6 +1549,9 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         // The eyedropper's colour goes to this picker's paint (a stroke, an effect, a gradient stop...).
         if let Some(c) = app.session.tool.picked.take() {
             set_color(app, &target, &mut paint, c, stop_id(), ui);
+        }
+        if matches!(paint.kind, PaintKind::Gradient(_)) || app.ui.gradient_layer.is_some() {
+            gradient_layer_row(ui, app);
         }
         // Paint type.
         if !matches!(
