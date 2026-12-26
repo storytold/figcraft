@@ -150,6 +150,9 @@ fn load_any(
             figcraft_text::fontdb::scan_system_fonts();
             match_font_families(&mut doc);
             xd_point_text(&mut doc);
+            // Instance layers mirror their main's, and what differs is an override.
+            link_instances(&mut doc, false);
+            xd_geometry_overrides(&mut doc);
             Ok((figcraft_format::Loaded { issues: notes, ..doc.into() }, true, false))
         }
         e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif")
@@ -828,6 +831,39 @@ fn link_instances(doc: &mut Document, fig: bool) {
         keep_unbound_edits(doc, insts.iter().map(|(_, i)| *i));
     }
     crate::cmd::styles::apply_prop_bindings_on_load(doc);
+}
+
+/// An `.xd` component use holds its layers as they show, so a layer sized or placed unlike the
+/// main's layer it mirrors (or a use sized unlike its main) was resized or moved there. Linking
+/// compares values but not geometry; this marks that size or position an override, so a later
+/// change to the main keeps it. Text that sizes itself to its characters isn't marked on the axes
+/// it sizes, and a use's own placement (it mirrors no layer) is its own anyway.
+fn xd_geometry_overrides(doc: &mut Document) {
+    let layers: BTreeSet<NodeId> = doc.nodes().filter(|n| matches!(n.kind, NodeKind::Instance { .. })).flat_map(|n| doc.subtree(n.id)).collect();
+    let mut changed: Vec<(NodeId, &str)> = Vec::new();
+    for id in layers {
+        let Some(n) = doc.node(id) else { continue };
+        let own = match n.kind {
+            NodeKind::Instance { component, .. } => Some(component),
+            _ => None,
+        };
+        let Some(m) = n.source.or(own).and_then(|s| doc.node(s)) else { continue };
+        let (w, h) = ((n.width - m.width).abs() > 1e-6, (n.height - m.height).abs() > 1e-6);
+        let resized = match &n.kind {
+            NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight => false,
+            NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::Height => w,
+            _ => w || h,
+        };
+        // Linking makes a placed use's source its own component: that isn't a layer it mirrors.
+        let moved = n.source.is_some_and(|s| Some(s) != own)
+            && n.transform.as_coeffs().iter().zip(m.transform.as_coeffs()).any(|(a, b)| (a - b).abs() > 1e-6);
+        changed.extend([(resized, "size"), (moved, "position")].into_iter().filter(|(c, _)| *c).map(|(_, g)| (id, g)));
+    }
+    for (id, g) in changed {
+        if let Some(n) = doc.node_mut(id) {
+            n.overrides.insert(g.into());
+        }
+    }
 }
 
 /// A `.fig` instance's layer the file doesn't bind to the property its main layer's text or

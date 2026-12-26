@@ -13,6 +13,7 @@
 //! by id (gradients, clip paths) and `resources/<uid>` the image files. Layers are `shape` (a
 //! `rect`, `circle`, `line` or SVG `path`), `text` and `group`, each with a 2D affine
 //! `transform` into its parent's space; an artboard's layers are in document coordinates.
+//! Components, their states and their uses are read by [`components`].
 //!
 //! Prototype links are in `interactions/interactions.json`: under `interactions`, each layer's
 //! (or artboard's) `id` lists its links, each a trigger (`triggerEvent`: `tap`, `drag`, `time`,
@@ -36,8 +37,8 @@
 //!
 //! The layers map onto the REST API file JSON shape and the REST importer builds the document,
 //! as for `.sketch` files, so the import shares its budgets and import report. All artboards land
-//! on one page, as frames. Anything not understood is skipped with a warning; malformed input
-//! never panics.
+//! on one page, as frames; mains of components that aren't on the canvas on a second page.
+//! Anything not understood is skipped with a warning; malformed input never panics.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,6 +49,9 @@ use serde_json::{Map, Value, json};
 
 use crate::FormatError;
 
+mod components;
+#[cfg(test)]
+mod components_tests;
 #[cfg(test)]
 mod tests;
 
@@ -78,6 +82,11 @@ pub const POINT_ASCENT: f64 = 0.8;
 
 /// Read the `.xd` file `bytes` into a document named `name`, with notes on what was left out.
 pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), FormatError> {
+    import_copying(bytes, name, components::MAX_COPIED)
+}
+
+/// [`import`], with uses without layers of their own copying at most `max_copied` bytes.
+fn import_copying(bytes: &[u8], name: &str, max_copied: usize) -> Result<(Document, Vec<String>), FormatError> {
     let limits = craft_zip::Limits { max_entries: MAX_ENTRIES, max_total_bytes: MAX_TOTAL };
     let mut zip = craft_zip::Archive::open(bytes, limits).map_err(|e| corrupt(format!("not an XD file ({e})")))?;
     if !zip.read("mimetype", 256).ok().flatten().is_some_and(|m| m.starts_with(MIME)) {
@@ -92,13 +101,33 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
     damaged_links |= !interactions.get("interactions").is_none_or(Value::is_object);
     let no_links = Map::new();
     let max_nodes = crate::fig::layer_budget(bytes.len());
+    let artwork = list(&manifest, "children").iter().find(|c| str_of(c, "path") == Some("artwork"));
+    // Every artboard's layers first: component uses may come before their main on the canvas.
+    let mut notes = Vec::new();
+    let mut boards = Vec::new();
+    for entry in artwork.map_or(&[][..], |a| list(a, "children")) {
+        let Some(folder) = str_of(entry, "path").filter(|p| is_safe_name(p)) else {
+            notes.push("artboards with an unreadable folder name were skipped");
+            continue;
+        };
+        match read_json(&mut zip, &format!("artwork/{folder}/graphics/graphicContent.agc")) {
+            Ok(Some(agc)) => boards.push((entry, folder == "pasteboard", agc)),
+            _ => notes.push("artboards whose layers are missing or damaged were skipped"),
+        }
+    }
+    let canvas: Vec<&Value> = boards.iter().map(|(_, _, agc)| agc).collect();
+    let components = components::Components::read(&resources, &canvas);
     let mut cx = Cx {
         resources: &resources,
+        components,
         warnings: Vec::new(),
         seen: BTreeSet::new(),
         ids: 0,
         nodes: 0,
         max_nodes,
+        copying: false,
+        copied: 0,
+        max_copied,
         links: interactions.get("interactions").and_then(Value::as_object).unwrap_or(&no_links),
         sources: Vec::new(),
         boards: BTreeMap::new(),
@@ -109,29 +138,23 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
         cx.warn("prototype links were not imported: their file is damaged");
     }
     let definitions = cx.assets();
-    let artwork = list(&manifest, "children").iter().find(|c| str_of(c, "path") == Some("artwork"));
+    for n in notes {
+        cx.warn(n);
+    }
     let mut layers = Vec::new();
-    for entry in artwork.map_or(&[][..], |a| list(a, "children")) {
-        let Some(folder) = str_of(entry, "path").filter(|p| is_safe_name(p)) else {
-            cx.warn("artboards with an unreadable folder name were skipped");
-            continue;
-        };
-        let agc = match read_json(&mut zip, &format!("artwork/{folder}/graphics/graphicContent.agc")) {
-            Ok(Some(agc)) => agc,
-            _ => {
-                cx.warn("artboards whose layers are missing or damaged were skipped");
-                continue;
-            }
-        };
-        if folder == "pasteboard" {
-            layers.extend(list(&agc, "children").iter().filter_map(|c| cx.node(c, Affine::IDENTITY)));
+    for (entry, pasteboard, agc) in &boards {
+        if *pasteboard {
+            layers.extend(list(agc, "children").iter().filter_map(|c| cx.node(c, Affine::IDENTITY)));
         } else {
-            layers.extend(cx.artboard(entry, &agc));
+            layers.extend(cx.artboard(entry, agc));
         }
     }
-    let starts = cx.prototype(&interactions, &mut layers);
-    let page = json!({"id": "0:1", "name": "Page 1", "type": "CANVAS", "children": layers, "flowStartingPoints": starts});
-    let json = json!({"name": name, "document": {"id": "0:0", "type": "DOCUMENT", "children": [page]}, "styleDefinitions": definitions});
+    let mut pages = vec![json!({"id": "0:1", "name": "Page 1", "type": "CANVAS", "children": layers})];
+    pages.extend(cx.components_page());
+    // Over both pages: the layers of mains on the components page carry links too.
+    let starts = cx.prototype(&interactions, &mut pages);
+    pages[0]["flowStartingPoints"] = starts.into();
+    let json = json!({"name": name, "document": {"id": "0:0", "type": "DOCUMENT", "children": pages}, "styleDefinitions": definitions});
     let zip = RefCell::new(zip);
     let image_max = figcraft_doc::ImageData::MAX_BYTES;
     let images = |uid: &str| is_safe_name(uid).then(|| zip.borrow_mut().read(&format!("resources/{uid}"), image_max).ok().flatten()).flatten();
@@ -145,12 +168,18 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
 struct Cx<'a> {
     /// `resources/graphics/graphicContent.agc`: gradients and clip paths by id.
     resources: &'a Value,
+    components: components::Components<'a>,
     warnings: Vec<String>,
     seen: BTreeSet<String>,
     /// REST ids handed out, and layers mapped so far against the most the file may give.
     ids: u64,
     nodes: usize,
     max_nodes: usize,
+    /// Whether the layers mapped now are copied from a main (for a use without layers of its
+    /// own), and what such copies have added so far against the most they may.
+    copying: bool,
+    copied: usize,
+    max_copied: usize,
     /// `interactions/interactions.json`'s links by the id of the layer they start from.
     links: &'a Map<String, Value>,
     /// The REST id and XD id of each layer mapped so far that has links.
@@ -189,7 +218,7 @@ impl Typography {
     }
 }
 
-impl Cx<'_> {
+impl<'a> Cx<'a> {
     fn warn(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         if self.seen.len() <= MAX_NOTES && self.seen.insert(msg.clone()) {
@@ -327,19 +356,39 @@ impl Cx<'_> {
             self.warn("the file has more layers than the import handles; the rest were skipped");
             return None;
         }
+        // Copies of one large definition could outgrow memory long before the layer budget runs
+        // out: each copied layer is charged before it is mapped, and copying stops at the budget.
+        if self.copying {
+            let cost = if self.copied < self.max_copied { self.copy_cost(j) } else { usize::MAX };
+            if self.copied.saturating_add(cost) > self.max_copied {
+                self.copied = self.max_copied;
+                self.warn("layers copied for component uses and states past the most the import copies were left out");
+                return None;
+            }
+            self.copied += cost;
+        }
         self.nodes += 1;
         let m = parent * transform(j.get("transform"));
         let mut out = match str_of(j, "type")? {
+            _ if components::use_of(j).is_some() => self.component_use(j, components::use_of(j)?, m)?,
             "shape" => self.shape(j, m)?,
             "text" => self.text(j, m)?,
             "group" => self.group(j, m)?,
+            "syncRef" => {
+                self.warn("components whose definition isn't in the file were imported as groups");
+                self.group(j, m)?
+            }
             other => {
                 self.warn(format!("{} layers are not supported and were skipped", clip(other)));
                 return None;
             }
         };
         let style = j.get("style");
-        let id = self.id();
+        // A main keeps the id its uses name it by.
+        let id = match out.get("id").and_then(Value::as_str) {
+            Some(id) => id.to_string(),
+            None => self.id(),
+        };
         if let Some(xd) = str_of(j, "id").filter(|x| self.links.contains_key(*x)) {
             self.sources.push((id.clone(), xd.to_string()));
         }
@@ -413,40 +462,53 @@ impl Cx<'_> {
     }
 
     fn group(&mut self, j: &Value, m: Affine) -> Option<Map<String, Value>> {
-        let kids = j.get("group").map_or(&[][..], |g| list(g, "children"));
-        let mut children: Vec<Value> = kids.iter().filter_map(|c| self.node(c, m)).collect();
-        // A clip path masks the group: the mask goes first, under the layers it shows.
-        let clip_ref = j.get("style").and_then(|s| s.get("clipPath")).and_then(|c| str_of(c, "ref"));
-        if let Some(r) = clip_ref {
-            let resources = self.resources;
-            let shapes = resources.get("resources").and_then(|r| r.get("clipPaths")).and_then(|c| c.get(r)).map_or(&[][..], |c| list(c, "children"));
-            // Only plain shapes clip, so a clip path naming itself (or another one) can't recurse.
-            if shapes.iter().any(|s| str_of(s, "type") != Some("shape")) {
-                self.warn("clip paths made of anything but shapes were skipped");
-            }
-            let masks: Vec<Value> = shapes
-                .iter()
-                .filter(|s| str_of(s, "type") == Some("shape"))
-                .filter_map(|s| self.node(s, m))
-                .map(|mut s| {
-                    // Only the outline clips: opaque, whatever the clip shape's own fill.
-                    s["isMask"] = true.into();
-                    s["name"] = "Clip".into();
-                    s["fills"] = json!([{"type": "SOLID", "color": {"r": 0, "g": 0, "b": 0, "a": 1}}]);
-                    s
-                })
-                .collect();
-            if masks.is_empty() {
-                self.warn("clipped groups whose clip shape is missing show unclipped");
-            }
-            children.splice(0..0, masks);
-        }
+        self.group_of(j, j.get("group").map_or(&[][..], |g| list(g, "children")), m)
+    }
+
+    /// A group of `kids`, clipped by `j`'s clip path.
+    fn group_of(&mut self, j: &Value, kids: &[Value], m: Affine) -> Option<Map<String, Value>> {
+        let mut children = self.clip_masks(j, m);
+        children.extend(kids.iter().filter_map(|c| self.node(c, m)));
         if children.is_empty() {
             return None;
         }
         let mut o = placed("GROUP", m, 0.0, 0.0);
         o.insert("children".into(), children.into());
         Some(o)
+    }
+
+    /// The masks of a group's clip path (at `m`, as its layers): they go first, under the layers
+    /// they show.
+    fn clip_masks(&mut self, j: &Value, m: Affine) -> Vec<Value> {
+        let Some(shapes) = self.clip_shapes(j) else { return Vec::new() };
+        // Only plain shapes clip, so a clip path naming itself (or another one) can't recurse.
+        if shapes.iter().any(|s| str_of(s, "type") != Some("shape")) {
+            self.warn("clip paths made of anything but shapes were skipped");
+        }
+        let masks: Vec<Value> = shapes
+            .iter()
+            .filter(|s| str_of(s, "type") == Some("shape"))
+            .filter_map(|s| self.node(s, m))
+            .map(|mut s| {
+                // Only the outline clips: opaque, whatever the clip shape's own fill.
+                s["isMask"] = true.into();
+                s["name"] = "Clip".into();
+                s["fills"] = json!([{"type": "SOLID", "color": {"r": 0, "g": 0, "b": 0, "a": 1}}]);
+                s
+            })
+            .collect();
+        // (A copy past the budget leaves out its clip shapes with the rest of it.)
+        if masks.is_empty() && !(self.copying && self.copied >= self.max_copied) {
+            self.warn("clipped groups whose clip shape is missing show unclipped");
+        }
+        masks
+    }
+
+    /// The layers of the clip path group `j` names, if it names one.
+    fn clip_shapes(&self, j: &Value) -> Option<&'a [Value]> {
+        let r = j.get("style").and_then(|s| s.get("clipPath")).and_then(|c| str_of(c, "ref"))?;
+        let resources = self.resources;
+        Some(resources.get("resources").and_then(|r| r.get("clipPaths")).and_then(|c| c.get(r)).map_or(&[][..], |c| list(c, "children")))
     }
 
     fn text(&mut self, j: &Value, m: Affine) -> Option<Map<String, Value>> {
