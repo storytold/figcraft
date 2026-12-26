@@ -170,7 +170,8 @@ impl Face {
                 })
                 .unwrap_or(0.0)
         };
-        units * size / self.upem
+        // Between two sizes it goes by whole units, as Apple's engine does.
+        units.trunc() * size / self.upem
     }
 
     pub fn from_bytes(bytes: FontBytes, index: u32, family_override: Option<&str>, style_override: Option<&str>) -> Option<Face> {
@@ -199,7 +200,8 @@ impl Face {
         layout_features.dedup();
         let charmap: HashMap<u32, u32> = f.charmap().mappings().map(|(c, g)| (c, g.to_u32())).collect();
         let (axes, instances) = variation_info(&f);
-        let track = f.data_for_tag(skrifa::Tag::new(b"trak")).map(|t| normal_track(t.as_bytes())).unwrap_or_default();
+        // As the platform's text engine and the shaper: a `trak` table counts only next to a `STAT` one.
+        let track = f.data_for_tag(skrifa::Tag::new(b"trak")).filter(|_| has_table(b"STAT")).map(|t| normal_track(t.as_bytes())).unwrap_or_default();
         let bitmap_strikes = has_table(b"sbix") || has_table(b"CBDT") || has_table(b"EBDT");
         let colr = has_table(b"COLR");
         let under = m.underline.map(|d| (f64::from(d.offset), f64::from(d.thickness))).unwrap_or((-upem * 0.1, upem * 0.06));
