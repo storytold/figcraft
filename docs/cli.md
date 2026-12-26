@@ -290,10 +290,12 @@ are identical.
   the file's output intent, so viewers and print software know which colours the CMYK stands for;
   it describes the conversion, not a press, so still proof against your printer's profile.
 
-`--sheet` with a folder also writes contact sheets of the exported frames into it (`_sheet.png`, twelve
-frames each) and lists their layout problems on stderr, as
-[`run --preview`](#--preview-dir-see-the-result-in-the-same-call) does. It doesn't go with `--node`,
-`--layout` or an output that is one file.
+`--sheet` with a folder also writes the contact sheets of
+[`run --preview`](#--preview-dir-see-the-result-in-the-same-call) into it (`_sheet.png`, twelve frames
+each) and lists the layout problems on stderr. They show the same frames with the same numbers: every
+visible top-level frame of the document in reading order, also those in sections and on other pages,
+which the export writes no file for. With `--page` they show that page's frames, numbered as in the
+whole document. It doesn't go with `--node`, `--layout` or an output that is one file.
 
 For `--node`, a layer ID can refer to any page. For a layer name, the CLI looks for a
 case-sensitive exact match on the chosen page, then an exact match elsewhere in the document.

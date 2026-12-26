@@ -117,7 +117,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
             let (input, out) = (a.input.as_deref(), a.out.as_deref());
             match &a.preview {
                 None => files::run_script(&a.script, input, out, a.strict, io),
-                Some(dir) => files::run_script_then(&a.script, input, out, a.strict, |s, named, io| preview::write(s, dir, named, io), io),
+                Some(dir) => files::run_script_then(&a.script, input, out, a.strict, |s, used, io| preview::write(s, dir, used, io), io),
             }
         }),
         Command::Commands(a) => commands(&a, io),

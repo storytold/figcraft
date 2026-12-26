@@ -1,7 +1,7 @@
 //! The file subcommands: info, export, convert, render and run.
 
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use figcraft_doc::{Document, ExportFormat, ExportSetting, NodeId, NodeKind, PdfImageQuality, PrintSettings, VdCompat};
 use figcraft_engine::{BatchScope, BatchStep, Session};
@@ -446,11 +446,15 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
     if ids.is_empty() {
         return Err(CliError::Failed("the page is empty: nothing to export".into()));
     }
+    // The frames and numbers of `run --preview`; with --page, that page's.
+    let sheet = t.sheet.then(|| preview::shown(&doc, t.page.is_some().then_some(page), io));
     let (mut pending, mut left_out) = (Vec::new(), Vec::new());
     let mut used = std::collections::BTreeSet::new();
     // A frame named like a sheet gets another name, so neither file replaces the other.
-    if t.sheet && fmt == ExportFormat::Png {
-        used.extend(preview::sheet_stems(ids.len()));
+    if let Some((shown, _)) = &sheet
+        && fmt == ExportFormat::Png
+    {
+        used.extend(preview::sheet_stems(shown.len()));
     }
     let mut next_suffix: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for &id in &ids {
@@ -488,10 +492,9 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
             outln!(io, "{path}");
         }
     }
-    if t.sheet {
+    if let Some((shown, loose)) = sheet {
         // As the exported files show them.
-        let doc = doc.for_export();
-        preview::sheets(&doc, figcraft_engine::sheet::numbered(&doc, &ids), 0, out, &[file.to_string()], io)?;
+        preview::sheets(&doc.for_export(), shown, loose, out, &[file.into()], io)?;
     }
     Ok(0)
 }
@@ -618,23 +621,6 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     run_script_then(script, input, out, strict, |_, _, _| Ok(()), io)
 }
 
-/// The files a step's params or result name (`path`, `paths`), those of a batch's steps included.
-fn paths_in(params: &Value, out: &mut Vec<String>) {
-    match params {
-        Value::Object(o) => {
-            for (key, v) in o {
-                match v {
-                    Value::String(s) if key == "path" => out.push(s.clone()),
-                    Value::Array(a) if key == "paths" => out.extend(a.iter().filter_map(Value::as_str).map(str::to_string)),
-                    _ => paths_in(v, out),
-                }
-            }
-        }
-        Value::Array(a) => a.iter().for_each(|v| paths_in(v, out)),
-        _ => {}
-    }
-}
-
 /// [`run_script`], and `then` once the result is saved, with the session it ran in and the files the
 /// run was given or its steps read or wrote, which `then` must not replace; a script that failed doesn't
 /// get there.
@@ -643,7 +629,7 @@ pub fn run_script_then(
     input: Option<&str>,
     out: Option<&str>,
     strict: bool,
-    then: impl FnOnce(&Session, &[String], &mut Io) -> CliResult<()>,
+    then: impl FnOnce(&Session, &[PathBuf], &mut Io) -> CliResult<()>,
     io: &mut Io,
 ) -> CliResult<i32> {
     let bytes = figcraft_engine::file_access::read_capped(script, MAX_SCRIPT).map_err(|e| CliError::Failed(e.to_string()))?;
@@ -665,14 +651,17 @@ pub fn run_script_then(
     // them reports work that was rolled back.
     let mut scope = BatchScope::new(&steps).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
     let mut failed_at = 0;
-    let outcome = s.grouped(&format!("run {script}"), |s| {
-        for (i, step) in steps.iter().enumerate() {
-            failed_at = i;
-            s.batch_step(&mut scope, &step.command, &step.params)?;
-            s.ui_requests.clear();
-        }
-        Ok(())
+    let (outcome, mut used) = figcraft_engine::file_access::recorded(|| {
+        s.grouped(&format!("run {script}"), |s| {
+            for (i, step) in steps.iter().enumerate() {
+                failed_at = i;
+                s.batch_step(&mut scope, &step.command, &step.params)?;
+                s.ui_requests.clear();
+            }
+            Ok(())
+        })
     });
+    used.extend(std::iter::once(script).chain(input).chain(out).map(PathBuf::from));
     if let Err(e) = outcome {
         let cmd = steps.get(failed_at).map_or("", |step| step.command.as_str());
         let i = failed_at;
@@ -683,10 +672,7 @@ pub fn run_script_then(
         return Ok(1);
     }
     // A plugin panel the script's end closed (its widget is gone) reports as closed.
-    let mut named: Vec<String> = std::iter::once(script).chain(input).chain(out).map(str::to_string).collect();
     for (i, (step, v)) in steps.iter().zip(s.batch_results(scope)).enumerate() {
-        paths_in(&step.params, &mut named);
-        paths_in(&v, &mut named);
         outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
     }
     // The script's text as it draws: a character its font lacks shows in another one. A script
@@ -706,7 +692,7 @@ pub fn run_script_then(
         }
         errln!(io, "wrote {out}");
     }
-    then(&s, &named, io)?;
+    then(&s, &used, io)?;
     Ok(0)
 }
 

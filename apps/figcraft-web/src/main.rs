@@ -96,6 +96,8 @@ mod recovery;
 mod recovery_tests;
 #[cfg(any(target_arch = "wasm32", test))]
 mod saved_files;
+#[cfg(all(test, target_arch = "wasm32"))]
+mod sheet_browser_tests;
 #[cfg(target_arch = "wasm32")]
 mod sound;
 #[cfg(target_arch = "wasm32")]

@@ -119,6 +119,77 @@ fn sheets_replace_no_file_of_the_run() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// What counts as a file of the run is what its steps opened: one read through a parameter of another
+/// name is kept, and a layer's path in a result, or its name, is no file, so a preview into the same
+/// folder works again.
+#[test]
+fn only_files_a_step_opened_are_kept() {
+    let d = dir("opened");
+    let tokens = json!({"color": {"red": {"$type": "color", "$value": "#ff0000"}}}).to_string();
+    std::fs::create_dir_all(d.join("look")).unwrap();
+    std::fs::write(d.join("look/01-Cover.png"), &tokens).unwrap();
+    let import = json!({"command": "variable.import", "params": {"variables": "look/01-Cover.png"}});
+    let cover = frame(0, "Cover", "A headline that is much too long for its frame");
+    script(&d, &[&cover[..], &[import]].concat());
+    let (ok, err) = cli(&d, &["run", "s.json", "--preview", "look"]);
+    assert!(!ok && err.contains("would replace"), "{err}");
+    assert_eq!(std::fs::read_to_string(d.join("look/01-Cover.png")).unwrap(), tokens);
+    assert_eq!(files(&d.join("look")), ["01-Cover.png"]);
+
+    script(&d, &[&cover[..], &[json!({"command": "design.audit", "params": {"scope": "document"}})]].concat());
+    for _ in 0..2 {
+        let args = ["run", "s.json", "--preview", "again", "--automation-write-root", "."];
+        let out = Command::new(env!("CARGO_BIN_EXE_figcraft-cli")).current_dir(&d).args(args).output().unwrap();
+        let (printed, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(printed.contains("/ Cover / Title\""), "the audit names the layer by its path: {printed}");
+        assert!(out.status.success(), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `export --sheet` shows and numbers the frames as `run --preview` does: in reading order, those in
+/// sections and on every page of the document. With `--page` it shows that page's, numbers unchanged.
+#[test]
+fn an_exported_sheet_is_the_previews() {
+    let d = dir("same");
+    let at = |mut steps: [Value; 2], x: i32, parent: Option<&str>| {
+        steps[0]["params"]["x"] = json!(x);
+        if let Some(parent) = parent {
+            steps[0]["params"]["parent"] = json!({"$ref": parent});
+        }
+        steps
+    };
+    let long = "A headline that is much too long for its frame";
+    let steps = [
+        &at(frame(0, "Right", long), 1000, None)[..],
+        &at(frame(1, "Left", "Short"), 0, None)[..],
+        &[json!({"command": "node.create", "as": "sec", "params": {"type": "section", "x": 2000, "y": 0, "width": 600, "height": 500}})],
+        &at(frame(2, "Inside", long), 50, Some("sec"))[..],
+        &[json!({"command": "page.add", "params": {"name": "Second"}})],
+        &at(frame(3, "Other", long), 0, None)[..],
+    ]
+    .concat();
+    script(&d, &steps);
+    let (ok, err) = cli(&d, &["run", "s.json", "--out", "doc.figcraft", "--preview", "look"]);
+    assert!(ok, "{err}");
+    let named = ["01-Left.png", "02-Right.png", "03-Inside.png", "04-Other.png", "_sheet.png"];
+    assert_eq!(files(&d.join("look")), named);
+    let problems = |err: &str| -> Vec<String> { err.lines().filter(|l| l.starts_with("  ")).map(str::to_string).collect() };
+    let previewed = problems(&err);
+    assert!(previewed.iter().any(|l| l.starts_with("  3 \"Inside\"")), "{err}");
+
+    let (ok, err) = cli(&d, &["export", "doc.figcraft", "-o", "out", "--sheet"]);
+    assert!(ok, "{err}");
+    assert_eq!(problems(&err), previewed);
+    let sheet = |dir: &str| std::fs::read(d.join(dir).join("_sheet.png")).unwrap();
+    assert!(sheet("out") == sheet("look"), "the same picture");
+
+    let (ok, err) = cli(&d, &["export", "doc.figcraft", "-o", "second", "--sheet", "--page", "Second"]);
+    assert!(ok && err.contains("pages 4-4)"), "{err}");
+    assert!(problems(&err).iter().all(|l| l.starts_with("  4 \"Other\"")), "{err}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A folder that can't be made fails the call and says so; the document is saved all the same.
 #[test]
 fn an_unwritable_preview_folder_fails_after_the_save() {

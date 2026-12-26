@@ -173,8 +173,9 @@ pub struct ExportArgs {
     /// Contents.json) or android (drawable-mdpi/ to drawable-xxxhdpi/). <OUT> is a folder
     #[arg(long, value_name = "flat|flutter|ios|android", value_parser = layout, conflicts_with_all = ["format", "scale"])]
     pub layout: Option<String>,
-    /// Also write contact sheets of the exported frames into the folder (_sheet.png, twelve frames
-    /// each), with the layout problems marked and listed on stderr
+    /// Also write the contact sheets of `run --preview` into the folder (_sheet.png, twelve frames
+    /// each): every frame of the document, or of --page, with the layout problems marked and listed
+    /// on stderr
     #[arg(long, conflicts_with_all = ["layout", "node"])]
     pub sheet: bool,
     #[command(flatten)]

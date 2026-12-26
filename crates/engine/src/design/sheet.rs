@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine as _;
 use figcraft_color::{Color, ColorProfile, Paint};
@@ -12,6 +12,8 @@ use figcraft_doc::{Document, ExportFormat, NodeId, NodeKind, TextAutoResize, Tex
 use figcraft_geom::Rect;
 use figcraft_render::Pixmap;
 use serde_json::{Value, json};
+// `std`'s clock panics in the browser.
+use web_time::Instant;
 
 use super::{audit, rules};
 use crate::{EngineError, Result, Session, bad, params};
@@ -76,20 +78,24 @@ pub struct Reviewed {
 
 /// Every visible top-level frame of `doc` in reading order, page by page; a document page without
 /// frames counts as one page with all it holds. Also returns how many top-level layers lie outside
-/// the frames, on no picture.
-pub fn pages(doc: &Document) -> (Vec<Shown>, usize) {
+/// the frames, on no picture. With `only`, those of that document page, numbered as among all.
+pub fn pages(doc: &Document, only: Option<NodeId>) -> (Vec<Shown>, usize) {
+    let asked = |page: NodeId| only.is_none_or(|o| o == page);
     let (mut ids, mut loose) = (Vec::new(), 0);
     for page in &doc.pages {
         let frames: Vec<NodeId> = doc.top_frames(*page).into_iter().filter(|id| drawn_in(doc, *id, None)).collect();
         let layers = || doc.node(*page).into_iter().flat_map(|p| &p.children).filter_map(|c| doc.node(*c)).filter(|n| n.visible);
         if !frames.is_empty() {
             ids.extend(frames);
-            loose += layers().filter(|n| !n.kind.is_frame_like() && !matches!(n.kind, NodeKind::Section { .. })).count();
+            loose +=
+                if !asked(*page) { 0 } else { layers().filter(|n| !n.kind.is_frame_like() && !matches!(n.kind, NodeKind::Section { .. })).count() };
         } else if layers().next().is_some() {
             ids.push(*page);
         }
     }
-    (numbered(doc, &ids), loose)
+    let mut shown = numbered(doc, &ids);
+    shown.retain(|p| doc.page_of(p.id).is_none_or(asked));
+    (shown, loose)
 }
 
 /// Whether a picture of `root` (`None`: the canvas) draws `id`: it and all it is in, up to `root`,
@@ -375,7 +381,7 @@ pub(super) fn sheet_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             }
             (numbered(doc, &ids), 0)
         }
-        None => pages(doc),
+        None => pages(doc, None),
     };
     let sheets = shown.len().div_ceil(PAGES_PER_SHEET);
     if sheets == 0 {
@@ -454,7 +460,7 @@ mod tests {
             s.execute("node.create", &json!({"type": "frame", "x": x, "y": 0, "width": 300, "height": 200})).unwrap();
         }
         let doc = s.doc().unwrap();
-        let (mut shown, _) = pages(doc);
+        let (mut shown, _) = pages(doc, None);
         let reviewed = review(doc, &mut shown, Duration::ZERO);
         assert_eq!(reviewed.pages, 0);
         assert!(note(shown.len(), reviewed, 0).unwrap().contains("weren't checked"));
@@ -478,7 +484,7 @@ mod tests {
         let far = make("rectangle", None, 90_000);
         s.execute("node.set", &json!({"id": far, "props": {"visible": false}})).unwrap();
         let doc = s.doc().unwrap();
-        let (shown, _) = pages(doc);
+        let (shown, _) = pages(doc, None);
         assert_eq!(shown.iter().map(|p| p.id).collect::<Vec<_>>(), doc.pages, "the page, for its section");
         let (_, area) = drawn(doc, shown[0].id).unwrap();
         assert!(area.width() < 1000.0, "{area:?} has no room for the hidden layer");
@@ -489,14 +495,14 @@ mod tests {
         let hide = |s: &mut Session, hidden: bool| s.execute("section.toggleContents", &json!({"ids": [section], "hidden": hidden})).unwrap();
         hide(&mut s, true);
         let doc = s.doc().unwrap();
-        let (mut shown, _) = pages(doc);
+        let (mut shown, _) = pages(doc, None);
         review(doc, &mut shown, Duration::from_secs(600));
         assert!(shown[0].findings.is_empty(), "{:?}", shown[0].findings);
         assert!(drawn(doc, shown[0].id).unwrap().1.width() < 1000.0);
         hide(&mut s, false);
 
         let frame = s.execute("node.create", &json!({"type": "frame", "parent": section, "x": 20, "y": 20, "width": 50, "height": 50})).unwrap();
-        let ids = |s: &Session| pages(s.doc().unwrap()).0.iter().map(|p| json!(p.id)).collect::<Vec<_>>();
+        let ids = |s: &Session| pages(s.doc().unwrap(), None).0.iter().map(|p| json!(p.id)).collect::<Vec<_>>();
         assert_eq!(ids(&s), [frame["id"].clone()]);
         s.execute("node.set", &json!({"id": section, "props": {"visible": false}})).unwrap();
         assert!(ids(&s).is_empty(), "nothing is drawn");
