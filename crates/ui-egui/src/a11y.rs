@@ -909,7 +909,7 @@ pub fn split_tip(tip: &str) -> (&str, Option<&str>) {
 /// The same hover cue as an egui button, including when AccessKit is off. A disabled
 /// custom button may still sense hover for its tooltip. Leave drag and tool cursors alone.
 fn clickable(resp: &Response, label: &str, fill: impl FnOnce(&mut accesskit::Node)) {
-    if resp.hovered() && resp.enabled() && resp.sense.senses_click() && !resp.sense.senses_drag() {
+    if resp.hovered() && resp.contains_pointer() && resp.enabled() && resp.sense.senses_click() && !resp.sense.senses_drag() {
         resp.ctx.output_mut(|out| {
             if out.cursor_icon == egui::CursorIcon::Default {
                 out.cursor_icon = egui::CursorIcon::PointingHand;

@@ -1109,4 +1109,11 @@ fn home_tabs_and_template_cards_signal_a_click_even_without_accesskit() {
     assert_eq!(hover(&mut u, text_center(&cards, "Dashboard")), CursorIcon::PointingHand);
     let search = text_center(&cards, "Search templates");
     assert_eq!(hover(&mut u, search), CursorIcon::Text);
+    let card = text_center(&cards, "Dashboard");
+    u.frame(vec![
+        Event::PointerMoved(card),
+        Event::PointerButton { pos: card, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+    ]);
+    assert_ne!(hover(&mut u, search), CursorIcon::PointingHand, "the pressed card no longer contains the pointer");
+    u.frame(vec![Event::PointerButton { pos: search, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
 }
