@@ -598,3 +598,23 @@ fn stretching_stacks_fill_items_across() {
     assert_eq!(sizing("Stretch", "Fixed"), LayoutSizing::Fill);
     assert_eq!(sizing("Stretch", "Hug"), LayoutSizing::Fill);
 }
+
+/// Sketch 2025+: fills with `layeringType` 2 and 3 are in the file but aren't drawn, on a frame or in
+/// an instance of a master. On glass they stay.
+#[test]
+fn fills_that_only_the_file_has_are_not_painted() {
+    let fill = |kind: i64, c: [f64; 3]| with(solid_fill(c[0], c[1], c[2], 1.0), "layeringType", json!(kind));
+    let fills = || json!([fill(0, [1.0, 0.0, 0.0]), fill(2, [1.0, 1.0, 1.0]), fill(3, [0.0, 1.0, 0.0])]);
+    let frame = |id: &str, x: f64| styled(frame_group(id, x, 0.0, 50.0, 50.0, vec![]), "fills", fills());
+    let glass = json!([{"_class": "blur", "isEnabled": true, "type": 4, "radius": 8}]);
+    let mut m = master("M", "S", "Main", 50.0, 50.0, vec![]);
+    m["groupBehavior"] = json!(1);
+    (m["includeBackgroundColorInInstance"], m["includeBackgroundColorInExport"]) = (json!(true), json!(true));
+    m["style"]["fills"] = fills();
+    let layers = vec![frame("Plain", 0.0), styled(frame("Glass", 100.0), "blurs", glass), instance("Copy", "S", 200.0, 0.0, 50.0, 50.0, &[])];
+    let doc = open_symbols(layers, vec![m]);
+    for (name, painted) in [("Plain", 1), ("Main", 1), ("Copy", 1), ("Glass", 3)] {
+        let n = node(&doc, name);
+        assert_eq!((n.fills.len(), solid_of(n)), (painted, Some([1.0, 0.0, 0.0])), "{name}");
+    }
+}
