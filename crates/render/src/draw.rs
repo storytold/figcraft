@@ -12,7 +12,7 @@ use tiny_skia::{FillRule, FilterQuality, IntRect, Mask, MaskType, Pixmap, Pixmap
 
 use crate::backdrop::{self, Under};
 use crate::boolean::{PathCache, locked};
-use crate::paint::{Prepared, composite, prepare_at, ts_blend};
+use crate::paint::{Prepared, prepare_at, ts_blend};
 use crate::{blur, grain, lod, shadow};
 
 /// Shared state for one render.
@@ -54,6 +54,18 @@ pub struct Ctx<'a, 'd> {
     pub dark_sections: bool,
     /// The page drawn is one the system's own graphics draw ([`Document::system_drawing`]).
     pub system_drawing: bool,
+}
+
+impl Ctx<'_, '_> {
+    /// [`crate::paint::composite`] as this page is drawn: on one the system draws
+    /// ([`Ctx::system_drawing`]) plus lighter adds the alphas up with the colours.
+    fn composite(&self, dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, blend: BlendMode) {
+        if self.system_drawing && blend == BlendMode::PlusLighter {
+            crate::fx::plus_lighter_adding_alpha(dst, at, src, opacity);
+        } else {
+            crate::paint::composite(dst, at, src, opacity, blend);
+        }
+    }
 }
 
 /// What one render works out about layers with children, which a walk down their subtree finds:
@@ -256,7 +268,7 @@ fn paint_each(
             };
             let t = ts_transform(Affine::translate((-f64::from(r.x()), -f64::from(r.y()))) * xf);
             alone.fill_path(path, &tiny_skia::Paint { blend_mode: tiny_skia::BlendMode::SourceOver, ..paint }, rule, t, None);
-            crate::paint::composite(pix, (r.x(), r.y()), &alone, 1.0, p.blend);
+            ctx.composite(pix, (r.x(), r.y()), &alone, 1.0, p.blend);
             continue;
         }
         pix.fill_path(path, &paint, rule, ts_transform(xf), mask);
@@ -1067,7 +1079,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             if (!hidden || s.show_behind)
                 && let Some((sh, at)) = shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), 1.0)
             {
-                composite(pix, at, &sh, 1.0, s.blend);
+                ctx.composite(pix, at, &sh, 1.0, s.blend);
             }
         }
         draw_content(ctx, pix, n, xf, depth, None);
@@ -1125,7 +1137,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
                     }
                 {
                     // Blended by its own mode with the fills under it (a linear burn darkens them).
-                    composite(l, (0, 0), &inner, 1.0, s.blend);
+                    ctx.composite(l, (0, 0), &inner, 1.0, s.blend);
                 }
             }
         };
@@ -1146,7 +1158,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             if let EffectKind::InnerShadow(s) = &e.kind
                 && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, s)
             {
-                composite(&mut layer, (0, 0), &sh, 1.0, s.blend);
+                ctx.composite(&mut layer, (0, 0), &sh, 1.0, s.blend);
             }
         }
     }
@@ -1189,13 +1201,13 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         match grouped {
             Some((_held, mut g, (x0, y0))) => {
                 for ((sh, (x, y)), blend) in &shadows {
-                    composite(&mut g, (x - x0, y - y0), sh, 1.0, *blend);
+                    ctx.composite(&mut g, (x - x0, y - y0), sh, 1.0, *blend);
                 }
-                composite(pix, (x0, y0), &g, op, BlendMode::Normal);
+                ctx.composite(pix, (x0, y0), &g, op, BlendMode::Normal);
             }
             None => {
                 for ((sh, at), blend) in &shadows {
-                    composite(pix, *at, sh, op, *blend);
+                    ctx.composite(pix, *at, sh, op, *blend);
                 }
             }
         }
@@ -1219,13 +1231,13 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
                 && let Some(sh) = shadow::drop_shadow(&caster, s)
             {
                 match group.as_mut() {
-                    Some(g) => composite(g, (0, 0), &sh, 1.0, s.blend),
-                    None => composite(pix, (lx, ly), &sh, op, s.blend),
+                    Some(g) => ctx.composite(g, (0, 0), &sh, 1.0, s.blend),
+                    None => ctx.composite(pix, (lx, ly), &sh, op, s.blend),
                 }
             }
         }
         if let Some(g) = &group {
-            composite(pix, (lx, ly), g, op, BlendMode::Normal);
+            ctx.composite(pix, (lx, ly), g, op, BlendMode::Normal);
         }
     }
     if casts {
@@ -1245,7 +1257,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
                 if let EffectKind::InnerShadow(s) = &e.kind
                     && let Some(inner) = shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, s))
                 {
-                    composite(p, (lx, ly), &inner, 1.0, s.blend);
+                    ctx.composite(p, (lx, ly), &inner, 1.0, s.blend);
                 }
             }
         };
@@ -1253,7 +1265,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         draw_content(ctx, pix, n, xf, depth, has_inner.then_some(&inner as &dyn Fn(&mut Pixmap)));
         return;
     }
-    composite(pix, (lx, ly), &layer, op, n.blend);
+    ctx.composite(pix, (lx, ly), &layer, op, n.blend);
 }
 
 /// Whether pass-through layer `n` draws straight onto the canvas after its shadows instead of as
