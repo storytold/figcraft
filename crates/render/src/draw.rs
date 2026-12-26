@@ -1065,7 +1065,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let hidden = shadows_hidden(n, xf, (pw, ph));
         for s in n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::DropShadow(s) = &e.kind { Some(s) } else { None }) {
             if (!hidden || s.show_behind)
-                && let Some((sh, at)) = shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), 1.0)
+                && let Some((sh, at)) =
+                    shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, ctx.system_drawing, (pw, ph), 1.0)
             {
                 composite(pix, at, &sh, 1.0, s.blend);
             }
@@ -1120,8 +1121,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             for e in n.effects.iter().filter(|e| e.visible) {
                 if let EffectKind::InnerShadow(s) = &e.kind
                     && let Some(inner) = match &fills {
-                        Some(f) => shadow::inner_shadow_of(f, ctx.scale, s),
-                        None => shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, s)),
+                        Some(f) => shadow::inner_shadow_of(f, ctx.scale, ctx.system_drawing, s),
+                        None => shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, ctx.system_drawing, s)),
                     }
                 {
                     // Blended by its own mode with the fills under it (a linear burn darkens them).
@@ -1144,7 +1145,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let cover = layer.clone();
         for e in n.effects.iter().filter(|e| e.visible) {
             if let EffectKind::InnerShadow(s) = &e.kind
-                && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, s)
+                && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, ctx.system_drawing, s)
             {
                 composite(&mut layer, (0, 0), &sh, 1.0, s.blend);
             }
@@ -1170,7 +1171,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             .filter(|e| e.visible)
             .filter_map(|e| match &e.kind {
                 EffectKind::DropShadow(s) => {
-                    shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), op)
+                    shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, ctx.system_drawing, (pw, ph), op)
                         .map(|sh| (sh, s.blend))
                 }
                 _ => None,
@@ -1243,7 +1244,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let inner = |p: &mut Pixmap| {
             for e in n.effects.iter().filter(|e| e.visible) {
                 if let EffectKind::InnerShadow(s) = &e.kind
-                    && let Some(inner) = shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, s))
+                    && let Some(inner) = shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, ctx.system_drawing, s))
                 {
                     composite(p, (lx, ly), &inner, 1.0, s.blend);
                 }
