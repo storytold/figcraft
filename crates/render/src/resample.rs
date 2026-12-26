@@ -6,15 +6,6 @@
 
 use tiny_skia::{IntRect, Pixmap, Rect, Transform};
 
-/// How an image shown smaller is worked out.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Shrink {
-    /// Each device pixel the average of the image under it.
-    Average,
-    /// As the system's graphics (Core Graphics at high quality) scale an image: see [`system`].
-    System,
-}
-
 /// The most weights the two passes may work through (the image pixels each device column averages
 /// times those each device row does), so one huge image shown small doesn't hold up an export:
 /// past it the image is sampled as before.
@@ -25,17 +16,8 @@ const MAX_WORK: u64 = 1 << 28;
 /// only the part of it inside `clip` (the shape the image fills, in device pixels), so where the
 /// shape's edge cuts a pixel, its antialiasing alone fades it (once, not again for the image).
 /// `None` unless `m` is axis-aligned and makes the image smaller along both axes.
-/// `how` [`Shrink::System`] the image is scaled as [`system`] says instead, larger too.
-pub(crate) fn shrunk(src: &Pixmap, m: Transform, area: IntRect, clip: Rect, how: Shrink) -> Option<Pixmap> {
-    let (sx, sy) = (f64::from(m.sx), f64::from(m.sy));
-    let (tx, ty) = (f64::from(m.tx), f64::from(m.ty));
-    let straight = m.kx.abs() < 1e-6 && m.ky.abs() < 1e-6;
-    if !straight || !(sx.abs() > 1e-6 && sy.abs() > 1e-6) || !tx.is_finite() || !ty.is_finite() {
-        return None;
-    }
-    if how == Shrink::System {
-        return system(src, m, area);
-    }
+pub(crate) fn area_averaged(src: &Pixmap, m: Transform, area: IntRect, clip: Rect) -> Option<Pixmap> {
+    let ((sx, tx), (sy, ty)) = straight(m)?;
     if !(sx.abs() < 1.0 && sy.abs() < 1.0) {
         return None;
     }
@@ -51,6 +33,13 @@ pub(crate) fn shrunk(src: &Pixmap, m: Transform, area: IntRect, clip: Rect, how:
     let cols = spans(area.x(), dw, (clip.left().into(), clip.right().into()), tx, sx, sw)?;
     let rows = spans(area.y(), dh, (clip.top().into(), clip.bottom().into()), ty, sy, sh)?;
     weighted(src, &cols, &rows)
+}
+
+/// The scale and shift along each axis of `m` when it turns nothing; `None` too where it squeezes an
+/// axis to nothing.
+fn straight(m: Transform) -> Option<((f64, f64), (f64, f64))> {
+    let axis = |s: f32, t: f32| (s.abs() > 1e-6 && s.is_finite() && t.is_finite()).then(|| (f64::from(s), f64::from(t)));
+    if m.kx.abs() < 1e-6 && m.ky.abs() < 1e-6 { axis(m.sx, m.tx).zip(axis(m.sy, m.ty)) } else { None }
 }
 
 /// The image whose pixel (x, y) is `src`'s pixels weighed by `cols[x]` and `rows[y]`; `None` past
@@ -136,15 +125,20 @@ fn spans(start: i32, n: usize, clip: (f64, f64), t: f64, s: f64, len: usize) -> 
     Some(spans)
 }
 
-/// `src` over device area `area` under `m` (straight), as Core Graphics scales an image at high
-/// quality. Measured on what it draws:
+/// `src` over device area `area` under `m`, as an app that draws with the system's graphics shows an
+/// image, larger or smaller; `None` where `m` turns it. Measured on what such exports hold:
 ///
 /// - an image shown at half its size or less is first halved, two by two pixels averaged, until it
 ///   isn't;
-/// - one still shown smaller is scaled to the next whole number of pixels ([`resized`]);
+/// - one still shown smaller is scaled to the next whole number of pixels ([`resized`]), as Core
+///   Graphics does at high quality;
 /// - what that leaves, a fraction of a pixel or an enlargement, blends neighbours by [`BLENDS`].
-fn system(src: &Pixmap, m: Transform, area: IntRect) -> Option<Pixmap> {
-    let (mut sx, mut sy) = (f64::from(m.sx), f64::from(m.sy));
+///
+/// The image ends where its own edge cuts a pixel; not again where the edge of `clip` (the shape it
+/// fills, in device pixels) does, which fades it once already.
+pub(crate) fn system(src: &Pixmap, m: Transform, area: IntRect, clip: Rect) -> Option<Pixmap> {
+    let ((mut sx, tx), (mut sy, ty)) = straight(m)?;
+    let (shown_x, shown_y) = (sx * f64::from(src.width()), sy * f64::from(src.height()));
     // The half drawn from, with its share of the layers' budget: none is held where none is made.
     let mut half: Option<(Pixmap, crate::layer_budget::Held)> = None;
     loop {
@@ -161,8 +155,10 @@ fn system(src: &Pixmap, m: Transform, area: IntRect) -> Option<Pixmap> {
     }
     let src = half.as_ref().map_or(src, |(p, _)| p);
     let _drawn = crate::layer_budget::Held::take(area.width(), area.height(), 1)?;
-    let cols = system_spans(area.x(), area.width() as usize, f64::from(m.tx), sx, src.width() as usize)?;
-    let rows = system_spans(area.y(), area.height() as usize, f64::from(m.ty), sy, src.height() as usize)?;
+    let mut cols = system_spans(area.x(), area.width() as usize, tx, sx, src.width() as usize)?;
+    let mut rows = system_spans(area.y(), area.height() as usize, ty, sy, src.height() as usize)?;
+    end_at(&mut cols, area.x(), (clip.left().into(), clip.right().into()), (tx, tx + shown_x));
+    end_at(&mut rows, area.y(), (clip.top().into(), clip.bottom().into()), (ty, ty + shown_y));
     weighted(src, &cols, &rows)
 }
 
@@ -181,6 +177,22 @@ fn halved(src: &Pixmap) -> Option<Pixmap> {
         }
     }
     Some(out)
+}
+
+/// `spans`, of the device pixels from `start`, faded by how much of each one's part inside `clip`
+/// lies between the image's `ends`.
+fn end_at(spans: &mut [Span], start: i32, clip: (f64, f64), ends: (f64, f64)) {
+    let ends = (ends.0.min(ends.1), ends.0.max(ends.1));
+    for (i, span) in spans.iter_mut().enumerate() {
+        let d = f64::from(start) + i as f64;
+        let (from, to) = (d.max(clip.0), (d + 1.0).min(clip.1));
+        let (from, to) = if to > from { (from, to) } else { (d, d + 1.0) };
+        let share = ((to.min(ends.1) - from.max(ends.0)) / (to - from)).clamp(0.0, 1.0);
+        // Short of whole by rounding alone.
+        if share < 0.999 {
+            span.weights.iter_mut().for_each(|w| *w *= share as f32);
+        }
+    }
 }
 
 /// How much of the next pixel shows between two, by eighths of the way to it: the system blends in

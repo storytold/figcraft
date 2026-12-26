@@ -190,11 +190,59 @@ fn an_image_shown_over_half_its_size_needs_no_room_for_halves() {
     let clip = tiny_skia::Rect::from_xywh(0.0, 0.0, 10.0, 10.0).unwrap();
     let draw = |scale: f32, limit: u64| {
         let m = tiny_skia::Transform::from_scale(scale, scale);
-        crate::layer_budget::within(limit, || crate::resample::shrunk(&img, m, area, clip, crate::resample::Shrink::System).is_some())
+        crate::layer_budget::within(limit, || crate::resample::system(&img, m, area, clip).is_some())
     };
     assert_eq!(draw(0.75, 10 * 10 * 4), (true, 10 * 10 * 4));
     // At a quarter: a half and then its half, with the first let go once the second is made.
     let halves = (200 * 200 + 100 * 100) * 4;
     assert_eq!(draw(0.25, halves), (true, halves));
     assert!(!draw(0.25, halves - 1).0);
+}
+
+/// `img` on a page drawn as the system draws, exported at `scale` on nothing, a pixel past its size.
+fn system_export(key: &str, img: &Pixmap, mode: ImageScaleMode, scale: f64) -> Pixmap {
+    let (mut d, page) = image_doc(key, img, mode);
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let side = |v: u32| (f64::from(v) * scale).ceil() as u32 + 1;
+    let opts = Options { background: Some(figcraft_color::Color::TRANSPARENT), ..Default::default() };
+    render_view(&d, page, &View { origin: (0.0, 0.0), scale, width: side(img.width()), height: side(img.height()) }, &opts).unwrap()
+}
+
+/// The system scales the image itself: one fitted in its box has no soft edge of its own there.
+#[test]
+fn a_fitted_image_scaled_as_the_system_does_is_opaque_to_its_edges() {
+    let mut img = Pixmap::new(4, 4).unwrap();
+    img.fill(tiny_skia::Color::BLACK);
+    let alphas = |mode| system_export("four", &img, mode, 0.75).pixels().iter().map(|p| p.alpha()).collect::<Vec<u8>>();
+    let whole = [255, 255, 255, 0];
+    assert_eq!(alphas(ImageScaleMode::Fit), [whole, whole, whole, [0; 4]].concat());
+    assert_eq!(alphas(ImageScaleMode::Fit), alphas(ImageScaleMode::Fill));
+
+    // In a wider box it ends inside it, between pixels: half of each pixel there.
+    let (mut d, page) = image_doc("four", &img, ImageScaleMode::Fit);
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let r = d.node(page).unwrap().children[0];
+    d.get_mut(r).unwrap().width = 8.0;
+    let opts = Options { background: Some(figcraft_color::Color::TRANSPARENT), ..Default::default() };
+    let pix = render_view(&d, page, &View { origin: (0.0, 0.0), scale: 0.75, width: 6, height: 1 }, &opts).unwrap();
+    assert_eq!(pix.pixels().iter().map(|p| p.alpha()).collect::<Vec<u8>>(), [0, 128, 255, 255, 128, 0]);
+}
+
+/// Halving an image, the system leaves out an odd last column; a smaller copy averaged first would
+/// have some of it.
+#[test]
+fn an_image_of_odd_size_is_halved_from_its_own_pixels() {
+    let mut img = Pixmap::new(9, 9).unwrap();
+    for (i, c) in img.data_mut().chunks_exact_mut(4).enumerate() {
+        let v = if i % 9 == 8 { 255 } else { 0 };
+        c.copy_from_slice(&[v, v, v, 255]);
+    }
+    for mode in [ImageScaleMode::Fill, ImageScaleMode::Fit] {
+        let pix = system_export("nine", &img, mode, 0.5);
+        assert!(pix.pixels().iter().all(|p| p.red() == 0) && pix.pixel(3, 3).unwrap().alpha() == 255, "{mode:?}: {:?}", &pix.pixels()[..6]);
+    }
 }

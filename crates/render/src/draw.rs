@@ -13,7 +13,6 @@ use tiny_skia::{FillRule, FilterQuality, IntRect, Mask, MaskType, Pixmap, Pixmap
 use crate::backdrop::{self, Under};
 use crate::boolean::{PathCache, locked};
 use crate::paint::{Prepared, composite, prepare_at, ts_blend};
-use crate::resample::Shrink;
 use crate::{blur, grain, lod, shadow};
 
 /// Shared state for one render.
@@ -185,25 +184,48 @@ fn pixels_when_magnified(prep: Prepared, device_scale: f64) -> Prepared {
 
 /// An image pattern shown smaller than its pixels, straight, drawn into `path` under `xf` (local
 /// → device) on a `limit`-sized pixmap: replaced by the device pixels it covers, each the average
-/// of the image under it, or as `how` says (see [`crate::resample`]), laid on the pixel grid. Others
-/// as they are.
-fn averaged_when_shrunk(prep: Prepared, path: &tiny_skia::Path, xf: Affine, limit: (u32, u32), how: Shrink) -> Prepared {
+/// of the image under it (see [`crate::resample`]), laid on the pixel grid. Others as they are.
+fn averaged_when_shrunk(prep: Prepared, path: &tiny_skia::Path, xf: Affine, limit: (u32, u32)) -> Prepared {
     let Prepared::Pattern { pixmap, mode: tiny_skia::SpreadMode::Pad, opacity, transform, .. } = &prep else { return prep };
+    on_device_pixels(path, xf, limit, *opacity, |device, area, clip| {
+        crate::resample::area_averaged(pixmap, device.pre_concat(*transform), area, clip)
+    })
+    .unwrap_or(prep)
+}
+
+/// Image paint `p` of a `w` × `h` box, straight, drawn into `path` under `xf` (local → device) on a
+/// `limit`-sized pixmap as the system scales it ([`crate::resample::system`]). `None` for others.
+fn scaled_by_the_system(ctx: &Ctx, p: &Paint, (w, h): (f64, f64), path: &tiny_skia::Path, xf: Affine, limit: (u32, u32)) -> Option<Prepared> {
+    let PaintKind::Image(img) = &p.kind else { return None };
+    if !(ctx.system_edges && !ctx.magnified_image_pixels && p.visible && p.opacity > 0.0) {
+        return None;
+    }
+    let (image, transform) = crate::paint::whole_image(img, w, h, ctx.time, ctx.doc)?;
+    on_device_pixels(path, xf, limit, p.opacity.clamp(0.0, 1.0), |device, area, clip| {
+        crate::resample::system(&image, device.pre_concat(transform), area, clip)
+    })
+}
+
+/// The device pixels `path` covers under `xf` (local → device) on a `limit`-sized pixmap, as
+/// `draw`n: given local → device, their area, and the path's bounds there.
+fn on_device_pixels(
+    path: &tiny_skia::Path,
+    xf: Affine,
+    limit: (u32, u32),
+    opacity: f32,
+    draw: impl FnOnce(Transform, IntRect, tiny_skia::Rect) -> Option<Pixmap>,
+) -> Option<Prepared> {
     let device = ts_transform(xf);
-    let area = path
-        .bounds()
-        .transform(device)
-        .and_then(|b| int_rect(Rect::new(b.left().into(), b.top().into(), b.right().into(), b.bottom().into()), limit));
-    let (Some(area), Some(back)) = (area, device.invert()) else { return prep };
-    let Some(clip) = path.bounds().transform(device) else { return prep };
-    let Some(avg) = crate::resample::shrunk(pixmap, device.pre_concat(*transform), area, clip, how) else { return prep };
-    Prepared::Pattern {
-        pixmap: std::sync::Arc::new(avg),
+    let clip = path.bounds().transform(device)?;
+    let area = int_rect(Rect::new(clip.left().into(), clip.top().into(), clip.right().into(), clip.bottom().into()), limit)?;
+    let back = device.invert()?;
+    Some(Prepared::Pattern {
+        pixmap: std::sync::Arc::new(draw(device, area, clip)?),
         mode: tiny_skia::SpreadMode::Pad,
         quality: FilterQuality::Nearest,
-        opacity: *opacity,
+        opacity,
         transform: back.pre_translate(area.x() as f32, area.y() as f32),
-    }
+    })
 }
 
 /// Paint `paints` over `path`, bottom first. Each blends by its own mode with what lies under it:
@@ -250,13 +272,17 @@ fn paint_each(
     // An image picks its copy by the direction shown the most device pixels (a layer can be squeezed).
     let [a, b, c, d, ..] = xf.as_coeffs();
     let stretch = crate::paint::max_stretch(a, b, c, d);
-    let how = if ctx.system_edges { Shrink::System } else { Shrink::Average };
     for p in paints {
-        let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
-        let preview = if matches!(p.kind, PaintKind::Pattern(_)) { ctx.canvas } else { ctx.preview };
-        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), preview) else { continue };
-        let prep = if ctx.magnified_image_pixels && matches!(p.kind, PaintKind::Image(_)) { pixels_when_magnified(prep, scale) } else { prep };
-        let prep = if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, path, xf, (pix.width(), pix.height()), how) } else { prep };
+        let limit = (pix.width(), pix.height());
+        let prep = if let Some(prep) = scaled_by_the_system(ctx, p, (w, h), path, xf, limit) {
+            prep
+        } else {
+            let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
+            let preview = if matches!(p.kind, PaintKind::Pattern(_)) { ctx.canvas } else { ctx.preview };
+            let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), preview) else { continue };
+            let prep = if ctx.magnified_image_pixels && matches!(p.kind, PaintKind::Image(_)) { pixels_when_magnified(prep, scale) } else { prep };
+            if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, path, xf, limit) } else { prep }
+        };
         let paint = tiny_skia::Paint { shader: prep.shader(), anti_alias: true, blend_mode: ts_blend(p.blend), ..Default::default() };
         if crate::paint::own_blend(p.blend) {
             // No tiny-skia mode: the paint alone over its pixels, then blended in.

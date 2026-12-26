@@ -182,10 +182,7 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
         PaintKind::Image(img) => {
             let (hash, filters) = doc.rendered_image(img);
             let data = doc.images.get(hash);
-            // Only the presenter moves videos on (at 0 they show their first frame, no decoder needed).
-            let time =
-                if time > 0.0 || img.video.playhead.is_some() { crate::images::video_at(img, data, time).map_or(time, |(at, _)| at) } else { time };
-            let moving = crate::images::frame_at(hash, data, filters, doc.color_profile, time);
+            let moving = moving_frame(img, data, time, doc);
             let pm = match &moving {
                 Some(f) => f.clone(),
                 None => still(img, data, w, h, scale, doc, preview)?,
@@ -214,6 +211,30 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
         }
         PaintKind::Pattern(pt) => crate::pattern::prepare(doc, pt, w, h, scale, (time, shader_time), preview, op),
     }
+}
+
+/// The frame image paint `img` shows `time` seconds in, when its image moves (a GIF, a video).
+fn moving_frame(img: &ImagePaint, data: Option<&ImageData>, time: f64, doc: &Document) -> Option<Arc<Pixmap>> {
+    let (hash, filters) = doc.rendered_image(img);
+    // Only the presenter moves videos on (at 0 they show their first frame, no decoder needed).
+    let moves = time > 0.0 || img.video.playhead.is_some();
+    let time = if moves { crate::images::video_at(img, data, time).map_or(time, |(at, _)| at) } else { time };
+    crate::images::frame_at(hash, data, filters, doc.color_profile, time)
+}
+
+/// The image of image paint `img` itself, however small it shows, and where it lies in a `w` × `h`
+/// box (its pixels → the box). `None` for tiles.
+pub(crate) fn whole_image(img: &ImagePaint, w: f64, h: f64, time: f64, doc: &Document) -> Option<(Arc<Pixmap>, Transform)> {
+    if img.scale_mode == ImageScaleMode::Tile {
+        return None;
+    }
+    let (hash, filters) = doc.rendered_image(img);
+    let data = doc.images.get(hash);
+    let pm = moving_frame(img, data, time, doc).or_else(|| crate::images::get(hash, data, filters, doc.color_profile))?;
+    let (pw, ph) = (f64::from(pm.width()), f64::from(pm.height()));
+    let (iw, ih) = crate::images::source_size(data, &pm);
+    let transform = Transform::from_scale((iw / pw) as f32, (ih / ph) as f32).post_concat(image_transform(img, iw, ih, w, h));
+    Some((pm, transform))
 }
 
 /// The pixmap image paint `img` draws in a `w` × `h` box at `scale` device pixels per unit: on the
