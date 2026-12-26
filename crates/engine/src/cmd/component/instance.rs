@@ -416,6 +416,9 @@ pub(crate) fn swap_instance(doc: &mut Document, i: NodeId, c: NodeId) -> std::re
     if crate::components::would_contain_itself(doc, c, i) {
         return Err(crate::components::contains_itself_error(doc, c));
     }
+    if crate::library_relink::can_replace_missing(doc, i) {
+        return crate::library_relink::replace_missing(doc, i, c).map_err(|e| e.to_string());
+    }
     let kind = crate::components::swapped_kind(doc, i, c).ok_or_else(|| format!("{i} is not an instance"))?;
     doc.get_mut(i).map_err(|e| e.to_string())?.kind = kind;
     Ok(())
