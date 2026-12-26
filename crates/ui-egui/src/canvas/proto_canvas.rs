@@ -521,9 +521,9 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
     if crate::a11y::active(&ctx) {
         tag_nodes(app, ui);
     }
-    // A colour picker's eyedropper takes the press: sampling a colour for the picker (an overlay
-    // background's, edited in the interaction editor) keeps the editor and its picker open.
-    if drag.is_none() && moving.is_none() && app.session.tool.pick_only {
+    // A colour picker's eyedropper or a scrubby zoom chord/drag takes the press ahead of starting
+    // a new prototype connection or flow-start drag.
+    if drag.is_none() && moving.is_none() && (app.session.tool.pick_only || app.canvas.scrubby_zoom_armed || app.canvas.scrubby_zoom.is_some()) {
         return false;
     }
     let (pos, press, down, released) = ctx.input(|i| {

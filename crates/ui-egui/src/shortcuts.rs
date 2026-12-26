@@ -189,6 +189,7 @@ pub(crate) fn handle_input(
     // the save shortcuts.
     // The IME is observed once at the end of the pass; `FigApp::frame` marks this editor idle there.
     if typing || crate::a11y::field_focused(ctx) || app.ui.palette.is_some() || field_save.is_some() {
+        app.ui.pending_select_area = false;
         if app.ui.palette.is_none()
             && let Some(save) = field_save
         {
@@ -200,6 +201,7 @@ pub(crate) fn handle_input(
     // The open variant preview keeps the editor's keys off the file behind it (its own open state:
     // egui's modal layer is last frame's, which would drop an Undo right after Insert).
     if crate::assets_panel::previewing(ctx) {
+        app.ui.pending_select_area = false;
         return;
     }
     let events: Vec<Event> = ctx.input(|i| i.events.clone());
@@ -215,6 +217,7 @@ pub(crate) fn handle_input(
         return;
     }
     if app.simplify_freezes_points() {
+        app.ui.pending_select_area = false;
         // The dialog owns editing keys, even after a canvas pan. Keep canvas navigation available.
         for event in &events {
             if let Event::Key { key, physical_key, pressed: true, modifiers, repeat } = event
@@ -233,6 +236,7 @@ pub(crate) fn handle_input(
     let board = in_board(app);
     let paste_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command && cmd_binding(board, Key::V, *modifiers) == Some("edit.paste")));
     if paste.image || (paste_key && !paste_event) {
+        app.ui.pending_select_area = false;
         crate::menus::paste(app, None, None);
     }
     let now = ctx.input(|i| i.time);
@@ -254,7 +258,7 @@ pub(crate) fn handle_input(
                 held = Modifiers::NONE;
                 app.ui.pending_select_area = false;
             }
-            Event::PointerButton { pressed: true, .. } => {
+            Event::PointerButton { pressed: true, .. } | Event::Copy | Event::Cut | Event::Paste(_) | Event::PasteImage(_) => {
                 app.ui.pending_select_area = false;
             }
             // A key carries the modifiers held at it, with or without a modifier change event.

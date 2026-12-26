@@ -167,7 +167,23 @@ fn ctrl_space_tap_opens_select_area_while_drag_zooms_without_opening_it() {
     assert!(u.zoom() > zoom0, "Ctrl+Space + drag zoomed the canvas");
     assert!(u.app.ui.key_box.is_none(), "scrubby zoom drag must not trigger select.area on release");
 
-    // 2. Tap Ctrl+Space (press + release without dragging): still opens `select.area`.
+    // 2. A desktop clipboard event (without Event::Key) cancels the pending Ctrl+Space tap.
+    u.frame(vec![space(true, win_ctrl)], win_ctrl);
+    u.frame(vec![Event::Copy], win_ctrl);
+    u.frame(vec![space(false, win_ctrl)], Modifiers::NONE);
+    assert!(u.app.ui.key_box.is_none(), "clipboard event while holding Ctrl+Space cancels select.area");
+
+    // 3. Focusing a panel text field while holding Ctrl+Space cancels the pending tap.
+    let field_id = egui::Id::unique("panel_field");
+    u.frame(vec![space(true, win_ctrl)], win_ctrl);
+    u.ctx.memory_mut(|m| m.request_focus(field_id));
+    u.frame(vec![], win_ctrl);
+    u.frame(vec![space(false, win_ctrl)], Modifiers::NONE);
+    u.ctx.memory_mut(|m| m.surrender_focus(field_id));
+    u.frame(vec![space(false, win_ctrl)], Modifiers::NONE);
+    assert!(u.app.ui.key_box.is_none(), "focusing a panel field cancels the pending Ctrl+Space tap");
+
+    // 4. Tap Ctrl+Space (press + release without dragging): still opens `select.area`.
     u.frame(vec![space(true, win_ctrl)], win_ctrl);
     u.frame(vec![space(false, win_ctrl)], Modifiers::NONE);
     assert!(u.app.ui.key_box.is_some(), "tapping Ctrl+Space still opens the keyboard selection box");
@@ -245,4 +261,49 @@ fn scrubby_zoom_starts_when_space_releases_in_press_frame_and_stops_on_page_swit
     assert_eq!(u.zoom(), page2_zoom, "switching pages mid-drag must not apply old scrubby zoom to the new page");
     assert_eq!(u.cx(), page2_cx, "switching pages mid-drag must not move the new page's view centre");
     u.frame(vec![button(dragged_more, false, Modifiers::NONE)], Modifiers::NONE);
+}
+
+#[test]
+fn scrubby_zoom_takes_priority_over_prototype_handle_while_plain_drag_connects() {
+    let mut session = Session::new();
+    let a = figcraft_engine::params::id_of(&session.execute("frame.create", &json!({"x": 0, "y": 0, "width": 150, "height": 150})).unwrap()["id"])
+        .unwrap();
+    session.execute("frame.create", &json!({"x": 260, "y": 0, "width": 150, "height": 150})).unwrap();
+    session.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let mut u = Frames { ctx: figcraft_ui_egui::framework::headless_context(), app: FigApp::new(session, Box::new(NoServices)), time: 0.0 };
+    u.app.ui.right_tab = figcraft_ui_egui::RightTab::Prototype;
+    for _ in 0..3 {
+        u.frame(vec![], Modifiers::NONE);
+    }
+
+    // 1. Cmd/Ctrl+Space drag starting on the selected frame's connection handle zooms instead of
+    // creating a prototype interaction.
+    let handle = u.app.to_screen(150.0, 75.0) + vec2(11.0, 0.0);
+    let target = u.app.to_screen(335.0, 75.0);
+    let m = cmd_mods();
+    u.frame(vec![Event::PointerMoved(handle)], Modifiers::NONE);
+    let zoom0 = u.zoom();
+    let anchor0 = u.app.to_page(handle);
+    u.frame(vec![space(true, m)], m);
+    u.frame(vec![button(handle, true, m)], m);
+    u.frame(vec![Event::PointerMoved(target)], m);
+    u.frame(vec![button(target, false, m)], m);
+    u.frame(vec![space(false, m)], Modifiers::NONE);
+
+    assert!(u.zoom() > zoom0, "chorded drag from prototype handle zooms the canvas");
+    let anchor1 = u.app.to_page(handle);
+    assert!(
+        (anchor1.x - anchor0.x).abs() < 1e-3 && (anchor1.y - anchor0.y).abs() < 1e-3,
+        "chorded drag from prototype handle stays anchored: {anchor0:?} vs {anchor1:?}"
+    );
+    assert!(u.app.session.doc().unwrap().node(a).unwrap().interactions.is_empty(), "chorded zoom must not create a prototype interaction");
+
+    // 2. A plain drag from the same connection handle still creates a prototype connection.
+    let handle2 = u.app.to_screen(150.0, 75.0) + vec2(11.0, 0.0);
+    let target2 = u.app.to_screen(335.0, 75.0);
+    u.frame(vec![Event::PointerMoved(handle2)], Modifiers::NONE);
+    u.frame(vec![button(handle2, true, Modifiers::NONE)], Modifiers::NONE);
+    u.frame(vec![Event::PointerMoved(target2)], Modifiers::NONE);
+    u.frame(vec![button(target2, false, Modifiers::NONE)], Modifiers::NONE);
+    assert!(!u.app.session.doc().unwrap().node(a).unwrap().interactions.is_empty(), "plain drag from prototype handle still creates a connection");
 }

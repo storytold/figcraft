@@ -402,13 +402,6 @@ fn space_at_primary(i: &egui::InputState, pressed: bool) -> Option<bool> {
 /// then doesn't show.
 pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> bool {
     settle_click(app, ui.ctx());
-    if crate::proto_canvas::input(app, ui, resp) {
-        // A prototype gesture is a press on the canvas too: the Pages list gives up the keyboard.
-        app.ui.pages_focus = None;
-        // And it ends the keyboard selection box and pick select, as any canvas press does.
-        end_keyboard_box(app, ui.ctx());
-        return true;
-    }
     let ctx = ui.ctx().clone();
     // Two fingers pan as well as pinch (a touch screen has no scroll wheel).
     let (mods, pan, zoom_delta, hover_pos, space) = ctx.input(|i| {
@@ -452,6 +445,13 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     app.canvas.scrubby_zoom_armed = space_press && press_mods.command && !press_mods.shift && !app.canvas.dragging && app.canvas.middle_pan.is_none();
     app.canvas.space_pan = space && !moving && !mods.command;
     app.canvas.space_keep = space_keep && moving;
+    if crate::proto_canvas::input(app, ui, resp) {
+        // A prototype gesture is a press on the canvas too: the Pages list gives up the keyboard.
+        app.ui.pages_focus = None;
+        // And it ends the keyboard selection box and pick select, as any canvas press does.
+        end_keyboard_box(app, ui.ctx());
+        return true;
+    }
     if !app.canvas.dragging
         && crate::selection_spacing::input(
             app,
