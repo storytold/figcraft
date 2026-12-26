@@ -34,6 +34,8 @@ pub struct Ctx<'a, 'd> {
     /// A canvas preview at any zoom ([`crate::Options::lod`]): large images shown smaller than
     /// their pixels draw from smaller copies (see [`crate::images::shown`]).
     pub preview: bool,
+    /// For the canvas: `preview`, or a pattern's cell in one, whose images are an export's.
+    pub canvas: bool,
     pub magnified_image_pixels: bool,
     /// The surfaces under the one being drawn into, when it is an isolated layer (for backdrops).
     pub under: Option<&'a Under<'a>>,
@@ -54,7 +56,7 @@ pub struct Ctx<'a, 'd> {
     pub dark_sections: bool,
     /// The page drawn is one the system's own graphics draw ([`Document::system_drawing`]).
     pub system_drawing: bool,
-    /// It is, and not in a canvas preview: its edges lie on the pixels where the system puts them.
+    /// It is, and not for the canvas: its edges lie on the pixels where the system puts them.
     pub system_edges: bool,
 }
 
@@ -63,7 +65,7 @@ impl Ctx<'_, '_> {
     #[must_use]
     pub fn on_page_of(self, id: NodeId) -> Self {
         let system_drawing = self.doc.system_drawing(id);
-        Self { system_drawing, system_edges: system_drawing && !self.preview, ..self }
+        Self { system_drawing, system_edges: system_drawing && !self.canvas, ..self }
     }
 }
 
@@ -248,7 +250,8 @@ fn paint_each(
     let stretch = crate::paint::max_stretch(a, b, c, d);
     for p in paints {
         let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
-        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), ctx.preview) else { continue };
+        let preview = if matches!(p.kind, PaintKind::Pattern(_)) { ctx.canvas } else { ctx.preview };
+        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), preview) else { continue };
         let prep = if ctx.magnified_image_pixels && matches!(p.kind, PaintKind::Image(_)) { pixels_when_magnified(prep, scale) } else { prep };
         let prep = if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, path, xf, (pix.width(), pix.height())) } else { prep };
         let paint = tiny_skia::Paint { shader: prep.shader(), anti_alias: true, blend_mode: ts_blend(p.blend), ..Default::default() };
