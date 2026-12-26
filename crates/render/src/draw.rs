@@ -1045,12 +1045,11 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let dev = device_rect(xf, local);
     // Effects that read outside (blur) need a margin when culling. Absurd effects (a spread or
     // blur of millions of pixels) keep a sane layer: what lies further off reads as empty.
-    let blur_margin = (effect_margin(n) * ctx.scale).min(MAX_EFFECT_MARGIN_PX);
-    let view = Rect::new(0.0, 0.0, f64::from(pw), f64::from(ph)).inflate(blur_margin, blur_margin);
-    // On a page the system draws, small shadows (its own or a layer's inside) show further out.
+    // On a page the system draws, small shadows (its own or a layer's inside) reach further.
     let tail = if ctx.system_drawing { crate::fx::SMALL_SHADOW_TAIL } else { 0.0 };
-    let shows = dev.inflate(tail, tail);
-    if shows.intersect(view).is_zero_area() && !(dev.width() == 0.0 || dev.height() == 0.0) {
+    let blur_margin = (effect_margin(n) * ctx.scale + tail).min(MAX_EFFECT_MARGIN_PX);
+    let view = Rect::new(0.0, 0.0, f64::from(pw), f64::from(ph)).inflate(blur_margin, blur_margin);
+    if dev.intersect(view).is_zero_area() && !(dev.width() == 0.0 || dev.height() == 0.0) {
         return;
     }
     if outline {
@@ -1095,7 +1094,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         }
         None => view,
     };
-    let vis = shows.intersect(view);
+    let vis = dev.inflate(tail, tail).intersect(view);
     let (x0, y0) = (vis.x0.floor(), vis.y0.floor());
     let (w, h) = (vis.x1.ceil() - x0, vis.y1.ceil() - y0);
     if !(x0.is_finite() && y0.is_finite() && w >= 1.0 && h >= 1.0) {
