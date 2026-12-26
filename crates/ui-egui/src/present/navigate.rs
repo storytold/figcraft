@@ -46,6 +46,7 @@ impl Presenter {
         }
         let first = self.source.is_none();
         self.source = Some(doc.clone());
+        self.overview = None;
         let copy = Document::clone(doc);
         self.original = Some(copy.clone());
         self.design = Some(copy);

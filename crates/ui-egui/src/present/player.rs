@@ -29,6 +29,8 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     // click and keys: a click outside it, or Escape, only closes it.
     let menu_open = egui::Popup::is_any_open(&ctx);
     let action = if hidden { None } else { top_bar(p, ui, bar, now, chrome) };
+    // Space on the overview button opens it without also stepping the presentation.
+    let menu_open = menu_open || egui::Popup::is_any_open(&ctx);
     if action == Some(BarAction::Restart) {
         p.restart(p.start, now);
     }
@@ -456,6 +458,7 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
                 left.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             }
         }
+        super::overview::button(p, ui, thumb, now);
         lx += 38.0;
     }
     // The flow playing: its name on the picker, its description on hover; the menu lists each
