@@ -89,12 +89,19 @@ fn an_unpainted_frame_adds_nothing_to_an_export_of_a_page_drawn_as_the_system_dr
     assert_eq!(export_bounds(&d, holder).unwrap().width(), 80.0);
     d.get_mut(holder).unwrap().fills = vec![Paint::solid(Color::WHITE)];
     assert_eq!(export_bounds(&d, f).unwrap().x1, 130.0);
-    // Unpainted again, but a mask: what lies in its outline shows.
+    // Unpainted again, but a mask: what lies in the outline of its layers shows.
     let n = d.get_mut(holder).unwrap();
     (n.fills, n.is_mask, n.mask_type) = (vec![], true, figcraft_doc::MaskType::Vector);
     let photo = d.create(f, NodeKind::Rectangle, "Photo", 50.0, 10.0, 80.0, 20.0).unwrap();
     d.get_mut(photo).unwrap().fills = vec![Paint::solid(Color::BLACK)];
-    assert_eq!(export_bounds(&d, f).unwrap().x1, 130.0);
+    assert_eq!(export_bounds(&d, f).unwrap().x1, 100.0, "the frame's own box is no part of its outline");
+    // What it masks with counts, painted or not; by opacity, only what is painted masks.
+    d.get_mut(label).unwrap().transform = figcraft_geom::Affine::translate((50.0, 5.0));
+    assert_eq!(export_bounds(&d, f).unwrap().x1, 120.0);
+    d.get_mut(label).unwrap().fills.clear();
+    assert_eq!(export_bounds(&d, f).unwrap().x1, 120.0);
+    d.get_mut(holder).unwrap().mask_type = figcraft_doc::MaskType::Alpha;
+    assert_eq!(export_bounds(&d, f).unwrap().x1, 100.0);
 }
 
 /// A layer thinner than the rounding allowed for keeps the pixels it is in.
