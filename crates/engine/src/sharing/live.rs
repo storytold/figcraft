@@ -129,6 +129,13 @@ pub struct Live {
     deferred: Vec<ServerMsg>,
     /// Nesting of [`Session::grouped`] on the session document: its edits sync once, at the end.
     hold: u32,
+    /// A gesture set aside for a request from outside it ([`Session::set_held_gesture_aside`]), not
+    /// synced yet: its label, the page it was made on and the document it left. The next edit that
+    /// syncs sends it first, as a step of its own; a request that syncs nothing leaves it to go on.
+    pub(crate) aside: Option<(String, NodeId, Arc<Document>)>,
+    /// Whether the gesture last set aside became an undo step of its own when it synced (one
+    /// that changed nothing doesn't).
+    pub(crate) aside_stepped: bool,
     /// The address of the server this session's file was published to, or is yours on (empty
     /// otherwise; it may carry the server's key: never shown).
     pub server: String,

@@ -11,6 +11,7 @@ use figcraft_engine::textedit::ImeInsertion;
 use serde_json::json;
 
 use crate::FigApp;
+use crate::proto_panel::apart_from_background_gesture as apart;
 
 /// Two opacity digits typed within this long make one exact percentage ("4" then "5": 45%).
 pub const OPACITY_CHAIN_SECS: f64 = 0.6;
@@ -231,8 +232,9 @@ pub(crate) fn handle_input(
     let paste_event = events.iter().any(|e| matches!(e, Event::Paste(_)));
     let board = in_board(app);
     let paste_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command && cmd_binding(board, Key::V, *modifiers) == Some("edit.paste")));
+    // A prototype background drag held is an undo step of its own before an edit from the keyboard.
     if paste.image || (paste_key && !paste_event) {
-        crate::menus::paste(app, None, None);
+        apart(app, ctx, |app| crate::menus::paste(app, None, None));
     }
     let now = ctx.input(|i| i.time);
     // The modifiers held at each event, and the command the last Cmd/Ctrl+C press ran (a repeat
@@ -275,10 +277,10 @@ pub(crate) fn handle_input(
                     crate::menus::invoke(app, id);
                 }
             }
-            Event::Cut => cut(app, ctx.input(|i| i.modifiers)),
+            Event::Cut => apart(app, ctx, |app| cut(app, ctx.input(|i| i.modifiers))),
             Event::Paste(text) if !paste.drop_text => {
                 let (full, allow_css) = crate::framework::full_canvas_event(app, ctx, text);
-                crate::menus::paste_event(app, Some(full.as_deref().unwrap_or(text)), None, allow_css);
+                apart(app, ctx, |app| crate::menus::paste_event(app, Some(full.as_deref().unwrap_or(text)), None, allow_css));
             }
             Event::Key { key, physical_key, pressed: true, modifiers, repeat }
                 if key_event(app, *key, *physical_key, *modifiers, *repeat, now, ctx) =>
@@ -685,7 +687,9 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
             if matches!(b.id, "edit.undo" | "edit.redo") && crate::selection_spacing::cancel(app, ctx) {
                 return true;
             }
-            run_binding(app, b.id);
+            // A prototype background drag held is a step of its own before the command's (the
+            // step Undo takes back first).
+            apart(app, ctx, |app| run_binding(app, b.id));
         }
         return true;
     }

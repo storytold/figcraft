@@ -304,13 +304,15 @@ impl FigApp {
     }
 
     /// One frame of the window drawing now (the main window and every other window). Around it
-    /// and its early returns: a Motion timeline that didn't draw stops its sound in this frame.
+    /// and its early returns: a Motion timeline that didn't draw stops its sound in this frame, and
+    /// a prototype background scrub whose row didn't draw ends.
     pub(crate) fn frame(&mut self, ui: &mut egui::Ui) {
         motion::begin_frame(self);
         self.frame_body(ui);
         // Picks the frame's Browse… buttons asked for, while dialogs still have this window as parent.
         self.open_host_picks(ui.ctx());
         motion::end_frame(self);
+        crate::proto_panel::end_background_scrub(self, ui.ctx());
     }
 
     fn frame_body(&mut self, ui: &mut egui::Ui) {

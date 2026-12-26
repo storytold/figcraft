@@ -864,14 +864,171 @@ fn settings(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
         }
     });
     widgets::sublabels(ui, tr("Background"), None);
+    // The new colour and, from a scrub, whether the scrub is over (live edits stay one undo step).
+    let mut new_color: Option<(figcraft_color::Color, Option<bool>)> = None;
+    let ctx = ui.ctx().clone();
+    let (drawn_id, frame) = (background_drawn_id(&ctx), ctx.cumulative_frame_nr());
+    ctx.data_mut(|d| d.insert_temp(drawn_id, frame));
+    // A hex typed in another file or on another page isn't this one's: it goes uncommitted.
+    let (hex_id, here) = (Id::unique("proto_bg"), app.session.ds().ok().map(|d| (d.uid, page)));
+    if ctx.data(|d| d.get_temp(hex_id.with("owner"))) != Some(here) {
+        widgets::drop_field_edit(&ctx, hex_id);
+        ctx.data_mut(|d| d.insert_temp(hex_id.with("owner"), here));
+    }
     row(ui, 32.0, |ui| {
-        widgets::swatch(ui, &Paint::solid(bg), 16.0);
-        if let Some(h) = widgets::text_field(ui, Id::unique("proto_bg"), &bg.to_hex(), 96.0, "")
-            && let Some(c) = figcraft_color::Color::from_hex_or_name(&h)
-        {
-            app.run("proto.settings", json!({"background": c.to_css_hex()}));
+        let p = Paint::solid(bg);
+        let (sw, opacity) =
+            widgets::paint_field(ui, Id::unique("proto_bg_swatch"), Id::unique("proto_bg_a"), &p, ui.available_width(), |child, text_r| {
+                let r = text_r.shrink2(vec2(0.0, 4.0));
+                // Not tied to the selection: the draft is bound to its file and page above.
+                if let Some(h) = widgets::text_field_inline_in(child, hex_id, &bg.to_hex(), r, regular(11.0), tr("Background color (hex)"), false)
+                    && let Some(c) = widgets::typed_color(&h, bg)
+                {
+                    new_color = Some((c, None));
+                }
+            });
+        app.picker_control(crate::colorpicker::PickerTarget::PrototypeBackground, &sw);
+        if let Some(edit) = opacity {
+            new_color = Some(widgets::color_opacity_edit(bg, edit));
         }
     });
+    if let Some((c, scrub)) = new_color {
+        let p = json!({"background": c.to_css_hex()});
+        match scrub {
+            None => {
+                app.run("proto.settings", p);
+            }
+            Some(done) => {
+                // A scrub belongs to the document and page it began on. One that was ended for it
+                // (its tab, page or row went away) or began elsewhere changes nothing here until
+                // let go.
+                let owner_id = background_scrub_doc_id(&ctx);
+                let owner = ctx.data(|d| d.get_temp::<(u64, NodeId)>(owner_id));
+                let here = app.session.ds().map(|d| (d.uid, d.page)).ok();
+                let open = app.session.ds().is_ok_and(|d| d.interaction.as_ref().is_some_and(|it| it.label == BACKGROUND_SCRUB));
+                let ours = owner.is_none() || (owner == here && open);
+                if ours && let Some(here) = here {
+                    ctx.data_mut(|d| d.insert_temp(owner_id, here));
+                    let _ = app.session.begin_interaction(BACKGROUND_SCRUB);
+                    let _ = app.session.execute("proto.settings", &p);
+                    if done {
+                        let _ = app.session.commit_interaction();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The undo step a scrub of the prototype background's opacity is held open as.
+const BACKGROUND_SCRUB: &str = "Prototype background";
+
+/// Where the Background row notes the last frame this window drew it.
+fn background_drawn_id(ctx: &egui::Context) -> Id {
+    Id::unique("proto_bg_drawn").with(ctx.viewport_id())
+}
+
+/// Where this window notes the document and page its background scrub began on, until the
+/// pointer is let go.
+fn background_scrub_doc_id(ctx: &egui::Context) -> Id {
+    Id::unique("proto_bg_scrub_doc").with(ctx.viewport_id())
+}
+
+/// Once a frame, after the panels: a background opacity scrub whose row is gone (another tab or
+/// page, a selection, the panel hidden) can't be let go there, so it ends as one undo step now,
+/// in the document and on the page it began on. Otherwise the edits after it would join its
+/// undo step.
+pub(crate) fn end_background_scrub(app: &mut FigApp, ctx: &egui::Context) {
+    let (owner_id, drawn_id, frame) = (background_scrub_doc_id(ctx), background_drawn_id(ctx), ctx.cumulative_frame_nr());
+    let Some((uid, page)) = ctx.data(|d| d.get_temp::<(u64, NodeId)>(owner_id)) else { return };
+    if background_scrub_open(app, uid) {
+        let drawn = ctx.data(|d| d.get_temp::<u64>(drawn_id)) == Some(frame);
+        let shown = app.session.ds().is_ok_and(|d| d.uid == uid && d.page == page);
+        if shown && drawn && app.ui.right_tab == crate::RightTab::Prototype {
+            return;
+        }
+        let _ = app.session.commit_interaction_on(uid, page);
+    }
+    // The rest of a drag that was ended for it changes nothing; the next one starts afresh.
+    if !ctx.input(|i| i.pointer.primary_down()) {
+        ctx.data_mut(|d| d.remove::<(u64, NodeId)>(owner_id));
+    }
+}
+
+/// Whether document `uid` holds a background opacity scrub open.
+fn background_scrub_open(app: &FigApp, uid: u64) -> bool {
+    gesture_open(app, uid, BACKGROUND_SCRUB)
+}
+
+/// Whether document `uid` holds a gesture called `label` open.
+fn gesture_open(app: &FigApp, uid: u64, label: &str) -> bool {
+    app.session.docs.iter().any(|d| d.uid == uid && d.interaction.as_ref().is_some_and(|it| it.label == label))
+}
+
+/// Run `f` (a request from outside the window: automation, an agent) apart from a prototype
+/// background gesture still held (an opacity scrub or a picker drag): the gesture is an undo step
+/// of its own on the page it was made on before `f` runs, and when `f` changed its document (an
+/// edit, an undo) the rest of the drag changes nothing until it is let go. A read leaves the
+/// gesture going.
+pub(crate) fn apart_from_background_gesture<R>(app: &mut FigApp, ctx: &egui::Context, f: impl FnOnce(&mut FigApp) -> R) -> R {
+    use crate::colorpicker::PickerTarget;
+    let scrub = ctx.data(|d| d.get_temp::<(u64, NodeId)>(background_scrub_doc_id(ctx))).filter(|(uid, _)| background_scrub_open(app, *uid));
+    let picker = match &app.ui.picker_context {
+        Some((PickerTarget::PrototypeBackground, uid, page, _))
+            if app.ui.picker == Some(PickerTarget::PrototypeBackground) && gesture_open(app, *uid, "Color") =>
+        {
+            Some((*uid, *page))
+        }
+        _ => None,
+    };
+    let Some((uid, page)) = scrub.or(picker) else { return with_waiting_gesture(app, f) };
+    #[cfg(not(target_arch = "wasm32"))]
+    let from = app.session.undo_depth().0;
+    let Some(aside) = app.session.set_held_gesture_aside(uid, page) else { return f(app) };
+    // The gesture's step is the person's, not that of an agent's turn running now: committed
+    // here in a file of its own, sent with the request's first edit in a live session.
+    #[cfg(not(target_arch = "wasm32"))]
+    let (to, in_front, live, agent_steps) =
+        (app.session.undo_depth().0, app.session.ds().is_ok_and(|d| d.uid == uid), app.session.live_doc(uid), app.chat.agent_steps());
+    #[cfg(not(target_arch = "wasm32"))]
+    if in_front {
+        app.chat.person_steps_below(uid, from, to);
+    }
+    let r = f(app);
+    let goes_on = app.session.resume_held_gesture(aside);
+    #[cfg(not(target_arch = "wasm32"))]
+    if in_front && goes_on {
+        app.chat.person_steps_below(uid, to, from);
+    } else if in_front && live && app.session.live_aside_stepped(uid) {
+        app.chat.person_step_inside(uid, from, agent_steps);
+    }
+    // A scrub whose gesture is over ignores the rest of its drag already (`settings`).
+    if !goes_on && picker.is_some() {
+        app.ui.picker_cut = true;
+    }
+    r
+}
+
+/// Run `f` while a background gesture set aside in the live file in front may still wait to sync
+/// (a version preview kept it): when `f` sends it, its step is the person's, not an agent's.
+fn with_waiting_gesture<R>(app: &mut FigApp, f: impl FnOnce(&mut FigApp) -> R) -> R {
+    #[cfg(not(target_arch = "wasm32"))]
+    let waiting = app
+        .session
+        .ds()
+        .ok()
+        .map(|d| d.uid)
+        .filter(|uid| app.session.live_aside_waiting(*uid))
+        .map(|uid| (uid, app.session.undo_depth().0, app.chat.agent_steps()));
+    let r = f(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((uid, from, agent_steps)) = waiting
+        && !app.session.live_aside_waiting(uid)
+        && app.session.live_aside_stepped(uid)
+    {
+        app.chat.person_step_inside(uid, from, agent_steps);
+    }
+    r
 }
 
 /// What "Responsive" does, on hover.

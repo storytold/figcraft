@@ -828,6 +828,9 @@ pub struct UiState {
     pub picker: Option<colorpicker::PickerTarget>,
     /// The picker target and document/page it belongs to, for safe retargeting across tabs.
     pub(crate) picker_context: Option<(colorpicker::PickerTarget, u64, NodeId, bool)>,
+    /// An edit from outside ended the picker's drag: the rest of it changes nothing until the
+    /// pointer is let go.
+    pub(crate) picker_cut: bool,
     /// Crop mode (`image.crop`): the layer and the index of the image fill whose crop handles
     /// show on the canvas until Enter, Escape or a click outside the image.
     pub crop: Option<(NodeId, usize)>,
@@ -1100,6 +1103,7 @@ impl Default for UiState {
             view_only: None,
             picker: None,
             picker_context: None,
+            picker_cut: false,
             crop: None,
             crop_ratio: None,
             video_preview: None,

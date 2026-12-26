@@ -300,6 +300,29 @@ fn an_answer_can_be_undone_only_while_nothing_else_changed_after_it() {
     assert!(!chat.can_undo(at), "Undo answer would undo the person's edit");
 }
 
+/// In a live session a gesture the person held since before the turn goes out as a step inside
+/// the agent's call, under its edit: Undo answer takes back only the agent's step.
+#[test]
+fn a_persons_gesture_step_sent_inside_an_agent_call_is_not_the_agents() {
+    let mut s = figcraft_engine::Session::new();
+    let mut chat = Chat::default();
+    chat.begin_turn(&s);
+    let (uid, from) = (s.ds().unwrap().uid, s.undo_depth().0);
+    let agent_before = chat.agent_steps();
+    let before = chat.before_agent_call(&s).expect("the turn's file in front");
+    // What the call's first edit sends: the person's step, then the agent's.
+    s.execute("page.setBackground", &json!({"color": "#336699"})).unwrap();
+    node(&mut s, json!({"type": "rectangle", "x": 0, "y": 0, "width": 20, "height": 20})).expect("created");
+    chat.after_agent_call(&s, before);
+    chat.person_step_inside(uid, from, agent_before);
+    chat.apply(ChatEvent::Done { stopped: false });
+    chat.finish_turn(&s);
+    let at = chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("a changes line");
+    let Entry::Changes { steps, .. } = &chat.entries[at] else { panic!("a changes line") };
+    assert_eq!(*steps, 1, "the agent's step alone");
+    assert!(chat.can_undo(at));
+}
+
 #[test]
 fn an_answer_mixed_with_the_persons_edits_is_not_offered_for_undo() {
     let mut s = figcraft_engine::Session::new();

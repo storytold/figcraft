@@ -23,6 +23,8 @@ use crate::widgets;
 #[derive(Clone, Debug, PartialEq)]
 pub enum PickerTarget {
     PageBackground,
+    /// The current page's prototype background (`proto.settings {background}`): what the presenter shows around frames.
+    PrototypeBackground,
     SelectionColor {
         targets: Vec<figcraft_engine::selection_colors::PaintTarget>,
         selection: Vec<NodeId>,
@@ -195,6 +197,10 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
             NodeKind::Page { background, .. } => Some(Paint::solid(*background)),
             _ => None,
         },
+        PickerTarget::PrototypeBackground => match &doc.node(app.session.page().ok()?)?.kind {
+            NodeKind::Page { prototype, .. } => Some(Paint::solid(prototype.background)),
+            _ => None,
+        },
         PickerTarget::Paint { fills, index, ids } => {
             let n = doc.node(*ids.first()?)?;
             // Regions selected in vector edit mode: the picker edits their own fills (#1875).
@@ -246,6 +252,10 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
         PickerTarget::PageBackground => {
             let c = paint.solid_color().unwrap_or(Color::DEFAULT_PAGE);
             ("page.setBackground", json!({"color": c.to_css_hex()}))
+        }
+        PickerTarget::PrototypeBackground => {
+            let c = paint.solid_color().unwrap_or(figcraft_doc::proto::PrototypeSettings::default().background);
+            ("proto.settings", json!({"background": c.to_css_hex()}))
         }
         PickerTarget::Paint { fills, index, ids } => {
             (if *fills { "fill.set" } else { "stroke.set" }, json!({"ids": ids, "index": index, "paint": paint}))
@@ -319,6 +329,10 @@ fn write(app: &mut FigApp, target: &PickerTarget, paint: &Paint, live: bool) {
             crate::plugins_ui::set_field(app, &plugin, &control, &hex);
         }
         app.ui.picker = Some(PickerTarget::PluginField { plugin, control, pending: live.then_some(hex) });
+        return;
+    }
+    // The rest of a drag an outside edit ended changes nothing (`show` lets go of it on release).
+    if app.ui.picker_cut {
         return;
     }
     // Multiple picker controls can write in one frame. Read the owner from the open picker so
@@ -438,7 +452,8 @@ fn close_picker(app: &mut FigApp) {
     clear_picker_ui(app);
 }
 
-/// Keep an open image-adjustment picker attached to the selected image layer.
+/// Keep an open image-adjustment picker attached to the selected image layer, and close it (or a
+/// prototype background's) when another document or page shows.
 /// Other picker targets retain their existing selection ownership.
 fn sync_picker_target(app: &mut FigApp) -> bool {
     let Some(target) = app.ui.picker.clone() else {
@@ -471,11 +486,18 @@ fn sync_picker_target(app: &mut FigApp) -> bool {
         && image_owner
         && owner_page != page
     {
-        close_picker(app);
+        // A colour drag still open was made on the page the picker was opened on: its undo step
+        // belongs there, not to the page shown now.
+        if app.session.ds().is_ok_and(|d| d.interaction.as_ref().is_some_and(|it| it.label == "Color")) {
+            let _ = app.session.commit_interaction_on(uid, owner_page);
+        }
+        clear_picker_ui(app);
         return false;
     }
-    let image_owner =
-        matches!(target, PickerTarget::Paint { .. }) && current_paint(app, &target).is_some_and(|paint| matches!(paint.kind, PaintKind::Image(_)));
+    // An image paint and a page's prototype background belong to the document and page they were
+    // opened on: another tab or page closes the picker rather than edit what that one shows.
+    let image_owner = matches!(target, PickerTarget::PrototypeBackground)
+        || matches!(target, PickerTarget::Paint { .. }) && current_paint(app, &target).is_some_and(|paint| matches!(paint.kind, PaintKind::Image(_)));
     app.ui.picker_context = Some((target.clone(), uid, page, image_owner));
 
     let (fills, index, ids) = match &target {
@@ -654,7 +676,7 @@ fn model_fields(ui: &mut Ui, c: Color) -> Option<(Color, bool)> {
             }
             _ => {
                 if let Some(h) = widgets::text_field(ui, Id::unique("cp_hex"), &c.to_hex(), 101.0, "") {
-                    out = Color::from_hex_or_name(&h).map(|h| h.with_alpha(if h.a < 1.0 { h.a } else { c.a }));
+                    out = widgets::typed_color(&h, c);
                 }
             }
         }
@@ -1383,6 +1405,10 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     // A video preview lasts while the picker draws its controls.
     super::video_fill::begin(app);
     show_picker(app, ctx);
+    // A drag an outside edit ended is over once let go (after this frame's release was ignored).
+    if !ctx.input(|i| i.pointer.any_down()) {
+        app.ui.picker_cut = false;
+    }
     super::video_fill::end_unseen(app, ctx);
 }
 
@@ -1510,6 +1536,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
             PickerTarget::Effect { .. }
                 | PickerTarget::Grid { .. }
                 | PickerTarget::PageBackground
+                | PickerTarget::PrototypeBackground
                 | PickerTarget::Variable { .. }
                 | PickerTarget::PluginField { .. }
                 | PickerTarget::Ink { .. }
@@ -1523,6 +1550,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
             PickerTarget::Effect { .. }
                 | PickerTarget::Grid { .. }
                 | PickerTarget::PageBackground
+                | PickerTarget::PrototypeBackground
                 | PickerTarget::Variable { .. }
                 | PickerTarget::PluginField { .. }
                 | PickerTarget::Ink { .. }
@@ -2420,6 +2448,25 @@ mod tests {
         write(&mut u.app, &target, &Paint::solid(c), false);
         finish(&mut u.app);
         assert_eq!(u.app.session.recent_colors.len(), 1, "{:?}", u.app.session.recent_colors);
+    }
+
+    #[test]
+    fn a_prototype_background_drag_is_one_undo_step_and_keeps_alpha() {
+        let mut u = Ui::new(Session::new());
+        let target = PickerTarget::PrototypeBackground;
+        u.app.ui.picker = Some(target.clone());
+        let before = current_paint(&u.app, &target).and_then(|p| p.solid_color()).unwrap();
+        let steps = u.app.session.ds().unwrap().history.undo.len();
+        for hex in ["#11223380", "#22334480", "#33445580"] {
+            write(&mut u.app, &target, &Paint::solid(Color::from_hex(hex).unwrap()), true);
+        }
+        finish(&mut u.app);
+        let page = u.app.session.page().unwrap();
+        let shown = crate::present::page_settings(u.app.session.doc().unwrap(), page).background;
+        assert_eq!(shown.to_css_hex(), "#33445580", "the presenter shows the picked colour with its alpha");
+        assert_eq!(u.app.session.ds().unwrap().history.undo.len(), steps + 1, "the drag is one undo step");
+        u.app.session.undo().unwrap();
+        assert_eq!(current_paint(&u.app, &target).and_then(|p| p.solid_color()), Some(before));
     }
 
     #[test]

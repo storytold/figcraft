@@ -53,6 +53,11 @@ impl Session {
         if live.hold > 0 || busy(ds) || live.synced.as_ref().is_some_and(|s| Arc::ptr_eq(s, &ds.doc)) {
             return None;
         }
+        if live.aside.is_some() {
+            self.live_sync_aside(uid);
+        }
+        let ds = self.docs.iter().find(|d| d.uid == uid)?;
+        let live = self.live.doc(uid)?;
         let (id, doc, synced) = (live.id, ds.doc.clone(), live.synced.clone());
         if self.live_read_only(uid).is_some() && !self.live_comment_edit(uid, &doc) {
             // Nothing goes out: what changed outside a command is put back.
@@ -81,6 +86,50 @@ impl Session {
                 None
             }
         }
+    }
+
+    /// Put `aside` in place of the gesture set aside on session document `uid` ([`Live::aside`]),
+    /// returning what was there. `None` when `uid` isn't one, and then nothing is put.
+    pub(crate) fn live_swap_aside(
+        &mut self,
+        uid: u64,
+        aside: Option<(String, NodeId, Arc<figcraft_doc::Document>)>,
+    ) -> Option<Option<(String, NodeId, Arc<figcraft_doc::Document>)>> {
+        self.live.doc_mut(uid).filter(|l| l.syncing()).map(|l| {
+            l.aside_stepped &= aside.is_none();
+            std::mem::replace(&mut l.aside, aside)
+        })
+    }
+
+    /// Sync the gesture set aside on document `uid` (if one waits) as a step of its own: the
+    /// document as the gesture left it, whatever came after it. While nothing can sync (a
+    /// preview, a group) it keeps waiting.
+    pub(crate) fn live_sync_aside(&mut self, uid: u64) {
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        let Some(live) = self.live.doc_mut(uid).filter(|l| l.hold == 0 && !busy(ds)) else { return };
+        let Some((label, page, gesture)) = live.aside.take() else { return };
+        let steps = |live: &Live| live.client.as_ref().map(|c| c.history_len().0);
+        let before = steps(live);
+        let now = std::mem::replace(&mut ds.doc, gesture);
+        self.live_edit(uid, Some(&label));
+        self.live_note_step_page(uid, page);
+        if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
+            ds.doc = now;
+        }
+        if let Some(live) = self.live.doc_mut(uid) {
+            live.aside_stepped = steps(live) > before;
+        }
+    }
+
+    /// Whether the gesture last set aside on document `uid` ([`Session::set_held_gesture_aside`])
+    /// went out as an undo step of its own in its live session.
+    pub fn live_aside_stepped(&self, uid: u64) -> bool {
+        self.live.doc(uid).is_some_and(|l| l.aside_stepped)
+    }
+
+    /// Whether a gesture set aside on document `uid` still waits to sync (a preview kept it).
+    pub fn live_aside_waiting(&self, uid: u64) -> bool {
+        self.live.doc(uid).is_some_and(|l| l.aside.is_some())
     }
 
     /// Sync the starting snapshot of session document `uid`'s open gesture as a change that is not
@@ -113,6 +162,10 @@ impl Session {
     /// newest one that belongs to the page shown, taken back on its own when your steps on other
     /// pages came after it (#3421). Returns whether there was a step to take back.
     pub(crate) fn live_travel_page(&mut self, back: bool, page_only: bool) -> bool {
+        // A gesture set aside is the step to take back first.
+        if let Some(uid) = self.tab() {
+            self.live_sync_aside(uid);
+        }
         if !page_only {
             return self.live_travel_at(back, None);
         }

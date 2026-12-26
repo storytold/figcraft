@@ -237,17 +237,18 @@ in the table. `crates/ui-egui/src/shortcut_keys_tests.rs` drives the keys a look
 
 ## Sidebar colour control audit (2026-11-09)
 
-The Page background, Fill (a selected character range's too), Stroke, Selection colors and Layout
-grid colour reuse `widgets::paint_field`.
+The Page background, Prototype device background, Fill (a selected character range's too), Stroke,
+Selection colors and Layout grid colour reuse `widgets::paint_field`.
 The layout grid's swatch opens the colour picker by click or Enter (`PickerTarget::Grid`); a picker
 drag recolours the grid in one undo step (`colorpicker_grid_tests`).
+The Prototype device background's swatch opens the colour picker (`PickerTarget::PrototypeBackground`), which writes
+`proto.settings {background}` with the colour's alpha; a drag is one undo step.
 The remaining custom controls are:
 
 | Control | Implementation | Remaining difference |
 |---|---|---|
 | Effects: drop/inner shadow, noise and shader colours | `panels/right/effects.rs`, `fx_color` | Separate swatch, HEX and rounded opacity; shadow colour also supports variable binding. |
 | Prototype overlay background | `panels/proto_panel.rs`, `action_fields` | Separate swatch, HEX and rounded opacity; the swatch opens the colour picker (`PickerTarget::OverlayBackground`) and opacity updates live. An uninterrupted drag undoes in one step. An undoable document edit during the drag gets its own undo step between the opacity changes before and after it. |
-| Prototype device background | `panels/proto_panel.rs`, `settings` | Swatch and HEX only; no opacity field or picker routing. |
 | Prototype Set variable colour value | `panels/proto_editor.rs`, `literal_field` | Swatch and HEX only; no opacity field or picker routing. |
 
 Device-colour presets and Developer Mode inspection swatches are display controls, so they

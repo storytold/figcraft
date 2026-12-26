@@ -6,6 +6,17 @@ use super::{
 /// Why undo and redo of a live session's file are refused inside a batch.
 const LIVE_HISTORY_IN_GROUP: &str = "in a live session, undo and redo reach collaborators at once: run them on their own, not in a batch";
 
+/// A gesture committed while a request from outside it runs ([`Session::set_held_gesture_aside`]).
+pub struct GestureAside {
+    uid: u64,
+    /// The gesture as it was held.
+    interaction: Interaction,
+    /// The file's undo history before the gesture's step.
+    history: crate::doc_state::History,
+    /// The document, page and history depths the commit left.
+    committed: (Arc<Document>, NodeId, usize, usize),
+}
+
 struct GroupDocCheckpoint {
     uid: u64,
     doc: Arc<Document>,
@@ -352,6 +363,12 @@ impl Session {
         self.commit_gesture(uid, None)
     }
 
+    /// Finish the gesture of document `uid` that was made on `page` as one undo step of that
+    /// page, even when the document has gone to another page since.
+    pub fn commit_interaction_on(&mut self, uid: u64, page: NodeId) -> Result<()> {
+        self.commit_gesture(uid, Some(page))
+    }
+
     /// Finish the gesture of document `uid` as one undo step made on page `made_on` (`None`: the
     /// page shown).
     fn commit_gesture(&mut self, uid: u64, made_on: Option<NodeId>) -> Result<()> {
@@ -365,6 +382,59 @@ impl Session {
             ds.doc = it.doc;
         }
         Ok(())
+    }
+
+    /// Before a request from outside a gesture held in document `uid` (automation, an agent):
+    /// commit the gesture, made on `page`, as one undo step, so what the request does (a batch,
+    /// an undo) stands apart from it. Hand the result to [`Session::resume_held_gesture`]
+    /// afterwards. In a live session the step syncs only before what the request changes does.
+    pub fn set_held_gesture_aside(&mut self, uid: u64, page: NodeId) -> Option<GestureAside> {
+        let ds = self.docs.iter().find(|d| d.uid == uid)?;
+        let (interaction, history) = (ds.interaction.clone()?, ds.history.clone());
+        if self.live_doc(uid) {
+            // [`Session::live_sync_aside`] sends it when an edit after it goes out.
+            let doc = ds.doc.clone();
+            self.live_swap_aside(uid, Some((interaction.label.clone(), page, doc)))?;
+            self.docs.iter_mut().find(|d| d.uid == uid)?.interaction = None;
+        } else {
+            self.commit_interaction_on(uid, page).ok()?;
+        }
+        let ds = self.docs.iter().find(|d| d.uid == uid)?;
+        let committed = (ds.doc.clone(), ds.page, ds.history.undo.len(), ds.history.redo.len());
+        Some(GestureAside { uid, interaction, history, committed })
+    }
+
+    /// After the request: when it left the document as it found it (a read, a failed batch), the
+    /// gesture is open again with nothing recorded, so the rest of the drag is still its one undo
+    /// step. Returns whether the gesture goes on; when not, it is a step of its own and the rest
+    /// of the drag should change nothing.
+    pub fn resume_held_gesture(&mut self, aside: GestureAside) -> bool {
+        // In a live session the gesture goes on only while it waits: nothing of it went out.
+        let waiting = self.live_swap_aside(aside.uid, None);
+        if waiting.as_ref().is_some_and(Option::is_none) {
+            return false;
+        }
+        let live = waiting.is_some();
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == aside.uid) else { return false };
+        let (doc, page, undo, redo) = &aside.committed;
+        let untouched = Arc::ptr_eq(&ds.doc, doc)
+            && ds.page == *page
+            && ds.interaction.is_none()
+            && ds.preview.is_none()
+            && (live || (ds.history.undo.len(), ds.history.redo.len()) == (*undo, *redo));
+        if untouched {
+            ds.interaction = Some(aside.interaction);
+            if !live {
+                ds.history = aside.history;
+            }
+            return true;
+        }
+        // Changed without syncing yet: the gesture goes out as its own step now.
+        if let Some(waiting) = waiting {
+            self.live_swap_aside(aside.uid, waiting);
+            self.live_sync_aside(aside.uid);
+        }
+        false
     }
 
     /// Abandon a gesture, restoring the document.
