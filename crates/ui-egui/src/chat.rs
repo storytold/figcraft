@@ -26,6 +26,8 @@ use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{self, PAD};
 use crate::{FigApp, a11y, icons};
 
+mod text_files;
+
 /// One line of the conversation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Entry {
@@ -224,6 +226,8 @@ pub enum Action {
     RemoveImage(usize),
     PasteImage,
     AttachRender,
+    ChooseTextFiles,
+    RemoveTextFile(usize),
     CopyText(String),
     /// Put the last request back in the composer.
     EditLast,
@@ -407,6 +411,7 @@ pub struct Chat {
     excluded: Vec<u64>,
     /// Images going with the next request.
     pub images: Vec<Attachment>,
+    text_files: Vec<text_files::TextFile>,
     /// A rename from content waiting for the model's names ([`crate::rename_layers`]).
     pub(crate) rename_job: Option<crate::rename_layers::Job>,
     /// A vector generated from a description, waiting for the model's drawing
@@ -654,6 +659,7 @@ impl Chat {
         self.catalog_sent = None;
         self.pages_sent = None;
         self.mentioned.clear();
+        self.text_files.clear();
         self.window = None;
         self.document = None;
         self.usage = Usage::default();
@@ -823,6 +829,7 @@ impl Chat {
         self.catalog_sent = None;
         self.pages_sent = None;
         self.mentioned.clear();
+        self.text_files.clear();
         self.usage = Usage::default();
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
@@ -914,6 +921,7 @@ impl Chat {
         self.catalog_sent = None;
         self.pages_sent = None;
         self.mentioned.clear();
+        self.text_files.clear();
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
         }
@@ -1748,6 +1756,7 @@ impl Chat {
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin { left: 10, right: 8, top: 8, bottom: 6 })
                 .show(ui, |ui| {
+                    text_files::chips(ui, &self.text_files, action);
                     // What goes with the request: the selected layers and attached images.
                     let layers: Vec<&(LayerRef, icons::Icon)> = self.selection.iter().filter(|(l, _)| !self.excluded.contains(&l.id)).collect();
                     let mentioned: Vec<&(LayerRef, icons::Icon)> =
@@ -1789,7 +1798,7 @@ impl Chat {
                     }
                     // Requests for what is selected, and for an attached screenshot: all of them
                     // edit, so Developer Mode offers none.
-                    if self.ready() && !self.running && self.draft.trim().is_empty() && !self.read_only {
+                    if self.text_files.is_empty() && self.ready() && !self.running && self.draft.trim().is_empty() && !self.read_only {
                         let asks: &[&str] = if self.images.is_empty() && !layers.is_empty() { selection_asks(self.sel_kind) } else { &[] };
                         if !self.images.is_empty() || !asks.is_empty() {
                             if !self.images.is_empty() {
@@ -1813,7 +1822,7 @@ impl Chat {
                         }
                     }
                     // A description typed: draw it as an editable icon instead of sending it.
-                    if !self.read_only && self.ready() && !self.running && self.images.is_empty() && !self.draft.trim().is_empty() {
+                    if !self.read_only && self.ready() && !self.running && self.images.is_empty() && self.text_files.is_empty() && !self.draft.trim().is_empty() {
                         let label = tr(VECTOR_ASK);
                         let resp = pill(ui, t, label, true);
                         a11y::named_button(&resp, label);
@@ -1828,6 +1837,7 @@ impl Chat {
                     if self.sel_kind == SelKind::Text
                         && !layers.is_empty()
                         && self.images.is_empty()
+                        && self.text_files.is_empty()
                         && !self.running
                         && self.draft.trim().is_empty()
                         && !self.read_only
@@ -1924,6 +1934,11 @@ impl Chat {
                                 *action = Some(Action::PasteImage);
                                 ui.close();
                             }
+                            if crate::right::menu_item(ui, tr("Choose text files…"), "") {
+                                *action = Some(Action::ChooseTextFiles);
+                                ui.close();
+                            }
+                            ui.small(tr("Or drop text files here (16 KiB each)."));
                             if has_selection && crate::right::menu_item(ui, tr("Attach the selection as an image"), "") {
                                 *action = Some(Action::AttachRender);
                                 ui.close();
@@ -3139,6 +3154,7 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
         _ => Vec::new(),
     };
     take_dropped_images(app, ctx, ui.max_rect());
+    text_files::dropped(app, ctx, ui.max_rect());
     // A control-channel frame never reads the person's clipboard.
     if app.chat.composer_focused
         && !app.control_synthetic
@@ -3162,7 +3178,11 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
 /// What the person did in the panel.
 fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
     match action {
-        Some(Action::Send) => send(app, ctx),
+        Some(Action::Send) => text_files::send(app, ctx),
+        Some(Action::ChooseTextFiles) => text_files::choose(app),
+        Some(Action::RemoveTextFile(i)) if i < app.chat.text_files.len() => {
+            app.chat.text_files.remove(i);
+        }
         Some(Action::SendText(text)) => {
             app.chat.draft = text;
             send(app, ctx);
@@ -3323,7 +3343,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             }
             app.chat.push_provider();
         }
-        Some(Action::Use(_) | Action::Remove(_) | Action::RemoveImage(_) | Action::Unqueue(_)) | None => {}
+        Some(Action::Use(_) | Action::Remove(_) | Action::RemoveImage(_) | Action::RemoveTextFile(_) | Action::Unqueue(_)) | None => {}
     }
 }
 

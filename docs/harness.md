@@ -190,6 +190,13 @@ offers a few example requests, or the connection choices when nothing is connect
   instead. A call that names a file behind the tab in front (`document`) is refused too, before the
   model is asked: the names would come back to the file in front. Without a model, `list: true` returns the same description and `names` applies names an
   MCP client chose, to the layers of `ids` (or the selection) only.
+- **Text attachments.** In the desktop Agent tab, use **+ → Choose text files…** or drop
+  files onto the panel. Attach up to four UTF-8 files of 16 KiB each (TXT, Markdown, HTML,
+  CSS, SVG source or JSON). Each button shows the byte count and file name. Activate it to
+  remove the file. Type a request and send it to include the names and text as reference
+  data in the message, including in the chat history. Local paths are left out. A queued
+  message carries the files chosen when it was queued. Switching conversations clears unsent
+  file attachments. PDF and video are unsupported here.
 - **Generate vector.** *Generate vector* (`vector.generate {prompt, size?, stroke?}`) draws a
   description, such as "a settings gear", as an icon of editable vector layers. Type the
   description in the Agent tab's composer and choose **Make an editable icon** above it (the
