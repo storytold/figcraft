@@ -3,7 +3,7 @@
 //! ([`TextData::system_text`](figcraft_doc::TextData::system_text)). Every rule was measured on
 //! what those public frameworks draw at sizes from 6 to 60 pixels, not read from any code:
 //!
-//! - the baseline is on a whole pixel;
+//! - the baseline is on a whole pixel, the first at or below its place;
 //! - a letter starts on a whole pixel or, at small sizes, on a fraction of one no coarser than 3%
 //!   of the size;
 //! - at whole sizes up to 18 pixels the small letters' and the capitals' heights are stretched to
@@ -37,7 +37,7 @@ impl Glyph {
             return None;
         }
         let steps = steps(px);
-        let at = Point::new((at.x * steps + HAIR).floor() / steps, (at.y + 0.5 + HAIR).floor());
+        let at = Point::new((at.x * steps + HAIR).floor() / steps, (at.y - HAIR).ceil());
         let mut p = (*self.face.outline_at(self.gid, &self.coords)).clone();
         p.apply_affine(Affine::scale(px / self.face.upem));
         if px < FITTED_UP_TO + 0.5

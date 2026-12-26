@@ -29,8 +29,8 @@ fn letters_start_on_a_step_and_stand_on_a_whole_pixel() {
             let xf = Affine::translate((dx, dy)) * Affine::scale(scale);
             let (drawn, designed) = boxes(&g, xf);
             let start = xf * figcraft_geom::Point::new(g.x, g.y);
-            // The step at or before the designed start, and the nearest whole pixel to the baseline.
-            let moved = ((start.x * steps + 1e-6).floor() / steps - start.x, (start.y + 0.5).floor() - start.y);
+            // The step at or before the designed start, and the whole pixel at or below the baseline.
+            let moved = ((start.x * steps + 1e-6).floor() / steps - start.x, (start.y - 1e-6).ceil() - start.y);
             assert!((drawn.x0 - designed.x0 - moved.0).abs() < 1e-6, "{size} at {dx}: {} from {}", drawn.x0, designed.x0);
             assert!((drawn.y1 - designed.y1 - moved.1).abs() < 1e-6, "{size} at {dy}: {} from {}", drawn.y1, designed.y1);
         }
