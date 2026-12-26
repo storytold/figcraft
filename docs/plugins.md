@@ -743,6 +743,9 @@ a note without resetting the other fields. Buttons next to each other share a ro
 is the primary one. FigCraft checks the whole spec (sizes, kinds, options, bounds) and drops values
 that don't fit their field.
 
+Long `list` options wrap within the field in both floating and docked panels. Click any line
+to choose the option. Tab reaches each option once.
+
 With API 10 an image that has a `name` is pressed like a button: a click on it (on its label when
 the picture can't be shown), or Enter or Space while it has the keyboard (Tab reaches it), calls
 the plugin back with `{"control": name, "value": null}` as the event, and `plugin.event` presses it

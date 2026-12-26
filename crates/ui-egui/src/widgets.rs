@@ -2086,8 +2086,34 @@ pub fn checkbox_tri(ui: &mut Ui, state: Option<bool>, label: &str) -> bool {
 
 /// A radio button with label; returns whether it was clicked.
 pub fn radio(ui: &mut Ui, on: bool, label: &str) -> bool {
+    let size = vec2(ui.available_width().min(240.0), FIELD_H);
+    let (rect, resp) = radio_button(ui, on, label, size);
+    let rtl = rtl(ui);
     let t = Tokens::get(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(240.0), FIELD_H), Sense::click());
+    let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+    ui.painter().text(pos2(flip_x(rtl, rect, rect.min.x + 22.0), rect.center().y), align, label, regular(11.0), t.text);
+    resp.clicked()
+}
+
+/// A list option whose whole label, including continuation lines, is one click and focus target.
+pub(crate) fn wrapped_radio(ui: &mut Ui, on: bool, label: &str, width: f32) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let rtl = rtl(ui);
+    let inset = 22.0;
+    let mut job = egui::text::LayoutJob::simple(label.to_owned(), regular(11.0), t.text, (width - inset).max(1.0));
+    if rtl {
+        job.halign = egui::Align::RIGHT;
+    }
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let (rect, resp) = radio_button(ui, on, label, vec2(width, FIELD_H.max(galley.size().y)));
+    let at = pos2(flip_x(rtl, rect, rect.min.x + inset), rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, t.text);
+    resp.clicked()
+}
+
+fn radio_button(ui: &mut Ui, on: bool, label: &str, size: egui::Vec2) -> (Rect, Response) {
+    let t = Tokens::get(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     a11y::radio(&resp, label, on);
     let rtl = rtl(ui);
     let c = pos2(flip_x(rtl, rect, rect.min.x + 7.0), rect.center().y);
@@ -2097,9 +2123,7 @@ pub fn radio(ui: &mut Ui, on: bool, label: &str) -> bool {
     } else {
         ui.painter().circle_stroke(c, 6.5, Stroke::new(1.0, if resp.hovered() { crate::theme::accent_over(&t, t.panel) } else { t.border_strong }));
     }
-    let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-    ui.painter().text(pos2(flip_x(rtl, rect, rect.min.x + 22.0), rect.center().y), align, label, regular(11.0), t.text);
-    resp.clicked()
+    (rect, resp)
 }
 
 /// A text button: `primary` is filled with the accent colour, otherwise outlined. A disabled

@@ -734,6 +734,47 @@ fn centre(u: &mut Ui, label: &str, role: egui::accesskit::Role) -> Pos2 {
     Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
 }
 
+#[test]
+fn long_list_labels_wrap_inside_one_selectable_row() {
+    use egui::accesskit::{Role, Toggled};
+
+    // Wide enough to wrap, but short enough for the event and form values to fit the callback toast.
+    let label = "WWW HOME / WWW NEWS / WWW COMMERCE";
+    for placement in ["floating", "sidebar"] {
+        let mut s = Session::new();
+        let panel = json!({"title":"Search", "placement":placement, "controls":[
+            {"type":"list", "name":"q", "options":["Local", label, "All"], "value":"Local"}
+        ]});
+        open_plugin(&mut s, "org.test.search", 2, &module_showing(&panel));
+        let mut u = Ui::new(s);
+        u.ctx.enable_accesskit();
+        let choices = |u: &mut Ui| {
+            let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+            tree.nodes
+                .into_iter()
+                .map(|(_, n)| n)
+                .filter(|n| n.role() == Role::RadioButton && n.label().is_some_and(|l| ["Local", label, "All"].contains(&l)))
+                .collect::<Vec<_>>()
+        };
+        u.frame(vec![]);
+        u.frame(vec![]);
+        let rows = choices(&mut u);
+        assert_eq!(rows.len(), 3);
+        let bounds = |name| rows.iter().find(|r| r.label() == Some(name)).unwrap().bounds().unwrap();
+        let option = bounds(label);
+        assert!(option.height() > bounds("Local").height(), "{placement}");
+        assert!(option.width() <= bounds("Local").width());
+        assert!(option.y1 <= bounds("All").y0);
+        let point = Pos2::new(((option.x0 + option.x1) / 2.0) as f32, (option.y1 - 2.0) as f32);
+        u.button(point, true);
+        u.button(point, false);
+        assert_eq!(last_event(&u), json!({"control":"q", "value":label}));
+        let rows = choices(&mut u);
+        let selected = rows.iter().filter(|n| n.toggled() == Some(Toggled::True)).filter_map(|n| n.label()).collect::<Vec<_>>();
+        assert_eq!(selected, [label]);
+    }
+}
+
 /// With API 10 a named picture is a button, named for screen readers by its label: a click calls
 /// the plugin back with its name as the event, as a panel button does; so does one that can't be
 /// shown (a click on its label). A picture without a name stays a picture and does nothing.
