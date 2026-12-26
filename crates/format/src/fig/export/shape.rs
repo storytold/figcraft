@@ -385,7 +385,8 @@ impl<'d> Exporter<'d> {
                     figcraft_doc::geom::ellipse(gw, gh, 0.0, std::f64::consts::TAU, 0.0)
                 } else {
                     let radii = n.corners.radii.map(|r| if r > 0.0 { (r + d).max(0.0) } else { 0.0 });
-                    figcraft_doc::geom::rounded_rect(gw, gh, radii, n.corners.smoothing)
+                    let rounded = if n.corners.smooth_by_side { figcraft_doc::geom::rounded_rect_by_side } else { figcraft_doc::geom::rounded_rect };
+                    rounded(gw, gh, radii, n.corners.smoothing)
                 };
                 p.apply_affine(Affine::translate((-d, -d)));
                 Some(p)

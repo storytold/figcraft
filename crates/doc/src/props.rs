@@ -1243,6 +1243,10 @@ pub struct Corners {
     pub smoothing: f64,
     #[serde(skip_serializing_if = "figcraft_geom::CornerStyle::is_round")]
     pub style: figcraft_geom::CornerStyle,
+    /// Each side of a round corner is smoothed as far as it has room by itself, as in the app the
+    /// layer came from (set by the `.sketch` import; [`figcraft_geom::rounded_rect_by_side`]).
+    #[serde(skip_serializing_if = "crate::node::is_default")]
+    pub smooth_by_side: bool,
 }
 
 impl Corners {

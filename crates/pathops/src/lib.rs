@@ -29,6 +29,7 @@ mod dot_dash_tests;
 pub mod dynamic;
 #[cfg(test)]
 mod dynamic_tests;
+mod grown;
 mod loose;
 #[cfg(test)]
 mod loose_tests;
@@ -671,9 +672,23 @@ pub fn rect_side_strokes(w: f64, h: f64, sides: [f64; 4], align: StrokeAlign) ->
 /// edge is the rounded rectangle (center and outside grow its box by half or all of each side's
 /// weight, and each non-zero radius with it); the inner edge is inset by each side's weight, with
 /// elliptical corners `max(0, R − weight)` across and down (square where either is 0). Corners
-/// that stay circular are smoothed like the shape's. An even-odd ring whose inner edge runs against
+/// that stay circular are smoothed like the shape's, and so is the whole outer edge. An even-odd ring whose inner edge runs against
 /// the outer one, so it is a ring under non-zero too.
 pub fn rounded_side_strokes(w: f64, h: f64, radii: [f64; 4], smoothing: f64, sides: [f64; 4], align: StrokeAlign) -> BezPath {
+    side_strokes_along(figcraft_geom::rounded_rect, w, h, radii, smoothing, sides, align)
+}
+
+/// [`rounded_side_strokes`] along corners drawn by `rounded`: [`figcraft_geom::rounded_rect`] or
+/// [`figcraft_geom::rounded_rect_by_side`].
+pub fn side_strokes_along(
+    rounded: fn(f64, f64, [f64; 4], f64) -> BezPath,
+    w: f64,
+    h: f64,
+    radii: [f64; 4],
+    smoothing: f64,
+    sides: [f64; 4],
+    align: StrokeAlign,
+) -> BezPath {
     let [t, r, b, l] = sides.map(non_negative);
     if t + r + b + l <= 0.0 {
         return BezPath::new();
@@ -688,10 +703,15 @@ pub fn rounded_side_strokes(w: f64, h: f64, radii: [f64; 4], smoothing: f64, sid
     // Each corner's radius with the weights across and down it, clockwise from the top-left.
     let corners = [(radii[0], l, t), (radii[1], r, t), (radii[2], r, b), (radii[3], l, b)];
     let outer = if align == StrokeAlign::Inside {
-        figcraft_geom::rounded_rect(w, h, radii, smoothing)
+        rounded(w, h, radii, smoothing)
     } else {
         let grown = corners.map(|(rr, x, y)| if rr > 0.0 { (rr + x * f, rr + y * f) } else { (0.0, 0.0) });
-        corner_rect(figcraft_geom::Rect::new(-l * f, -t * f, w + r * f, h + b * f), grown, smoothing)
+        if smoothing > 0.0 && grown.iter().any(|(rx, ry)| rx != ry) {
+            // As smooth as the box's own, or paint would show along sides that have no border.
+            grown::grown_by_side(&rounded(w, h, radii, smoothing), (w, h), radii, [t, r, b, l].map(|v| v * f))
+        } else {
+            corner_rect(figcraft_geom::Rect::new(-l * f, -t * f, w + r * f, h + b * f), grown, rounded, smoothing)
+        }
     };
     let k = 1.0 - f;
     let inner = figcraft_geom::Rect::new(l * k, t * k, w - r * k, h - b * k);
@@ -701,14 +721,14 @@ pub fn rounded_side_strokes(w: f64, h: f64, radii: [f64; 4], smoothing: f64, sid
     let (inset, fit) = fit_corners(inner, corners.map(|(rr, x, y)| ((rr - x * k).max(0.0), (rr - y * k).max(0.0))));
     // The hole's corners sit on the outer ones, inside them, unless they were shrunk to fit or
     // smoothed: then it may leave the outer edge.
-    ring(outer, &corner_rect(inner, inset, smoothing), fit < 1.0 || smoothing > 0.0)
+    ring(outer, &corner_rect(inner, inset, rounded, smoothing), fit < 1.0 || smoothing > 0.0)
 }
 
-/// Rectangle `r` with `(rx, ry)` corners, smoothed like `figcraft_geom::rounded_rect` where every
+/// Rectangle `r` with `(rx, ry)` corners, smoothed as `rounded` does where every
 /// corner is circular (smoothing is defined for those only).
-fn corner_rect(r: figcraft_geom::Rect, corners: [(f64, f64); 4], smoothing: f64) -> BezPath {
+fn corner_rect(r: figcraft_geom::Rect, corners: [(f64, f64); 4], rounded: fn(f64, f64, [f64; 4], f64) -> BezPath, smoothing: f64) -> BezPath {
     if smoothing > 0.0 && corners.iter().all(|(rx, ry)| rx == ry) {
-        return kurbo::Affine::translate((r.x0, r.y0)) * figcraft_geom::rounded_rect(r.width(), r.height(), corners.map(|c| c.0), smoothing);
+        return kurbo::Affine::translate((r.x0, r.y0)) * rounded(r.width(), r.height(), corners.map(|c| c.0), smoothing);
     }
     elliptical_rect(r, corners)
 }
