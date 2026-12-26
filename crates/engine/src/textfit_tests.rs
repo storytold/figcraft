@@ -349,3 +349,113 @@ fn measuring_text_changes_nothing() {
     assert!(r["lines"].as_u64() > Some(1) && r["width"].as_f64() < Some(wide), "{r}");
     assert!(s.doc().unwrap().node(page).unwrap().children.is_empty());
 }
+
+/// Auto layout holds a fixed-size text to its min and max sizes after the command, so that is the box
+/// to fit.
+#[test]
+fn the_box_is_the_one_auto_layout_leaves() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let r = ex(
+        &mut s,
+        "node.create",
+        json!({"type": "frame", "width": 400, "height": 400, "props": {"layout": "vertical"}, "children": [
+            {"type": "text", "text": "Sourdough", "width": 300, "height": 200, "fit": true, "props": {"maxWidth": 100}}
+        ]}),
+    );
+    let made = &r["children"][0];
+    let t = idv(made);
+    assert_eq!(s.doc().unwrap().node(t).unwrap().width, 100.0, "{r}");
+    let width = made["fit"]["width"].as_f64().unwrap();
+    assert!(made["fit"]["fits"] == true && width <= 100.5 && width > 90.0, "{r}");
+    let created = size(&s, t);
+
+    let r = ex(&mut s, "text.fit", json!({"ids": [t], "width": 300, "height": 200}));
+    assert_eq!((entry(&r)["fits"].as_bool(), size(&s, t)), (Some(true), created), "{r}");
+
+    // A max height holds an auto-height text too.
+    ex(&mut s, "node.set", json!({"id": t, "props": {"maxHeight": 20}}));
+    let r = ex(&mut s, "text.fit", json!({"ids": [t], "width": 100, "maxLines": 1, "minSize": 4}));
+    assert!(entry(&r)["fits"] == true && entry(&r)["height"].as_f64() <= Some(20.5) && size(&s, t) < created, "{r}");
+}
+
+#[test]
+fn a_line_limit_still_counts_once_a_height_is_set() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let r = ex(&mut s, "text.create", json!({"text": "A\nB", "width": 300, "height": 300, "fit": true, "props": {"maxLines": 1}}));
+    assert_eq!((r["fit"]["fits"].as_bool(), r["fit"]["lines"].as_u64()), (Some(false), Some(2)), "{r}");
+    assert!(r["warnings"].to_string().contains("maxLines is 1"), "{r}");
+    let t = headline(&mut s, "A\nB", 300.0);
+    ex(&mut s, "node.set", json!({"id": t, "props": {"maxLines": 1}}));
+    let r = ex(&mut s, "text.fit", json!({"ids": [t], "height": 300}));
+    assert_eq!(entry(&r)["fits"], false, "{r}");
+}
+
+/// Tall words that share a line at a larger size take less height than on two lines at a smaller one.
+#[test]
+fn mixed_line_heights_get_the_largest_size_that_fits() {
+    let mut s = Session::new();
+    let text = "aaaa aa aa";
+    let t = made(&mut s, text, json!({"fontSize": 10, "lineHeight": "100%"}));
+    ex(&mut s, "text.style", json!({"id": t, "start": 5, "end": 10, "lineHeight": "200%"}));
+    let wide =
+        |s: &mut Session, text: &str| ex(s, "text.measure", json!({"text": text, "props": {"fontSize": 100}}))["width"].as_f64().unwrap() / 100.0;
+    // Up to `narrow` px the lines are "aaaa aa" and "aa", both tall; above it "aaaa" and "aa aa", with
+    // one tall.
+    let narrow = 200.0 / wide(&mut s, "aaaa aa");
+    assert!(200.0 / wide(&mut s, "aa aa") > narrow * 1.2, "\"aa aa\" still has room there");
+    let (low, high) = ((narrow * 0.9).floor(), (narrow * 1.5).ceil());
+    let height = narrow * 3.3;
+    let r = ex(&mut s, "text.fit", json!({"ids": [t], "width": 200, "height": height, "minSize": low, "maxSize": high}));
+    assert_eq!(entry(&r)["fits"], true, "{r}");
+    let chosen = size(&s, t);
+    assert!(chosen > narrow && (height - chosen * 3.0).abs() < 1.5, "{chosen} over {narrow}: {r}");
+    let smaller = ex(&mut s, "text.fit", json!({"ids": [t], "minSize": low, "maxSize": low}));
+    assert_eq!(entry(&smaller)["fits"], false, "the smallest size fits less: {smaller}");
+}
+
+/// A `minSize` the call names holds for every text that shares a size.
+#[test]
+fn a_shared_size_keeps_the_smallest_size_asked_for() {
+    let mut s = Session::new();
+    let (large, small) = (headline(&mut s, "Rye", 300.0), headline(&mut s, "Rye", 300.0));
+    ex(&mut s, "node.set", json!({"id": large, "props": {"fontSize": 100}}));
+    ex(&mut s, "node.set", json!({"id": small, "props": {"fontSize": 20}}));
+    let e = s.execute("text.fit", &json!({"ids": [large, small], "same": true, "minSize": 30})).unwrap_err().to_string();
+    assert!(e.contains("20 px") && e.contains("30 px"), "{e}");
+    assert_eq!((size(&s, large), size(&s, small)), (100.0, 20.0));
+    ex(&mut s, "text.fit", json!({"ids": [large, small], "same": true}));
+    assert_eq!((size(&s, large), size(&s, small)), (20.0, 20.0));
+}
+
+/// No style stops at 1 px while the others go on shrinking.
+#[test]
+fn the_smallest_style_keeps_its_proportion() {
+    let mut s = Session::new();
+    let t = made(&mut s, "aB", json!({"fontSize": 80}));
+    ex(&mut s, "text.style", json!({"id": t, "start": 1, "end": 2, "fontSize": 5}));
+    let limits = json!({"ids": [t], "width": 10, "height": 10});
+    let r = ex(&mut s, "text.fit", limits);
+    assert_eq!((entry(&r)["fits"].as_bool(), size(&s, t)), (Some(false), 16.0), "{r}");
+    let NodeKind::Text(tx) = &s.doc().unwrap().node(t).unwrap().kind else { panic!() };
+    assert_eq!(tx.style_at(1).font_size, 1.0);
+    let e = s.execute("text.fit", &json!({"ids": [t], "width": 10, "height": 10, "maxSize": 8})).unwrap_err().to_string();
+    assert!(e.contains("maxSize") && e.contains("16"), "{e}");
+}
+
+/// A justified line reaches the right edge, and the width reported says so.
+#[test]
+fn justified_text_is_as_wide_as_it_is_drawn() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let text = "Fresh bread every morning from the oven";
+    let left = json!({"text": text, "props": {"fontSize": 30}, "width": 300});
+    let r = ex(&mut s, "text.measure", left);
+    assert!(r["lines"].as_u64() > Some(1) && r["width"].as_f64() < Some(299.0), "{r}");
+    let justified = json!({"fontSize": 30, "textAlignHorizontal": "justified"});
+    let r = ex(&mut s, "text.measure", json!({"text": text, "props": justified, "width": 300}));
+    assert!((r["width"].as_f64().unwrap() - 300.0).abs() < 0.5, "{r}");
+    let r = ex(&mut s, "text.create", json!({"text": text, "width": 300, "height": 500, "fit": {"maxSize": 30}, "props": justified}));
+    assert!((r["fit"]["width"].as_f64().unwrap() - 300.0).abs() < 0.5, "{r}");
+}

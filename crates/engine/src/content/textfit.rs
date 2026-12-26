@@ -8,7 +8,7 @@
 //!
 //! `text.measure`: the size a text would have, without a layer for it.
 
-use figcraft_doc::{Document, LetterSpacing, LineHeight, Node, NodeId, NodeKind, Sizing, TextAutoResize, TextData};
+use figcraft_doc::{Document, LetterSpacing, LineHeight, Node, NodeId, NodeKind, Sizing, TextAutoResize, TextData, TextStyle, WrapStyle};
 use serde_json::{Map, Value, json};
 
 use crate::cmd::CommandSpec;
@@ -52,6 +52,8 @@ struct Measured {
     orphan: bool,
     /// The first word a line breaks in the middle.
     broken: Option<String>,
+    /// The char each line ends before.
+    ends: Vec<usize>,
 }
 
 fn measure(t: &TextData, width: f64) -> Measured {
@@ -73,7 +75,18 @@ fn measure(t: &TextData, width: f64) -> Measured {
                     .count()
                     == 1
         });
-    Measured { lines: l.lines.len(), width: l.width, height: l.height, orphan, broken: figcraft_text::broken_word(&t, &l) }
+    let ends = l.lines.iter().map(|l| l.char_end).collect();
+    Measured { lines: l.lines.len(), width: l.width, height: l.height, orphan, broken: broken_word(&t, &l), ends }
+}
+
+/// The first word a line of `l`, the layout of `t`, breaks in the middle, without its soft hyphens.
+fn broken_word(t: &TextData, l: &figcraft_text::TextLayout) -> Option<String> {
+    if !l.lines.iter().any(|line| line.splits_word) {
+        return None;
+    }
+    let chars: Vec<char> = t.characters.chars().collect();
+    let word = l.split_words(&chars).into_iter().next()?;
+    Some(chars.get(word)?.iter().filter(|c| **c != '\u{AD}').collect())
 }
 
 /// What a text has to stay within.
@@ -179,6 +192,9 @@ struct Job {
     limits: Limits,
     min: f64,
     max: f64,
+    /// What no other text it shares a size with may take it below: the size the call names, or the
+    /// one that keeps its smallest style at 1 px.
+    floor: f64,
 }
 
 impl Job {
@@ -195,7 +211,8 @@ impl Job {
         // Lines past the layer's own limit wouldn't show.
         let own = (t.truncates() && t.max_lines > 0).then_some(t.max_lines as usize);
         let lines = o.lines.into_iter().chain(own).min();
-        let limits = Limits { width: n.width, height: if boxed { n.height } else { f64::INFINITY }, lines };
+        let (width, height) = committed_box(doc, n);
+        let limits = Limits { width, height: if boxed { height } else { most_height(doc, n) }, lines };
         let size = t.style.font_size.max(1.0);
         let (min, max) = o.range(size);
         // Room for the largest run to grow in proportion.
@@ -204,11 +221,21 @@ impl Job {
         if let Some(asked) = o.min.filter(|m| o.grow && *m > max) {
             return Err(bad(cmd, format!("`minSize` ({asked}) is too large for {id}: its largest style would pass {MAX_SIZE} px above {}", px(max))));
         }
-        let min = min.min(max);
+        // And for the smallest to shrink in proportion: no style goes below 1 px.
+        let smallest = t.runs.iter().map(|r| r.style.font_size).fold(size, f64::min).max(1.0);
+        let least = size / smallest;
+        if o.grow && least > max {
+            return Err(bad(
+                cmd,
+                format!("`maxSize` ({}) is too small for {id}: its smallest style would go below 1 px under {}", px(max), px(least)),
+            ));
+        }
+        let min = min.max(least).min(max);
+        let floor = o.min.unwrap_or(1.0).max(least);
         if o.grow && o.max.is_none() && limits.lines.is_none() && limits.height.is_infinite() {
             return Err(bad(cmd, format!("nothing limits the size of {id}: pass `height`, `maxLines` or `maxSize`")));
         }
-        Ok(Self { id, text: TextData::clone(t), limits, min, max })
+        Ok(Self { id, text: TextData::clone(t), limits, min, max, floor })
     }
 
     /// Nothing to read: fits at any size.
@@ -219,27 +246,128 @@ impl Job {
 
 /// The largest size every one of `jobs` fits at: the ceiling exactly, else a whole tenth, else the
 /// floor (which may not fit). Blank text keeps its size, the smallest of them when several do, as
-/// far as the floor and the ceiling allow.
-fn largest(jobs: &[Job]) -> f64 {
+/// far as the floor and the ceiling allow. An error when one text's ceiling is below what another
+/// may shrink to.
+fn largest(cmd: &str, jobs: &[Job]) -> Result<f64> {
     let max = jobs.iter().map(|j| j.max).fold(MAX_SIZE, f64::min);
-    let min = jobs.iter().map(|j| j.min).fold(MAX_SIZE, f64::min).min(max);
+    let floor = jobs.iter().map(|j| j.floor).fold(1.0, f64::max);
+    if floor > max && jobs.iter().any(|j| j.text.style.font_size > max) {
+        let held = jobs.iter().find(|j| j.max <= max).map_or(NodeId(0), |j| j.id);
+        return Err(bad(
+            cmd,
+            format!(
+                "no size suits all of these texts: {held} allows {} px at most and another needs {} px at least; pass a smaller `minSize`, a `maxSize`, or fit them apart",
+                px(max),
+                px(floor)
+            ),
+        ));
+    }
+    let min = jobs.iter().map(|j| j.min).fold(MAX_SIZE, f64::min).max(floor).min(max);
     if jobs.iter().all(Job::blank) {
-        return jobs.iter().map(|j| j.text.style.font_size).fold(MAX_SIZE, f64::min).max(min).min(max);
+        return Ok(jobs.iter().map(|j| j.text.style.font_size).fold(MAX_SIZE, f64::min).max(min).min(max));
     }
-    let fits = |size: f64| jobs.iter().all(|j| j.blank() || j.limits.fits(&resized(&j.text, size)));
+    let jobs: Vec<&Job> = jobs.iter().filter(|j| !j.blank()).collect();
+    let fits = |size: f64| jobs.iter().all(|j| j.limits.fits(&resized(&j.text, size)));
     if fits(max) {
-        return max;
+        return Ok(max);
     }
-    if !fits(min) {
-        return min;
+    // In tenths: `hi` doesn't fit, `lo` stands for the floor.
+    let (lo, hi) = ((min * 10.0).floor() as u32, (max * 10.0).ceil() as u32);
+    let at = |tenths: u32| (f64::from(tenths) / 10.0).max(min);
+    if jobs.iter().any(|j| uneven_lines(&j.text)) {
+        return Ok(largest_uneven(&jobs, lo, hi, &at).map_or(min, at));
     }
-    // In tenths: `lo` fits (or stands for the floor, which does), `hi` doesn't.
-    let (mut lo, mut hi) = ((min * 10.0).floor() as u32, (max * 10.0).ceil() as u32);
+    Ok(if fits(min) { at(last_true(lo, hi, |t| fits(at(t)))) } else { min })
+}
+
+/// The last of `lo..hi` for which `holds`, which is true at `lo` and, once false, stays false.
+fn last_true(mut lo: u32, mut hi: u32, holds: impl Fn(u32) -> bool) -> u32 {
     while hi - lo > 1 {
         let mid = lo.midpoint(hi);
-        if fits(f64::from(mid) / 10.0) { lo = mid } else { hi = mid }
+        if holds(mid) { lo = mid } else { hi = mid }
     }
-    (f64::from(lo) / 10.0).max(min)
+    lo
+}
+
+/// Whether the lines of `t` can differ in height by the styles on them.
+fn uneven_lines(t: &TextData) -> bool {
+    let sets = |s: &TextStyle| (s.font_size, s.line_height, s.font_family.clone(), s.font_style.clone());
+    let own = sets(&t.style);
+    t.runs.iter().any(|r| sets(&r.style) != own)
+}
+
+/// [`largest`] for texts with lines of different heights, in tenths (`lo..hi`), or `None` when no
+/// size fits. A larger size can fit where a smaller one doesn't: a tall word that moves up to
+/// another tall word's line saves a line's height, though every glyph grew. While the lines break at
+/// the same places the height only grows with the size, so each such stretch of sizes is searched on
+/// its own, from the largest down.
+fn largest_uneven(jobs: &[&Job], lo: u32, hi: u32, size: &dyn Fn(u32) -> f64) -> Option<u32> {
+    // The least height of a line of each text, as a share of its size.
+    let thinnest: Vec<f64> = jobs.iter().map(|j| thinnest_line(&j.text)).collect();
+    // What only gets worse with the size, whatever the lines hold.
+    let possible = |t: u32| {
+        jobs.iter().zip(&thinnest).all(|(j, thin)| {
+            let m = measure(&resized(&j.text, size(t)), j.limits.width);
+            let least = m.lines.saturating_sub(1) as f64 * thin * size(t);
+            let flat = Measured { height: least, ..m };
+            j.limits.exceeded(&flat).is_none()
+        })
+    };
+    // Where every line ends, and whether all of it fits.
+    let look = |t: u32| {
+        let (mut ends, mut fits) = (Vec::new(), true);
+        for j in jobs {
+            let m = measure(&resized(&j.text, size(t)), j.limits.width);
+            fits &= j.limits.exceeded(&m).is_none();
+            ends.push(m.ends);
+        }
+        (ends, fits)
+    };
+    if !possible(lo) {
+        return None;
+    }
+    // Balanced and pretty lines can break anywhere from one size to the next.
+    let steady = jobs.iter().all(|j| j.text.wrap_style == WrapStyle::Auto);
+    let mut top = last_true(lo, hi, possible);
+    loop {
+        let (ends, fits) = look(top);
+        if fits {
+            return Some(top);
+        }
+        if steady {
+            // The smallest size with these line breaks: twice as far down each time, then between.
+            let same = |t: u32| look(t).0 == ends;
+            let (mut low, mut step) = (top, 1);
+            while low > lo {
+                let next = low.saturating_sub(step).max(lo);
+                if !same(next) {
+                    let up = last_true(0, low - next, |d| same(low - d));
+                    low -= up;
+                    break;
+                }
+                (low, step) = (next, step * 2);
+            }
+            if low < top && look(low).1 {
+                return Some(last_true(low, top, |t| look(t).1));
+            }
+            top = low;
+        }
+        if top <= lo {
+            return None;
+        }
+        top -= 1;
+    }
+}
+
+/// The height of the lowest line any style of `t` makes, as a share of the text's own size, less a
+/// little for sizes that round.
+fn thinnest_line(t: &TextData) -> f64 {
+    let line = |style: &TextStyle| {
+        let one = TextData { characters: "x".into(), style: style.clone(), ..Default::default() };
+        figcraft_text::layout(&one, None, None).lines.first().map_or(0.0, |l| l.height)
+    };
+    let least = t.runs.iter().map(|r| line(&r.style)).fold(line(&t.style), f64::min);
+    0.9 * least / t.style.font_size.max(1.0)
 }
 
 /// Up to 8% smaller than `size` (not below the floor) may pull a word down to an orphaned last
@@ -271,8 +399,8 @@ fn keep_together(t: &mut TextData, limits: &Limits) {
 
 /// Size `jobs` together (they all get one size). For each, the entry reported and a warning when it
 /// doesn't fit.
-fn fit_together(doc: &mut Document, jobs: Vec<Job>, orphans: bool) -> Result<Vec<(Value, Option<String>)>> {
-    let mut size = largest(&jobs);
+fn fit_together(cmd: &str, doc: &mut Document, jobs: Vec<Job>, orphans: bool) -> Result<Vec<(Value, Option<String>)>> {
+    let mut size = largest(cmd, &jobs)?;
     let mut orphaned = orphans;
     if orphans && let [job] = &jobs[..] {
         (size, orphaned) = avoid_orphan(job, size);
@@ -294,7 +422,7 @@ fn fit_together(doc: &mut Document, jobs: Vec<Job>, orphans: bool) -> Result<Vec
         let warning =
             why.as_ref().map(|why| format!("text \"{}\" ({id}) does not fit at {} px, the smallest size allowed: {why}", n.name.trim(), px(size)));
         out.push((
-            json!({"id": id.0, "fontSize": px(t.style.font_size), "lines": m.lines, "width": hundredth(drawn.width), "height": hundredth(drawn.height), "fits": why.is_none(), "orphan": orphans && m.orphan}),
+            json!({"id": id.0, "fontSize": px(t.style.font_size), "lines": m.lines, "width": hundredth(drawn.drawn_width()), "height": hundredth(drawn.height), "fits": why.is_none(), "orphan": orphans && m.orphan}),
             warning,
         ));
         n.kind = NodeKind::Text(t.into());
@@ -314,7 +442,8 @@ fn set_box(cmd: &str, doc: &mut Document, id: NodeId, width: Option<f64>, height
     }
     let mode = match (height, t.auto_resize) {
         (None, _) => "height",
-        (Some(_), TextAutoResize::Truncate) => "truncate",
+        // Its line limit still counts once the box is fixed ([`TextData::fix_size`]).
+        (Some(_), _) if t.truncates() => "truncate",
         (Some(_), _) => "none",
     };
     // The width it has, when only the height changes: with locked proportions a lone height would
@@ -362,7 +491,7 @@ fn fit(s: &mut Session, p: &Value) -> Result<Value> {
     let groups = if boolean(p, "same") == Some(true) { vec![jobs] } else { jobs.into_iter().map(|j| vec![j]).collect() };
     let (mut fitted, mut warnings) = (Vec::new(), Vec::new());
     for group in groups {
-        for (entry, warning) in fit_together(doc, group, options.orphans)? {
+        for (entry, warning) in fit_together(CMD, doc, group, options.orphans)? {
             fitted.push(entry);
             warnings.extend(warning);
         }
@@ -420,7 +549,7 @@ pub(crate) fn fit_new(cmd: &str, doc: &mut Document, id: NodeId, options: &Value
     resolve_variables(doc, id);
     let bound = crate::cmd::styles::bound_before(doc, &[id]);
     let job = Job::new(cmd, doc, id, &options)?;
-    let (mut entry, warning) = fit_together(doc, vec![job], options.orphans)?.pop().unwrap_or_default();
+    let (mut entry, warning) = fit_together(cmd, doc, vec![job], options.orphans)?.pop().unwrap_or_default();
     crate::cmd::styles::detach_edited(doc, &bound);
     if let Some(o) = entry.as_object_mut() {
         o.remove("id");
@@ -434,6 +563,28 @@ fn resolve_variables(doc: &mut Document, id: NodeId) {
     let only = std::collections::BTreeSet::from([id]);
     crate::cmd::styles::apply_bindings_to(doc, Some(&only));
     crate::style_vars::refresh(doc, None, Some(&only));
+}
+
+/// Whether an auto layout parent places `n`, and so holds it to its min and max sizes.
+fn placed_by_parent(doc: &Document, n: &Node) -> bool {
+    n.visible && !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some())
+}
+
+/// The box `n` has once its auto layout parent has held it to its min and max sizes, which happens
+/// after the command.
+fn committed_box(doc: &Document, n: &Node) -> (f64, f64) {
+    if !placed_by_parent(doc, n) {
+        return (n.width, n.height);
+    }
+    let c = &n.child_layout;
+    (figcraft_layout::clamp_size(n.width, c.min_w, c.max_w), figcraft_layout::clamp_size(n.height, c.min_h, c.max_h))
+}
+
+/// The most height auto layout leaves an auto-height text: its max height, else no limit.
+fn most_height(doc: &Document, n: &Node) -> f64 {
+    let c = &n.child_layout;
+    let most = c.max_h.filter(|h| h.is_finite() && placed_by_parent(doc, n));
+    most.map_or(f64::INFINITY, |h| h.max(c.min_h.unwrap_or(0.0)))
 }
 
 /// Whether an auto layout parent sets the width or height of `n`.
@@ -466,10 +617,10 @@ fn measure_text(s: &mut Session, p: &Value) -> Result<Value> {
     t.path = None;
     t.auto_resize = if width.is_some() { TextAutoResize::Height } else { TextAutoResize::WidthAndHeight };
     let l = figcraft_text::layout(&t, width, None);
-    if let (Some(w), Some(word)) = (width, figcraft_text::broken_word(&t, &l)) {
+    if let (Some(w), Some(word)) = (width, broken_word(&t, &l)) {
         warnings.push(format!("\"{word}\" is wider than {} px, so it breaks in the middle", px(w)));
     }
-    let mut out = json!({"width": hundredth(l.width), "height": hundredth(l.height), "lines": l.lines.len()});
+    let mut out = json!({"width": hundredth(l.drawn_width()), "height": hundredth(l.height), "lines": l.lines.len()});
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
     }

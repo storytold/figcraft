@@ -941,7 +941,7 @@ fn assert_refuses_a_scope_whose_measured_checks_were_capped() {
     // A file that disabled the capped rule would not have measured it either way: the run is
     // whole under its own settings, not incomplete. (The boxes are stacked, so the placement
     // rules are turned off too: they would find the overlaps and hit their own caps.)
-    ex(&mut s, "design.configure", json!({"disabled": ["layout.text-overflow", "layout.text-overlap", "layout.text-outside"]}));
+    ex(&mut s, "design.configure", json!({"disabled": ["layout.text-overflow", "layout.text-overlap", "layout.text-outside", "layout.broken-word"]}));
     let audit = ex(&mut s, "design.audit", json!({"scope": "page"}));
     assert!(audit["textUnmeasured"].is_null(), "{audit}");
     assert!(audit["unchecked"].as_array().is_some_and(Vec::is_empty), "{audit}");
@@ -1936,4 +1936,30 @@ fn text_copies_of_a_repeated_group_are_placed_where_drawn() {
     ex(&mut s, "node.set", json!({"id": other, "props": {"x": 10, "y": 70}}));
     let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": &only}));
     assert!(rules(&r).is_empty(), "{r}");
+}
+
+/// A word broken in the middle is named (#3973); soft hyphens, spaces, hyphens and CJK text, which
+/// allow the break, give no finding.
+#[test]
+fn reports_words_broken_in_the_middle() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let text = |s: &mut Session, y: f64, words: &str| {
+        let props = json!({"fontSize": 24, "textAutoResize": "height"});
+        id(&ex(s, "node.create", json!({"type": "text", "x": 0, "y": y, "width": 120, "text": words, "props": props})))
+    };
+    let broken = text(&mut s, 0.0, "Die Donaudampfschifffahrt");
+    for (i, words) in
+        ["Die Donau\u{AD}dampf\u{AD}schiff\u{AD}fahrt", "Nord-Ostsee-Kanal am Meer", "中文文本可以在任何字符之间换行"].iter().enumerate()
+    {
+        text(&mut s, 300.0 * (i + 1) as f64, words);
+    }
+    let r = ex(&mut s, "design.audit", json!({"scope": "page"}));
+    assert_eq!(rule_nodes(&r, "layout.broken-word"), vec![broken.0], "{r}");
+    let f = finding(&r, "layout.broken-word");
+    assert_eq!(f["details"]["words"], json!(["Donaudampfschifffahrt"]), "{r}");
+    // The rule runs when it is the only one asked for, and a locked layer still draws.
+    ex(&mut s, "node.set", json!({"id": broken, "props": {"locked": true}}));
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": ["layout.broken-word"]}));
+    assert_eq!(rule_nodes(&r, "layout.broken-word"), vec![broken.0], "{r}");
 }

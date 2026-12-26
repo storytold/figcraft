@@ -1149,13 +1149,14 @@ letter spacing set in pixels.
 - **Shrink only:** without `width`, `height` and `maxSize` text never grows: it goes down to `minSize` (default 60%
   of the current size, with `same` of the smallest), and text that already fits keeps its exact size.
 - **One size for several texts:** `same: true` gives all `ids` the largest size at which each of them fits, so card
-  headlines match.
+  headlines match. A `minSize` you give holds for all of them, so a call that would need a smaller size is refused.
 - **Orphans:** with `orphans: true` (the default when only shrinking) a one-word last line is avoided by shrinking up
   to 8% more, else by keeping the last two words together with a no-break space. A one-word paragraph after a hard
   line break is not an orphan.
 
 Returns `{fitted: [{id, fontSize, lines, width, height, fits, orphan}], warnings?}`; `width` and `height` are the drawn
-text's. A layer's own line limit counts like `maxLines`. A text that doesn't fit even at `minSize` gets `minSize`, `fits: false` and a warning with its name and the
+text's, justified lines at their full width. A layer's own line limit counts like `maxLines`, and in an auto layout parent the
+layer's min and max sizes count. No style of a text goes below 1 px, so that they keep their proportions. A text that doesn't fit even at `minSize` gets `minSize`, `fits: false` and a warning with its name and the
 reason. Text on a path is refused.
 
 `node.create` and `text.create` take the same as `fit` (`true` or `{minSize?, maxSize?, maxLines?, orphans?}`), also
