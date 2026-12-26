@@ -387,6 +387,15 @@ pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
     }
 }
 
+/// Whether `node` has several fills, one of them with a blend mode of its own, and no effect: behind
+/// glass or a blur the fills blend with what those show.
+fn blended_fills(node: &JsonMap<String, Value>) -> bool {
+    let fills = node.get("fills").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let bare = node.get("effects").and_then(Value::as_array).is_none_or(Vec::is_empty);
+    let mut fills = fills.iter().filter(|f| f.get("visible").and_then(Value::as_bool) != Some(false));
+    bare && fills.clone().count() > 1 && fills.any(|f| f.get("blendMode").and_then(Value::as_str).is_some_and(|b| b != "NORMAL"))
+}
+
 /// Layer `l`'s style into `node`, and its links to the styles made from its shared style.
 pub(crate) fn styles(cx: &mut Cx, l: &Value, w: f64, h: f64, node: &mut JsonMap<String, Value>) {
     // An artboard shows its background colour only; Sketch doesn't draw a style it carries.
@@ -395,6 +404,16 @@ pub(crate) fn styles(cx: &mut Cx, l: &Value, w: f64, h: f64, node: &mut JsonMap<
     }
     if let Some(st) = l.get("style") {
         super::style::apply(cx, st, w, h, node);
+        // A text whose fills blend with each other is painted through its letters' outlines, not by the
+        // system's text drawing, in a group of its own. One in a combined shape is that shape's path.
+        if str_field(l, "_class") == Some("text") && blended_fills(node) {
+            super::path::outlined(node, "LETTERS");
+            node.insert("blendMode".into(), json!("NORMAL"));
+        }
+    }
+    // So is one that is turned, if only all the way round.
+    if str_field(l, "_class") == Some("text") && l.get("rotation").and_then(Value::as_f64).is_some_and(|r| r != 0.0) {
+        super::path::outlined(node, "LETTERS");
     }
     cx.shared.link(&cx.style_defs, l, node);
     // Borders split over copies aren't the shared style's border colours on the layer itself.
@@ -876,6 +895,8 @@ pub(crate) fn extras(cx: &mut Cx, l: &Value, h: f64, node: &mut JsonMap<String, 
 /// A clipping mask's flag and kind (outline or alpha).
 pub(crate) fn mask(l: &Value, node: &mut JsonMap<String, Value>) {
     if bool_field(l, "hasClippingMask") == Some(true) {
+        // A text that clips does it with its outlines.
+        super::path::outlined(node, "LETTERS");
         node.insert("isMask".into(), json!(true));
         node.insert("maskType".into(), json!(if l.get("clippingMaskMode").and_then(Value::as_i64) == Some(1) { "ALPHA" } else { "VECTOR" }));
     }

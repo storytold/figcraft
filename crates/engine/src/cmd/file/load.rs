@@ -272,12 +272,26 @@ fn reflow_overridden_text(doc: &mut Document) {
         }
         layout_instance(doc, id, &m);
     }
+    // The texts a layout took for as large as their letters, and where those are in their boxes.
+    let mut shapes = Vec::new();
     for id in changed {
         let fills = filling.contains(&id);
         if fills {
             grows(doc, id, figcraft_doc::TextAutoResize::WidthAndHeight);
         }
-        if let Some((w, h)) = doc.node(id).and_then(figcraft_text::auto_size) {
+        // The instance the text is in keeps the size its file saved for it; one inside another has none.
+        let instances = doc.ancestors(id).iter().filter(|i| doc.node(**i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. }))).count();
+        if instances > 1
+            && let Some((n, b)) = doc.node(id).and_then(|n| Some((n, letters_box(n)?)))
+        {
+            shapes.push((id, b, figcraft_text::auto_size(n).unwrap_or((n.width, n.height))));
+            if let Some(n) = doc.node_mut(id)
+                && let NodeKind::Text(t) = &mut n.kind
+            {
+                t.auto_resize = figcraft_doc::TextAutoResize::None;
+                (n.width, n.height) = (b.width(), b.height());
+            }
+        } else if let Some((w, h)) = doc.node(id).and_then(figcraft_text::auto_size) {
             let shift = doc.node(id).map_or(0.0, |n| aligned_edge_shift(n, w));
             figcraft_layout::set_size(doc, id, w, h);
             if shift.is_finite()
@@ -294,6 +308,30 @@ fn reflow_overridden_text(doc: &mut Document) {
     }
     for id in filling {
         grows(doc, id, figcraft_doc::TextAutoResize::WidthAndHeight);
+    }
+    for (id, b, (w, h)) in shapes {
+        if let Some(n) = doc.node_mut(id)
+            && let NodeKind::Text(t) = &mut n.kind
+        {
+            t.auto_resize = figcraft_doc::TextAutoResize::WidthAndHeight;
+            (n.width, n.height) = (w, h);
+            n.transform *= figcraft_doc::geom::Affine::translate((-b.x0, -b.y0));
+        }
+    }
+}
+
+/// The box of the letters of `n` in its own, when it is an auto-width text that is all of a combined
+/// shape: Sketch fits that shape to its path when the text in it changes.
+fn letters_box(n: &figcraft_doc::Node) -> Option<figcraft_doc::geom::Rect> {
+    use figcraft_doc::geom::Shape;
+    match &n.kind {
+        NodeKind::Text(t) if t.outlined == figcraft_doc::TextOutlined::Shape && t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight => {
+            let mut n = n.clone();
+            (n.width, n.height) = figcraft_text::auto_size(&n)?;
+            let (l, dy) = figcraft_text::layout_node(&n)?;
+            Some(l.to_path().bounding_box() + figcraft_doc::geom::Vec2::new(0.0, dy)).filter(|b| b.is_finite() && b.width() > 0.0 && b.height() > 0.0)
+        }
+        _ => None,
     }
 }
 

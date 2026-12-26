@@ -1221,3 +1221,41 @@ fn sketch_stacks_close_up_over_an_item_hidden_further_in() {
     assert!((inner.x1 - inner.x0 - 20.0).abs() < 1e-6, "{inner:?}");
     assert!((last.x0 - 24.0).abs() < 1e-6, "{last:?}");
 }
+
+/// A combined shape that is one text, in a row two instances deep: when an override changes the text,
+/// the row has room for what its letters cover, not for the text's line.
+#[test]
+fn sketch_shapes_of_one_text_are_as_large_as_their_letters() {
+    let run =
+        json!({"location": 0, "length": 1, "attributes": {"MSAttributedStringFontAttribute": {"attributes": {"name": "Helvetica", "size": 24}}}});
+    let text = shape("text", "Text", [0.0, 0.0, 16.0, 28.0], json!({"attributedString": {"string": "H", "attributes": [run]}}));
+    let mut icon = shape("shapeGroup", "Icon", [0.0, 0.0, 16.0, 28.0], json!({"layers": [text]}));
+    icon["style"] = json!({"fills": [{"isEnabled": true, "fillType": 0, "color": {"red": 0, "green": 0, "blue": 0, "alpha": 1}}]});
+    let last = shape("rectangle", "Last", [20.0, 0.0, 10.0, 20.0], json!({"points": []}));
+    let chip = row("symbolMaster", "Chip", [0.0, 50.0, 30.0, 28.0], json!({"symbolID": "C", "layers": [last, icon]}));
+    let mut inner = shape("symbolInstance", "Inner", [0.0, 0.0, 30.0, 28.0], json!({"symbolID": "C", "overrideValues": []}));
+    (inner["horizontalSizing"], inner["verticalSizing"]) = (json!(1), json!(1));
+    let bar = row("symbolMaster", "Bar", [0.0, 100.0, 30.0, 28.0], json!({"symbolID": "B", "layers": [inner]}));
+    let say = json!([{"_class": "overrideValue", "overrideName": "Inner/Text_stringValue", "value": "HHH"}]);
+    let mut long = shape("symbolInstance", "Long", [0.0, 200.0, 60.0, 28.0], json!({"symbolID": "B", "overrideValues": say}));
+    (long["horizontalSizing"], long["verticalSizing"]) = (json!(1), json!(1));
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("2026.3.1", &[("A", "Page")], &[chip, bar, long]));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    let long = doc.nodes().find(|n| n.name == "Long").unwrap().id;
+    let inside = |name: &str| doc.subtree(long).into_iter().find(|id| doc.node(*id).is_some_and(|n| n.name == name)).unwrap();
+    let icon = doc.node(inside("Icon")).unwrap();
+    let NodeKind::Text(t) = &icon.kind else { panic!("not a text") };
+    assert_eq!(t.characters, "HHH");
+    let (layout, dy) = figcraft_text::layout_node(icon).unwrap();
+    let mut letters = layout.to_path();
+    letters.apply_affine(doc.world_transform(icon.id) * figcraft_doc::geom::Affine::translate((0.0, dy)));
+    let letters = figcraft_doc::geom::Shape::bounding_box(&letters);
+    if letters.width() == 0.0 {
+        return; // No font.
+    }
+    let gap = doc.world_bounds(inside("Last")).unwrap().x0 - letters.x1;
+    assert!((gap - 4.0).abs() < 1e-6, "{gap}");
+    assert!(letters.x0.abs() < 1e-6, "{letters:?}");
+}

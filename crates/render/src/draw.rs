@@ -1552,7 +1552,7 @@ fn fill_outline(ctx: &Ctx, pix: &mut Pixmap, n: &Node, paints: &[Paint], path: &
 /// Whether text `n` has its letters on the pixels the system's text drawing puts them on: not where
 /// they follow a path or have a stroke, which follows the outline as designed.
 fn has_letters_on_pixels(n: &Node, t: &figcraft_doc::TextData) -> bool {
-    t.system_text && t.path.is_none() && !n.has_visible_stroke()
+    t.system_text && t.outlined == figcraft_doc::TextOutlined::No && t.path.is_none() && !n.has_visible_stroke()
 }
 
 /// The outline of text `n` as its fills draw it at `xf`, where that isn't as designed

@@ -156,6 +156,7 @@ fn text_style_differs(x: &TextData, y: &TextData) -> bool {
         || x.word_break != y.word_break
         || x.wrap_style != y.wrap_style
         || x.system_text != y.system_text
+        || x.outlined != y.outlined
 }
 
 /// Whether a geometry change of `id` comes from layout rather than the user: an ancestor was

@@ -169,3 +169,19 @@ fn text_drawn_for_a_vector_export_has_its_letters_as_designed() {
     };
     assert!(off(Alone::Plain) <= 2 && off(Alone::WithEffects) > 20, "{} {}", off(Alone::Plain), off(Alone::WithEffects));
 }
+
+/// Letters drawn as shapes stay as designed: both their ends fall between pixels.
+#[test]
+fn letters_drawn_as_shapes_keep_their_place() {
+    let soft = |outlined: figcraft_doc::TextOutlined| {
+        let pix = letter(40.0, 20.1, |_, t| (t.system_text, t.outlined) = (true, outlined));
+        pix.data().to_vec()
+    };
+    use figcraft_doc::TextOutlined::{Letters, No, Shape};
+    let (on_pixels, letters) = (soft(No), soft(Letters));
+    if on_pixels.iter().all(|v| *v == on_pixels[0]) {
+        return; // No font.
+    }
+    assert_eq!(letters, soft(Shape));
+    assert_ne!(letters, on_pixels);
+}

@@ -281,3 +281,37 @@ fn runs_that_overlap_a_great_deal_stop_being_applied() {
     let (_, warnings) = open(vec![text("Long", 0.0, 0.0, 200.0, 20.0, &"a".repeat(n), &runs)]);
     assert!(warnings.iter().any(|w| w.contains("overlap a great deal")), "{warnings:?}");
 }
+
+/// Sketch draws a text's letters as shapes, not with the system's text drawing, where the text is an
+/// operand of a combined shape or all of one, masks, is turned, or has fills that blend with each other.
+#[test]
+fn texts_drawn_as_shapes_are_marked() {
+    use figcraft_doc::TextOutlined::{Letters, No, Shape};
+    let label = |name: &str| text(name, 0.0, 0.0, 40.0, 20.0, "Hg", &[(0, 2, "Helvetica", 14.0, BLACK)]);
+    let group = |name: &str, layers: Vec<Value>| {
+        let mut g = group(name, 0.0, 0.0, 40.0, 20.0, layers);
+        g["_class"] = json!("shapeGroup");
+        g["style"] = json!({"_class": "style", "fills": [solid_fill(0.0, 0.0, 0.0, 1.0)]});
+        g
+    };
+    let mut cut = label("Operand");
+    cut["booleanOperation"] = json!(1);
+    let (mut mask, mut turned, mut blended) = (label("Mask"), label("Turned"), label("Blended"));
+    mask["hasClippingMask"] = json!(true);
+    turned["rotation"] = json!(360);
+    let mut over = solid_fill(1.0, 0.0, 0.0, 1.0);
+    over["contextSettings"] = json!({"_class": "graphicsContextSettings", "blendMode": 2, "opacity": 1});
+    blended["style"]["fills"] = json!([solid_fill(0.0, 0.0, 1.0, 1.0), over]);
+    let layers = vec![
+        label("Plain"),
+        turned,
+        blended,
+        group("Only", vec![label("Inside")]),
+        group("Several", vec![rect("Box", 0.0, 0.0, 40.0, 20.0), cut]),
+        mask,
+    ];
+    let (doc, _) = open(layers);
+    let how = |name: &str| data(&doc, name).outlined;
+    assert_eq!(["Plain", "Turned", "Blended", "Only", "Operand", "Mask"].map(how), [No, Letters, Letters, Shape, Letters, Letters]);
+    assert_eq!(doc.nodes().find(|n| n.name == "Blended").unwrap().blend, figcraft_doc::color::BlendMode::Normal, "in a group of its own");
+}
