@@ -3748,28 +3748,58 @@ fn text_node(v: &Value) -> TextData {
         }
         style
     }
-    fn walk(v: &Value, result: &mut Vec<(String, Value)>, depth: usize, inherited: &serde_json::Map<String, Value>, paragraph_sets_align: bool) {
-        if depth >= 64 || result.len() >= 10_000 {
+    /// Roughly the bytes `v` holds (counted, not allocated).
+    fn weigh(v: &Value, depth: usize) -> usize {
+        let inner = |items: &mut dyn Iterator<Item = &Value>| items.map(|c| if depth < 32 { weigh(c, depth + 1) } else { 16 }).sum::<usize>();
+        16 + match v {
+            Value::String(s) => s.len(),
+            Value::Array(a) => inner(&mut a.iter()),
+            Value::Object(o) => o.iter().map(|(k, c)| k.len() + if depth < 32 { weigh(c, depth + 1) } else { 16 }).sum(),
+            _ => 0,
+        }
+    }
+    /// The formatting copies the fragments of one text keep, together (inherited formatting is
+    /// copied into each fragment: a large value shared by many leaves would be many large copies).
+    const MAX_FRAGMENT_STYLE_BYTES: usize = 64 << 20;
+    fn walk(
+        v: &Value,
+        result: &mut Vec<(String, Value)>,
+        spent: &mut usize,
+        depth: usize,
+        inherited: &serde_json::Map<String, Value>,
+        paragraph_sets_align: bool,
+    ) {
+        if depth >= 64 || result.len() >= 10_000 || *spent > MAX_FRAGMENT_STYLE_BYTES {
             return;
         }
         let is_para = string(v, "type") == Some("paragraph");
         let style = own_style(v, inherited, paragraph_sets_align);
         let child_paragraph_sets_align = paragraph_sets_align || (is_para && v.get("textAlign").is_some());
         if let Some(t) = string(v, "text") {
+            let cost = style.iter().map(|(k, c)| k.len() + weigh(c, 0)).sum::<usize>();
+            if *spent + cost > MAX_FRAGMENT_STYLE_BYTES {
+                *spent = MAX_FRAGMENT_STYLE_BYTES + 1;
+                return;
+            }
+            *spent += cost;
             result.push((t.chars().take(100_000).collect(), Value::Object(style.clone())));
         }
         if string(v, "type") == Some("paragraph-set") {
-            let mut previous = None;
+            let mut previous: Option<serde_json::Map<String, Value>> = None;
             for child in list(v, "children") {
                 if let Some(ended) = previous.take() {
+                    *spent += ended.iter().map(|(k, c)| k.len() + weigh(c, 0)).sum::<usize>();
+                    if *spent > MAX_FRAGMENT_STYLE_BYTES {
+                        return;
+                    }
                     result.push(("\n".into(), Value::Object(ended)));
                 }
-                walk(child, result, depth + 1, &style, child_paragraph_sets_align);
+                walk(child, result, spent, depth + 1, &style, child_paragraph_sets_align);
                 previous = Some(own_style(child, &style, paragraph_sets_align));
             }
         } else {
             for child in list(v, "children") {
-                walk(child, result, depth + 1, &style, child_paragraph_sets_align);
+                walk(child, result, spent, depth + 1, &style, child_paragraph_sets_align);
             }
         }
     }
@@ -3811,7 +3841,8 @@ fn text_node(v: &Value) -> TextData {
                 initial.insert(key.into(), value.clone());
             }
         }
-        walk(root, &mut fragments, 0, &initial, false);
+        let mut spent = 0usize;
+        walk(root, &mut fragments, &mut spent, 0, &initial, false);
     }
     let mut result = TextData::new(String::new());
     let initial_style = text_style(&Value::Object(initial), &result.style);
@@ -4711,6 +4742,22 @@ mod tests {
         assert_eq!(text.style_at(7).font_size, 28.0);
         assert_eq!(text.runs.len(), 1);
         assert_eq!((text.runs[0].start, text.runs[0].end), (7, 13));
+    }
+
+    #[test]
+    fn a_large_formatting_value_shared_by_many_leaves_is_not_copied_without_bound() {
+        // One 1 MiB value inherited by 80 leaves would be 80 MiB of copies.
+        let big = "x".repeat(1 << 20);
+        let leaves: Vec<_> = (0..80).map(|i| serde_json::json!({"text": format!("t{i}")})).collect();
+        let node = serde_json::json!({
+            "type": "text",
+            "content": {"type": "root", "fills": [{"fillColor": big}], "children": [{"type": "paragraph-set", "children": [
+                {"type": "paragraph", "children": leaves}
+            ]}]}
+        });
+        let t = text_node(&node);
+        assert!(!t.characters.is_empty(), "the text before the limit is kept");
+        assert!(t.characters.chars().filter(|c| *c == 't').count() < 80, "the fragments past the allowance are left out");
     }
 
     #[test]

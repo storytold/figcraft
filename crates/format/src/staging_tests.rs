@@ -135,5 +135,10 @@ fn a_replaced_file_keeps_its_permissions() {
     write_file_atomic(&path, b"new").unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"new");
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    // A file that is read-only for its owner is replaced as such, the staging file's own handle still writes.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    write_file_atomic(&path, b"newer").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"newer");
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o400);
     let _ = std::fs::remove_dir_all(&d);
 }
