@@ -17,6 +17,8 @@ use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::plugin_tile::{TILE, plugin_tile};
 use crate::widgets::{self, FieldEdit, Lead};
 
+mod cards;
+
 /// The parameters form of a plugin command, with the values entered so far.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginForm {
@@ -428,6 +430,25 @@ fn panel_windows(app: &mut FigApp, ctx: &Context) {
         let id = open.manifest.id.as_str();
         let mut keep = true;
         let mut used = Vec::new();
+        // Give the grid the full panel width and scroll long collections.
+        if let Some(view) = &open.panel.view {
+            let window = Id::unique(("plugin_panel", id));
+            if ctx.memory(|m| m.area_rect(window).is_none())
+                && let Some(first) = view.children.first()
+            {
+                ctx.memory_mut(|m| m.request_focus(Id::unique(("plugin_card", id, &first.target))));
+            }
+            floating(open.title(), ctx).id(window).open(&mut keep).show(ctx, |ui| {
+                ui.set_width(320.0);
+                used = super::scrolling_body(ui, |ui| cards::show(ui, open, view, &t));
+            });
+            if keep {
+                actions.extend(used.into_iter().map(|u| (id.to_string(), Some(u))));
+            } else {
+                actions.push((id.to_string(), None));
+            }
+            continue;
+        }
         // Side by side leftwards from the properties panel, three to a row.
         let at = egui::pos2(right - PANEL_STEP * (i % 3) as f32, 52.0 + 28.0 * (i / 3) as f32);
         floating(open.title(), ctx).id(Id::unique(("plugin_panel", id))).pivot(Align2::RIGHT_TOP).default_pos(at).open(&mut keep).show(ctx, |ui| {
@@ -463,6 +484,12 @@ pub fn docked(app: &mut FigApp, ui: &mut Ui) {
                         }
                     });
                 });
+                if let Some(view) = &open.panel.view {
+                    ui.add_space(6.0);
+                    actions.extend(cards::show(ui, open, view, &t).into_iter().map(|u| (id.to_string(), Some(u))));
+                    ui.add_space(16.0);
+                    continue;
+                }
                 ui.add_space(6.0);
                 let used = controls(ui, id, &open.panel.controls, &open.values, open.manifest.api, &t, field_w);
                 actions.extend(used.into_iter().map(|u| (id.to_string(), Some(u))));
@@ -1200,17 +1227,13 @@ fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Valu
 type ImageCache = Vec<(Id, Option<egui::TextureHandle>)>;
 const IMAGE_CACHE: usize = 32;
 
-/// A panel's picture, at most as wide as a field and [`IMAGE_MAX_H`] tall (never scaled up), named
-/// for screen readers by its label; its label (or "Image") as text when it can't be shown. A
-/// `pressable` one is a button (a click, or Enter or Space with the keyboard on it, which Tab
-/// reaches): whether it was pressed.
-fn image(ui: &mut Ui, p: &Param, pressable: bool, t: &Tokens, field_w: f32) -> bool {
-    let (cache, key) = (Id::unique("plugin_images"), Id::unique(&p.data));
+fn cached_image(ui: &Ui, data: &str) -> Option<egui::TextureHandle> {
+    let (cache, key) = (Id::unique("plugin_images"), Id::unique(data));
     let cached = ui.data(|d| d.get_temp::<ImageCache>(cache).and_then(|c| c.into_iter().find(|(k, _)| *k == key)));
-    let tex = match cached {
+    match cached {
         Some((_, tex)) => tex,
         None => {
-            let tex = decode_image(ui.ctx(), &p.data);
+            let tex = decode_image(ui.ctx(), data);
             ui.data_mut(|d| {
                 let c = d.get_temp_mut_or_default::<ImageCache>(cache);
                 c.push((key, tex.clone()));
@@ -1219,7 +1242,15 @@ fn image(ui: &mut Ui, p: &Param, pressable: bool, t: &Tokens, field_w: f32) -> b
             });
             tex
         }
-    };
+    }
+}
+
+/// A panel's picture, at most as wide as a field and [`IMAGE_MAX_H`] tall (never scaled up), named
+/// for screen readers by its label; its label (or "Image") as text when it can't be shown. A
+/// `pressable` one is a button (a click, or Enter or Space with the keyboard on it, which Tab
+/// reaches): whether it was pressed.
+fn image(ui: &mut Ui, p: &Param, pressable: bool, t: &Tokens, field_w: f32) -> bool {
+    let tex = cached_image(ui, &p.data);
     let sense = if pressable { egui::Sense::click() } else { egui::Sense::hover() };
     let resp = match tex {
         Some(tex) => {

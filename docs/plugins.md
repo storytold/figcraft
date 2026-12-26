@@ -718,6 +718,38 @@ A pointer or length outside the plugin's memory traps, which fails the run. Host
 be called while `figcraft_run` runs (not from a start function). Settings are forgotten when the
 plugin is removed.
 
+### Panel button cards
+
+A button-only [panel](#panel-spec) can add a `view` to lay out the buttons as cards. Older hosts ignore
+the view and show the buttons. Both use the same `plugin.event` and button callback.
+For example, this panel puts two cards side by side when there is room.
+
+```json
+{"title": "Materials", "controls": [
+  {"type": "button", "name": "oak", "label": "Oak"},
+  {"type": "button", "name": "pine", "label": "Pine"}
+], "view": {"type": "frame", "layout": "horizontal", "gap": 8, "children": [
+  {"type": "frame", "target": "oak", "width": 120, "children": [
+    {"type": "text", "text": "Dark grain", "color": "secondary"}]},
+  {"type": "frame", "target": "pine", "width": 120, "children": [
+    {"type": "text", "text": "Pale grain", "bold": true}]}
+]}}
+```
+
+The root frame holds one card per button. Each card's `target` names a different button.
+The button label heads the card and names it for screen readers. Click anywhere on the
+card, or use Tab and Enter or Space. The whole tree can have up to 256 layers.
+
+- The root stacks cards vertically by default. With `horizontal`, equal columns fill the
+  available width and wrap according to the largest preferred card `width` (80–320,
+  default 120). A single column can shrink further. Both kinds of frame accept `gap` (0–24).
+- Cards stack their contents vertically. They accept `padding` and `radius` (0–16) and
+  the theme's `field` (default) or `panel` as `fill`.
+- Text accepts `text` (1–1,000 characters), `bold` and a theme `color` of `text` or
+  `secondary`. Images take the same `data` as panel pictures and require a descriptive
+  `name` (up to 80 characters) as alternate text. Optional `width` and `height` (1–320)
+  limit the preview without stretching it. Other widget properties are unsupported.
+
 ### Panel spec
 
 ```json
