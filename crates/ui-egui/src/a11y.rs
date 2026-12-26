@@ -906,10 +906,23 @@ pub fn split_tip(tip: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// The same hover cue as an egui button, including when AccessKit is off. A disabled
+/// custom button may still sense hover for its tooltip. Leave drag and tool cursors alone.
+fn clickable(resp: &Response, label: &str, fill: impl FnOnce(&mut accesskit::Node)) {
+    if resp.hovered() && resp.contains_pointer() && resp.enabled() && resp.sense.senses_click() && !resp.sense.senses_drag() {
+        resp.ctx.output_mut(|out| {
+            if out.cursor_icon == egui::CursorIcon::Default {
+                out.cursor_icon = egui::CursorIcon::PointingHand;
+            }
+        });
+    }
+    node(resp, label, fill);
+}
+
 /// A button named by its tooltip ("Align left  ⌥A": the name and the key).
 pub fn button(resp: &Response, tip: &str) {
     let (name, key) = split_tip(tip);
-    node(resp, name, |n| {
+    clickable(resp, name, |n| {
         n.set_role(Role::Button);
         if let Some(k) = key {
             n.set_keyboard_shortcut(k);
@@ -919,13 +932,13 @@ pub fn button(resp: &Response, tip: &str) {
 
 /// A button named by `label` as it is: no key is split off (a file name may hold two spaces).
 pub fn named_button(resp: &Response, label: &str) {
-    node(resp, label, |n| n.set_role(Role::Button));
+    clickable(resp, label, |n| n.set_role(Role::Button));
 }
 
 /// A column header that sorts its table when clicked, `sorted` = Some(descending) while the
 /// table is sorted by it.
 pub fn column_header(resp: &Response, label: &str, sorted: Option<bool>) {
-    node(resp, label, |n| {
+    clickable(resp, label, |n| {
         n.set_role(Role::ColumnHeader);
         n.add_action(accesskit::Action::Click);
         if let Some(descending) = sorted {
@@ -936,12 +949,12 @@ pub fn column_header(resp: &Response, label: &str, sorted: Option<bool>) {
 
 /// A link, named by its text.
 pub fn link(resp: &Response, label: &str) {
-    node(resp, label, |n| n.set_role(Role::Link));
+    clickable(resp, label, |n| n.set_role(Role::Link));
 }
 
 /// A button opening a menu or flyout, `expanded` while it is open.
 pub fn menu_button(resp: &Response, label: &str, expanded: bool) {
-    node(resp, label, |n| {
+    clickable(resp, label, |n| {
         n.set_role(Role::Button);
         n.set_has_popup(accesskit::HasPopup::Menu);
         n.set_expanded(expanded);
@@ -950,7 +963,7 @@ pub fn menu_button(resp: &Response, label: &str, expanded: bool) {
 
 /// A button that shows or hides what is under it, `expanded` while that shows.
 pub fn disclosure(resp: &Response, label: &str, expanded: bool) {
-    node(resp, label, |n| {
+    clickable(resp, label, |n| {
         n.set_role(Role::Button);
         n.set_expanded(expanded);
     });
@@ -959,7 +972,7 @@ pub fn disclosure(resp: &Response, label: &str, expanded: bool) {
 /// A toggle button (a tool, a segment), pressed when `on`.
 pub fn toggle(resp: &Response, tip: &str, on: bool) {
     let (name, key) = split_tip(tip);
-    node(resp, name, |n| {
+    clickable(resp, name, |n| {
         n.set_role(Role::Button);
         n.set_toggled(toggled(on));
         if let Some(k) = key {
@@ -997,7 +1010,7 @@ pub fn announce(resp: &Response, text: &str) {
 
 /// A tab, selected when it's the one shown.
 pub fn tab(resp: &Response, label: &str, selected: bool) {
-    node(resp, label, |n| {
+    clickable(resp, label, |n| {
         n.set_role(Role::Tab);
         n.set_selected(selected);
     });
@@ -1009,7 +1022,7 @@ pub fn checkbox(resp: &Response, label: &str, on: bool) {
 
 /// A checkbox that can be mixed (`None`, announced as "mixed" rather than unchecked).
 pub fn checkbox_tri(resp: &Response, label: &str, state: Option<bool>) {
-    node(resp, label, |n| {
+    clickable(resp, label, |n| {
         n.set_role(Role::CheckBox);
         n.set_toggled(match state {
             Some(on) => toggled(on),
@@ -1019,7 +1032,7 @@ pub fn checkbox_tri(resp: &Response, label: &str, state: Option<bool>) {
 }
 
 pub fn radio(resp: &Response, label: &str, on: bool) {
-    node(resp, label, |n| {
+    clickable(resp, label, |n| {
         n.set_role(Role::RadioButton);
         n.set_toggled(toggled(on));
     });
@@ -1317,7 +1330,7 @@ pub fn combo(resp: &Response, label: &str, value: &str, expanded: bool) {
     if label.is_empty() {
         remember(resp, value);
     }
-    node(resp, label, |n| {
+    clickable(resp, label, |n| {
         n.set_role(Role::ComboBox);
         n.set_value(value);
         n.set_expanded(expanded);
@@ -1332,7 +1345,7 @@ pub fn menu_open(resp: &Response) -> bool {
 /// A menu item, a checkable one when `checked` is set. `trail` is what the row shows at its right:
 /// a key (`Shift+Cmd+K`, said the platform's way) or other text (a size), its description.
 pub fn menu_item(resp: &Response, label: &str, trail: &str, checked: Option<bool>) {
-    node(resp, label, |n| {
+    clickable(resp, label, |n| {
         match checked {
             Some(on) => {
                 n.set_role(Role::MenuItemCheckBox);
@@ -1350,7 +1363,7 @@ pub fn menu_item(resp: &Response, label: &str, trail: &str, checked: Option<bool
 
 /// A menu item opening a submenu.
 pub fn submenu(resp: &Response, label: &str, open: bool) {
-    node(resp, label, |n| {
+    clickable(resp, label, |n| {
         n.set_role(Role::MenuItem);
         n.set_has_popup(accesskit::HasPopup::Menu);
         n.set_expanded(open);
@@ -1409,7 +1422,7 @@ pub fn tree_item(resp: &Response, name: &str, info: &RowInfo) {
 
 /// An item of a list with one current item (a page).
 pub fn list_item(resp: &Response, label: &str, selected: bool) {
-    node(resp, label, |n| {
+    clickable(resp, label, |n| {
         n.set_role(Role::ListBoxOption);
         n.set_selected(selected);
     });
@@ -1417,7 +1430,7 @@ pub fn list_item(resp: &Response, label: &str, selected: bool) {
 
 /// A colour swatch showing `value` ("#FF0000", "Linear gradient").
 pub fn color(resp: &Response, label: &str, value: &str) {
-    node(resp, label, |n| {
+    clickable(resp, label, |n| {
         n.set_role(Role::ColorWell);
         n.set_value(value);
     });

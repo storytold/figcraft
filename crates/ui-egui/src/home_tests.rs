@@ -1094,3 +1094,26 @@ fn a_discarded_pass_does_not_reopen_a_second_tab_on_the_home_screen() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(opened, 0, "the missing file is reported; the one closed before it waits for the next press");
 }
+
+#[test]
+fn home_tabs_and_template_cards_signal_a_click_even_without_accesskit() {
+    use egui::CursorIcon;
+    let mut u = first_run();
+    let hover = |u: &mut Ui, p| u.frame_output(vec![Event::PointerMoved(p)]).platform_output.cursor_icon;
+    let home = shapes(&mut u);
+    for name in ["Templates", "Preferences"] {
+        assert_eq!(hover(&mut u, text_center(&home, name)), CursorIcon::PointingHand, "{name}");
+    }
+    u.ctx.enable_accesskit();
+    let cards = templates_tab(&mut u);
+    assert_eq!(hover(&mut u, text_center(&cards, "Dashboard")), CursorIcon::PointingHand);
+    let search = text_center(&cards, "Search templates");
+    assert_eq!(hover(&mut u, search), CursorIcon::Text);
+    let card = text_center(&cards, "Dashboard");
+    u.frame(vec![
+        Event::PointerMoved(card),
+        Event::PointerButton { pos: card, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+    ]);
+    assert_ne!(hover(&mut u, search), CursorIcon::PointingHand, "the pressed card no longer contains the pointer");
+    u.frame(vec![Event::PointerButton { pos: search, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+}

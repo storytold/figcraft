@@ -1686,8 +1686,8 @@ pub fn section_header_resp(ui: &mut Ui, title: &str, buttons: &[(Icon, &str)], d
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
     // Only an empty section's header acts as its `+` button; elsewhere it is a right-click target
     // alone, so it keeps the normal cursor.
-    if resp.hovered() && !dim {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+    if resp.hovered() && resp.enabled() && dim && buttons.iter().any(|(icon, _)| *icon == Icon::Plus) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     ui.painter().text(
         pos2(flip_x(rtl, rect, rect.min.x + PAD), rect.center().y),
