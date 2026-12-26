@@ -1866,9 +1866,11 @@ Vector edit mode is driven with `run_command` (or `pointer`/`key` for gestures):
 `vector.edit.begin {id? | ids?}` (default the selection; converts shapes to vectors; several layers
 are edited at once, the first active; `key` Enter with shapes selected does the same),
 `vector.edit.state` (page-space overlay of the active layer, its local network, each point's handle
-mirroring, the width points, `layers` (every edited layer, the active first), `others` (the other
+mirroring, the width points, `eraserSize`, `layers` (every edited layer, the active first), `others` (the other
 layers' selected points and segments) and `handles` (the selected Bezier handles as
-`[segment, start]`)), `vector.edit.tool {tool: move|pen|bend|paint|lasso|cut|eraser|width}`,
+`[segment, start]`)), `vector.edit.tool {tool: move|pen|bend|paint|lasso|cut|eraser|width, size?}`
+(only the eraser accepts `size`, its diameter for pointer gestures in screen pixels, 1–256.
+It starts at 16 and keeps the last size when switching tools),
 `vector.edit.select {vertices?, segments?, handles?: [[segment, start], ...], id? (an edited layer,
 made active), add?}`, `vector.edit.selectIsland` (every point connected to a selected point or segment),
 `vector.edit.selectAll` (every edited layer's points), `vector.edit.moveVertices`,
@@ -1884,7 +1886,7 @@ layer's (`regions: [index, ...]` names them on any vector layer; `fill.copy` cop
 regions' paint),
 `vector.edit.cut {segment, t} | {vertex} | {from: [x, y], to: [x, y]}` (the last cuts every path the
 page line crosses; parts that come apart move to layers of their own above, listed in `layers`),
-`vector.edit.erase {points, radius?}` (the eraser),
+`vector.edit.erase {points, radius?}` (independent of the pointer setting, with a radius in page units that defaults to 8),
 `vector.edit.lasso {points}`, `vector.edit.delete`,
 `vector.deleteHeal`, `vector.join` / `vector.smoothJoin` (join the selected points while editing),
 `vector.edit.cornerRadius` (rounds the selected sharp points, next to straight or curved segments: a

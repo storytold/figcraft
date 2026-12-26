@@ -194,6 +194,30 @@ fn enter_edits_a_focused_field_up_steps_it_and_tab_commits_and_moves_on() {
 }
 
 #[test]
+fn the_vector_eraser_size_is_named_and_editable_by_keyboard() {
+    let (mut u, ..) = setup();
+    u.app.session.execute("vector.edit.begin", &json!({})).unwrap();
+    u.app.session.execute("vector.edit.tool", &json!({"tool": "eraser"})).unwrap();
+    let before = find(&tree(&mut u), Role::SpinButton, "Eraser size").numeric_value().unwrap();
+    f6(&mut u, false);
+    for _ in 0..100 {
+        if name(&u) == "Eraser size" {
+            break;
+        }
+        press(&mut u, Key::Tab, Modifiers::NONE);
+    }
+    assert_eq!(name(&u), "Eraser size");
+    press(&mut u, Key::Enter, Modifiers::NONE);
+    u.frame(vec![]);
+    press(&mut u, Key::ArrowUp, Modifiers::NONE);
+    press(&mut u, Key::Tab, Modifiers::NONE);
+    let after = find(&tree(&mut u), Role::SpinButton, "Eraser size").numeric_value().unwrap();
+    assert!(after > before);
+    assert_eq!(after, u.app.session.tool.vector_eraser_size());
+    assert_ne!(name(&u), "Eraser size");
+}
+
+#[test]
 fn arrows_and_enter_pick_a_toolbar_tool() {
     let (mut u, ..) = setup();
     f6(&mut u, true);
