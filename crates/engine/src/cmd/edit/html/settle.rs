@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::{Document, HConstraint, LayoutMode, Node, NodeId, NodeKind, Sizing, TextAutoResize, VConstraint};
 use figcraft_geom::Affine;
-use figcraft_layout::{flow_children, insets, layout_page};
+use figcraft_layout::{flow_children, grid_geometry, insets, layout_page};
 
 use super::build::{Absolute, Made, PADDING_IGNORED, Padding, Whole};
 use super::style::{Len, length};
@@ -198,8 +198,19 @@ fn padding_box(n: &Node) -> ([f64; 4], [f64; 2]) {
     (border, [n.width - border[1] - border[3], n.height - border[0] - border[2]])
 }
 
+/// The room inside a grid's padding, and the width of the cells each of its items covers.
+type Cells = (f64, BTreeMap<NodeId, f64>);
+
+/// The cells of `grid`, but none in a column as wide as its content.
+fn cells(doc: &Document, grid: &Node) -> BTreeMap<NodeId, f64> {
+    let Some((g, al)) = grid_geometry(doc, grid.id).zip(grid.layout.as_ref()) else { return BTreeMap::new() };
+    let by_content = |column: &usize| al.column_tracks.get(*column).is_some_and(|t| t.sizing == Sizing::Hug);
+    let known = g.cells.iter().filter(|c| !(c.column..c.column + c.column_span).any(|i| by_content(&i)));
+    known.map(|c| (c.id, g.cell_rect(c).width())).collect()
+}
+
 /// The width the percentages in the padding `p` of `id` refer to, unless it depends on the content.
-fn whole_width(doc: &Document, made: &Made, id: NodeId, p: &Padding) -> Option<f64> {
+fn whole_width(doc: &Document, made: &Made, id: NodeId, p: &Padding, grids: &mut BTreeMap<NodeId, Cells>) -> Option<f64> {
     let holder = doc.node(p.holder)?;
     let inside = made.insides.get(&p.holder)?;
     if p.whole == Whole::PaddingBox {
@@ -212,17 +223,24 @@ fn whole_width(doc: &Document, made: &Made, id: NodeId, p: &Padding) -> Option<f
         let own = made.padding.get(&p.holder).map_or(0.0, |h| (h.percent[1] + h.percent[3]) * h.used.unwrap_or(0.0) / 100.0);
         return Some((holder.width - inside - own).max(0.0));
     }
-    // The item, or the frame with its margins, is as wide as its cell when it fills it.
+    // The cell holds the item, or the frame with its margins.
     let mut top = doc.node(id)?;
     while top.parent != Some(p.holder) {
         top = doc.node(top.parent?)?;
     }
-    (sizing(top, 0) == Sizing::Fill && top.child_layout.max_w.is_none()).then_some(top.width)
+    // Once for each width inside the grid: a padding that widens its own column must not grow by that.
+    let (_, right, _, left) = insets(holder, holder.layout.as_ref()?);
+    let inner = holder.width - left - right;
+    let (width, found) = grids.entry(p.holder).or_insert_with(|| (inner, cells(doc, holder)));
+    if (*width - inner).abs() > 0.01 {
+        (*width, *found) = (inner, cells(doc, holder));
+    }
+    found.get(&top.id).copied()
 }
 
 /// Fit percentages in the padding of `id` to the width its container has now.
-fn repad(doc: &mut Document, made: &mut Made, id: NodeId, bases: &mut BTreeMap<NodeId, f64>) -> bool {
-    let Some(w) = made.padding.get(&id).and_then(|p| whole_width(doc, made, id, p)) else { return false };
+fn repad(doc: &mut Document, made: &mut Made, id: NodeId, seen: &mut Seen) -> bool {
+    let Some(w) = made.padding.get(&id).and_then(|p| whole_width(doc, made, id, p, &mut seen.grids)) else { return false };
     let Some((p, n)) = made.padding.get_mut(&id).zip(doc.node_mut(id)) else { return false };
     let wider = w - p.used.unwrap_or(0.0);
     if wider.abs() <= 0.01 {
@@ -246,7 +264,7 @@ fn repad(doc: &mut Document, made: &mut Made, id: NodeId, bases: &mut BTreeMap<N
     // Sizes in the style are those of the content: the box grows with its padding.
     if p.sized[0] && sizing(n, 0) == Sizing::Fixed {
         n.width = (n.width + more[0]).max(0.0);
-        if let Some(base) = bases.get_mut(&id) {
+        if let Some(base) = seen.bases.get_mut(&id) {
             *base += more[0];
         }
     }
@@ -267,6 +285,8 @@ struct Seen {
     led: BTreeSet<NodeId>,
     /// The widths items had before they shared their row's free space.
     bases: BTreeMap<NodeId, f64>,
+    /// The cells of grids whose items have percentages in their padding.
+    grids: BTreeMap<NodeId, Cells>,
 }
 
 /// One frame's children across. `measured`: its own width is final for this pass.
@@ -314,7 +334,7 @@ fn widths(doc: &mut Document, made: &mut Made, seen: &mut Seen) {
         let mut stale = BTreeSet::new();
         for id in doc.subtree(made.root) {
             let measured = !doc.node(id).and_then(|n| n.parent).is_some_and(|p| stale.contains(&p));
-            let padded = measured && repad(doc, made, id, &mut seen.bases);
+            let padded = measured && repad(doc, made, id, seen);
             if widths_of(doc, made, id, measured && !padded, seen) || padded || !measured {
                 stale.insert(id);
             }

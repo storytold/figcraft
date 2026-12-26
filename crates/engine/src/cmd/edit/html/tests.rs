@@ -447,6 +447,19 @@ fn percentage_padding_follows_the_final_width() {
         "<div style='display:grid;grid-template-columns:1fr 1fr'><div id=pad style='padding:10%'><div id=kid style='height:20px'></div></div></div>";
     let p = row("width:100px;flex-grow:1", grid);
     assert!(close(p.at("pad").width(), 175.0) && close(p.at("kid").width(), 140.0), "{:?} {:?}", p.at("pad"), p.at("kid"));
+    let p = row("width:100px;flex-grow:1", &grid.replace("padding:10%", "width:50px;padding:10%"));
+    assert!(close(p.at("pad").width(), 85.0), "an item with a width of its own: {:?}", p.at("pad"));
+    let p = row("width:100px;flex-grow:1", &grid.replace("padding:10%", "grid-column:span 2;padding:10%"));
+    assert!(close(p.at("pad").width(), 350.0) && close(p.at("kid").width(), 280.0), "{:?} {:?}", p.at("pad"), p.at("kid"));
+    let wide = |style: &str| {
+        Page::html(&format!(
+            "<div style='display:grid;width:200px;grid-template-columns:100px 1fr'><div id=pad style='{style}'><div id=kid style='height:10px'></div></div></div>"
+        ))
+    };
+    let p = wide("box-sizing:border-box;min-width:150px;padding:10%");
+    assert!(close(p.at("kid").x0 - p.at("pad").x0, 10.0) && close(p.at("pad").height(), 30.0), "wider than its cell: {:?}", p.at("pad"));
+    let p = wide("grid-column:2;min-width:150px;padding:60%");
+    assert!(p.at("pad").width() < 1000.0, "its padding widens its own column: {:?}", p.at("pad"));
     // Known only once the row is laid out: no warning.
     let p = row("flex:1", "<div id=pad style='padding:10%'><div id=kid style='height:20px'></div></div>");
     assert!(close(p.at("kid").x0 - p.at("pad").x0, p.at("a").width() / 10.0) && p.left_out().is_empty(), "{}", p.out);
