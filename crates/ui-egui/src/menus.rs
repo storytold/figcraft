@@ -803,7 +803,10 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
             a11y::popup(&mut app.ui.nav, f, Id::unique("ctx_menu"));
         }
         let mut close = false;
-        let area = egui::Area::new(ctx_menu_id()).fixed_pos(pos).order(egui::Order::Foreground).constrain(true).show(ctx, |ui| {
+        // Use the same vertical limits as the scrolling menu. When a tall menu first switches
+        // to scrolling, a row under the pointer must stay put between press and release.
+        let bounds = ctx.content_rect().shrink2(vec2(0.0, tree::EDGE_MARGIN));
+        let area = egui::Area::new(ctx_menu_id()).fixed_pos(pos).order(egui::Order::Foreground).constrain_to(bounds).show(ctx, |ui| {
             menu_frame(ui, &t, At { root: ctx_menu_id(), path: String::new() }, false, |ui| {
                 if select_layer_menu(app, ui, pos, &t) {
                     close = true;
@@ -876,7 +879,8 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                 let mut entries: Vec<(&str, &str)> = if has_sel {
                     vec![
                         (tr("Copy"), "edit.copy"),
-                        (tr("Paste here"), "edit.paste"),
+                        (tr("Paste"), "edit.paste"),
+                        (tr("Paste here"), PASTE_HERE),
                         (tr("Paste to replace"), "edit.pasteReplace"),
                         (tr("Copy as"), COPY_AS),
                         ("-", ""),
@@ -909,7 +913,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     ]
                 } else {
                     vec![
-                        (tr("Paste here"), "edit.paste"),
+                        (tr("Paste here"), PASTE_HERE),
                         ("-", ""),
                         (tr("Select all"), "select.all"),
                         (tr("Unlock all"), "object.unlockAll"),
@@ -1032,14 +1036,19 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         }
                         continue;
                     }
-                    let sc = crate::shortcuts::shortcut(id).unwrap_or("");
-                    if item(ui, label, sc, available(id), false, &t) {
-                        if *id == "edit.paste" {
+                    // Only Paste here supplies a point. Ordinary Paste follows the selected
+                    // container and has the same shortcut and placement as the Edit menu.
+                    if *id == PASTE_HERE {
+                        if item(ui, label, "", available("edit.paste"), false, &t) {
                             let p = app.to_page(pos);
                             clipboard::paste_from_menu(app, Some((p.x, p.y)));
-                        } else {
-                            invoke(app, id);
+                            close = true;
                         }
+                        continue;
+                    }
+                    let sc = crate::shortcuts::shortcut(id).unwrap_or("");
+                    if item(ui, label, sc, available(id), false, &t) {
+                        invoke(app, id);
                         close = true;
                     }
                 }
@@ -1064,6 +1073,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
 
 /// The context menu's Copy as submenu: its key in the tree, and the marker row in the entries.
 const COPY_AS: &str = "Copy as";
+const PASTE_HERE: &str = "Paste here";
 
 /// The context menu's submenu of components related to an instance's main: its key in the tree,
 /// and the marker row in the entries.

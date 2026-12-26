@@ -164,7 +164,7 @@ graphic or a simple mockup. Same method, with the core features a casual user to
 | Basic auto layout (add, gap, padding) | 6 | 70% | |
 | Undo / redo | 5 | 90% | unlimited, one step per gesture; Cmd/Ctrl+Z and redo work on the page shown: its newest step, past later edits on other pages (which stay), never changing page, also in live sessions; with nothing of the page left they say which page the file's next step is on (#3421; the file-wide history is `scope: "file"`) |
 | Export PNG, JPG, SVG, PDF | 6 | 85% | |
-| Copy and paste, incl. images from other apps | 3 | 75% | |
+| Copy and paste, incl. images from other apps | 3 | 75% | On a selection, the context menu offers Paste (keeps a copied layer’s offset in another frame or section when it fits) and Paste here (places it at the pointer) (#3204). |
 | **Weighted** | 100 | **77.8%** | |
 
 Left out: components and variables beyond using one, prototyping, Dev Mode, advanced vector and

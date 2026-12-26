@@ -609,7 +609,7 @@ fn variants_target(s: &Session, doc: &Document, p: &Value, sel: &[NodeId], copy_
         .filter(|set| copy_local && id(p, "parent").is_none() && !sel.is_empty() && sel.iter().all(|i| doc.is_ancestor(*set, *i)))
 }
 
-/// One paste: into `parent`, else the selected frame, else next to the one selected layer or on the page.
+/// One paste: into `parent`, else the selected frame or section, else next to the one selected layer or on the page.
 fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
     let page = s.page()?;
     // Figma pastes into the selected frame (if one is selected), at the same position when it fits,
@@ -625,7 +625,13 @@ fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
         let bottom = doc.node(set)?.children.iter().filter_map(|c| doc.world_bounds(*c)).map(|r| r.y1).reduce(f64::max)?;
         Some((left, bottom + 20.0))
     });
-    let target = id(p, "parent").or(variants_set).or_else(|| sel.first().copied().filter(|i| sel.len() == 1 && pastes_into(s, doc, *i, copy_local)));
+    let target = id(p, "parent").or(variants_set).or_else(|| {
+        let [only] = sel.as_slice() else { return None };
+        // A single section is a destination too. Keep a copied section beside its original.
+        let section = doc.node(*only).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. }))
+            && !(copy_local && s.clipboard.nodes.iter().any(|(root, _)| root == only));
+        (section || pastes_into(s, doc, *only, copy_local)).then_some(*only)
+    });
     // One layer selected that isn't a frame target: the copy joins its parent, just above it (#2355).
     let sibling_of = if target.is_none() && id(p, "parent").is_none() { sibling_anchor(s, &sel, copy_local) } else { None };
     let target = target.or_else(|| sibling_of.and_then(|i| doc.node(i).and_then(|n| n.parent)));
@@ -691,13 +697,12 @@ fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
     Ok(ids)
 }
 
-/// The page-space top-left of the frame the copied layers sat in when copied, when they all sat
-/// directly in the same one.
+/// The page-space origin of the frame or section the copied layers shared when copied.
 fn copied_frame_origin(clip: &crate::Clipboard) -> Option<(f64, f64)> {
     let src = clip.source.as_ref()?;
     let mut parents = clip.nodes.iter().map(|(root, _)| src.node(*root).and_then(|n| n.parent));
     let first = parents.next()??;
-    let in_frame = src.node(first).is_some_and(|n| !n.is_page() && n.kind.is_frame_like());
+    let in_frame = src.node(first).is_some_and(|n| n.kind.is_frame_like() || matches!(n.kind, NodeKind::Section { .. }));
     if !in_frame || !parents.all(|p| p == Some(first)) {
         return None;
     }
@@ -713,7 +718,7 @@ fn sibling_anchor(s: &Session, sel: &[NodeId], copy_local: bool) -> Option<NodeI
     let parent = doc.node(*only)?.parent?;
     let pn = doc.node(parent)?;
     let ok = !pn.is_page()
-        && pn.kind.is_frame_like()
+        && (pn.kind.is_frame_like() || matches!(pn.kind, NodeKind::Section { .. }))
         && !pn.is_board_atom()
         && !crate::components::inside_instance(doc, *only)
         && !matches!(pn.kind, NodeKind::Instance { .. } | NodeKind::ComponentSet { .. })
