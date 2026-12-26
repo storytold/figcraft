@@ -1366,6 +1366,23 @@ fn three_local_styles() -> (crate::layers_drag_tests::Ui, Vec<figcraft_doc::Node
 }
 
 #[test]
+fn style_selection_prunes_deleted_ids_and_keeps_survivors() {
+    let style = |id: &str| Style {
+        id: id.into(),
+        name: id.into(),
+        description: String::new(),
+        kind: StyleKind::Paint { paints: vec![] },
+        bound: Default::default(),
+    };
+    let a = style("A");
+    let c = style("C");
+    let mut selection = StyleSelection { ids: vec!["A".into(), "B".into(), "C".into()], anchor: Some("B".into()) };
+    selection.prune(&[&a, &c]);
+    assert_eq!(selection.ids, ["A", "C"]);
+    assert!(selection.anchor.is_none());
+}
+
+#[test]
 fn local_styles_select_by_pointer_and_keyboard_and_delete_together() {
     use egui::Modifiers;
     let (mut u, layers) = three_local_styles();

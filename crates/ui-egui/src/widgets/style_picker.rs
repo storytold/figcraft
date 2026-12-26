@@ -1840,6 +1840,13 @@ struct StyleSelection {
 }
 
 impl StyleSelection {
+    fn prune(&mut self, shown: &[&Style]) {
+        self.ids.retain(|id| shown.iter().any(|s| s.id == *id));
+        if self.anchor.as_ref().is_some_and(|id| !shown.iter().any(|s| s.id == *id)) {
+            self.anchor = None;
+        }
+    }
+
     fn pick(&mut self, shown: &[&Style], index: usize, range: bool) {
         let anchor = self.anchor.as_ref().and_then(|id| shown.iter().position(|s| s.id == *id));
         // Folders belong to one style type. A pick in another section starts a new selection.
@@ -1891,6 +1898,8 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
         }
     }
     shown.extend_from_slice(tail);
+    // Drop stale IDs before a row menu can use them in a bulk command.
+    picked.prune(&shown);
     let mut drag = crate::list_drag::ListDrag::in_order(ui, "local_styles");
     let mut index = 0;
     let mut target_row = None;
@@ -2067,8 +2076,6 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     {
         ids.remove(&shown[from].id);
     }
-    // Styles deleted (or no longer local) leave the selection.
-    picked.ids.retain(|id| shown.iter().any(|s| s.id == *id));
     ui.data_mut(|d| d.insert_temp(selection_id, picked));
     if let Some((cmd, q)) = run {
         app.run(cmd, q);

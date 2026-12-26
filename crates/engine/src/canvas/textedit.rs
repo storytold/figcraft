@@ -296,6 +296,7 @@ fn edit_if(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit, &mut cr
     }
     if n.source.is_some() {
         n.overrides.insert("characters".into());
+        replacements.shift_detached_values(n);
     }
     crate::derived::normalize_text_edit(doc, &before, Some(&replacements));
     ds.text_edit = Some(te);

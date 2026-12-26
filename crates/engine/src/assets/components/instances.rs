@@ -218,26 +218,33 @@ pub(super) fn region_match(from: &Node, to: &Node, index: &str, old_main: Option
         if new.segments.len() < old.segments.len() {
             // Segment removal retains surviving loops in order, including an outer loop
             // whose hole disappeared. Match each surviving loop only once.
+            let exact_loop = |after: &[usize], before: &[usize]| {
+                after.len() == before.len()
+                    && after.iter().zip(before).all(|(&a, &b)| {
+                        if old.vertices.len() == new.vertices.len() {
+                            new.segments.get(a).zip(old.segments.get(b)).is_some_and(|(x, y)| (x.a, x.b) == (y.a, y.b))
+                        } else {
+                            // Refitting after a vertex deletion can move the vector's local origin.
+                            new.cubic(a).zip(old_geometry.cubic(b)).is_some_and(|(x, y)| {
+                                let x = to.transform * x;
+                                let y = old_transform * y;
+                                [x.p0, x.p1, x.p2, x.p3].into_iter().zip([y.p0, y.p1, y.p2, y.p3]).all(|(p, q)| p.distance(q) <= 1e-9)
+                            })
+                        }
+                    })
+            };
             let same_loop = |after: &[usize], before: &[usize]| {
                 // Delete and Heal joins a loop over a removed corner: it keeps only corners it had.
                 let healed = || {
+                    // An unchanged loop has priority over a possible healed loop with coincident
+                    // corners. Never transfer paint from a removed, separate subpath onto it.
+                    if old_geometry.regions.iter().flat_map(|r| &r.loops).any(|lp| exact_loop(after, lp)) {
+                        return false;
+                    }
                     let had = corners(old_geometry, old_transform, before);
                     corners(new, to.transform, after).iter().all(|p| had.iter().any(|q| p.distance(*q) <= 1e-9))
                 };
-                (after.len() < before.len() && healed())
-                    || after.len() == before.len()
-                        && after.iter().zip(before).all(|(&a, &b)| {
-                            if old.vertices.len() == new.vertices.len() {
-                                new.segments.get(a).zip(old.segments.get(b)).is_some_and(|(x, y)| (x.a, x.b) == (y.a, y.b))
-                            } else {
-                                // Refitting after a vertex deletion can move the vector's local origin.
-                                new.cubic(a).zip(old_geometry.cubic(b)).is_some_and(|(x, y)| {
-                                    let x = to.transform * x;
-                                    let y = old_transform * y;
-                                    [x.p0, x.p1, x.p2, x.p3].into_iter().zip([y.p0, y.p1, y.p2, y.p3]).all(|(p, q)| p.distance(q) <= 1e-9)
-                                })
-                            }
-                        })
+                exact_loop(after, before) || (after.len() < before.len() && healed())
             };
             let mut previous = source.loops.iter();
             let mut surviving = r.loops.iter();
@@ -470,6 +477,26 @@ impl TextReplacements {
     pub(crate) fn replace(&mut self, t: &mut figcraft_doc::TextData, start: usize, end: usize, text: &str) {
         self.spans.push((start, end, text.to_owned()));
         t.replace_range(start, end, text);
+    }
+
+    /// The edited instance already has the new text; move only its detached override keys.
+    pub(crate) fn shift_detached_values(&self, node: &mut Node) {
+        let ranges: Vec<_> = node.overrides.iter().filter_map(|key| {
+            let (a, rest) = key.strip_prefix("textValues/")?.split_once('/')?;
+            let (b, field) = rest.split_once('/')?;
+            Some((key.clone(), a.parse::<usize>().ok()?..b.parse::<usize>().ok()?, field.to_owned()))
+        }).collect();
+        for (key, _, _) in &ranges {
+            node.overrides.remove(key);
+        }
+        for (_, mut range, field) in ranges {
+            for (start, end, text) in &self.spans {
+                figcraft_doc::shift_text_range(&mut range, *start, *end, text.chars().count(), false);
+            }
+            if !range.is_empty() {
+                node.overrides.insert(format!("{TEXT_VALUES}/{}/{}/{field}", range.start, range.end));
+            }
+        }
     }
 }
 
