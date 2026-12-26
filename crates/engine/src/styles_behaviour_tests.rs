@@ -450,7 +450,8 @@ fn editing_an_instance_shifts_its_detached_text_values() {
     run(&mut s, "text.edit.begin", json!({"id": copy, "caret": 0}));
     run(&mut s, "text.edit.insert", json!({"text": "🌿"}));
     run(&mut s, "text.edit.end", json!({}));
-    assert!(node(&s, copy).overrides.contains("textValues/1/3/fontSize"));
+    // Typing at the start of a styled run extends that run, including the new character.
+    assert!(node(&s, copy).overrides.contains("textValues/0/3/fontSize"));
     assert!(!node(&s, copy).overrides.contains("textValues/0/2/fontSize"));
     run(&mut s, "text.style", json!({"id": label, "start": 0, "end": 5, "fontSize": 37}));
     let layer = node(&s, copy);
