@@ -205,7 +205,13 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
         if let Some(o) = st.as_object_mut() {
             o.remove("fills");
         }
+        // Its opacity fades what it shows, its master's own opacity included.
+        let faded = node.remove("opacity").and_then(|o| o.as_f64());
         super::style::apply(cx, &st, w, h, &mut node);
+        if let Some(master) = faded {
+            let own = node.get("opacity").and_then(Value::as_f64).unwrap_or(1.0);
+            node.insert("opacity".into(), json!(own * master));
+        }
     }
     super::tree::extras(cx, l, h, &mut node);
     // An instance shows its master's grids (else they'd differ, and count as an override).
