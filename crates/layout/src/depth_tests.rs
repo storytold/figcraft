@@ -105,3 +105,14 @@ fn snap_lines_are_bounded_across_a_frames_grids() {
     assert!(xs.len() + ys.len() <= 200_000, "{}", xs.len() + ys.len());
     assert!(xs.len() > 4000 && ys.len() > 4000, "the first grids still give their lines");
 }
+
+#[test]
+fn one_layout_operation_has_a_bounded_number_of_frame_layouts() {
+    // Re-entering without end (what nested wrapping parents do between them) stops, and the next
+    // operation gets its allowance back.
+    let outer = super::Nested::enter().expect("the first layout of an operation runs");
+    let stopped = (0..=super::MAX_FRAME_LAYOUTS).any(|_| super::Nested::enter().is_none());
+    assert!(stopped);
+    drop(outer);
+    assert!(super::Nested::enter().is_some());
+}
