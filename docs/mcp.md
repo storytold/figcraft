@@ -2491,7 +2491,7 @@ name?, select?}}` turns HTML with CSS into editable layers, in one undo step:
 
 It returns `{id, ids, layers, width, height, warnings?}`. `ids` maps each HTML `id` to its layer, so
 later steps of a script can refer to `{"$ref": "card", "field": "ids/title"}` when this one has
-`as: "card"`. Pass `html`, or the `path` of an HTML file. A page is laid out
+`as: "card"`. An inline element (`<em id>` in a paragraph) shares the paragraph's text layer. Pass `html`, or the `path` of an HTML file. A page is laid out
 `width` px wide (1280 without one); `height` is the height of the view, for `vh` and percentages. A
 fragment of one element becomes that element's layer; several elements, or a page with a `<body>`,
 become a frame around them.
@@ -2518,7 +2518,8 @@ is not a browser, so lines can break at other words.
 No script runs and nothing is loaded from the network. Images are data URIs or local files, relative
 ones from the HTML file's folder, and every file read obeys the
 [read folders](#confining-file-access). An image that can't be read leaves a grey placeholder and a
-warning. HTML with more than 5,000 elements or more than 64 levels is refused.
+warning. HTML with more than 5,000 elements or more than 64 levels is refused, and so are
+styles that take more than 64 MB when counted for every element they reach.
 
 ### Importing SVG
 

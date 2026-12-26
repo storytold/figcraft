@@ -611,11 +611,22 @@ fn free_spot(s: &Session, w: f64, h: f64) -> Result<(f64, f64)> {
 /// An image file to place: no larger than a document takes an image from outside (#1114).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn read_path(path: &str) -> Result<Vec<u8>> {
-    crate::file_access::read_capped(path, figcraft_doc::ImageData::MAX_BYTES)
+    read_path_up_to(path, figcraft_doc::ImageData::MAX_BYTES)
+}
+
+/// A file of at most `max` bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn read_path_up_to(path: &str, max: u64) -> Result<Vec<u8>> {
+    crate::file_access::read_capped(path, max)
 }
 
 #[cfg(target_arch = "wasm32")]
 pub(super) fn read_path(path: &str) -> Result<Vec<u8>> {
+    read_path_up_to(path, 0)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn read_path_up_to(path: &str, _max: u64) -> Result<Vec<u8>> {
     Err(crate::EngineError::Other(format!("{path}: files can't be read in the browser")))
 }
 

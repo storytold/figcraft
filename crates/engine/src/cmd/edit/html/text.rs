@@ -68,6 +68,8 @@ struct Run {
     count: usize,
     /// (first char, element).
     spans: Vec<(usize, usize)>,
+    /// How many of the characters stay as written (`white-space: pre`): trimming ends there.
+    kept: usize,
 }
 
 impl Run {
@@ -80,7 +82,7 @@ impl Run {
     }
 
     fn trim_end(&mut self) {
-        while self.chars.ends_with(' ') {
+        while self.count > self.kept && self.chars.ends_with(' ') {
             self.chars.pop();
             self.count -= 1;
         }
@@ -91,12 +93,13 @@ impl Run {
 }
 
 /// The text `pieces` make in block `el`, or `None` when they are white space. `link` gives the
-/// address an element's text leads to.
+/// address an element's text leads to, `ink` how much of its colour shows (its opacity).
 pub(super) fn text(
     pieces: &[Piece],
     el: usize,
     styles: &[Style],
     link: &dyn Fn(usize) -> Option<String>,
+    ink: &dyn Fn(usize) -> f32,
     notes: &mut Notes,
     who: &str,
 ) -> Option<TextData> {
@@ -126,15 +129,19 @@ pub(super) fn text(
                         }
                         c => run.push(c, *by),
                     }
+                    if keep {
+                        run.kept = run.count;
+                    }
                 }
             }
         }
     }
     run.trim_end();
-    // A break that ends the block opens no line of its own.
+    // A break that ends the block opens no line of its own, in preformatted text neither.
     if run.chars.ends_with('\n') {
         run.chars.pop();
         run.count -= 1;
+        run.kept = run.kept.min(run.count);
         run.trim_end();
     }
     if run.chars.trim().is_empty() {
@@ -146,8 +153,10 @@ pub(super) fn text(
         let end = run.spans.get(i + 1).map_or(run.count, |(at, _)| *at);
         let Some(own) = styles.get(*by).filter(|_| *by != el) else { continue };
         let mut style = text_style(own, link(*by), notes, who);
-        if own.color() != block.color() {
-            style.fills = Some(vec![Paint::solid(own.color())]);
+        let mut color = own.color();
+        color.a *= ink(*by);
+        if color != block.color() {
+            style.fills = Some(vec![Paint::solid(color)]);
         }
         if style != t.style {
             t.runs.push(StyleRun { start: *start, end, style });

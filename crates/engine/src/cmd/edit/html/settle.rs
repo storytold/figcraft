@@ -1,7 +1,7 @@
 //! What a page only knows once its content is measured: which layers fill and which hug, items
 //! that give way in a full row, equal heights, absolute parts, gradients. Widths come first (text
 //! wraps by them), then heights, then the parts placed against finished boxes.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::{Document, HConstraint, LayoutMode, Node, NodeId, NodeKind, Sizing, TextAutoResize, VConstraint};
 use figcraft_geom::Affine;
@@ -149,21 +149,31 @@ fn give_way(doc: &mut Document, made: &Made, f: &Frame) -> bool {
     !given.is_empty()
 }
 
-/// Items that share a row in unequal parts (`flex: 2` beside `flex: 1`).
-fn share(doc: &mut Document, made: &Made, f: &Frame) -> bool {
-    let parts: Vec<(NodeId, f64)> = f.kids.iter().filter_map(|k| Some((*k, *made.shares.get(k)?))).collect();
-    let total: f64 = parts.iter().map(|p| p.1).sum();
+/// Items that share a row in unequal parts (`flex: 2` beside `flex: 1`). `bases` keeps the widths
+/// they had before they grew.
+fn share(doc: &mut Document, made: &Made, f: &Frame, bases: &mut BTreeMap<NodeId, f64>) -> bool {
+    let parts: Vec<(NodeId, (f64, bool))> = f.kids.iter().filter_map(|k| Some((*k, *made.shares.get(k)?))).collect();
+    let total: f64 = parts.iter().map(|p| p.1.0).sum();
     if total <= 0.0 {
         return false;
     }
-    // What is shared is the room inside their padding (CSS: a zero flex basis is a content size).
+    // What is shared is the room beside their own widths; of items that grow from nothing that is
+    // their padding (CSS: a zero flex basis is a content size).
     let pads = |id: NodeId| doc.node(id).and_then(|n| Some(insets(n, n.layout.as_ref()?))).map_or(0.0, |(_, r, _, l)| l + r);
-    let parts: Vec<(NodeId, f64, f64)> = parts.into_iter().map(|(id, part)| (id, part, pads(id))).collect();
+    let parts: Vec<(NodeId, f64, f64)> = parts
+        .into_iter()
+        .map(|(id, (part, from_nothing))| (id, part, if from_nothing { pads(id) } else { *bases.entry(id).or_insert_with(|| extent(doc, id, 0)) }))
+        .collect();
     let others: f64 = f.kids.iter().filter(|k| !made.shares.contains_key(k)).map(|k| extent(doc, *k, 0)).sum();
-    let free = (f.inner - others - parts.iter().map(|p| p.2).sum::<f64>() - f.gap * f.kids.len().saturating_sub(1) as f64).max(0.0);
+    let free = f.inner - others - parts.iter().map(|p| p.2).sum::<f64>() - f.gap * f.kids.len().saturating_sub(1) as f64;
+    // Without free space the items give way instead ([`give_way`]).
+    if free < 0.0 && parts.iter().any(|(id, ..)| bases.contains_key(id)) {
+        return false;
+    }
+    let free = free.max(0.0);
     let mut changed = false;
-    for (id, part, pad) in parts {
-        let w = pad + free * part / total;
+    for (id, part, base) in parts {
+        let w = base + free * part / total;
         if let Some(n) = doc.node_mut(id).filter(|n| (n.width - w).abs() > 0.01 || sizing(n, 0) != Sizing::Fixed) {
             fix(n, 0, w);
             changed = true;
@@ -182,8 +192,17 @@ fn largest_leads(doc: &mut Document, f: &Frame, wants: &BTreeSet<NodeId>, axis: 
     changed
 }
 
+/// What the passes over the widths remember.
+#[derive(Default)]
+struct Seen {
+    /// Hugging frames whose largest child leads.
+    led: BTreeSet<NodeId>,
+    /// The widths items had before they shared their row's free space.
+    bases: BTreeMap<NodeId, f64>,
+}
+
 /// One frame's children across. `measured`: its own width is final for this pass.
-fn widths_of(doc: &mut Document, made: &Made, id: NodeId, measured: bool, led: &mut BTreeSet<NodeId>) -> bool {
+fn widths_of(doc: &mut Document, made: &Made, id: NodeId, measured: bool, seen: &mut Seen) -> bool {
     let Some(f) = frame(doc, id) else { return false };
     let mut changed = false;
     if !f.hugs[0] {
@@ -197,10 +216,10 @@ fn widths_of(doc: &mut Document, made: &Made, id: NodeId, measured: bool, led: &
     }
     let row = f.mode == LayoutMode::Horizontal;
     if f.hugs[0] {
-        return !row && led.insert(id) && largest_leads(doc, &f, &made.fill[0], 0);
+        return !row && seen.led.insert(id) && largest_leads(doc, &f, &made.fill[0], 0);
     }
     if row && !f.wrap {
-        return share(doc, made, &f) || give_way(doc, made, &f);
+        return share(doc, made, &f, &mut seen.bases) || give_way(doc, made, &f);
     }
     if f.mode == LayoutMode::Grid {
         return false;
@@ -220,14 +239,14 @@ fn widths_of(doc: &mut Document, made: &Made, id: NodeId, measured: bool, led: &
     changed
 }
 
-fn widths(doc: &mut Document, made: &Made, led: &mut BTreeSet<NodeId>) {
+fn widths(doc: &mut Document, made: &Made, seen: &mut Seen) {
     for _ in 0..MAX_PASSES {
         layout_page(doc, made.root, &TextMeasure);
         // Below a frame that changed, this pass's measurements no longer hold.
         let mut stale = BTreeSet::new();
         for id in doc.subtree(made.root) {
             let measured = !doc.node(id).and_then(|n| n.parent).is_some_and(|p| stale.contains(&p));
-            if widths_of(doc, made, id, measured, led) || !measured {
+            if widths_of(doc, made, id, measured, seen) || !measured {
                 stale.insert(id);
             }
         }
@@ -242,7 +261,7 @@ fn widths(doc: &mut Document, made: &Made, led: &mut BTreeSet<NodeId>) {
 fn level_rows(doc: &mut Document, made: &mut Made, f: &Frame) {
     let top = |doc: &Document, k: NodeId| doc.node(k).map_or(0, |n| (n.transform.translation().y * 4.0).round() as i64);
     let spans = |doc: &Document, k: NodeId| doc.node(k).is_some_and(|n| n.child_layout.row_span() > 1);
-    let mut rows = std::collections::BTreeMap::<i64, f64>::new();
+    let mut rows = BTreeMap::<i64, f64>::new();
     for k in f.kids.iter().filter(|k| !spans(doc, **k)) {
         let tallest = rows.entry(top(doc, *k)).or_default();
         *tallest = tallest.max(extent(doc, *k, 1));
@@ -335,12 +354,13 @@ fn place(doc: &mut Document, made: &mut Made, a: &Absolute) -> bool {
         let whole = Some(room[axis]);
         let edge = |l: Option<Len>| l.and_then(|l| l.of(whole));
         let (start, end) = (edge(ends[axis].0), edge(ends[axis].1));
+        let margins = if axis == 0 { a.margin[3] + a.margin[1] } else { a.margin[0] + a.margin[2] };
         let want = match (a.size[axis], start, end) {
             (Some(l), ..) => l.of(whole).map(|v| v + a.around[axis]),
-            (None, Some(s), Some(e)) if is_layer_of_boxes => Some(room[axis] - s - e),
+            (None, Some(s), Some(e)) if is_layer_of_boxes => Some(room[axis] - s - e - margins),
             // As wide as its content, but no wider than the room beside its edge.
             (None, s, e) if axis == 0 && is_layer_of_boxes && !made.nowrap.contains(&a.node) => {
-                Some(room[0] - s.or(e).unwrap_or(0.0)).filter(|w| *w > 0.0 && now[0] > w + 0.5)
+                Some(room[0] - s.or(e).unwrap_or(0.0) - margins).filter(|w| *w > 0.0 && now[0] > w + 0.5)
             }
             _ => None,
         };
@@ -414,9 +434,9 @@ pub(super) fn settle(doc: &mut Document, made: &mut Made) {
     // Containers before the parts inside them.
     let mut absolute = std::mem::take(&mut made.absolute);
     absolute.sort_by_key(|a| doc.ancestors(a.node).len());
-    let mut led = BTreeSet::new();
+    let mut seen = Seen::default();
     for _ in 0..4 {
-        widths(doc, made, &mut led);
+        widths(doc, made, &mut seen);
         heights(doc, made);
         let changed = absolute.iter().fold(false, |changed, a| place(doc, made, a) | changed);
         if !changed {

@@ -2,11 +2,14 @@
 //! child and next-sibling combinators, and the structural pseudo-classes. A selector with
 //! anything else is left out whole and noted, never matched loosely.
 use super::dom::{Dom, Element, HTML};
-use super::{Notes, parts};
+use super::{Notes, parts, pieces};
 
 const MAX_RULES: usize = 5_000;
 /// Selector tests one page may take.
 const MAX_WORK: usize = 60_000_000;
+
+/// CSS counts only these as white space; a no-break space is part of a name.
+const SPACE: [char; 5] = [' ', '\t', '\n', '\r', '\x0c'];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Combinator {
@@ -26,9 +29,11 @@ enum Pseudo {
 #[derive(Default)]
 struct Compound {
     tag: Option<String>,
-    id: Option<String>,
+    ids: Vec<String>,
     classes: Vec<String>,
     pseudo: Vec<Pseudo>,
+    /// The pseudo-classes as written: `:only-child` is one, tested as two.
+    pseudo_count: usize,
 }
 
 pub(super) struct Selector {
@@ -42,7 +47,7 @@ fn name_end(s: &str) -> usize {
 }
 
 fn nth(arg: &str) -> Option<Pseudo> {
-    let a: String = arg.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    let a: String = arg.chars().filter(|c| !SPACE.contains(c)).collect::<String>().to_ascii_lowercase();
     let (n, b) = match a.as_str() {
         "odd" => (2, 1),
         "even" => (2, 0),
@@ -81,7 +86,7 @@ impl Compound {
             rest = body.get(end..)?;
             match kind {
                 '.' => c.classes.push(name.to_string()),
-                '#' => c.id = Some(name.to_string()),
+                '#' => c.ids.push(name.to_string()),
                 ':' => c.pseudo.extend(match name {
                     "root" => vec![Pseudo::Root],
                     "link" => vec![Pseudo::Link],
@@ -97,13 +102,18 @@ impl Compound {
                 }),
                 _ => return None,
             }
+            c.pseudo_count += usize::from(kind == ':');
         }
         Some(c)
     }
 
-    fn matches(&self, dom: &Dom, i: usize, e: &Element) -> bool {
-        self.tag.as_ref().is_none_or(|t| *t == e.tag)
-            && self.id.as_ref().is_none_or(|id| *id == e.id)
+    /// Counts its tests in `work` before it makes them, and makes none once that is used up.
+    fn matches(&self, dom: &Dom, i: usize, e: &Element, work: &mut usize) -> bool {
+        // Eight comparisons of names or places cost about what one step along the tree does.
+        *work = work.saturating_add(1 + (self.ids.len() + self.pseudo.len() + self.classes.len().saturating_mul(e.classes.len())) / 8);
+        *work <= MAX_WORK
+            && self.tag.as_ref().is_none_or(|t| *t == e.tag)
+            && self.ids.iter().all(|id| *id == e.id)
             && self.classes.iter().all(|c| e.classes.contains(c))
             && self.pseudo.iter().all(|p| match p {
                 Pseudo::Root => i == HTML,
@@ -130,22 +140,22 @@ impl Selector {
             }
             if depth == 0 && matches!(c, '>' | '+') {
                 spaced.extend([' ', c, ' ']);
-            } else if depth == 0 || !c.is_whitespace() {
+            } else if depth == 0 || !SPACE.contains(&c) {
                 spaced.push(c);
             }
         }
         let mut chain = Vec::new();
         let mut how = Combinator::Descendant;
         let mut weight = (0, 0, 0);
-        for word in spaced.split_whitespace() {
+        for word in spaced.split(SPACE).filter(|w| !w.is_empty()) {
             match word {
                 ">" | "+" if chain.is_empty() || how != Combinator::Descendant => return None,
                 ">" => how = Combinator::Child,
                 "+" => how = Combinator::Next,
                 word => {
                     let c = Compound::parse(word)?;
-                    weight.0 += u32::from(c.id.is_some());
-                    weight.1 += (c.classes.len() + c.pseudo.len()) as u32;
+                    weight.0 += c.ids.len() as u32;
+                    weight.1 += (c.classes.len() + c.pseudo_count) as u32;
                     weight.2 += u32::from(c.tag.is_some());
                     chain.push((std::mem::replace(&mut how, Combinator::Descendant), c));
                 }
@@ -157,17 +167,13 @@ impl Selector {
     /// Whether the selector picks element `i`. The elements each step may stand on are kept as a
     /// set, so nested descendant steps cost their number times the depth, never their product.
     pub fn matches(&self, dom: &Dom, i: usize, work: &mut usize) -> bool {
-        *work += 1;
-        if !self.chain.last().zip(dom.els.get(i)).is_some_and(|((_, last), e)| last.matches(dom, i, e)) {
+        if !self.chain.last().zip(dom.els.get(i)).is_some_and(|((_, last), e)| last.matches(dom, i, e, work)) {
             return false;
         }
         let mut at = vec![i];
-        for (k, (how, compound)) in self.chain.iter().enumerate().rev() {
-            *work += at.len();
-            at.retain(|i| dom.els.get(*i).is_some_and(|e| compound.matches(dom, *i, e)));
-            if at.is_empty() || k == 0 {
-                break;
-            }
+        // Each compound's combinator leads to the compound before it.
+        let before = self.chain.iter().rev().skip(1).map(|(_, compound)| compound);
+        for ((how, _), compound) in self.chain.iter().rev().zip(before) {
             let mut next = std::collections::BTreeSet::new();
             for e in at.iter().filter_map(|i| dom.els.get(*i)) {
                 match how {
@@ -181,9 +187,12 @@ impl Selector {
                     }
                 }
             }
-            at = next.into_iter().collect();
+            at = next.into_iter().filter(|i| dom.els.get(*i).is_some_and(|e| compound.matches(dom, *i, e, work))).collect();
+            if at.is_empty() {
+                return false;
+            }
         }
-        !at.is_empty()
+        true
     }
 }
 
@@ -218,13 +227,13 @@ pub(super) struct Rule {
     pub decls: std::rc::Rc<[Decl]>,
 }
 
-fn without_comments(css: &str) -> String {
+pub(super) fn without_comments(css: &str) -> String {
     let mut out = String::with_capacity(css.len());
     let mut rest = css;
     let mut quote = None;
     while let Some(c) = rest.chars().next() {
         if quote.is_none() && rest.starts_with("/*") {
-            rest = rest.split_once("*/").map_or("", |(_, r)| r);
+            rest = rest.get(2..).and_then(|r| r.split_once("*/")).map_or("", |(_, r)| r);
             out.push(' ');
             continue;
         }
@@ -270,7 +279,7 @@ pub(super) fn rules(css: &str, notes: &mut Notes) -> Result<Vec<Rule>, String> {
     let mut out = Vec::new();
     let mut pos = 0;
     while let Some(open) = css.get(pos..).and_then(|s| s.find(['{', ';'])).map(|i| i + pos) {
-        let head = css.get(pos..open).unwrap_or("").trim().trim_start_matches('}').trim();
+        let head = css.get(pos..open).unwrap_or("").trim_matches(SPACE).trim_start_matches('}').trim_matches(SPACE);
         if css.as_bytes().get(open) == Some(&b';') {
             if head.starts_with('@') && !head.starts_with("@charset") {
                 notes.add(&format!("`{}` is ignored", head.split_whitespace().next().unwrap_or("@")), "");
@@ -289,7 +298,7 @@ pub(super) fn rules(css: &str, notes: &mut Notes) -> Result<Vec<Rule>, String> {
             continue;
         }
         let decls: std::rc::Rc<[Decl]> = declarations(css.get(open + 1..end).unwrap_or("")).into();
-        for text in parts(head, b',') {
+        for text in pieces(head, b',').map(|t| t.trim_matches(SPACE)).filter(|t| !t.is_empty()) {
             match Selector::parse(text) {
                 Some(selector) => out.push(Rule { selector, decls: decls.clone() }),
                 None => notes.add("a selector is not supported, so its rule is ignored", text),

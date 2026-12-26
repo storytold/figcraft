@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::css::blocks::{MAX_BYTES, parts};
+use super::css::blocks::{MAX_BYTES, parts, pieces};
 use super::css::paint::function;
 use super::css::{css_color, number, paint, px, quoted, typography};
 use crate::params::{boolean, get, num, num_or, string};
@@ -81,7 +81,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let (html, base) = match (string(p, "html"), string(p, "path")) {
         (Some(html), None) => (html, None),
         (None, Some(path)) => {
-            let bytes = crate::cmd::create::read_path(&path)?;
+            let bytes = crate::cmd::create::read_path_up_to(&path, MAX_BYTES as u64)?;
             let html = String::from_utf8(bytes).map_err(|_| bad(CMD, format!("{path} is not UTF-8 text")))?;
             (html, std::path::Path::new(&path).parent().map(std::path::Path::to_path_buf))
         }
@@ -113,7 +113,8 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     warnings.extend(super::props::font_warnings(doc, &layers, &serde_json::Map::from_iter([("fontFamily".to_string(), Value::Null)])));
     let ids: serde_json::Map<String, Value> = made.ids.into_iter().map(|(k, id)| (k, json!(id))).collect();
     if boolean(p, "select").unwrap_or(true) {
-        ds.selection = vec![root];
+        // The parent may be on another page.
+        super::select_and_page(s, vec![root])?;
     }
     let mut out = json!({"id": root, "ids": ids, "layers": layers.len(), "width": width, "height": height});
     if !warnings.is_empty() {

@@ -1,5 +1,8 @@
 //! The element tree of an HTML page or fragment, built on craft-html's tokenizer. Scripts never
 //! run; what is not laid out (scripts, forms' controls, media) is left out and noted.
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
 use craft_html::{Lexer, Options, Tag, Token, escape_dq, unescape};
 
 use super::Notes;
@@ -20,7 +23,7 @@ pub(super) struct Element {
     pub tag: String,
     pub id: String,
     pub classes: Vec<String>,
-    pub attrs: Vec<(String, String)>,
+    pub attrs: BTreeMap<String, String>,
     pub parent: Option<usize>,
     pub children: Vec<Child>,
     /// The element before it in its parent, and its place among the parent's elements (from 1).
@@ -32,7 +35,7 @@ pub(super) struct Element {
 
 impl Element {
     pub fn attr(&self, name: &str) -> Option<&str> {
-        self.attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+        self.attrs.get(name).map(String::as_str)
     }
 
     /// The element as a person names it: `p.note`, `div#hero`.
@@ -43,15 +46,14 @@ impl Element {
 
     fn take_attrs(&mut self, tag: &Tag<'_>) {
         for (name, value) in tag.attributes() {
-            let name = name.to_ascii_lowercase();
-            match name.as_str() {
+            // Of an attribute written twice the first counts.
+            let Entry::Vacant(free) = self.attrs.entry(name.to_ascii_lowercase()) else { continue };
+            match free.key().as_str() {
                 "id" => self.id = value.trim().to_string(),
                 "class" => self.classes = value.split_ascii_whitespace().map(str::to_string).collect(),
                 _ => {}
             }
-            if !self.attrs.iter().any(|(k, _)| *k == name) {
-                self.attrs.push((name, value));
-            }
+            free.insert(value);
         }
     }
 }
@@ -116,8 +118,13 @@ impl Builder<'_> {
         }
     }
 
-    fn text(&mut self, text: String) {
+    fn text(&mut self, mut text: String) {
         let Some(e) = self.open.last().and_then(|i| self.dom.els.get_mut(*i)) else { return };
+        // The line break after `<pre>` is not part of it.
+        if e.tag == "pre" && e.children.is_empty() {
+            let line = text.strip_prefix("\r\n").or_else(|| text.strip_prefix('\n')).map(str::to_string);
+            text = line.unwrap_or(text);
+        }
         if let Some(Child::Text(t)) = e.children.last_mut() {
             t.push_str(&text);
         } else {
@@ -155,7 +162,12 @@ impl Builder<'_> {
 /// The markup of the `svg` element whose start tag was just read, up to its end tag.
 fn svg_markup(lexer: &mut Lexer<'_, '_>, src: &str, tag: &Tag<'_>) -> String {
     let mut out = String::from("<svg");
+    let mut seen = std::collections::BTreeSet::new();
     for (name, value) in tag.attributes().filter(|(n, _)| !matches!(n.to_ascii_lowercase().as_str(), "class" | "style" | "width" | "height")) {
+        // XML refuses an attribute written twice.
+        if !seen.insert(name.to_string()) {
+            continue;
+        }
         out.push_str(&format!(" {name}=\"{}\"", escape_dq(&value)));
     }
     if !tag.has("xmlns") {
@@ -183,6 +195,27 @@ fn svg_markup(lexer: &mut Lexer<'_, '_>, src: &str, tag: &Tag<'_>) -> String {
     out.push_str(src.get(start..end).unwrap_or(""));
     out.push_str("</svg>");
     out
+}
+
+/// Skip the content of the `name` element whose start tag was just read. Elements of the same name
+/// nest, except in those that hold plain text.
+fn skip(lexer: &mut Lexer<'_, '_>, name: &str) {
+    if matches!(name, "script" | "noscript" | "iframe" | "textarea") {
+        let _ = lexer.raw_content(name);
+        return;
+    }
+    let mut depth = 1;
+    while depth > 0 {
+        match lexer.next() {
+            Some(Token::Start(t)) if matches!(t.name.as_str(), "style" | "script") && !t.self_close => {
+                let _ = lexer.raw_content(&t.name);
+            }
+            Some(Token::Start(t)) if t.name == name && !t.self_close => depth += 1,
+            Some(Token::End(n)) if n == name => depth -= 1,
+            Some(_) => {}
+            None => return,
+        }
+    }
 }
 
 pub(super) fn parse(src: &str, notes: &mut Notes) -> Result<Dom, String> {
@@ -230,7 +263,7 @@ pub(super) fn parse(src: &str, notes: &mut Notes) -> Result<Dom, String> {
             name if is_left_out(name) => {
                 b.notes.add(&format!("<{name}> is left out"), "");
                 if !tag.self_close {
-                    let _ = lexer.raw_content(name);
+                    skip(&mut lexer, name);
                 }
             }
             "input" | "embed" => b.notes.add(&format!("<{}> is left out", tag.name), ""),

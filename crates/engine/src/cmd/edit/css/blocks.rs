@@ -51,14 +51,17 @@ impl Context {
 }
 
 pub(in crate::cmd::edit) fn parts(text: &str, delimiter: u8) -> impl Iterator<Item = &str> {
+    pieces(text, delimiter).map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// [`parts`] as they are written, white space and empty ones included.
+pub(in crate::cmd::edit) fn pieces(text: &str, delimiter: u8) -> impl Iterator<Item = &str> {
     let mut context = Context::default();
     // str::split asks the predicate about each character in order.
     text.split(move |c: char| {
         let byte = u8::try_from(c as u32).unwrap_or(0);
         context.at_top(byte) && if delimiter == b' ' { byte.is_ascii_whitespace() } else { byte == delimiter }
     })
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
 }
 
 fn annotation(text: &str) -> bool {

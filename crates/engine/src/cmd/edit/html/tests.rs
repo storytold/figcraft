@@ -280,3 +280,131 @@ fn hostile_input_is_bounded() {
         let _ = s.execute("node.createFromHtml", &json!({"html": junk}));
     }
 }
+
+#[test]
+fn selectors_count_as_css_counts_them() {
+    let red = |css: &str, html: &str| {
+        let p = Page::html(&format!("<style>{css}</style>{html}"));
+        p.node("x").fills == vec![figcraft_color::Paint::solid(super::css_color("red").unwrap())]
+    };
+    assert!(!red("#a#x{color:red}", "<p id=x>x</p>"), "both ids have to match");
+    assert!(red("#x#x{color:red} #x.c{color:blue}", "<p id=x class=c>x</p>"), "a repeated id counts twice");
+    assert!(!red("p:only-child{color:red} p.item{color:blue}", "<div><p id=x class=item>x</p></div>"), "`:only-child` is one pseudo-class");
+    assert!(red(".a\u{a0}b{color:red}", "<p id=x class='a\u{a0}b'>x</p>"), "a no-break space is part of a name");
+    assert!(red("div > p + p.c{color:red}", "<div><p>a</p><p id=x class=c>x</p></div>"));
+    assert!(!red("div > p + p.c{color:red}", "<div><p id=x class=c>x</p></div>"));
+    assert!(red("/*/ p{color:blue} */ p{color:red}", "<p id=x>x</p>"), "`/*/` only opens a comment");
+    assert!(red("#x{color:red}", "<p id=x id=y>x</p>"), "the first of two attributes counts");
+    let p = Page::html("<p id=x style='color:red;/* a; b:c */background-color:blue'>x</p>");
+    assert!(p.left_out().is_empty() && !p.node("x").fills.is_empty(), "{}", p.out);
+}
+
+#[test]
+fn inline_elements_keep_their_ids_opacity_and_initial_values() {
+    let p = Page::html(
+        "<p id=p>Hello <em id=word>world</em><span style='opacity:.5'> half <b style='opacity:50%'>less</b></span><i style='visibility:hidden'>gone</i></p>
+         <div style='color:red;font-size:40px'><p id=plain style='color:initial;font-size:INITIAL'>X</p></div>
+         <p id=mixed>See <a id=link href='https://example.com'><img width=10 src='data:,'></a></p>",
+    );
+    assert_eq!(p.id("word"), p.id("p"));
+    assert!(close(p.at("link").width(), 10.0), "the link's id is its picture's");
+    let t = p.node("p").kind.text().unwrap();
+    let alpha = |word: &str| {
+        let at = t.characters.find(word).unwrap();
+        let run = t.runs.iter().find(|r| r.start <= at && at < r.end).unwrap();
+        match run.style.fills.as_deref() {
+            Some([one]) => match &one.kind {
+                PaintKind::Solid { color } => color.a * one.opacity,
+                _ => panic!("not a colour"),
+            },
+            _ => 1.0,
+        }
+    };
+    assert!((alpha("half") - 0.5).abs() < 0.01 && (alpha("less") - 0.25).abs() < 0.01 && alpha("gone") == 0.0, "{:?}", t.runs);
+    assert_eq!(p.node("plain").kind.text().unwrap().style.font_size, 16.0);
+    assert_eq!(p.node("plain").fills, vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)]);
+}
+
+#[test]
+fn preformatted_text_and_skipped_elements() {
+    let p = Page::html(
+        "<pre id=a>\ncode  </pre><pre id=b>one\n</pre><p id=c>plain  </p><template><template></template>Hidden</template><p id=d>Shown</p>",
+    );
+    let t = |n: &str| p.node(n).kind.text().unwrap().characters.clone();
+    assert_eq!((t("a").as_str(), t("b").as_str(), t("c").as_str()), ("code  ", "one", "plain"));
+    let all: String = p.s.doc().unwrap().nodes().filter_map(|n| n.kind.text().map(|t| t.characters.clone())).collect();
+    assert!(!all.contains("Hidden") && all.contains("Shown"), "{all}");
+}
+
+#[test]
+fn a_drawing_with_a_colour_of_its_own_is_read() {
+    let p = Page::html(
+        "<div><svg id=s color=red fill=currentColor FILL=blue width=24 height=24 viewBox='0 0 24 24'><path d='M0 0h24v24H0z'/></svg></div>",
+    );
+    assert!(p.left_out().is_empty() && p.s.doc().unwrap().subtree(p.id("s")).len() > 1, "{}", p.out);
+}
+
+#[test]
+fn growing_items_keep_the_width_they_start_from() {
+    let row = |a: &str, b: &str| {
+        let p = Page::html(&format!(
+            "<div style='display:flex;width:600px'><div id=a style='height:9px;{a}'></div><div id=b style='height:9px;{b}'></div></div>"
+        ));
+        (p.at("a").width(), p.at("b").width())
+    };
+    let (a, b) = row("width:100px;flex-grow:2", "width:100px;flex-grow:1");
+    assert!(close(a, 1100.0 / 3.0) && close(b, 700.0 / 3.0), "{a} {b}");
+    let (a, b) = row("width:100px;flex-grow:1", "width:200px;flex-grow:1");
+    assert!(close(a, 250.0) && close(b, 350.0), "{a} {b}");
+    let (a, b) = row("flex:2", "flex:1");
+    assert!(close(a, 400.0) && close(b, 200.0), "{a} {b}");
+    let (a, b) = row("width:500px;flex-grow:2", "width:500px;flex-grow:1");
+    assert!(close(a, 300.0) && close(b, 300.0), "{a} {b}");
+}
+
+#[test]
+fn margins_and_percentage_padding_take_from_the_container() {
+    let p = Page::html(
+        "<div id=box style='position:relative;width:200px;height:100px'><div id=in style='position:absolute;inset:0;margin:5px 10px'><div id=deep style='height:4px'></div></div></div>
+         <div style='width:200px'><div id=pad style='padding:10%'><div id=kid style='height:20px'></div></div></div>",
+    );
+    let (b, i, deep) = (p.at("box"), p.at("in"), p.at("deep"));
+    assert!(close(i.x0 - b.x0, 10.0) && close(b.x1 - i.x1, 10.0) && close(i.y0 - b.y0, 5.0) && close(b.y1 - i.y1, 5.0), "{b:?} {i:?}");
+    assert!(close(deep.width(), 180.0), "{deep:?}");
+    let (pad, kid) = (p.at("pad"), p.at("kid"));
+    assert!(close(pad.height(), 60.0) && close(kid.x0 - pad.x0, 20.0) && close(kid.width(), 160.0), "{pad:?} {kid:?}");
+    assert!(p.left_out().is_empty(), "{}", p.out);
+}
+
+#[test]
+fn a_layer_on_another_page_is_selected_there() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    s.execute("page.add", &json!({})).unwrap();
+    let second = s.page().unwrap();
+    assert_ne!(first, second);
+    s.execute("node.createFromHtml", &json!({"html": "<p>x", "parent": first, "select": false})).unwrap();
+    assert_eq!(s.page().unwrap(), second);
+    let out = s.execute("node.createFromHtml", &json!({"html": "<p>x", "parent": first})).unwrap();
+    assert_eq!(s.page().unwrap(), first);
+    assert_eq!(s.ds().unwrap().selection, vec![crate::params::id_of(&out["id"]).unwrap()]);
+}
+
+#[test]
+fn costly_styles_are_bounded() {
+    let mut s = Session::new();
+    let mut run = |html: String| s.execute("node.createFromHtml", &json!({"html": html}));
+    let long = "a".repeat(1 << 20);
+    let divs = "<div></div>".repeat(4_900);
+    let error = |r: crate::Result<Value>| r.unwrap_err().to_string();
+    assert!(error(run(format!("<style>div{{font-family:{long}}}</style>{divs}"))).contains("styles"));
+    assert!(error(run(format!("<body style='font-family:{long}'>{divs}"))).contains("styles"), "inherited");
+    assert!(error(run(format!("<style>:root{{--a:{long}}} div{{--b:1}}</style>{divs}"))).contains("styles"), "variables");
+    let classes = "a ".repeat(100_000);
+    assert!(error(run(format!("<style>{}{{color:red}}</style><p class='{classes}z'>x", ".z".repeat(100_000)))).contains("too much work"));
+    let nested = format!("{}1px{}", "repeat(1,".repeat(100_000), ")".repeat(100_000));
+    for tracks in [nested.as_str(), "repeat(1000000000000,none)", "repeat(1000000000000,)"] {
+        let out = run(format!("<div style='display:grid;grid-template-columns:{tracks}'><p>x</p></div>")).unwrap();
+        assert!(out["warnings"].to_string().contains("grid-template-columns"), "{out}");
+    }
+}

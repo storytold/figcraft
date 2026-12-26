@@ -6,7 +6,7 @@ use std::rc::Rc;
 use figcraft_color::Color;
 
 use super::dom::Dom;
-use super::selector::{Decl, declarations, rules, within_budget};
+use super::selector::{Decl, declarations, rules, within_budget, without_comments};
 use super::{Notes, css_color, number, parts};
 
 type Vars = BTreeMap<String, String>;
@@ -14,6 +14,10 @@ type Vars = BTreeMap<String, String>;
 /// Expansions of `var()` one page may take, and the longest value one may give.
 const MAX_VAR_STEPS: usize = 500_000;
 const MAX_VAR_BYTES: usize = 32 * 1024 * 1024;
+/// What the styles of all elements may hold together, each value counted for every element it reaches.
+const MAX_STYLE_BYTES: usize = 64 * 1024 * 1024;
+/// The longest colour `currentColor` stands for: a value may name it many times.
+const MAX_COLOR_BYTES: usize = 128;
 
 const INHERITED: &[&str] = &[
     "color",
@@ -224,8 +228,29 @@ impl Style {
         self.get("color").and_then(css_color).unwrap_or(Color::BLACK)
     }
 
+    /// From 0 to 1; `visibility` is not in it.
+    pub fn opacity(&self) -> f64 {
+        let v = self.get("opacity").and_then(|o| o.strip_suffix('%').and_then(number).map(|p| p / 100.0).or_else(|| number(o)));
+        v.unwrap_or(1.0).clamp(0.0, 1.0)
+    }
+
     pub fn display(&self) -> &str {
         self.get("display").unwrap_or("inline")
+    }
+
+    /// Turn percentages of the padding into px: all four sides are parts of the container's `width`.
+    pub fn resolve_padding(&mut self, width: f64) {
+        for side in SIDES {
+            let name = format!("padding-{side}");
+            if let Some(Len::Pct(p)) = self.len(&name) {
+                self.props.insert(name, format!("{}px", width * p / 100.0));
+            }
+        }
+    }
+
+    /// Whether there is padding on `side`, also where its width isn't known yet.
+    pub fn is_padded(&self, side: &str) -> bool {
+        matches!(self.len(&format!("padding-{side}")), Some(Len::Px(v) | Len::Pct(v)) if v > 0.0)
     }
 
     pub fn padding(&self) -> [f64; 4] {
@@ -257,7 +282,10 @@ impl Style {
 
     /// Whether the element draws or spaces a box of its own around its content.
     pub fn has_box(&self) -> bool {
-        self.has_background() || self.padding().iter().chain(&self.borders()).any(|v| *v > 0.0) || self.get("box-shadow").is_some_and(|v| v != "none")
+        self.has_background()
+            || SIDES.iter().any(|s| self.is_padded(s))
+            || self.borders().iter().any(|v| *v > 0.0)
+            || self.get("box-shadow").is_some_and(|v| v != "none")
     }
 
     fn set(&mut self, name: &str, value: &str, notes: &mut Notes, who: &str) {
@@ -448,6 +476,15 @@ fn font_size(v: &str, parent: f64) -> Option<f64> {
     }
 }
 
+/// Count `bytes` more of computed styles, before they are copied.
+fn spend(held: &mut usize, bytes: usize) -> Result<(), String> {
+    *held = held.saturating_add(bytes);
+    if *held > MAX_STYLE_BYTES {
+        return Err(format!("the styles of all elements together take more than {} MB: use shorter values or fewer elements", MAX_STYLE_BYTES >> 20));
+    }
+    Ok(())
+}
+
 /// What decides between declarations: `!important`, where they come from, how exact the selector is.
 type Strength = (bool, u8, (u32, u32, u32));
 
@@ -456,7 +493,7 @@ pub(super) fn compute(dom: &Dom, view: (f64, Option<f64>), notes: &mut Notes) ->
     let builtin = rules(include_str!("ua.css"), &mut Notes::default())?;
     let own = rules(&dom.css, notes)?;
     let mut out: Vec<Style> = Vec::with_capacity(dom.els.len());
-    let (mut work, mut steps, mut root_size) = (0, 0, 16.0);
+    let (mut work, mut steps, mut held, mut root_size) = (0, 0, 0, 16.0);
     for (i, e) in dom.els.iter().enumerate() {
         let parent = e.parent.and_then(|p| out.get(p));
         let who = e.label();
@@ -469,7 +506,10 @@ pub(super) fn compute(dom: &Dom, view: (f64, Option<f64>), notes: &mut Notes) ->
         }
         within_budget(work)?;
         if let Some(inline) = e.attr("style") {
-            hits.push(((false, 2, (0, 0, 0)), declarations(inline).into()));
+            hits.push(((false, 2, (0, 0, 0)), declarations(&without_comments(inline)).into()));
+        }
+        for (_, ds) in &hits {
+            spend(&mut held, ds.iter().map(|d| d.name.len() + d.value.len() + 16).sum())?;
         }
         let mut decls: Vec<_> = hits.iter().flat_map(|(key, ds)| ds.iter().map(move |d| ((d.important, key.1, key.2), d))).collect();
         decls.sort_by_key(|(key, _)| *key);
@@ -477,7 +517,12 @@ pub(super) fn compute(dom: &Dom, view: (f64, Option<f64>), notes: &mut Notes) ->
         let mut style = Style { font_size: parent.map_or(16.0, |p| p.font_size), ..Style::default() };
         if let Some(p) = parent {
             style.vars = p.vars.clone();
+            spend(&mut held, INHERITED.iter().filter_map(|k| p.props.get(*k)).map(String::len).sum())?;
             style.props.extend(INHERITED.iter().filter_map(|k| Some(((*k).to_string(), p.props.get(*k)?.clone()))));
+        }
+        // An element with variables of its own gets a copy of those above it.
+        if decls.iter().any(|(_, d)| d.name.starts_with("--")) {
+            spend(&mut held, style.vars.iter().map(|(k, v)| k.len() + v.len() + 16).sum())?;
         }
         for (_, d) in decls.iter().filter(|(_, d)| d.name.starts_with("--")) {
             Rc::make_mut(&mut style.vars).insert(d.name.clone(), d.value.clone());
@@ -489,14 +534,22 @@ pub(super) fn compute(dom: &Dom, view: (f64, Option<f64>), notes: &mut Notes) ->
                 continue;
             };
             for (name, value) in longhands(&d.name, &value, notes, &who) {
+                spend(&mut held, value.len())?;
                 match value.to_ascii_lowercase().as_str() {
                     "inherit" => match parent.and_then(|p| p.get(&name)) {
                         Some(v) => style.set(&name, v, notes, &who),
                         None => drop(style.props.remove(&name)),
                     },
-                    "initial" | "unset" | "revert" => match parent.and_then(|p| p.get(&name)).filter(|_| INHERITED.contains(&name.as_str())) {
-                        Some(v) if value != "initial" => style.set(&name, v, notes, &who),
+                    "initial" => match name.as_str() {
+                        // Without a value these take the parent's, or none.
+                        "color" => style.set(&name, "#000000", notes, &who),
+                        "font-size" => style.set(&name, "medium", notes, &who),
+                        "list-style-type" => style.set(&name, "disc", notes, &who),
                         _ => drop(style.props.remove(&name)),
+                    },
+                    "unset" | "revert" => match parent.and_then(|p| p.get(&name)).filter(|_| INHERITED.contains(&name.as_str())) {
+                        Some(v) => style.set(&name, v, notes, &who),
+                        None => drop(style.props.remove(&name)),
                     },
                     _ => style.set(&name, &value, notes, &who),
                 }
@@ -526,10 +579,12 @@ fn settle(style: &mut Style, parent: Option<&Style>, root: (&mut f64, bool), vie
     let units = Units { em: style.font_size, rem: *root.0, view };
     let inherited = parent.and_then(|p| p.get("color")).unwrap_or("#000000").to_string();
     let color = style.get("color").map_or_else(|| inherited.clone(), |v| resolved(v, units, &inherited));
-    if css_color(&color).is_none() {
+    let usable = color.len() <= MAX_COLOR_BYTES && css_color(&color).is_some();
+    if !usable {
         notes.add(&format!("`color: {color}` is not supported"), who);
     }
-    style.props.insert("color".into(), if css_color(&color).is_some() { color.clone() } else { inherited });
+    style.props.insert("color".into(), if usable { color.clone() } else { inherited.clone() });
+    let color = if usable { color } else { inherited };
     let lengths: Vec<String> = style.props.keys().filter(|k| !matches!(k.as_str(), "font-family" | "font-size" | "color")).cloned().collect();
     for name in lengths {
         let Some(v) = style.props.get(&name).map(|v| resolved(v, units, &color)) else { continue };

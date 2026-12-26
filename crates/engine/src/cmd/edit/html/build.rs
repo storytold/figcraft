@@ -37,8 +37,8 @@ pub(super) struct Made {
     pub fill: [BTreeSet<NodeId>; 2],
     /// How much a row's items give way when they don't fit (1 when not listed).
     pub shrink: BTreeMap<NodeId, f64>,
-    /// Items that share a row's free space in unequal parts.
-    pub shares: BTreeMap<NodeId, f64>,
+    /// Items that share a row's free space in unequal parts, and whether they grow from nothing.
+    pub shares: BTreeMap<NodeId, (f64, bool)>,
     /// Texts that stay on one line.
     pub nowrap: BTreeSet<NodeId>,
     /// Layers whose minimum height is their row's ([`super::settle`]).
@@ -91,6 +91,8 @@ struct Builder<'a> {
     styles: &'a [Style],
     /// Where the page goes: absolute parts never land there.
     outside: NodeId,
+    /// The width of each element's container, once known: percentages of its padding refer to it.
+    within: BTreeMap<usize, f64>,
     made: Made,
 }
 
@@ -143,7 +145,11 @@ fn axes(flow: Flow) -> ([usize; 2], [usize; 2]) {
 
 impl Builder<'_> {
     fn style(&self, el: usize) -> Style {
-        self.styles.get(el).cloned().unwrap_or_default()
+        let mut s = self.styles.get(el).cloned().unwrap_or_default();
+        if let Some(w) = self.within.get(&el) {
+            s.resolve_padding(*w);
+        }
+        s
     }
 
     fn who(&self, el: usize) -> String {
@@ -178,6 +184,17 @@ impl Builder<'_> {
         n.child_layout.sizing_h = figcraft_doc::Sizing::Hug;
         n.child_layout.sizing_v = figcraft_doc::Sizing::Hug;
         Ok(id)
+    }
+
+    /// Give the ids of `el` and the inline elements around it, up to block `block`, to `node`.
+    fn inline_ids(&mut self, el: usize, block: usize, node: NodeId) {
+        let mut at = Some(el);
+        while let Some((i, e)) = at.filter(|i| *i != block).and_then(|i| Some((i, self.dom.els.get(i)?))) {
+            if !e.id.is_empty() {
+                self.made.ids.entry(e.id.clone()).or_insert(node);
+            }
+            at = e.parent.filter(|p| *p != i);
+        }
     }
 
     fn known(&mut self, el: usize, node: NodeId) {
@@ -267,8 +284,20 @@ impl Builder<'_> {
         }
     }
 
-    fn text_of(&mut self, pieces: &[Piece], el: usize) -> Option<TextData> {
-        let dom = self.dom;
+    /// The text of `pieces`, with the elements they come from.
+    fn text_of(&mut self, pieces: &[Piece], el: usize) -> Option<Words> {
+        let (dom, styles) = (self.dom, self.styles);
+        // What a block's own opacity does is up to its layer.
+        let ink = |by: usize| {
+            let hidden = |i: usize| styles.get(i).is_some_and(|s| s.get("visibility").is_some_and(|v| v != "visible"));
+            let mut shows = if hidden(by) && !hidden(el) { 0.0 } else { 1.0 };
+            let mut at = Some(by);
+            while let Some(i) = at.filter(|i| *i != el) {
+                shows *= styles.get(i).map_or(1.0, Style::opacity);
+                at = dom.els.get(i).and_then(|e| e.parent);
+            }
+            shows as f32
+        };
         let link = |el: usize| {
             let mut at = Some(el);
             while let Some(e) = at.and_then(|i| dom.els.get(i)) {
@@ -280,13 +309,18 @@ impl Builder<'_> {
             None
         };
         let who = self.who(el);
-        text(pieces, el, self.styles, &link, &mut self.made.notes, &who)
+        let data = text(pieces, el, styles, &link, &ink, &mut self.made.notes, &who)?;
+        let from = pieces.iter().filter_map(|p| if let Piece::Text(_, by) = p { Some(*by) } else { None }).collect();
+        Some(Words { data, from })
     }
 
-    fn text_layer(&mut self, t: TextData, el: usize, name: Option<&str>, parent: NodeId) -> Result<NodeId> {
+    fn text_layer(&mut self, Words { data: t, from }: Words, el: usize, name: Option<&str>, parent: NodeId) -> Result<NodeId> {
         let s = self.style(el);
         let name = name.map(str::to_string).or_else(|| crate::cmd::props::text_layer_name(&t.characters)).unwrap_or_else(|| "Text".into());
         let id = self.add(NodeKind::Text(t.into()), &name, parent)?;
+        for by in from {
+            self.inline_ids(by, el, id);
+        }
         let who = self.who(el);
         let n = self.doc.get_mut(id)?;
         n.fills = vec![Paint::solid(s.color())];
@@ -305,6 +339,13 @@ impl Builder<'_> {
             self.made.nowrap.insert(id);
         }
         Ok(id)
+    }
+
+    /// The ids of the inline elements around box `a` that no text took.
+    fn atom_ids(&mut self, a: usize, block: usize, node: NodeId) {
+        if let Some(up) = self.dom.els.get(a).and_then(|e| e.parent) {
+            self.inline_ids(up, block, node);
+        }
     }
 
     /// A line with boxes in it (icons, badges, buttons): a wrapping row of texts and boxes.
@@ -337,6 +378,7 @@ impl Builder<'_> {
                     if let Piece::Atom(a) = p
                         && let Some(mut item) = self.element(*a, parent, inner)?
                     {
+                        self.atom_ids(*a, el, item.node);
                         item.align = align;
                         out.push(item);
                     }
@@ -356,7 +398,11 @@ impl Builder<'_> {
                             items.push(Item::plain(self.text_layer(t, el, None, frame)?));
                         }
                         if let Some(Piece::Atom(a)) = p {
-                            items.extend(self.element(a, frame, inner)?);
+                            let item = self.element(a, frame, inner)?;
+                            if let Some(item) = &item {
+                                self.atom_ids(a, el, item.node);
+                            }
+                            items.extend(item);
                         }
                     }
                 }
@@ -413,20 +459,27 @@ impl Builder<'_> {
     /// Whether the margins of `el`'s first and last child show through its top and bottom.
     fn open_ends(&self, el: usize) -> [bool; 2] {
         let s = self.style(el);
-        let (p, b) = (s.padding(), s.borders());
+        let b = s.borders();
         let block = matches!(s.display(), "block" | "list-item" | "inline") && s.get("overflow").is_none_or(|o| o == "visible");
         let tall = ["height", "min-height"].iter().any(|k| s.get(k).is_some_and(|v| !matches!(v, "auto" | "0" | "0px")));
-        [block && p[0] + b[0] == 0.0, block && p[2] + b[2] == 0.0 && !tall]
+        [block && !s.is_padded("top") && b[0] == 0.0, block && !s.is_padded("bottom") && b[2] == 0.0 && !tall]
     }
 
     // ---------------------------------------------------------------- one element
 
     fn element(&mut self, el: usize, parent: NodeId, room: Room) -> Result<Option<Item>> {
+        // An absolute part's container is another one (`absolute`).
+        if let Some(w) = room.size[0].filter(|_| !self.styles.get(el).is_some_and(is_absolute)) {
+            self.within.insert(el, w);
+        }
         let s = self.style(el);
         if s.display() == "none" {
             return Ok(None);
         }
         self.unsupported(el, &s);
+        if SIDES.iter().any(|side| matches!(s.len(&format!("padding-{side}")), Some(Len::Pct(p)) if p != 0.0)) {
+            self.note("a percentage `padding` is ignored where the parent has no set width", el);
+        }
         let around = self.around(&s);
         let size = self.outer_size(el, &s, room, around);
         let node = match self.tag(el) {
@@ -445,8 +498,11 @@ impl Builder<'_> {
         self.limits(el, &s, node, room, around)?;
         self.look(el, &s, node)?;
         self.sizing(el, &s, node, room, size)?;
-        let mut margin =
-            if room.flow == Flow::Stack && self.is_block(el) { self.block_margin(el) } else { SIDES.map(|side| s.px(&format!("margin-{side}"))) };
+        let mut margin = if room.flow == Flow::Stack && !is_absolute(&s) && self.is_block(el) {
+            self.block_margin(el)
+        } else {
+            SIDES.map(|side| s.px(&format!("margin-{side}")))
+        };
         for (m, side) in margin.iter_mut().zip(SIDES) {
             if let Some(l @ Len::Pct(_)) = s.len(&format!("margin-{side}")) {
                 *m = l.of(room.size[0]).unwrap_or(0.0);
@@ -520,7 +576,7 @@ impl Builder<'_> {
     }
 
     /// The text of an element that is nothing but text: it needs no frame around it.
-    fn plain_text(&mut self, el: usize, s: &Style, size: [Option<f64>; 2]) -> Option<TextData> {
+    fn plain_text(&mut self, el: usize, s: &Style, size: [Option<f64>; 2]) -> Option<Words> {
         let boxed = s.has_box() || size[1].is_some() || ["min-height", "max-height"].iter().any(|k| s.len(k).is_some_and(|l| l != Len::Px(0.0)));
         let flex = matches!(s.display(), "flex" | "inline-flex" | "grid" | "inline-grid");
         let clips = s.get("overflow").is_some_and(|o| o != "visible");
@@ -566,10 +622,7 @@ impl Builder<'_> {
         let is_picture = matches!(self.tag(el), "img" | "svg");
         let borders = s.borders();
         let n = self.doc.get_mut(node)?;
-        if let Some(o) = s.get("opacity") {
-            let v = o.strip_suffix('%').and_then(number).map(|p| p / 100.0).or_else(|| number(o));
-            n.opacity = v.unwrap_or(1.0).clamp(0.0, 1.0) as _;
-        }
+        n.opacity = s.opacity() as _;
         if s.get("visibility").is_some_and(|v| v != "visible") {
             n.opacity = 0.0;
         }
@@ -748,7 +801,11 @@ impl Builder<'_> {
     fn svg(&mut self, el: usize, s: &Style, parent: NodeId, room: Room, size: [Option<f64>; 2]) -> Result<NodeId> {
         let markup = self.dom.els.get(el).and_then(|e| e.svg.clone()).unwrap_or_default();
         // `currentColor` in a drawing is the colour of the text around it.
-        let markup = markup.replacen("<svg", &format!("<svg color=\"{}\"", s.color().to_css_hex()), 1);
+        let markup = if self.dom.els.get(el).is_some_and(|e| e.attr("color").is_some()) {
+            markup
+        } else {
+            markup.replacen("<svg", &format!("<svg color=\"{}\"", s.color().to_css_hex()), 1)
+        };
         self.drawing(&markup, el, s, parent, room, size)
     }
 
@@ -812,7 +869,7 @@ impl Builder<'_> {
             inside.block = node;
             inside.block_size = [outer.map(|w| w - b[1] - b[3]), size[1].map(|h| h - b[0] - b[2])];
         }
-        self.fill_container(el, s, node, inside, room.flow == Flow::Stack)?;
+        self.fill_container(el, s, node, inside, room.flow == Flow::Stack && !is_absolute(s))?;
         Ok(node)
     }
 
@@ -821,6 +878,10 @@ impl Builder<'_> {
         let flow = room.flow;
         let mut loose = Vec::new();
         let groups = self.groups(el, &mut loose);
+        if let Some(w) = room.size[0] {
+            let boxes = groups.iter().filter_map(|g| if let Group::Box(c) = g { Some((*c, w)) } else { None });
+            self.within.extend(boxes);
+        }
         let gaps = ["column-gap", "row-gap"].map(|g| s.len(g).and_then(|l| l.of(room.size[0])).unwrap_or(0.0).max(0.0));
         let widths = self.item_widths(s, &groups, room, gaps[0]);
         let mut items = Vec::new();
@@ -901,7 +962,7 @@ impl Builder<'_> {
         if room.flow != Flow::Row || s.get("flex-wrap").is_some_and(|w| w.starts_with("wrap")) {
             return none;
         }
-        // Items with a set width keep it, items that grow from nothing share what is left.
+        // Items with a set width keep it, those that grow share what is left.
         let mut fixed = gap * groups.len().saturating_sub(1) as f64;
         let mut grows = Vec::new();
         for g in groups {
@@ -909,32 +970,30 @@ impl Builder<'_> {
             let own = self.style(*c);
             let margins = own.px("margin-left") + own.px("margin-right");
             fixed += margins;
-            let from_nothing = matches!(own.len("flex-basis"), Some(Len::Px(0.0) | Len::Pct(0.0)));
-            match (own.num("flex-grow").filter(|g| *g > 0.0 && from_nothing), own.len("width").and_then(|l| l.of(Some(whole)))) {
-                (Some(g), _) => {
-                    let pads = self.around(&own)[0];
-                    fixed += pads;
-                    grows.push(Some((g, pads)));
-                }
-                (None, Some(w)) => {
-                    fixed += w + if own.is("box-sizing", "border-box") { 0.0 } else { self.around(&own)[0] };
-                    grows.push(None);
-                }
-                _ => return none,
-            }
+            let base = match own.len("width").and_then(|l| l.of(Some(whole))) {
+                _ if grows_from_nothing(&own) => self.around(&own)[0],
+                Some(w) => w + if own.is("box-sizing", "border-box") { 0.0 } else { self.around(&own)[0] },
+                None => return none,
+            };
+            fixed += base;
+            grows.push(own.num("flex-grow").filter(|g| *g > 0.0).map(|g| (g, base)));
         }
         let total: f64 = grows.iter().flatten().map(|g| g.0).sum();
         grows.into_iter().map(|g| g.map(|(g, pads)| pads + (whole - fixed).max(0.0) * g / total.max(1e-9))).collect()
     }
 
-    /// Items of a row that grow in unequal parts; equal ones simply fill.
+    /// Items of a row that grow in unequal parts or from different widths; equal ones simply fill.
     fn share(&mut self, el: usize, item: &Item) {
         let up = self.dom.els.get(el).and_then(|e| e.parent);
-        let grow = |c: usize| self.style(c).num("flex-grow").filter(|g| *g > 0.0);
+        let grow = |c: usize| {
+            let s = self.style(c);
+            let width = if grows_from_nothing(&s) { None } else { s.get("width").filter(|w| *w != "auto").map(str::to_string) };
+            Some((s.num("flex-grow").filter(|g| *g > 0.0)?, width, grows_from_nothing(&s)))
+        };
         let Some(own) = grow(el) else { return };
         let mut others = up.into_iter().flat_map(|p| self.dom.child_elements(p)).filter_map(grow);
-        if others.any(|g| (g - own).abs() > 1e-9) {
-            self.made.shares.insert(item.node, own);
+        if others.any(|o| (o.0 - own.0).abs() > 1e-9 || o.1 != own.1) {
+            self.made.shares.insert(item.node, (own.0, own.2));
         }
     }
 
@@ -1156,17 +1215,25 @@ impl Builder<'_> {
     // ---------------------------------------------------------------- absolute parts
 
     fn absolute(&mut self, el: usize, room: Room) -> Result<()> {
-        let s = self.style(el);
         let [w, h] = room.block_size;
+        if let Some(w) = w {
+            self.within.insert(el, w);
+        }
+        let s = self.style(el);
+        let margin = SIDES.map(|side| s.len(&format!("margin-{side}")).and_then(|l| l.of(w)).unwrap_or(0.0));
+        let margins = [margin[3] + margin[1], margin[0] + margin[2]];
         let inset = SIDES.map(|side| s.len(side));
         let mut inside = Room { flow: Flow::Loose, size: [w, h], avail: w, block: room.block, block_size: room.block_size };
         let known = |a: Option<Len>, b: Option<Len>, whole: Option<f64>| Some(whole? - a?.of(whole)? - b?.of(whole)?);
         // Between two set edges the part is as wide as what they leave.
-        let between =
+        let mut between =
             [known(inset[3], inset[1], w).filter(|_| s.len("width").is_none()), known(inset[0], inset[2], h).filter(|_| s.len("height").is_none())];
+        for (size, margins) in between.iter_mut().zip(margins) {
+            *size = size.map(|v| (v - margins).max(0.0));
+        }
         let picture = matches!(self.tag(el), "img" | "svg");
-        inside.avail = between[0].or_else(|| Some(w? - inset[3].or(inset[1]).and_then(|l| l.of(w)).unwrap_or(0.0)));
-        let Some(item) = self.element_sized(el, inside, if picture { [None; 2] } else { between })? else { return Ok(()) };
+        inside.avail = between[0].or_else(|| Some(w? - inset[3].or(inset[1]).and_then(|l| l.of(w)).unwrap_or(0.0) - margins[0]));
+        let Some(item) = self.element_sized(el, inside, if picture { [None; 2] } else { between }, margins[0])? else { return Ok(()) };
         let around = if s.is("box-sizing", "border-box") { [0.0; 2] } else { self.around(&s) };
         let n = self.doc.get_mut(item.node)?;
         n.child_layout.absolute = true;
@@ -1179,17 +1246,18 @@ impl Builder<'_> {
             inset,
             size: [s.len("width"), s.len("height")],
             around,
-            margin: item.margin,
+            margin,
             transform: s.get("transform").unwrap_or("none").to_string(),
             who: self.who(el),
         });
         Ok(())
     }
 
-    /// [`Self::element`] with a border-box size from outside its style.
-    fn element_sized(&mut self, el: usize, room: Room, size: [Option<f64>; 2]) -> Result<Option<Item>> {
-        // The room is exactly the box: `width: 100%` of it is the size wanted.
-        let inside = Room { flow: if size[0].is_some() { Flow::Stack } else { Flow::Loose }, size: [size[0].or(room.size[0]), room.size[1]], ..room };
+    /// [`Self::element`] with a border-box size from outside its style. `margins`: left and right.
+    fn element_sized(&mut self, el: usize, room: Room, size: [Option<f64>; 2], margins: f64) -> Result<Option<Item>> {
+        // The room is exactly the box and its margins, so the box fills it with the size wanted.
+        let whole = size[0].map(|w| w + margins);
+        let inside = Room { flow: if whole.is_some() { Flow::Stack } else { Flow::Loose }, size: [whole.or(room.size[0]), room.size[1]], ..room };
         let Some(item) = self.element(el, room.block, inside)? else { return Ok(None) };
         let n = self.doc.get_mut(item.node)?;
         for (axis, v) in size.into_iter().enumerate() {
@@ -1199,6 +1267,17 @@ impl Builder<'_> {
         }
         Ok(Some(item))
     }
+}
+
+/// Whether a flex item grows from nothing (`flex: 1`), not from a width of its own.
+fn grows_from_nothing(s: &Style) -> bool {
+    s.num("flex-grow").is_some_and(|g| g > 0.0) && matches!(s.len("flex-basis"), Some(Len::Px(0.0) | Len::Pct(0.0)))
+}
+
+/// Text on its way into a layer, with the elements its pieces come from.
+struct Words {
+    data: TextData,
+    from: Vec<usize>,
 }
 
 /// A box, or the inline content between two boxes.
@@ -1234,11 +1313,22 @@ fn cell(v: Option<&str>, tracks: usize) -> (Option<usize>, usize) {
 
 /// A `grid-template-*` list. `whole` is the room the tracks share, for percentages and `auto-fit`.
 fn tracks(v: Option<&str>, whole: Option<f64>, gap: f64) -> std::result::Result<Vec<GridTrack>, String> {
+    track_list(v, whole, gap, false)
+}
+
+/// [`tracks`], or the ones inside a `repeat()`, which CSS doesn't let nest.
+fn track_list(v: Option<&str>, whole: Option<f64>, gap: f64, repeated: bool) -> std::result::Result<Vec<GridTrack>, String> {
     let mut out = Vec::new();
     for t in parts(v.filter(|v| *v != "none").unwrap_or(""), b' ') {
         if let Some(args) = super::function(t, "repeat") {
+            if repeated {
+                return Err("`repeat()` can't stand inside `repeat()`".into());
+            }
             let (count, list) = args.split_once(',').ok_or("`repeat()` needs a count and tracks")?;
-            let one = tracks(Some(list.trim()), whole, gap)?;
+            let one = track_list(Some(list.trim()), whole, gap, true)?;
+            if one.is_empty() {
+                return Err("`repeat()` needs tracks to repeat".into());
+            }
             let count = match count.trim() {
                 "auto-fit" | "auto-fill" => {
                     let least = super::function(list.trim(), "minmax").and_then(|a| a.split(',').next()).unwrap_or(list).trim();
@@ -1294,7 +1384,7 @@ pub(super) fn page(
         radii: Vec::new(),
         paint_order: BTreeMap::new(),
     };
-    let mut b = Builder { doc, dom, styles, outside: parent, made };
+    let mut b = Builder { doc, dom, styles, outside: parent, within: BTreeMap::from([(BODY, view.0)]), made };
     let mut loose = Vec::new();
     let only = match b.groups(BODY, &mut loose).as_slice() {
         [Group::Box(c)] if !dom.is_page && loose.is_empty() => Some(*c),
