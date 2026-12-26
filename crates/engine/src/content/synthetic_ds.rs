@@ -222,6 +222,7 @@ fn foundations(doc: &mut Document) -> (CollectionId, ModeId, ModeId) {
     doc.variables.variables.push(var("Radius", VariableType::Number, [VariableValue::Number(6.0), VariableValue::Number(8.0)]));
     for (name, hex) in [("Brand/Primary", 0x0D99FFu32), ("Brand/Accent", 0x9747FF), ("Text/Primary", 0x1E1E1E), ("Text/Secondary", 0x757575)] {
         doc.styles.push(Style {
+            stroke_settings: Default::default(),
             id: format!("ds:paint:{name}"),
             name: name.into(),
             description: String::new(),
@@ -239,6 +240,7 @@ fn foundations(doc: &mut Document) -> (CollectionId, ModeId, ModeId) {
     ] {
         let style = TextStyle { font_size: size, font_style: weight.into(), ..TextStyle::default() };
         doc.styles.push(Style {
+            stroke_settings: Default::default(),
             id: format!("ds:text:{name}"),
             name: name.into(),
             description: String::new(),

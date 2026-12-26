@@ -85,7 +85,14 @@ fn random_edit(doc: &mut Document, rng: &mut Rng) {
         _ => {
             let id = doc.new_style_id();
             let name = format!("Style {}", rng.below(100));
-            doc.styles.push(Style { id, name, description: String::new(), kind: StyleKind::Paint { paints: vec![] }, bound: Default::default() });
+            doc.styles.push(Style {
+                stroke_settings: Default::default(),
+                id,
+                name,
+                description: String::new(),
+                kind: StyleKind::Paint { paints: vec![] },
+                bound: Default::default(),
+            });
         }
     }
 }

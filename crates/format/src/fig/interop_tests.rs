@@ -781,6 +781,7 @@ fn saved_text_styles_keep_their_position_through_a_fig_round_trip() {
     let mut doc = sample();
     for (id, position) in [("footnote", TextPosition::Superscript), ("index", TextPosition::Subscript), ("body", TextPosition::None)] {
         doc.styles.push(Style {
+            stroke_settings: Default::default(),
             id: id.into(),
             name: id.into(),
             description: String::new(),

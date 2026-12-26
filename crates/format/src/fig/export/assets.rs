@@ -186,6 +186,9 @@ impl<'d> Exporter<'d> {
         };
         for st in &doc.styles {
             let Some(&local) = self.style_ids.get(st.id.as_str()) else { continue };
+            if st.stroke_settings != Default::default() {
+                self.warn("shared stroke settings were kept on layers but left out of paint styles");
+            }
             // A sample layer that shows the style: a square for paints and effects, a frame for
             // grids, two letters for text.
             let (ty, kind) = match &st.kind {

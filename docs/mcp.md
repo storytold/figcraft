@@ -701,6 +701,13 @@ whatever FigCraft's settings say, as above.
   selected characters or the caret's style run while editing. A `value` may use the `node.set` spellings (`{"fontSize": 32,
   "lineHeight": "120%", "letterSpacing": "2%", "paragraphSpacing": 12, "listStyle": "bulleted",
   "features": {"liga": false}}`).
+- A paint style normally changes only the paints. To share stroke settings too, use
+  `style.create {type: "stroke", name, from, strokeFields: ["weight", "align", "dashes"]}`.
+  Choose any subset. Weight includes side weights. Applying the style to a fill never changes
+  stroke settings. Use `style.update {style, strokeFrom: id, strokeFields: ["weight"]}` to
+  share only weight, or pass an empty list to stop sharing settings. To refresh the paints and
+  shared settings together, use `style.update {style, from, target: "stroke"}`. Editing a shared setting
+  detaches the stroke style. Edits to local settings keep the link.
 - **Styles stay true to their layers**: editing a styled fill, stroke, effect or layout grid list
   (`node.set`, `fill.set`, `fill.add`, a bound variable…) unlinks that style (`styles.fill` etc. go
   `null`), so a later `style.update` doesn't overwrite the edit; `style.apply` replaces variables

@@ -560,6 +560,7 @@ enum Act {
     /// A text style's new definition (from the editor's fields).
     SetText(String, TextStyle),
     UpdateFromSelection(String),
+    StrokeFields(String, Vec<&'static str>),
     Delete(String),
     ToggleFolder(String),
     ToggleView,
@@ -1557,6 +1558,22 @@ fn paragraph_rows(ui: &mut Ui, ps: &ParagraphStyle) {
     }
 }
 
+fn stroke_fields(ui: &mut Ui, style: &Style, out: &mut Frame) {
+    caption(ui, tr("Share stroke settings from selection"));
+    let shared = &style.stroke_settings;
+    let fields = [
+        ("weight", tr("Stroke weight"), shared.weight.is_some()),
+        ("align", tr("Alignment"), shared.align.is_some()),
+        ("dashes", tr("Dashes"), shared.dashes.is_some()),
+    ];
+    for (field, label, on) in fields {
+        if crate::widgets::checkbox(ui, on, label) {
+            let keys = fields.iter().filter_map(|&(key, _, checked)| (checked != (key == field)).then_some(key)).collect();
+            out.act = Some(Act::StrokeFields(style.id.clone(), keys));
+        }
+    }
+}
+
 /// Editing one style: name, description, its values (paints open the colour picker; text styles
 /// have their typography), update from the selection, delete.
 fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
@@ -1593,6 +1610,9 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
     let room = ui.ctx().content_rect().max.y - ui.cursor().min.y - EDITOR_FOOTER_H;
     egui::ScrollArea::vertical().id_salt("style_editor_scroll").max_height(room.max(ROW_H * 3.0)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
+        if slot == StyleSlot::Stroke && has_selection {
+            stroke_fields(ui, &style, out);
+        }
         match &style.kind {
             StyleKind::Paint { paints } if paints.is_empty() => caption(ui, tr("No paints")),
             StyleKind::Paint { paints } => {
@@ -1829,7 +1849,14 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             }
         }
         Some(Act::UpdateFromSelection(id)) => {
-            app.run("style.update", json!({"style": id, "from": ids.first()}));
+            let mut params = json!({"style": id, "from": ids.first()});
+            if slot == StyleSlot::Stroke {
+                params["target"] = json!("stroke");
+            }
+            app.run("style.update", params);
+        }
+        Some(Act::StrokeFields(id, keys)) => {
+            app.run("style.update", json!({"style": id, "strokeFields": keys, "strokeFrom": ids.first()}));
         }
         Some(Act::Delete(id)) => {
             app.run("style.delete", json!({"style": id}));
