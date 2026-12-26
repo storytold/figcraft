@@ -53,6 +53,28 @@ fn touching_squares_leave_no_gap_where_they_meet() {
     }
 }
 
+/// The system fills each box where it lies: two halves of a pixel, one over the other, leave a
+/// quarter of what is under them. The canvas still closes the gap.
+#[test]
+fn an_export_of_a_page_drawn_as_the_system_draws_keeps_touching_boxes_where_they_lie() {
+    let mut d = Document::new("abutting");
+    let page = d.first_page().unwrap();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    for x in [2.0, 6.5] {
+        let n = d.create(page, NodeKind::Rectangle, "Box", x, 2.0, 4.5, 8.0).unwrap();
+        d.get_mut(n).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    }
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: 12, height: 12 };
+    let seam = |lod| {
+        let opts = Options { background: Some(Color::WHITE), lod, ..Default::default() };
+        render_view_single(&d, page, &view, &opts).unwrap().pixel(6, 6).unwrap().red()
+    };
+    assert!((60..=68).contains(&seam(false)), "{}", seam(false));
+    assert_eq!(seam(true), 0);
+}
+
 #[test]
 fn a_short_box_against_a_long_one_moves_only_where_they_touch() {
     // A tall box and, against the middle of its right side (30 units in), a short one.

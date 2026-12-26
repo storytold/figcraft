@@ -359,6 +359,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         casting: false,
         masking: false,
         dark_sections: opts.dark_sections,
+        system_drawing: doc.system_drawing(page),
         bounds: &bounds,
     };
     let xf = view.transform();
@@ -399,6 +400,7 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, liv
         casting: false,
         masking,
         dark_sections: false,
+        system_drawing: ids.first().is_some_and(|id| doc.system_drawing(*id)),
         bounds: &bounds,
     };
     // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
