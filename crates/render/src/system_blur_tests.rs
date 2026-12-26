@@ -66,3 +66,38 @@ fn a_blur_at_the_edge_of_the_canvas_doesnt_fade_there() {
         assert!(c.alpha() == 255 && c.red().abs_diff(127) <= 2, "({x}, {y}): {c:?}");
     }
 }
+
+/// The blur is a true Gaussian of half the radius, to a level either way, drawn at half its size
+/// where it is wide. Three averages, as elsewhere, are further off.
+#[test]
+fn a_blur_the_system_draws_is_a_gaussian() {
+    let across = |system: bool, radius: f64| {
+        let (mut d, f) = scene(system, Color::BLACK, 0.0);
+        let page = d.page_of(f).unwrap();
+        let find = |d: &Document, name: &str| d.ids().find(|i| d.node(*i).is_some_and(|n| n.name == name)).unwrap();
+        // Black from the middle on, on white, all of it under the pane.
+        let (under, pane) = (find(&d, "Under"), find(&d, "Pane"));
+        for id in [f, pane] {
+            let n = d.get_mut(id).unwrap();
+            (n.width, n.height) = (400.0, 400.0);
+        }
+        let n = d.get_mut(under).unwrap();
+        (n.width, n.height) = (400.0, 400.0);
+        n.transform = Affine::translate((200.0, 0.0));
+        d.get_mut(pane).unwrap().effects = vec![Effect { kind: EffectKind::BackgroundBlur(Blur::uniform(radius)), visible: true }];
+        let opts = Options { background: Some(Color::WHITE), lod: false, ..Options::default() };
+        let p = render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 400, height: 400 }, &opts).unwrap();
+        (0..400).map(|x| f64::from(p.pixel(x, 200).unwrap().red())).collect::<Vec<_>>()
+    };
+    let furthest = |system: bool, radius: f64| {
+        let sigma = radius / 2.0;
+        let weights: Vec<f64> = (-400..=400).map(|i| (-0.5 * (f64::from(i) / sigma).powi(2)).exp()).collect();
+        let sum: f64 = weights.iter().sum();
+        let want = |x: i32| 255.0 * (-400..=400).zip(&weights).filter(|(i, _)| x + i < 200).map(|(_, w)| w / sum).sum::<f64>();
+        across(system, radius).iter().zip(0..).map(|(got, x)| (got - want(x)).abs()).fold(0.0, f64::max)
+    };
+    for radius in [8.0, 24.0, 60.0] {
+        let (system, other) = (furthest(true, radius), furthest(false, radius));
+        assert!(system < 1.6 && system < other, "radius {radius}: {system:.2}, elsewhere {other:.2}");
+    }
+}

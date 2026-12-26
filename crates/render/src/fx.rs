@@ -195,6 +195,111 @@ pub fn blur(p: &mut Pixmap, sigma: f64) {
     transpose(&a, p.data_mut().as_chunks_mut::<4>().0, h, w);
 }
 
+/// The deviation (pixels) from which the system's graphics blur a backdrop at half its size, and
+/// the widest one drawn before halving again: a deviation so many small pixels wide has no detail
+/// left that a smaller size would lose.
+const HALVED_FROM: f64 = 9.0;
+const HALVED_AGAIN_FROM: f64 = 40.0;
+
+/// Blur the backdrop `p` as the system's own graphics do: a Gaussian of deviation `sigma` pixels,
+/// drawn on fewer pixels where it is wide. `origin`: a point of the layer, `pad` pixels less each
+/// way than on `p`, that the larger pixels line up with, so every part of a render draws the same.
+pub(crate) fn system_blur(p: &mut Pixmap, sigma: f64, origin: (f64, f64), pad: u32) {
+    if !(sigma.is_finite() && sigma > 0.1 && origin.0.is_finite() && origin.1.is_finite()) {
+        return;
+    }
+    let mut k = 1u32;
+    let sigma = sigma.min(MAX_SIGMA);
+    while sigma / f64::from(k) >= if k == 1 { HALVED_FROM } else { HALVED_AGAIN_FROM } {
+        k *= 2;
+    }
+    if k == 1 {
+        return gaussian(p, sigma);
+    }
+    let (w, h) = (p.width(), p.height());
+    // Pixels of `p` before the first whole larger one.
+    let lead = |v: f64| {
+        let first = (v + f64::from(pad)).floor().rem_euclid(f64::from(k)) as u32;
+        (k - first) % k
+    };
+    let (ox, oy) = (lead(origin.0), lead(origin.1));
+    let Some(mut low) = Pixmap::new((w + ox).div_ceil(k) + 1, (h + oy).div_ceil(k) + 1) else { return };
+    let (lw, step) = (low.width() as usize, k as usize);
+    let src = p.data().as_chunks::<4>().0;
+    // Past the edges, the edge's own pixels.
+    let near = |v: usize, lead: u32, n: u32| v.saturating_sub(lead as usize).min(n as usize - 1);
+    for (y, row) in low.data_mut().as_chunks_mut::<4>().0.chunks_mut(lw).enumerate() {
+        for (x, out) in row.iter_mut().enumerate() {
+            let mut sum = [0u32; 4];
+            for j in 0..step {
+                let line = near(y * step + j, oy, h) * w as usize;
+                for i in 0..step {
+                    if let Some(px) = src.get(line + near(x * step + i, ox, w)) {
+                        sum.iter_mut().zip(px).for_each(|(s, v)| *s += u32::from(*v));
+                    }
+                }
+            }
+            *out = sum.map(|s| ((s + k * k / 2) / (k * k)) as u8);
+        }
+    }
+    gaussian(&mut low, sigma / f64::from(k));
+    let small = low.data().as_chunks::<4>().0;
+    let lh = low.height() as usize;
+    // Between the middles of the small pixels, in a line.
+    let at = |v: usize, lead: u32| {
+        let c = ((v as f64 + f64::from(lead) + 0.5) / f64::from(k) - 0.5).max(0.0);
+        (c.floor() as usize, c.fract() as f32)
+    };
+    let n = w as usize;
+    rows_mut(p.data_mut(), n, |y0, rows| {
+        for (dy, row) in rows.chunks_mut(n * 4).enumerate() {
+            let (y, fy) = at(y0 + dy, oy);
+            let line = |y: usize| small.get(y.min(lh - 1) * lw..).unwrap_or_default();
+            let (top, bottom) = (line(y), line(y + 1));
+            for (x, out) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, fx) = at(x, ox);
+                let px = |l: &[[u8; 4]], x: usize| l.get(x.min(lw - 1)).copied().unwrap_or_default().map(f32::from);
+                let (a, b, c, d) = (px(top, x), px(top, x + 1), px(bottom, x), px(bottom, x + 1));
+                *out = std::array::from_fn(|i| {
+                    let (up, down) = (a[i] + (b[i] - a[i]) * fx, c[i] + (d[i] - c[i]) * fx);
+                    (up + (down - up) * fy).round() as u8
+                });
+            }
+        }
+    });
+}
+
+/// A true Gaussian of deviation `sigma` pixels over the whole pixmap, cut off at three of them.
+/// Nothing lies past its edges.
+fn gaussian(p: &mut Pixmap, sigma: f64) {
+    let reach = (sigma * 3.0).ceil() as usize;
+    let weights: Vec<f32> = (0..=2 * reach).map(|i| (-0.5 * ((i as f64 - reach as f64) / sigma).powi(2)).exp() as f32).collect();
+    let sum: f32 = weights.iter().sum();
+    let weights: Vec<f32> = weights.iter().map(|w| w / sum).collect();
+    let (w, h) = (p.width() as usize, p.height() as usize);
+    let rows = |src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize| {
+        row_jobs(src, dst, w, |s, d| {
+            let mut wide = vec![[0.0_f32; 4]; w + 2 * reach];
+            for (s, d) in s.chunks(w).zip(d.chunks_mut(w)) {
+                wide.iter_mut().skip(reach).zip(s).for_each(|(to, from)| *to = from.map(f32::from));
+                for (under, out) in wide.windows(weights.len()).zip(d) {
+                    let mut at = [0.0_f32; 4];
+                    for (px, k) in under.iter().zip(&weights) {
+                        at.iter_mut().zip(px).for_each(|(a, v)| *a += v * k);
+                    }
+                    *out = at.map(|v| v.round().clamp(0.0, 255.0) as u8);
+                }
+            }
+        });
+    };
+    let mut a = vec![[0u8; 4]; w * h];
+    let mut b = vec![[0u8; 4]; w * h];
+    rows(p.data().as_chunks::<4>().0, &mut a, w);
+    transpose(&a, &mut b, w, h);
+    rows(&b, &mut a, h);
+    transpose(&a, p.data_mut().as_chunks_mut::<4>().0, h, w);
+}
+
 /// For each `x`, the largest (`grow`) or smallest value of `src` over `x - r ..= x + r` (clipped
 /// to its ends) into `out`, in constant time per value whatever `r` (van Herk / Gil-Werman: the
 /// window spans at most two blocks of `2r + 1`, from the running extremes within each block).

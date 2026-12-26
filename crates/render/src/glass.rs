@@ -910,7 +910,7 @@ impl Geometry {
 /// `back`, its backdrop padded by `pad` pixels each way, at `scale` device pixels per unit. `rect`:
 /// the rounded rectangle the shape is, when it is one, so its fields are worked out in closed form.
 pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, .. } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen } = frame;
     let g = g.sanitized();
     let depth = (g.depth * scale).clamp(1.0, 1024.0);
     let bevel = (BEVEL * scale).min(1024.0);
@@ -937,7 +937,13 @@ pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Op
         }
     };
     let mut frosted = back.clone();
-    fx::blur(&mut frosted, g.frost / 2.0 * scale);
+    let sigma = g.frost / 2.0 * scale;
+    if let Some(r) = seen {
+        crate::backdrop::extend_from(&mut frosted, r + figcraft_geom::kurbo::Vec2::new(f64::from(pad), f64::from(pad)));
+        fx::system_blur(&mut frosted, sigma, crate::backdrop::corner(shape, xf), pad);
+    } else {
+        fx::blur(&mut frosted, sigma);
+    }
     let ang = g.light_angle.to_radians();
     let light = (ang.sin() as f32, -ang.cos() as f32);
     // The centre of the layer's bounds in its own frame (see `own_frame`), which `splay` bends away

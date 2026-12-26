@@ -37,7 +37,7 @@ pub struct EffectFrame<'a> {
     /// Leave the effects at full strength all over the layer, for a caller that cuts them by the
     /// shape together with what is drawn over them.
     pub uncut: bool,
-    /// What a background blur takes in, in layer pixels, if not all of `back`: the pixels at the
+    /// What a background blur or a glass' frost takes in, in layer pixels, if not all of `back`: the pixels at the
     /// edges of it go on past them ([`seen`]).
     pub seen: Option<Rect>,
 }
@@ -168,12 +168,19 @@ pub fn canvas(pix: &Pixmap, under: Option<&Under>) -> Rect {
     Rect::from_origin_size(at, (f64::from(pix.width()), f64::from(pix.height())))
 }
 
+/// Where the box of a layer's `shape` starts, in the pixels `xf` maps to: a wide blur's larger pixels
+/// line up with it, wherever a view or a band of one cuts the layer off.
+pub(crate) fn corner(shape: &Outline, xf: Affine) -> (f64, f64) {
+    let b = seen(shape, xf);
+    (b.x0, b.y0)
+}
+
 /// Give the pixels of `p` outside `r` (in its pixels) the colour of the nearest one inside.
-fn extend_from(p: &mut Pixmap, r: Rect) {
+pub(crate) fn extend_from(p: &mut Pixmap, r: Rect) {
     let (w, h) = (p.width() as usize, p.height() as usize);
-    // The first and last pixel with its middle inside.
+    // The first and last pixel it reaches into.
     let span = |a: f64, b: f64, n: usize| {
-        let (a, b) = ((a - 0.5).ceil().max(0.0), (b - 0.5).ceil().min(n as f64));
+        let (a, b) = ((a + 0.01).floor().max(0.0), (b - 0.01).ceil().min(n as f64));
         (b > a).then_some((a as usize, b as usize - 1))
     };
     let (Some((x0, x1)), Some((y0, y1))) = (span(r.x0, r.x1, w), span(r.y0, r.y1, h)) else { return };
@@ -236,7 +243,11 @@ pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
                 if let Some(r) = seen {
                     extend_from(&mut b, r + figcraft_geom::kurbo::Vec2::new(f64::from(pad), f64::from(pad)));
                 }
-                crate::blur::apply(&mut b, blur, (n.width, n.height), Affine::translate((f64::from(pad), f64::from(pad))) * xf, scale);
+                let at = Affine::translate((f64::from(pad), f64::from(pad))) * xf;
+                match seen.filter(|_| !blur.is_progressive()) {
+                    Some(_) => fx::system_blur(&mut b, blur.sanitized().radius / 2.0 * scale, corner(shape, xf), pad),
+                    None => crate::blur::apply(&mut b, blur, (n.width, n.height), at, scale),
+                }
                 let mut l = Pixmap::new(w, h)?;
                 let copy = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
                 l.draw_pixmap(-pad_i, -pad_i, b.as_ref(), &copy, Transform::identity(), None);
