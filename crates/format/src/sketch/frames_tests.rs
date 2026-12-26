@@ -150,6 +150,36 @@ fn pins_and_sizing_resize_instances() {
     assert!((b.y0 - 18.0).abs() < 0.5 && (b.height() - 24.0).abs() < 0.5, "{b:?}");
 }
 
+/// A layer of a fixed size pinned on both sides stretches between them, one in a group that is
+/// too. With `resizingConstraint` alone (older files) it scales.
+#[test]
+fn a_layer_pinned_on_both_sides_stretches_between_them() {
+    let pinned = |mut l: Value| {
+        (l["horizontalPins"], l["verticalPins"]) = (json!(5), json!(5));
+        l
+    };
+    let boxes = |layer: Value| {
+        let mut m = master("M", "S", "Box", 200.0, 100.0, vec![layer]);
+        m["groupBehavior"] = json!(1);
+        let places = vec![instance("I", "S", 0.0, 0.0, 400.0, 160.0, &[])];
+        let z = sketch_zip("2026.3.1", 196, document(&["P", "S"]), &[page("P", "Page", places), page("S", "Symbols", vec![m])], &[]);
+        let (doc, _) = import(&z, "f").unwrap();
+        let inst = doc.nodes().find(|n| n.name == "I").unwrap();
+        let r = doc.subtree(inst.id).into_iter().filter_map(|i| doc.node(i)).find(|n| n.name == "R").unwrap();
+        let b = doc.world_bounds(r.id).unwrap();
+        [b.x0, b.y0, b.x1, b.y1].map(f64::round)
+    };
+    // 20 from the left, 80 from the right, 30 from the top and 30 from the bottom.
+    assert_eq!(boxes(pinned(rect("R", 20.0, 30.0, 100.0, 40.0))), [20.0, 30.0, 320.0, 130.0]);
+    let group = pinned(json!({"_class": "group", "do_objectID": "G", "name": "G", "isVisible": true,
+        "frame": {"_class": "rect", "x": 10.0, "y": 10.0, "width": 110.0, "height": 60.0},
+        "layers": [pinned(rect("R", 10.0, 20.0, 100.0, 40.0))]}));
+    assert_eq!(boxes(group), [20.0, 30.0, 320.0, 130.0]);
+    let mut old = rect("R", 20.0, 30.0, 100.0, 40.0);
+    old["resizingConstraint"] = json!(0);
+    assert_eq!(boxes(old), [40.0, 48.0, 240.0, 112.0]);
+}
+
 #[test]
 fn graphics_scale_their_layers() {
     let mut r = rect("R", 20.0, 30.0, 100.0, 40.0);
