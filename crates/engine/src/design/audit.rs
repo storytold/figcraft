@@ -24,6 +24,8 @@ use super::rules::{Severity, rule};
 pub(crate) const MAX_NODES: usize = 50_000;
 /// The most nodes one audit may be asked to look at, so a typo cannot stall a machine for minutes.
 pub(crate) const MAX_LIMIT: usize = 1_000_000;
+/// Most broken words one finding names.
+const MAX_BROKEN_WORDS: usize = 10;
 /// Most text layers one audit lays out for the overflow check (text layout is the expensive part).
 const MAX_TEXT_MEASURED: usize = 2_000;
 /// Most auto layout frames one audit measures for clipped children (bounds are per-subtree).
@@ -107,6 +109,12 @@ impl Settings {
     /// Whether this run reports `id` and the call asked for it.
     fn checks(&self, id: &str) -> bool {
         self.enabled(id) && self.only.as_ref().is_none_or(|rules| rules.contains(id))
+    }
+
+    /// Whether this run asked for a rule that looks at text where it is drawn
+    /// ([`Ctx::check_text_placement`]).
+    fn places_text(&self) -> bool {
+        ["layout.text-outside", "layout.text-overlap", "layout.broken-word"].iter().any(|id| self.checks(id))
     }
 
     fn on_grid(&self, v: f64) -> bool {
@@ -224,7 +232,7 @@ pub(crate) struct Report {
     /// How many clip-holding frames the walk saw past the clipping-measure cap, likewise.
     pub(crate) frames_unmeasured: usize,
     /// How many text layers the walk saw past the text-placement cap, likewise for
-    /// `layout.text-outside` and `layout.text-overlap`.
+    /// `layout.text-outside`, `layout.text-overlap` and `layout.broken-word`.
     pub(crate) placed_unmeasured: usize,
     /// How many text layers the overlap comparison left once it reached its finding cap.
     pub(crate) overlap_unmeasured: usize,
@@ -329,7 +337,7 @@ struct Ctx<'a> {
     text_unmeasured: usize,
     /// Clip-holding frames seen past the clipping-measure cap.
     frames_unmeasured: usize,
-    /// Text layers laid out for `layout.text-outside` and `layout.text-overlap`.
+    /// Text layers laid out for the rules on drawn text ([`Settings::places_text`]).
     placed: usize,
     /// Text layers seen past the text-placement cap.
     placed_unmeasured: usize,
@@ -484,6 +492,7 @@ pub(crate) fn unchecked(report: &Report, settings: &Settings) -> Vec<Value> {
         ("layout.clipped", report.frames_unmeasured),
         ("layout.text-outside", report.placed_unmeasured),
         ("layout.text-overlap", report.placed_unmeasured + report.overlap_unmeasured),
+        ("layout.broken-word", report.placed_unmeasured),
     ]
     .into_iter()
     .filter(|(rule, layers)| *layers > 0 && settings.enabled(rule))
@@ -503,7 +512,7 @@ impl Ctx<'_> {
             if locked {
                 // A locked layer is left alone, but it still draws: only the read-only placement
                 // rules look at it, on their own budget, so it never stops the audit or a repair.
-                if !self.settings.checks("layout.text-outside") && !self.settings.checks("layout.text-overlap") {
+                if !self.settings.places_text() {
                     continue;
                 }
                 if self.placement_layers >= self.max_nodes {
@@ -545,7 +554,7 @@ impl Ctx<'_> {
     /// is measured there, though the other rules audit the main component where it lives. It looks
     /// at no more layers than the node limit; past it the placement rules are left unchecked.
     fn place_instance_text(&mut self, instance: &Node, path: &str) {
-        if !self.settings.checks("layout.text-outside") && !self.settings.checks("layout.text-overlap") {
+        if !self.settings.places_text() {
             return;
         }
         let mut stack: Vec<(NodeId, String)> = instance.children.iter().rev().map(|c| (*c, path.to_string())).collect();
@@ -996,18 +1005,50 @@ impl Ctx<'_> {
         }
     }
 
+    /// Words a line breaks in the middle, where neither a space nor a hyphen (nor a soft hyphen)
+    /// allows it: the box is narrower than the word.
+    fn check_broken_words(&mut self, n: &Node, path: &str) {
+        let NodeKind::Text(t) = &n.kind else { return };
+        let Some((layout, _)) = figcraft_text::layout_node(n) else { return };
+        if !layout.lines.iter().any(|l| l.splits_word) {
+            return;
+        }
+        let chars: Vec<char> = t.characters.chars().collect();
+        let split = layout.split_words(&chars);
+        let mut words: Vec<String> = Vec::new();
+        for r in split.iter().take(MAX_BROKEN_WORDS) {
+            let word: String = chars.get(r.clone()).unwrap_or(&[]).iter().filter(|c| **c != '\u{AD}').take(60).collect();
+            if !words.contains(&word) {
+                words.push(word);
+            }
+        }
+        let shown = words.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(", ");
+        let more = if split.len() > MAX_BROKEN_WORDS { ", …" } else { "" };
+        self.push_details(
+            "layout.broken-word",
+            n.id,
+            path,
+            format!(
+                "Broken in the middle of a word without a hyphen: {shown}{more}; widen the box, make the text smaller or add soft hyphens (U+00AD)"
+            ),
+            None,
+            Some(json!({"words": words, "count": split.len()})),
+        );
+    }
+
     /// Text whose drawn glyphs pass an edge of the frame it is in (any frame, with or without auto
-    /// layout), and where they are drawn, kept for the overlap check.
+    /// layout), and where they are drawn, kept for the overlap check; also words broken in the middle.
     fn check_text_placement(&mut self, n: &Node, path: &str) {
         let outside = self.settings.checks("layout.text-outside");
         let overlap = self.settings.checks("layout.text-overlap");
-        if !outside && !overlap || not_drawn(self.doc, n) {
+        if !self.settings.places_text() || not_drawn(self.doc, n) {
             return;
         }
         // Each copy the repeated groups round it draw counts as one placed text; one past the limit
         // is enough to say some were not measured.
         let copies = repeat_copies(self.doc, n, None, MAX_TEXT_PLACED.saturating_sub(self.placed) + 1);
         let mut lines = None;
+        let mut broken_checked = false;
         let mut out = [("left", 0.0), ("top", 0.0), ("right", 0.0), ("bottom", 0.0)];
         let world = self.doc.world_transform(n.id);
         let frame = containing_frame(self.doc, n);
@@ -1023,6 +1064,10 @@ impl Ctx<'_> {
             let lines = lines.get_or_insert_with(|| drawn_text_rects(n));
             if lines.is_empty() {
                 return;
+            }
+            // The copies all break alike.
+            if self.settings.checks("layout.broken-word") && !std::mem::replace(&mut broken_checked, true) {
+                self.check_broken_words(n, path);
             }
             let at = |k: usize| copy.get(k).map_or(figcraft_geom::Affine::IDENTITY, |c| c.0);
             let text = at(0) * world;
