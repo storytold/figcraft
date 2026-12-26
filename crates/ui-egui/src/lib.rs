@@ -950,6 +950,8 @@ pub struct UiState {
     pub nav_bar_focus: bool,
     /// The side panel open in a narrow window (a phone), where only one shows at a time.
     pub mobile_panel: Option<MobilePanel>,
+    /// In the web editor, keep room for the canvas even in a small host pane.
+    pub reserve_canvas: bool,
     /// The window was narrow (one side panel at a time) at the last frame.
     pub narrow: bool,
     /// The window is mirrored for a right-to-left UI language: the icon rail and the layers panel
@@ -1161,6 +1163,7 @@ impl Default for UiState {
             nav_bar_out: false,
             nav_bar_focus: false,
             mobile_panel: None,
+            reserve_canvas: false,
             narrow: false,
             mirrored: false,
             comments: comments::CommentUi::default(),
