@@ -955,6 +955,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     }
                     entries.insert(at + 1, (tr("Vectorize"), "image.vectorize"));
                     if crop {
+                        entries.insert(at + 1, (tr("Remove solid background"), "image.removeSolidBackground"));
                         entries.insert(at + 1, (tr("Crop image"), "image.crop"));
                     }
                 }
