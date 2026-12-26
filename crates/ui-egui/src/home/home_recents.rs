@@ -107,7 +107,7 @@ impl SortKey {
         SortKey::ALL.into_iter().find(|k| k.id() == id)
     }
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             SortKey::Name => tr_noop("Alphabetical"),
             SortKey::Created => tr_noop("Date created"),

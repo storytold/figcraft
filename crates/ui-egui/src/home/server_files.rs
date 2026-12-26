@@ -8,6 +8,7 @@ use egui::{Id, Ui};
 use figcraft_engine::live::with_key;
 use serde_json::{Value, json};
 
+use super::home_recents::SortKey;
 use crate::FigApp;
 use crate::a11y;
 use crate::i18n::{tr, trn};
@@ -27,8 +28,18 @@ pub struct ServerFiles {
     /// What the server listed (`collab.serverFiles`' files), once asked.
     files: Option<Vec<Value>>,
     query: String,
+    /// None until the operator changes the default order (most recently modified first).
+    sort: Option<SortKey>,
     /// The keyboard goes to the address field on the next frame.
     focus: bool,
+}
+
+fn sort_files(files: &mut [Value], key: SortKey) {
+    match key {
+        SortKey::Name => files.sort_by_cached_key(|f| f["name"].as_str().unwrap_or_default().to_lowercase()),
+        SortKey::Created => files.sort_by_key(|f| std::cmp::Reverse(f["created"].as_u64())),
+        SortKey::Modified => files.sort_by_key(|f| std::cmp::Reverse(f["updated"].as_u64())),
+    }
 }
 
 /// Open the window on the server in Preferences, with the key entered for it in Share, if any.
@@ -74,7 +85,9 @@ pub fn dialog(app: &mut FigApp, ctx: &egui::Context) {
         let done: crate::Done = Box::new(|app, _, v| {
             if let Some(w) = app.ui.online.server_files.as_mut() {
                 w.query.clear();
-                w.files = Some(v["files"].as_array().cloned().unwrap_or_default());
+                let mut files = v["files"].as_array().cloned().unwrap_or_default();
+                sort_files(&mut files, w.sort.unwrap_or(SortKey::Modified));
+                w.files = Some(files);
             }
         });
         app.run_background(ctx, LIST, json!({"server": server, "key": key}), done);
@@ -112,7 +125,7 @@ fn body(ui: &mut Ui, t: &Tokens, w: &mut ServerFiles, asking: bool) -> Acts {
     if asking {
         widgets::label(ui, tr("Asking the server…"), t.text_secondary);
     }
-    match &w.files {
+    match &mut w.files {
         Some(files) if files.is_empty() => widgets::label(ui, tr("No files on this server"), t.text_secondary),
         Some(files) => {
             let label = tr("Search server files");
@@ -125,16 +138,22 @@ fn body(ui: &mut Ui, t: &Tokens, w: &mut ServerFiles, asking: bool) -> Acts {
                 search.request_focus();
             }
             a11y::text(&search, label, &w.query);
+            let labels = SortKey::ALL.map(|k| tr(k.label()));
+            let active = SortKey::ALL.iter().position(|k| *k == w.sort.unwrap_or(SortKey::Modified)).unwrap_or_default();
+            if let Some(key) = widgets::start_segmented_text(ui, &labels, active).and_then(|i| SortKey::ALL.get(i).copied()) {
+                sort_files(files, key);
+                w.sort = Some(key);
+            }
             let query = w.query.trim().to_lowercase();
             let filtered;
             let files = if query.is_empty() {
-                files
+                files.as_slice()
             } else {
                 filtered =
                     files.iter().filter(|f| f["name"].as_str().is_some_and(|s| s.to_lowercase().contains(&query))).cloned().collect::<Vec<_>>();
                 let count = trn("{n} files", filtered.len(), &[]);
                 a11y::announce(&ui.label(egui::RichText::new(&count).color(t.text_secondary)), &count);
-                &filtered
+                filtered.as_slice()
             };
             egui::ScrollArea::vertical().id_salt("server_files").max_height(280.0).show(ui, |ui| {
                 for f in files {

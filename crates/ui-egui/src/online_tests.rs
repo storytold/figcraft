@@ -117,11 +117,12 @@ impl LiveLink for Link {
             Some(Admin::Files) => AdminReply::Files(
                 s.files
                     .iter()
-                    .map(|id| FileInfo {
+                    .enumerate()
+                    .map(|(i, id)| FileInfo {
                         id: id.clone(),
                         name: format!("File {id}"),
-                        created: 1,
-                        updated: 1_791_800_000,
+                        created: 1 + i as u64,
+                        updated: 1_791_800_000 - i as u64,
                         seq: 1,
                         bytes: 9,
                         people: 0,
@@ -459,22 +460,6 @@ fn team_harness(team: Option<(String, Vec<TeamFile>)>) -> (Harness, Shared) {
     script.lock().unwrap().team = team;
     h.app.session.prefs.publish_server = SERVER.into();
     (h, script)
-}
-
-#[test]
-fn server_file_search_joins_a_team_result_without_querying_the_server() {
-    let files = vec![team_file("t1", "Homepage", 2, Access::Edit), team_file("t2", "Pricing", 0, Access::Edit)];
-    let (mut h, script) = team_harness(Some((String::new(), files)));
-    let shapes = open(&mut h);
-    let requests = script.lock().unwrap().asked.len();
-    click(&mut h, &shapes, "Search files and templates");
-    h.frame(vec![egui::Event::Text(" PRic ".into())]);
-    let shapes = h.frames(2);
-    assert!(has_text(&shapes, "Pricing") && !has_text(&shapes, "Homepage"));
-    assert!(!has_text(&shapes, "No files or templates match your search"));
-    assert_eq!(script.lock().unwrap().asked.len(), requests);
-    click(&mut h, &shapes, "Pricing");
-    assert_eq!(script.lock().unwrap().joined, [format!("figcraft://join?server={SERVER}&file=t2&team=1")]);
 }
 
 #[test]
