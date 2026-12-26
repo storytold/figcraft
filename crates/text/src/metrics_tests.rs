@@ -203,3 +203,160 @@ fn pixel_line_height_spaces_baselines_of_mixed_sizes() {
     let lean = (f.ascent - f.descent) * 84.0 / f.upem / 2.0;
     assert!((line.baseline - (line.top + line.height / 2.0) - lean).abs() < 1e-9, "mixed pixel heights: baseline {}", line.baseline);
 }
+
+/// The system's text layout takes a letter's width as the font gives it, off the advance grid.
+#[test]
+fn system_text_advances_by_the_fonts_exact_widths() {
+    let Some(f) = face() else { return };
+    // A letter whose width isn't on the grid of 1024 steps per em (any font on another grid has one).
+    let off = |c: char| {
+        let ems = f.advance(f.glyph_for(c)) * 1024.0 / f.upem;
+        f.has_char(c) && (ems - ems.round()).abs() > 0.2
+    };
+    let Some(c) = ('a'..='z').find(|c| off(*c)) else { return };
+    let mut t = text(&c.to_string().repeat(40), &f, 100.0);
+    let width = |t: &TextData| layout(t, None, None).glyphs.iter().map(|g| g.advance).sum::<f64>();
+    let grid = width(&t);
+    t.system_text = true;
+    let l = layout(&t, None, None);
+    let g = &l.glyphs[0];
+    let own = (g.face.advance_at(g.gid, &g.coords) + g.face.advance_fraction(g.gid, &g.coords)) * 100.0 / g.face.upem;
+    // Kerning between two of the same letter, if any, is the same all along.
+    let kerned = l.glyphs.iter().take(39).map(|g| g.advance).fold(f64::NAN, f64::min) - own;
+    assert!((l.glyphs[39].advance - own).abs() < 1e-3, "{} for a letter {own} wide", l.glyphs[39].advance);
+    assert!((width(&t) - 40.0 * own - 39.0 * kerned).abs() < 0.05 && (width(&t) - grid).abs() > 0.1, "{} against {grid} on the grid", width(&t));
+}
+
+/// So too in a variable font that keeps its advances' variations with its outlines.
+#[test]
+fn system_text_advances_by_exact_widths_varied_with_the_outlines() {
+    let family = "System Exact Variable";
+    load_font_bytes(crate::fontdb::fallback_tests::synthetic_variable_font(family, 500, 52));
+    let f = find_face(family, "Regular").unwrap();
+    let mut t = text("n", &f, 100.0);
+    t.system_text = true;
+    // A fifth of the way: 10.4 font units wider, which shaping rounds.
+    t.style.variations.insert("wght".into(), 500.0);
+    let g = &layout(&t, None, None).glyphs[0];
+    assert_eq!(g.face.advance_at(g.gid, &g.coords).round(), 510.0);
+    assert!((g.advance - 51.04).abs() < 1e-3, "{}", g.advance);
+}
+
+/// The system's lines end past the last letter's own spacing: right-aligned text stops that far
+/// from its edge and a box around it is that much wider.
+#[test]
+fn system_text_counts_the_spacing_after_the_last_letter() {
+    let Some(f) = face() else { return };
+    let mut t = text("Wide", &f, 20.0);
+    t.style.letter_spacing = LetterSpacing::Pixels(6.0);
+    t.align_h = figcraft_doc::TextAlignH::Right;
+    t.auto_resize = TextAutoResize::Height;
+    let end = |t: &TextData| {
+        let l = layout(t, Some(200.0), None);
+        (l.lines[0].x + l.lines[0].width, l.glyphs.last().map_or(0.0, |g| g.x + g.advance), l.lines[0].width)
+    };
+    let (_, letter, width) = end(&t);
+    t.system_text = true;
+    let (line, moved, wider) = end(&t);
+    assert!((line - 200.0).abs() < 1e-9, "{line}");
+    assert!((letter - moved - 6.0).abs() < 0.1 && (wider - width - 6.0).abs() < 0.1, "{letter} → {moved}, {width} → {wider}");
+    // A letter and its accent are one, with the spacing of both after it.
+    t.characters = "Wide\u{301}".into();
+    let spaced = layout(&t, Some(200.0), None);
+    let all: f64 = spaced.glyphs.iter().map(|g| g.advance).sum();
+    assert!((spaced.lines[0].width - all).abs() < 1e-3, "{} for letters {all} wide", spaced.lines[0].width);
+}
+
+/// Text set in the width it was measured at stays on one line, and breaks in anything narrower:
+/// the spacing after a line's last letter takes room there too.
+#[test]
+fn system_text_wraps_at_the_width_it_measures() {
+    let Some(f) = face() else { return };
+    for spacing in [-2.0, 0.0, 3.0] {
+        let mut t = text("abcd efgh", &f, 20.0);
+        (t.style.letter_spacing, t.system_text) = (LetterSpacing::Pixels(spacing), true);
+        t.auto_resize = TextAutoResize::WidthAndHeight;
+        let width = layout(&t, None, None).lines[0].width;
+        t.auto_resize = TextAutoResize::Height;
+        let lines = |w: f64| layout(&t, Some(w), None).lines.len();
+        assert_eq!((lines(width), lines(width - 0.5)), (1, 2), "spacing {spacing}, {width} wide");
+    }
+}
+
+/// A justified line fills its box with the spacing after its last letter in it, as the system's do.
+#[test]
+fn system_text_is_justified_with_the_spacing_after_its_last_letter() {
+    let Some(f) = face() else { return };
+    let mut t = text("Aa Bb Cc", &f, 20.0);
+    t.auto_resize = TextAutoResize::Height;
+    t.align_h = figcraft_doc::TextAlignH::Justified;
+    t.style.letter_spacing = LetterSpacing::Pixels(3.0);
+    for system in [false, true] {
+        t.system_text = system;
+        let two_words = layout(&TextData { characters: "Aa Bb".into(), ..t.clone() }, None, None).width;
+        let l = layout(&t, Some(two_words + 5.0), None);
+        let line = &l.lines[0];
+        assert_eq!((l.lines.len(), line.char_end), (2, 6), "wraps after two words");
+        let last = l.glyphs.iter().rfind(|g| g.char_start == 4).unwrap();
+        // Both fill the box: one with its last letter, the other with that letter's spacing too.
+        let past = last.x + last.advance - two_words - 5.0;
+        let want = if system { 0.0 } else { 3.0 };
+        assert!((past - want).abs() < 1e-9, "system {system}: the last letter and its spacing end {past} past the box");
+    }
+}
+
+/// Typing on an empty last line leaves its baseline where it was, however its height is set.
+#[test]
+fn a_system_texts_empty_line_stands_where_its_letters_will() {
+    let Some(f) = face() else { return };
+    for line_height in [LineHeight::Auto, LineHeight::Percent(150.0), LineHeight::Pixels(40.0)] {
+        for size in [9.0, 12.0, 17.0, 40.3] {
+            let baseline = |s: &str| {
+                let mut t = text(s, &f, size);
+                (t.style.line_height, t.system_text) = (line_height, true);
+                layout(&t, None, None).lines[1].baseline
+            };
+            let (empty, typed) = (baseline("A\n"), baseline("A\nA"));
+            assert!((empty - typed).abs() < 1e-9, "{line_height:?} at {size} px: {empty}, then {typed}");
+        }
+    }
+}
+
+/// Auto-width text is a whole number of pixels wide; the system centres its lines in that box.
+#[test]
+fn system_text_is_centred_in_its_whole_pixel_box() {
+    let Some(f) = face() else { return };
+    // The two texts can't both be a whole number of pixels wide.
+    for s in ["il", "ill"] {
+        let mut t = text(s, &f, 17.3);
+        t.align_h = figcraft_doc::TextAlignH::Center;
+        t.system_text = true;
+        let natural = layout(&t, None, None).width;
+        let l = layout(&t, Some(natural.ceil()), None);
+        assert!((l.lines[0].x - (natural.ceil() - natural) / 2.0).abs() < 1e-9, "{s}: {} in {}", l.lines[0].x, natural.ceil());
+    }
+}
+
+/// The system keeps the descent, in whole pixels, under the baseline and the rest of a line above.
+#[test]
+fn system_text_stands_on_its_fonts_whole_descent() {
+    let Some(f) = face() else { return };
+    for size in [9.0, 12.0, 17.0, 40.0] {
+        for percent in [110.0, 150.0] {
+            let mut t = text("Tall\nlines", &f, size);
+            t.style.line_height = LineHeight::Percent(percent);
+            t.system_text = true;
+            let l = layout(&t, None, None);
+            let descent = (f.descent * size / f.upem).round();
+            for line in &l.lines {
+                assert!((line.top + line.height - line.baseline - descent).abs() < 1e-9, "{size} px at {percent}%: {line:?}, descent {descent}");
+            }
+        }
+    }
+    // In a line of a height given in pixels the font is centred, by its whole ascent and descent.
+    let mut t = text("Pixels", &f, 12.0);
+    (t.style.line_height, t.system_text) = (LineHeight::Pixels(40.0), true);
+    let [up, down] = [f.ascent, f.descent].map(|v| (v * 12.0 / f.upem).round());
+    let baseline = layout(&t, None, None).lines[0].baseline;
+    assert!((baseline - (40.0 - up - down) / 2.0 - up).abs() < 1e-9, "{baseline}");
+}

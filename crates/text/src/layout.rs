@@ -669,7 +669,7 @@ fn shape_text(text: &TextData) -> ShapedText {
                     hyphen: None,
                 });
             } else {
-                let seg = Segment { start: seg_start, end: seg_end, style, size, spacing, st_idx, level };
+                let seg = Segment { start: seg_start, end: seg_end, style, size, spacing, st_idx, level, exact: text.system_text };
                 shape_segment(&chars, &seg, &face, &features, &soft_hyphens, &mut items);
             }
             seg_start = seg_end;
@@ -886,9 +886,16 @@ impl SavedStarts<'_> {
 struct BreakPolicy<'a> {
     words: &'a [bool],
     held: &'a [bool],
+    /// Lines end past their last letter's own spacing ([`TextData::system_text`]).
+    spaced_ends: bool,
 }
 
 impl BreakPolicy<'_> {
+    /// The spacing after `it` that takes no room where a line ends at it.
+    fn end_spacing(self, it: &Item) -> f64 {
+        if self.spaced_ends { 0.0 } else { it.spacing }
+    }
+
     /// Whether keep-all holds `b` to the char before it.
     fn holds(self, b: &Item) -> bool {
         self.held.get(b.char_start).copied().unwrap_or(false)
@@ -971,7 +978,7 @@ fn break_lines(
             && !it.is_space()
             && !it.is_hidden()
         {
-            let (width, room) = (x + w - it.spacing, maxw - line_indent + hung);
+            let (width, room) = (x + w - policy.end_spacing(it), maxw - line_indent + hung);
             let line_char = items.get(line_start).map_or(0, |f| f.char_start);
             let any_width = saved.as_ref().is_some_and(|s| s.any_width);
             let brk = match saved.as_mut().map(|s| s.due(line_char, it.char_start)) {
@@ -1130,7 +1137,7 @@ impl Hang {
 
 /// The width of the line's text, its trailing spaces and line break aside, as the breaker
 /// measures it (with the hyphen of a soft hyphen the line ends at).
-fn line_width(items: &[Item], (start, end, para_end, _): LineRange) -> f64 {
+fn line_width(items: &[Item], policy: BreakPolicy, (start, end, para_end, _): LineRange) -> f64 {
     let mut x = 0.0;
     let mut width = 0.0;
     for it in items.get(start..end).unwrap_or(&[]) {
@@ -1139,7 +1146,7 @@ fn line_width(items: &[Item], (start, end, para_end, _): LineRange) -> f64 {
         }
         x += it.adv;
         if !it.is_space() && !it.is_hidden() {
-            width = x - it.spacing;
+            width = x - policy.end_spacing(it);
         }
     }
     match end.checked_sub(1).and_then(|k| items.get(k)).and_then(|it| it.hyphen) {
@@ -1223,7 +1230,7 @@ fn restyle_breaks(
                 'lines: for j in (n.saturating_sub(4)..n - 1).rev() {
                     let Some(&line) = para.get(j) else { continue };
                     let indent = line_indent_of(p, j == 0, items.get(line.0).map_or(0, |it| it.char_start));
-                    let mut narrow = line_width(items, line) - hung_of(line);
+                    let mut narrow = line_width(items, policy, line) - hung_of(line);
                     for _ in 0..3 {
                         narrow -= 0.5;
                         if narrow <= 0.0 {
@@ -1242,7 +1249,7 @@ fn restyle_breaks(
                             }
                             break 'lines;
                         }
-                        narrow = after.get(j).map_or(0.0, |l| line_width(items, *l) - hung_of(*l));
+                        narrow = after.get(j).map_or(0.0, |l| line_width(items, policy, *l) - hung_of(*l));
                     }
                 }
             }
@@ -1516,6 +1523,7 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
 
     // Horizontal alignment within the box.
     let align_width = match text.auto_resize {
+        TextAutoResize::WidthAndHeight if text.system_text => box_width.map_or(out.width, |w| w.max(out.width)),
         TextAutoResize::WidthAndHeight => out.width,
         _ => box_width.unwrap_or(out.width),
     };
@@ -1691,7 +1699,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         _ => box_width.filter(|w| w.is_finite() && *w > 0.0),
     };
     let held = if text.word_break == WordBreak::KeepAll { crate::breaks::keep_all_holds(&chars) } else { Vec::new() };
-    let policy = BreakPolicy { words: &word_breaks, held: &held };
+    let policy = BreakPolicy { words: &word_breaks, held: &held, spaced_ends: text.system_text };
     let breaks = breaker(|wrap_of, saved| {
         let saved = saved.map(|s| SavedStarts { any_width: stand_in, ..s });
         break_lines(&items, &chars, &cluster_start, policy, wrap_of, &line_indent_of, &rtl_para_at, hang, saved)
@@ -1716,7 +1724,9 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         match faces.get(st_idx).and_then(Option::as_ref).or(default_face.as_ref()) {
             Some(f) => {
                 let k = size / f.upem;
-                [f.ascent * k, f.descent * k, line_px(st.line_height, size, natural_ratio(f)), f.cap_height * k]
+                // The system's text layout takes both in whole pixels.
+                let px = |v: f64| if text.system_text { (v * k).round() } else { v * k };
+                [px(f.ascent), px(f.descent), line_px(st.line_height, size, natural_ratio(f)), f.cap_height * k]
             }
             None => [size * 0.8, size * 0.2, line_px(st.line_height, size, 1.2), size * 0.7],
         }
@@ -1754,14 +1764,20 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             _ => (asc - desc) / 2.0,
         };
         prev_fixed = shared_px.map(|px| (px, lean));
-        let baseline = y + lh / 2.0 + lean;
+        // The system puts a font's descent at the bottom of a line whose height goes by the font,
+        // whatever that leaves above the text.
+        let of_font = |st: usize| matches!(styles.get(st).unwrap_or(&default_style).line_height, LineHeight::Percent(_));
+        // An empty last line has the style at the break before it, as its other metrics do.
+        let line_style = items.get(*s).or_else(|| items.get(s.saturating_sub(1))).map_or(0, |it| it.style);
+        let baseline = if text.system_text && shared_px.is_none() && of_font(line_style) { y + lh - desc } else { y + lh / 2.0 + lean };
         // Trailing spaces (and soft hyphens that draw nothing) don't count for width/alignment.
         let mut vis_end = *e;
         while vis_end > *s && items.get(vis_end - 1).is_some_and(|it| it.is_space() || it.is_hidden() || is_line_break(it.ch)) {
             vis_end -= 1;
         }
-        // Letter spacing separates glyphs: none after the line's last visible one.
-        let end_spacing = vis_end.checked_sub(1).filter(|i| *i >= *s).and_then(|i| items.get(i)).map_or(0.0, |it| it.spacing);
+        // Letter spacing separates glyphs: none after the line's last visible one, but where the
+        // system's lines end past it.
+        let end_spacing = vis_end.checked_sub(1).filter(|i| *i >= *s).and_then(|i| items.get(i)).map_or(0.0, |it| policy.end_spacing(it));
         let mut width: f64 = items.get(*s..vis_end).unwrap_or(&[]).iter().map(|it| it.adv).sum::<f64>() - end_spacing;
         // An empty last line has no item: the position after the last char is its paragraph's.
         let first_char = items.get(*s).map_or(chars.len(), |it| it.char_start);
@@ -2149,7 +2165,12 @@ struct Segment<'a> {
     st_idx: usize,
     /// Bidi level (odd: shaped right to left).
     level: u8,
+    /// Letters advance by the font's exact widths ([`TextData::system_text`]).
+    exact: bool,
 }
+
+/// How much finer than a font unit [`Segment::exact`] text is shaped.
+const EXACT: i32 = 256;
 
 /// Synthesised small caps: lower-case letters drawn as capitals at this fraction of the size.
 const SMALL_CAP_SCALE: f64 = 0.72;
@@ -2213,7 +2234,7 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     // Variable fonts: the axis values the style asks for (named instance, implied weight, custom).
     let values = face.axis_values(style);
     let coords = face.coords(&values);
-    let shape = |feats: &[Feature]| -> Vec<(u32, u32, i32, i32, i32)> {
+    let shape = |feats: &[Feature]| -> Vec<(u32, u32, f64, f64, f64)> {
         let mut raw = Vec::new();
         if let Some(hb) = face.hb() {
             let instance = (!coords.is_empty()).then(|| {
@@ -2232,9 +2253,10 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
             let rtl = seg.level % 2 == 1;
             buf.set_direction(if rtl { Direction::RightToLeft } else { Direction::LeftToRight });
             buf.guess_segment_properties();
-            let gb = shaper.shape(buf, ShapeOptions::new().features(feats));
+            let gb = shaper.shape(buf, ShapeOptions::new().features(feats).scale(seg.exact.then_some(face.upem as i32 * EXACT)));
+            let units = |v: i32| f64::from(v) / if seg.exact { f64::from(EXACT) } else { 1.0 };
             for (info, pos) in gb.glyph_infos().iter().zip(gb.glyph_positions()) {
-                raw.push((info.glyph_id, info.cluster, pos.x_advance, pos.x_offset, pos.y_offset));
+                raw.push((info.glyph_id, info.cluster, units(pos.x_advance), units(pos.x_offset), units(pos.y_offset)));
             }
             // Right-to-left glyphs come out in visual order; items are kept in logical order
             // (lines put runs back in visual order).
@@ -2244,7 +2266,7 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
         } else {
             for (u, src, _) in &mapped {
                 let gid = face.glyph_for(*u);
-                raw.push((gid, *src as u32, face.advance_at(gid, &coords) as i32, 0, 0));
+                raw.push((gid, *src as u32, face.advance_at(gid, &coords).trunc(), 0.0, 0.0));
             }
         }
         raw
@@ -2252,7 +2274,7 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     // Cluster end: the next larger cluster value, else the segment end, without the soft hyphens
     // before it. A glyph in the same cluster as the next one shares its end, so many glyphs of one
     // cluster aren't rescanned.
-    let cluster_ends = |raw: &[(u32, u32, i32, i32, i32)]| -> Vec<usize> {
+    let cluster_ends = |raw: &[(u32, u32, f64, f64, f64)]| -> Vec<usize> {
         let mut cends = vec![0usize; raw.len()];
         for gi in (0..raw.len()).rev() {
             let Some(&(_, cl, ..)) = raw.get(gi) else { continue };
@@ -2295,7 +2317,7 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     let script = [(b"sups", true), (b"subs", false)].into_iter().find(|(tag, _)| feats.iter().any(|f| f.tag == Tag::new(tag) && f.value != 0));
     // The glyph a cluster's character has on its own, after the case mapping shaping saw.
     let plain_gid = |cl: usize| mapped.iter().find(|(_, src, _)| *src == cl).map(|(u, _, _)| face.glyph_for(*u));
-    let unchanged = |raw: &[(u32, u32, i32, i32, i32)]| {
+    let unchanged = |raw: &[(u32, u32, f64, f64, f64)]| {
         raw.iter().any(|&(gid, cl, ..)| {
             let cl = cl as usize;
             chars.get(cl).is_some_and(|c| c.is_alphanumeric()) && plain_gid(cl) == Some(gid)
@@ -2312,7 +2334,11 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     let n = raw.len();
     let cends = cluster_ends(&raw);
     // The soft hyphens from char `at` on, up to the next other char.
-    let hyphen = hyphen_gid(face).map(|gid| (gid, on_grid(face.advance_at(gid, &coords), face.upem) * seg.size * script_scale));
+    let hyphen = hyphen_gid(face).map(|gid| {
+        let own = face.advance_at(gid, &coords);
+        let ems = if seg.exact { (own + face.advance_fraction(gid, &coords)) / face.upem } else { on_grid(own, face.upem) };
+        (gid, ems * seg.size * script_scale)
+    });
     let push_soft_hyphens = |items: &mut Vec<Item>, at: usize| {
         for c in (at..end).take_while(|&c| chars.get(c) == Some(&SOFT_HYPHEN)) {
             items.push(Item {
@@ -2345,7 +2371,9 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
         let spacing = if last_in_cluster { seg.spacing * letters() as f64 } else { 0.0 };
         // The glyph's own advance and what shaping added to it (kerning) each land on the grid.
         let own = face.advance_at(gid, &coords);
-        let adv = (on_grid(own, face.upem) + on_grid(f64::from(xa) - own, face.upem)) * seg.size * scale + spacing;
+        let ems =
+            if seg.exact { (xa + face.advance_fraction(gid, &coords)) / face.upem } else { on_grid(own, face.upem) + on_grid(xa - own, face.upem) };
+        let adv = ems * seg.size * scale + spacing;
         items.push(Item {
             face: face.clone(),
             coords: coords.clone(),
@@ -2353,8 +2381,8 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
             gid,
             adv,
             spacing,
-            dx: f64::from(xo) * k * scale,
-            dy: f64::from(yo) * k * scale + script_shift * k,
+            dx: xo * k * scale,
+            dy: yo * k * scale + script_shift * k,
             char_start: cl,
             char_end: cend,
             style: seg.st_idx,

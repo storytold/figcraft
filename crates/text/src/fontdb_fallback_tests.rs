@@ -94,7 +94,7 @@ fn synthetic_font_mapping(family: &str, advance: u16, gsub: &[SyntheticFeature],
     name.extend(storage);
     let mut post = 0x0003_0000u32.to_be_bytes().to_vec();
     post.extend_from_slice(&[0; 28]);
-    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = [
+    let tables: Vec<([u8; 4], Vec<u8>)> = [
         (b"cmap", cmap),
         (b"glyf", glyf),
         (b"head", head),
@@ -107,15 +107,21 @@ fn synthetic_font_mapping(family: &str, advance: u16, gsub: &[SyntheticFeature],
     ]
     .into_iter()
     .chain([(b"GSUB", gsub), (b"GPOS", gpos)].into_iter().filter(|(_, f)| !f.is_empty()).map(|(tag, f)| (tag, layout_table(f))))
+    .map(|(tag, data)| (*tag, data))
     .collect();
-    tables.sort_by_key(|(tag, _)| **tag);
+    sfnt(tables)
+}
+
+/// A font file of these tables.
+fn sfnt(mut tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
+    tables.sort_by_key(|(tag, _)| *tag);
     let mut font = 0x0001_0000u32.to_be_bytes().to_vec();
     for x in [tables.len() as u16, 128, 3, 16] {
-        be16(&mut font, x);
+        font.extend_from_slice(&x.to_be_bytes());
     }
     let mut offset = 12 + 16 * tables.len();
     for (tag, data) in &tables {
-        font.extend_from_slice(*tag);
+        font.extend_from_slice(tag);
         font.extend_from_slice(&0u32.to_be_bytes());
         font.extend_from_slice(&(offset as u32).to_be_bytes());
         font.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -126,6 +132,33 @@ fn synthetic_font_mapping(family: &str, advance: u16, gsub: &[SyntheticFeature],
         font.resize(font.len().next_multiple_of(4), 0);
     }
     font
+}
+
+/// [`synthetic_font_with_advance`] with a weight axis (400 to 900) along which every letter grows
+/// `wider` font units, by its outline's variations alone (no table of advance variations).
+pub(crate) fn synthetic_variable_font(family: &str, advance: u16, wider: i8) -> Vec<u8> {
+    let be = |words: &[u16]| words.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+    let base = synthetic_font_with_advance(family, advance);
+    let word = |at: usize| u16::from_be_bytes([base[at], base[at + 1]]);
+    let long = |at: usize| usize::from(word(at)) << 16 | usize::from(word(at + 2));
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = (0..usize::from(word(4)))
+        .map(|i| 12 + 16 * i)
+        .map(|at| ([base[at], base[at + 1], base[at + 2], base[at + 3]], base[long(at + 8)..][..long(at + 12)].to_vec()))
+        .collect();
+    // One axis: its tag, then least, default and most as 16.16, no flags, the name's id.
+    let mut fvar = be(&[1, 0, 16, 2, 1, 20, 0, 8]);
+    fvar.extend_from_slice(b"wght");
+    fvar.extend(be(&[400, 0, 400, 0, 900, 0, 0, 2]));
+    // One variation a glyph, whole at the axis's end, for all four points round its advance: the
+    // second (its right side) moves, none up or down.
+    let mut each = be(&[1, 10, 7, 0xA000, 0x4000]);
+    each.extend([0, 0x03, 0, wider.cast_unsigned(), 0, 0, 0x83, 0]);
+    let glyphs = 1 + (0x7E - 0x20 + 1);
+    let mut gvar = be(&[1, 0, 1, 0, 0, 20 + 2 * (glyphs + 1), glyphs, 0, 0, 20 + 2 * (glyphs + 1)]);
+    gvar.extend(be(&(0..=glyphs).map(|i| i * each.len() as u16 / 2).collect::<Vec<_>>()));
+    (0..glyphs).for_each(|_| gvar.extend(&each));
+    tables.extend([(*b"fvar", fvar), (*b"gvar", gvar)]);
+    sfnt(tables)
 }
 
 /// A synthetic font's cmap: a Windows Unicode BMP subtable, format 4, 0x20..=0x7E → glyphs 1.. plus
