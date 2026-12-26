@@ -3378,6 +3378,7 @@ dependencies = [
  "figcraft-doc",
  "figcraft-layout",
  "figcraft-pathops",
+ "figcraft-text",
  "flate2",
  "image",
  "ruzstd",

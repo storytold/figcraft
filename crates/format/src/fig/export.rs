@@ -214,12 +214,24 @@ message GridTrackSizingFunction GridTrackSizingType type=1, float value=2
 message GridTrackSize GridTrackSizingFunction minSizing=1, GridTrackSizingFunction maxSizing=2
 message GUIDGridTrackSizeMapEntry GUID id=1, GridTrackSize trackSize=2
 message GUIDGridTrackSizeMap GUIDGridTrackSizeMapEntry[] entries=1
-message NodeChange GUID guid=1, NodePhase phase=2, ParentIndex parentIndex=3, NodeType type=4, string name=5, bool visible=6, bool locked=7, float opacity=8, BlendMode blendMode=9, Vector size=11, Matrix transform=12, bool mask=16, MaskType maskType=317, float backgroundOpacity=19, bool backgroundEnabled=15, bool internalOnly=142, string description=318, StyleType styleType=163, string sortPosition=320, StyleId styleIdForFill=332, StyleId styleIdForStrokeFill=333, StyleId styleIdForText=334, StyleId styleIdForEffect=335, StyleId styleIdForGrid=336, VariableDataMap variableConsumptionMap=307, VariableModeBySetMap variableModeBySetMap=316, VariableSetMode[] variableSetModes=312, VariableSetID variableSetID=313, VariableResolvedDataType variableResolvedType=314, VariableDataValues variableDataValues=315, VariableScope[] variableScopes=353, DocumentColorProfile documentColorProfile=349, Paint[] fillPaints=38, Paint[] strokePaints=39, float strokeWeight=26, StrokeAlign strokeAlign=29, StrokeJoin strokeJoin=31, StrokeCap strokeCap=30, float[] dashPattern=13, float miterLimit=25, bool borderStrokeWeightsIndependent=299, float borderTopWeight=295, float borderRightWeight=298, float borderBottomWeight=296, float borderLeftWeight=297, Effect[] effects=43, float cornerRadius=20, float cornerSmoothing=160, bool rectangleCornerRadiiIndependent=149, float rectangleTopLeftCornerRadius=145, float rectangleTopRightCornerRadius=146, float rectangleBottomRightCornerRadius=148, float rectangleBottomLeftCornerRadius=147, ConstraintType horizontalConstraint=28, ConstraintType verticalConstraint=37, bool frameMaskDisabled=115, bool resizeToFit=117, bool isStateGroup=225, bool isSymbolPublishable=123, bool isPublishable=174, StateGroupPropertyValueOrder[] stateGroupPropertyValueOrders=238, bool sectionContentsHidden=283, Color backgroundColor=50, StackMode stackMode=105, float stackSpacing=107, float stackCounterSpacing=324, StackWrap stackWrap=323, StackCounterAlignContent stackCounterAlignContent=343, float stackHorizontalPadding=209, float stackVerticalPadding=210, float stackPaddingRight=233, float stackPaddingBottom=234, StackJustify stackPrimaryAlignItems=230, StackAlign stackCounterAlignItems=231, StackSize stackPrimarySizing=229, StackSize stackCounterSizing=221, bool bordersTakeSpace=294, bool stackReverseZIndex=271, float gridColumnGap=438, float gridRowGap=437, GUIDPositionMap gridColumns=436, GUIDPositionMap gridRows=435, GUIDGridTrackSizeMap gridColumnsSizing=474, GUIDGridTrackSizeMap gridRowsSizing=475, float stackChildPrimaryGrow=232, StackCounterAlign stackChildAlignSelf=236, StackPositioning stackPositioning=269, OptionalVector minSize=325, OptionalVector maxSize=326, GUID gridColumnAnchor=440, GUID gridRowAnchor=439, uint gridColumnSpan=442, uint gridRowSpan=441, LayoutGrid[] layoutGrids=47, ExportSettings[] exportSettings=45, TextData textData=42, FontName fontName=41, FontVariation[] fontVariations=260, float fontSize=21, Number lineHeight=40, Number letterSpacing=165, TextCase textCase=34, TextDecoration textDecoration=35, TextAlignHorizontal textAlignHorizontal=32, TextAlignVertical textAlignVertical=33, TextAutoResize textAutoResize=46, TextTruncation textTruncation=280, int maxLines=351, float paragraphSpacing=23, float paragraphIndent=22, float listSpacing=264, LeadingTrim leadingTrim=322, bool hangingPunctuation=337, bool hangingList=339, Hyperlink hyperlink=223, bool autoRename=14, bool fontVariantCommonLigatures=127, bool fontVariantContextualLigatures=128, FontVariantPosition fontVariantPosition=137, string fontVersion=202, uint textUserLayoutVersion=203, uint textExplicitLayoutVersion=396, uint textBidiVersion=279, float textTracking=27, bool textDecorationSkipInk=412, EmojiImageSet emojiImageSet=391, uint styleID=49, Path[] fillGeometry=51, Path[] strokeGeometry=52, VectorData vectorData=48, TextPathStart textPathStart=432, VectorMirror handleMirroring=44, uint count=10, float starInnerScale=24, ArcData arcData=195, BooleanOperation booleanOperation=36, string symbolDescription=144, VariableWidthPoint[] variableWidthPoints=447, PluginData[] pluginData=204, SymbolData symbolData=113, NodeChange[] derivedSymbolData=125, GUID overriddenSymbolID=143, ComponentPropDef[] componentPropDefs=266, ComponentPropRef[] componentPropRefs=267, ComponentPropAssignment[] componentPropAssignments=268, VariantPropSpec[] variantPropSpecs=483, VariableDataMap parameterConsumptionMap=445, GUIDPath guidPath=111, PrototypeInteraction[] prototypeInteractions=226, PrototypeStartingPoint prototypeStartingPoint=249, ScrollDirection scrollDirection=159, ScrollBehavior scrollBehavior=186, OverlayPositionType overlayPositionType=198, OverlayBackgroundInteraction overlayBackgroundInteraction=200, OverlayBackgroundAppearance overlayBackgroundAppearance=201, Color prototypeBackgroundColor=141, Guide[] guides=138, bool isSlotContent=495, ShapeWithTextType shapeWithTextType=600, NodeGenerationData nodeGenerationData=601, DerivedImmutableFrameData derivedImmutableFrameData=602, ConnectorEndpoint connectorStart=603, ConnectorEndpoint connectorEnd=604, StrokeCap connectorStartCap=605, StrokeCap connectorEndCap=606, ConnectorLineStyle connectorLineStyle=607, ConnectorControlPoint[] connectorControlPoints=608, DiagramParentIndex diagramParentIndex=609
+message NodeChange GUID guid=1, NodePhase phase=2, ParentIndex parentIndex=3, NodeType type=4, string name=5, bool visible=6, bool locked=7, float opacity=8, BlendMode blendMode=9, Vector size=11, Matrix transform=12, bool mask=16, MaskType maskType=317, float backgroundOpacity=19, bool backgroundEnabled=15, bool internalOnly=142, string description=318, StyleType styleType=163, string sortPosition=320, StyleId styleIdForFill=332, StyleId styleIdForStrokeFill=333, StyleId styleIdForText=334, StyleId styleIdForEffect=335, StyleId styleIdForGrid=336, VariableDataMap variableConsumptionMap=307, VariableModeBySetMap variableModeBySetMap=316, VariableSetMode[] variableSetModes=312, VariableSetID variableSetID=313, VariableResolvedDataType variableResolvedType=314, VariableDataValues variableDataValues=315, VariableScope[] variableScopes=353, DocumentColorProfile documentColorProfile=349, Paint[] fillPaints=38, Paint[] strokePaints=39, float strokeWeight=26, StrokeAlign strokeAlign=29, StrokeJoin strokeJoin=31, StrokeCap strokeCap=30, float[] dashPattern=13, float miterLimit=25, bool borderStrokeWeightsIndependent=299, float borderTopWeight=295, float borderRightWeight=298, float borderBottomWeight=296, float borderLeftWeight=297, Effect[] effects=43, float cornerRadius=20, float cornerSmoothing=160, bool rectangleCornerRadiiIndependent=149, float rectangleTopLeftCornerRadius=145, float rectangleTopRightCornerRadius=146, float rectangleBottomRightCornerRadius=148, float rectangleBottomLeftCornerRadius=147, ConstraintType horizontalConstraint=28, ConstraintType verticalConstraint=37, bool frameMaskDisabled=115, bool resizeToFit=117, bool isStateGroup=225, bool isSymbolPublishable=123, bool isPublishable=174, StateGroupPropertyValueOrder[] stateGroupPropertyValueOrders=238, bool sectionContentsHidden=283, Color backgroundColor=50, StackMode stackMode=105, float stackSpacing=107, float stackCounterSpacing=324, StackWrap stackWrap=323, StackCounterAlignContent stackCounterAlignContent=343, float stackHorizontalPadding=209, float stackVerticalPadding=210, float stackPaddingRight=233, float stackPaddingBottom=234, StackJustify stackPrimaryAlignItems=230, StackAlign stackCounterAlignItems=231, StackSize stackPrimarySizing=229, StackSize stackCounterSizing=221, bool bordersTakeSpace=294, bool stackReverseZIndex=271, float gridColumnGap=438, float gridRowGap=437, GUIDPositionMap gridColumns=436, GUIDPositionMap gridRows=435, GUIDGridTrackSizeMap gridColumnsSizing=474, GUIDGridTrackSizeMap gridRowsSizing=475, float stackChildPrimaryGrow=232, StackCounterAlign stackChildAlignSelf=236, StackPositioning stackPositioning=269, OptionalVector minSize=325, OptionalVector maxSize=326, GUID gridColumnAnchor=440, GUID gridRowAnchor=439, uint gridColumnSpan=442, uint gridRowSpan=441, LayoutGrid[] layoutGrids=47, ExportSettings[] exportSettings=45, TextData textData=42, FontName fontName=41, FontVariation[] fontVariations=260, float fontSize=21, Number lineHeight=40, Number letterSpacing=165, TextCase textCase=34, TextDecoration textDecoration=35, TextAlignHorizontal textAlignHorizontal=32, TextAlignVertical textAlignVertical=33, TextAutoResize textAutoResize=46, TextTruncation textTruncation=280, int maxLines=351, float paragraphSpacing=23, float paragraphIndent=22, float listSpacing=264, LeadingTrim leadingTrim=322, bool hangingPunctuation=337, bool hangingList=339, Hyperlink hyperlink=223, bool autoRename=14, bool fontVariantCommonLigatures=127, bool fontVariantContextualLigatures=128, FontVariantPosition fontVariantPosition=137, string fontVersion=202, uint textUserLayoutVersion=203, uint textExplicitLayoutVersion=396, uint textBidiVersion=279, float textTracking=27, bool textDecorationSkipInk=412, EmojiImageSet emojiImageSet=391, uint styleID=49, Path[] fillGeometry=51, Path[] strokeGeometry=52, VectorData vectorData=48, TextPathStart textPathStart=432, VectorMirror handleMirroring=44, uint count=10, float starInnerScale=24, ArcData arcData=195, BooleanOperation booleanOperation=36, string symbolDescription=144, VariableWidthPoint[] variableWidthPoints=447, PluginData[] pluginData=204, SymbolData symbolData=113, NodeChange[] derivedSymbolData=125, GUID overriddenSymbolID=143, ComponentPropDef[] componentPropDefs=266, ComponentPropRef[] componentPropRefs=267, ComponentPropAssignment[] componentPropAssignments=268, VariantPropSpec[] variantPropSpecs=483, VariableDataMap parameterConsumptionMap=445, GUIDPath guidPath=111, PrototypeInteraction[] prototypeInteractions=226, PrototypeStartingPoint prototypeStartingPoint=249, ScrollDirection scrollDirection=159, ScrollBehavior scrollBehavior=186, OverlayPositionType overlayPositionType=198, OverlayBackgroundInteraction overlayBackgroundInteraction=200, OverlayBackgroundAppearance overlayBackgroundAppearance=201, Color prototypeBackgroundColor=141, Guide[] guides=138, bool isSlotContent=495, ShapeWithTextType shapeWithTextType=600, NodeGenerationData nodeGenerationData=601, DerivedImmutableFrameData derivedImmutableFrameData=602, ConnectorEndpoint connectorStart=603, ConnectorEndpoint connectorEnd=604, StrokeCap connectorStartCap=605, StrokeCap connectorEndCap=606, ConnectorLineStyle connectorLineStyle=607, ConnectorControlPoint[] connectorControlPoints=608, DiagramParentIndex diagramParentIndex=609, DerivedTextData derivedTextData=359
 message NodeGenerationData NodeChange[] overrides=1
 message DiagramParentIndex GUID guid=1, string position=2
 message DerivedImmutableFrameData NodeChange[] overrides=1, uint version=2
+enum PasteAssetType UNKNOWN=0 VARIABLE=1 STYLE_PROPERTIES=2 STYLE_PROPERTIES_FILL=3 STYLE_PROPERTIES_STROKE=4 STYLE_PROPERTIES_EFFECT=5
+enum NodeChangeOrder GUID=0 PREORDER=1 TOPOLOGICAL=2
+enum SelectionRegionFocusType NONE=0 PRIMARY=1 SECONDARY=2
+enum EditorType DESIGN=0 WHITEBOARD=1 SLIDES=2 DEV_HANDOFF=3 SITES=4 COOPER=5 ILLUSTRATION=6 FIGMAKE=7 FIGSPEC=8
+enum Directionality LTR=0 RTL=1
+enum FontStyle NORMAL=0 ITALIC=1
+message ClipboardSelectionRegion GUID parent=1, GUID[] nodes=2, Vector enclosingFrameOffset=3, bool pasteIsPartiallyOutsideEnclosingFrame=4, SelectionRegionFocusType focusType=5
+message Baseline Vector position=1, float width=2, float lineY=3, float lineHeight=4, uint firstCharacter=5, uint endCharacter=6, float lineAscent=7
+message Glyph uint commandsBlob=1, Vector position=2, uint styleID=3, float fontSize=4, uint firstCharacter=5, float advance=6, uint[] emojiCodePoints=7, EmojiImageSet emojiImageSet=8, float rotation=9
+message FontMetaData FontName key=1, float fontLineHeight=2, byte[] fontDigest=3, FontStyle fontStyle=4, int fontWeight=5
+message DerivedTextLineData Directionality directionality=1
+message DerivedTextData Vector layoutSize=1, Baseline[] baselines=2, Glyph[] glyphs=3, FontMetaData[] fontMetaData=6, int truncationStartIndex=8, float truncatedHeight=9, float[] logicalIndexToCharacterOffsetMap=10, DerivedTextLineData[] derivedLines=12
 struct Blob byte[] bytes
-message Message MessageType type=1, uint sessionID=2, NodeChange[] nodeChanges=4, Blob[] blobs=6
+message Message MessageType type=1, uint sessionID=2, NodeChange[] nodeChanges=4, Blob[] blobs=6, int pasteID=12, Vector pasteOffset=13, string pasteFileKey=14, bool pasteIsPartiallyOutsideEnclosingFrame=19, GUID pastePageId=20, bool isCut=21, EditorType pasteEditorType=27, GUID[] publishedAssetGuids=29, ClipboardSelectionRegion[] clipboardSelectionRegions=33, PasteAssetType pasteAssetType=41, NodeChangeOrder nodeChangeOrder=48
 ";
 
 /// Write `doc` as a `.fig` file, with `thumbnail` (a PNG) when given. Returns the bytes and the
@@ -273,6 +285,69 @@ pub fn pack_canvas(schema_source: &str, message: &Kv) -> Result<Vec<u8>, FormatE
     let root = schema.find("Message").ok_or_else(|| FormatError::Io(".fig export: the schema has no Message".into()))?;
     let body = encode::message(&schema, root, message).map_err(fail)?;
     craft_fig::encode_canvas(&encode::schema(&schema), &body).map_err(super::fig_err)
+}
+
+/// The `canvas.fig` a design app puts on the clipboard for layers copied from another app: the
+/// document's message, plus the fields Figma reads to paste it as editable layers (#1917).
+/// `doc` is the scratch document whose first page holds the copied layers; any further pages hold
+/// helpers (main components the copied instances need) and travel as hidden internal-only canvases,
+/// so they resolve the instances without being pasted themselves. Returns the canvas bytes and
+/// the warnings about what was left out.
+///
+/// Figma reads a paste as `NODE_CHANGES` with `pasteID`, `pasteFileKey`, `pastePageId`, the
+/// selection regions and the layer order: without them the layers land as nothing, and the app
+/// falls back to whatever else the clipboard carries (an SVG, which it flattens into groups and
+/// masks). `file_key` names the source file the ids belong to; any value Figma accepts works, so a
+/// FigCraft document uses a key of its own.
+pub fn export_clipboard(doc: &Document, file_key: &str, paste_id: u32) -> Result<(Vec<u8>, Vec<String>), FormatError> {
+    let mut x = Exporter::new(doc);
+    x.clipboard = true;
+    let mut message = x.message();
+    let page = doc.pages.first().and_then(|p| doc.node(*p)).map(|p| p.id);
+    let page_guid = page.and_then(|p| x.ids.get(&p)).map(|l| guid(LAYERS, *l));
+    let Some(page_guid) = page_guid else { return Err(FormatError::Io(".fig clipboard: the document has no page".into())) };
+    // The copied layers are the page's top-level children, in order.
+    let roots: Vec<Kv<'static>> = doc
+        .pages
+        .first()
+        .and_then(|p| doc.node(*p))
+        .map(|p| p.children.iter().filter_map(|c| x.ids.get(c)).map(|l| guid(LAYERS, *l)).collect())
+        .unwrap_or_default();
+    let mut extra: Fields = vec![
+        ("pasteID", int(i64::from(paste_id.max(1) & 0x7FFF_FFFF))),
+        ("pasteFileKey", s(file_key)),
+        ("pasteIsPartiallyOutsideEnclosingFrame", b(false)),
+        ("pastePageId", page_guid.clone()),
+        ("isCut", b(false)),
+        ("pasteEditorType", e("DESIGN")),
+        ("publishedAssetGuids", arr(Vec::new())),
+        ("pasteAssetType", e("UNKNOWN")),
+        ("nodeChangeOrder", e("GUID")),
+        (
+            "clipboardSelectionRegions",
+            arr(vec![o(vec![
+                ("parent", page_guid),
+                ("nodes", arr(roots)),
+                ("pasteIsPartiallyOutsideEnclosingFrame", b(false)),
+                ("focusType", e("NONE")),
+            ])]),
+        ),
+    ];
+    if let Kv::Object(fields) = &mut message {
+        fields.append(&mut extra);
+    }
+    let canvas = pack_canvas(SCHEMA, &message)?;
+    Ok((canvas, x.warnings))
+}
+
+/// A paste id for Figma's clipboard message (and the HTML metadata beside it): any positive number
+/// works; a fresh one per copy keeps a later paste from being taken for the same one.
+pub fn clipboard_paste_id() -> u32 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    // 31 bits, non-zero: a positive `int` that fits Figma's field.
+    let v = (now as u32) ^ (std::process::id().rotate_left(7)) ^ 0x5EED_1234;
+    v.max(1) & 0x7FFF_FFFF
 }
 
 /// The zip around `canvas.fig`.
@@ -517,6 +592,9 @@ struct Exporter<'d> {
     board: bool,
     /// Writing a `.jam`: the tree of its mind maps.
     mind: mind_map::MindTree,
+    /// Writing a clipboard payload for another design app: text carries its laid-out glyph
+    /// outlines (`derivedTextData`), which is what makes a Figma paste show the text (#1917).
+    clipboard: bool,
     warnings: Vec<String>,
 }
 
@@ -560,6 +638,7 @@ impl<'d> Exporter<'d> {
             mode_ids: BTreeMap::new(),
             board: false,
             mind: mind_map::MindTree::default(),
+            clipboard: false,
             warnings: Vec::new(),
         }
     }
@@ -684,7 +763,11 @@ impl<'d> Exporter<'d> {
         root.push(("documentColorProfile", e(profile)));
         self.nodes.push(o(root));
         for (i, p) in doc.pages.iter().enumerate() {
-            self.emit(*p, guid(0, 0), i, None, 0);
+            if self.clipboard && i > 0 {
+                self.emit_internal_page(*p, guid(0, 0), i);
+            } else {
+                self.emit(*p, guid(0, 0), i, None, 0);
+            }
         }
         self.assets(doc.pages.len());
         if !doc.comments.is_empty() {

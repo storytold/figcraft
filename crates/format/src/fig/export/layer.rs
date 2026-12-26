@@ -53,6 +53,30 @@ impl<'d> Exporter<'d> {
         }
     }
 
+    /// A helper page of a clipboard payload: a hidden internal-only canvas whose layers (main
+    /// components the copied instances need) travel with the paste but are not part of it.
+    pub(super) fn emit_internal_page(&mut self, id: NodeId, parent_guid: Kv<'static>, index: usize) {
+        let doc = self.doc;
+        let (Some(&local), Some(n)) = (self.ids.get(&id), doc.node(id)) else { return };
+        if !matches!(n.kind, NodeKind::Page { .. }) {
+            return;
+        }
+        let mut f: Fields = vec![
+            ("guid", guid(LAYERS, local)),
+            ("phase", e("CREATED")),
+            ("parentIndex", o(vec![("guid", parent_guid), ("position", s(&position(index)))])),
+            ("type", e("CANVAS")),
+            ("name", s(&n.name)),
+        ];
+        f.extend(root_fields().into_iter().map(|(k, v)| if k == "visible" { (k, b(false)) } else { (k, v) }));
+        f.push(("internalOnly", b(true)));
+        self.nodes.push(o(f));
+        let page_guid = guid(LAYERS, local);
+        for (i, c) in n.children.iter().enumerate() {
+            self.emit(*c, page_guid.clone(), i, Some(n), 1);
+        }
+    }
+
     /// The fields of layer `n` (whose parent is `parent`). `nested`: for an instance's override
     /// (no type, no instance or component data). Returns whether its children are written as
     /// layers (an instance's come from its main).
@@ -124,7 +148,7 @@ impl<'d> Exporter<'d> {
             NodeKind::Star { count, inner_ratio } => f.extend([("count", u(*count)), ("starInnerScale", fl(*inner_ratio))]),
             NodeKind::Vector { network } => self.vector(n, network, f),
             NodeKind::Text(td) => {
-                self.text(td, &n.fills, f);
+                self.text(td, &n.fills, f, Some((n.width, n.height)));
                 if let Some(path) = on_path {
                     // Text on a path has no box to align in: it is written as top, which is how it draws.
                     if let Some(entry) = f.iter_mut().find(|(k, _)| *k == "textAlignVertical") {

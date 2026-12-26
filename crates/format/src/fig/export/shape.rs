@@ -8,7 +8,7 @@ use super::{
 impl<'d> Exporter<'d> {
     /// Text: its style, box settings, and characters with their styled runs. `fills`: the layer's
     /// (what runs without fills of their own show when the text's own style sets other fills).
-    pub(super) fn text(&mut self, td: &TextData, fills: &[Paint], f: &mut Fields) {
+    pub(super) fn text(&mut self, td: &TextData, fills: &[Paint], f: &mut Fields, size: Option<(f64, f64)>) {
         style_fields(&td.style, f);
         let (ha, va) = (
             match td.align_h {
@@ -175,6 +175,13 @@ impl<'d> Exporter<'d> {
         };
         data.push(("lines", arr(lists.iter().enumerate().map(line).collect())));
         f.push(("textData", o(data)));
+        if self.clipboard {
+            if let Some(derived) = self.derived_text(td, size, &table) {
+                f.push(("derivedTextData", derived));
+            } else if td.path.is_some() {
+                self.warn("text on a path was left without clipboard glyph data");
+            }
+        }
         if (0..td.paragraph_count()).any(|p| td.para_list(p).indent > 0) {
             self.warn("nested list levels were written as the first level");
         }
@@ -430,6 +437,184 @@ impl<'d> Exporter<'d> {
         let i = u32::try_from(self.blobs.len()).ok()?;
         self.blobs.insert(bytes, i);
         Some(i)
+    }
+
+    /// The laid-out glyphs of `td` as a Figma clipboard message carries them (#1917): the glyph
+    /// outlines (in em units, y up, from the baseline), where each sits, its advance, and the
+    /// line boxes. A design app pasting a text layer draws and measures it from these; without
+    /// them the text arrives blank. `None` when the text has no glyphs to write (or the layout
+    /// can't be built here), which leaves the layer a plain text, as a `.fig` file has it.
+    fn derived_text(&mut self, td: &TextData, size: Option<(f64, f64)>, styles: &[&TextStyle]) -> Option<Kv<'static>> {
+        use sha1::Digest as _;
+
+        if td.path.is_some() || td.char_count() > MAX_CHARS {
+            return None;
+        }
+        let chars: Vec<char> = td.characters.chars().collect();
+        let mut utf16_at = Vec::with_capacity(chars.len() + 1);
+        utf16_at.push(0u32);
+        for ch in &chars {
+            utf16_at.push(utf16_at.last().copied()?.checked_add(ch.len_utf16() as u32)?);
+        }
+        let utf16_len = *utf16_at.last()? as usize;
+        let (w, h) = size.unwrap_or((f64::INFINITY, f64::INFINITY));
+        let width = (td.auto_resize != TextAutoResize::WidthAndHeight && w.is_finite() && w > 0.0).then_some(w);
+        let height = (td.truncates() && h.is_finite() && h > 0.0).then_some(h);
+        let layout = figcraft_text::layout(td, width, height);
+        if layout.glyphs.is_empty() {
+            return None;
+        }
+        let dy = match (td.auto_resize, td.align_v) {
+            (TextAutoResize::WidthAndHeight | TextAutoResize::Height, _) | (_, TextAlignV::Top) => 0.0,
+            (_, TextAlignV::Middle) => (h - layout.height) / 2.0,
+            (_, TextAlignV::Bottom) => h - layout.height,
+        };
+        let char_utf16 = |i: usize| -> Option<u32> { utf16_at.get(i).copied() };
+        let char_x = |g: &figcraft_text::Glyph, i: usize| {
+            let count = g.char_end.saturating_sub(g.char_start).max(1) as f64;
+            let part = i.saturating_sub(g.char_start) as f64 / count;
+            if g.rtl { g.x + g.advance * (1.0 - part) } else { g.x + g.advance * part }
+        };
+        let mut offsets = vec![f64::NAN; utf16_len];
+        let mut glyphs: Vec<(u32, Kv<'static>)> = Vec::with_capacity(layout.glyphs.len() + chars.len());
+        for g in &layout.glyphs {
+            let em = if g.face.upem > 0.0 { g.face.upem } else { 1.0 };
+            let outline = g.face.outline_at(g.gid, &g.coords);
+            let path = Affine::new([1.0 / em, 0.0, 0.0, -1.0 / em, 0.0, 0.0]) * &*outline;
+            let mut commands = path_blob(&path);
+            if commands.is_empty() {
+                commands.push(0);
+            }
+            let blob = self.blob(commands)?;
+            let first = char_utf16(g.char_start)?;
+            let style_id = layout.styles.get(g.style).and_then(|style| styles.iter().position(|s| **s == *style)).map_or(0, |i| i as u32 + 1);
+            for i in g.char_start..g.char_end.min(chars.len()) {
+                let start = char_utf16(i)? as usize;
+                let end = char_utf16(i + 1)? as usize;
+                for x in offsets.get_mut(start..end)? {
+                    *x = char_x(g, i);
+                }
+            }
+            let mut fields = vec![
+                ("commandsBlob", u(blob)),
+                ("position", xy(g.x, g.y + dy)),
+                ("fontSize", fl(g.size)),
+                ("firstCharacter", u(first)),
+                ("advance", fl(if g.size > 0.0 { g.advance / g.size } else { 0.0 })),
+                ("rotation", fl(0.0)),
+            ];
+            if style_id != 0 {
+                fields.push(("styleID", u(style_id)));
+            }
+            glyphs.push((first, o(fields)));
+        }
+        // The text shaper omits spaces because they have no outline. Figma still expects one glyph
+        // entry per space, with an empty path blob and its real advance, or following characters
+        // land at the wrong indices and spacing collapses.
+        for (i, _) in chars.iter().enumerate().filter(|(_, ch)| ch.is_whitespace() && **ch != '\n' && **ch != '\r' && **ch != '\u{2028}') {
+            let (x, line_index) = layout.caret(i);
+            let Some(line) = layout.lines.get(line_index) else { continue };
+            let next_x = if i < line.char_end { layout.caret(i + 1).0 } else { line.x + line.width };
+            let style = td.style_at(i);
+            let style_id = styles.iter().position(|s| **s == *style).map_or(0, |i| i as u32 + 1);
+            let first = char_utf16(i)?;
+            let start = first as usize;
+            let end = char_utf16(i + 1)? as usize;
+            for offset in offsets.get_mut(start..end)? {
+                *offset = x;
+            }
+            let mut fields = vec![
+                ("commandsBlob", u(self.blob(vec![0])?)),
+                ("position", xy(x, line.baseline + dy)),
+                ("fontSize", fl(style.font_size)),
+                ("firstCharacter", u(first)),
+                ("advance", fl(if style.font_size > 0.0 { (next_x - x).abs() / style.font_size } else { 0.0 })),
+                ("rotation", fl(0.0)),
+            ];
+            if style_id != 0 {
+                fields.push(("styleID", u(style_id)));
+            }
+            glyphs.push((first, o(fields)));
+        }
+        glyphs.sort_by_key(|(first, _)| *first);
+        // One baseline per laid-out line.
+        let baselines: Option<Vec<Kv<'static>>> = layout
+            .lines
+            .iter()
+            .map(|l| {
+                Some(o(vec![
+                    ("position", xy(l.x, l.baseline + dy)),
+                    ("width", fl(l.width)),
+                    ("lineY", fl(l.top + dy)),
+                    ("lineHeight", fl(l.height)),
+                    ("firstCharacter", u(char_utf16(l.char_start)?)),
+                    ("endCharacter", u(char_utf16(l.char_end)?)),
+                    ("lineAscent", fl(l.baseline - l.top)),
+                ]))
+            })
+            .collect();
+        let baselines = baselines?;
+        for line in &layout.lines {
+            let end_x = line.x + line.width;
+            let start = char_utf16(line.char_start)? as usize;
+            let end = char_utf16(line.char_end)? as usize;
+            for x in offsets.get_mut(start..end)? {
+                if !x.is_finite() {
+                    *x = end_x;
+                }
+            }
+        }
+        let offsets: Vec<Kv<'static>> = offsets.into_iter().map(|x| fl(if x.is_finite() { x } else { 0.0 })).collect();
+        let lines: Vec<Kv<'static>> = layout.lines.iter().map(|l| o(vec![("directionality", e(if l.rtl { "RTL" } else { "LTR" }))])).collect();
+        // The faces the layout used, so the app can match them by name.
+        struct Face {
+            family: String,
+            style: String,
+            postscript: String,
+            line_height: f64,
+            weight: u16,
+            italic: bool,
+            digest: Vec<u8>,
+        }
+        let mut faces: Vec<Face> = Vec::new();
+        for g in &layout.glyphs {
+            let key = (g.face.family.clone(), g.face.style.clone(), g.face.postscript.clone().unwrap_or_default());
+            if faces.iter().any(|f| f.family == key.0 && f.style == key.1) {
+                continue;
+            }
+            let ratio = if g.face.upem > 0.0 { (g.face.ascent + g.face.descent + g.face.line_gap.max(0.0)) / g.face.upem } else { 1.0 };
+            faces.push(Face {
+                family: key.0,
+                style: key.1,
+                postscript: key.2,
+                line_height: ratio,
+                weight: g.face.weight,
+                italic: g.face.italic,
+                digest: sha1::Sha1::digest(g.face.bytes.data()).to_vec(),
+            });
+        }
+        let meta: Vec<Kv<'static>> = faces
+            .into_iter()
+            .map(|f| {
+                o(vec![
+                    ("key", o(vec![("family", s(&f.family)), ("style", s(&f.style)), ("postscript", s(&f.postscript))])),
+                    ("fontLineHeight", fl(f.line_height)),
+                    ("fontDigest", Kv::Bytes(f.digest)),
+                    ("fontStyle", e(if f.italic { "ITALIC" } else { "NORMAL" })),
+                    ("fontWeight", int(i64::from(f.weight))),
+                ])
+            })
+            .collect();
+        Some(o(vec![
+            ("layoutSize", xy(layout.width.ceil(), layout.height.ceil())),
+            ("baselines", arr(baselines)),
+            ("glyphs", arr(glyphs.into_iter().map(|(_, glyph)| glyph).collect())),
+            ("fontMetaData", arr(meta)),
+            ("truncationStartIndex", int(-1)),
+            ("truncatedHeight", fl(-1.0)),
+            ("logicalIndexToCharacterOffsetMap", arr(offsets)),
+            ("derivedLines", arr(lines)),
+        ]))
     }
 
     /// The fields of a text on a path (its start and its path as a vector network), or `None` when the text stays plain text

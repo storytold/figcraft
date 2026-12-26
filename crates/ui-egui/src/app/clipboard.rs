@@ -17,6 +17,12 @@ impl FigApp {
         }
     }
 
+    /// Mirror native Figma clipboard HTML without replacing the user's clipboard on synthetic input.
+    /// Returns whether the HTML was written; `false` falls back to the SVG or text mirror.
+    pub(crate) fn clipboard_set_design(&mut self, html: &str, text: &str) -> bool {
+        !self.control_synthetic && self.services.clipboard_set_design(html, text)
+    }
+
     /// [`Self::clipboard_set_text`] for an image (straight RGBA).
     pub(crate) fn clipboard_set_png(&mut self, width: u32, height: u32, rgba: &[u8]) {
         if self.control_synthetic {

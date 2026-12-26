@@ -16,6 +16,8 @@
 #[cfg(test)]
 mod auto_layout_sizing_tests;
 #[cfg(test)]
+mod clipboard_tests;
+#[cfg(test)]
 mod connector_label_tests;
 #[cfg(test)]
 mod deep_import_tests;
@@ -85,7 +87,7 @@ use std::collections::BTreeMap;
 
 use figcraft_doc::{Document, FileKind};
 
-pub use export::{SCHEMA as EXPORT_SCHEMA, export, export_jam, pack_canvas, sha1_hex as image_reference};
+pub use export::{SCHEMA as EXPORT_SCHEMA, clipboard_paste_id, export, export_clipboard, export_jam, pack_canvas, sha1_hex as image_reference};
 
 use crate::FormatError;
 #[cfg(test)]

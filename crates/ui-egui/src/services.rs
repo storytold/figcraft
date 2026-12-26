@@ -83,6 +83,12 @@ pub trait Services {
     fn clipboard_set_svg(&mut self, svg: &str, _name: &str) {
         self.clipboard_set_text(svg);
     }
+    /// A native design copy: Figma's HTML payload plus a plain-text alternative. Returns whether
+    /// the HTML was written; `false` leaves the copy to the SVG or text mirror.
+    fn clipboard_set_design(&mut self, html: &str, alt_text: &str) -> bool {
+        let _ = (html, alt_text);
+        false
+    }
     /// Give native services access to the window context for platform clipboard output.
     fn set_egui_context(&mut self, _ctx: &egui::Context) {}
     fn clipboard_get_text(&mut self) -> Option<String> {
