@@ -249,6 +249,12 @@ fn an_override_past_the_budget_is_reported() {
         let handed = layers[0]["overrideValues"].as_array().unwrap();
         assert_eq!(handed.iter().filter_map(|o| o["overrideName"].as_str()).collect::<Vec<_>>(), names);
     }
+    // Nor are more read than an instance may have.
+    for (has, whole) in [(99_998, true), (99_999, false)] {
+        let mut layers = [instance("Nested", "SI", 0.0, 0.0, 40.0, 40.0, &[])];
+        layers[0]["overrideValues"] = json!(vec![json!({}); has]);
+        assert_eq!(apply(&mut layers, &ov, &nested(&ov), &shared, &symbols, 0, &mut (2 * one)), whole, "{has} of its own");
+    }
 }
 
 /// Sketch 50 stores "not scaled" as `scale: 0`.

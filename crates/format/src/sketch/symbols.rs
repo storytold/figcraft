@@ -19,6 +19,8 @@ use super::tree::{Cx, base, bool_field, children, local, size, str_field};
 
 /// Work units an override handed on to a nested instance costs (the JSON values it adds).
 const OVERRIDE_COST: u64 = 8;
+/// Most overrides read from one instance.
+const MAX_OVERRIDES: usize = 100_000;
 /// Most masters read from one file.
 const MAX_MASTERS: usize = 100_000;
 
@@ -330,7 +332,7 @@ fn overrides(l: &Value) -> BTreeMap<String, Value> {
         .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
-        .take(100_000)
+        .take(MAX_OVERRIDES)
         .filter_map(|o| Some((str_field(o, "overrideName")?.to_string(), o.get("value")?.clone())))
         .collect()
 }
@@ -400,6 +402,7 @@ pub(super) fn apply(
                 if take > 0 {
                     let mut own = l.get("overrideValues").and_then(Value::as_array).cloned().unwrap_or_default();
                     own.extend(inner.iter().take(take).map(|(rest, v)| json!({"_class": "overrideValue", "overrideName": rest, "value": v})));
+                    all &= own.len() <= MAX_OVERRIDES;
                     l["overrideValues"] = Value::Array(own);
                 }
                 if let Some(v) = get("isVisible") {
