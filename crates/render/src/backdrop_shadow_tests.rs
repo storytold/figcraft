@@ -3,7 +3,7 @@
 //! shape, and the blur reads what lies under the layer with its own shadow there, so a shadow
 //! that shows behind transparent areas is seen, blurred, through the layer.
 
-use figcraft_color::{Color, Paint};
+use figcraft_color::{BlendMode, Color, Paint};
 use figcraft_doc::{Blur, Document, Effect, EffectKind, NodeId, NodeKind, Shadow};
 
 use super::*;
@@ -82,7 +82,7 @@ fn a_shadow_showing_behind_is_seen_through_the_background_blur() {
 /// the blur shows no trace of the shadow just past it, and the shadow there is all it was.
 #[test]
 fn the_system_blurs_the_backdrop_before_it_draws_the_shadow() {
-    let draw = |system: bool, blur: bool, shadow: bool| {
+    let draw = |system: bool, blur: bool, shadow: bool, faded: bool| {
         let (mut d, f) = scene(false, blur);
         let page = d.first_page().unwrap();
         if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
@@ -92,10 +92,17 @@ fn the_system_blurs_the_backdrop_before_it_draws_the_shadow() {
         if !shadow {
             d.get_mut(pane).unwrap().effects.remove(0);
         }
+        // One whose fill blends with the blur under it, together at part of their strength.
+        if faded {
+            let n = d.get_mut(pane).unwrap();
+            (n.opacity, n.blend, n.fills[0].blend) = (0.7, BlendMode::PassThrough, BlendMode::Multiply);
+        }
         render_node(&d, f, 1.0).unwrap()
     };
-    let trace = |system| px(&draw(system, true, false), 120, 118)[0].abs_diff(px(&draw(system, true, true), 120, 118)[0]);
-    assert!(trace(false) > 4, "elsewhere the blur takes the shadow in");
-    assert_eq!(trace(true), 0);
-    assert!(max_diff_below_pane(&draw(true, true, true), &draw(true, false, true)) <= 2);
+    for faded in [false, true] {
+        let trace = |system| px(&draw(system, true, false, faded), 120, 118)[0].abs_diff(px(&draw(system, true, true, faded), 120, 118)[0]);
+        assert!(trace(false) > 4, "faded {faded}: elsewhere the blur takes the shadow in");
+        assert_eq!(trace(true), 0, "faded {faded}");
+        assert!(max_diff_below_pane(&draw(true, true, true, faded), &draw(true, false, true, faded)) <= 2, "faded {faded}");
+    }
 }

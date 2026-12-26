@@ -1179,7 +1179,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     if !casts {
         layer_effects(ctx, &mut layer, n, id, lxf);
     }
-    if back_first && let Some(mut b) = read_backdrop(pix, back_cover.is_some()) {
+    let mut unshadowed = if casts && ctx.system_drawing { read_backdrop(pix, back_cover.is_some()) } else { None };
+    if back_first && let Some(mut b) = unshadowed.take() {
         if let Some(cover) = &back_cover {
             crate::fx::mask_by(&mut b, cover, false);
         }
@@ -1262,12 +1263,13 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     if back_first {
         layer_effects(ctx, &mut layer, n, id, lxf);
     } else if casts {
-        // The backdrop with the shadows under it, the content over it, then the layer effects.
-        if let Some(b) = &read_backdrop(pix, back_cover.is_some()) {
+        // The backdrop with the shadows under it (without, as the system draws it), the content
+        // over it, then the layer effects.
+        if let Some(b) = &unshadowed.or_else(|| read_backdrop(pix, back_cover.is_some())) {
             let back = (b, back_cover.as_ref());
             if onto_backdrop {
                 let inner = |p: &mut Pixmap, at: (i32, i32), uncut: bool| draw_inner_shadows(ctx, p, n, shape.as_ref(), at, (lw, lh), lxf, uncut);
-                let under = Under { opacity: op, blend: n.blend, ..Under::new(pix, (lx, ly), ctx.under) };
+                let under = Under { opacity: op, blend: n.blend, system_drawing: ctx.system_drawing, ..Under::new(pix, (lx, ly), ctx.under) };
                 layer.fill(tiny_skia::Color::TRANSPARENT);
                 draw_content(&Ctx { under: Some(&under), ..*ctx }, &mut layer, n, lxf, depth, Surface { back: Some(back), inner: Some(&inner) });
             } else {
