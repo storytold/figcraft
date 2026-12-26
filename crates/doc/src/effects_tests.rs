@@ -49,6 +49,18 @@ fn glass_values_are_clamped_and_reach_their_backdrop() {
     assert_eq!(hidden.backdrop_radius(), 0.0);
 }
 
+/// A saturation is saved only when it changes something, so files without one stay as they were.
+#[test]
+fn a_glass_saturation_round_trips_and_1_is_not_saved() {
+    let saved = |saturation: f64| serde_json::to_value(Glass { saturation, ..Glass::default() }).unwrap();
+    assert!(saved(1.0).get("saturation").is_none());
+    let back: Glass = serde_json::from_value(saved(1.8)).unwrap();
+    assert_eq!(back.saturation, 1.8);
+    assert_eq!(serde_json::from_value::<Glass>(saved(1.0)).unwrap().saturation, 1.0);
+    let wild = |saturation: f64| Glass { saturation, ..Glass::default() }.sanitized().saturation;
+    assert_eq!([wild(-1.0), wild(99.0), wild(f64::NAN)], [0.0, Glass::MAX_SATURATION, 1.0]);
+}
+
 #[test]
 fn glass_frost_stays_within_the_reference_range() {
     // A file from before the 0–100 range draws its frost at 100, and reaches no further.

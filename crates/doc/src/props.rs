@@ -886,11 +886,20 @@ pub struct Glass {
     /// (1; on a ring or an L, whose centre lies outside the shape, an inner edge bends towards the
     /// hole, as the reference tool's does).
     pub splay: f64,
+    /// How colourful the backdrop is through the glass: 1 as it is, 0 greys, above 1 more so
+    /// (0–[`Self::MAX_SATURATION`]).
+    #[serde(skip_serializing_if = "is_one")]
+    pub saturation: f64,
+}
+
+/// A saturation that changes nothing, which isn't saved.
+fn is_one(v: &f64) -> bool {
+    *v == 1.0
 }
 
 impl Default for Glass {
     fn default() -> Self {
-        Self { light_angle: -45.0, light_intensity: 0.8, refraction: 0.8, depth: 20.0, dispersion: 0.5, frost: 4.0, splay: 0.0 }
+        Self { light_angle: -45.0, light_intensity: 0.8, refraction: 0.8, depth: 20.0, dispersion: 0.5, frost: 4.0, splay: 0.0, saturation: 1.0 }
     }
 }
 
@@ -904,6 +913,8 @@ fn wrap_degrees(deg: f64) -> f64 {
 impl Glass {
     /// The most frost a glass takes, as the reference tool's Frost field (0–100).
     pub const MAX_FROST: f64 = 100.0;
+    /// The most saturation a glass takes.
+    pub const MAX_SATURATION: f64 = 4.0;
 
     /// The fields a variable binds on a glass effect (`effects/<i>/<field>`), see [`Self::set_bound`].
     pub const BOUND_FIELDS: [&'static str; 7] = ["lightAngle", "lightIntensity", "refraction", "depth", "dispersion", "radius", "splay"];
@@ -943,6 +954,7 @@ impl Glass {
             dispersion: ok(self.dispersion, d.dispersion, 0.0, 1.0),
             frost: ok(self.frost, d.frost, 0.0, Self::MAX_FROST),
             splay: ok(self.splay, d.splay, 0.0, 1.0),
+            saturation: ok(self.saturation, d.saturation, 0.0, Self::MAX_SATURATION),
         }
     }
 

@@ -279,6 +279,9 @@ impl<'d> Exporter<'d> {
                     ("specularIntensity", fl(g.light_intensity)),
                     ("chromaticAberration", fl(g.dispersion)),
                 ];
+                if g.saturation != 1.0 {
+                    self.warn("glass saturation is left out: the format has none");
+                }
                 let deep = (g.depth - d.depth).abs() > 1e-6 && (g.refraction - d.refraction).abs() <= 1e-6 && g.depth > 1.0;
                 if deep {
                     glass.push(("refractionRadius", fl(g.depth)));

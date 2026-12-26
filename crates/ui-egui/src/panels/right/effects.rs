@@ -345,6 +345,9 @@ fn effect_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &
             row(ui, 32.0, |ui| {
                 let ed = fx_field_in(app, ui, ids, i, "splay", Lead::Text(tr("Splay")), pct(g.splay), "%", half);
                 edit(app, ed, &|v| with(&|gl| gl.splay = unit(v)));
+                let ed =
+                    widgets::number_field(ui, Id::unique(("fx_gs", i)), Lead::Text(tr("Saturation")), pct(g.sanitized().saturation), "%", half, 1.0);
+                edit(app, ed, &|v| with(&|gl| gl.saturation = (v / 100.0).clamp(0.0, Glass::MAX_SATURATION)));
             });
         }
         EffectKind::Shader(sh) => {

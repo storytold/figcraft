@@ -348,6 +348,7 @@ fn effect(cx: &mut Ctx, e: &Value) -> Option<Effect> {
                     dispersion: num(e, "dispersion").unwrap_or(d.dispersion),
                     frost: len(e, "radius").unwrap_or(d.frost),
                     splay: num(e, "splay").unwrap_or(d.splay),
+                    saturation: num(e, "saturation").unwrap_or(d.saturation),
                 }
                 .sanitized(),
             )
