@@ -406,35 +406,30 @@ fn each_text_style(doc: &mut Document, f: &mut dyn FnMut(&mut figcraft_doc::Text
 const TALL_LINE_FAMILIES: [&str; 11] =
     ["Academy Engraved LET", "Courier", "Helvetica", "Hoefler Text", "Palatino", "Sathu", "Silom", "Skia", "Times", "Webdings", "Zapf Dingbats"];
 
-/// Sketch's natural line for a font of `ascent` and `descent` in `upem` units at `size` px: its
-/// height in px and how far down the text moves so its baseline sits where Sketch puts it. Sketch
-/// rounds the ascent and descent to whole pixels each and leaves the font's line gap out (a fifth
-/// more for [`TALL_LINE_FAMILIES`]), with the baseline above the rounded descent; FigCraft centres
-/// the font's own ascent and descent in the line. `(0, 0)` without metrics.
-pub(crate) fn sketch_line(ascent: f64, descent: f64, upem: f64, family: &str, size: f64) -> (f64, f64) {
+/// The height in px of Sketch's natural line for a font of `ascent` and `descent` in `upem` units
+/// at `size` px. Sketch rounds the ascent and descent to whole pixels each and leaves the font's
+/// line gap out (a fifth more for [`TALL_LINE_FAMILIES`]). 0 without metrics.
+pub(crate) fn sketch_line(ascent: f64, descent: f64, upem: f64, family: &str, size: f64) -> f64 {
     let k = size / upem;
     let (a, d) = (ascent * k, descent * k);
     if !(a.is_finite() && d.is_finite()) || a + d <= 0.0 {
-        return (0.0, 0.0);
+        return 0.0;
     }
     let natural = a.round() + d.round();
-    let line = if TALL_LINE_FAMILIES.iter().any(|f| f.eq_ignore_ascii_case(family)) { (natural * 1.2).round() } else { natural };
-    let sketch_baseline = line - d.round();
-    let figcraft_baseline = (line - (a + d)) / 2.0 + a;
-    (line, sketch_baseline - figcraft_baseline)
+    if TALL_LINE_FAMILIES.iter().any(|f| f.eq_ignore_ascii_case(family)) { (natural * 1.2).round() } else { natural }
 }
 
 /// Text without a fixed line height takes the line Sketch drew it with (FigCraft's natural line,
 /// like Figma's, counts the font's line gap and centres the font in it; Sketch's doesn't), as a
-/// share of its size so it still follows the size, and moves to Sketch's baseline. Shared text
-/// styles take the line too.
+/// share of its size so it still follows the size; [`system_text`] then has Sketch's baseline.
+/// Shared text styles take the line too.
 fn sketch_line_heights(doc: &mut Document) {
     // Per family and style: the face's ascent, descent and units per em.
     type Metrics = Option<(f64, f64, f64)>;
     let mut cache: std::collections::BTreeMap<(String, String), Metrics> = std::collections::BTreeMap::new();
-    let mut set = |style: &mut TextStyle| -> f64 {
+    let mut set = |style: &mut TextStyle| {
         if style.line_height != LineHeight::Auto || !style.font_size.is_finite() || style.font_size <= 0.0 {
-            return 0.0;
+            return;
         }
         let m = *cache.entry((style.font_family.clone(), style.font_style.clone())).or_insert_with(|| {
             figcraft_text::fontdb::has_family(&style.font_family)
@@ -442,27 +437,16 @@ fn sketch_line_heights(doc: &mut Document) {
                 .flatten()
                 .map(|f| (f.ascent, f.descent, f.upem))
         });
-        let Some((a, d, upem)) = m else { return 0.0 };
-        let (line, down) = sketch_line(a, d, upem, &style.font_family, style.font_size);
+        let line = m.map_or(0.0, |(a, d, upem)| sketch_line(a, d, upem, &style.font_family, style.font_size));
         if line > 0.0 {
             style.line_height = LineHeight::Percent(line / style.font_size * 100.0);
         }
-        down
     };
     let ids: Vec<NodeId> = doc.nodes().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id).collect();
     for id in ids {
-        // An auto layout places its texts itself (its next pass would take a move back).
-        let laid_out =
-            doc.node(id).is_some_and(|n| !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()));
-        let Some(n) = doc.node_mut(id) else { continue };
-        let NodeKind::Text(td) = &mut n.kind else { continue };
-        let down = set(&mut td.style);
-        for r in &mut td.runs {
-            set(&mut r.style);
-        }
-        // Down in the layer's own frame (a rotated text moves along its own axis).
-        if !laid_out && down.is_finite() && down != 0.0 {
-            n.transform *= figcraft_doc::geom::Affine::translate((0.0, down));
+        if let Some(NodeKind::Text(td)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            set(&mut td.style);
+            td.runs.iter_mut().for_each(|r| set(&mut r.style));
         }
     }
     for st in &mut doc.styles {

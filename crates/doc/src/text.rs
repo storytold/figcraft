@@ -710,9 +710,10 @@ pub struct TextData {
     pub saved_size: Option<Box<SavedSize>>,
     /// Lines are measured as the system's own text layout measures them, which the app this text
     /// came from used (set by the `.sketch` import): letters advance by the font's exact widths,
-    /// the letter spacing after a line's last letter counts, and auto-width text is aligned in its
-    /// box, a whole number of pixels wide. Its letters are drawn on the pixels the system's text
-    /// drawing puts them on.
+    /// the letter spacing after a line's last letter counts, auto-width text is aligned in its box,
+    /// a whole number of pixels wide, and a line whose height goes by its font has the font's
+    /// descent, in whole pixels, at its bottom. Its letters are drawn on the pixels the system's
+    /// text drawing puts them on.
     #[serde(skip_serializing_if = "crate::node::is_default")]
     pub system_text: bool,
 }

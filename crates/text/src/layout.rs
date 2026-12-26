@@ -1619,7 +1619,14 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             _ => (asc - desc) / 2.0,
         };
         prev_fixed = shared_px.map(|px| (px, lean));
-        let baseline = y + lh / 2.0 + lean;
+        // The system rounds a font's descent to whole pixels and puts it at the line's bottom,
+        // whatever its height leaves above the text.
+        let of_font = |st: usize| matches!(styles.get(st).unwrap_or(&default_style).line_height, LineHeight::Percent(_));
+        let baseline = if text.system_text && shared_px.is_none() && items.get(*s).is_none_or(|it| of_font(it.style)) {
+            y + lh - desc.round()
+        } else {
+            y + lh / 2.0 + lean
+        };
         // Trailing spaces don't count for width/alignment.
         let mut vis_end = *e;
         while vis_end > *s && items.get(vis_end - 1).is_some_and(|it| it.is_space() || is_line_break(it.ch)) {

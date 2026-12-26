@@ -261,3 +261,27 @@ fn system_text_is_centred_in_its_whole_pixel_box() {
         assert!((l.lines[0].x - (natural.ceil() - natural) / 2.0).abs() < 1e-9, "{s}: {} in {}", l.lines[0].x, natural.ceil());
     }
 }
+
+/// The system keeps the descent, in whole pixels, under the baseline and the rest of a line above.
+#[test]
+fn system_text_stands_on_its_fonts_whole_descent() {
+    let Some(f) = face() else { return };
+    for size in [9.0, 12.0, 17.0, 40.0] {
+        for percent in [110.0, 150.0] {
+            let mut t = text("Tall\nlines", &f, size);
+            t.style.line_height = LineHeight::Percent(percent);
+            t.system_text = true;
+            let l = layout(&t, None, None);
+            let descent = (f.descent * size / f.upem).round();
+            for line in &l.lines {
+                assert!((line.top + line.height - line.baseline - descent).abs() < 1e-9, "{size} px at {percent}%: {line:?}, descent {descent}");
+            }
+        }
+    }
+    // A height in pixels still centres the font.
+    let mut t = text("Pixels", &f, 12.0);
+    t.style.line_height = LineHeight::Pixels(40.0);
+    let centred = layout(&t, None, None).lines[0].baseline;
+    t.system_text = true;
+    assert!((layout(&t, None, None).lines[0].baseline - centred).abs() < 1e-9);
+}
