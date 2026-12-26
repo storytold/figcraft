@@ -1581,7 +1581,9 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         match faces.get(st_idx).and_then(Option::as_ref).or(default_face.as_ref()) {
             Some(f) => {
                 let k = size / f.upem;
-                [f.ascent * k, f.descent * k, line_px(st.line_height, size, natural_ratio(f)), f.cap_height * k]
+                // The system's text layout takes both in whole pixels.
+                let px = |v: f64| if text.system_text { (v * k).round() } else { v * k };
+                [px(f.ascent), px(f.descent), line_px(st.line_height, size, natural_ratio(f)), f.cap_height * k]
             }
             None => [size * 0.8, size * 0.2, line_px(st.line_height, size, 1.2), size * 0.7],
         }
@@ -1619,11 +1621,11 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             _ => (asc - desc) / 2.0,
         };
         prev_fixed = shared_px.map(|px| (px, lean));
-        // The system rounds a font's descent to whole pixels and puts it at the line's bottom,
-        // whatever its height leaves above the text.
+        // The system puts a font's descent at the bottom of a line whose height goes by the font,
+        // whatever that leaves above the text.
         let of_font = |st: usize| matches!(styles.get(st).unwrap_or(&default_style).line_height, LineHeight::Percent(_));
         let baseline = if text.system_text && shared_px.is_none() && items.get(*s).is_none_or(|it| of_font(it.style)) {
-            y + lh - desc.round()
+            y + lh - desc
         } else {
             y + lh / 2.0 + lean
         };
