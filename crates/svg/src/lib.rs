@@ -1365,7 +1365,7 @@ impl W<'_> {
             let region = b.inflate(spread * a.hypot(c) + blur, spread * b_.hypot(d) + blur);
             // Round translucent fills, what shows of it is one path, not all but the cover.
             let shown = translucent.as_ref().filter(|_| s.from_outline && !s.show_behind);
-            let shown = shown.and_then(|c| figcraft_render::shadow::cut(c, sil, s, xf, s.offset, 1.0));
+            let shown = shown.and_then(|c| figcraft_render::shadow::cut(c, sil, s, xf, s.offset));
             let (cover, inside) = match shown {
                 Some(p) => (self.outline_input(&[(p, figcraft_render::FillRule::EvenOdd)], 0.0, Affine::IDENTITY, "cover"), true),
                 None if s.show_behind => (None, false),

@@ -142,29 +142,43 @@ fn a_shadow_and_its_layer_at_opposite_corners_of_a_pixel_both_show() {
     assert!(layer_only.abs_diff(32) <= 2 && corner >= layer_only + 24, "{corner}, {layer_only}");
 }
 
-/// Nothing of a translucent fill's shadow is cut off outside the layer: neither the faint end of its
-/// blur nor the points its corners grow to.
+/// The points a triangle's corners grow to reach past the spread: none of them is cut off.
 #[test]
-fn a_translucent_fills_shadow_is_whole_past_the_layer() {
-    let shadow = |radius, spread, show_behind| {
-        let s = Shadow { color: Color::BLACK, offset: (0.0, 0.0), radius, spread, show_behind, from_outline: true, ..Shadow::default() };
-        Effect { kind: EffectKind::DropShadow(s), visible: true }
+fn a_translucent_fills_spread_shadow_keeps_its_points() {
+    let draw = |show_behind| {
+        let (mut d, n) = layer(NodeKind::Polygon { count: 3 }, 0.5, vec![shadow((0.0, 0.0), 8.0)]);
+        let node = d.get_mut(n).unwrap();
+        node.transform = figcraft_geom::Affine::translate((50.0, 50.0));
+        if let EffectKind::DropShadow(s) = &mut node.effects[0].kind {
+            s.show_behind = show_behind;
+        }
+        let mut pix = Pixmap::new(140, 140).unwrap();
+        render_nodes_into(&d, &[n], &View { origin: (0.0, 0.0), scale: 1.0, width: 140, height: 140 }, &mut pix);
+        pix
     };
-    for (kind, radius, spread) in [(NodeKind::Rectangle, 20.0, 0.0), (NodeKind::Polygon { count: 3 }, 0.0, 8.0), (NodeKind::Rectangle, 6.0, 4.0)] {
-        let draw = |show_behind| {
-            let (mut d, n) = layer(kind.clone(), 0.5, vec![shadow(radius, spread, show_behind)]);
-            d.get_mut(n).unwrap().transform = figcraft_geom::Affine::translate((50.0, 50.0));
-            let mut pix = Pixmap::new(140, 140).unwrap();
-            render_nodes_into(&d, &[n], &View { origin: (0.0, 0.0), scale: 1.0, width: 140, height: 140 }, &mut pix);
-            pix
-        };
-        let (cut, whole) = (draw(false), draw(true));
-        let outside = (0..140 * 140).filter(|i| !(49..91).contains(&(i % 140)) || !(49..91).contains(&(i / 140)));
-        let alpha = |p: &Pixmap, i: usize| p.pixels()[i].alpha();
-        assert!(outside.clone().any(|i| alpha(&whole, i) > 0));
-        let lost = outside.map(|i| alpha(&whole, i).abs_diff(alpha(&cut, i))).max().unwrap();
-        assert_eq!(lost, 0, "{kind:?}, radius {radius}, spread {spread}");
-    }
+    let (cut, whole) = (draw(false), draw(true));
+    let alpha = |p: &Pixmap, i: usize| p.pixels()[i].alpha();
+    // Above the triangle's box, past the spread.
+    assert!((0..140 * 40).any(|i| alpha(&whole, i) > 0));
+    assert!((0..140 * 50).all(|i| alpha(&whole, i) == alpha(&cut, i)));
+}
+
+/// Measured on the system's graphics: round a translucent fill a blurred shadow ends its radius out,
+/// where round an opaque one its tail goes on.
+#[test]
+fn a_translucent_fills_blurred_shadow_ends_its_radius_out() {
+    let past = |opacity| {
+        let mut s = shadow((0.0, 0.0), 0.0);
+        if let EffectKind::DropShadow(s) = &mut s.kind {
+            s.radius = 12.0;
+        }
+        let (mut d, n) = layer(NodeKind::Rectangle, opacity, vec![s]);
+        d.get_mut(n).unwrap().transform = figcraft_geom::Affine::translate((50.0, 50.0));
+        alphas(&d, n, [(37, 70), (38, 70)])
+    };
+    let ([out, _], [tail, _]) = (past(0.5), past(1.0));
+    assert!(out == 0 && tail > 0, "{out}, {tail}");
+    assert!(past(0.5)[1] > 0, "up to there it shows");
 }
 
 /// The fill and an outside stroke shrink as one shape: a square 40 wide with a stroke of 4 casts one 48
