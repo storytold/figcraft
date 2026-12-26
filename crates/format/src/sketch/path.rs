@@ -27,6 +27,15 @@ pub(crate) enum Shape {
     Polygon { count: u32 },
 }
 
+/// Whether rectangle `l` is as large as its box. Its points can stop short of it with nothing in
+/// the file calling it edited; one without the four points it should have is taken to fill it.
+pub(crate) fn fills_box(l: &Value) -> bool {
+    let Some(points) = l.get("points").and_then(Value::as_array).filter(|p| p.len() == 4) else { return true };
+    let points: Option<Vec<_>> = points.iter().map(|p| p.get("point").and_then(Value::as_str).and_then(parse_point)).collect();
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+    points.is_none_or(|ps| [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].iter().all(|c| ps.iter().any(|p| near(p.0, c.0) && near(p.1, c.1))))
+}
+
 /// `"{x, y}"` → `(x, y)`, both finite.
 pub(crate) fn parse_point(s: &str) -> Option<(f64, f64)> {
     let inner = s.trim().strip_prefix('{')?.strip_suffix('}')?;
