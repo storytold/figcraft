@@ -1479,6 +1479,7 @@ fn import_document_colors(z: &mut PenpotArchive<'_>, base: &str, doc: &mut Docum
                         None => name.to_owned(),
                     };
                     doc.styles.push(Style {
+                        stroke_settings: Default::default(),
                         id: format!("penpot:color:{base}:{id}"),
                         name: full_name.chars().take(256).collect(),
                         description: "Imported from Penpot color library".into(),
@@ -1543,6 +1544,7 @@ fn import_typography_styles(
         }
         let style = text_style(&value, &TextStyle::default());
         doc.styles.push(Style {
+            stroke_settings: Default::default(),
             id: format!("penpot:text:{base}:{id}"),
             name: name.chars().take(256).collect(),
             description: "Imported from Penpot typography library".into(),
@@ -1662,6 +1664,7 @@ fn import_composite_token_styles(source: &Value, base: &str, doc: &mut Document,
             }
             if let Some(kind) = composite_token_style(token) {
                 doc.styles.push(Style {
+                    stroke_settings: Default::default(),
                     id: format!("penpot:token-style:{base}:{set_name}:{name}"),
                     name: format!("Penpot tokens/{set_name}/{name}").chars().take(256).collect(),
                     description: "Imported from a literal compound Penpot token; theme aliases remain source metadata".into(),

@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 
 use figcraft_color::{Color, Paint, PaintKind};
-use figcraft_doc::ParagraphStyle;
 use figcraft_doc::anim::motion::{Clip, ClipStyle};
 use figcraft_doc::{
     Collection, CollectionId, Document, Effect, EffectKind, Mode, ModeId, Node, NodeId, NodeKind, Style, StyleId, StyleKind, TextData, TextStyle,
     Variable, VariableId, VariableType, VariableValue, Variables, trim_num,
 };
+use figcraft_doc::{ParagraphStyle, SharedStroke};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, ok};
@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "style.create",
             "Create style",
-            "{type: paint|text|effect|grid|animation, name, from? (node id; default first selected), clip? (animation: the layer's clip id; default its first clip), description?, value? (paints/effects/grids/text style JSON; animation: {kind: Position|Scale|Rotation|Size|Opacity, duration_ms, delay_ms, easing})}  an animation style made from a clip links the clip",
+            "{type: paint|stroke|text|effect|grid|animation, name, strokeFields? (stroke from layer: array of weight, align, dashes), from? (node id; default first selected), clip? (animation: the layer's clip id; default its first clip), description?, value? (paints/effects/grids/text style JSON; animation: {kind: Position|Scale|Rotation|Size|Opacity, duration_ms, delay_ms, easing})}  an animation style made from a clip links the clip",
             true,
             create
         ),
@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "style.update",
             "Edit style",
-            "{style, name?, description?, value?, from? (node id: redefine from it), clip? (animation: the clip of `from`; default its first)}",
+            "{style, name?, description?, value?, from? (node id: redefine from it), target? (stroke: take stroke paints and refresh shared settings), strokeFields? (paint style: array of weight, align, dashes; empty clears), strokeFrom? (source layer for strokeFields; defaults to from), clip? (animation: the clip of `from`; default its first)}",
             true,
             update
         ),
@@ -298,7 +298,14 @@ pub(crate) fn upsert_text_style(
     let bound = bind(doc, &kind, same.and_then(|i| doc.styles.get(i)));
     let mut st = match same.and_then(|i| doc.styles.get(i)) {
         Some(x) => Style { kind, bound, ..x.clone() },
-        None => Style { id: doc.new_style_id(), name: name.to_string(), description: description.to_string(), kind, bound },
+        None => Style {
+            stroke_settings: Default::default(),
+            id: doc.new_style_id(),
+            name: name.to_string(),
+            description: description.to_string(),
+            kind,
+            bound,
+        },
     };
     crate::style_vars::prune(&mut st);
     let sid = st.id.clone();
@@ -465,6 +472,23 @@ pub(crate) fn link_clips(cmd: &str, doc: &mut Document, id: NodeId, clip: Option
     Ok(count)
 }
 
+fn shared_stroke(cmd: &str, fields: &Value, source: Option<&Node>) -> Result<SharedStroke> {
+    let mut shared = SharedStroke::default();
+    for field in fields.as_array().ok_or_else(|| bad(cmd, "strokeFields: expected an array"))? {
+        let stroke = &source.ok_or_else(|| bad(cmd, "strokeFields: specify a source layer"))?.stroke;
+        match field.as_str() {
+            Some("weight") => {
+                shared.weight = Some(stroke.weight);
+                shared.sides = stroke.sides;
+            }
+            Some("align") => shared.align = Some(stroke.align),
+            Some("dashes") => shared.dashes = Some(stroke.dashes.clone()),
+            _ => return Err(bad(cmd, "strokeFields: expected weight, align or dashes")),
+        }
+    }
+    Ok(shared)
+}
+
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "style.create";
     let t = req_string(cmd, p, "type")?.to_ascii_lowercase();
@@ -496,6 +520,11 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         let n = from.and_then(|f| doc.node(f)).ok_or_else(|| bad(cmd, "pass `value` or select a layer to take it from"))?;
         kind_from_node(&t, n, clip_param(cmd, p)?).ok_or_else(|| bad(cmd, "that layer has no such property"))?
     };
+    let stroke_settings = match get(p, "strokeFields") {
+        Some(fields) if t == "stroke" => shared_stroke(cmd, fields, from.and_then(|id| doc.node(id)))?,
+        Some(_) => return Err(bad(cmd, "strokeFields requires type stroke")),
+        None => SharedStroke::default(),
+    };
     let sid = doc.new_style_id();
     let field = match t.as_str() {
         "stroke" => "strokeStyle",
@@ -509,7 +538,14 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         Some(n) => crate::style_vars::from_layer(n, field, &kind),
         None => BTreeMap::new(),
     };
-    doc.styles.push(Style { id: sid.clone(), name, description: string(p, "description").unwrap_or_default(), kind: kind.clone(), bound });
+    doc.styles.push(Style {
+        stroke_settings,
+        id: sid.clone(),
+        name,
+        description: string(p, "description").unwrap_or_default(),
+        kind: kind.clone(),
+        bound,
+    });
     // The source layer (or the selected chars, or the clip) becomes linked to the new style.
     if let StyleKind::Animation { animation } = &kind {
         if let Some(f) = from.filter(|_| get(p, "value").is_none()) {
@@ -548,7 +584,21 @@ pub fn apply_style_ref(doc: &mut Document, id: NodeId, field: &str, sid: Option<
             n.fills = paints.clone();
             n.styles.fill = Some(id.clone());
         }
-        ("strokeStyle", Some(Style { kind: StyleKind::Paint { paints }, id, .. })) => {
+        ("strokeStyle", Some(Style { kind: StyleKind::Paint { paints }, id, stroke_settings, .. })) => {
+            if let Some(weight) = stroke_settings.weight {
+                n.stroke.weight = weight;
+                n.stroke.sides = stroke_settings.sides;
+                n.bound.remove("strokeWeight");
+                for key in super::props::STROKE_SIDES {
+                    n.bound.remove(key);
+                }
+            }
+            if let Some(align) = stroke_settings.align {
+                n.stroke.align = align;
+            }
+            if let Some(dashes) = &stroke_settings.dashes {
+                n.stroke.dashes.clone_from(dashes);
+            }
             n.strokes = paints.clone();
             n.styles.stroke = Some(id.clone());
         }
@@ -719,6 +769,33 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Disabled(cmd.into(), crate::library::READ_ONLY.into()));
     }
     let from = id(p, "from");
+    let cur = doc.styles.get(idx).ok_or_else(|| bad(cmd, "no such style"))?;
+    let paint = matches!(cur.kind, StyleKind::Paint { .. });
+    let stroke = match get(p, "target") {
+        None => false,
+        Some(t) if t == "stroke" && paint && from.is_some() && get(p, "value").is_none() => true,
+        Some(_) => return Err(bad(cmd, "target: use stroke with a paint style and from")),
+    };
+    let stroke_settings = if let Some(fields) = get(p, "strokeFields") {
+        if !paint {
+            return Err(bad(cmd, "strokeFields requires a paint style"));
+        }
+        let source = if get(p, "strokeFrom").is_some() { id(p, "strokeFrom") } else { from };
+        Some(shared_stroke(cmd, fields, source.and_then(|id| doc.node(id)))?)
+    } else if get(p, "strokeFrom").is_some() {
+        return Err(bad(cmd, "strokeFrom requires strokeFields"));
+    } else if stroke {
+        let n = from.and_then(|id| doc.node(id)).ok_or_else(|| bad(cmd, "no such source layer"))?;
+        let shared = &cur.stroke_settings;
+        Some(SharedStroke {
+            weight: shared.weight.map(|_| n.stroke.weight),
+            sides: shared.weight.and(n.stroke.sides),
+            align: shared.align.map(|_| n.stroke.align),
+            dashes: shared.dashes.as_ref().map(|_| n.stroke.dashes.clone()),
+        })
+    } else {
+        None
+    };
     let new_kind = if let Some(v) = get(p, "value") {
         let cur = doc.styles.get(idx).map(|x| x.kind.type_name()).unwrap_or("paint");
         Some(match cur {
@@ -731,6 +808,7 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     } else if let Some(f) = from {
         let t = doc.styles.get(idx).map(|x| x.kind.type_name()).unwrap_or("paint");
         let clip = clip_param(cmd, p)?;
+        let t = if stroke { "stroke" } else { t };
         let kind = doc.node(f).and_then(|n| kind_from_node(t, n, clip));
         // An animation style named a clip to take: one that isn't there is an error, not a no-op.
         if kind.is_none() && t == "animation" {
@@ -743,6 +821,9 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     let name = string(p, "name").map(|n| style_name(cmd, &n)).transpose()?;
     let Some(style) = doc.styles.get_mut(idx) else { return Err(bad(cmd, "no such style")) };
     let old = style.clone();
+    if let Some(settings) = stroke_settings {
+        style.stroke_settings = settings;
+    }
     if let Some(n) = name {
         style.name = n;
     }
@@ -1051,6 +1132,14 @@ pub fn sync_list_styles(doc: &mut Document, before: &Document, ids: &[NodeId]) {
         };
         let fill = n.fills != b.fills && off(&n.styles.fill, &|k| matches!(k, StyleKind::Paint { paints } if *paints == n.fills));
         let stroke = n.strokes != b.strokes && off(&n.styles.stroke, &|k| matches!(k, StyleKind::Paint { paints } if *paints == n.strokes));
+        let stroke = stroke
+            || n.stroke != b.stroke
+                && n.styles.stroke.as_deref().and_then(|s| doc.style(s)).is_some_and(|st| {
+                    let shared = &st.stroke_settings;
+                    shared.weight.is_some_and(|w| w != n.stroke.weight || shared.sides != n.stroke.sides)
+                        || shared.align.is_some_and(|a| a != n.stroke.align)
+                        || shared.dashes.as_ref().is_some_and(|d| *d != n.stroke.dashes)
+                });
         let effect = n.effects != b.effects && off(&n.styles.effect, &|k| matches!(k, StyleKind::Effect { effects } if *effects == n.effects));
         let grid = n.grids != b.grids && off(&n.styles.grid, &|k| matches!(k, StyleKind::Grid { grids } if *grids == n.grids));
         if !(fill || stroke || effect || grid) {

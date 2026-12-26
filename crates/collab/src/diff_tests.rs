@@ -169,6 +169,7 @@ fn kind_changes_and_transforms_round_trip() {
 
 fn style(id: &str) -> Style {
     Style {
+        stroke_settings: Default::default(),
         id: id.into(),
         name: format!("S {id}"),
         description: String::new(),

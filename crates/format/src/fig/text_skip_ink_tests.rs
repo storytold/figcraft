@@ -213,6 +213,7 @@ fn export_writes_one_actual_node_value_and_complete_run_values_without_skip_only
     local.set_look(|look| look.skip_ink = false);
     let mut linked_doc = Document::new("Shared skip ink");
     linked_doc.styles.push(figcraft_doc::Style {
+        stroke_settings: Default::default(),
         id: "body".into(),
         name: "Body".into(),
         description: String::new(),

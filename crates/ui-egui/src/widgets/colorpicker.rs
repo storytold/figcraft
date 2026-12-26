@@ -2441,6 +2441,7 @@ mod tests {
         for (i, paints) in paints.into_iter().enumerate() {
             let id = format!("{key}-{i}");
             doc.styles.push(figcraft_doc::Style {
+                stroke_settings: Default::default(),
                 id: id.clone(),
                 name: id.clone(),
                 description: String::new(),
