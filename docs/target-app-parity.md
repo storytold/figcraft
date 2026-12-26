@@ -525,7 +525,8 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    plugins (Tidy names, Swatch grid) in `plugins/`, built by `cargo xtask plugins`. Then plugin
    panels (ABI v2: fields and buttons drawn with FigCraft's widgets, the plugin called back for
    each button or changed value as one undo step, `plugin.ui` / `plugin.event` / `plugin.close`
-   for scripts and MCP) and per-plugin settings kept with the preferences. Then widgets (API 3:
+   for scripts and MCP) and per-plugin settings kept with the preferences. API 16 panels can
+   opt in to read-only notifications after explicit native saves (#2877). Then widgets (API 3:
    a plugin describes a layer of its own, validated and built as a frame with locked layers; clicks
    on its named parts call the plugin back in a fresh sandbox with the state kept in the layer, one
    undo step each; `widget.insert` / `widget.click` / `widget.list`; a Counter example), panels of

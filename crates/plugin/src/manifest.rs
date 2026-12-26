@@ -687,6 +687,9 @@ pub struct Panel {
     /// Where it shows; an older FigCraft ignores it and floats the panel.
     #[serde(default)]
     pub placement: Placement,
+    /// Opt in to explicit native save notifications on the API 16 change channel.
+    #[serde(default, rename = "notifyOnSave", skip_serializing_if = "std::ops::Not::not")]
+    pub notify_on_save: bool,
     #[serde(default)]
     pub controls: Vec<Param>,
 }

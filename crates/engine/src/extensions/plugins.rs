@@ -55,7 +55,7 @@ pub struct Runtime {
     /// A widget panel's change callback is running: it must stay in the widget's file, and the
     /// branch commands whose effects a rolled-back group can't undo are refused.
     pinned: bool,
-    /// A read-only callback for a history or remote change is running: it must stay in its tab
+    /// A read-only callback for a save, history or remote change is running: it must stay in its tab
     /// too, since its group can't undo what a visit to another tab leaves (the recent files, the
     /// other tab's view).
     observing: bool,
@@ -99,6 +99,7 @@ impl Runtime {
         let pruned = &mut self.pruned;
         self.panels.retain_mut(|p| {
             p.read_only_files.retain(|uid| is_open(*uid));
+            p.saved_files.retain(|uid| is_open(*uid));
             let keep = p.opening_file.is_none_or(|uid| {
                 let tab = docs.iter().find(|d| d.uid == uid);
                 tab.is_some_and(|d| p.widget.is_none_or(|w| d.document_itself().node(w).is_some()))
@@ -125,9 +126,20 @@ impl Runtime {
         if self.pinned {
             Some("a widget's change callback")
         } else if self.observing {
-            Some("a history or remote change notification")
+            Some("a read-only change notification")
         } else {
             None
+        }
+    }
+
+    /// Record a successful explicit save for the panels already watching this tab. The
+    /// active tab may have changed while the file was being written.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn native_saved(&mut self, uid: u64) {
+        for p in &mut self.panels {
+            if p.panel.notify_on_save && p.observes_file(uid) {
+                p.saved_files.insert(uid);
+            }
         }
     }
 
@@ -157,6 +169,8 @@ pub struct OpenPanel {
     switched_to: Option<PanelContext>,
     /// Files with a history or remote change pending, including tabs the panel hasn't seen yet.
     pub(crate) read_only_files: HashSet<u64>,
+    /// Saves coalesce per tab, even when the document itself hasn't changed.
+    saved_files: HashSet<u64>,
     /// The panel has changed editor state from an automatic callback.
     edited_on_change: bool,
     /// API 5: the widget whose callback opened the panel; its callbacks can redraw it.
@@ -238,6 +252,7 @@ pub(crate) fn open_panel(
         observed,
         switched_to: None,
         read_only_files: HashSet::new(),
+        saved_files: HashSet::new(),
         edited_on_change: false,
         widget,
         serial: {
@@ -270,7 +285,11 @@ impl OpenPanel {
 
     fn changes(&self, ds: &crate::DocState) -> impl Iterator<Item = &'static str> {
         let arrived = self.switched_to.as_ref().is_some_and(|to| to.changes(ds).next().is_none());
-        self.observed.iter().filter(move |_| !arrived && self.observes_file(ds.uid)).flat_map(move |seen| seen.changes(ds))
+        self.observed
+            .iter()
+            .filter(move |_| !arrived && self.observes_file(ds.uid))
+            .flat_map(move |seen| seen.changes(ds))
+            .chain(self.saved_files.contains(&ds.uid).then_some("saved"))
     }
 
     fn observe_restored(&mut self, ds: &crate::DocState) {
@@ -1238,7 +1257,9 @@ fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value)
         json!({"api": open.manifest.api, "command": open.command, "params": open.params, "selection": s.selection(), "event": event, "values": open.values}),
     );
     let automatic = event.get("changes").is_some();
-    let observe_only = automatic && open.read_only_files.remove(&s.ds()?.uid);
+    // Consume both flags even when a save and an undo arrive in the same batch.
+    let saved = automatic && open.saved_files.remove(&s.ds()?.uid);
+    let observe_only = (automatic && open.read_only_files.remove(&s.ds()?.uid)) || saved;
     let mut manifest = std::borrow::Cow::Borrowed(&open.manifest);
     if observe_only && manifest.permissions.access != Access::Read {
         manifest.to_mut().permissions.access = Access::Read;
@@ -1268,7 +1289,7 @@ fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value)
                 error
             })?;
             if observe_only && (before.changes(s.ds()?).next().is_some() || s.plugins.timers != timers) {
-                return Err(bad("plugin.event", "history and remote change notifications are read-only"));
+                return Err(bad("plugin.event", "save, history and remote change notifications are read-only"));
             }
             if s.ds()?.uid != before.file {
                 return Err(bad("plugin.event", "a widget's change callback cannot switch tabs"));
@@ -1295,6 +1316,9 @@ fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value)
     match out.ui.take() {
         Some(UiChange::Show(panel)) => {
             open.values = panel.values(&open.values);
+            if !panel.notify_on_save {
+                open.saved_files.clear();
+            }
             open.panel = panel;
             keep(s, at, open);
         }
