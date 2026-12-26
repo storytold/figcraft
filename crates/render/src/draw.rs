@@ -1167,7 +1167,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let content_under = over_back.as_ref().unwrap_or(&under);
         let sub = Ctx { under: Some(content_under), casting: ctx.casting || through || onto_backdrop, ..*ctx };
         let back = first_back.as_ref().filter(|_| !casts).map(|b| (b, back_cover.as_ref()));
-        draw_content(&sub, &mut layer, n, lxf, depth, Surface { back, inner: has_inner.then_some(&inner), contents: None });
+        draw_content(&sub, &mut layer, n, lxf, depth, Surface { back, inner: has_inner.then_some(&inner), ..Surface::default() });
     }
     // A group is no outline of its own: its inner shadows are cast from around what its layers
     // draw together, over them.
@@ -1273,7 +1273,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
                     n,
                     lxf,
                     depth,
-                    Surface { back: Some(back), inner: Some(&inner), contents: None },
+                    Surface { back: Some(back), inner: Some(&inner), ..Surface::default() },
                 );
             } else {
                 edge::lay_under(&mut layer, back);
@@ -1287,7 +1287,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         // (the layer above was what the shadows were cast from).
         let inner =
             |p: &mut Pixmap, (x, y): (i32, i32), uncut: bool| draw_inner_shadows(ctx, p, n, shape.as_ref(), (x + lx, y + ly), (lw, lh), lxf, uncut);
-        draw_content(ctx, pix, n, xf, depth, Surface { back: None, inner: has_inner.then_some(&inner), contents: None });
+        draw_content(ctx, pix, n, xf, depth, Surface { back: None, inner: has_inner.then_some(&inner), ..Surface::default() });
         return;
     }
     composite(pix, (lx, ly), &layer, op, n.blend);
@@ -1733,13 +1733,24 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                 && !n.children.is_empty()
                 && !n.hides_contents()
                 && !(strokes_under && n.has_visible_stroke())
-                && n.fills.iter().any(|f| f.visible && f.opacity > 0.0)
+                && n.fills.iter().any(|f| f.visible)
                 && !clip_covers(n, xf, (pix.width(), pix.height()), ctx.system_edges);
-            let surface = Surface { contents: with_contents.then_some(&contents), ..surface };
+            // The system's graphics cut each fill and inner shadow on its own; as one surface where a
+            // plain fill shows and nothing under it blends by a mode of its own.
+            let plain = |b: BlendMode| matches!(b, BlendMode::Normal | BlendMode::PassThrough);
+            let mut fills = n.fills.iter().filter(|f| f.visible && f.opacity > 0.0).peekable();
+            let one = fills.peek().is_some()
+                && fills.all(|f| plain(f.blend))
+                && n.effects.iter().filter(|e| e.visible).all(|e| !matches!(&e.kind, EffectKind::DropShadow(s) if !plain(s.blend)));
+            let each = ctx.system_drawing && !one;
+            let surface = Surface { contents: with_contents.then_some(&contents), apart: each, ..surface };
             // One outline cuts the whole surface at once, unless the shadows are cast from what it cuts:
             // what the frame clips is then cut with what that comes to.
             let from_pixels = surface.inner.is_some() && shadow::inner_from_pixels(doc, n);
+            // With what the frame clips the fills are one surface still.
+            let apart = each && surface.contents.is_none() && surface.back.is_none();
             let cut = surface.shares_edge()
+                && !apart
                 && !splatted
                 && closed
                 && styled_network.is_none()

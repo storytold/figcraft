@@ -219,3 +219,49 @@ fn what_a_frame_clips_leaves_the_edge_alone_where_it_paints_nothing() {
         assert_eq!(right(&bare), right(&half), "the half its child leaves");
     }
 }
+
+/// A black dot of `fills` with `effects` over nothing, half a pixel into column 4: how much of that
+/// column it covers.
+fn half_covered(system: bool, fills: &[Paint], effects: &[Shadow], child: bool) -> f64 {
+    let mut d = Document::new("each cut");
+    let p = d.first_page().unwrap();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(p).unwrap().kind {
+        *system_drawing = system;
+    }
+    let id = d.create(p, NodeKind::Frame, "Box", 4.5, 4.0, 40.0, 40.0).unwrap();
+    if child {
+        for _ in 0..2 {
+            let c = d.create(id, NodeKind::Rectangle, "In it", -8.0, -8.0, 60.0, 60.0).unwrap();
+            d.get_mut(c).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+        }
+    }
+    let n = d.get_mut(id).unwrap();
+    (n.fills, n.clip) = (fills.to_vec(), true);
+    n.effects = effects.iter().map(|s| Effect { kind: EffectKind::InnerShadow(s.clone()), visible: true }).collect();
+    let opts = Options { background: Some(Color::TRANSPARENT), lod: false, ..Default::default() };
+    let pix = render_view(&d, p, &View { origin: (0.0, 0.0), scale: 1.0, width: SIZE, height: SIZE }, &opts).unwrap();
+    f64::from(pix.pixel(4, 24).unwrap().alpha()) / 255.0
+}
+
+/// The system's graphics cut each inner shadow and fill by the outline on its own, so two that cover
+/// all of a shape leave a quarter of a half covered pixel. With a plain fill they are one surface,
+/// also with one at 0% that holds layers.
+#[test]
+fn the_system_cuts_paints_apart_without_a_plain_fill() {
+    let solid = Shadow { color: Color::BLACK, ..far() };
+    let two = [solid.clone(), solid];
+    let clear = Paint { opacity: 0.0, ..Paint::solid(Color::BLACK) };
+    let plus = Paint { blend: BlendMode::Multiply, ..Paint::solid(Color::BLACK) };
+    let plain = Paint::solid(Color::BLACK);
+    for (fills, shadows, child, system, other) in [
+        (vec![], &two[..], false, 0.75, 0.5),
+        (vec![plus.clone(), plain.clone()], &two[..1], false, 0.875, 0.5),
+        (vec![plain], &two[..], false, 0.5, 0.5),
+        (vec![clear], &[], true, 0.5, 0.5),
+    ] {
+        for (page, want) in [(true, system), (false, other)] {
+            let got = half_covered(page, &fills, shadows, child);
+            assert!((got - want).abs() < 0.01, "{page}, {} fills, {} shadows: {got}, not {want}", fills.len(), shadows.len());
+        }
+    }
+}

@@ -29,6 +29,9 @@ pub(crate) struct Surface<'a> {
     pub inner: Option<Inner<'a>>,
     /// What it clips, over all that, where the outline cuts it with the rest.
     pub contents: Option<Contents<'a>>,
+    /// Cut each inner shadow by the outline on its own, over what the outline left of the fills, as
+    /// the system's graphics do: along the edge their alphas add up.
+    pub apart: bool,
 }
 
 impl Surface<'_> {
@@ -62,30 +65,85 @@ impl Surface<'_> {
         (path, rule): (&BezPath, FillRule),
         xf: Affine,
         system: bool,
-        fills: impl FnOnce(&mut Pixmap, &Path, Affine),
+        fills: impl Fn(&mut Pixmap, &Path, Affine),
     ) -> bool {
         let Some((edge, area)) = placed(pix, path, xf, system) else { return true };
-        let (x, y, w, h) = (area.x(), area.y(), area.width(), area.height());
-        let at = Affine::translate((-f64::from(x), -f64::from(y))) * xf;
-        let Some(everywhere) = ts_transform(at).invert().and_then(|inv| {
-            let r = Rect::from_ltrb(-1.0, -1.0, w as f32 + 1.0, h as f32 + 1.0)?;
-            PathBuilder::from_rect(r).transform(inv)
-        }) else {
-            return false;
+        let Some(cover) = covered(&edge, rule, area, system) else { return false };
+        let (x, y) = (area.x(), area.y());
+        let paint = |drawn: &mut Pixmap, everywhere: &Path, at: Affine| {
+            if let Some((b, _)) = self.back {
+                drawn.draw_pixmap(-x, -y, b.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            }
+            fills(drawn, everywhere, at);
         };
-        let Some(_held) = crate::layer_budget::Held::take(w, h, 3) else { return false };
-        let (Some(mut drawn), Some(cover)) = (copy(pix, area), covered(&edge, rule, area, system)) else { return false };
-        if let Some((b, _)) = self.back {
-            drawn.draw_pixmap(-x, -y, b.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        let clip = || Mask::from_pixmap(cover.as_ref(), MaskType::Alpha);
+        let Some(inner) = self.inner.filter(|_| self.apart) else {
+            return through(pix, &cover, (x, y), xf, |below, drawn, everywhere, at| {
+                paint(drawn, everywhere, at);
+                if let Some(f) = self.inner {
+                    f(drawn, (-x, -y), true);
+                }
+                if let Some(f) = self.contents {
+                    f(drawn, at, below, (x, y), &clip());
+                }
+            });
+        };
+        // What the frame clips is cut with the fills, whatever the shadows left along the edge.
+        let (mut before, mut held) = (None, None);
+        if self.contents.is_some() {
+            held = crate::layer_budget::Held::take(area.width(), area.height(), 4);
+            before = held.as_ref().and_then(|_| copy(pix, area));
+            if before.is_none() {
+                return false;
+            }
         }
-        fills(&mut drawn, &everywhere, at);
-        if let Some(f) = self.inner {
-            f(&mut drawn, (-x, -y), true);
+        if !through(pix, &cover, (x, y), xf, |_, drawn, everywhere, at| paint(drawn, everywhere, at)) {
+            return false;
         }
-        if let Some(f) = self.contents {
-            f(&mut drawn, at, pix, (x, y), &Mask::from_pixmap(cover.as_ref(), MaskType::Alpha));
+        inner(pix, (0, 0), false);
+        if let (Some(contents), Some(before), Some(everywhere)) = (self.contents, before, everywhere(&cover, xf, (x, y))) {
+            let at = Affine::translate((-f64::from(x), -f64::from(y))) * xf;
+            let mut whole = before.clone();
+            paint(&mut whole, &everywhere, at);
+            // Inside, the shadows lie over the fills; along the edge the contents see the fills alone.
+            // Past it, where the outline has yet to cut either, both go on.
+            let mut past = whole.clone();
+            inner(&mut past, (-x, -y), true);
+            let mut drawn = before.clone();
+            for (((d, w), c), p) in drawn
+                .data_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(whole.data().as_chunks::<4>().0)
+                .zip(cover.data().as_chunks::<4>().0)
+                .zip(copy(pix, area).iter().flat_map(|p| p.data().as_chunks::<4>().0.to_vec()))
+            {
+                *d = if alpha(c) == 255 { p } else { *w };
+            }
+            for ((d, o), c) in
+                drawn.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(past.data().as_chunks::<4>().0).zip(cover.data().as_chunks::<4>().0)
+            {
+                if alpha(c) == 0 {
+                    *d = *o;
+                }
+            }
+            let was = drawn.clone();
+            contents(&mut drawn, at, pix, (x, y), &clip());
+            let (w, stride) = (area.width() as usize, pix.width() as usize);
+            let rows = pix.data_mut().as_chunks_mut::<4>().0.chunks_exact_mut(stride).skip(y as usize);
+            let parts = drawn.data().as_chunks::<4>().0.chunks_exact(w).zip(was.data().as_chunks::<4>().0.chunks_exact(w));
+            let parts = parts.zip(before.data().as_chunks::<4>().0.chunks_exact(w).zip(cover.data().as_chunks::<4>().0.chunks_exact(w)));
+            for (row, ((drawn, was), (before, cover))) in rows.zip(parts) {
+                for (((to, d), w), (b, c)) in row.iter_mut().skip(x as usize).zip(drawn).zip(was).zip(before.iter().zip(cover)) {
+                    if d != w {
+                        let c = alpha(c);
+                        *to = std::array::from_fn(|i| ((u32::from(b[i]) * (255 - c) + u32::from(d[i]) * c + 127) / 255) as u8);
+                    }
+                }
+            }
         }
-        mix(pix, (x as u32, y as u32), &drawn, &cover);
+        drop(held);
         true
     }
 
@@ -149,6 +207,27 @@ fn covered(edge: &Path, rule: FillRule, area: IntRect, system: bool) -> Option<P
     let to = Transform::from_translate(-area.x() as f32, -area.y() as f32);
     crate::fine_edges::fill(&mut cover, edge, &white(), rule, to, system);
     Some(cover)
+}
+
+/// `draw` onto the pixels of `pix` at `place` (whole ones of it), as far as `cover` goes: it gets
+/// `pix`, a copy of those pixels to draw on, and a path that covers all of them, placed by the
+/// transform (`xf`, there). False, with nothing drawn, past the layer budget.
+fn through(pix: &mut Pixmap, cover: &Pixmap, place: (i32, i32), xf: Affine, draw: impl FnOnce(&Pixmap, &mut Pixmap, &Path, Affine)) -> bool {
+    let (w, h) = (cover.width(), cover.height());
+    let at = Affine::translate((-f64::from(place.0), -f64::from(place.1))) * xf;
+    let Some(everywhere) = everywhere(cover, xf, place) else { return false };
+    let Some(_held) = crate::layer_budget::Held::take(w, h, 3) else { return false };
+    let Some(mut drawn) = IntRect::from_xywh(place.0, place.1, w, h).and_then(|area| copy(pix, area)) else { return false };
+    draw(pix, &mut drawn, &everywhere, at);
+    mix(pix, (place.0 as u32, place.1 as u32), &drawn, cover);
+    true
+}
+
+/// A path that covers all of `cover`, which lies at `place`, before it is placed by `xf` there.
+fn everywhere(cover: &Pixmap, xf: Affine, place: (i32, i32)) -> Option<Path> {
+    let at = Affine::translate((-f64::from(place.0), -f64::from(place.1))) * xf;
+    let r = Rect::from_ltrb(-1.0, -1.0, cover.width() as f32 + 1.0, cover.height() as f32 + 1.0)?;
+    PathBuilder::from_rect(r).transform(ts_transform(at).invert()?)
 }
 
 fn white() -> Paint<'static> {
