@@ -1,6 +1,7 @@
 use figcraft_doc::NodeId;
 
 use super::host::hosting_json;
+use super::private::Private;
 use super::types::{NO_SESSION, SessionId, Share, SharedLink, Status};
 use super::{
     Access, Arc, Client, EditingText, EngineError, EngineRecompute, FollowedView, Live, Result, ServerMsg, Session, Value, ViewState, bad, busy,
@@ -479,7 +480,7 @@ impl Session {
             live.unfollow();
         }
         if changed {
-            if let Some(link) = self.live.link.as_mut() {
+            if let Some(link) = self.live.link.unchecked() {
                 link.presence(id, &p);
             }
             live.sent = Some(p);
@@ -573,6 +574,7 @@ impl Session {
                     "link": o.invite().0,
                     "peers": o.peers.len(),
                     "upload": o.upload(),
+                    "sessionCode": o.code,
                 })
             })
             .collect();
@@ -603,8 +605,8 @@ impl Session {
                 let code = |l: Option<&SharedLink>| l.and_then(|l| l.code.as_deref()).map(code::grouped);
                 json!({
                     "via": sh.via,
-                    "access": sh.access.id(),
-                    "shared": sh.links.is_some(),
+                    "access": l.shared_access().map(Access::id),
+                    "shared": sh.is_shared(),
                     "editCode": code(edit),
                     "viewCode": code(view),
                     "commentCode": code(comment),
@@ -614,6 +616,8 @@ impl Session {
                     "expires": sh.links.as_ref().and_then(|s| s.expires),
                 })
             }),
+            "private": l.private.as_ref().map(Private::json),
+            "sessionCode": l.code,
             "hosting": l.hosting.as_ref().map(hosting_json),
             "follow": l.follow,
             "signals": l.signals,

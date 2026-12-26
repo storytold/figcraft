@@ -1,6 +1,8 @@
+use super::ask::Question;
 use super::limits::ip_blocks;
 use super::{
-    Arc, AtomicUsize, Bytes, ClientMsg, CloseCode, HashMap, IpAddr, Mutex, Ordering, PoisonError, Presence, SyncSender, TcpStream, TrySendError,
+    Access, Arc, AtomicUsize, Bytes, ClientMsg, CloseCode, HashMap, IpAddr, Mutex, Ordering, PoisonError, Presence, SyncSender, TcpStream,
+    TrySendError,
 };
 
 /// A message for one connection's writer: bytes (with what they count against, released when
@@ -220,6 +222,8 @@ pub(super) enum HubIn {
         bytes: usize,
         /// Told when the hub takes the connection in (dropped unsent when it doesn't).
         admitted: SyncSender<()>,
+        /// Its TLS session's code ([`crate::tls::session_code`]).
+        code: Option<String>,
     },
     Msg {
         conn: u64,
@@ -233,10 +237,28 @@ pub(super) enum HubIn {
     LocalMsg(ClientMsg),
     /// The person hosting removes client `id` from their file (app sessions).
     Remove(u32),
+    /// The person hosting a private session made invite `id`.
+    Invite {
+        id: u32,
+        token: String,
+        access: Access,
+        /// Told whether the lobby kept it (it keeps only so many).
+        kept: Question<bool>,
+    },
+    /// The person hosting a private session lets in, or turns away, who waits as `request`.
+    Answer {
+        request: u32,
+        admit: bool,
+        /// Told what came of it: why they didn't get in, when they were to be let in and didn't.
+        done: Question<Result<(), String>>,
+    },
     /// A connection's writer wrote out what was queued before an [`Out::Written`].
     Written(Written),
     /// Cut every connection without a word (tests: a network failure).
     #[cfg(test)]
     Cut,
+    /// Do nothing until the other end is dropped (tests: a hub that is busy).
+    #[cfg(test)]
+    Hold(std::sync::mpsc::Receiver<()>),
     Stop,
 }

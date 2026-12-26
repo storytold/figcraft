@@ -1,13 +1,20 @@
+use std::sync::atomic::AtomicU64;
+
 use rustls::ServerConfig;
 
+use super::ask::{Unanswered, ask};
 use super::backend::Backend;
 use super::conn::{Shared, accept};
 use super::limits::PerAddress;
 use super::queue::{Blocks, HubIn, InFlight};
 use super::{
-    Arc, AtomicBool, AtomicUsize, ClientMsg, Duration, HashMap, Hub, Inbox, Instant, JoinHandle, MAX_NAME, NetLimits, Ordering, Presence, Readers,
-    Room, Sender, Server, SocketAddr, TcpListener, channel, io,
+    Access, Arc, AtomicBool, AtomicUsize, ClientMsg, Duration, HashMap, Hub, Inbox, Instant, JoinHandle, MAX_NAME, NetLimits, Ordering, Presence,
+    Readers, Room, Sender, Server, SocketAddr, TcpListener, channel, io,
 };
+
+/// How long the person hosting waits for the hub to keep a new invite, or to act on their answer
+/// to someone waiting (it answers between two messages). Past it nothing is done ([`super::ask`]).
+const ANSWER_WAIT: Duration = Duration::from_secs(2);
 
 /// The person hosting an app session: in the file's session without a socket.
 pub(crate) struct Local {
@@ -16,15 +23,17 @@ pub(crate) struct Local {
     /// Their client id (they joined `server` already).
     pub id: u32,
     pub inbox: Inbox,
+    /// A private session: whoever joins waits to be let in ([`super::lobby`]).
+    pub lobby: bool,
 }
 
 pub(super) fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
     std::thread::Builder::new().name(name.to_string()).spawn(f)
 }
 
-/// A name others may see: trimmed, no control characters, at most [`MAX_NAME`] characters.
+/// A name others may see ([`figcraft_collab::clean_name`]), at most [`MAX_NAME`] characters.
 pub(crate) fn clean_name(s: &str) -> String {
-    s.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect()
+    figcraft_collab::clean_name(s, MAX_NAME)
 }
 
 /// A running hub: its listener, connections and hub thread. Dropping it stops it.
@@ -40,6 +49,39 @@ pub struct Hosting {
     reading: Arc<AtomicUsize>,
     hub_thread: Option<JoinHandle<()>>,
     accept_thread: Option<JoinHandle<()>>,
+    /// For another way in ([`also_on`](Self::also_on)).
+    shared: Shared,
+    limits: NetLimits,
+}
+
+/// Another listener into a running hub ([`Hosting::also_on`]). Dropping it stops listening there;
+/// whoever came in through it stays.
+pub(crate) struct Door {
+    port: u16,
+    shut: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl Door {
+    /// The port it listens on.
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Set it from any thread to stop listening there within moments, without waiting for it.
+    pub(crate) fn shut(&self) -> Arc<AtomicBool> {
+        self.shut.clone()
+    }
+}
+
+impl Drop for Door {
+    fn drop(&mut self) {
+        self.shut.store(true, Ordering::SeqCst);
+        // Only once its thread has ended is the port free.
+        if let Some(t) = self.accept_thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 impl Hosting {
@@ -68,8 +110,10 @@ impl Hosting {
             outbox: Vec::new(),
             in_flight: in_flight.clone(),
             barred: HashMap::new(),
+            lobby: None,
         };
         if let Some(l) = local {
+            hub.lobby = l.lobby.then(|| super::lobby::Lobby::new(l.inbox.clone(), limits.keepalive / 3));
             let mut room = Room::new(l.server);
             room.local = Some((l.id, l.inbox));
             hub.rooms.insert(l.file.clone(), room);
@@ -88,13 +132,14 @@ impl Hosting {
             reading: Arc::default(),
             readers: Readers::default(),
             tls,
+            last: Arc::new(AtomicU64::new(0)),
         };
         let shared_tls = shared.tls.is_some();
         let queued = shared.queued.clone();
         let blocks = shared.blocks.clone();
         let reading = shared.reading.clone();
         let accept_thread = {
-            let (hub_tx, stop, open) = (hub_tx.clone(), stop.clone(), open.clone());
+            let (hub_tx, stop, open, shared) = (hub_tx.clone(), stop.clone(), open.clone(), shared.clone());
             spawn("live-accept", move || accept(&listener, &hub_tx, &stop, &open, limits, shared))
         };
         let accept_thread = match accept_thread {
@@ -117,7 +162,24 @@ impl Hosting {
             reading,
             hub_thread: Some(hub_thread),
             accept_thread: Some(accept_thread),
+            shared,
+            limits,
         })
+    }
+
+    /// Let people in through `listener` too, under the same limits, until what is given back is
+    /// dropped.
+    pub(crate) fn also_on(&self, listener: TcpListener) -> io::Result<Door> {
+        let at = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let shut = Arc::new(AtomicBool::new(false));
+        let (hub, stop, open, limits, shared) = (self.hub.clone(), shut.clone(), self.open.clone(), self.limits, self.shared.clone());
+        let accept_thread = spawn("live-door", move || {
+            accept(&listener, &hub, &stop, &open, limits, shared);
+            log::info!("live session: stopped listening on {at} too");
+        })?;
+        log::info!("live session: listening on {at} too");
+        Ok(Door { port: at.port(), shut, accept_thread: Some(accept_thread) })
     }
 
     /// Bytes waiting to be sent to clients, all connections together.
@@ -167,10 +229,37 @@ impl Hosting {
         let _ = self.hub.send(HubIn::Remove(id));
     }
 
+    /// The person hosting a private session made invite `id` ([`HubIn::Invite`]): whether the
+    /// lobby kept it (an error when the session is over, or its hub doesn't answer in time: nothing
+    /// says the lobby is full then, and it won't keep it later).
+    pub(crate) fn invite(&self, id: u32, token: String, access: Access) -> Result<bool, Unanswered> {
+        let (kept, answer) = ask();
+        self.hub.send(HubIn::Invite { id, token, access, kept }).map_err(|_| Unanswered::Over)?;
+        answer.wait(ANSWER_WAIT)
+    }
+
+    /// They let in, or turn away, who waits as `request` ([`HubIn::Answer`]).
+    /// The hub's word on it: an error when they were to be let in and didn't get in, when they
+    /// had stopped waiting before either answer, and when the session is over or its hub doesn't
+    /// answer in time (then it does nothing later either: they still wait, to be answered again).
+    pub(crate) fn answer(&self, request: u32, admit: bool) -> Result<(), String> {
+        let (done, answer) = ask();
+        self.hub.send(HubIn::Answer { request, admit, done }).map_err(|_| Unanswered::Over.to_string())?;
+        answer.wait(ANSWER_WAIT).unwrap_or_else(|why| Err(why.to_string()))
+    }
+
     /// Cut every connection as a network failure would (no close frame).
     #[cfg(test)]
     pub(crate) fn cut_connections(&self) {
         let _ = self.hub.send(HubIn::Cut);
+    }
+
+    /// Keep the hub from doing anything until the sender given back is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> Sender<()> {
+        let (go, held) = channel();
+        let _ = self.hub.send(HubIn::Hold(held));
+        go
     }
 
     /// Stop: the backend saves what's open, everyone is told and disconnected, the port is
@@ -257,6 +346,25 @@ mod tests {
                 "Hosting::stop() must not poke another listener on 127.0.0.1:{port}"
             );
         }
+    }
+
+    /// A second listener lets people into the same hub, and nobody once it is dropped; whoever came
+    /// in through it stays.
+    #[test]
+    fn a_door_lets_people_in_until_it_is_dropped() {
+        use std::net::TcpStream;
+
+        let limits = NetLimits { hello_timeout: Duration::from_secs(30), ..NetLimits::default() };
+        let mut hosting = Hosting::serve(TcpListener::bind("127.0.0.1:0").unwrap(), Noop, limits).unwrap();
+        let door = hosting.also_on(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        let at = ("127.0.0.1", door.port());
+        let _through = TcpStream::connect(at).unwrap();
+        until("whoever came through the door", || hosting.connections() == 1);
+        drop(door);
+        assert!(TcpStream::connect(at).is_err(), "nobody listens there any more");
+        assert_eq!(hosting.connections(), 1);
+        assert!(TcpStream::connect(hosting.addr()).is_ok());
+        hosting.stop();
     }
 
     /// Wait until `f` holds (at most 10 s).

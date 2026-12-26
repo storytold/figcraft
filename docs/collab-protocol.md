@@ -783,6 +783,69 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   the ones that go with the code shown, so a view-only or comment share never hands out the edit
   secret); picking one later changes nothing for who already joined. A host without an IPv4
   address gets no codes and shares its links.
+- **Private session** (`collab.share {via: "private"}`, Share ▸ Private): the app hosts the session
+  itself for people it lets in one by one, with no server in between.
+  - Always over TLS with the session's own certificate, on this machine too, and never with a join
+    code: a code has no room for the pin, so a code's join would not be encrypted.
+  - Each person gets an invite of their own (`collab.invite {access}`: edit, comment or view): an ordinary
+    pinned `wss://` invite link with a 128-bit secret that works for one person, once. The session
+    has no link of its own, and its other tokens let nobody in (nor a library connection).
+  - A hello with an unused invite **waits**: it is not answered, and nothing of the file is sent.
+    The person hosting sees the name given, the address and what the invite allows, and lets them
+    in (`collab.admit {request}`) or turns them away (`collab.decline {request}`, which also ends
+    the invite). At most 16 people wait at once, two per invite, ten minutes each. Letting one in
+    turns away whoever else waits with the same invite. Someone waiting from an address the host
+    removed meanwhile is refused instead. A session keeps 256 invites; past that `collab.invite`
+    fails. An invite or an answer the session doesn't get to within two seconds fails and is never
+    acted on later. A name is shown without the characters that can't be seen, or that turn the
+    text around them the other way.
+  - **Code to compare.** Both ends of a TLS connection work out the same eight digits from it (the
+    exporter, label `EXPORTER-figcraft-session-code`). The host sees the code of who waits; their
+    app shows them theirs to read out. Someone who got hold of a leaked link has another connection,
+    so another code. A client that shows it says so (`session-code` in its `client_version`), so
+    the host isn't told to expect one from an app that can't.
+  - **Coming back.** A used invite only brings back the client that came in with it, proven by the
+    reconnect secret of its welcome (an id whose secret was forgotten doesn't pass). Removing someone
+    ends their invite as well as barring their address.
+  - **Older apps.** Nothing here is new on the wire. A client that waits hears a `Pong` every few
+    seconds, which every version ignores, so it doesn't count the host as gone (45 s). So 0.19.0 and
+    later, which read pinned links, join a private session by pasting its invite where they join a
+    network share; they show no code. Earlier versions can't read a pinned link and can't join.
+  - **Other networks** (`collab.outside {on}`, Share ▸ Private ▸ Let people on other networks join):
+    off until the person hosting turns it on. The app asks the home router (UPnP IGD) to forward one
+    TCP port to it, and the unused invites name the router's public address while it does; the
+    same invites with the host's own address (`near`) are for people on its network, whom many
+    routers don't lead back in from outside. The
+    certificate pin, the invite's secret and the lobby hold as before: the router only lets
+    connections arrive. The mapping is a 20-minute lease renewed at half of it, and is removed when
+    sharing stops or this is turned off; a router that only allows permanent ones gets one, which a
+    crash leaves behind. It fails, and says why, when no router answers, the router refuses, or the
+    router itself has no public address (the provider shares one between customers).
+    Only a router that answers from a local address and describes itself at that same address is
+    asked. When two answer and name different public addresses, neither is asked, and the host is
+    told which two: any device can claim to be the router. One that is alone in answering can't be
+    told apart; it could keep people out, and not read the session or stand in for the host, whose
+    certificate the invite pins. Guests need nothing new. Turned off and on again, or sharing stopped and started again
+    on the same port, the new request waits until the old one has finished with the router (at
+    most 30 seconds; whether or not the router removed the mapping), and news of an earlier request
+    is ignored (each is numbered). The address is given out only while the router confirms both the
+    mapping and a public address. Removal names only the outside port, so the router is asked first
+    where that port leads: one that leads to another device by then is left alone. A router
+    that doesn't remove the mapping when asked, or doesn't say whose it is, is reported
+    (`private.outside.status` `kept`, with the router's address and the port): the
+    port may still be open there, though an invite and the host are still needed to get in.
+    Stopping doesn't wait for the router; quitting the app does, at most 8.5 seconds, also for a
+    port turned off just before. One it still kept, or gave no word on by then, is told at the
+    next start. A router is asked only for ports 47901 to 47916, and no session on the network
+    listens on one of those, private or not: it is refused when `port` names one. While other networks
+    are let in, a private session has a second listener, on the first of them that is free, beside its
+    own port. It closes when this is turned off, when sharing stops, and when the router says the port
+    isn't open. So a port left open by this session, an earlier one, a crash or another window leads
+    to nobody, or to a session that is open to other networks itself. Whoever came in that way stays
+    in the session when it closes.
+  - Not there: hole punching or a relay for hosts whose router can't do that (a VPN or a port
+    forwarded by hand still works), and PCP or NAT-PMP. The browser can't join (it can't pin a
+    certificate).
 - **In the browser** a code joins like a link (the page asks the server over its own WebSocket,
   then opens the session's); it shares online through the server in Preferences as the desktop
   app does, and not on the local network (a page can't listen).
@@ -1197,7 +1260,8 @@ chooses to share on the network; the default is the invite link with a random to
   can join until the session stops: share it like a password. It never travels in the WebSocket
   request (the path is `/`), so proxies don't log it; FigCraft never logs it (logs name addresses
   and ports only), and errors about links never echo the link. A host reachable from other
-  machines serves pinned TLS (above). A share with a join code, and a host on this machine only,
+  machines serves pinned TLS (above), and so does a private session, whose invites alone let nobody
+  in: the person hosting does. A share with a join code, and a host on this machine only,
   are not encrypted (`ws://`): on a shared network, others on the path could read a code share's
   presence and token, so use a trusted LAN or a VPN for those; TLS for a `figcraft-server` comes
   from a reverse proxy in front of it.

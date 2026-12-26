@@ -867,6 +867,12 @@ impl Server {
             }
     }
 
+    /// `r` proves it is a client this session welcomed: its secret is the one that client got. (Not
+    /// `may_resume`, which also lets in an id whose secret was forgotten.)
+    pub fn proves(&self, r: &Resume) -> bool {
+        r.secret != 0 && r.session == self.session && self.secrets.get(&r.client_id).is_some_and(|s| *s == r.secret)
+    }
+
     /// Client `id`'s connection closed.
     pub fn leave(&mut self, id: u32) -> Vec<Outgoing> {
         self.presence.remove(&id);

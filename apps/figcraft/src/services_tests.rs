@@ -84,8 +84,9 @@ fn preferences_are_readable_by_their_owner_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A live link that only records the sessions it was told to leave.
-struct Leaves(Arc<Mutex<Vec<u64>>>);
+/// A live link that only records the sessions it was told to leave. Asked to finish, it tells of a
+/// port the router kept.
+struct Leaves(Arc<Mutex<Vec<u64>>>, Vec<figcraft_engine::live::Kept>);
 
 impl figcraft_engine::live::LiveLink for Leaves {
     fn host(&mut self, _: u64, _: figcraft_engine::live::HostOptions) -> Result<figcraft_engine::live::SessionInfo, String> {
@@ -100,7 +101,10 @@ impl figcraft_engine::live::LiveLink for Leaves {
     fn presence(&mut self, _: u64, _: &figcraft_engine::live::Presence) {}
     fn send(&mut self, _: u64, _: figcraft_engine::figcraft_collab::message::ClientMsg) {}
     fn poll(&mut self) -> Vec<(u64, figcraft_engine::live::Event)> {
-        Vec::new()
+        self.1.drain(..).map(|kept| (0, figcraft_engine::live::Event::OutsideKept { attempt: 1, kept })).collect()
+    }
+    fn finish(&mut self) {
+        self.1.push(figcraft_engine::live::Kept { router: "192.168.1.1".into(), port: 47900, why: "refused".into() });
     }
 }
 
@@ -109,13 +113,15 @@ fn quitting_keeps_the_preferences_and_ends_the_live_sessions() {
     let dir = root("shutdown");
     let mut fig = start(&dir);
     let left = Arc::new(Mutex::new(Vec::new()));
-    fig.session.live.install(Box::new(Leaves(left.clone())));
+    fig.session.live.install(Box::new(Leaves(left.clone(), Vec::new())));
     let joined = fig.run("collab.join", json!({"link": "ws://127.0.0.1:9/?file=f1&token=EditSecretEditSecret00"})).unwrap();
     fig.session.prefs.user_name = "Ada".into();
     crate::services::shutdown(&mut fig, Some(&dir), None);
     assert_eq!(*left.lock().unwrap(), [joined["session"].as_u64().unwrap()], "the session was left");
     assert!(!fig.session.live.available(), "nothing is left to send on");
-    assert_eq!(start(&dir).session.prefs.user_name, "Ada", "the preferences were kept");
+    let next = start(&dir).session.prefs;
+    assert_eq!(next.user_name, "Ada", "the preferences were kept");
+    assert_eq!(next.kept_ports.iter().map(|k| k.port).collect::<Vec<_>>(), [47900], "for the next start to tell");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -140,6 +146,31 @@ fn a_second_window_quitting_keeps_the_first_ones_recent_files() {
     write_prefs(&dir, &b.prefs).unwrap();
     write_prefs(&dir, &a.prefs).unwrap();
     assert_eq!(window().prefs.recent_files, [new], "the other window's file stays; the removed one stays gone");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The first window quits and its router keeps a port. The second, open since before, knows nothing
+/// of it and saves later: the record stays until a start tells it, and only that one goes.
+#[test]
+fn a_second_window_saving_keeps_the_first_ones_kept_port() {
+    use crate::{kept_ports::forget, services::write_prefs};
+    use figcraft_engine::{Prefs, live::Kept};
+    let dir = root("kept-ports");
+    let kept = |port| Kept { router: "192.168.1.1".into(), port, why: "refused".into() };
+    let on_disk = || Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.unwrap_or_default().kept_ports;
+    let second = Prefs::default();
+    write_prefs(&dir, &Prefs { kept_ports: vec![kept(47900)], ..Prefs::default() }).unwrap();
+    write_prefs(&dir, &second).unwrap();
+    write_prefs(&dir, &second).unwrap();
+    assert_eq!(on_disk(), [kept(47900)]);
+
+    // The next start tells it while another window quits with a port of its own.
+    let told = on_disk();
+    write_prefs(&dir, &Prefs { kept_ports: vec![kept(47901)], ..Prefs::default() }).unwrap();
+    forget(&dir, &told);
+    assert_eq!(on_disk(), [kept(47901)]);
+    write_prefs(&dir, &second).unwrap();
+    assert_eq!(on_disk(), [kept(47901)], "a told one doesn't come back");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

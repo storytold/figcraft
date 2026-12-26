@@ -113,6 +113,11 @@ impl Duplex {
         Ok((a, b, stream))
     }
 
+    /// The connection's code ([`tls::session_code`]; `None`: it isn't over TLS).
+    pub fn code(&self) -> Option<String> {
+        self.tls.as_ref().and_then(|t| tls::session_code(t))
+    }
+
     /// Count what this handle reads against `meter`.
     pub fn meter(&mut self, meter: Meter) {
         self.meter = Some(meter);

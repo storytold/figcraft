@@ -451,7 +451,7 @@ const MAX_STATE: u64 = 64 << 20;
 
 /// What `dir`'s preferences file holds, or an empty object. A file this large isn't one the app
 /// wrote: nothing waits on it.
-fn read_state(dir: &Path) -> Value {
+pub(crate) fn read_state(dir: &Path) -> Value {
     try_read_state(dir).unwrap_or_else(|why| {
         log::warn!("preferences: {why}");
         json!({})
@@ -549,6 +549,8 @@ pub fn start_session(dir: Option<&Path>, session: &mut Session, fresh: bool) -> 
 /// preferences in `dir` with the files open now, which the next start reopens, and where each was
 /// left, this run's recovery copies ([`Recovery::quit`](crate::recovery::Recovery::quit))
 /// and the live sessions' ends (one this app hosts tells everyone and stops; a joined one leaves).
+/// They come last: a router that doesn't answer holds them up for some seconds
+/// ([`Lives::finish`](figcraft_engine::live::Lives::finish)), and all the rest is kept by then.
 pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::recovery::Recovery>) {
     app.session.remember_open_files();
     app.session.remember_views();
@@ -572,12 +574,18 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
     if let Some(r) = recovery {
         r.quit(&app.session, app.ui.quit && !app.ui.kept_unsaved);
     }
-    drop(std::mem::take(&mut app.session.live));
+    let kept_ports = std::mem::take(&mut app.session.live).finish();
+    // Nobody is left to tell that a router kept a port open, so the next start does.
+    if let Some(dir) = dir.filter(|_| !kept_ports.is_empty()) {
+        app.session.prefs.kept_ports.extend(kept_ports);
+        let _ = write_prefs(dir, &app.session.prefs);
+    }
 }
 
 /// Write `prefs` to `dir` atomically (a temporary file renamed over the old one: a crash leaves
 /// either version whole). They hold online owner tokens, so on Unix only the owner can read them.
-/// The recent files are merged with the ones on disk ([`merged_recents`]), and the agent consent
+/// The recent files are merged with the ones on disk ([`merged_recents`]), so are the ports a
+/// router kept ([`crate::kept_ports`]), and the agent consent
 /// saved there stays unless `prefs` holds a newer change of it ([`Prefs::connect_agents_at`]):
 /// another app window's older copy never brings back consent the person took back, however often
 /// that window saves. Your board templates stay as the file holds them ([`change_templates`] keeps
@@ -600,6 +608,7 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
     })?;
     let mut kept = json!(prefs);
     kept["recent_files"] = json!(merged_recents(prefs, &on_disk));
+    kept["kept_ports"] = json!(crate::kept_ports::merged(prefs, &on_disk));
     // The installation's plugin rater id, once kept, stays: a window that read the preferences
     // before it was made (or made its own meanwhile) never replaces or drops it ([`keep_rater`]).
     if let Some(id) = kept_rater(&on_disk) {
@@ -692,8 +701,7 @@ pub(crate) fn keep_rater(dir: &Path, mine: &str) -> Option<String> {
         state = json!({"prefs": {}});
     }
     state["prefs"]["plugin_rater"] = json!(mine);
-    let tmp = dir.join("state.json.tmp");
-    let written = write_private(&tmp, state.to_string().as_bytes()).and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
+    let written = write_state(dir, &state);
     drop(lock);
     match written {
         Ok(()) => Some(mine.to_string()),
@@ -704,9 +712,16 @@ pub(crate) fn keep_rater(dir: &Path, mine: &str) -> Option<String> {
     }
 }
 
+/// Write `state` as the preferences file in `dir`, whole or not at all. Only while [`lock_state`]
+/// is held.
+pub(crate) fn write_state(dir: &Path, state: &Value) -> std::io::Result<()> {
+    let tmp = dir.join("state.json.tmp");
+    write_private(&tmp, state.to_string().as_bytes()).and_then(|()| std::fs::rename(&tmp, dir.join(STATE)))
+}
+
 /// The lock every preferences save holds while it reads, merges and writes `state.json`
 /// ([`write_prefs`]), across app processes; released when the file is dropped.
-fn lock_state(dir: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn lock_state(dir: &Path) -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(dir)?;
     let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("state.json.lock"))?;
     file.lock()?;

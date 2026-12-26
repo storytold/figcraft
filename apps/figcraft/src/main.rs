@@ -38,6 +38,7 @@ mod cursor_theme;
 mod file_watch;
 mod gamepad;
 mod graphics;
+mod kept_ports;
 mod launch_profile;
 mod nightly_session;
 mod process_identity;
@@ -480,6 +481,7 @@ fn main() -> eframe::Result {
     svc.follow_system_dark(wake(&ctx_slot));
     if let Some(prefs) = svc.prefs.clone() {
         session.prefs = prefs;
+        kept_ports::tell(&mut session);
     }
     session.template_store = svc.template_store();
     // The project library, or on a first run with it the recent design files to start from. It is

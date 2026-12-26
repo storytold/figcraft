@@ -68,19 +68,23 @@ mod events;
 mod high_five;
 mod host;
 mod join;
+mod options;
+mod private;
 mod sync;
+mod transport;
 mod types;
 
 pub use high_five::{HIGH_FIVE_CLAP, HIGH_FIVE_FADE, HIGH_FIVE_WAIT, Hand, Hands, WAVE_NEAR, Wave};
-use host::unavailable;
 pub use host::{MAX_REPORT, hosting_json, with_key};
 pub(crate) use host::{clean_shared, share_answer};
 pub use join::{can_remove_people, specs};
 pub(crate) use join::{join_library_main, start_join};
+pub use options::{Bind, HostOptions, PublishOptions};
+pub use private::{Invitation, Kept, Knock, Opened, Outside, Private};
 pub use types::{
-    Bind, DEFAULT_SERVER, Event, HostOptions, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP,
-    NO_SESSION, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared,
-    SharedLink, Status, TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
+    DEFAULT_SERVER, Event, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP, NO_SESSION, NO_WEB,
+    NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, Published, Role, SessionId, SessionInfo, Share, Shared, SharedLink, Status,
+    TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
 };
 
 /// The view a follow last applied, and the canvas size it was fitted to: any other view means the
@@ -137,6 +141,10 @@ pub struct Live {
     pub published: Option<Published>,
     /// The session was started by sharing with a join code (`collab.share`): how, and its codes.
     pub share: Option<Share>,
+    /// A private session this app hosts: who waits to be let in, and its unused invites.
+    pub private: Option<Private>,
+    /// Joining a host on its own certificate: the code to read to them if they ask who you are.
+    pub code: Option<String>,
     /// What the server of the file you're in says about its hosting (operator, terms, expiry);
     /// a server that says it takes reports (`collab.report`).
     pub hosting: Option<HostInfo>,
@@ -232,7 +240,21 @@ impl Live {
         let info = self.info.as_ref();
         match &self.share {
             Some(sh) if sh.via == Via::Local => info.and_then(|i| i.way_in(sh.access)).unzip(),
+            // Each invite is one person's: the latest one nobody has used.
+            Some(sh) if sh.via == Via::Private => {
+                self.private.as_ref().and_then(|p| p.invites.last()).map(|i| (i.way.link.as_str(), i.way.url.as_str())).unzip()
+            }
             _ => (info.map(|i| i.link.as_str()), info.map(|i| i.url.as_str())),
+        }
+    }
+
+    /// What the way in that [`invite`](Self::invite) gives lets people do. Privately that is the
+    /// latest unused invite's own access, and `None` once every invite is used.
+    pub fn shared_access(&self) -> Option<Access> {
+        let share = self.share.as_ref()?;
+        match &self.private {
+            Some(p) if share.via == Via::Private => p.invites.last().map(|i| i.access),
+            _ => Some(share.access),
         }
     }
 
@@ -355,7 +377,7 @@ impl Live {
     /// yours on a server that only you get into now, `None` no session (or one still on its way).
     pub fn shared(&self) -> Option<bool> {
         let there = matches!(self.status, Status::Live | Status::Reconnecting { .. });
-        there.then(|| self.share.as_ref().is_none_or(|s| s.links.is_some()))
+        there.then(|| self.share.as_ref().is_none_or(|s| s.links.is_some() || s.via == Via::Private))
     }
 
     /// The name of the session's file, once known.
@@ -368,7 +390,7 @@ impl Live {
 /// the invite-link registration.
 #[derive(Default)]
 pub struct Lives {
-    link: Option<Box<dyn LiveLink>>,
+    link: transport::Transport,
     sessions: BTreeMap<SessionId, Live>,
     /// The last session id handed out.
     last: SessionId,
@@ -394,27 +416,34 @@ pub struct Lives {
     /// Team library fetches a server's notice asked for that waited for an earlier check to finish
     /// (sent from [`Session::live_poll`]).
     pub(crate) library_notices: Vec<(String, LibraryReq)>,
+    /// Ports a router kept of private sessions that ended before the person hosting was told
+    /// ([`private::Private::left`]): said at the next [`Session::live_poll`].
+    pub(crate) left: Vec<Kept>,
+    /// What to say about kept ports, gathered while a pass runs and said once at its end
+    /// ([`private::say_kept`]).
+    pub(crate) told: Vec<String>,
 }
 
 impl Lives {
     /// Install the networking (the app does this once at startup).
     pub fn install(&mut self, link: Box<dyn LiveLink>) {
-        self.link = Some(link);
+        self.link.install(link);
     }
 
-    /// The installed networking, if any.
+    /// The installed networking, if any, for callers that check what automation roots allow
+    /// themselves (`file_access::network_refused`).
     pub(crate) fn link(&mut self) -> Option<&mut (dyn LiveLink + 'static)> {
-        self.link.as_deref_mut()
+        self.link.unchecked()
     }
 
     /// A link is installed: sessions can be joined (and hosted, when [`can_host`](Self::can_host)).
     pub fn available(&self) -> bool {
-        self.link.is_some()
+        self.link.get().is_some()
     }
 
     /// Sessions can be hosted from here (a link is installed and it isn't the browser's).
     pub fn can_host(&self) -> bool {
-        self.link.as_ref().is_some_and(|l| l.can_host())
+        self.link.get().is_some_and(LiveLink::can_host)
     }
 
     /// Session `id`, while it runs or shows why it failed.
@@ -463,28 +492,9 @@ impl Lives {
     /// roots confine the work, only one on a server they allow may be reached.
     fn start<T>(&mut self, cmd: &str, target: Option<&str>, start: impl FnOnce(&mut dyn LiveLink, SessionId) -> Result<T>) -> Result<(SessionId, T)> {
         let id = self.last.saturating_add(1);
-        let link = self.reach(cmd, target)?;
-        let out = start(link, id)?;
+        let out = start(self.link.reach(cmd, target)?, id)?;
         self.last = id;
         Ok((id, out))
-    }
-
-    /// The link, for command `cmd` to reach `target` (the invite link of a join or of a session
-    /// joined again, the server address a file is published to). While automation roots confine
-    /// the work, only one on a server they allow may be reached.
-    fn reach(&mut self, cmd: &str, target: Option<&str>) -> Result<&mut dyn LiveLink> {
-        let link = self.link.as_deref_mut().ok_or_else(|| unavailable(cmd))?;
-        if let Some(roots) = crate::file_access::current() {
-            let allowed = target.is_some_and(|t| match cmd {
-                "collab.join" | "collab.reconnect" => link.automation_join_allowed(t, roots.allowed_servers()),
-                "collab.publish" | "collab.share" => link.automation_server_allowed(t, roots.allowed_servers()),
-                _ => false,
-            });
-            if !allowed {
-                return Err(EngineError::Disabled(cmd.to_string(), crate::file_access::NETWORK_REFUSED.into()));
-            }
-        }
-        Ok(link)
     }
 
     /// Session `live` started on the link: it takes its tab over from what was there (a session
@@ -503,12 +513,40 @@ impl Lives {
     /// End session `id` (stop hosting or leave) and forget it.
     pub(crate) fn end(&mut self, id: SessionId) -> Option<Live> {
         self.leave(id);
-        self.sessions.remove(&id)
+        let ended = self.sessions.remove(&id);
+        // A port the router kept is the router's to keep, session or not: it is still told.
+        let left = ended.as_ref().and_then(|l| l.private.as_ref()).map(|p| p.left.iter().cloned());
+        self.left.extend(left.into_iter().flatten());
+        ended
+    }
+
+    /// The app is quitting: end every session and wait, for a limited time, until nothing they
+    /// opened on a router is left behind. Gives back the ports a router kept all the same, which
+    /// nobody has been told of: the app keeps them ([`crate::Prefs::kept_ports`]) and the next
+    /// start says so ([`Session::live_kept_ports`]).
+    pub fn finish(&mut self) -> Vec<Kept> {
+        for id in self.sessions.keys().copied().collect::<Vec<_>>() {
+            self.end(id);
+        }
+        let mut kept = std::mem::take(&mut self.left);
+        if let Some(l) = self.link.unchecked() {
+            l.finish();
+            kept.extend(l.poll().into_iter().filter_map(|(_, e)| if let Event::OutsideKept { kept, .. } = e { Some(kept) } else { None }));
+        }
+        // A router that answered just as the wait ended is told of twice: by its forward, and as one
+        // that hadn't finished.
+        let mut seen = Vec::new();
+        kept.retain(|k| {
+            let new = !seen.contains(&(k.router.clone(), k.port));
+            seen.push((k.router.clone(), k.port));
+            new
+        });
+        kept
     }
 
     /// Tell the link session `id` is over.
     fn leave(&mut self, id: SessionId) {
-        if let Some(l) = self.link.as_mut() {
+        if let Some(l) = self.link.unchecked() {
             l.leave(id);
         }
     }
@@ -527,7 +565,7 @@ impl Lives {
                 })
                 .collect()
         };
-        if let Some(l) = self.link.as_mut() {
+        if let Some(l) = self.link.unchecked() {
             for m in msgs {
                 l.send(id, m);
             }
@@ -562,7 +600,7 @@ pub fn sanitize(mut p: Presence) -> Presence {
 /// host replaces.
 pub fn display_name(prefs: &crate::Prefs) -> String {
     let n = prefs.user_name.trim();
-    if n == crate::cmd::comment::DEFAULT_AUTHOR { String::new() } else { n.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect() }
+    if n == crate::cmd::comment::DEFAULT_AUTHOR { String::new() } else { figcraft_collab::clean_name(n, MAX_NAME) }
 }
 
 /// Initials for an avatar ("Ada Lovelace" → "AL"; "Claude (agent)" → "C": words that start with a

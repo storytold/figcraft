@@ -129,6 +129,11 @@ pub const PLUGIN_RATINGS: &str = "plugin-ratings";
 /// [`PluginReply::ReadyWithRatings`]: an older server, which keeps no ratings.
 pub const NO_PLUGIN_RATINGS: &str = "this server's plugin directory doesn't keep ratings";
 
+/// The word a client puts in its [`Hello::client_version`] when it shows the person joining their
+/// connection's code, which they read to the host of a private session (so the host knows whether
+/// to expect one).
+pub const SESSION_CODE: &str = "session-code";
+
 /// The word a client puts in its [`OpenPlugins::client_version`] (beside [`PLUGIN_RATINGS`]) when
 /// it reads how many times a plugin was installed ([`PluginEntry::installs`]): a server that counts
 /// them lists with [`PluginReply::ListWithInstalls`] and sends bundles with
@@ -139,7 +144,7 @@ pub const PLUGIN_INSTALLS: &str = "plugin-installs";
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES} {NODE_GUID} {REPEAT} {PLUGIN_INSTALLS}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES} {NODE_GUID} {REPEAT} {PLUGIN_INSTALLS} {SESSION_CODE}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -248,6 +253,11 @@ pub fn reads_link_expiry(client_version: &str) -> bool {
 /// A [`Hello::client_version`] that announces [`DELTA_SNAPSHOT`].
 pub fn reads_delta_snapshot(client_version: &str) -> bool {
     announces(client_version, DELTA_SNAPSHOT)
+}
+
+/// A [`Hello::client_version`] that announces [`SESSION_CODE`].
+pub fn shows_code(client_version: &str) -> bool {
+    announces(client_version, SESSION_CODE)
 }
 
 /// An [`OpenPlugins::client_version`] that announces [`PLUGIN_HOSTS`].
@@ -621,9 +631,8 @@ impl Signal {
             Signal::EMOTE => self.emote_of().map(|(kind, page, x, y)| Signal::emote(kind, page, x, y)),
             Signal::HIGH_FIVE => self.high_five_of().map(|(peer, clap)| if clap { Signal::high_five_clap(peer) } else { Signal::high_five(peer) }),
             Signal::NAME => {
-                let name: String = self.text.trim().chars().filter(|c| !c.is_control()).take(Signal::MAX_NAME).collect();
-                let name = name.trim_end();
-                (!name.is_empty()).then(|| Signal::name(name))
+                let name = crate::clean_name(&self.text, Signal::MAX_NAME);
+                (!name.is_empty()).then(|| Signal::name(&name))
             }
             _ => None,
         }
