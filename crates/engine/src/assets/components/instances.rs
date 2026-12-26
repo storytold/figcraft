@@ -302,7 +302,6 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
             if let (NodeKind::Instance { props: a, .. }, NodeKind::Instance { props: b, .. }) = (&from.kind, &mut to.kind) {
                 *b = a.clone();
             }
-            carry_prop_bindings(from, to);
         }
         _ => {}
     }

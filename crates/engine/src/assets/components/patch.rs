@@ -183,11 +183,6 @@ fn record_overrides(doc: &mut Document, before: &Document, changed: &[NodeId], r
 fn override_groups(doc: &Document, before: &Document, id: NodeId, n: &Node, b: &Node, inst: NodeId, top_root: bool) -> OverrideGroups {
     let raw = diff_groups(b, n);
     let mut groups = raw.clone();
-    // An instance's own place, resizing, lock, export settings, interactions and variable modes
-    // are its own, not overrides.
-    if top_root {
-        groups.retain(|g| !matches!(*g, "component" | "props" | "position" | "resizing" | "locked" | "exports" | "interactions" | "modes"));
-    }
     if groups.iter().any(|g| matches!(*g, "size" | "position")) {
         groups.retain(|g| !matches!(*g, "size" | "position") || !geometry_derived(doc, before, id, g));
     }
@@ -205,23 +200,33 @@ fn override_groups(doc: &Document, before: &Document, id: NodeId, n: &Node, b: &
         // override either.
         let from_variables = variable_groups(n, src);
         groups.retain(|g| differs.contains(g) && !from_variables.contains(g));
-        // Binding another variable (or none) where the main binds one is an override.
+        // Binding other variables than the main is an override; binding the main's again clears it.
+        let mut rebinding: Vec<&'static str> = Vec::new();
         for (k, _) in b.bound.iter().chain(n.bound.iter()) {
-            let Some(g) = binding_group(k) else { continue };
-            let rebound = b.bound.get(k) != n.bound.get(k) && bound_differently(n, src, g);
-            if rebound && !groups.contains(&g) {
+            if let Some(g) = binding_group(k).filter(|g| b.bound.get(k) != n.bound.get(k) && !rebinding.contains(g)) {
+                rebinding.push(g);
+            }
+        }
+        for &g in &rebinding {
+            if bound_differently(n, src, g) && !groups.contains(&g) {
                 groups.push(g);
             }
         }
         let rebound = rebound_groups(n, src);
         cleared = raw
             .iter()
+            .chain(rebinding.iter().filter(|g| !raw.contains(g)))
             .filter(|g| !matches!(**g, "size" | "position") && !differs.contains(g) && !rebound.contains(g) && n.overrides.contains(**g))
             .copied()
             .collect();
         if top_root {
             cleared.retain(|g| !matches!(*g, "component" | "props"));
         }
+    }
+    // An instance's own place, resizing, lock, export settings, interactions, variable modes and
+    // property values (and the variables bound to any of them) are its own, not overrides.
+    if top_root {
+        groups.retain(|g| !matches!(*g, "component" | "props" | "position" | "resizing" | "locked" | "exports" | "interactions" | "modes"));
     }
     (raw, groups, cleared)
 }
