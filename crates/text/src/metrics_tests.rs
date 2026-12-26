@@ -278,10 +278,10 @@ fn system_text_stands_on_its_fonts_whole_descent() {
             }
         }
     }
-    // A height in pixels still centres the font.
+    // In a line of a height given in pixels the font is centred, by its whole ascent and descent.
     let mut t = text("Pixels", &f, 12.0);
-    t.style.line_height = LineHeight::Pixels(40.0);
-    let centred = layout(&t, None, None).lines[0].baseline;
-    t.system_text = true;
-    assert!((layout(&t, None, None).lines[0].baseline - centred).abs() < 1e-9);
+    (t.style.line_height, t.system_text) = (LineHeight::Pixels(40.0), true);
+    let [up, down] = [f.ascent, f.descent].map(|v| (v * 12.0 / f.upem).round());
+    let baseline = layout(&t, None, None).lines[0].baseline;
+    assert!((baseline - (40.0 - up - down) / 2.0 - up).abs() < 1e-9, "{baseline}");
 }
