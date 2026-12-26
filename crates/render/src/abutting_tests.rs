@@ -2,7 +2,7 @@
 //! shared edge falls inside a device pixel (#544). Edges, and parts of edges, that touch nothing
 //! keep their exact coverage.
 
-use figcraft_color::{Color, Paint};
+use figcraft_color::{Color, Paint, PaintKind};
 use figcraft_doc::{Document, NodeKind};
 
 use super::*;
@@ -51,6 +51,68 @@ fn touching_squares_leave_no_gap_where_they_meet() {
             assert!(row[edge] > 0 && row[edge] < 255, "scale {scale}, preview {lod}: outer edge pixel {edge} holds {}", row[edge]);
         }
     }
+}
+
+/// The system fills each box where it lies: two halves of a pixel, one over the other, leave a
+/// quarter of what is under them. The canvas still closes the gap.
+#[test]
+fn an_export_of_a_page_drawn_as_the_system_draws_keeps_touching_boxes_where_they_lie() {
+    let mut d = Document::new("abutting");
+    let page = d.first_page().unwrap();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    for x in [2.0, 6.5] {
+        let n = d.create(page, NodeKind::Rectangle, "Box", x, 2.0, 4.5, 8.0).unwrap();
+        d.get_mut(n).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    }
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: 12, height: 12 };
+    let seam = |lod| {
+        let opts = Options { background: Some(Color::WHITE), lod, ..Default::default() };
+        render_view_single(&d, page, &view, &opts).unwrap().pixel(6, 6).unwrap().red()
+    };
+    assert!((60..=68).contains(&seam(false)), "{}", seam(false));
+    assert_eq!(seam(true), 0);
+
+    // In a pattern of the two as well, and each layer as its own page is drawn.
+    let source = d.create(page, NodeKind::Frame, "Tile", 100.0, 0.0, 12.0, 12.0).unwrap();
+    d.get_mut(source).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    for x in [2.0, 6.5] {
+        let n = d.create(source, NodeKind::Rectangle, "Box", x, 2.0, 4.5, 8.0).unwrap();
+        d.get_mut(n).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    }
+    let other = d.add_page("Other");
+    let copy = d.duplicate_all_into(&[source], other).unwrap()[0];
+    d.get_mut(copy).unwrap().transform = figcraft_geom::Affine::translate((112.0, 0.0));
+    let mut pix = new_pixmap(24, 12).unwrap();
+    render_nodes_into(&d, &[source, copy], &View { origin: (100.0, 0.0), scale: 1.0, width: 24, height: 12 }, &mut pix);
+    assert_eq!([6, 18].map(|x| (60..=68).contains(&pix.pixel(x, 6).unwrap().red())), [true, false], "each page's layer in one export");
+    let filled = d.create(other, NodeKind::Rectangle, "Filled", 0.0, 0.0, 12.0, 12.0).unwrap();
+    let pattern = figcraft_color::PatternPaint {
+        source: source.0,
+        tile: figcraft_color::PatternTile::Grid,
+        scale: 1.0,
+        spacing: (0.0, 0.0),
+        align: figcraft_color::PatternAlign::default(),
+    };
+    d.get_mut(filled).unwrap().fills = vec![Paint { kind: PaintKind::Pattern(pattern), ..Paint::solid(Color::BLACK) }];
+    let tile = |lod| {
+        let opts = Options { background: Some(Color::WHITE), lod, ..Default::default() };
+        render_view_single(&d, other, &view, &opts).unwrap().pixel(6, 6).unwrap().red()
+    };
+    assert!((60..=68).contains(&tile(false)), "a pattern: {}", tile(false));
+    assert_eq!(tile(true), 0, "a pattern in a preview");
+    // A pattern of a layer filled with that pattern.
+    let outer = d.create(page, NodeKind::Rectangle, "Outer", 200.0, 0.0, 12.0, 12.0).unwrap();
+    d.get_mut(outer).unwrap().fills = d.node(filled).unwrap().fills.clone();
+    let PaintKind::Pattern(pattern) = &mut d.get_mut(filled).unwrap().fills[0].kind else { panic!("not a pattern") };
+    pattern.source = outer.0;
+    let tile = |lod| {
+        let opts = Options { background: Some(Color::WHITE), lod, ..Default::default() };
+        render_view_single(&d, other, &view, &opts).unwrap().pixel(6, 6).unwrap().red()
+    };
+    assert!((60..=68).contains(&tile(false)), "a pattern in a pattern: {}", tile(false));
+    assert_eq!(tile(true), 0, "a pattern in a pattern in a preview");
 }
 
 #[test]

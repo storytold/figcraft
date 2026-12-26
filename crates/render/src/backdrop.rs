@@ -34,6 +34,9 @@ pub struct EffectFrame<'a> {
     pub xf: Affine,
     /// Device pixels per document unit.
     pub scale: f64,
+    /// Leave the effects at full strength all over the layer, for a caller that cuts them by the
+    /// shape together with what is drawn over them.
+    pub uncut: bool,
 }
 
 /// One isolated surface of a render, and how it will be composited onto the surface below.
@@ -45,6 +48,9 @@ pub struct Under<'a> {
     pub at: (i32, i32),
     pub opacity: f32,
     pub blend: figcraft_color::BlendMode,
+    /// It goes on as the system's own graphics blend it
+    /// ([`figcraft_doc::Document::system_drawing`]).
+    pub system_drawing: bool,
     /// What this surface is clipped by when composited, in its own pixels.
     pub clip: Option<&'a Mask>,
     /// The surface started as a copy of `pix` there and goes back in its place through `clip`
@@ -57,7 +63,7 @@ pub struct Under<'a> {
 impl<'a> Under<'a> {
     /// A surface drawn at `at` onto `pix` (itself over `below`), as is.
     pub fn new(pix: &'a Pixmap, at: (i32, i32), below: Option<&'a Under<'a>>) -> Self {
-        Under { pix, at, opacity: 1.0, blend: figcraft_color::BlendMode::Normal, clip: None, replaces: false, below }
+        Under { pix, at, opacity: 1.0, blend: figcraft_color::BlendMode::Normal, system_drawing: false, clip: None, replaces: false, below }
     }
 }
 
@@ -106,7 +112,7 @@ fn onto(mut part: Pixmap, under: Option<&Under>, x: i32, y: i32) -> Option<Pixma
     if let Some(m) = u.clip {
         clip_at(&mut part, m, x, y);
     }
-    crate::paint::composite(&mut out, (0, 0), &part, u.opacity, u.blend);
+    crate::paint::composite_on(u.system_drawing, &mut out, (0, 0), &part, u.opacity, u.blend);
     Some(out)
 }
 
@@ -158,7 +164,7 @@ pub fn pad(n: &Node, scale: f64) -> u32 {
 /// from `back`: its backdrop around the layer, `pad` pixels more each way. `shape` maps through
 /// `xf` (local → layer pixels) at `scale` device pixels per unit. `None` when nothing shows.
 pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, scale } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut } = frame;
     let pad_i = i32::try_from(pad).ok()?;
     let mut out: Option<Pixmap> = None;
     let mut cov: Option<Pixmap> = None;
@@ -170,10 +176,12 @@ pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
                 let mut l = Pixmap::new(w, h)?;
                 let copy = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
                 l.draw_pixmap(-pad_i, -pad_i, b.as_ref(), &copy, Transform::identity(), None);
-                if cov.is_none() {
-                    cov = spread_alpha(std::slice::from_ref(shape), 0.0, xf, w, h);
+                if !uncut {
+                    if cov.is_none() {
+                        cov = spread_alpha(std::slice::from_ref(shape), 0.0, xf, w, h);
+                    }
+                    fx::mask_by(&mut l, cov.as_ref()?, false);
                 }
-                fx::mask_by(&mut l, cov.as_ref()?, false);
                 l
             }
             EffectKind::Glass(g) => glass::glass(g, frame, glass::RoundedRect::of(n))?,
@@ -271,6 +279,7 @@ pub fn effects_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View
             size: (view.width, view.height),
             xf: view.transform() * doc.world_transform(id),
             scale: view.scale,
+            uncut: false,
         },
     )
 }
