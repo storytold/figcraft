@@ -69,3 +69,34 @@ fn nothing_that_is_math_is_refused_and_changes_nothing() {
     assert_eq!(chars(&s, words), "Sign in");
     assert_eq!(chars(&s, div), "1 / 0");
 }
+
+#[test]
+fn a_latex_equation_becomes_editable_linear_math_and_undo_restores_the_source() {
+    let mut s = Session::new();
+    let source = r"\frac{-b\pm\sqrt{b^2-4ac}}{2a}";
+    let eq = text(&mut s, source, None);
+    let response = ex(&mut s, "text.convertEquation", json!({"id": eq}));
+    let rendered = chars(&s, eq);
+    assert_eq!(response["text"], rendered);
+    assert!(rendered.contains('±') && rendered.contains('√') && rendered.contains('/') && rendered.contains("2a"), "{rendered}");
+    assert!(!rendered.contains('\\'));
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(chars(&s, eq), source);
+}
+
+#[test]
+fn converting_selected_math_keeps_surrounding_text_and_refuses_unsupported_commands() {
+    let mut s = Session::new();
+    let id = text(&mut s, r"π: $\alpha$ or \unknownmath{x}", None);
+    crate::textedit::begin(&mut s, id, Some(3), false).unwrap();
+    crate::textedit::set_caret(&mut s, 11, true).unwrap();
+    ex(&mut s, "text.convertEquation", json!({}));
+    let converted = chars(&s, id);
+    assert_eq!(converted, r"π: α or \unknownmath{x}");
+    crate::textedit::set_caret(&mut s, 8, false).unwrap();
+    crate::textedit::set_caret(&mut s, converted.chars().count(), true).unwrap();
+    let selection = crate::textedit::selected_range(&s);
+    assert!(s.execute("text.convertEquation", &json!({})).is_err());
+    assert_eq!(crate::textedit::selected_range(&s), selection);
+    assert_eq!(chars(&s, id), converted);
+}

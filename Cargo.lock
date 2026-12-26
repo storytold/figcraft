@@ -1791,6 +1791,16 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=d4d1ef7687474a45a8201b3b75aaedfb707306f5#d4d1ef7687474a45a8201b3b75aaedfb707306f5"
 
 [[package]]
+name = "craft-math"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=d4d1ef7687474a45a8201b3b75aaedfb707306f5#d4d1ef7687474a45a8201b3b75aaedfb707306f5"
+dependencies = [
+ "craft-xml",
+ "roxmltree 0.21.2",
+ "serde",
+]
+
+[[package]]
 name = "craft-mcp"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=d4d1ef7687474a45a8201b3b75aaedfb707306f5#d4d1ef7687474a45a8201b3b75aaedfb707306f5"
@@ -3318,6 +3328,7 @@ dependencies = [
  "craft-font-catalog",
  "craft-font-store",
  "craft-heif",
+ "craft-math",
  "craft-pdf",
  "craft-raw",
  "deunicode",
