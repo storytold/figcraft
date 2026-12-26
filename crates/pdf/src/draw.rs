@@ -59,7 +59,19 @@ pub(crate) struct Exporter<'a> {
     pub(crate) scopes: Vec<Scope>,
     pub(crate) fonts: HashMap<u32, Option<krilla::text::Font>>,
     images: HashMap<String, Option<(Image, u32, u32)>>,
+    /// Pixels of backdrop renders so far (each redraws what lies under its layer), and layers
+    /// pattern fills have walked: what keeps one export's repeated work within a budget.
+    pub(crate) backdrop_px: std::cell::Cell<u64>,
+    pub(crate) pattern_layers: u64,
 }
+
+/// Most pixels the backdrop renders of one export may total (a few hundred full-size glass or
+/// blur layers; every one redraws the page content beneath it). Past it, a layer's backdrop
+/// effect is left out of the PDF.
+pub(crate) const MAX_BACKDROP_PIXELS: u64 = 1 << 32;
+/// Most layers (counting every tile and repeat) pattern fills may draw in one export; a pattern
+/// past it is drawn as an image of the paint instead.
+const MAX_PATTERN_LAYERS: u64 = 4_000_000;
 
 pub(crate) fn to_xf(a: Affine) -> Transform {
     let c = a.as_coeffs();
@@ -299,6 +311,8 @@ impl<'a> Exporter<'a> {
             scopes: Vec::new(),
             fonts: HashMap::new(),
             images: HashMap::new(),
+            backdrop_px: std::cell::Cell::new(0),
+            pattern_layers: 0,
         }
     }
 
@@ -678,6 +692,13 @@ impl<'a> Exporter<'a> {
             return false;
         }
         let Some(cell) = pt.cell(src.width, src.height, w, h) else { return true };
+        // Every tile draws the source again, and a source's own patterns draw theirs inside: the
+        // total over the export is bounded, and the paint falls back to an image past it.
+        let work = (doc.subtree(src.id).len() as u64).saturating_mul(cell.tiles.len() as u64);
+        self.pattern_layers = self.pattern_layers.saturating_add(work);
+        if self.pattern_layers > MAX_PATTERN_LAYERS {
+            return false;
+        }
         let unrotated = src.transform.inverse();
         let stream = {
             let mut sb = s.stream_builder();
