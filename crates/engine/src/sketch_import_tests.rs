@@ -912,8 +912,17 @@ fn sketch_text_keeps_the_platform_tracking() {
 /// needs that much more room. Edited, the text wraps as any other.
 #[test]
 fn sketch_text_wraps_with_its_last_letter_spacing() {
+    // A font this computer has: a stand-in for a missing one keeps saved lines however wide they are.
+    let fonts = [
+        ("Inter", "Inter-Regular"),
+        ("Helvetica", "Helvetica"),
+        ("Arial", "ArialMT"),
+        ("Liberation Sans", "LiberationSans"),
+        ("DejaVu Sans", "DejaVuSans"),
+    ];
+    let Some((_, name)) = fonts.into_iter().find(|(family, _)| figcraft_text::find_face(family, "Regular").is_some()) else { return };
     let open = |kerning: f64, width: f64| {
-        let font = json!({"MSAttributedStringFontAttribute": {"attributes": {"name": "Helvetica", "size": 20}}, "kerning": kerning});
+        let font = json!({"MSAttributedStringFontAttribute": {"attributes": {"name": name, "size": 20}}, "kerning": kerning});
         let run = json!({"location": 0, "length": 7, "attributes": font});
         let sizes = json!({"attributedString": {"string": "one two", "attributes": [run]}, "horizontalSizing": 0, "verticalSizing": 1});
         let t = shape("text", "Label", [0.0, 0.0, width, 24.0], sizes);
