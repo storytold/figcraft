@@ -1624,11 +1624,9 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         // The system puts a font's descent at the bottom of a line whose height goes by the font,
         // whatever that leaves above the text.
         let of_font = |st: usize| matches!(styles.get(st).unwrap_or(&default_style).line_height, LineHeight::Percent(_));
-        let baseline = if text.system_text && shared_px.is_none() && items.get(*s).is_none_or(|it| of_font(it.style)) {
-            y + lh - desc
-        } else {
-            y + lh / 2.0 + lean
-        };
+        // An empty last line has the style at the break before it, as its other metrics do.
+        let line_style = items.get(*s).or_else(|| items.get(s.saturating_sub(1))).map_or(0, |it| it.style);
+        let baseline = if text.system_text && shared_px.is_none() && of_font(line_style) { y + lh - desc } else { y + lh / 2.0 + lean };
         // Trailing spaces don't count for width/alignment.
         let mut vis_end = *e;
         while vis_end > *s && items.get(vis_end - 1).is_some_and(|it| it.is_space() || is_line_break(it.ch)) {
@@ -1775,7 +1773,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         condense_glyphs(out.glyphs.get_mut(text_start..).unwrap_or(&mut []), letters_x, condense);
         // The system's lines end past the last letter's own spacing.
         let last = items.get(*s..vis_end).and_then(<[Item]>::last).filter(|_| text.system_text);
-        let trailing = last.and_then(|it| styles.get(it.style)).map_or(0.0, |s| s.letter_spacing.resolve(s.font_size));
+        let trailing = last.map_or(0.0, |it| it.spacing);
         let char_start = items.get(*s).map(|it| it.char_start).unwrap_or_else(|| chars.len());
         let char_end = items.get(e.saturating_sub(1)).map(|it| it.char_end).unwrap_or(char_start).max(char_start);
         out.lines.push(Line {

@@ -245,6 +245,28 @@ fn system_text_counts_the_spacing_after_the_last_letter() {
     let (line, moved, wider) = end(&t);
     assert!((line - 200.0).abs() < 1e-9, "{line}");
     assert!((letter - moved - 6.0).abs() < 0.1 && (wider - width - 6.0).abs() < 0.1, "{letter} → {moved}, {width} → {wider}");
+    // A letter and its accent are one, with the spacing of both after it.
+    t.characters = "Wide\u{301}".into();
+    let spaced = layout(&t, Some(200.0), None);
+    let all: f64 = spaced.glyphs.iter().map(|g| g.advance).sum();
+    assert!((spaced.lines[0].width - all).abs() < 1e-3, "{} for letters {all} wide", spaced.lines[0].width);
+}
+
+/// Typing on an empty last line leaves its baseline where it was, however its height is set.
+#[test]
+fn a_system_texts_empty_line_stands_where_its_letters_will() {
+    let Some(f) = face() else { return };
+    for line_height in [LineHeight::Auto, LineHeight::Percent(150.0), LineHeight::Pixels(40.0)] {
+        for size in [9.0, 12.0, 17.0, 40.3] {
+            let baseline = |s: &str| {
+                let mut t = text(s, &f, size);
+                (t.style.line_height, t.system_text) = (line_height, true);
+                layout(&t, None, None).lines[1].baseline
+            };
+            let (empty, typed) = (baseline("A\n"), baseline("A\nA"));
+            assert!((empty - typed).abs() < 1e-9, "{line_height:?} at {size} px: {empty}, then {typed}");
+        }
+    }
 }
 
 /// Auto-width text is a whole number of pixels wide; the system centres its lines in that box.
