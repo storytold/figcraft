@@ -207,8 +207,8 @@ fn the_system_cuts_a_border_by_the_shape_it_runs_along() {
 }
 
 /// What a border shows is the same as on other pages but along the outline: a line of a network that
-/// is no part of its outline, corners by the border's own join, holes, and all of it where the
-/// budget for layers has no room for the cut.
+/// is no part of its outline, a side the outline lacks, corners by the border's own join or a point's,
+/// holes, and all of it where the budget for layers has no room for the cut.
 #[test]
 fn a_border_the_system_draws_keeps_all_of_itself() {
     use figcraft_doc::{Region, StrokeAlign, StrokeJoin, VectorNetwork, WindingRule};
@@ -245,11 +245,18 @@ fn a_border_the_system_draws_keeps_all_of_itself() {
     let mut holed = VectorNetwork::from_path(&holed);
     holed.regions = vec![Region { loops: vec![(0..4).collect(), (4..8).collect()], winding: WindingRule::EvenOdd, ..Default::default() }];
     let plain = VectorNetwork::from_path(&square(0.0, 40.0));
+    let mut open = plain.clone();
+    open.segments.pop();
+    open.regions[0].loops[0].pop();
+    let mut one_round = plain.clone();
+    one_round.vertices[0].join = Some(StrokeJoin::Round);
     for fill in [true, false] {
         for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
             alike(&with_line, fill, StrokeJoin::Miter, align, "a line beside the outline");
             alike(&holed, fill, StrokeJoin::Miter, align, "a hole");
             alike(&plain, fill, StrokeJoin::Round, align, "a round join");
+            alike(&open, fill, StrokeJoin::Miter, align, "a side taken away");
+            alike(&one_round, fill, StrokeJoin::Miter, align, "a round join at one point");
         }
         // Room for one layer of the shape's size, not for the border's in it.
         let room = 40 * 40 * 4 * 4;

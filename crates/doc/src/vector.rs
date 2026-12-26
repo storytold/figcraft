@@ -256,7 +256,7 @@ impl VectorNetwork {
     }
 
     /// Whether the network is one region's outline and nothing else: each segment once in its loops,
-    /// with a side that is filled and one that isn't.
+    /// which end where they start, with a side that is filled and one that isn't.
     pub fn is_one_outline(&self) -> bool {
         let [region] = self.regions.as_slice() else { return false };
         let mut used = vec![0u8; self.segments.len()];
@@ -265,7 +265,9 @@ impl VectorNetwork {
                 *u = u.saturating_add(1);
             }
         }
-        used.iter().all(|u| *u == 1) && (region.loops.len() == 1 || region.winding == WindingRule::EvenOdd)
+        used.iter().all(|u| *u == 1)
+            && (region.loops.len() == 1 || region.winding == WindingRule::EvenOdd)
+            && region.loops.iter().all(|lp| self.loop_end(lp).is_some_and(|end| Some(end) == self.loop_start(lp)))
     }
 
     /// A network from a bezier path: each subpath becomes a chain (closed subpaths a loop + region).
@@ -580,6 +582,15 @@ impl VectorNetwork {
         }
     }
 
+    /// The point loop `lp` ends at, walked from its [start](Self::loop_start): the same one where it
+    /// closes. `None` where its segments don't follow each other.
+    fn loop_end(&self, lp: &[usize]) -> Option<usize> {
+        lp.iter().try_fold(self.loop_start(lp)?, |at, &x| {
+            let s = self.segments.get(x)?;
+            if s.a == at { Some(s.b) } else { (s.b == at).then_some(s.a) }
+        })
+    }
+
     /// The lookups [`Self::closing_segment`] needs, built once for a pass over every loop.
     pub fn loop_index(&self) -> LoopIndex {
         let mut in_loop = vec![false; self.segments.len()];
@@ -604,17 +615,7 @@ impl VectorNetwork {
     /// shared by every loop of one pass.
     pub fn closing_segment(&self, lp: &[usize], index: &LoopIndex) -> Option<usize> {
         let start_v = self.loop_start(lp)?;
-        let mut cur = start_v;
-        for &x in lp {
-            let s = self.segments.get(x)?;
-            cur = if s.a == cur {
-                s.b
-            } else if s.b == cur {
-                s.a
-            } else {
-                return None;
-            };
-        }
+        let cur = self.loop_end(lp)?;
         if cur == start_v {
             return None;
         }

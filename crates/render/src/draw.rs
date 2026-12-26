@@ -1668,9 +1668,10 @@ fn system_border(ctx: &Ctx, n: &Node, closed: bool) -> Option<Border> {
     if !ctx.system_edges || !closed || !n.has_visible_stroke() || !plain_stroke(n) || props.sides.is_some() {
         return None;
     }
-    // Only an outline has two sides: a network's other lines are stroked over their middle.
+    // Only an outline has two sides: a network's other lines are stroked over their middle. Points
+    // with joins of their own are drawn by the stroke.
     if let NodeKind::Vector { network } = &n.kind
-        && !network.is_one_outline()
+        && (!network.is_one_outline() || network.has_point_styles(props.join))
     {
         return None;
     }
