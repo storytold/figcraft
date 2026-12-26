@@ -384,21 +384,21 @@ pub(super) fn apply(
                     .filter_map(|(k, v)| Some((k.get(id.len()..)?, v)))
                     .collect();
                 let handed = nested.get(id.as_str()).map(Vec::as_slice).unwrap_or_default();
-                let inner: Vec<(&str, &Value)> = own.into_iter().chain(handed.iter().copied()).collect();
+                let given = own.len() + handed.len();
                 // Each costs its copy's size: deep chains of large overrides use up the budget.
-                let mut take = 0;
-                for (_, v) in &inner {
-                    let cost = OVERRIDE_COST + weight(v, 0);
-                    if cost > *budget {
-                        break;
-                    }
-                    *budget -= cost;
-                    take += 1;
-                }
-                all &= take == inner.len();
-                if take > 0 {
+                let fits: Vec<(&str, &Value)> = own
+                    .into_iter()
+                    .chain(handed.iter().copied())
+                    .take_while(|(_, v)| {
+                        let left = budget.checked_sub(OVERRIDE_COST + weight(v, 0));
+                        *budget = left.unwrap_or(*budget);
+                        left.is_some()
+                    })
+                    .collect();
+                all &= fits.len() == given;
+                if !fits.is_empty() {
                     let mut own = l.get("overrideValues").and_then(Value::as_array).cloned().unwrap_or_default();
-                    own.extend(inner.iter().take(take).map(|(rest, v)| json!({"_class": "overrideValue", "overrideName": rest, "value": v})));
+                    own.extend(fits.iter().map(|(rest, v)| json!({"_class": "overrideValue", "overrideName": rest, "value": v})));
                     all &= own.len() <= MAX_OVERRIDES;
                     l["overrideValues"] = Value::Array(own);
                 }
