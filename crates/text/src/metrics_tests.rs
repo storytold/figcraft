@@ -268,6 +268,28 @@ fn system_text_wraps_at_the_width_it_measures() {
     }
 }
 
+/// A justified line fills its box with the spacing after its last letter in it, as the system's do.
+#[test]
+fn system_text_is_justified_with_the_spacing_after_its_last_letter() {
+    let Some(f) = face() else { return };
+    let mut t = text("Aa Bb Cc", &f, 20.0);
+    t.auto_resize = TextAutoResize::Height;
+    t.align_h = figcraft_doc::TextAlignH::Justified;
+    t.style.letter_spacing = LetterSpacing::Pixels(3.0);
+    for system in [false, true] {
+        t.system_text = system;
+        let two_words = layout(&TextData { characters: "Aa Bb".into(), ..t.clone() }, None, None).width;
+        let l = layout(&t, Some(two_words + 5.0), None);
+        let line = &l.lines[0];
+        assert_eq!((l.lines.len(), line.char_end), (2, 6), "wraps after two words");
+        let last = l.glyphs.iter().rfind(|g| g.char_start == 4).unwrap();
+        // Both fill the box: one with its last letter, the other with that letter's spacing too.
+        let past = last.x + last.advance - two_words - 5.0;
+        let want = if system { 0.0 } else { 3.0 };
+        assert!((past - want).abs() < 1e-9, "system {system}: the last letter and its spacing end {past} past the box");
+    }
+}
+
 /// Typing on an empty last line leaves its baseline where it was, however its height is set.
 #[test]
 fn a_system_texts_empty_line_stands_where_its_letters_will() {
