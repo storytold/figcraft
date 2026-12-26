@@ -29,6 +29,7 @@ mod dot_dash_tests;
 pub mod dynamic;
 #[cfg(test)]
 mod dynamic_tests;
+mod grown;
 mod loose;
 #[cfg(test)]
 mod loose_tests;
@@ -671,7 +672,7 @@ pub fn rect_side_strokes(w: f64, h: f64, sides: [f64; 4], align: StrokeAlign) ->
 /// edge is the rounded rectangle (center and outside grow its box by half or all of each side's
 /// weight, and each non-zero radius with it); the inner edge is inset by each side's weight, with
 /// elliptical corners `max(0, R − weight)` across and down (square where either is 0). Corners
-/// that stay circular are smoothed like the shape's. An even-odd ring whose inner edge runs against
+/// that stay circular are smoothed like the shape's, and so is the whole outer edge. An even-odd ring whose inner edge runs against
 /// the outer one, so it is a ring under non-zero too.
 pub fn rounded_side_strokes(w: f64, h: f64, radii: [f64; 4], smoothing: f64, sides: [f64; 4], align: StrokeAlign) -> BezPath {
     side_strokes_along(figcraft_geom::rounded_rect, w, h, radii, smoothing, sides, align)
@@ -705,7 +706,12 @@ pub fn side_strokes_along(
         rounded(w, h, radii, smoothing)
     } else {
         let grown = corners.map(|(rr, x, y)| if rr > 0.0 { (rr + x * f, rr + y * f) } else { (0.0, 0.0) });
-        corner_rect(figcraft_geom::Rect::new(-l * f, -t * f, w + r * f, h + b * f), grown, rounded, smoothing)
+        if smoothing > 0.0 && grown.iter().any(|(rx, ry)| rx != ry) {
+            // As smooth as the box's own, or paint would show along sides that have no border.
+            grown::grown_by_side(&rounded(w, h, radii, smoothing), (w, h), radii, [t, r, b, l].map(|v| v * f))
+        } else {
+            corner_rect(figcraft_geom::Rect::new(-l * f, -t * f, w + r * f, h + b * f), grown, rounded, smoothing)
+        }
     };
     let k = 1.0 - f;
     let inner = figcraft_geom::Rect::new(l * k, t * k, w - r * k, h - b * k);
