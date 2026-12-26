@@ -27,6 +27,32 @@ pub(super) struct Absolute {
     pub who: String,
 }
 
+/// What percentages of a padding are parts of.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Whole {
+    /// The room inside the holder's padding.
+    Content,
+    /// The item's cell in a grid.
+    Cell,
+    /// The holder without its borders, for an absolute part.
+    PaddingBox,
+}
+
+/// The percentages in a layer's padding: its container may get another width than was expected.
+pub(super) struct Padding {
+    pub holder: NodeId,
+    pub whole: Whole,
+    pub percent: [f64; 4],
+    /// The width the layer's padding was made for, once there is one.
+    pub used: Option<f64>,
+    /// Which sizes the style gives without the padding (`box-sizing: content-box`).
+    pub sized: [bool; 2],
+    pub content_box: bool,
+    /// How much the padding grew since the layer was built, across and down.
+    pub grown: [f64; 2],
+    pub who: String,
+}
+
 /// The layers of a page, with what is still open about them.
 pub(super) struct Made {
     pub root: NodeId,
@@ -44,6 +70,10 @@ pub(super) struct Made {
     /// Layers whose minimum height is their row's ([`super::settle`]).
     pub leveled: BTreeSet<NodeId>,
     pub absolute: Vec<Absolute>,
+    /// Layers with percentages in their padding.
+    pub padding: BTreeMap<NodeId, Padding>,
+    /// Borders, and the padding that is no percentage, on the left and right of each container.
+    pub insides: BTreeMap<NodeId, f64>,
     /// Backgrounds, painted once the box has its size: (layer, images, size, element).
     pub backgrounds: Vec<(NodeId, String, Option<String>, String)>,
     pub radii: Vec<(NodeId, [Len; 4])>,
@@ -70,6 +100,8 @@ struct Room {
     size: [Option<f64>; 2],
     /// The widest content may get.
     avail: Option<f64>,
+    /// The layer of the block the element is in.
+    holder: NodeId,
     /// The containing block of absolute parts.
     block: NodeId,
     block_size: [Option<f64>; 2],
@@ -84,6 +116,8 @@ struct Item {
     align: Option<CellAlign>,
     order: i64,
 }
+
+pub(super) const PADDING_IGNORED: &str = "a percentage `padding` is ignored where the parent has no set width";
 
 struct Builder<'a> {
     doc: &'a mut Document,
@@ -477,9 +511,6 @@ impl Builder<'_> {
             return Ok(None);
         }
         self.unsupported(el, &s);
-        if SIDES.iter().any(|side| matches!(s.len(&format!("padding-{side}")), Some(Len::Pct(p)) if p != 0.0)) {
-            self.note("a percentage `padding` is ignored where the parent has no set width", el);
-        }
         let around = self.around(&s);
         let size = self.outer_size(el, &s, room, around);
         let node = match self.tag(el) {
@@ -495,6 +526,7 @@ impl Builder<'_> {
             },
         };
         self.known(el, node);
+        self.percent_padding(el, &s, node, room, size);
         self.limits(el, &s, node, room, around)?;
         self.look(el, &s, node)?;
         self.sizing(el, &s, node, room, size)?;
@@ -510,6 +542,34 @@ impl Builder<'_> {
         }
         let auto = SIDES.map(|side| s.is(&format!("margin-{side}"), "auto"));
         Ok(Some(Item { node, margin, auto, align: None, order: s.num("order").unwrap_or(0.0) as i64 }))
+    }
+
+    /// Keep the percentages of `el`'s padding for when the widths are final ([`super::settle`]).
+    fn percent_padding(&mut self, el: usize, s: &Style, node: NodeId, room: Room, size: [Option<f64>; 2]) {
+        let Some(own) = self.styles.get(el) else { return };
+        let percent = SIDES.map(|side| match own.len(&format!("padding-{side}")) {
+            Some(Len::Pct(p)) => p.max(0.0),
+            _ => 0.0,
+        });
+        if percent == [0.0; 4] {
+            return;
+        }
+        let used = self.within.get(&el).copied();
+        if self.doc.node(node).is_none_or(|n| n.layout.is_none()) {
+            if used.is_none() {
+                self.note(PADDING_IGNORED, el);
+            }
+            return;
+        }
+        let (holder, whole) = match room.flow {
+            _ if is_absolute(s) => (room.block, Whole::PaddingBox),
+            Flow::Grid => (room.holder, Whole::Cell),
+            _ => (room.holder, Whole::Content),
+        };
+        let content_box = !s.is("box-sizing", "border-box");
+        let sized = size.map(|v| v.is_some());
+        let who = self.who(el);
+        self.made.padding.insert(node, Padding { holder, whole, percent, used, sized, content_box, grown: [0.0; 2], who });
     }
 
     fn unsupported(&mut self, el: usize, s: &Style) {
@@ -801,11 +861,7 @@ impl Builder<'_> {
     fn svg(&mut self, el: usize, s: &Style, parent: NodeId, room: Room, size: [Option<f64>; 2]) -> Result<NodeId> {
         let markup = self.dom.els.get(el).and_then(|e| e.svg.clone()).unwrap_or_default();
         // `currentColor` in a drawing is the colour of the text around it.
-        let markup = if self.dom.els.get(el).is_some_and(|e| e.attr("color").is_some()) {
-            markup
-        } else {
-            markup.replacen("<svg", &format!("<svg color=\"{}\"", s.color().to_css_hex()), 1)
-        };
+        let markup = markup.replacen("<svg", &format!("<svg color=\"{}\"", s.color().to_css_hex()), 1);
         self.drawing(&markup, el, s, parent, room, size)
     }
 
@@ -850,6 +906,9 @@ impl Builder<'_> {
         };
         let node = self.frame(&self.name(el), parent, mode)?;
         let around = self.around(s);
+        // Percentages count nothing in the style as computed.
+        let fixed = self.styles.get(el).map_or(0.0, |own| self.around(own)[0]);
+        self.made.insides.insert(node, fixed);
         // The width a block takes is known before it is measured, so percentages inside work.
         let margins = s.px("margin-left") + s.px("margin-right");
         let stretched = matches!(room.flow, Flow::Stack | Flow::Column | Flow::Grid) || s.is("width", "100%");
@@ -862,6 +921,7 @@ impl Builder<'_> {
             flow,
             size: inner,
             avail: inner[0].or(room.avail.map(|w| (w.min(limit) - around[0]).max(0.0))),
+            holder: node,
             block: room.block,
             block_size: room.block_size,
         };
@@ -1223,7 +1283,7 @@ impl Builder<'_> {
         let margin = SIDES.map(|side| s.len(&format!("margin-{side}")).and_then(|l| l.of(w)).unwrap_or(0.0));
         let margins = [margin[3] + margin[1], margin[0] + margin[2]];
         let inset = SIDES.map(|side| s.len(side));
-        let mut inside = Room { flow: Flow::Loose, size: [w, h], avail: w, block: room.block, block_size: room.block_size };
+        let mut inside = Room { flow: Flow::Loose, size: [w, h], avail: w, holder: room.block, block: room.block, block_size: room.block_size };
         let known = |a: Option<Len>, b: Option<Len>, whole: Option<f64>| Some(whole? - a?.of(whole)? - b?.of(whole)?);
         // Between two set edges the part is as wide as what they leave.
         let mut between =
@@ -1380,6 +1440,8 @@ pub(super) fn page(
         nowrap: BTreeSet::new(),
         leveled: BTreeSet::new(),
         absolute: Vec::new(),
+        padding: BTreeMap::new(),
+        insides: BTreeMap::new(),
         backgrounds: Vec::new(),
         radii: Vec::new(),
         paint_order: BTreeMap::new(),
@@ -1392,7 +1454,7 @@ pub(super) fn page(
     };
     let (w, h) = view;
     if let Some(el) = only {
-        let room = Room { flow: Flow::Stack, size: [Some(w), h], avail: Some(w), block: parent, block_size: [Some(w), h] };
+        let room = Room { flow: Flow::Stack, size: [Some(w), h], avail: Some(w), holder: parent, block: parent, block_size: [Some(w), h] };
         let Some(item) = b.element(el, parent, room)? else { return Err(crate::bad(super::CMD, "the HTML shows nothing")) };
         b.made.root = item.node;
         let n = b.doc.get_mut(item.node)?;
@@ -1404,7 +1466,8 @@ pub(super) fn page(
     }
     let s = b.style(BODY);
     let around = b.around(&s);
-    let own = b.outer_size(BODY, &s, Room { flow: Flow::Stack, size: [Some(w), h], avail: Some(w), block: parent, block_size: [Some(w), h] }, around);
+    let room = Room { flow: Flow::Stack, size: [Some(w), h], avail: Some(w), holder: parent, block: parent, block_size: [Some(w), h] };
+    let own = b.outer_size(BODY, &s, room, around);
     let margin = if own[0].is_some() || !dom.is_page { [0.0; 4] } else { b.block_margin(BODY) };
     let root = b.frame(if dom.is_page { "Page" } else { "HTML" }, parent, LayoutMode::Vertical)?;
     b.made.root = root;
@@ -1427,7 +1490,9 @@ pub(super) fn page(
     }
     let inner_w = (outer - around[0] - margin[1] - margin[3]).max(0.0);
     let inner_h = own[1].or(h).map(|h| (h - around[1] - margin[0] - margin[2]).max(0.0));
-    let room = Room { flow, size: [Some(inner_w), inner_h], avail: Some(inner_w), block: root, block_size: [Some(outer), own[1].or(h)] };
+    let room =
+        Room { flow, size: [Some(inner_w), inner_h], avail: Some(inner_w), holder: root, block: root, block_size: [Some(outer), own[1].or(h)] };
+    b.made.insides.insert(root, around[0] + margin[1] + margin[3]);
     b.fill_container(BODY, &s, root, room, flow == Flow::Stack)?;
     b.known(BODY, root);
     b.look(BODY, &s, root)?;

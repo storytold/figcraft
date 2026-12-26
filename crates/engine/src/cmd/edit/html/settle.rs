@@ -7,7 +7,7 @@ use figcraft_doc::{Document, HConstraint, LayoutMode, Node, NodeId, NodeKind, Si
 use figcraft_geom::Affine;
 use figcraft_layout::{flow_children, insets, layout_page};
 
-use super::build::{Absolute, Made};
+use super::build::{Absolute, Made, PADDING_IGNORED, Padding, Whole};
 use super::style::{Len, length};
 use super::{assets, function, number, parts};
 use crate::measure::TextMeasure;
@@ -192,6 +192,74 @@ fn largest_leads(doc: &mut Document, f: &Frame, wants: &BTreeSet<NodeId>, axis: 
     changed
 }
 
+/// The borders of `n`, and its size inside them.
+fn padding_box(n: &Node) -> ([f64; 4], [f64; 2]) {
+    let border = if n.strokes.is_empty() { [0.0; 4] } else { n.stroke.sides.unwrap_or([n.stroke.weight; 4]) };
+    (border, [n.width - border[1] - border[3], n.height - border[0] - border[2]])
+}
+
+/// The width the percentages in the padding `p` of `id` refer to, unless it depends on the content.
+fn whole_width(doc: &Document, made: &Made, id: NodeId, p: &Padding) -> Option<f64> {
+    let holder = doc.node(p.holder)?;
+    let inside = made.insides.get(&p.holder)?;
+    if p.whole == Whole::PaddingBox {
+        return Some(padding_box(holder).1[0].max(0.0));
+    }
+    if sizing(holder, 0) == Sizing::Hug {
+        return None;
+    }
+    if p.whole == Whole::Content {
+        let own = made.padding.get(&p.holder).map_or(0.0, |h| (h.percent[1] + h.percent[3]) * h.used.unwrap_or(0.0) / 100.0);
+        return Some((holder.width - inside - own).max(0.0));
+    }
+    // The item, or the frame with its margins, is as wide as its cell when it fills it.
+    let mut top = doc.node(id)?;
+    while top.parent != Some(p.holder) {
+        top = doc.node(top.parent?)?;
+    }
+    (sizing(top, 0) == Sizing::Fill && top.child_layout.max_w.is_none()).then_some(top.width)
+}
+
+/// Fit percentages in the padding of `id` to the width its container has now.
+fn repad(doc: &mut Document, made: &mut Made, id: NodeId, bases: &mut BTreeMap<NodeId, f64>) -> bool {
+    let Some(w) = made.padding.get(&id).and_then(|p| whole_width(doc, made, id, p)) else { return false };
+    let Some((p, n)) = made.padding.get_mut(&id).zip(doc.node_mut(id)) else { return false };
+    let wider = w - p.used.unwrap_or(0.0);
+    if wider.abs() <= 0.01 {
+        p.used.get_or_insert(w);
+        return false;
+    }
+    p.used = Some(w);
+    let more = p.percent.map(|part| part * wider / 100.0);
+    if let Some(l) = &mut n.layout {
+        for (side, more) in l.padding.iter_mut().zip(more) {
+            *side += more;
+        }
+    }
+    let more = [more[1] + more[3], more[0] + more[2]];
+    for (grown, more) in p.grown.iter_mut().zip(more) {
+        *grown += more;
+    }
+    if !p.content_box {
+        return true;
+    }
+    // Sizes in the style are those of the content: the box grows with its padding.
+    if p.sized[0] && sizing(n, 0) == Sizing::Fixed {
+        n.width = (n.width + more[0]).max(0.0);
+        if let Some(base) = bases.get_mut(&id) {
+            *base += more[0];
+        }
+    }
+    if p.sized[1] && sizing(n, 1) == Sizing::Fixed {
+        n.height = (n.height + more[1]).max(0.0);
+    }
+    let c = &mut n.child_layout;
+    for (limit, more) in [(&mut c.min_w, more[0]), (&mut c.max_w, more[0]), (&mut c.min_h, more[1]), (&mut c.max_h, more[1])] {
+        *limit = limit.map(|v| (v + more).max(0.0));
+    }
+    true
+}
+
 /// What the passes over the widths remember.
 #[derive(Default)]
 struct Seen {
@@ -239,14 +307,15 @@ fn widths_of(doc: &mut Document, made: &Made, id: NodeId, measured: bool, seen: 
     changed
 }
 
-fn widths(doc: &mut Document, made: &Made, seen: &mut Seen) {
+fn widths(doc: &mut Document, made: &mut Made, seen: &mut Seen) {
     for _ in 0..MAX_PASSES {
         layout_page(doc, made.root, &TextMeasure);
         // Below a frame that changed, this pass's measurements no longer hold.
         let mut stale = BTreeSet::new();
         for id in doc.subtree(made.root) {
             let measured = !doc.node(id).and_then(|n| n.parent).is_some_and(|p| stale.contains(&p));
-            if widths_of(doc, made, id, measured, seen) || !measured {
+            let padded = measured && repad(doc, made, id, &mut seen.bases);
+            if widths_of(doc, made, id, measured && !padded, seen) || padded || !measured {
                 stale.insert(id);
             }
         }
@@ -342,9 +411,8 @@ fn transform(value: &str, (w, h): (f64, f64)) -> Option<Affine> {
 /// Size and place one absolute part; whether its size changed, so its content is laid out again.
 fn place(doc: &mut Document, made: &mut Made, a: &Absolute) -> bool {
     let Some(within) = doc.node(a.within) else { return false };
-    let drawn = !within.strokes.is_empty();
-    let border = if drawn { within.stroke.sides.unwrap_or([within.stroke.weight; 4]) } else { [0.0; 4] };
-    let room = [within.width - border[1] - border[3], within.height - border[0] - border[2]];
+    let (border, room) = padding_box(within);
+    let grown = made.padding.get(&a.node).filter(|p| p.content_box).map_or([0.0; 2], |p| p.grown);
     let Some(n) = doc.node(a.node) else { return false };
     let now = [n.width, n.height];
     let ends = [(a.inset[3], a.inset[1]), (a.inset[0], a.inset[2])];
@@ -356,7 +424,7 @@ fn place(doc: &mut Document, made: &mut Made, a: &Absolute) -> bool {
         let (start, end) = (edge(ends[axis].0), edge(ends[axis].1));
         let margins = if axis == 0 { a.margin[3] + a.margin[1] } else { a.margin[0] + a.margin[2] };
         let want = match (a.size[axis], start, end) {
-            (Some(l), ..) => l.of(whole).map(|v| v + a.around[axis]),
+            (Some(l), ..) => l.of(whole).map(|v| v + a.around[axis] + grown[axis]),
             (None, Some(s), Some(e)) if is_layer_of_boxes => Some(room[axis] - s - e - margins),
             // As wide as its content, but no wider than the room beside its edge.
             (None, s, e) if axis == 0 && is_layer_of_boxes && !made.nowrap.contains(&a.node) => {
@@ -442,6 +510,9 @@ pub(super) fn settle(doc: &mut Document, made: &mut Made) {
         if !changed {
             break;
         }
+    }
+    for p in made.padding.values().filter(|p| p.used.is_none()) {
+        made.notes.add(PADDING_IGNORED, &p.who);
     }
     for (id, radii) in std::mem::take(&mut made.radii) {
         if let Some(n) = doc.node_mut(id) {

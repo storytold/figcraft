@@ -342,6 +342,20 @@ fn a_drawing_with_a_colour_of_its_own_is_read() {
         "<div><svg id=s color=red fill=currentColor FILL=blue width=24 height=24 viewBox='0 0 24 24'><path d='M0 0h24v24H0z'/></svg></div>",
     );
     assert!(p.left_out().is_empty() && p.s.doc().unwrap().subtree(p.id("s")).len() > 1, "{}", p.out);
+    let fill = |html: &str| {
+        let p = Page::html(html);
+        let doc = p.s.doc().unwrap();
+        let fills: Vec<_> =
+            doc.subtree(p.id("s")).into_iter().filter(|id| *id != p.id("s")).flat_map(|id| doc.node(id).unwrap().fills.clone()).collect();
+        match fills.first().map(|f| &f.kind) {
+            Some(PaintKind::Solid { color }) => color.to_css_hex().to_lowercase(),
+            _ => panic!("no colour in {html}"),
+        }
+    };
+    let drawing = "<svg id=s color=red fill=currentColor width=24 height=24 viewBox='0 0 24 24'><path d='M0 0h24v24H0z'/></svg>";
+    let hex = |name: &str| super::css_color(name).unwrap().to_css_hex().to_lowercase();
+    assert_eq!(fill(&format!("<div style='color:lime'>{drawing}</div>")), hex("red"), "the attribute, not the inherited colour");
+    assert_eq!(fill(&format!("<style>*{{color:blue}}</style><div>{drawing}</div>")), hex("blue"), "any rule, not the attribute");
 }
 
 #[test]
@@ -407,4 +421,35 @@ fn costly_styles_are_bounded() {
         let out = run(format!("<div style='display:grid;grid-template-columns:{tracks}'><p>x</p></div>")).unwrap();
         assert!(out["warnings"].to_string().contains("grid-template-columns"), "{out}");
     }
+}
+
+#[test]
+fn percentage_padding_follows_the_final_width() {
+    let row = |first: &str, inside: &str| {
+        Page::html(&format!(
+            "<div style='display:flex;width:600px'><div id=a style='{first}'>{inside}</div><div style='flex-grow:1;height:9px'></div></div>"
+        ))
+    };
+    let pad = "<div id=pad style='padding:10%'><div id=in style='padding:10%'><div id=kid style='height:20px'></div></div></div>";
+    let p = row("width:100px;flex-grow:1", pad);
+    let (a, pad_box, kid) = (p.at("a"), p.at("pad"), p.at("kid"));
+    assert!(close(a.width(), 350.0) && close(p.at("in").x0 - pad_box.x0, 35.0), "{a:?} {pad_box:?}");
+    // 280 px are left inside the outer one, so the inner one takes 28 px a side.
+    assert!(close(kid.width(), 224.0) && close(pad_box.height(), 146.0), "{pad_box:?} {kid:?}");
+    assert!(p.left_out().is_empty(), "{}", p.out);
+    let p = row("width:100px;flex-grow:1", "<div id=pad style='width:50px;height:20px;padding:10%'></div>");
+    assert!(close(p.at("pad").width(), 120.0) && close(p.at("pad").height(), 90.0), "the size is the content's: {:?}", p.at("pad"));
+    let p = row("width:100px;flex-grow:1", "<div id=pad style='box-sizing:border-box;width:90px;padding:10%'></div>");
+    assert!(close(p.at("pad").width(), 90.0), "{:?}", p.at("pad"));
+    let p = row("width:100px;flex-grow:1;position:relative", "<div id=pad style='position:absolute;width:50px;height:20px;padding:10%'></div>");
+    assert!(close(p.at("pad").width(), 120.0) && close(p.at("pad").height(), 90.0), "{:?}", p.at("pad"));
+    let grid =
+        "<div style='display:grid;grid-template-columns:1fr 1fr'><div id=pad style='padding:10%'><div id=kid style='height:20px'></div></div></div>";
+    let p = row("width:100px;flex-grow:1", grid);
+    assert!(close(p.at("pad").width(), 175.0) && close(p.at("kid").width(), 140.0), "{:?} {:?}", p.at("pad"), p.at("kid"));
+    // Known only once the row is laid out: no warning.
+    let p = row("flex:1", "<div id=pad style='padding:10%'><div id=kid style='height:20px'></div></div>");
+    assert!(close(p.at("kid").x0 - p.at("pad").x0, p.at("a").width() / 10.0) && p.left_out().is_empty(), "{}", p.out);
+    let p = Page::html("<div style='display:flex'><div><div style='padding:10%'><div style='width:9px;height:9px'></div></div></div></div>");
+    assert!(p.warnings().contains("percentage `padding`"), "{}", p.out);
 }

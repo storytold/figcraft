@@ -163,7 +163,9 @@ impl Builder<'_> {
 fn svg_markup(lexer: &mut Lexer<'_, '_>, src: &str, tag: &Tag<'_>) -> String {
     let mut out = String::from("<svg");
     let mut seen = std::collections::BTreeSet::new();
-    for (name, value) in tag.attributes().filter(|(n, _)| !matches!(n.to_ascii_lowercase().as_str(), "class" | "style" | "width" | "height")) {
+    for (name, value) in
+        tag.attributes().filter(|(n, _)| !matches!(n.to_ascii_lowercase().as_str(), "class" | "style" | "width" | "height" | "color"))
+    {
         // XML refuses an attribute written twice.
         if !seen.insert(name.to_string()) {
             continue;

@@ -110,7 +110,8 @@ impl Compound {
     /// Counts its tests in `work` before it makes them, and makes none once that is used up.
     fn matches(&self, dom: &Dom, i: usize, e: &Element, work: &mut usize) -> bool {
         // Eight comparisons of names or places cost about what one step along the tree does.
-        *work = work.saturating_add(1 + (self.ids.len() + self.pseudo.len() + self.classes.len().saturating_mul(e.classes.len())) / 8);
+        let names = self.classes.len().saturating_mul(e.classes.len()).saturating_add(self.ids.len()).saturating_add(self.pseudo.len());
+        *work = work.saturating_add(1).saturating_add(names / 8);
         *work <= MAX_WORK
             && self.tag.as_ref().is_none_or(|t| *t == e.tag)
             && self.ids.iter().all(|id| *id == e.id)

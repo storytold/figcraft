@@ -499,6 +499,11 @@ pub(super) fn compute(dom: &Dom, view: (f64, Option<f64>), notes: &mut Notes) ->
         let who = e.label();
         // The declarations that apply, weakest first.
         let mut hits: Vec<(Strength, Rc<[Decl]>)> = Vec::new();
+        // A drawing's `color` attribute counts less than any rule of the page.
+        if let Some(value) = e.attr("color").filter(|_| e.tag == "svg") {
+            let color = Decl { name: "color".into(), value: value.trim().to_string(), important: false };
+            hits.push(((false, 1, (0, 0, 0)), [color].into()));
+        }
         for (origin, rule) in builtin.iter().map(|r| (0, r)).chain(own.iter().map(|r| (1, r))) {
             if rule.selector.matches(dom, i, &mut work) {
                 hits.push(((false, origin, rule.selector.weight), rule.decls.clone()));
