@@ -8,11 +8,16 @@
 use crate::system_curves::chords;
 use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
 
-/// How many times finer than tiny-skia's own quarters the edges are, each way.
+/// How many times finer than tiny-skia's own quarters outlines that may overlap are drawn, each way,
+/// to see where they do.
 const FINER: u32 = 4;
-/// The largest path (device pixels it takes up) whose edges are drawn finer: icons, lines of text and
-/// buttons. A larger one keeps tiny-skia's edges, so a page of big shapes takes no longer.
-const MAX_PIXELS: u64 = 512 * 512;
+/// How far (of 255) the exact cover may be from that before it counts as an overlap.
+const OVERLAP: u8 = 24;
+/// The most device pixels drawn finer at once: a larger path goes by bands of rows.
+const BAND_PIXELS: f32 = 512.0 * 512.0;
+/// The largest path (device pixels it takes up) whose edges are drawn finer: anything up to a page of
+/// text. A larger one keeps tiny-skia's edges, so a render of huge shapes takes no longer.
+const MAX_PIXELS: f32 = 2048.0 * 2048.0;
 
 /// Fills `path` as [`Pixmap::fill_path`] does; `system`: with curves as the straight pieces of
 /// [`chords`], and finer edges where it is small enough. Which paths are goes by the path alone, so a
@@ -36,22 +41,22 @@ pub(crate) fn clip(mask: &mut Mask, path: &tiny_skia::Path, rule: FillRule, xf: 
     let pieces = chords(path, xf);
     let path = pieces.as_ref().unwrap_or(path);
     let size = (mask.width() as i32, mask.height() as i32);
-    match finer(path, rule, xf, size) {
-        None => mask.fill_path(path, rule, true, xf),
-        Some(None) => {}
-        Some(Some((edges, (x, y)))) => {
-            let (w, into) = (mask.width() as usize, mask.data_mut());
-            for (row, y) in edges.data().chunks_exact(edges.width() as usize).zip(y..) {
-                for (v, x) in row.iter().zip(x..) {
-                    if (0..size.0).contains(&x)
-                        && (0..size.1).contains(&y)
-                        && let Some(o) = into.get_mut(y as usize * w + x as usize)
-                    {
-                        *o = *v;
-                    }
+    let drawn = finer(path, rule, xf, size, |edges, (x, y)| {
+        let (w, into) = (mask.width() as usize, mask.data_mut());
+        for (row, y) in edges.data().chunks_exact(edges.width() as usize).zip(y..) {
+            for (v, x) in row.iter().zip(x..) {
+                if (0..size.0).contains(&x)
+                    && (0..size.1).contains(&y)
+                    && let Some(o) = into.get_mut(y as usize * w + x as usize)
+                {
+                    *o = *v;
                 }
             }
         }
+        Some(())
+    });
+    if drawn.is_none() {
+        mask.fill_path(path, rule, true, xf);
     }
 }
 
@@ -84,47 +89,110 @@ fn fill_finer(pix: &mut Pixmap, path: &tiny_skia::Path, paint: &Paint, rule: Fil
     if !paint.anti_alias {
         return None;
     }
-    let Some((edges, (x, y))) = finer(path, rule, xf, (pix.width() as i32, pix.height() as i32))? else { return Some(()) };
+    let size = (pix.width() as i32, pix.height() as i32);
+    finer(path, rule, xf, size, |edges, at| paint_through(pix, &edges, at, paint, onto, xf))
+}
+
+/// Fills what `edges` cover, its top-left at `at`, with `paint`, `onto` what is there; the paint is
+/// placed by `xf`.
+fn paint_through(pix: &mut Pixmap, edges: &Mask, at: (i32, i32), paint: &Paint, onto: tiny_skia::BlendMode, xf: Transform) -> Option<()> {
+    let (x, y) = at;
+    if let tiny_skia::Shader::SolidColor(color) = &paint.shader
+        && crate::levels::fill(pix, at, edges, *color, onto)
+    {
+        return Some(());
+    }
     let mut alone = Pixmap::new(edges.width(), edges.height())?;
-    let mut paint = Paint { blend_mode: B::SourceOver, ..paint.clone() };
+    let mut paint = Paint { blend_mode: tiny_skia::BlendMode::SourceOver, ..paint.clone() };
     paint.shader.transform(xf.post_translate(-(x as f32), -(y as f32)));
     let all = PathBuilder::from_rect(Rect::from_xywh(0.0, 0.0, edges.width() as f32, edges.height() as f32)?);
-    alone.fill_path(&all, &paint, FillRule::Winding, Transform::identity(), Some(&edges));
+    alone.fill_path(&all, &paint, FillRule::Winding, Transform::identity(), None);
+    crate::levels::cut(&mut alone, edges);
+    if crate::levels::onto(pix, at, &alone, 1.0, onto) {
+        return Some(());
+    }
     let over = PixmapPaint { blend_mode: onto, ..Default::default() };
     pix.draw_pixmap(x, y, alone.as_ref(), &over, Transform::identity(), None);
     Some(())
 }
 
-/// The finer coverage of `path` round where it lies, and where that is on a `size` image:
-/// `Some(None)` when that is off the image, `None` for a path that keeps tiny-skia's edges.
-fn finer(path: &tiny_skia::Path, rule: FillRule, xf: Transform, size: (i32, i32)) -> Option<Option<(Mask, (i32, i32))>> {
+/// Gives `draw` the finer coverage of `path` round where it lies on a `size` image, and where that
+/// is: a band of rows at a time, none that lie off the image. `None` for a path that keeps
+/// tiny-skia's edges, with nothing drawn.
+fn finer(
+    path: &tiny_skia::Path,
+    rule: FillRule,
+    xf: Transform,
+    size: (i32, i32),
+    mut draw: impl FnMut(Mask, (i32, i32)) -> Option<()>,
+) -> Option<()> {
     if on_pixels(path, xf) {
-        return None;
+        // A box of whole pixels covers each it takes in.
+        let b = path.bounds().transform(xf)?;
+        let (x0, x1) = (b.left().round().max(0.0) as i32, b.right().round().min(size.0 as f32) as i32);
+        let (y0, y1) = (b.top().round().max(0.0) as i32, b.bottom().round().min(size.1 as f32) as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return Some(());
+        }
+        let rows = (BAND_PIXELS as i32 / (x1 - x0)).max(1);
+        for top in (y0..y1).step_by(rows as usize) {
+            let mut edges = Mask::new((x1 - x0) as u32, rows.min(y1 - top) as u32)?;
+            edges.data_mut().fill(255);
+            draw(edges, (x0, top))?;
+        }
+        return Some(());
     }
     let b = path.bounds().transform(xf)?;
     // Whole pixels, with one to spare: the finer copy's rounding stays inside.
     let (x0, y0) = (b.left().floor() - 1.0, b.top().floor() - 1.0);
     let (w, h) = (b.right().ceil() + 1.0 - x0, b.bottom().ceil() + 1.0 - y0);
-    if !(x0.abs() < 1e6 && y0.abs() < 1e6 && w * h <= MAX_PIXELS as f32) {
+    if !(x0.abs() < 1e6 && y0.abs() < 1e6 && w * h <= MAX_PIXELS) {
         return None;
     }
     let (x, y, w, h) = (x0 as i32, y0 as i32, w as u32, h as u32);
-    if x >= size.0 || y >= size.1 || x + w as i32 <= 0 || y + h as i32 <= 0 {
-        return Some(None);
+    if x >= size.0 || x + w as i32 <= 0 {
+        return Some(());
     }
-    let mut fine = Mask::new(w * FINER, h * FINER)?;
-    fine.fill_path(path, rule, true, xf.post_translate(-x0, -y0).post_scale(FINER as f32, FINER as f32));
-    let mut edges = Mask::new(w, h)?;
-    average(&fine, &mut edges);
-    Some(Some((edges, (x, y))))
+    let lines = crate::area::Lines::new(path, xf);
+    let plain = is_box(path, xf);
+    let rows = ((BAND_PIXELS / w as f32) as u32).max(1);
+    for top in (0..h).step_by(rows as usize) {
+        let (at, h) = (y + top as i32, rows.min(h - top));
+        if at >= size.1 || at + h as i32 <= 0 {
+            continue;
+        }
+        let mut edges = Mask::new(w, h)?;
+        let cover = lines.cover((x, at), (w as usize, h as usize));
+        for (o, c) in edges.data_mut().iter_mut().zip(&cover) {
+            *o = if plain { crate::area::box_level(*c) } else { crate::area::level(*c) };
+        }
+        // Outlines that overlap cover a pixel no more than once, and a hole in one is a hole.
+        if lines.outlines > 1 || cover.iter().any(|c| c.abs() > 1.0 + 1e-6) {
+            let mut fine = Mask::new(w * FINER, h * FINER)?;
+            fine.fill_path(path, rule, true, xf.post_translate(-x0, -(at as f32)).post_scale(FINER as f32, FINER as f32));
+            let mut once = Mask::new(w, h)?;
+            average(&fine, &mut once);
+            for (o, v) in edges.data_mut().iter_mut().zip(once.data()) {
+                if o.abs_diff(*v) > OVERLAP {
+                    *o = *v;
+                }
+            }
+        }
+        draw(edges, (x, at))?;
+    }
+    Some(())
 }
 
 /// Whether `path` is a box whose sides fall on whole pixels: it has no edge to draw finer.
 fn on_pixels(path: &tiny_skia::Path, xf: Transform) -> bool {
     let whole = |v: f32| (v - v.round()).abs() < 1e-3;
+    path.bounds().transform(xf).is_some_and(|b| [b.left(), b.top(), b.right(), b.bottom()].into_iter().all(whole)) && is_box(path, xf)
+}
+
+/// Whether `path` is an upright box.
+fn is_box(path: &tiny_skia::Path, xf: Transform) -> bool {
     path.verbs().len() <= 5
         && !xf.has_skew()
-        && path.bounds().transform(xf).is_some_and(|b| [b.left(), b.top(), b.right(), b.bottom()].into_iter().all(whole))
         && path.points().iter().all(|p| {
             let b = path.bounds();
             (p.x == b.left() || p.x == b.right()) && (p.y == b.top() || p.y == b.bottom())
