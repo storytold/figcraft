@@ -522,15 +522,17 @@ fn the_agent_sends_only_the_text_files_left_in_the_composer() {
     u.app.services = Box::new(Picks(vec![bad, brief, omit]));
     click(&mut u, choose);
     u.frame(vec![]);
-    let error = u.app.chat.error.clone();
+    let names_rejection = |n: &egui::accesskit::Node| n.label().is_some_and(|s| s.contains("binary.txt"));
+    let rejected = tree(&mut u).iter().any(names_rejection);
     u.frame_raw(egui::RawInput {
         events: vec![egui::Event::PointerMoved(attach)],
         dropped_files: vec![Arc::new(DroppedBytes(style, vec![]))],
         ..Default::default()
     });
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(error.is_some_and(|s| s.contains("binary.txt")));
+    assert!(rejected);
     let buttons = tree(&mut u);
+    assert!(!buttons.iter().any(names_rejection), "a successful drop clears the rejection");
     let remove = buttons
         .iter()
         .find(|n| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|s| s.contains("omit.txt") && s.contains(" B")))

@@ -412,6 +412,8 @@ pub struct Chat {
     /// Images going with the next request.
     pub images: Vec<Attachment>,
     text_files: Vec<text_files::TextFile>,
+    /// A rejected attachment belongs to the composer, independently of provider errors.
+    text_file_error: Option<String>,
     /// A rename from content waiting for the model's names ([`crate::rename_layers`]).
     pub(crate) rename_job: Option<crate::rename_layers::Job>,
     /// A vector generated from a description, waiting for the model's drawing
@@ -660,6 +662,7 @@ impl Chat {
         self.pages_sent = None;
         self.mentioned.clear();
         self.text_files.clear();
+        self.text_file_error = None;
         self.window = None;
         self.document = None;
         self.usage = Usage::default();
@@ -830,6 +833,7 @@ impl Chat {
         self.pages_sent = None;
         self.mentioned.clear();
         self.text_files.clear();
+        self.text_file_error = None;
         self.usage = Usage::default();
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
@@ -922,6 +926,7 @@ impl Chat {
         self.pages_sent = None;
         self.mentioned.clear();
         self.text_files.clear();
+        self.text_file_error = None;
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
         }
@@ -1726,9 +1731,10 @@ impl Chat {
             });
             ui.add_space(4.0);
         }
-        if let Some(e) = &self.error {
+        for e in self.error.iter().chain(&self.text_file_error) {
             inset(ui, |ui| {
-                ui.label(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
+                let resp = ui.label(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
+                a11y::label(&resp, e);
             });
             ui.add_space(4.0);
         }
@@ -3182,6 +3188,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
         Some(Action::ChooseTextFiles) => text_files::choose(app),
         Some(Action::RemoveTextFile(i)) if i < app.chat.text_files.len() => {
             app.chat.text_files.remove(i);
+            app.chat.text_file_error = None;
         }
         Some(Action::SendText(text)) => {
             app.chat.draft = text;

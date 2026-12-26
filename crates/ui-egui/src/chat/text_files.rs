@@ -53,6 +53,11 @@ pub(super) fn dropped(app: &mut FigApp, ctx: &Context, panel: Rect) {
 }
 
 fn attach<'a>(chat: &mut Chat, paths: impl Iterator<Item = &'a Path>) {
+    // A drop containing only other file types does not change this composer.
+    let mut paths = paths.peekable();
+    if paths.peek().is_none() {
+        return;
+    }
     let mut errors = Vec::new();
     for (i, path) in paths.enumerate() {
         if i >= MAX_FILES || chat.text_files.len() >= MAX_FILES {
@@ -65,9 +70,7 @@ fn attach<'a>(chat: &mut Chat, paths: impl Iterator<Item = &'a Path>) {
             Err(error) => errors.push(error),
         }
     }
-    if !errors.is_empty() {
-        chat.error = Some(errors.join("\n"));
-    }
+    chat.text_file_error = (!errors.is_empty()).then(|| errors.join("\n"));
 }
 
 fn read(path: &Path, name: String) -> Result<TextFile, String> {
@@ -123,6 +126,7 @@ pub(super) fn send(app: &mut FigApp, ctx: &Context) {
     super::send(app, ctx);
     if app.chat.draft.is_empty() {
         app.chat.text_files.clear();
+        app.chat.text_file_error = None;
     } else {
         // The worker couldn't start. Leave the original words and chips ready to try again.
         app.chat.draft.truncate(original);
@@ -134,6 +138,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn correcting_an_attachment_clears_its_notice_without_dismissing_other_errors() {
+        let path = std::env::temp_dir().join(format!("figcraft-revised-brief-{}.txt", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let mut chat = Chat::default();
+        let choose = |chat: &mut Chat| attach(chat, std::iter::once(path.as_path()));
+        choose(&mut chat);
+        attach(&mut chat, std::iter::empty());
+        assert!(chat.text_file_error.is_some());
+        std::io::Write::write_all(&mut file, b"Two columns").unwrap();
+        drop(file);
+        choose(&mut chat);
+        let corrected = chat.text_file_error.is_none() && chat.text_files.len() == 1;
+        chat.error = Some("Provider unavailable".into());
+        attach(&mut chat, std::iter::once(Path::new("unsupported.bin")));
+        choose(&mut chat);
+        std::fs::remove_file(&path).unwrap();
+        assert!(corrected);
+        assert_eq!(chat.error.as_deref(), Some("Provider unavailable"));
+    }
+
+    #[test]
     fn oversized_attachments_are_refused_and_a_full_composer_stops_before_reading_another_file() {
         let path = std::env::temp_dir().join(format!("figcraft-big-brief-{}.txt", std::process::id()));
         let mut file = std::fs::File::create_new(&path).unwrap();
@@ -142,10 +167,10 @@ mod tests {
         let mut chat = Chat::default();
         attach(&mut chat, std::iter::once(path.as_path()));
         std::fs::remove_file(&path).unwrap();
-        assert!(chat.error.take().is_some() && chat.text_files.is_empty());
+        assert!(chat.text_file_error.take().is_some() && chat.text_files.is_empty());
         chat.text_files = (0..MAX_FILES).map(|i| TextFile { name: format!("{i}.txt"), text: "kept".into() }).collect();
         attach(&mut chat, std::iter::once(path.as_path()));
-        assert!(chat.error.is_some_and(|s| s.contains("at most") && !s.contains("big-brief")));
+        assert!(chat.text_file_error.is_some_and(|s| s.contains("at most") && !s.contains("big-brief")));
     }
 
     #[test]
