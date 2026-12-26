@@ -445,3 +445,33 @@ fn swap_to_a_missing_symbol_keeps_the_original() {
     assert!(doc.subtree(inst.id).into_iter().filter_map(|i| doc.node(i)).any(|n| n.name == "Dot A"));
     assert!(!warnings.iter().any(|w| w.contains("empty frames")), "{warnings:?}");
 }
+
+/// An instance's `scale` scales what its master holds: letters, borders and effects too, unlike a
+/// change of its size. A nested instance is scaled by both.
+#[test]
+fn a_scaled_instance_scales_what_it_holds() {
+    let shadow = json!({"_class": "shadow", "isEnabled": true, "blurRadius": 8, "offsetX": 0, "offsetY": 4, "spread": 2,
+        "color": color(0.0, 0.0, 0.0, 0.5), "contextSettings": {"_class": "graphicsContextSettings", "blendMode": 0, "opacity": 1}});
+    let border = json!({"_class": "border", "isEnabled": true, "fillType": 0, "color": color(0.0, 0.0, 0.0, 1.0), "position": 1, "thickness": 2});
+    let box_ = styled(styled(rect("Box", 0.0, 0.0, 40.0, 40.0), "borders", json!([border])), "shadows", json!([shadow]));
+    let mut inner = instance("Inner", "S1", 0.0, 0.0, 20.0, 20.0, &[]);
+    inner["scale"] = json!(0.5);
+    let mut outer = instance("Outer", "S2", 0.0, 0.0, 50.0, 50.0, &[]);
+    outer["scale"] = json!(0.5);
+    let (doc, warnings) = open(
+        vec![outer],
+        vec![
+            master("M1", "S1", "Icon", 40.0, 40.0, vec![box_, text("Label", 0.0, 0.0, 40.0, 20.0, "Go", &[(0, 2, "Helvetica", 16.0, BLACK)])]),
+            master("M2", "S2", "Card", 100.0, 100.0, vec![inner]),
+        ],
+    );
+    let (outer, _) = instance_of(&doc, "Outer");
+    let (b, label) = (inside(&doc, outer, "Box"), inside(&doc, outer, "Label"));
+    assert_eq!((b.width, b.height), (10.0, 10.0));
+    assert_eq!(b.stroke.weight, 0.5);
+    let figcraft_doc::EffectKind::DropShadow(s) = &b.effects[0].kind else { panic!("{:?}", b.effects) };
+    assert_eq!((s.radius, s.offset.1, s.spread), (2.0, 1.0, 0.5));
+    let NodeKind::Text(t) = &label.kind else { panic!("{:?}", label.kind) };
+    assert_eq!(t.style.font_size, 4.0);
+    assert!(!warnings.iter().any(|w| w.contains("scaled")), "{warnings:?}");
+}
