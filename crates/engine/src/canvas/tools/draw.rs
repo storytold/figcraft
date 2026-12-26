@@ -55,6 +55,7 @@ impl Session {
         let shape = matches!(tool, ToolId::Rectangle | ToolId::Ellipse | ToolId::Polygon | ToolId::Star);
         let defaults = if shape { self.default_props.shape.clone() } else { None };
         let selection_color = shape && self.prefs.shape_color_from_selection;
+        let remembered = if selection_color { self.ds()?.last_shape_fill.clone() } else { None };
         self.preview(|doc, sel| {
             let (mut a, b) = (start, p);
             if pixel {
@@ -117,7 +118,7 @@ impl Session {
             // `sel` is still the selection from before the shape: its colour wins over the defaults,
             // so the default fill's style link and variable bindings go with the default fill.
             if selection_color
-                && let Some(paint) = selected_color(doc, sel)
+                && let Some(paint) = (if sel.is_empty() { remembered } else { selected_color(doc, sel) })
                 && let Some(n) = doc.node_mut(nid)
             {
                 use crate::cmd::lists::{BoundList, list_binding};
@@ -383,6 +384,15 @@ impl Session {
 fn stays_in_parent(d: &figcraft_doc::Document, m: NodeId, target: NodeId) -> bool {
     let from = d.node(m).and_then(|n| n.parent);
     from.is_some_and(|f| crate::drop::keeps_layers(d, f) || crate::board::is_stack(d, f)) || crate::components::structure_locked(d, target)
+}
+
+impl crate::DocState {
+    /// Read at deselection so edits made since the layer was picked count too.
+    pub(crate) fn remember_shape_fill(&mut self) {
+        if let Some(paint) = selected_color(&self.doc, &self.selection) {
+            self.last_shape_fill = Some(paint);
+        }
+    }
 }
 
 /// The colour a new shape takes with Preferences ▸ New shapes use the selected layer's colour: the

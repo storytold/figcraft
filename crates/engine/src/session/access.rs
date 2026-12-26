@@ -103,8 +103,12 @@ impl Session {
     }
 
     pub fn set_selection(&mut self, ids: Vec<NodeId>) {
+        let remember_fill = ids.is_empty() && self.prefs.shape_color_from_selection;
         let Ok(ds) = self.ds_mut() else { return };
         let moved = ds.selection != ids;
+        if moved && remember_fill {
+            ds.remember_shape_fill();
+        }
         ds.selection = ids;
         ds.clean_selection();
         ds.revision += 1;

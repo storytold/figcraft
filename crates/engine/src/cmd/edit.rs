@@ -771,6 +771,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Ok(json!({"deleted": [], "hidden": hidden}));
     }
+    // Deselect while the selected layers still have their fills.
+    s.set_selection(vec![]);
+    let doc = s.doc_mut()?;
     let mut parents = Vec::new();
     for i in &ids {
         if doc.node(*i).is_some_and(Node::is_page) {
@@ -781,8 +784,6 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
         doc.remove(*i)?;
     }
-    // Select the parent frame like Figma? Figma clears the selection.
-    s.set_selection(vec![]);
     Ok(json!({"deleted": ids, "hidden": hidden}))
 }
 
