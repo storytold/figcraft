@@ -4,8 +4,8 @@
 
 use serde_json::{Map as JsonMap, Value, json};
 
-/// Most features read from one run.
-const MAX_FEATURES: usize = 64;
+/// Most features read from one run: with the two of [`POSITION`], as many as the REST reader keeps.
+const MAX_FEATURES: usize = 62;
 /// The features that set where characters sit, which each run has for itself.
 const POSITION: [&str; 2] = ["SUPS", "SUBS"];
 
@@ -75,12 +75,12 @@ fn registry(kind: u64, selector: u64) -> Option<(String, bool)> {
     }
 }
 
-/// Whether type styles `a` and `b` turn on different features, their position aside: a text layer
+/// Whether type styles `a` and `b` turn different features on or off, their position aside: a text layer
 /// has one set for all its characters.
 pub(super) fn differ(a: &Value, b: &Value) -> bool {
-    let on = |s: &Value| -> Vec<String> {
+    let set = |s: &Value| -> JsonMap<String, Value> {
         let flags = s.get("opentypeFlags").and_then(Value::as_object);
-        flags.into_iter().flatten().filter(|(t, v)| **v == json!(1) && !POSITION.contains(&t.as_str())).map(|(t, _)| t.clone()).collect()
+        flags.into_iter().flatten().filter(|(t, _)| !POSITION.contains(&t.as_str())).map(|(t, v)| (t.clone(), v.clone())).collect()
     };
-    on(a) != on(b)
+    set(a) != set(b)
 }
