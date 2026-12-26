@@ -73,6 +73,7 @@ type PrefRead = fn(&crate::Prefs) -> bool;
 /// The preferences' on/off settings, read for the menus' check marks.
 const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("view.autoHideNavBar", |p| p.nav_bar_auto_hide),
+    ("pref.keepSidebarMinimized", |p| p.keep_sidebar_minimized),
     ("pref.keepTool", |p| p.keep_tool),
     ("pref.shapeColorFromSelection", |p| p.shape_color_from_selection),
     ("pref.showNewMasks", |p| p.show_new_masks),
@@ -504,9 +505,18 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "view.minimize",
             "Minimize the interface",
-            "{on?}  collapses the navigation bar and both sidebars and keeps the toolbar (Shift+Cmd/Ctrl+\\, the Minimize button by the file name); the right sidebar shows while something is selected",
+            "{on?}  collapses the navigation bar and both sidebars and keeps the toolbar (Shift+Cmd/Ctrl+\\, the Minimize button by the file name); the right sidebar follows selection by default",
             false,
-            |s, p| flag(s, p, |v| &mut v.ui_minimized)
+            |s, p| {
+                let v = view(s)?;
+                let on = boolean(p, "on").unwrap_or(!v.ui_minimized);
+                if on != v.ui_minimized {
+                    v.minimized_left = false;
+                    v.minimized_right = None;
+                    v.ui_minimized = on;
+                }
+                Ok(json!({"on": on}))
+            }
         ),
         spec!(
             "view.autoHideNavBar",
@@ -528,6 +538,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("view.prototype", "Prototype panel", "{}", false, |s, _| ui(s, "panel.prototype")),
         spec!("view.designPrototype", "Switch between Design and Prototype", "{}", false, |s, _| ui(s, "panel.designPrototype")),
         spec!("view.devMode", "Developer Mode", "{}", false, |s, _| ui(s, "panel.devMode")),
+        spec!(
+            "pref.keepSidebarMinimized",
+            "Keep right sidebar minimized on selection",
+            "{on?}  selecting a layer leaves the minimized right sidebar closed. Off by default → {on}",
+            false,
+            |s, p| kept_bool_pref(s, p, "pref.keepSidebarMinimized", |prefs| &mut prefs.keep_sidebar_minimized)
+        ),
+        spec!("view.rightSidebar", "Show/Hide right sidebar", "{}", false, |s, _| ui(s, "panel.rightSidebar")),
         spec!("view.leftSidebar", "Show/Hide left sidebar", "{}", false, |s, _| ui(s, "panel.leftSidebar")),
         spec!(
             "view.panelWidths",

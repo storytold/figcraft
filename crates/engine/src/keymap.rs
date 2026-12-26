@@ -280,6 +280,8 @@ pub static KEYS: &[Binding] = &[
     k(View, "view.designPrototype", &["Shift+E"]),
     k(View, "view.devMode", &["Shift+D"]).label("Developer Mode on/off"),
     k(View, "view.minimize", &["Shift+Cmd+\\"]),
+    k(View, "view.leftSidebar", &["Alt+Shift+L"]),
+    k(View, "view.rightSidebar", &["Alt+Shift+R"]),
     k(View, "pref.liveDrag", &["Shift+Cmd+D"]),
     k(View, "view.nextRegion", &["F6"]).win(&["F6", "Ctrl+F6"]).label("Focus the next region (toolbar, layers, canvas, properties)").both(),
     k(View, "view.previousRegion", &["Shift+F6"]).label("Focus the previous region").both(),

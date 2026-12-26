@@ -23,12 +23,12 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) ->
     let [id] = *sel else { return false };
     let Some(source) = doc.node(id).and_then(|n| n.markdown.as_deref()) else { return false };
     widgets::section_header(ui, tr("Markdown"), &[], false);
-    if focus {
-        ui.memory_mut(|m| m.request_focus(field_id(id).with("te")));
-    }
     let rows = source.lines().count().clamp(6, 24);
     if let Some(new) = widgets::multiline_field(ui, field_id(id), source, tr("# Heading, - list item, ``` code"), rows) {
         app.run("node.set", json!({"id": id, "props": {"markdown": new}}));
+    }
+    if focus {
+        app.ui.focus_markdown = !widgets::focus_after_canvas_press(ui, field_id(id));
     }
     ui.add_space(8.0);
     true

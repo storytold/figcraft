@@ -387,6 +387,7 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
         app,
         ui,
         &[
+            (tr("Keep right sidebar minimized on selection"), prefs.keep_sidebar_minimized, "pref.keepSidebarMinimized"),
             (tr("Highlight layers on hover"), prefs.highlight_on_hover, "pref.highlightHover"),
             (tr("Show dimensions on objects"), prefs.show_dimensions, "pref.showDimensions"),
             (tr("Redraw layers while dragging"), prefs.live_drag, "pref.liveDrag"),

@@ -699,3 +699,125 @@ fn a_held_press_keeps_its_page_point_when_the_canvas_moves() {
     assert_eq!(frame_x(&u, ids[3]), 1410.0);
     assert_eq!(u.app.session.ds().unwrap().history.undo.len(), steps, "no history step");
 }
+
+#[test]
+fn sidebar_shortcuts_and_right_button_leave_the_other_panel_and_page_alone() {
+    use egui::{Key, Modifiers, accesskit::Role};
+    let (mut u, _) = ui();
+    let shown = edges(&u);
+    let at = page_on_screen(&u);
+    let toggle = |u: &mut Ui, key| {
+        crate::shortcuts_tests::press(u, key, Modifiers::ALT | Modifiers::SHIFT);
+        u.frame(vec![]);
+    };
+    toggle(&mut u, Key::R);
+    assert_eq!(edges(&u), (shown.0, 1440.0));
+    toggle(&mut u, Key::L);
+    assert_eq!(edges(&u), (56.0, 1440.0));
+    toggle(&mut u, Key::R);
+    assert_eq!(edges(&u), (56.0, shown.1));
+    toggle(&mut u, Key::L);
+    assert_eq!(edges(&u), shown);
+    for (name, right) in [("Hide right sidebar", 1440.0), ("Show right sidebar", shown.1)] {
+        let p = control(&mut u, Role::Button, name).expect(name);
+        u.button(p, true);
+        u.button(p, false);
+        u.frame(vec![]);
+        assert_eq!(edges(&u), (shown.0, right));
+        assert_eq!(page_on_screen(&u), at);
+    }
+}
+
+#[test]
+fn minimized_sidebar_can_ignore_selection_and_still_open_explicitly() {
+    use egui::accesskit::Role;
+    let (mut u, _) = ui();
+    let shown = edges(&u);
+    u.app.session.execute("pref.keepSidebarMinimized", &json!({"on": true})).unwrap();
+    let prefs = serde_json::to_value(&u.app.session.prefs).unwrap();
+    u.app.session.prefs = serde_json::from_value(prefs).unwrap();
+    u.app.run("view.minimize", json!({}));
+    u.frame(vec![]);
+    assert_eq!(edges(&u), (0.0, 1440.0));
+    assert!(control(&mut u, Role::Toolbar, "Tools").is_some());
+    u.app.run("view.rightSidebar", json!({}));
+    u.app.run("select.none", json!({}));
+    u.frame(vec![]);
+    assert_eq!(edges(&u), (0.0, shown.1), "explicitly open even without a selection");
+    u.app.run("view.leftSidebar", json!({}));
+    u.app.run("view.rightSidebar", json!({}));
+    u.app.run("select.all", json!({}));
+    u.frame(vec![]);
+    assert_eq!(edges(&u), (PANEL_DEFAULT, 1440.0), "only the requested sidebar");
+    u.app.run("view.minimize", json!({}));
+    u.frame(vec![]);
+    assert_eq!(edges(&u), shown, "expansion restores the usual layout");
+    u.app.run("view.minimize", json!({}));
+    u.frame(vec![]);
+    assert_eq!(edges(&u), (0.0, 1440.0), "no stale manual overrides");
+}
+
+#[test]
+fn narrow_sidebar_shortcuts_switch_panels_without_changing_the_wide_layout() {
+    use crate::MobilePanel;
+    let (mut u, _) = ui();
+    u.app.run("view.leftSidebar", json!({}));
+    u.frame(vec![]);
+    let wide = edges(&u);
+    u.screen = vec2(390.0, 844.0);
+    u.frame(vec![]);
+    u.app.run("view.rightSidebar", json!({}));
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.mobile_panel, Some(MobilePanel::Right));
+    u.app.run("view.leftSidebar", json!({}));
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.mobile_panel, Some(MobilePanel::Left));
+    u.app.run("view.leftSidebar", json!({}));
+    u.frame(vec![]);
+    assert!(u.app.ui.mobile_panel.is_none());
+    u.screen = vec2(1440.0, 900.0);
+    u.frame(vec![]);
+    assert_eq!(edges(&u), wide);
+    u.app.run("view.rightSidebar", json!({}));
+    u.frame(vec![]);
+    assert_eq!(edges(&u).1, 1440.0);
+    u.app.run("view.prototype", json!({}));
+    u.frame(vec![]);
+    assert_eq!(edges(&u), wide, "asking for the Prototype panel shows it");
+}
+
+#[test]
+fn explicit_field_requests_reopen_the_sidebar_and_take_focus_once() {
+    for minimized in [false, true] {
+        for markdown in [false, true] {
+            let mut u = Ui::new(Session::new());
+            let made = if markdown {
+                u.app.run("node.create", json!({"type": "document", "markdown": "# Notes"}))
+            } else {
+                u.app.run("shape.rectangle", json!({"width": 100, "height": 50}))
+            };
+            let id = figcraft_engine::params::id_of(&made.unwrap()["id"]).unwrap();
+            u.app.run("select.set", json!({"ids": [id]}));
+            if minimized {
+                u.app.run("pref.keepSidebarMinimized", json!({"on": true}));
+                u.app.run("view.minimize", json!({"on": true}));
+            } else {
+                u.app.run("view.rightSidebar", json!({}));
+            }
+            u.frame(vec![]);
+            assert!(u.app.ui.right_panel_rect.is_none());
+            let (request, field) = if markdown {
+                ("document.editSource", crate::markdown_panel::field_id(id))
+            } else {
+                ("annotation.new", egui::Id::unique(("annot_new", id)))
+            };
+            u.app.session.request_ui(request, json!({"id": id}));
+            u.app.handle_ui_requests();
+            u.frame(vec![]);
+            u.frame(vec![]);
+            assert!(u.app.ui.right_panel_rect.is_some(), "{request}, minimized {minimized}");
+            assert!(u.ctx.memory(|m| m.has_focus(field.with("te"))), "{request}, minimized {minimized}");
+            assert!(!u.app.ui.focus_markdown && u.app.ui.dev.focus_new_note.is_none());
+        }
+    }
+}
