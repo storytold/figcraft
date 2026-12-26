@@ -1304,7 +1304,9 @@ impl W<'_> {
             .iter()
             .map(|(p, _)| figcraft_geom::transform_rect_bbox(xf, figcraft_geom::Shape::bounding_box(p)))
             .reduce(|a, b| a.union(b))?
-            .inflate(reach * a.hypot(c) + 1.0, reach * b_.hypot(d) + 1.0);
+            .inflate(reach * a.hypot(c) + 1.0, reach * b_.hypot(d) + 1.0)
+            // In whole units: an image set between pixels is moved onto them, or smoothed.
+            .expand();
         if !(b.width() > 0.0 && b.height() > 0.0 && [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())) {
             return None;
         }
