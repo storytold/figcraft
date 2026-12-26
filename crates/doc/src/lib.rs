@@ -597,6 +597,7 @@ impl Document {
                 prototype: Default::default(),
                 opening: false,
                 audio: Default::default(),
+                system_drawing: false,
             },
             name,
             0.0,
@@ -619,6 +620,12 @@ impl Document {
             cur = n.parent?;
         }
         None
+    }
+
+    /// Whether the page `id` is on is drawn as the system's own graphics draw it: exports start and
+    /// end on whole page pixels and an unpainted frame inside one adds nothing to its size.
+    pub fn system_drawing(&self, id: NodeId) -> bool {
+        self.page_of(id).and_then(|p| self.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Page { system_drawing: true, .. }))
     }
 
     pub fn first_page(&self) -> Option<NodeId> {
