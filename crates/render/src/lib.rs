@@ -5,12 +5,14 @@
 //! runs identically on desktop, in tests and in the browser.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod area;
 pub mod backdrop;
 pub mod blur;
 pub mod boolean;
 pub mod dots;
 pub mod draw;
 mod export_depth;
+mod fine_edges;
 pub mod fx;
 pub mod glass;
 pub mod grain;
@@ -18,6 +20,7 @@ pub mod image_profile;
 mod image_stats;
 pub mod images;
 mod layer_budget;
+mod levels;
 pub mod lod;
 pub mod paint;
 pub mod pattern;
@@ -25,6 +28,7 @@ mod resample;
 pub mod retained;
 pub mod shader;
 pub mod shadow;
+mod system_curves;
 
 pub use dots::Dots;
 pub use draw::{at_layer_depth, layer_depth, node_outline, paint_bounds, stroke_fill, subtree_outline, ts_path};
@@ -904,6 +908,8 @@ mod spread_tests;
 mod stroke_fringe_tests;
 #[cfg(test)]
 mod stroke_reach_tests;
+#[cfg(test)]
+mod system_edge_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
