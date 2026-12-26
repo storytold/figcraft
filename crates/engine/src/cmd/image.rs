@@ -9,6 +9,7 @@ use super::{CommandSpec, ok};
 use crate::params::{f64_of, get, req_index, req_string, req_targets, string, targets};
 use crate::{EngineError, Result, Session, bad, spec};
 
+mod background;
 mod vectorize;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -85,6 +86,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids? (one layer), index? (an image fill; default its top visible one)} → {width, height}: the layer's box takes the image's whole rectangle as it is scaled and placed in the crop, so nothing of it is cropped away and the picture stays where it is on the page",
             true,
             resize_to_fit
+        ),
+        spec!(
+            "image.removeSolidBackground",
+            "Remove solid background",
+            "{ids? (one layer)} → {id, index, removed}: makes the opaque uniform background connected to the edges of the top visible still PNG fill transparent. Up to 8 million pixels and 8192 per side. Returns the number of pixels removed",
+            true,
+            background::remove
         ),
         spec!(
             "image.vectorize",
