@@ -819,4 +819,9 @@ fn a_hugging_note_pinned_to_the_bottom_grows_upwards_in_an_instance() {
     assert_eq!(bottom(&s, copy), 152.0);
     ex(&mut s, "node.set", json!({"id": bar, "props": {"height": 30}}));
     assert_eq!((bottom(&s, note), bottom(&s, copy)), (92.0, 152.0));
+    // Nor does an edit of the main that builds the instance's layers anew.
+    ex(&mut s, "node.set", json!({"id": card, "props": {"clip": false}}));
+    rect(&mut s, card, 5.0, 5.0, "#333333");
+    let copy = copy_of(&s, inst, note);
+    assert_eq!((node(&s, copy).height, bottom(&s, copy)), (height + 30.0, 152.0));
 }

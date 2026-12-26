@@ -693,34 +693,36 @@ fn distribute_flow_lines(items: &mut [Item], lines: &[Vec<usize>], inner_main: f
 }
 
 /// `n`'s box in its parent's space.
-fn bounds(n: &figcraft_doc::Node) -> figcraft_geom::Rect {
+pub fn bounds(n: &figcraft_doc::Node) -> Rect {
     figcraft_geom::transform_rect_bbox(n.transform, n.local_rect())
 }
 
-/// A frame resized to hug its content grows away from the side of its parent it is constrained to:
-/// it moves so its right or bottom side stays where it was in its bounds before, `was`. Any other
-/// constraint leaves it at its left and top. Only where constraints apply: in a frame, out of any
-/// auto layout flow.
-fn keep_pinned_side(doc: &mut Document, id: NodeId, was: figcraft_geom::Rect) {
-    let Some(n) = doc.node(id) else { return };
+/// Where the frame `n` in `parent`, resized to hug its content from the bounds `was`, goes in its
+/// parent's space (its bounds' top-left; `None` where it is): it grows away from the side of its
+/// parent it is constrained to, so its right or bottom side stays. Any other constraint, and an axis
+/// that doesn't hug, leaves it at its left and top. Only where constraints apply: in a frame, out of
+/// any auto layout flow.
+pub fn pinned_place(parent: &figcraft_doc::Node, n: &figcraft_doc::Node, was: Rect) -> Option<Point> {
+    if !parent.kind.is_frame_like() || (parent.layout.is_some() && !n.child_layout.absolute) {
+        return None;
+    }
     let now = bounds(n);
-    if (now.width() - was.width()).abs() < 1e-9 && (now.height() - was.height()).abs() < 1e-9 {
-        return;
+    let hugs = |s: Sizing| n.layout.is_some() && s == Sizing::Hug;
+    let (mut x, mut y) = (now.x0, now.y0);
+    if hugs(n.child_layout.sizing_h) && n.constraints.horizontal == HConstraint::Right && (now.width() - was.width()).abs() >= 1e-9 {
+        x = was.x1 - now.width();
     }
-    let free = |p: &figcraft_doc::Node| p.kind.is_frame_like() && (p.layout.is_none() || n.child_layout.absolute);
-    if !n.parent.and_then(|p| doc.node(p)).is_some_and(free) {
-        return;
+    if hugs(n.child_layout.sizing_v) && n.constraints.vertical == VConstraint::Bottom && (now.height() - was.height()).abs() >= 1e-9 {
+        y = was.y1 - now.height();
     }
-    let x = match n.constraints.horizontal {
-        HConstraint::Right => was.x1 - now.width(),
-        _ => now.x0,
-    };
-    let y = match n.constraints.vertical {
-        VConstraint::Bottom => was.y1 - now.height(),
-        _ => now.y0,
-    };
-    if x != now.x0 || y != now.y0 {
-        place(doc, id, x, y);
+    ((x, y) != (now.x0, now.y0)).then_some(Point::new(x, y))
+}
+
+/// Move the frame `id`, just resized from the bounds `was`, to its [`pinned_place`].
+fn keep_pinned_side(doc: &mut Document, id: NodeId, was: Rect) {
+    let Some(n) = doc.node(id) else { return };
+    if let Some(p) = n.parent.and_then(|p| doc.node(p)).and_then(|p| pinned_place(p, n, was)) {
+        place(doc, id, p.x, p.y);
     }
 }
 

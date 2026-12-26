@@ -484,6 +484,25 @@ fn fill_children_whose_tiny_clampings_add_up_past_the_tolerance_still_settle() {
     }
 }
 
+/// A frame of a fixed size cut to its own maximum stays at its left and top, whatever its constraints.
+#[test]
+fn a_fixed_frame_cut_to_its_maximum_stays() {
+    for mode in [LayoutMode::Horizontal, LayoutMode::Grid] {
+        let mut d = Document::new("t");
+        let p = d.first_page().unwrap();
+        let outer = d.create(p, NodeKind::Frame, "Outer", 0.0, 0.0, 200.0, 200.0).unwrap();
+        let f = d.create(outer, NodeKind::Frame, "Pill", 60.0, 60.0, 100.0, 100.0).unwrap();
+        let n = d.get_mut(f).unwrap();
+        n.layout = Some(AutoLayout { mode, padding: [0.0; 4], grid_columns: 1, grid_rows: 1, ..Default::default() });
+        (n.child_layout.sizing_h, n.child_layout.sizing_v) = (Sizing::Fixed, Sizing::Hug);
+        n.child_layout.max_w = Some(80.0);
+        n.constraints = figcraft_doc::Constraints { horizontal: HConstraint::Right, vertical: VConstraint::Bottom };
+        d.create(f, NodeKind::Rectangle, "R", 0.0, 0.0, 40.0, 40.0).unwrap();
+        layout_frame(&mut d, f, &NoMeasure);
+        assert_eq!(pos(&d, f), (60.0, 120.0, 80.0, 40.0), "{mode:?}");
+    }
+}
+
 /// "Set the constraint to the right": a hugging frame grows away from the side it is pinned to.
 #[test]
 fn a_hugging_frame_keeps_the_side_it_is_constrained_to() {
