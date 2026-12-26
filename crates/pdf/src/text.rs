@@ -37,7 +37,8 @@ struct Run {
 
 struct GlyphSelection<'a> {
     layout: &'a TextLayout,
-    style: usize,
+    /// The style's glyphs, ascending: the walk touches these only, not every glyph of the text.
+    indices: &'a [usize],
     chars: &'a [char],
 }
 
@@ -75,7 +76,8 @@ pub(crate) fn draw_text(ex: &mut Exporter, s: &mut Surface, n: &Node, xf: Affine
             decorations.extend(d.path());
         }
         let mut outlines = BezPath::new();
-        for g in glyph_of.remove(&k).unwrap_or_default().into_iter().filter_map(|i| layout.glyphs.get(i)) {
+        let indices = glyph_of.remove(&k).unwrap_or_default();
+        for g in indices.iter().filter_map(|i| layout.glyphs.get(*i)) {
             outlines.extend(g.path());
         }
         outlines.extend(decorations.iter());
@@ -91,7 +93,7 @@ pub(crate) fn draw_text(ex: &mut Exporter, s: &mut Surface, n: &Node, xf: Affine
             if embeddable && !real_text_written && !ex.opts.outline_text && layout.on_path.is_none() {
                 // The first fill writes the text itself; the rest paint its outlines on top.
                 real_text_written = true;
-                let mut rest = glyph_runs(ex, s, GlyphSelection { layout: &layout, style: k, chars: &chars }, p, frame);
+                let mut rest = glyph_runs(ex, s, GlyphSelection { layout: &layout, indices: &indices, chars: &chars }, p, frame);
                 rest.extend(decorations.iter());
                 ex.fill(s, &rest, FillRule::NonZero, p, frame);
             } else {
@@ -179,11 +181,12 @@ impl Exporter<'_> {
 /// Write the glyphs of style `style` as real text filled with `p` (layout space, mapped to the
 /// page by `gxf`). Returns the outlines of glyphs that can't be written as text.
 fn glyph_runs(ex: &mut Exporter, s: &mut Surface, selection: GlyphSelection<'_>, p: &Paint, frame: PaintFrame) -> BezPath {
-    let GlyphSelection { layout, style, chars } = selection;
+    let GlyphSelection { layout, indices, chars } = selection;
     let mut rest = BezPath::new();
     for line in &layout.lines {
         let mut run: Option<Run> = None;
-        for g in layout.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]).iter().filter(|g| g.style == style) {
+        let (from, to) = (indices.partition_point(|i| *i < line.glyph_start), indices.partition_point(|i| *i < line.glyph_end));
+        for g in indices.get(from..to).unwrap_or(&[]).iter().filter_map(|i| layout.glyphs.get(*i)) {
             // Glyphs at a variable font instance other than the default are outlined (an
             // embedded font draws its default instance).
             let has_source = g.char_end > g.char_start && g.char_end <= chars.len() && g.coords.is_empty();
