@@ -127,7 +127,7 @@ fn stacked(layer: BlendMode, blurred: bool, shadows: &[(&str, BlendMode, bool, b
     (n.blend, n.opacity, n.fills) = (layer, 0.5, vec![Paint::solid(Color::WHITE)]);
     for &(color, blend, show_behind, from_outline) in shadows {
         let color = Color::from_hex(color).unwrap();
-        let s = Shadow { color, offset: (60.0, 0.0), radius: 0.0, spread: 0.0, blend, show_behind, from_outline, ..Shadow::default() };
+        let s = Shadow { color, offset: (60.0, 0.0), radius: 0.0, spread: 0.0, blend, show_behind, from_outline };
         n.effects.push(Effect { kind: EffectKind::DropShadow(s), visible: true });
     }
     if blurred {
