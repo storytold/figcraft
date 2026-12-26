@@ -356,6 +356,12 @@ fn fills_opaque(doc: &Document, n: &Node, p: &Paint) -> bool {
 /// shows and blurred at the resolution its radius needs ([`outline_drop_shadow`]), not from a
 /// copy of the layer reaching past the view. `None`: the shadows come from the layer's pixels.
 pub fn outline_caster(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
+    outline_caster_at(doc, n, 1.0)
+}
+
+/// [`outline_caster`] in a render at `scale`, which tells how far on the page the small shadows of
+/// `n`'s children reach.
+pub(crate) fn outline_caster_at(doc: &Document, n: &Node, scale: f64) -> Option<Vec<Outline>> {
     #[cfg(test)]
     if FROM_PIXELS.with(std::cell::Cell::get) {
         return None;
@@ -372,21 +378,27 @@ pub fn outline_caster(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
     }
     // A frame that doesn't clip is its outline too while its children stay inside it (its
     // shadows ignore their spread).
-    let within = n.kind.is_frame_like() && !n.clip && children_within(doc, n);
+    let within = n.kind.is_frame_like() && !n.clip && children_within(doc, n, scale);
     outlines_with(doc, n, |f| f.visible && f.opacity > 0.0, within)
 }
 
 /// Whether everything the children of frame `n` paint (effects and all) lies inside its box, its
-/// rounded corners cut off: they then add nothing to the pixels its fill covers.
-fn children_within(doc: &Document, n: &Node) -> bool {
+/// rounded corners cut off: they then add nothing to the pixels its fill covers. In a render at
+/// `scale`, where the system draws the page: small shadows show further than bounds count them.
+fn children_within(doc: &Document, n: &Node, scale: f64) -> bool {
     let world = doc.world_transform(n.id);
     let det = world.determinant();
     if !(det.is_finite() && det.abs() > 1e-12) {
         return false;
     }
     let to_local = world.inverse();
+    let tail = if doc.system_drawing(n.id) { fx::SMALL_SHADOW_TAIL / scale } else { 0.0 };
+    let small = |s: &Shadow| s.radius > 0.0 && fx::small_shadow(s.radius * scale);
+    let casts_small = |c: &Node| c.visible && c.effects.iter().any(|e| e.shows() && matches!(&e.kind, EffectKind::DropShadow(s) if small(s)));
+    let reach = |c| if tail > 0.0 && doc.subtree(c).into_iter().filter_map(|c| doc.node(c)).any(casts_small) { tail } else { 0.0 };
     n.children.iter().filter(|c| doc.node(**c).is_some_and(|c| c.visible)).all(|c| {
         crate::draw::paint_bounds(doc, *c).is_some_and(|b| {
+            let b = b.inflate(reach(*c), reach(*c));
             [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)]
                 .into_iter()
                 .all(|p| crate::draw::in_box(n, to_local * figcraft_geom::Point::new(p.0, p.1)))

@@ -492,9 +492,9 @@ pub fn export_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
         .map(|b| if system { whole_pixels(b) } else { b })
 }
 
-/// `b` grown to whole page pixels. A side a hair off one (rounding) is on it.
+/// `b` grown to whole page pixels. A side that only the noise of arithmetic keeps off one is on it.
 fn whole_pixels(b: Rect) -> Rect {
-    const HAIR: f64 = 1e-3;
+    const HAIR: f64 = 1e-6;
     let side = |from: f64, to: f64| match ((from + HAIR).floor(), (to - HAIR).ceil()) {
         (a, b) if a < b => (a, b),
         // Next to nothing, on such a side: the pixels it is in.
