@@ -373,6 +373,7 @@ fn draw_roots(scene: &Document, roots: &[NodeId], view: &View, under: Option<&ba
         skip: &[],
         lod: false,
         preview: false,
+        canvas: false,
         magnified_image_pixels: false,
         under,
         time: 0.0,

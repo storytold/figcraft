@@ -101,6 +101,16 @@ fn an_export_of_a_page_drawn_as_the_system_draws_keeps_touching_boxes_where_they
         render_view_single(&d, other, &view, &opts).unwrap().pixel(6, 6).unwrap().red()
     };
     assert_eq!([false, true].map(|lod| (60..=68).contains(&tile(lod))), [true, false], "a pattern");
+    // A pattern of a layer filled with that pattern.
+    let outer = d.create(page, NodeKind::Rectangle, "Outer", 200.0, 0.0, 12.0, 12.0).unwrap();
+    d.get_mut(outer).unwrap().fills = d.node(filled).unwrap().fills.clone();
+    let PaintKind::Pattern(pattern) = &mut d.get_mut(filled).unwrap().fills[0].kind else { panic!("not a pattern") };
+    pattern.source = outer.0;
+    let tile = |lod| {
+        let opts = Options { background: Some(Color::WHITE), lod, ..Default::default() };
+        render_view_single(&d, other, &view, &opts).unwrap().pixel(6, 6).unwrap().red()
+    };
+    assert_eq!([false, true].map(|lod| (60..=68).contains(&tile(lod))), [true, false], "a pattern in a pattern");
 }
 
 #[test]

@@ -72,6 +72,7 @@ pub fn cell_pixmap(
         skip: &[],
         lod: false,
         preview: false,
+        canvas: preview,
         magnified_image_pixels: false,
         under: None,
         time,
@@ -86,7 +87,6 @@ pub fn cell_pixmap(
         bounds: &bounds,
     }
     .on_page_of(src.id);
-    let ctx = Ctx { system_edges: ctx.system_edges && !preview, ..ctx };
     let unrotated = src.transform.inverse();
     // The source is one level below the layer it fills, not a fresh render (#1082).
     let depth = crate::draw::layer_depth() + 1;
