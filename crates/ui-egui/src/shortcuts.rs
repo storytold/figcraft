@@ -250,9 +250,6 @@ pub(crate) fn handle_input(
         match ev {
             Event::ModifiersChanged(m) => {
                 held = *m;
-                if !m.command && std::mem::take(&mut app.ui.pending_select_area) {
-                    run_binding(app, "select.area");
-                }
             }
             Event::WindowFocused(false) => {
                 held = Modifiers::NONE;
