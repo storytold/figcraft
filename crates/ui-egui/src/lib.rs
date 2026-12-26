@@ -1013,6 +1013,8 @@ pub struct UiState {
     pub plugin_form: Option<plugins_ui::PluginForm>,
     /// The plugins whose docked panels were open last frame: a newly docked one shows its tab.
     pub docked_plugins: Vec<String>,
+    /// Last selected docked plugin, retained when another sidebar tab is in front.
+    pub docked_plugin: Option<String>,
     /// Live sessions: remote cursors as drawn, the Join dialog.
     pub live: live::LiveUi,
     /// Home ▸ Online.
@@ -1188,6 +1190,7 @@ impl Default for UiState {
             plugins_manage: plugins_ui::PluginsWindow::default(),
             plugin_form: None,
             docked_plugins: Vec::new(),
+            docked_plugin: None,
             live: live::LiveUi::default(),
             online: online::OnlineUi::default(),
             confirm_close: false,
