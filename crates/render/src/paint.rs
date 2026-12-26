@@ -53,6 +53,16 @@ pub fn composite(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, b
     }
 }
 
+/// [`composite`] on a page that the system's own graphics draw or not
+/// ([`figcraft_doc::Document::system_drawing`]): there plus lighter adds the alphas up too.
+pub(crate) fn composite_on(system: bool, dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, blend: BlendMode) {
+    if system && blend == BlendMode::PlusLighter {
+        crate::fx::plus_lighter_adding_alpha(dst, at, src, opacity);
+    } else {
+        composite(dst, at, src, opacity, blend);
+    }
+}
+
 fn stops(g: &Gradient, opacity: f32) -> Vec<GradientStop> {
     g.sorted_stops().into_iter().map(|s| GradientStop::new(s.position, ts_color(s.color.with_alpha(s.color.a * opacity)))).collect()
 }

@@ -225,7 +225,7 @@ impl Exporter<'_> {
         let mut out: Vec<Level> = Vec::new();
         for (j, scope) in self.scopes.iter().enumerate() {
             let (opacity, blend, clip) = scope.onto(doc, around)?;
-            out.push(Level { pix: below, opacity, blend, clip });
+            out.push(Level { pix: below, opacity, blend, system_drawing: doc.system_drawing(first), clip });
             let Some(next) = self.scopes.get(j + 1) else { break };
             let start = next.start()?;
             let layers = scope.layers();
@@ -343,6 +343,7 @@ pub(crate) struct Level {
     pix: Pixmap,
     opacity: f32,
     blend: BlendMode,
+    system_drawing: bool,
     clip: Option<tiny_skia::Mask>,
 }
 
@@ -351,7 +352,8 @@ fn within<R>(levels: &[Level], below: Option<&backdrop::Under<'_>>, f: &dyn Fn(O
     match levels.split_first() {
         None => f(below),
         Some((l, rest)) => {
-            let u = backdrop::Under { pix: &l.pix, at: (0, 0), opacity: l.opacity, blend: l.blend, clip: l.clip.as_ref(), replaces: false, below };
+            let (opacity, blend, clip) = (l.opacity, l.blend, l.clip.as_ref());
+            let u = backdrop::Under { opacity, blend, system_drawing: l.system_drawing, clip, ..backdrop::Under::new(&l.pix, (0, 0), below) };
             within(rest, Some(&u), f)
         }
     }

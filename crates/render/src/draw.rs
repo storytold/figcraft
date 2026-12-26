@@ -71,11 +71,7 @@ impl Ctx<'_, '_> {
     /// [`crate::paint::composite`] as this page is drawn: on one the system draws
     /// ([`Ctx::system_drawing`]) plus lighter adds the alphas up with the colours.
     fn composite(&self, dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, blend: BlendMode) {
-        if self.system_drawing && blend == BlendMode::PlusLighter {
-            crate::fx::plus_lighter_adding_alpha(dst, at, src, opacity);
-        } else {
-            crate::paint::composite(dst, at, src, opacity, blend);
-        }
+        crate::paint::composite_on(self.system_drawing, dst, at, src, opacity, blend);
     }
 }
 
@@ -1155,7 +1151,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let has_inner = shape.is_some() && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_)));
         // Backdrops further down see this layer composited onto `pix` (over its backdrop, when
         // that is kept apart for now).
-        let under = Under { opacity: op, blend: n.blend, ..Under::new(pix, (lx, ly), ctx.under) };
+        let under = Under { opacity: op, blend: n.blend, system_drawing: ctx.system_drawing, ..Under::new(pix, (lx, ly), ctx.under) };
         let over_back = first_back.as_ref().filter(|_| casts).map(|b| Under::new(b, (0, 0), Some(&under)));
         let content_under = over_back.as_ref().unwrap_or(&under);
         let sub = Ctx { under: Some(content_under), casting: ctx.casting || through, ..*ctx };
