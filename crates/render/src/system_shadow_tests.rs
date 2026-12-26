@@ -4,7 +4,7 @@
 use figcraft_color::{Color, Paint};
 use figcraft_doc::{Document, Effect, EffectKind, NodeKind, Shadow};
 
-use crate::{Options, View, render_view};
+use crate::{Options, View, render_view, render_view_single};
 
 /// The alpha a black shadow of `radius` leaves on the six pixels across the edge of a big white
 /// box, from inside to outside of what casts it. `inner`: an inner shadow along its left side (the
@@ -97,5 +97,40 @@ fn the_tail_of_a_small_shadow_is_not_cut() {
             assert_eq!(alpha(&d, f64::from(x)), *a, "drawn by itself, {x} pixels in");
         }
         d.get_mut(on).unwrap().effects.clear();
+    }
+}
+
+/// A child's small shadow that shows past its frame's edge is in the shadow the frame casts, as
+/// it is in one cast from the frame's pixels.
+#[test]
+fn the_tail_of_a_childs_small_shadow_casts_the_frames_shadow_too() {
+    let mut d = Document::new("child");
+    let page = d.first_page().unwrap();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let card = d.create(page, NodeKind::Frame, "Card", 10.0, 10.0, 30.0, 30.0).unwrap();
+    let child = d.create(card, NodeKind::Rectangle, "Child", 5.0, 5.0, 24.5, 10.0).unwrap();
+    let shadow = |x: f64, radius: f64| {
+        let s = Shadow { color: Color::BLACK, offset: (x, 0.0), radius, spread: 0.0, ..Shadow::default() };
+        vec![Effect { kind: EffectKind::DropShadow(s), visible: true }]
+    };
+    let n = d.get_mut(card).unwrap();
+    (n.fills, n.clip, n.effects) = (vec![Paint::solid(Color::WHITE)], false, shadow(30.0, 0.0));
+    let n = d.get_mut(child).unwrap();
+    // Counted by its bounds, the child's shadow ends a tenth of a unit inside the card.
+    (n.fills, n.effects) = (vec![Paint::solid(Color::WHITE)], shadow(0.0, 0.25));
+    let v = |scale: f64| View { origin: (0.0, 0.0), scale, width: (90.0 * scale) as u32, height: (50.0 * scale) as u32 };
+    let opts = Options { background: Some(Color::TRANSPARENT), ..Default::default() };
+    for scale in [1.0, 0.5, 2.0] {
+        let new = render_view_single(&d, page, &v(scale), &opts).unwrap();
+        crate::shadow::FROM_PIXELS.with(|f| f.set(true));
+        let pixels = render_view_single(&d, page, &v(scale), &opts);
+        crate::shadow::FROM_PIXELS.with(|f| f.set(false));
+        // Past the card's shadow, which ends at 70, on the child's middle.
+        let at = |p: &tiny_skia::Pixmap| p.pixel((70.0 * scale) as u32, (20.0 * scale) as u32).unwrap().alpha();
+        let pixels = pixels.unwrap();
+        let off = new.data().iter().zip(pixels.data()).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(at(&new) > 0 && off <= Some(2), "scale {scale}: {} {off:?}", at(&new));
     }
 }

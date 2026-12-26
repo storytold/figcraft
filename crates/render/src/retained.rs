@@ -460,7 +460,7 @@ fn to_px(r: Rect, scale: f64, px: (i64, i64)) -> Option<Px> {
 }
 
 /// Page areas a change to `id` in `doc` affects on `page`; `None` when only a full render will do.
-fn changed_areas(doc: &Document, page: NodeId, id: NodeId, lod: bool, out: &mut Vec<Rect>) -> Option<()> {
+fn changed_areas(doc: &Document, page: NodeId, id: NodeId, (lod, scale): (bool, f64), out: &mut Vec<Rect>) -> Option<()> {
     let Some(n) = doc.node(id) else { return Some(()) };
     if n.is_page() {
         // Page background, page order or top-level layers.
@@ -478,11 +478,11 @@ fn changed_areas(doc: &Document, page: NodeId, id: NodeId, lod: bool, out: &mut 
         }
         out.push(draw::paint_bounds(doc, parent)?);
     }
-    ancestor_areas(doc, id, lod, out)
+    ancestor_areas(doc, id, (lod, scale), out)
 }
 
 /// The areas of the ancestors of `id` that a change to it affects, beyond its own.
-fn ancestor_areas(doc: &Document, id: NodeId, lod: bool, out: &mut Vec<Rect>) -> Option<()> {
+fn ancestor_areas(doc: &Document, id: NodeId, (lod, scale): (bool, f64), out: &mut Vec<Rect>) -> Option<()> {
     // Ancestors that paint from their children's pixels (booleans, effects, masks), or draw them
     // again (repeats): all of them.
     for a in doc.ancestors(id) {
@@ -492,7 +492,7 @@ fn ancestor_areas(doc: &Document, id: NodeId, lod: bool, out: &mut Vec<Rect>) ->
         }
         // Not one whose effects are shadows cast from its outline in this render: what its
         // children paint inside it changes neither the outline nor the shadows.
-        let from_pixels = an.effects.iter().any(|e| e.visible) && draw::outline_cast(doc, an, lod).is_none();
+        let from_pixels = an.effects.iter().any(|e| e.visible) && draw::outline_cast(doc, an, lod, scale).is_none();
         if matches!(an.kind, NodeKind::BooleanOp { .. }) || an.is_mask || from_pixels || doc.shown_repeat(an).is_some() {
             out.push(draw::paint_bounds(doc, a)?);
         }
@@ -502,15 +502,15 @@ fn ancestor_areas(doc: &Document, id: NodeId, lod: bool, out: &mut Vec<Rect>) ->
 
 /// Page areas in which `id` looks different in `after` than in `before` (where it was and where
 /// it is now, and what of its ancestors follows); `None` when only a full render will do.
-fn edited_areas(before: &Document, after: &Document, page: NodeId, id: NodeId, lod: bool, out: &mut Vec<Rect>) -> Option<()> {
+fn edited_areas(before: &Document, after: &Document, page: NodeId, id: NodeId, (lod, scale): (bool, f64), out: &mut Vec<Rect>) -> Option<()> {
     // A vector whose points moved looks different only around them.
     if let Some(area) = moved_points_area(before, after, page, id) {
         out.push(area);
-        ancestor_areas(before, id, lod, out)?;
-        return ancestor_areas(after, id, lod, out);
+        ancestor_areas(before, id, (lod, scale), out)?;
+        return ancestor_areas(after, id, (lod, scale), out);
     }
-    changed_areas(before, page, id, lod, out)?;
-    changed_areas(after, page, id, lod, out)
+    changed_areas(before, page, id, (lod, scale), out)?;
+    changed_areas(after, page, id, (lod, scale), out)
 }
 
 /// Vectors with more points than this are drawn again whole when they change.
@@ -693,7 +693,7 @@ fn patch(
             if in_pattern_source(doc, s, id) || in_pattern_source(&last.doc, &last.sensitive, id) {
                 return None;
             }
-            edited_areas(&last.doc, doc, page, id, lod, &mut areas)?;
+            edited_areas(&last.doc, doc, page, id, (lod, view.scale), &mut areas)?;
         }
         // Small shadows the system draws show a little past the areas they are counted in.
         let reach = if doc.system_drawing(page) { reach + crate::fx::SMALL_SHADOW_TAIL as i64 } else { reach };
