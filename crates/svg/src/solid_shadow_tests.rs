@@ -1,5 +1,6 @@
 //! Drop shadows cast from the layer's outline, filled solid ([`Shadow::from_outline`]), beside others.
 
+use base64::Engine;
 use figcraft_color::{Color, Paint};
 use figcraft_doc::{Document, Effect, EffectKind, NodeKind, Shadow};
 
@@ -47,7 +48,8 @@ fn other_shadows_beside_it_still_come_from_the_pixels() {
     }
 }
 
-/// Under a blurred layer that hides it, a shadow comes from the pixels: they are what hides it.
+/// Under a blurred layer that hides it, a shadow is drawn in the layer's filter, whose pixels are
+/// what hides it; it is still cast from the outline, spread, not from those pixels.
 #[test]
 fn a_shadow_hidden_by_a_blurred_layer_is_cut_out_by_its_pixels() {
     for (show_behind, pixels, spread, kind) in [
@@ -71,5 +73,13 @@ fn a_shadow_hidden_by_a_blurred_layer_is_cut_out_by_its_pixels() {
             (pixels, pixels),
             "shows behind {show_behind}, spread {spread}: {svg}"
         );
+        if !show_behind {
+            let offset = svg.split_once("<feOffset in=\"").unwrap().1.split_once('"').unwrap().0;
+            let image = svg.split("<feImage ").find(|i| i.contains(&format!("result=\"{offset}\""))).expect("the shadow is cast from an image");
+            let b64 = image.split_once("base64,").unwrap().1.split_once('"').unwrap().0;
+            let image = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
+            assert!(image.contains(r##"fill="#000000""##), "the outline, opaque: {image}");
+            assert_eq!(image.contains(r#"stroke-width="6""#), spread > 0.0, "grown by the spread: {image}");
+        }
     }
 }

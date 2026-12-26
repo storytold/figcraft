@@ -190,3 +190,28 @@ fn a_group_casts_from_its_pixels() {
     d.get_mut(g).unwrap().effects = vec![shadow((0.0, 50.0), 0.0)];
     assert_eq!(alphas(&d, g, [(40, 90), (60, 90)]), [255, 0]);
 }
+
+/// A colour emoji has no outline to cast from, or one that isn't what it draws: its shadow comes from
+/// its pixels. (Skips where the machine has no colour emoji face: no font ships here.)
+#[test]
+fn a_colour_emoji_casts_from_its_pixels() {
+    figcraft_text::scan_system_fonts();
+    let face =
+        figcraft_text::db().write().unwrap().emoji_fallbacks().into_iter().find(|f| f.has_color()).map(|f| (f.family.clone(), f.style.clone()));
+    let Some((family, style)) = face else { return };
+    let shadowed = |from_outline| {
+        let mut d = Document::new("emoji");
+        let p = d.first_page().unwrap();
+        let mut t = figcraft_doc::TextData::new("\u{1F600}");
+        (t.style.font_family, t.style.font_style, t.style.font_size) = (family.clone(), style.clone(), 40.0);
+        let n = d.create(p, NodeKind::Text(t.into()), "T", 10.0, 0.0, 100.0, 60.0).unwrap();
+        let s = Shadow { color: Color::BLACK, offset: (0.0, 70.0), radius: 0.0, from_outline, ..Shadow::default() };
+        d.get_mut(n).unwrap().effects = vec![Effect { kind: EffectKind::DropShadow(s), visible: true }];
+        let mut pix = Pixmap::new(140, 140).unwrap();
+        render_nodes_into(&d, &[n], &View { origin: (0.0, 0.0), scale: 1.0, width: 140, height: 140 }, &mut pix);
+        pix.pixels()[140 * 70..].iter().map(|p| p.alpha()).collect::<Vec<_>>()
+    };
+    let marked = shadowed(true);
+    assert!(marked.iter().filter(|a| **a == 255).count() > 200, "the emoji's shadow");
+    assert!(marked == shadowed(false), "cast from the pixels");
+}

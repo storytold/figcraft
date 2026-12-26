@@ -73,7 +73,8 @@ struct Casters {
     /// Of the shadows marked [`Shadow::from_outline`].
     solid: Option<Vec<Outline>>,
     /// The layer's own pixels, moved past its paints, hide its shadows (see
-    /// [`shadow::hiding_cover`](figcraft_render::shadow::hiding_cover)): only its filter has them.
+    /// [`shadow::hiding_cover`](figcraft_render::shadow::hiding_cover)): only its filter has them,
+    /// so it draws those shadows, from the outline still.
     blurred: bool,
     /// Of the others, those with a spread.
     silhouette: Option<Vec<Outline>>,
@@ -488,7 +489,7 @@ impl W<'_> {
                 .empty();
         }
         let cover = self.cover_input(n, xf, false);
-        let cast = if blurred { "la" } else { "SourceAlpha" };
+        let pixels = if blurred { "la" } else { "SourceAlpha" };
         let knock = if cover.is_some() {
             "cover"
         } else if blurred {
@@ -503,18 +504,22 @@ impl W<'_> {
         for (i, e) in fx.iter().enumerate() {
             let EffectKind::DropShadow(s) = &e.kind else { continue };
             let sid = format!("s{i}");
-            let src = if s.spread != 0.0 {
+            let outline = cast.solid.as_deref().filter(|_| s.from_outline).and_then(|o| self.outline_input(o, s.spread, xf, &format!("s{i}m")));
+            let src = if let Some(o) = &outline {
+                self.defs.raw(o);
+                format!("s{i}m")
+            } else if s.spread != 0.0 {
                 let mid = format!("s{i}m");
                 self.defs
                     .tag("feMorphology")
-                    .attr("in", cast)
+                    .attr("in", pixels)
                     .attr("operator", if s.spread > 0.0 { "dilate" } else { "erode" })
                     .attr("radius", num(s.spread.abs()))
                     .attr("result", &mid)
                     .empty();
                 mid
             } else {
-                cast.to_string()
+                pixels.to_string()
             };
             self.defs.tag("feOffset").attr("in", &src).attr("dx", num(s.offset.0)).attr("dy", num(s.offset.1)).empty();
             self.defs.tag("feGaussianBlur").attr("stdDeviation", num(s.radius / 2.0)).empty();
@@ -1284,16 +1289,29 @@ impl W<'_> {
     /// The area `n`'s paints cover, as a filter input named `cover` (an image of its outlines
     /// through `xf`), when its drop shadows hide behind it there (see
     /// [`shadow::hiding_cover`](figcraft_render::shadow::hiding_cover)).
-    fn cover_input(&self, n: &Node, xf: Affine, from_outline: bool) -> Option<String> {
+    fn cover_input(&mut self, n: &Node, xf: Affine, from_outline: bool) -> Option<String> {
         let cover = figcraft_render::shadow::hiding_cover(self.doc, n, from_outline)?;
-        let b = cover
+        self.outline_input(&cover, 0.0, xf, "cover")
+    }
+
+    /// `outlines` (local, through `xf`) grown or shrunk by `spread`, as a filter input named
+    /// `result`: an image of them, opaque.
+    fn outline_input(&mut self, outlines: &[Outline], spread: f64, xf: Affine, result: &str) -> Option<String> {
+        // Mitres reach past the spread, in the outline's own units.
+        let reach = if spread.is_finite() { spread.max(0.0) * SPREAD_MITER_LIMIT } else { 0.0 };
+        let [a, b_, c, d, _, _] = xf.as_coeffs();
+        let b = outlines
             .iter()
             .map(|(p, _)| figcraft_geom::transform_rect_bbox(xf, figcraft_geom::Shape::bounding_box(p)))
             .reduce(|a, b| a.union(b))?
-            .inflate(1.0, 1.0);
+            .inflate(reach * a.hypot(c) + 1.0, reach * b_.hypot(d) + 1.0);
         if !(b.width() > 0.0 && b.height() > 0.0 && [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())) {
             return None;
         }
+        // The image is a document of its own: what it refers to goes in it.
+        let defs = std::mem::replace(&mut self.defs, SvgWriter::fragment());
+        let paths = self.spread_paths(outlines, spread, xf, "#000000");
+        let own = std::mem::replace(&mut self.defs, defs).finish();
         let mut img = SvgWriter::fragment();
         img.tag("svg")
             .attr("xmlns", SVG_NS)
@@ -1301,13 +1319,8 @@ impl W<'_> {
             .attr("width", num(b.width()))
             .attr("height", num(b.height()))
             .open();
-        for (p, rule) in &cover {
-            img.tag("path")
-                .attr("transform", matrix(xf))
-                .attr("d", path_d(p))
-                .attr_opt("fill-rule", (*rule == figcraft_render::FillRule::EvenOdd).then_some("evenodd"))
-                .empty();
-        }
+        img.raw(&own);
+        img.raw(&paths);
         img.close();
         let b64 = base64::engine::general_purpose::STANDARD.encode(img.finish());
         let mut out = SvgWriter::fragment();
@@ -1318,7 +1331,7 @@ impl W<'_> {
             .attr("width", num(b.width()))
             .attr("height", num(b.height()))
             .attr("preserveAspectRatio", "none")
-            .attr("result", "cover")
+            .attr("result", result)
             .empty();
         Some(out.finish())
     }
