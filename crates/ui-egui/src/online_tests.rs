@@ -117,11 +117,12 @@ impl LiveLink for Link {
             Some(Admin::Files) => AdminReply::Files(
                 s.files
                     .iter()
-                    .map(|id| FileInfo {
+                    .enumerate()
+                    .map(|(i, id)| FileInfo {
                         id: id.clone(),
                         name: format!("File {id}"),
-                        created: 1,
-                        updated: 1_791_800_000,
+                        created: 1 + i as u64,
+                        updated: 1_791_800_000 - i as u64,
                         seq: 1,
                         bytes: 9,
                         people: 0,

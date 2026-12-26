@@ -47,3 +47,43 @@ fn a_server_key_lists_every_file_and_removes_one_after_asking() {
     assert_eq!(inspect["online"]["serverFiles"]["files"], json!([{"file": "k2", "name": "File k2"}]), "its row goes");
     assert!(!inspect.to_string().contains("ServerKey"), "the key never shows");
 }
+
+#[test]
+fn server_file_search_filters_locally_and_confirms_the_matching_file() {
+    let (mut h, script) = harness(vec![]);
+    script.lock().unwrap().files = vec!["k2".into(), "k1".into(), "k3".into()];
+    h.app.session.prefs.publish_server = SERVER.into();
+    h.app.ui.live.share_key = Some((SERVER.into(), "ServerKey".into()));
+    let shapes = open(&mut h);
+    let shapes = click(&mut h, &shapes, "Files on a server…");
+    let shapes = click(&mut h, &shapes, "Show files");
+    let requests = script.lock().unwrap().asked.len();
+    let first = |shapes: &[_]| {
+        ["File k1", "File k2", "File k3"]
+            .into_iter()
+            .min_by(|a, b| {
+                let y = |name| crate::live_tests::text_center(shapes, name).y;
+                y(a).total_cmp(&y(b))
+            })
+            .unwrap()
+    };
+    let shapes = click(&mut h, &shapes, "Alphabetical");
+    assert_eq!(first(&shapes), "File k1");
+    let shapes = click(&mut h, &shapes, "Date created");
+    assert_eq!(first(&shapes), "File k3");
+    let shapes = click(&mut h, &shapes, "Last modified");
+    assert_eq!(first(&shapes), "File k2");
+    click(&mut h, &shapes, "Search server files");
+    h.frame(vec![egui::Event::Text("absent".into())]);
+    assert!(has_text(&h.frames(2), "0 files"));
+    h.frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+    let shapes = h.frames(2);
+    assert!(has_text(&shapes, "File k1") && has_text(&shapes, "File k2"));
+    h.frame(vec![egui::Event::Text(" K2 ".into())]);
+    let shapes = h.frames(2);
+    assert!(has_text(&shapes, "File k2") && !has_text(&shapes, "File k1"));
+    assert_eq!(script.lock().unwrap().asked.len(), requests);
+    let shapes = click(&mut h, &shapes, "Remove from server…");
+    assert!(has_text(&shapes, "Remove File k2 from share.example?"));
+    assert_eq!(script.lock().unwrap().files.len(), 3);
+}
