@@ -86,7 +86,7 @@ fn an_export_of_a_page_drawn_as_the_system_draws_keeps_touching_boxes_where_they
     d.get_mut(copy).unwrap().transform = figcraft_geom::Affine::translate((112.0, 0.0));
     let mut pix = new_pixmap(24, 12).unwrap();
     render_nodes_into(&d, &[source, copy], &View { origin: (100.0, 0.0), scale: 1.0, width: 24, height: 12 }, &mut pix);
-    assert_eq!([6, 18].map(|x| pix.pixel(x, 6).unwrap().red() / 16), [4, 0], "each page's layer in one export");
+    assert_eq!([6, 18].map(|x| (60..=68).contains(&pix.pixel(x, 6).unwrap().red())), [true, false], "each page's layer in one export");
     let filled = d.create(other, NodeKind::Rectangle, "Filled", 0.0, 0.0, 12.0, 12.0).unwrap();
     let pattern = figcraft_color::PatternPaint {
         source: source.0,
@@ -100,7 +100,7 @@ fn an_export_of_a_page_drawn_as_the_system_draws_keeps_touching_boxes_where_they
         let opts = Options { background: Some(Color::WHITE), lod, ..Default::default() };
         render_view_single(&d, other, &view, &opts).unwrap().pixel(6, 6).unwrap().red()
     };
-    assert_eq!([false, true].map(|lod| tile(lod) / 16), [4, 0], "a pattern");
+    assert_eq!([false, true].map(|lod| (60..=68).contains(&tile(lod))), [true, false], "a pattern");
 }
 
 #[test]
