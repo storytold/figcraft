@@ -292,8 +292,9 @@ fn side_strokes(n: &Node) -> Option<Arc<BezPath>> {
         cut_side_strokes(n, &figcraft_doc::geometry::shape_path(n)?, sides)
     } else if c.uniform() == Some(0.0) {
         figcraft_pathops::rect_side_strokes(n.width, n.height, sides, props.align)
-    } else if c.style.is_round() && !(c.smooth_by_side && c.smoothing > 0.0) {
-        figcraft_pathops::rounded_side_strokes(n.width, n.height, c.radii, c.smoothing, sides, props.align)
+    } else if c.style.is_round() {
+        let rounded = if c.smooth_by_side { figcraft_geom::rounded_rect_by_side } else { figcraft_geom::rounded_rect };
+        figcraft_pathops::side_strokes_along(rounded, n.width, n.height, c.radii, c.smoothing, sides, props.align)
     } else {
         cut_side_strokes(n, &figcraft_doc::geometry::shape_path(n)?, sides)
     }))
