@@ -83,7 +83,7 @@ impl Casters {
     fn new(doc: &Document, n: &Node) -> Self {
         let solid = figcraft_render::shadow::solid_outline(doc, n);
         let blurred = n.effects.iter().any(|e| matches!(e.kind, EffectKind::LayerBlur(_)) && e.reach() > 0.0);
-        let spreads = |s: &Shadow| s.spread != 0.0 && !(s.from_outline && solid.is_some() && (s.show_behind || !blurred));
+        let spreads = |s: &Shadow| s.spread != 0.0 && !(s.from_outline && solid.is_some()) && !(s.from_outline && !s.show_behind && blurred);
         let any = n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if spreads(s)));
         let silhouette = if any { figcraft_render::shadow::silhouette(doc, n) } else { None };
         Casters { solid, blurred, silhouette }
@@ -95,7 +95,10 @@ impl Casters {
 
     /// What casts `s`; `None`: the layer's pixels.
     fn of(&self, s: &Shadow) -> Option<&[Outline]> {
-        let solid = self.solid.as_deref().filter(|_| s.from_outline && (s.show_behind || !self.blurred));
+        if s.from_outline && !s.show_behind && self.blurred {
+            return None;
+        }
+        let solid = self.solid.as_deref().filter(|_| s.from_outline);
         solid.or_else(|| self.silhouette.as_deref().filter(|_| s.spread != 0.0))
     }
 }
