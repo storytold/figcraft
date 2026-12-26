@@ -100,7 +100,8 @@ fn an_export_of_a_page_drawn_as_the_system_draws_keeps_touching_boxes_where_they
         let opts = Options { background: Some(Color::WHITE), lod, ..Default::default() };
         render_view_single(&d, other, &view, &opts).unwrap().pixel(6, 6).unwrap().red()
     };
-    assert_eq!([false, true].map(|lod| (60..=68).contains(&tile(lod))), [true, false], "a pattern");
+    assert!((60..=68).contains(&tile(false)), "a pattern: {}", tile(false));
+    assert_eq!(tile(true), 0, "a pattern in a preview");
     // A pattern of a layer filled with that pattern.
     let outer = d.create(page, NodeKind::Rectangle, "Outer", 200.0, 0.0, 12.0, 12.0).unwrap();
     d.get_mut(outer).unwrap().fills = d.node(filled).unwrap().fills.clone();
@@ -110,7 +111,8 @@ fn an_export_of_a_page_drawn_as_the_system_draws_keeps_touching_boxes_where_they
         let opts = Options { background: Some(Color::WHITE), lod, ..Default::default() };
         render_view_single(&d, other, &view, &opts).unwrap().pixel(6, 6).unwrap().red()
     };
-    assert_eq!([false, true].map(|lod| (60..=68).contains(&tile(lod))), [true, false], "a pattern in a pattern");
+    assert!((60..=68).contains(&tile(false)), "a pattern in a pattern: {}", tile(false));
+    assert_eq!(tile(true), 0, "a pattern in a pattern in a preview");
 }
 
 #[test]
