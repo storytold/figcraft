@@ -195,13 +195,13 @@ pub fn blur(p: &mut Pixmap, sigma: f64) {
     transpose(&a, p.data_mut().as_chunks_mut::<4>().0, h, w);
 }
 
-/// The deviation (pixels) from which the system's graphics blur a backdrop at half its size, and
+/// The deviation (pixels) from which such an app blurs a backdrop at half its size, and
 /// the widest one drawn before halving again: a deviation so many small pixels wide has no detail
 /// left that a smaller size would lose.
 const HALVED_FROM: f64 = 9.0;
 const HALVED_AGAIN_FROM: f64 = 40.0;
 
-/// Blur the backdrop `p` as the system's own graphics do: a Gaussian of deviation `sigma` pixels,
+/// Blur the backdrop `p` as an app that draws with the system's graphics exports it: a Gaussian of deviation `sigma` pixels,
 /// drawn on fewer pixels where it is wide. `origin`: a point of the layer, `pad` pixels less each
 /// way than on `p`, that the larger pixels line up with, so every part of a render draws the same.
 pub(crate) fn system_blur(p: &mut Pixmap, sigma: f64, origin: (f64, f64), pad: u32) {
