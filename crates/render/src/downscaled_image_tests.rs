@@ -232,8 +232,8 @@ fn a_fitted_image_scaled_as_the_system_does_is_opaque_to_its_edges() {
     assert_eq!(pix.pixels().iter().map(|p| p.alpha()).collect::<Vec<u8>>(), [0, 128, 255, 255, 128, 0]);
 }
 
-/// Halving an image, an odd last row or column is a pixel of its own: shown at half its size, it is
-/// not mixed with the one before it, and takes its share of the edge.
+/// Halving an image, an odd last row or column is a pixel of its own: shown at two fifths of its
+/// size, it is not mixed with the one before it.
 #[test]
 fn an_image_of_odd_size_is_halved_from_its_own_pixels() {
     let nine = |lit: fn(usize) -> bool| {
@@ -285,4 +285,37 @@ fn a_turned_image_is_drawn_from_its_small_copy_alone() {
         render_view(&d, page, &View { origin: (0.0, 0.0), scale: 0.2, width: 60, height: 60 }, &Options::default()).unwrap();
         assert_eq!(crate::images::cached_sides(key), sides, "{key}");
     }
+}
+
+/// Halved, two by two pixels come to their average down to a whole level: 10, 11, 11 and 11 to 10.
+#[test]
+fn halved_pixels_round_down() {
+    let mut img = Pixmap::new(4, 4).unwrap();
+    for (i, c) in img.data_mut().chunks_exact_mut(4).enumerate() {
+        let v = if i % 2 == 0 && (i / 4) % 2 == 0 { 10 } else { 11 };
+        c.copy_from_slice(&[v, v, v, 255]);
+    }
+    let pix = system_export("quads", &img, ImageScaleMode::Fill, 0.5);
+    assert_eq!(pix.pixel(0, 0).unwrap().red(), 10);
+    assert_eq!(pix.pixel(1, 1).unwrap().red(), 10);
+}
+
+/// A tile is scaled to whole pixels, rounded up, and laid side by side: one 3 pixels wide at half its
+/// size takes 2, and so does each after it.
+#[test]
+fn tiles_are_whole_pixels_wide() {
+    let mut img = Pixmap::new(3, 3).unwrap();
+    for (i, c) in img.data_mut().chunks_exact_mut(4).enumerate() {
+        c.copy_from_slice(if i % 3 == 0 { &[0, 0, 0, 255] } else { &[255, 255, 255, 255] });
+    }
+    let (mut d, page) = image_doc("tiles", &img, ImageScaleMode::Tile);
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let r = d.node(page).unwrap().children[0];
+    d.get_mut(r).unwrap().width = 24.0;
+    let pix = render_view(&d, page, &View { origin: (0.0, 0.0), scale: 0.5, width: 12, height: 1 }, &Options::default()).unwrap();
+    let reds: Vec<u8> = (0..12).map(|x| pix.pixel(x, 0).unwrap().red()).collect();
+    assert!(reds.chunks(2).all(|two| two == &reds[..2]), "{reds:?}");
+    assert!(reds[0] < reds[1], "{reds:?}");
 }

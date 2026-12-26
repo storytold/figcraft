@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use figcraft_color::{BlendMode, Paint, PaintKind};
+use figcraft_color::{BlendMode, ImagePaint, ImageScaleMode, Paint, PaintKind};
 use figcraft_doc::{Document, Effect, EffectKind, GrainAnchor, Node, NodeId, NodeKind, StrokeAlign, StrokeJoin};
 use figcraft_geom::{Affine, BezPath, Rect, Shape};
 use figcraft_pathops::PathOpsError;
@@ -201,10 +201,47 @@ fn scaled_by_the_system(ctx: &Ctx, p: &Paint, (w, h): (f64, f64), path: &tiny_sk
         return None;
     }
     let device = ts_transform(xf);
+    if img.scale_mode == ImageScaleMode::Tile {
+        return system_tile(ctx, img, device, p.opacity.clamp(0.0, 1.0));
+    }
     let takes = |placed| crate::resample::takes(device.pre_concat(placed));
     let (image, transform) = crate::paint::whole_image(img, (w, h), ctx.time, ctx.doc, takes)?;
     on_device_pixels(path, xf, limit, p.opacity.clamp(0.0, 1.0), |device, area, clip| {
         crate::resample::system(&image, device.pre_concat(transform), area, clip)
+    })
+}
+
+/// The longest side of an image tile scaled ahead of repeating it, in device pixels.
+const MAX_TILE: u32 = 4096;
+
+/// The tiles of image paint `img`, upright and drawn by `device` (local → device), as the system
+/// repeats them: one tile scaled to whole device pixels, rounded up, then laid side by side.
+fn system_tile(ctx: &Ctx, img: &ImagePaint, device: Transform, opacity: f32) -> Option<Prepared> {
+    let upright = device.kx == 0.0 && device.ky == 0.0 && device.sx > 0.0 && device.sy > 0.0;
+    let plain = img.rotation.rem_euclid(4) == 0 && img.tile_transform == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let whole = ImagePaint { scale_mode: ImageScaleMode::Fill, ..img.clone() };
+    if !(upright && plain && img.scale.is_finite() && img.scale > 0.0) {
+        return None;
+    }
+    let (image, _) = crate::paint::whole_image(&whole, (1.0, 1.0), ctx.time, ctx.doc, |_| true)?;
+    let side = |pixels: u32, scale: f32| (f64::from(pixels) * img.scale * f64::from(scale) - 1e-3).ceil().max(1.0);
+    let (tw, th) = (side(image.width(), device.sx), side(image.height(), device.sy));
+    if tw > f64::from(MAX_TILE) || th > f64::from(MAX_TILE) {
+        return None;
+    }
+    let onto = Transform::from_scale(tw as f32 / image.width() as f32, th as f32 / image.height() as f32);
+    let area = IntRect::from_xywh(0, 0, tw as u32, th as u32)?;
+    let pixmap = if (tw as u32, th as u32) == (image.width(), image.height()) {
+        image
+    } else {
+        std::sync::Arc::new(crate::resample::system(&image, onto, area, area.to_rect())?)
+    };
+    Some(Prepared::Pattern {
+        pixmap,
+        mode: tiny_skia::SpreadMode::Repeat,
+        quality: FilterQuality::Nearest,
+        opacity,
+        transform: Transform::from_scale(1.0 / device.sx, 1.0 / device.sy),
     })
 }
 
