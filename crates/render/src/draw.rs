@@ -1821,12 +1821,14 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             {
                 bordered.set(draw_system_border(ctx, pix, n, (path, *rule), Border::Under, xf));
             }
-            // One outline cuts the whole surface at once, unless the shadows are cast from what it cuts.
+            // One outline cuts the whole surface at once, unless the shadows are cast from what it cuts:
+            // what the frame clips is then cut with what that comes to.
+            let from_pixels = surface.inner.is_some() && shadow::inner_from_pixels(doc, n);
             let cut = surface.shares_edge()
                 && !splatted
                 && closed
                 && styled_network.is_none()
-                && !(surface.inner.is_some() && shadow::inner_from_pixels(doc, n))
+                && !from_pixels
                 && outline.as_ref().is_some_and(|(path, rule)| cut_surface(ctx, pix, n, surface, path, *rule, xf));
             if !cut {
                 surface.draw_back(pix);
@@ -1842,6 +1844,17 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             if !cut {
                 surface.draw_inner(pix);
             }
+            // Shadows cast from pixels make the frame a layer of its own, which holds only them yet.
+            let with_contents = with_contents
+                && (cut
+                    || from_pixels
+                        && closed
+                        && !splatted
+                        && outline.as_ref().is_some_and(|(path, rule)| {
+                            let under = if border.is_some() { None } else { fill_to_stroke_middle(n, path, *rule) };
+                            let (path, rule) = under.as_ref().map_or((path, *rule), |(p, r)| (&**p, *r));
+                            surface.draw_contents_over(pix, (path, rule), xf, ctx.system_edges)
+                        }));
             let stroke = |pix: &mut Pixmap| {
                 if !n.has_visible_stroke() || bordered.get() {
                     return;
@@ -1864,7 +1877,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             if strokes_under {
                 stroke(pix);
             }
-            if !(cut && with_contents) && !matches!(n.kind, NodeKind::BooleanOp { .. }) && !n.children.is_empty() && !n.hides_contents() {
+            if !with_contents && !matches!(n.kind, NodeKind::BooleanOp { .. }) && !n.children.is_empty() && !n.hides_contents() {
                 if clips {
                     draw_children_clipped(ctx, pix, n, xf, depth, outline.as_ref().map(|(p, _)| p));
                 } else {

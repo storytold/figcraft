@@ -64,12 +64,8 @@ impl Surface<'_> {
         system: bool,
         fills: impl FnOnce(&mut Pixmap, &Path, Affine),
     ) -> bool {
-        let edge = if system { crate::draw::ts_path(&(xf * path.clone())) } else { lines(path, xf) };
-        let Some(edge) = edge else { return true };
-        let Some(area) = pixels(edge.bounds(), pix) else { return true };
-        let Some(mut cover) = Pixmap::new(area.width(), area.height()) else { return false };
-        let to = Transform::from_translate(-area.x() as f32, -area.y() as f32);
-        crate::fine_edges::fill(&mut cover, &edge, &white(), rule, to, system);
+        let Some((edge, area)) = placed(pix, path, xf, system) else { return true };
+        let Some(cover) = covered(&edge, rule, area, system) else { return false };
         through(pix, &cover, (area.x(), area.y()), xf, |below, drawn, everywhere, at| {
             let (x, y) = (area.x(), area.y());
             if let Some((b, _)) = self.back {
@@ -84,6 +80,48 @@ impl Surface<'_> {
             }
         })
     }
+
+    /// Draw the contents over the rest of the surface, which `layer` (the layer's own pixels)
+    /// already holds, cut by the same outline: one cut for both, for inner shadows cast from what
+    /// the outline left of the fills. Arguments and result as for [`Surface::draw_cut`].
+    pub fn draw_contents_over(&self, layer: &mut Pixmap, (path, rule): (&BezPath, FillRule), xf: Affine, system: bool) -> bool {
+        let Some(contents) = self.contents else { return true };
+        let Some((edge, area)) = placed(layer, path, xf, system) else { return true };
+        let (x, y) = (area.x(), area.y());
+        let Some(_held) = crate::layer_budget::Held::take(area.width(), area.height(), 3) else { return false };
+        let (Some(mut drawn), Some(cover)) = (copy(layer, area), covered(&edge, rule, area, system)) else { return false };
+        // What the outline left of an edge pixel, back at full strength.
+        for (d, c) in drawn.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(cover.data().as_chunks::<4>().0) {
+            let c = alpha(c);
+            if c > 0 {
+                let whole = |v: u8| ((u32::from(v) * 255 + c / 2) / c).min(255) as u8;
+                let a = whole(d[3]);
+                *d = [whole(d[0]).min(a), whole(d[1]).min(a), whole(d[2]).min(a), a];
+            }
+        }
+        // The layer is empty there again, as before the surface.
+        let clear = PixmapPaint { blend_mode: tiny_skia::BlendMode::Clear, ..Default::default() };
+        layer.draw_pixmap(x, y, cover.as_ref(), &clear, Transform::identity(), None);
+        let at = Affine::translate((-f64::from(x), -f64::from(y))) * xf;
+        contents(&mut drawn, at, layer, (x, y), &Mask::from_pixmap(cover.as_ref(), MaskType::Alpha));
+        mix(layer, (x as u32, y as u32), &drawn, &cover);
+        true
+    }
+}
+
+/// `path` placed by `xf`, and the pixels of `pix` it touches; `None` where there are none.
+fn placed(pix: &Pixmap, path: &BezPath, xf: Affine, system: bool) -> Option<(Path, IntRect)> {
+    let edge = if system { crate::draw::ts_path(&(xf * path.clone())) } else { lines(path, xf) }?;
+    let area = pixels(edge.bounds(), pix)?;
+    Some((edge, area))
+}
+
+/// How much of each pixel of `area` `edge` covers.
+fn covered(edge: &Path, rule: FillRule, area: IntRect, system: bool) -> Option<Pixmap> {
+    let mut cover = Pixmap::new(area.width(), area.height())?;
+    let to = Transform::from_translate(-area.x() as f32, -area.y() as f32);
+    crate::fine_edges::fill(&mut cover, edge, &white(), rule, to, system);
+    Some(cover)
 }
 
 /// `draw` onto the pixels of `pix` at `place` (whole ones of it), as far as `cover` goes: it gets
