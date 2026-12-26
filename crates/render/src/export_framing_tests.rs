@@ -104,12 +104,20 @@ fn an_unpainted_frame_adds_nothing_to_an_export_of_a_page_drawn_as_the_system_dr
     assert_eq!(export_bounds(&d, f).unwrap().x1, 100.0);
 }
 
-/// A layer thinner than the rounding allowed for keeps the pixels it is in.
+/// A layer exports every pixel it is in, however little of one; a side that arithmetic left a
+/// billionth off a pixel's is on it.
 #[test]
 fn a_hair_of_a_layer_exports_the_pixels_it_is_in() {
     let (mut d, p) = page();
     set_system_drawing(&mut d, p, true);
-    for (x, w, want) in [(10.9995, 0.0004, (10.0, 11.0)), (0.9995, 0.001, (0.0, 2.0)), (3.0005, 19.9995, (3.0, 23.0))] {
+    for (x, w, want) in [
+        (10.9995, 0.0004, (10.0, 11.0)),
+        (0.9995, 0.001, (0.0, 2.0)),
+        (3.0005, 19.9995, (3.0, 23.0)),
+        (10.0, 1.0005, (10.0, 12.0)),
+        (9.9995, 1.0005, (9.0, 11.0)),
+        (10.0 - 1e-9, 1.0 + 2e-9, (10.0, 11.0)),
+    ] {
         let r = d.create(p, NodeKind::Rectangle, "R", x, 0.0, w, 40.0).unwrap();
         d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::BLACK)];
         let b = export_bounds(&d, r).unwrap();
