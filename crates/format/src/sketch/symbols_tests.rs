@@ -296,6 +296,23 @@ fn style_background_in_instances_only_when_included() {
     assert_eq!(instance_of(&doc, "Shown").0.fills.len(), 1);
 }
 
+/// An instance fades its master as it is, so a half-transparent master stays one in an opaque
+/// instance.
+#[test]
+fn an_instance_is_as_faded_as_its_master_and_itself_together() {
+    let faded = |mut l: Value, opacity: f64| {
+        l["style"]["contextSettings"] = json!({"_class": "graphicsContextSettings", "blendMode": 0, "opacity": opacity});
+        l
+    };
+    let mut m = faded(master("M", "S", "Main", 20.0, 20.0, vec![]), 0.5);
+    m["groupBehavior"] = json!(1);
+    let i = |id: &str| instance(id, "S", 0.0, 0.0, 20.0, 20.0, &[]);
+    let (doc, _) = open_version("2026.3.1", 196, vec![i("Plain"), faded(i("Opaque"), 1.0), faded(i("Half"), 0.5)], vec![m]);
+    for (name, opacity) in [("Plain", 0.5), ("Opaque", 0.5), ("Half", 0.25)] {
+        assert_eq!(instance_of(&doc, name).0.opacity, opacity, "{name}");
+    }
+}
+
 /// A symbol clips its layers only with `clippingBehavior` 1, whatever its `groupBehavior`.
 #[test]
 fn symbols_clip_only_when_asked() {
