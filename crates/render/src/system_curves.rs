@@ -62,7 +62,7 @@ fn halve(p: [Point; 4], xf: Transform, left: u32, out: &mut PathBuilder) {
 
 /// `path` grown by `by` (shrunk where that is negative) as one shape, its rounded corners longer in
 /// radius by as much and its square ones square: for one closed convex shape (a rounded box, a
-/// circle, a capsule). `None` for any other path, or one that shrinks past a corner's radius.
+/// circle, a capsule). `None` for any other path, or one that shrinks past a corner's radius or to nothing.
 pub(crate) fn grown(path: &BezPath, by: f64) -> Option<BezPath> {
     let sides = sides(path)?;
     // Clockwise on screen or not: which way is out.
@@ -83,22 +83,30 @@ pub(crate) fn grown(path: &BezPath, by: f64) -> Option<BezPath> {
         Some(Side { from, to, handles, ..*s })
     };
     let wide = sides.iter().map(moved).collect::<Option<Vec<_>>>()?;
-    let mut path = BezPath::new();
+    let mut starts = Vec::with_capacity(wide.len());
     for (i, s) in wide.iter().enumerate() {
         let before = wide.get((i + wide.len() - 1) % wide.len())?;
         let bend = before.arrives.cross(s.leaves);
         // A square corner between two straight sides: where they meet.
-        let start = if bend.abs() < 1e-3 {
+        starts.push(if bend.abs() < 1e-3 {
             s.from
         } else if bend * turn > 0.0 && before.arrives.dot(s.leaves) > -1e-3 && before.handles.is_none() && s.handles.is_none() {
             before.to + before.arrives * ((s.from - before.to).cross(s.leaves) / bend)
         } else {
             return None;
-        };
+        });
+    }
+    let mut path = BezPath::new();
+    for (i, (s, start)) in wide.iter().zip(&starts).enumerate() {
+        // Shrunk past where its neighbours meet, a straight side runs backwards: nothing is left.
+        let next = starts.get((i + 1) % starts.len())?;
+        if s.handles.is_none() && (*next - *start).dot(s.leaves) < 1e-9 {
+            return None;
+        }
         if i == 0 {
-            path.move_to(start);
+            path.move_to(*start);
         } else {
-            path.line_to(start);
+            path.line_to(*start);
         }
         if let Some((a, b)) = s.handles {
             path.curve_to(a, b, s.to);
