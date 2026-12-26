@@ -39,6 +39,15 @@ pub(crate) fn node(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
         .collect();
     let base = styles.first().map(|s| s.2.clone()).or_else(|| fallback.map(|f| type_style(cx, f))).unwrap_or_else(|| type_style(cx, &json!({})));
     let mut style = base.clone();
+    // The layer has one set of features for all its runs: the pairs lose their kerning only where
+    // every run turns it off.
+    let off = |s: &Value| s["opentypeFlags"]["kern"] == json!(0);
+    if off(&style)
+        && !styles.iter().all(|(_, _, s)| off(s))
+        && let Some(flags) = style["opentypeFlags"].as_object_mut()
+    {
+        flags.remove("kern");
+    }
     let mut fills = None;
     if let Some(m) = style.as_object_mut() {
         fills = m.remove("fills");
