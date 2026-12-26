@@ -11,6 +11,7 @@ pub mod boolean;
 pub mod dots;
 pub mod draw;
 mod export_depth;
+mod fine_edges;
 pub mod fx;
 pub mod glass;
 pub mod grain;
@@ -25,6 +26,7 @@ mod resample;
 pub mod retained;
 pub mod shader;
 pub mod shadow;
+mod system_curves;
 
 pub use dots::Dots;
 pub use draw::{at_layer_depth, layer_depth, node_outline, paint_bounds, stroke_fill, subtree_outline, ts_path};
@@ -887,6 +889,8 @@ mod spread_tests;
 mod stroke_fringe_tests;
 #[cfg(test)]
 mod stroke_reach_tests;
+#[cfg(test)]
+mod system_edge_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
