@@ -67,31 +67,70 @@ impl Surface<'_> {
         let edge = if system { crate::draw::ts_path(&(xf * path.clone())) } else { lines(path, xf) };
         let Some(edge) = edge else { return true };
         let Some(area) = pixels(edge.bounds(), pix) else { return true };
-        let (x, y, w, h) = (area.x(), area.y(), area.width(), area.height());
-        let at = Affine::translate((-f64::from(x), -f64::from(y))) * xf;
-        let Some(everywhere) = ts_transform(at).invert().and_then(|inv| {
-            let r = Rect::from_ltrb(-1.0, -1.0, w as f32 + 1.0, h as f32 + 1.0)?;
-            PathBuilder::from_rect(r).transform(inv)
-        }) else {
-            return false;
-        };
-        let Some(_held) = crate::layer_budget::Held::take(w, h, 3) else { return false };
-        let (Some(mut drawn), Some(mut cover)) = (copy(pix, area), Pixmap::new(w, h)) else { return false };
-        let to = Transform::from_translate(-x as f32, -y as f32);
+        let Some(mut cover) = Pixmap::new(area.width(), area.height()) else { return false };
+        let to = Transform::from_translate(-area.x() as f32, -area.y() as f32);
         crate::fine_edges::fill(&mut cover, &edge, &white(), rule, to, system);
-        if let Some((b, _)) = self.back {
-            drawn.draw_pixmap(-x, -y, b.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        }
-        fills(&mut drawn, &everywhere, at);
-        if let Some(f) = self.inner {
-            f(&mut drawn, (-x, -y), true);
-        }
-        if let Some(f) = self.contents {
-            f(&mut drawn, at, pix, (x, y), &Mask::from_pixmap(cover.as_ref(), MaskType::Alpha));
-        }
-        mix(pix, (x as u32, y as u32), &drawn, &cover);
-        true
+        through(pix, &cover, (area.x(), area.y()), xf, |below, drawn, everywhere, at| {
+            let (x, y) = (area.x(), area.y());
+            if let Some((b, _)) = self.back {
+                drawn.draw_pixmap(-x, -y, b.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            }
+            fills(drawn, everywhere, at);
+            if let Some(f) = self.inner {
+                f(drawn, (-x, -y), true);
+            }
+            if let Some(f) = self.contents {
+                f(drawn, at, below, (x, y), &Mask::from_pixmap(cover.as_ref(), MaskType::Alpha));
+            }
+        })
     }
+}
+
+/// `draw` onto the pixels of `pix` at `place` (whole ones of it), as far as `cover` goes: it gets
+/// `pix`, a copy of those pixels to draw on, and a path that covers all of them, placed by the
+/// transform (`xf`, there). False, with nothing drawn, past the layer budget.
+pub(crate) fn through(
+    pix: &mut Pixmap,
+    cover: &Pixmap,
+    place: (i32, i32),
+    xf: Affine,
+    draw: impl FnOnce(&Pixmap, &mut Pixmap, &Path, Affine),
+) -> bool {
+    let (w, h) = (cover.width(), cover.height());
+    let at = Affine::translate((-f64::from(place.0), -f64::from(place.1))) * xf;
+    let Some(everywhere) = ts_transform(at).invert().and_then(|inv| {
+        let r = Rect::from_ltrb(-1.0, -1.0, w as f32 + 1.0, h as f32 + 1.0)?;
+        PathBuilder::from_rect(r).transform(inv)
+    }) else {
+        return false;
+    };
+    let Some(_held) = crate::layer_budget::Held::take(w, h, 3) else { return false };
+    let Some(mut drawn) = IntRect::from_xywh(place.0, place.1, w, h).and_then(|area| copy(pix, area)) else { return false };
+    draw(pix, &mut drawn, &everywhere, at);
+    mix(pix, (place.0 as u32, place.1 as u32), &drawn, cover);
+    true
+}
+
+/// The coverage in `pix` of the `band` along a shape's outline `path` (both placed by `xf`; the band
+/// filled by its rule), cut by that outline to what lies `inside` it or outside where one is given, and
+/// where that is; `None` when it lies off `pix`. How the system's graphics draw a border on one side
+/// of a shape: in a pixel the outline crosses, the share of it the border covers and the share the
+/// shape does multiply.
+pub(crate) fn border(pix: &Pixmap, (band, rule): (&Path, FillRule), cut: Option<(&Path, bool)>, xf: Affine) -> Option<(Pixmap, (i32, i32))> {
+    let t = ts_transform(xf);
+    let area = pixels(band.bounds().transform(t)?, pix)?;
+    let place = (area.x(), area.y());
+    let t = t.post_translate(-place.0 as f32, -place.1 as f32);
+    let coverage = |p: &Path, rule| {
+        let mut c = Pixmap::new(area.width(), area.height())?;
+        crate::fine_edges::fill(&mut c, p, &white(), rule, t, true);
+        Some(c)
+    };
+    let mut cover = coverage(band, rule)?;
+    if let Some((path, inside)) = cut {
+        crate::fx::mask_by(&mut cover, &coverage(path, FillRule::Winding)?, !inside);
+    }
+    Some((cover, place))
 }
 
 fn white() -> Paint<'static> {

@@ -1615,7 +1615,8 @@ pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
 /// Fills `n`'s closed outline `path` (by `rule`, drawn at `xf`) with `paints`, out to the middle of
 /// a stroke that hides it ([`fill_to_stroke_middle`]).
 fn fill_outline(ctx: &Ctx, pix: &mut Pixmap, n: &Node, paints: &[Paint], path: &BezPath, rule: FillRule, xf: Affine) {
-    let under = fill_to_stroke_middle(n, path, rule);
+    let under =
+        if system_border(ctx, n, true).is_some() && !matches!(n.kind, NodeKind::Text(_)) { None } else { fill_to_stroke_middle(n, path, rule) };
     let (path, rule) = under.as_ref().map_or((path, rule), |(p, r)| (&**p, *r));
     if let Some(tp) = ts_path(path) {
         fill_with(pix, PaintArea::new(&tp, rule), paints, n.width, n.height, xf, ctx, isolates_paints(n));
@@ -1625,12 +1626,61 @@ fn fill_outline(ctx: &Ctx, pix: &mut Pixmap, n: &Node, paints: &[Paint], path: &
 /// `n`'s fills with the rest of its `surface`, cut once by its closed outline `path` (see
 /// [`fill_outline`]). False when it can't be drawn so.
 fn cut_surface(ctx: &Ctx, pix: &mut Pixmap, n: &Node, surface: Surface, path: &BezPath, rule: FillRule, xf: Affine) -> bool {
-    let under = fill_to_stroke_middle(n, path, rule);
+    let under =
+        if system_border(ctx, n, true).is_some() && !matches!(n.kind, NodeKind::Text(_)) { None } else { fill_to_stroke_middle(n, path, rule) };
     let (path, rule) = under.as_ref().map_or((path, rule), |(p, r)| (&**p, *r));
     let Some(tp) = ts_path(path) else { return true };
     surface.draw_cut(pix, (path, rule), xf, ctx.system_edges(), |p, all, at| {
         let area = PaintArea { path: all, rule: FillRule::Winding, within: tp.bounds() };
         fill_with(p, area, &n.fills, n.width, n.height, at, ctx, isolates_paints(n));
+    })
+}
+
+/// How the system's graphics draw a border inside or outside a closed shape.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Border {
+    /// Over the fills, cut by the outline on its own ([`edge::border`]).
+    Over,
+    /// Inside a shape with an opaque fill: with the fills, one cut for both.
+    Together,
+    /// Outside one: whole on both sides of the outline, and the fills over it.
+    Under,
+}
+
+/// How `n`'s border is drawn where it is as the system's graphics draw one ([`Border`]); `None`
+/// where it is drawn as elsewhere.
+fn system_border(ctx: &Ctx, n: &Node, closed: bool) -> Option<Border> {
+    let props = &n.stroke;
+    if !ctx.system_edges() || !closed || !n.has_visible_stroke() || !plain_stroke(n) || props.sides.is_some() {
+        return None;
+    }
+    let opaque = n.fills.iter().any(|f| f.visible && shadow::fills_opaque(ctx.doc, n, f));
+    match props.align {
+        StrokeAlign::Center => None,
+        StrokeAlign::Inside if opaque => Some(Border::Together),
+        StrokeAlign::Outside if opaque => Some(Border::Under),
+        StrokeAlign::Inside | StrokeAlign::Outside => Some(Border::Over),
+    }
+}
+
+/// Draw `n`'s strokes along its closed outline `path` as `how` says, but for its last cut where that
+/// is with the fills'. False, with nothing drawn, when it can't.
+fn draw_system_border(ctx: &Ctx, pix: &mut Pixmap, n: &Node, path: &BezPath, how: Border, xf: Affine) -> bool {
+    let w = n.stroke.weight;
+    let band = match (crate::system_curves::grown(path, w), crate::system_curves::grown(path, -w)) {
+        (Some(mut outer), Some(inner)) => {
+            outer.extend(inner);
+            (outer, FillRule::EvenOdd)
+        }
+        _ => (figcraft_pathops::stroke_center(path, w * 2.0, &n.stroke), FillRule::Winding),
+    };
+    let (Some(tp), rule) = (ts_path(path), band.1) else { return false };
+    let Some(band) = ts_path(&band.0) else { return false };
+    let cut = (how == Border::Over).then_some((&tp, n.stroke.align == StrokeAlign::Inside));
+    let Some((cover, place)) = edge::border(pix, (&band, rule), cut, xf) else { return true };
+    edge::through(pix, &cover, place, xf, |_, drawn, all, at| {
+        let area = PaintArea { path: all, rule: FillRule::Winding, within: band.bounds() };
+        fill_with(drawn, area, &n.strokes, n.width, n.height, at, ctx, isolates_paints(n));
     })
 }
 
@@ -1719,20 +1769,33 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             let outline =
                 if styled_network.is_some() || (splatted && !(clips && n.corners.uniform() != Some(0.0))) { None } else { node_outline(doc, n) };
             let strokes_under = n.strokes_under_children();
+            let border = if styled_network.is_some() || splatted { None } else { system_border(ctx, n, closed) };
             // What a frame clips ends at the same edge as its fills. The system's graphics cut them
             // together: a photo filling a rounded frame lets none of its fill through at the corners.
-            let contents = |p: &mut Pixmap, at: Affine, below: &Pixmap, place: (i32, i32), clip: &Mask| {
-                let under = Under { clip: Some(clip), replaces: true, ..Under::new(below, place, ctx.under) };
-                draw_children(&Ctx { under: Some(&under), ..*ctx }, p, n, at, depth);
-            };
             let with_contents = ctx.system_drawing
                 && clips
                 && !n.children.is_empty()
                 && !n.hides_contents()
-                && !(strokes_under && n.has_visible_stroke())
+                && (!(strokes_under && n.has_visible_stroke()) || border == Some(Border::Together))
                 && n.fills.iter().any(|f| f.visible && f.opacity > 0.0)
                 && !clip_covers(n, xf, (pix.width(), pix.height()));
-            let surface = Surface { contents: with_contents.then_some(&contents), ..surface };
+            let contents = |p: &mut Pixmap, at: Affine, below: &Pixmap, place: (i32, i32), clip: &Mask| {
+                let under = Under { clip: Some(clip), replaces: true, ..Under::new(below, place, ctx.under) };
+                if with_contents {
+                    draw_children(&Ctx { under: Some(&under), ..*ctx }, p, n, at, depth);
+                }
+                if border == Some(Border::Together)
+                    && let Some((path, _)) = &outline
+                {
+                    draw_system_border(ctx, p, n, path, Border::Together, at);
+                }
+            };
+            let surface = Surface { contents: (with_contents || border == Some(Border::Together)).then_some(&contents), ..surface };
+            if border == Some(Border::Under)
+                && let Some((path, _)) = &outline
+            {
+                draw_system_border(ctx, pix, n, path, Border::Under, xf);
+            }
             // One outline cuts the whole surface at once, unless the shadows are cast from what it cuts.
             let cut = surface.shares_edge()
                 && !splatted
@@ -1755,7 +1818,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                 surface.draw_inner(pix);
             }
             let stroke = |pix: &mut Pixmap| {
-                if !n.has_visible_stroke() {
+                if !n.has_visible_stroke() || border == Some(Border::Under) || (cut && border == Some(Border::Together)) {
                     return;
                 }
                 let geom = match &n.kind {
@@ -1763,6 +1826,9 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                     _ => figcraft_doc::geometry::stroke_geometry(n),
                 };
                 if let Some(g) = geom {
+                    if border == Some(Border::Over) && draw_system_border(ctx, pix, n, &g, Border::Over, xf) {
+                        return;
+                    }
                     let area = stroke_area(n, &g, closed);
                     if let Some(tp) = ts_path(&area) {
                         fill_with(pix, PaintArea::new(&tp, stroke_rule(n, closed)), &n.strokes, w, h, xf, ctx, isolates_paints(n));

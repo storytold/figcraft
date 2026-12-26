@@ -348,7 +348,7 @@ fn spans(g: &figcraft_color::Gradient) -> bool {
 /// Whether fill `p` paints node `n`'s whole box at full alpha: [`opaque`], or a still image without
 /// transparent pixels that covers the box ([`crate::paint::fills_box_opaque`]). GIFs and videos
 /// don't count: only their first frame is looked at, and a later one can be transparent.
-fn fills_opaque(doc: &Document, n: &Node, p: &Paint) -> bool {
+pub(crate) fn fills_opaque(doc: &Document, n: &Node, p: &Paint) -> bool {
     opaque(p)
         || (p.visible
             && p.opacity >= 1.0

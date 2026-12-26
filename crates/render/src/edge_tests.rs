@@ -167,3 +167,41 @@ fn the_system_cuts_what_a_frame_clips_with_its_fills() {
         assert!((h - want).abs() < 2.0, "({}, {}): {h}, not {want}", i % 60, i / 60);
     }
 }
+
+/// Where a page is drawn as the system draws one, a border on one side of a shape is a band twice
+/// its width along the outline, cut by the shape. With an opaque fill there is one cut for both: an
+/// inside border ends with the fill, an outside one lies whole under it.
+#[test]
+fn the_system_cuts_a_border_by_the_shape_it_runs_along() {
+    use figcraft_doc::StrokeAlign;
+    // The pixels the left edge (at `edge` past pixel 10) and the border by it lie on.
+    let draw = |system: bool, align: StrokeAlign, edge: f64, weight: f64, border: Color, fill: Option<Color>| {
+        let mut d = Document::new("borders");
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = system;
+        }
+        let r = d.create(page, NodeKind::Rectangle, "Card", 10.0 + edge, 10.0, 30.0, 30.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        (n.fills, n.strokes) = (fill.map(Paint::solid).into_iter().collect(), vec![Paint::solid(border)]);
+        (n.stroke.weight, n.stroke.align) = (weight, align);
+        let opts = Options { background: Some(Color::BLACK), ..Default::default() };
+        let px = red(&render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 60, height: 60 }, &opts).unwrap());
+        [px[25 * 60 + 9], px[25 * 60 + 10]]
+    };
+    let near = |got: [f64; 2], want: [f64; 2]| {
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w * 255.0).abs() < 2.5), "{got:?}, not {want:?} of 255");
+    };
+    let half = |c: Color| Color { a: 0.5, ..c };
+    // A thin border and no fill: three quarters of the pixel is in the band and in the shape.
+    near(draw(false, StrokeAlign::Inside, 0.25, 0.5, Color::WHITE, None), [0.0, 0.5]);
+    near(draw(true, StrokeAlign::Inside, 0.25, 0.5, Color::WHITE, None), [0.0, 0.75 * 0.75]);
+    near(draw(true, StrokeAlign::Outside, 0.25, 0.5, Color::WHITE, None), [0.25, 0.75 * 0.25]);
+    // Black at half strength inside a white card: the pixel the edge halves is half of the darkened
+    // white, not half the white with half the black over it.
+    near(draw(false, StrokeAlign::Inside, 0.5, 2.0, half(Color::BLACK), Some(Color::WHITE)), [0.0, 0.375]);
+    near(draw(true, StrokeAlign::Inside, 0.5, 2.0, half(Color::BLACK), Some(Color::WHITE)), [0.0, 0.25]);
+    // White at half strength outside it: whole in that pixel, with half the card over it.
+    near(draw(false, StrokeAlign::Outside, 0.5, 2.0, half(Color::WHITE), Some(Color::WHITE)), [0.5, 0.625]);
+    near(draw(true, StrokeAlign::Outside, 0.5, 2.0, half(Color::WHITE), Some(Color::WHITE)), [0.5, 0.75]);
+}
