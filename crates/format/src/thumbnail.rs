@@ -47,7 +47,7 @@ pub fn sketch_preview_png<R: Read + Seek>(archive: R) -> Option<Vec<u8>> {
 /// Decode a picture (PNG, JPEG, WebP, GIF, BMP, TIFF, HEIF or AVIF) no larger than [`MAX_THUMBNAIL_SIDE`] on
 /// either side, scaled down to at most `fit` pixels on its longer side (never up).
 pub fn decode_thumbnail(bytes: &[u8], fit: u32) -> Option<Thumbnail> {
-    if crate::jpeg::finer_than_first(bytes) {
+    if crate::jpeg::unsupported_sampling(bytes) {
         return None;
     }
     let opts = craft_image_codecs::DecodeOptions {

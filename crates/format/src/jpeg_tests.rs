@@ -1,6 +1,4 @@
-//! A progressive JPEG whose frame samples a component more finely than its first is refused from
-//! its header, not handed to the decoder (zune-jpeg 0.5.15 asserts on it, and in the browser a
-//! panic aborts the page): here for the header check itself and for the pictures files carry.
+//! Progressive JPEG sampling checks and malformed RGB thumbnails (#1490, #1517).
 
 use std::io::Cursor;
 
@@ -44,8 +42,7 @@ fn baseline_frames_and_other_files_are_not_caught() {
     assert!(!finer_than_first(&[]));
 }
 
-/// Without the check in `decode_thumbnail` this test panics in the decoder (an assertion in
-/// zune-jpeg's upsampler): a crafted file's thumbnail, on the home screen and in recent files.
+/// A malformed thumbnail in a file used to panic the decoder on the home screen.
 #[test]
 fn a_thumbnail_sampling_a_component_finer_than_its_first_gives_no_picture() {
     for hv in [0x22, 0x21, 0x12] {
