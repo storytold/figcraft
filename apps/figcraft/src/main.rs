@@ -682,8 +682,7 @@ fn main() -> eframe::Result {
     let apple_events = apple_events::AppleEvents::install();
     #[cfg(target_os = "macos")]
     let apple_events = &apple_events;
-    let result = eframe::run_native(
-        figcraft_ui_egui::channel::name(),
+    let run = graphics::run_native(
         options,
         Box::new(|cc| {
             // The UI runtime FigCraft's egui UI is hosted by, before the first pass.
@@ -737,6 +736,7 @@ fn main() -> eframe::Result {
         }),
     );
     let frames = window.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map_or(0, egui::Context::cumulative_frame_nr);
+    let result = graphics::caught(run, frames);
     // The fallback for a start that never reached `on_exit`; elsewhere the exit hook did it. It runs
     // before the graphics handoff: on Unix the fallback `exec`s the restarted window from inside
     // `graphics.finish`, so a record finished after it would never be written and the restarted
