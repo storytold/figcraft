@@ -708,6 +708,19 @@ fn mind_part(app: &mut FigApp, ui: &mut Ui, sides: MindSides, at: Pos2, t: &Toke
             app.run("view.design", json!({}));
             ui.close();
         }
+        if let Some(node) = figcraft_engine::board::mind_node_target(&app.session) {
+            crate::right::submenu(ui, tr("Branch colour"), |ui| {
+                for (name, color) in BOARD_COLORS {
+                    if crate::right::menu_item_with(ui, tr(color_label(name)), "", SWATCH, |p, r, _| {
+                        let at = pos2(r.right() - SWATCH, r.center().y);
+                        paint_choice(p, Rect::from_center_size(at, vec2(SWATCH, SWATCH)), &Mark::Color(color), t.icon);
+                    }) {
+                        app.run("board.mindMapBranchColor", json!({"id": node, "color": name}));
+                        ui.close();
+                    }
+                }
+            });
+        }
         mind_image_items(app, ui);
     });
     divider(at.x + MIND_W)
