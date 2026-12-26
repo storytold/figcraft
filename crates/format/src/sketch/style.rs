@@ -92,8 +92,10 @@ fn paint(cx: &mut Cx, f: &Value, w: f64, h: f64) -> Option<Value> {
             let mut p = json!({"type": "IMAGE", "imageRef": r});
             match f.get("patternFillType").and_then(Value::as_i64).unwrap_or(1) {
                 0 => {
+                    let (r, pixels) = super::pdf_image::tiled(r);
+                    p["imageRef"] = json!(r);
                     p["scaleMode"] = json!("TILE");
-                    p["scalingFactor"] = json!(num(f, "patternTileScale").filter(|s| *s > 0.0).unwrap_or(1.0));
+                    p["scalingFactor"] = json!(num(f, "patternTileScale").filter(|s| *s > 0.0).unwrap_or(1.0) / pixels);
                 }
                 2 => {
                     p["scaleMode"] = json!("STRETCH");

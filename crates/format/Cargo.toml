@@ -56,6 +56,8 @@ craft-develop = { workspace = true }
 craft-color-transform = { workspace = true }
 craft-crop-geom = { workspace = true }
 craft-heif = { workspace = true }
+# `raster`: the PDF pictures in .sketch files (src/sketch/pdf_image.rs).
+craft-pdf = { workspace = true, features = ["raster"] }
 
 [dev-dependencies]
 # Tests make their own clips (`video::test_clip`).
