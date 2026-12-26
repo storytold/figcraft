@@ -97,8 +97,8 @@ fn lines(path: &BezPath, xf: Affine) -> Option<Path> {
 
 /// How far from a curve, in pixels, the lines that stand for it may run.
 const CURVE_PX: f64 = 0.02;
-/// The same as a share of the path's longer side: zoomed far in, a curve keeps a bounded number of lines.
-const CURVE_SHARE: f64 = 1e-6;
+/// The same as a share of the path's longer side, which counts past 100,000 pixels: zoomed far in, a curve keeps a bounded number of lines.
+const CURVE_SHARE: f64 = 2e-7;
 
 /// The pixels of `pix` that `b` touches.
 fn pixels(b: Rect, pix: &Pixmap) -> Option<IntRect> {

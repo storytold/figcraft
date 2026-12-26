@@ -78,3 +78,62 @@ fn an_edge_pixel_shows_as_much_of_the_layer_as_the_outline_covers() {
         }
     }
 }
+
+/// An image shown smaller averages, in a pixel the outline cuts, only the part of it inside: glass
+/// under it, which has the outline cut both at once, changes nothing over a flat backdrop.
+#[test]
+fn an_image_over_a_blurred_backdrop_keeps_its_edge() {
+    let draw = |blurred: bool| {
+        let mut img = Pixmap::new(100, 100).unwrap();
+        for (i, px) in img.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let v = if i % 100 == 0 { 0 } else { 255 };
+            *px = [v, v, v, 255];
+        }
+        let mut d = Document::new("image edge");
+        d.images.insert("columns".into(), figcraft_doc::ImageData::new(std::sync::Arc::new(encode_png(&img).unwrap()), 100, 100));
+        let p = d.first_page().unwrap();
+        let f = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 64.0, 64.0).unwrap();
+        d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+        let r = d.create(f, NodeKind::Rectangle, "Image", 6.25, 6.0, 51.0, 51.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.fills = vec![Paint::image("columns", figcraft_color::ImageScaleMode::Fill)];
+        if blurred {
+            n.effects = vec![Effect { kind: EffectKind::BackgroundBlur(Blur::uniform(4.0)), visible: true }];
+        }
+        red(&render_node(&d, f, 1.0).unwrap())
+    };
+    let (plain, blurred) = (draw(false), draw(true));
+    assert!(plain[30 * 64 + 6] > 40.0, "the edge pixel shows the image: {}", plain[30 * 64 + 6]);
+    let worst = plain.iter().zip(&blurred).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(worst <= 1.0, "a pixel is {worst} levels off");
+}
+
+/// What lies outside a frame's outline sees the backdrop as it is, not the frame's own blur of it,
+/// also while the frame's backdrop is kept apart for its shadows.
+#[test]
+fn a_child_outside_a_blurring_frame_sees_the_backdrop_unblurred() {
+    let draw = |shadow: bool| {
+        let mut d = Document::new("outside");
+        let p = d.first_page().unwrap();
+        let f = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 64.0, 64.0).unwrap();
+        d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+        for x in 0..8 {
+            let s = d.create(f, NodeKind::Rectangle, "Stripe", f64::from(x) * 8.0, 0.0, 4.0, 64.0).unwrap();
+            d.get_mut(s).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+        }
+        let blur = |r: f64| Effect { kind: EffectKind::BackgroundBlur(Blur::uniform(r)), visible: true };
+        let pane = d.create(f, NodeKind::Frame, "Pane", 4.0, 4.0, 24.0, 56.0).unwrap();
+        let n = d.get_mut(pane).unwrap();
+        (n.clip, n.blend, n.fills) = (false, BlendMode::Normal, vec![Paint { opacity: 0.2, ..Paint::solid(grey(0.5)) }]);
+        n.effects = vec![blur(16.0)];
+        if shadow {
+            n.effects.push(Effect { kind: EffectKind::DropShadow(far()), visible: true });
+        }
+        let c = d.create(pane, NodeKind::Rectangle, "Outside", 28.0, 8.0, 24.0, 40.0).unwrap();
+        d.get_mut(c).unwrap().effects = vec![blur(1.0)];
+        d.get_mut(c).unwrap().fills = vec![Paint { opacity: 0.1, ..Paint::solid(Color::BLACK) }];
+        red(&render_node(&d, f, 1.0).unwrap())
+    };
+    let worst = draw(false).iter().zip(&draw(true)).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(worst <= 2.0, "a pixel is {worst} levels off");
+}
