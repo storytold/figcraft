@@ -419,6 +419,7 @@ pub static GESTURES: &[(Group, &str, &str, &str)] = &[
     (Tools, "Live session: emote wheel (let go over one; a tap keeps it open)", "Hold Y", "Hold Y"),
     (Zoom, "Zoom tool: click to zoom in, drag an area", "Hold Z", "Hold Z"),
     (Zoom, "Zoom tool: zoom out", "Hold ⌥Z", "Hold Alt+Z"),
+    (Zoom, "Scrubby zoom around the drag start", "⌘ Space drag", "Ctrl+Space+drag"),
     (Zoom, "Zoom around the pointer", "⌘ scroll", "Ctrl+scroll"),
     (Selection, "Deep select", "⌘ click", "Ctrl+click"),
     (Selection, "Measure to the selection", "Hold ⌥", "Hold Alt"),

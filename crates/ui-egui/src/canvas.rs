@@ -63,6 +63,20 @@ pub(crate) mod sticker_picker;
 pub mod variant_add;
 pub mod widget_bar;
 
+/// An active Cmd/Ctrl + Space scrubby zoom drag: the document and page it started on, where it
+/// began on screen and on the page, its starting zoom, whether it has crossed the drag deadzone,
+/// and its last direction for the cursor.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScrubbyZoom {
+    pub(crate) doc_uid: u64,
+    pub(crate) page: NodeId,
+    pub(crate) start: Pos2,
+    pub(crate) anchor: (f64, f64),
+    pub(crate) zoom0: f64,
+    pub(crate) scrubbed: bool,
+    pub(crate) out: bool,
+}
+
 pub struct CanvasState {
     pub rect: Rect,
     /// The window's content rect at the last pass: a canvas that changes inside the same window
@@ -127,6 +141,10 @@ pub struct CanvasState {
     space_pan: bool,
     /// Space held while layers are being moved: they keep their parent (it doesn't pan).
     space_keep: bool,
+    /// Cmd/Ctrl + Space held on the canvas: arms scrubby zoom instead of Space panning.
+    scrubby_zoom_armed: bool,
+    /// Active scrubby zoom drag (Cmd/Ctrl + Space + primary drag).
+    scrubby_zoom: Option<ScrubbyZoom>,
     middle_pan: Option<(Pos2, f64, f64)>,
     /// The zoom tool (Z held): zooming out (Alt) or in, and where its drag started.
     zoom_tool: Option<bool>,
@@ -250,6 +268,8 @@ impl Default for CanvasState {
             crop_resize: false,
             space_pan: false,
             space_keep: false,
+            scrubby_zoom_armed: false,
+            scrubby_zoom: None,
             middle_pan: None,
             cursor: None,
             zoom_tool: None,
@@ -897,9 +917,10 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     // The cursor: the tool's, unless something on the canvas with its own has the pointer.
     app.canvas.cursor = None;
     if let (true, Some(at)) = (own_cursor && resp.hovered(), ctx.input(|i| i.pointer.hover_pos())) {
-        let panning = app.canvas.space_pan || app.canvas.middle_pan.is_some();
-        let mut shown =
-            crate::cursors::on_canvas(panning, ctx.input(|i| i.pointer.any_down()), app.canvas.zoom_tool, app.session.tool.overlay.cursor);
+        let panning = (app.canvas.space_pan || app.canvas.middle_pan.is_some()) && app.canvas.scrubby_zoom.is_none();
+        let zoom_cursor =
+            app.canvas.zoom_tool.or_else(|| app.canvas.scrubby_zoom.map(|s| s.out).or_else(|| app.canvas.scrubby_zoom_armed.then_some(false)));
+        let mut shown = crate::cursors::on_canvas(panning, ctx.input(|i| i.pointer.any_down()), zoom_cursor, app.session.tool.overlay.cursor);
         if let crate::cursors::Shown::Drawn(crate::cursors::Glyph::Dot { .. }) = shown
             && let Some(tip) = app.session.ds().ok().and_then(|ds| app.session.ink_tip(app.to_page(at), ds.view.zoom))
         {

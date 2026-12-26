@@ -41,6 +41,85 @@ fn left(app: &mut FigApp) {
     app.session.pointer_left();
 }
 
+/// Horizontal drag in screen points that doubles (or halves) the zoom during a scrubby zoom,
+/// matching VectorCraft and PhotoCraft (`craft-libs` `ZoomDrag::DOUBLING`).
+const SCRUBBY_ZOOM_DOUBLING: f64 = 50.0;
+
+/// Screen points of horizontal movement before scrubby zoom starts changing the zoom.
+const SCRUBBY_ZOOM_DEADZONE: f64 = 4.0;
+
+/// Apply one frame of an active Cmd/Ctrl + Space scrubby zoom drag at screen position `pos`.
+fn update_scrubby_zoom(app: &mut FigApp, pos: Pos2) {
+    let Some(mut state) = app.canvas.scrubby_zoom else { return };
+    let Ok(ds) = app.session.ds_mut() else {
+        app.canvas.scrubby_zoom = None;
+        return;
+    };
+    if ds.uid != state.doc_uid || ds.page != state.page {
+        app.canvas.scrubby_zoom = None;
+        return;
+    }
+    let dx = f64::from(pos.x - state.start.x);
+    if !state.scrubbed && dx.abs() <= SCRUBBY_ZOOM_DEADZONE {
+        return;
+    }
+    state.scrubbed = true;
+    let effective_dx = if dx.abs() <= SCRUBBY_ZOOM_DEADZONE { 0.0 } else { dx - dx.signum() * SCRUBBY_ZOOM_DEADZONE };
+    state.out = effective_dx < 0.0;
+    app.canvas.scrubby_zoom = Some(state);
+    let z = state.zoom0 * (effective_dx / SCRUBBY_ZOOM_DOUBLING).exp2();
+    ds.view.set_zoom_at(z, state.anchor);
+    ds.revision += 1;
+}
+
+/// Cmd/Ctrl + Space + primary drag: scrubby zoom in (drag right) or out (drag left) around the
+/// point where the drag started. Takes the pointer from tools and Space panning while active.
+fn scrubby_zoom(app: &mut FigApp, ctx: &egui::Context, resp: &egui::Response, pos: Pos2, press: Option<Pos2>, release: Option<Pos2>) -> bool {
+    let primary_pressed = press.is_some() || ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+    let primary_down = ctx.input(|i| i.pointer.primary_down());
+    if app.canvas.scrubby_zoom.is_none() {
+        if !app.canvas.scrubby_zoom_armed {
+            return false;
+        }
+        if resp.hovered() && primary_pressed {
+            app.ui.pending_select_area = false;
+            let start = press.unwrap_or(pos);
+            if let Ok(ds) = app.session.ds() {
+                let anchor = app.to_page(start);
+                app.canvas.scrubby_zoom = Some(super::ScrubbyZoom {
+                    doc_uid: ds.uid,
+                    page: ds.page,
+                    start,
+                    anchor: (anchor.x, anchor.y),
+                    zoom0: ds.view.zoom,
+                    scrubbed: false,
+                    out: false,
+                });
+            }
+            if primary_down {
+                if pos != start {
+                    update_scrubby_zoom(app, pos);
+                }
+            } else {
+                if let Some(rel) = release {
+                    update_scrubby_zoom(app, rel);
+                }
+                app.canvas.scrubby_zoom = None;
+            }
+        }
+        return true;
+    }
+    if primary_down {
+        update_scrubby_zoom(app, pos);
+    } else {
+        if let Some(rel) = release {
+            update_scrubby_zoom(app, rel);
+        }
+        app.canvas.scrubby_zoom = None;
+    }
+    true
+}
+
 /// The zoom tool while Z is held (Alt: zoom out): a click zooms a step about the pointer, a drag
 /// zooms to the dragged area. Takes the pointer from the other tools while it's active.
 fn zoom_tool(app: &mut FigApp, ui: &Ui, resp: &egui::Response, pos: Pos2, mods: egui::Modifiers, typing: bool) -> bool {
@@ -298,21 +377,23 @@ fn settle_click(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
-/// Whether Space was down when the primary button went up this frame (None: it didn't), from the
-/// order of the frame's events: the last Space event before the release says, or else the state
-/// the frame began with.
-fn space_at_release(i: &egui::InputState) -> Option<bool> {
-    let release =
-        i.events.iter().position(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }))?;
+/// Whether Space was down when the primary button went down (`pressed = true`) or up
+/// (`pressed = false`) this frame (`None`: it didn't), from the order of the frame's events: the
+/// last Space event before that button event says, or else the state the frame began with.
+fn space_at_primary(i: &egui::InputState, pressed: bool) -> Option<bool> {
+    let idx = i
+        .events
+        .iter()
+        .rposition(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: p, .. } if *p == pressed))?;
     // Space's event: (down after it, down before it; a key repeat was down already).
     let space = |e: &egui::Event| match e {
         egui::Event::Key { key: egui::Key::Space, pressed, repeat, .. } => Some((*pressed, *repeat || !*pressed)),
         _ => None,
     };
-    Some(match i.events[..release].iter().rev().find_map(space) {
+    Some(match i.events[..idx].iter().rev().find_map(space) {
         Some((down, _)) => down,
-        // None before the release: as it was before the first one after it, or as it is now.
-        None => i.events[release..].iter().find_map(space).map_or_else(|| i.key_down(egui::Key::Space), |(_, before)| before),
+        // None before the button event: as it was before the first one after it, or as it is now.
+        None => i.events[idx..].iter().find_map(space).map_or_else(|| i.key_down(egui::Key::Space), |(_, before)| before),
     })
 }
 
@@ -321,13 +402,6 @@ fn space_at_release(i: &egui::InputState) -> Option<bool> {
 /// then doesn't show.
 pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> bool {
     settle_click(app, ui.ctx());
-    if crate::proto_canvas::input(app, ui, resp) {
-        // A prototype gesture is a press on the canvas too: the Pages list gives up the keyboard.
-        app.ui.pages_focus = None;
-        // And it ends the keyboard selection box and pick select, as any canvas press does.
-        end_keyboard_box(app, ui.ctx());
-        return true;
-    }
     let ctx = ui.ctx().clone();
     // Two fingers pan as well as pinch (a touch screen has no scroll wheel).
     let (mods, pan, zoom_delta, hover_pos, space) = ctx.input(|i| {
@@ -338,39 +412,61 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     let scroll = wheel + pan;
     let editing_text = app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false);
     let typing_elsewhere = crate::a11y::field_focused(&ctx);
-    // A drop takes Space as it was when the button went up, even where Space went down or up later
-    // in the same frame.
-    let space_keep = ctx.input(space_at_release).unwrap_or(space) && !editing_text && !typing_elsewhere;
+    // The press and the release carry their own positions: both in one frame (a quick click or a
+    // slow frame) would otherwise send the press from the hover position the pointer ended at. The
+    // release also carries the keys held as the button went up: a key let go or a move later in the
+    // same frame (Alt after an Alt-drag) must not change what the drop does. The press keeps its
+    // own keys too: a Cmd or Ctrl let go later in that frame still picks a table cell.
+    let (press, release, moved_pos) = ctx.input(|i| {
+        let (mut press, mut release, mut moved_pos) = (None, None, None);
+        for e in &i.events {
+            match e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers } => {
+                    if *pressed {
+                        press = Some((*pos, *modifiers));
+                    } else {
+                        release = Some((*pos, *modifiers));
+                    }
+                }
+                egui::Event::PointerMoved(p) => moved_pos = Some(*p),
+                _ => {}
+            }
+        }
+        (press, release, moved_pos)
+    });
+    // A drop takes Space as it was when the button went up, and scrubby zoom takes Space and
+    // modifiers as they were when the button went down, even if Space changed later in the frame.
+    let space_keep = ctx.input(|i| space_at_primary(i, false)).unwrap_or(space) && !editing_text && !typing_elsewhere;
+    let space_press = ctx.input(|i| space_at_primary(i, true)).unwrap_or(space) && !editing_text && !typing_elsewhere;
     let space = space && !editing_text && !typing_elsewhere;
+    let press_mods = press.map_or(mods, |(_, m)| m);
     // Space pressed while layers are being moved keeps them in their parent instead of panning.
     let moving = app.canvas.dragging && app.session.tool.moves_layers();
-    app.canvas.space_pan = space && !moving;
+    app.canvas.scrubby_zoom_armed = space_press && press_mods.command && !press_mods.shift && !app.canvas.dragging && app.canvas.middle_pan.is_none();
+    app.canvas.space_pan = space && !moving && !mods.command;
     app.canvas.space_keep = space_keep && moving;
-    if !app.canvas.dragging && crate::selection_spacing::input(app, &ctx, hover_pos, resp.hovered(), app.canvas.space_pan) {
+    if crate::proto_canvas::input(app, ui, resp) {
+        // A prototype gesture is a press on the canvas too: the Pages list gives up the keyboard.
+        app.ui.pages_focus = None;
+        // And it ends the keyboard selection box and pick select, as any canvas press does.
+        end_keyboard_box(app, ui.ctx());
+        return true;
+    }
+    if !app.canvas.dragging
+        && crate::selection_spacing::input(
+            app,
+            &ctx,
+            hover_pos,
+            resp.hovered(),
+            app.canvas.space_pan || app.canvas.scrubby_zoom_armed || app.canvas.scrubby_zoom.is_some(),
+        )
+    {
         return false;
     }
     // Dropped files import onto the canvas, behind a card while they do ([`crate::pending_open`]);
     // a dropped document opens as a file of its own, as on the home screen. Dev Mode imports
     // nothing into the design, and says so once for the whole drop.
     import_dropped(app, &ctx, hover_pos);
-    // The press and the release carry their own positions: both in one frame (a quick click or a
-    // slow frame) would otherwise send the press from the hover position the pointer ended at. The
-    // release also carries the keys held as the button went up: a key let go or a move later in the
-    // same frame (Alt after an Alt-drag) must not change what the drop does. The press keeps its
-    // own keys too: a Cmd or Ctrl let go later in that frame still picks a table cell.
-    let (press, release) = ctx.input(|i| {
-        let (mut press, mut release) = (None, None);
-        for e in &i.events {
-            if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers } = e {
-                if *pressed {
-                    press = Some((*pos, *modifiers));
-                } else {
-                    release = Some((*pos, *modifiers));
-                }
-            }
-        }
-        (press, release)
-    });
     let release_mods = release.map_or(mods, |(_, m)| m);
     let Some(pos) = hover_pos.filter(|p| app.canvas.rect.contains(*p)) else {
         // A drag released off the canvas, or off the window, ends where the button went up, else
@@ -387,7 +483,19 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         if !app.canvas.dragging && std::mem::take(&mut app.canvas.hovering) {
             left(app);
         }
-        // A pan whose button was released off the canvas is over.
+        // A pan or scrubby zoom whose button was released off the canvas is over.
+        if app.canvas.scrubby_zoom.is_some() {
+            if ctx.input(|i| i.pointer.primary_down()) {
+                if let Some(p) = hover_pos {
+                    update_scrubby_zoom(app, p);
+                }
+            } else {
+                if let Some((rel, _)) = release {
+                    update_scrubby_zoom(app, rel);
+                }
+                app.canvas.scrubby_zoom = None;
+            }
+        }
         if !ctx.input(|i| pan_button_down(i) || i.pointer.primary_down()) {
             app.canvas.middle_pan = None;
         }
@@ -405,7 +513,11 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     if resp.hovered() {
         zoom_or_scroll(app, pos, zoom_delta, scroll, mods.shift);
     }
-    if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere)
+    let (press_pos, release_pos) = (press.map(|(p, _)| p), release.map(|(p, _)| p));
+    let scrub_pos = moved_pos.unwrap_or(pos);
+    if (app.canvas.scrubby_zoom.is_some() && scrubby_zoom(app, &ctx, resp, scrub_pos, press_pos, release_pos))
+        || zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere)
+        || scrubby_zoom(app, &ctx, resp, scrub_pos, press_pos, release_pos)
         || crate::stamp_wheel::open(app)
         || crate::stamp_wheel::streaming(app, &ctx)
     {
