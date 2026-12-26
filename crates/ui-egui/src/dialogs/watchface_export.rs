@@ -28,7 +28,7 @@ impl ExportStamp {
 }
 type WorkerResult = mpsc::Receiver<Result<WatchfaceKitArchive, String>>;
 enum Phase {
-    Setup(WatchfaceSetup),
+    Setup(Box<WatchfaceSetup>),
     Running { prepared: Arc<PreparedWatchface>, roots: Option<Arc<Roots>>, result: WorkerResult },
     Ready { prepared: Arc<PreparedWatchface>, roots: Option<Arc<Roots>>, archive: WatchfaceKitArchive },
     Picking { prepared: Arc<PreparedWatchface>, roots: Option<Arc<Roots>>, archive: WatchfaceKitArchive },
@@ -57,13 +57,13 @@ pub(super) fn begin(app: &mut FigApp) -> bool {
         None => return false,
     };
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let Ok(token) = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) else {
+    let Ok(token) = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) else {
         return false;
     };
     let origin = app.windows.current;
     let (uid, presentation) = app.windows.presentation(&app.session, origin);
     let stamp = ExportStamp { token, origin, uid, presentation, selection_revision: app.session.document_selection_revision() };
-    app.watchface_export = Some(WatchfaceExportState { stamp, phase: Phase::Setup(setup) });
+    app.watchface_export = Some(WatchfaceExportState { stamp, phase: Phase::Setup(Box::new(setup)) });
     app.ui.watchface_open = true;
     true
 }

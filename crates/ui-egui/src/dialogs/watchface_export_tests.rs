@@ -376,7 +376,7 @@ fn stale_other_pane_modal_flag_clears_while_real_owner_stays_open() {
     app.session.docs.push(ds);
     let window = crate::windows::push(&mut app, crate::UiState::default(), crate::restore::Geometry::default());
     crate::windows::take_tabs(&mut app, window, &[uid], Some(uid));
-    assert_eq!(crate::windows::as_window(&mut app, window, |app| begin(app)), Some(true));
+    assert_eq!(crate::windows::as_window(&mut app, window, begin), Some(true));
     app.ui.watchface_open = true; // stale flag in the previous pane, not the new global owner
     show(&mut app, &egui::Context::default());
     assert!(!app.ui.watchface_open);
