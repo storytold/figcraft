@@ -86,3 +86,33 @@ fn a_shadow_hidden_by_a_blurred_layer_is_cut_out_by_its_pixels() {
         }
     }
 }
+
+/// A filter can't blend with what is under the layer, so a shadow with a blend mode stays apart
+/// from it, cut out by an image of the blurred layer's pixels.
+#[test]
+fn a_blended_shadow_hidden_by_a_blurred_layer_keeps_its_blend_mode() {
+    for spread in [0.0, 3.0] {
+        let mut d = Document::new("blended");
+        let p = d.first_page().unwrap();
+        let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 40.0, 40.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        let blend = figcraft_color::BlendMode::Multiply;
+        let s = Shadow { color: Color::BLACK, offset: (0.0, 4.0), from_outline: true, show_behind: false, spread, blend, ..Shadow::default() };
+        let blur = figcraft_doc::Blur { radius: 6.0, ..Default::default() };
+        n.effects = [EffectKind::DropShadow(s), EffectKind::LayerBlur(blur)].map(|kind| Effect { kind, visible: true }).into();
+        n.fills = vec![Paint::solid(Color::WHITE)];
+        let bounds = Some(figcraft_geom::Rect::new(-60.0, -60.0, 100.0, 100.0));
+        let svg = export_svg(&d, &[r], &SvgOptions { bounds, ..SvgOptions::default() }).unwrap();
+        assert!(svg.contains("mix-blend-mode:multiply") && from_pixels(&svg) == 0, "spread {spread}: {svg}");
+        let cover = svg.split("<feImage ").find(|i| i.contains(r#"result="cover""#)).expect("cut out by an image");
+        let b64 = cover.split_once("base64,").unwrap().1.split_once('"').unwrap().0;
+        let image = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
+        let png = image.split_once("base64,").expect("of pixels").1.split_once('"').unwrap().0;
+        let png = base64::engine::general_purpose::STANDARD.decode(png).unwrap();
+        let pix = figcraft_render::Pixmap::decode_png(&png).unwrap();
+        let (w, h) = (pix.width(), pix.height());
+        assert!(pix.pixel(w / 2, h / 2).unwrap().alpha() > 250, "the layer");
+        // Black would be the shadow; the blurred layer is white, and fades out.
+        assert!(pix.pixels().iter().all(|p| p.red() == p.alpha()) && pix.pixels().iter().any(|p| (1..200).contains(&p.alpha())));
+    }
+}
