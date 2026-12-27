@@ -1265,6 +1265,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             ctx.composite(pix, (lx, ly), g, op, BlendMode::Normal);
         }
     }
+    // Its share of the budget is free again for what the content draws.
+    drop(kept);
     if back_first {
         layer_effects(ctx, &mut layer, n, id, lxf);
     } else if casts {
