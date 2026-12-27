@@ -58,7 +58,7 @@ fn alpha_fills(doc: &Document, n: &Node, counts: impl Fn(&Paint) -> bool) -> boo
 /// Whether `n`'s inner shadows are cast from around its pixels, not its outline: groups (no
 /// outline of their own) and layers whose fills paint their own alpha (see [`alpha_fills`]).
 pub fn inner_from_pixels(doc: &Document, n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group) || alpha_fills(doc, n, |f| f.visible)
+    matches!(n.kind, NodeKind::Group) || alpha_fills(doc, n, |f| f.visible && f.opacity > 0.0)
 }
 
 fn outlines(doc: &Document, n: &Node, fill_counts: fn(&Paint) -> bool) -> Option<Vec<Outline>> {
