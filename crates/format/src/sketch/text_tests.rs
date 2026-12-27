@@ -281,3 +281,16 @@ fn runs_that_overlap_a_great_deal_stop_being_applied() {
     let (_, warnings) = open(vec![text("Long", 0.0, 0.0, 200.0, 20.0, &"a".repeat(n), &runs)]);
     assert!(warnings.iter().any(|w| w.contains("overlap a great deal")), "{warnings:?}");
 }
+
+/// A weight goes in the place of the one the font's name has; a name without one is regular as it is.
+#[test]
+fn a_font_name_takes_another_weight() {
+    let cases = [
+        ("SFPro-RegularItalic", "Bold", "SFPro-BoldItalic"),
+        ("Inter-Bold", "Regular", "Inter-Regular"),
+        ("CourierNewPSMT", "Regular", "CourierNewPSMT"),
+    ];
+    for (name, weight, want) in cases {
+        assert_eq!(super::text::with_weight(name, weight), want);
+    }
+}

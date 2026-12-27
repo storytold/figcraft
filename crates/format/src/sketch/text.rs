@@ -226,8 +226,12 @@ fn weight_name(trait_value: f64) -> &'static str {
     WEIGHTS.iter().min_by(|a, b| off(a.0).total_cmp(&off(b.0))).map_or("Regular", |w| w.1)
 }
 
-/// PostScript name `ps` in another weight: "SFPro-RegularItalic" in Bold is "SFPro-BoldItalic".
-fn with_weight(ps: &str, weight: &str) -> String {
+/// PostScript name `ps` in another weight: "SFPro-RegularItalic" in Bold is "SFPro-BoldItalic". One without
+/// a style ("CourierNewPSMT") is the regular one already.
+pub(super) fn with_weight(ps: &str, weight: &str) -> String {
+    if weight == "Regular" && !ps.contains('-') {
+        return ps.to_string();
+    }
     let (family, style) = ps.split_once('-').unwrap_or((ps, ""));
     let slant = ["Italic", "Oblique"].into_iter().find(|s| style.ends_with(s)).unwrap_or("");
     format!("{family}-{weight}{slant}")
