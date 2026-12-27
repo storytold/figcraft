@@ -1114,6 +1114,10 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     // onto that backdrop, so its blend modes reach it as they do without the shadows.
     // (A group's inner shadows are cast from its pixels alone, so a group stays as it is.)
     let onto_backdrop = casts && !ctx.casting && n.blend == BlendMode::PassThrough && !matches!(n.kind, NodeKind::Group) && reaches_under(ctx.doc, n);
+    // Past the layer budget what its inner shadows need isn't kept (see `kept`), and the layer stays apart.
+    let own = onto_backdrop && shadow::inner_from_pixels(ctx.doc, n) && has_inner_shadow(n);
+    let held = own.then(|| crate::layer_budget::Held::take(lw, lh, 1));
+    let onto_backdrop = onto_backdrop && held.as_ref().is_none_or(Option::is_some);
     // What its inner shadows are cast from, where that is the fills' own pixels: once they are on the
     // backdrop they can't be told from it.
     let kept = std::cell::RefCell::new(None);
@@ -1124,7 +1128,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             let fills = shadow::inner_from_pixels(ctx.doc, n).then(|| l.clone());
             draw_inner_shadows(ctx, l, n, (shape.as_ref(), fills.as_ref()), (0, 0), (lw, lh), lxf);
             if onto_backdrop && let Some(f) = fills {
-                *kept.borrow_mut() = crate::layer_budget::Held::take(lw, lh, 1).map(|held| (f, held));
+                *kept.borrow_mut() = Some(f);
             }
         };
         let has_inner = shape.is_some() && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_)));
@@ -1137,8 +1141,6 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         draw_content(&sub, &mut layer, n, lxf, depth, has_inner.then_some(&inner as &dyn Fn(&mut Pixmap)));
     }
     let own_pixels = kept.into_inner();
-    // Past the layer budget the pixels aren't kept, and the layer stays apart.
-    let onto_backdrop = onto_backdrop && (own_pixels.is_some() || !(shadow::inner_from_pixels(ctx.doc, n) && has_inner_shadow(n)));
     // A group is no outline of its own: its inner shadows are cast from around what its layers
     // draw together, over them.
     if matches!(n.kind, NodeKind::Group) && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_))) {
@@ -1234,8 +1236,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         if let Some(mut b) = read_backdrop(pix) {
             if onto_backdrop {
                 let inner = |p: &mut Pixmap| {
-                    let fills = own_pixels.as_ref().map(|(f, _)| f);
-                    draw_inner_shadows(ctx, p, n, (shape.as_ref(), fills), (0, 0), (lw, lh), lxf);
+                    draw_inner_shadows(ctx, p, n, (shape.as_ref(), own_pixels.as_ref()), (0, 0), (lw, lh), lxf);
                 };
                 let under = Under { opacity: op, blend: n.blend, ..Under::new(pix, (lx, ly), ctx.under) };
                 draw_content(&Ctx { under: Some(&under), ..*ctx }, &mut b, n, lxf, depth, Some(&inner));
