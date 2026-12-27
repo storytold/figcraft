@@ -369,8 +369,8 @@ pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
         }
         more => {
             // Values repeat to fill the four corners.
-            let all: Vec<f64> = (0..4).map(|i| more.get(i % more.len()).copied().unwrap_or(0.0)).collect();
-            node.insert("rectangleCornerRadii".into(), json!(all));
+            let all = std::array::from_fn(|i| more.get(i % more.len()).copied().unwrap_or(0.0));
+            node.insert("rectangleCornerRadii".into(), json!(grown_radii(node, all)));
         }
     }
     match c.get("style").and_then(Value::as_i64) {
@@ -385,6 +385,36 @@ pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
         Some(4) => _ = node.insert("cornerStyle".into(), json!("concave")),
         _ => {}
     }
+}
+
+/// The radii (from the top left, clockwise) the corners of `node` are drawn with where they don't all fit: they grow
+/// together, and each stops at its own or where a side it is on is full, while the others go on. (FigCraft scales the two
+/// corners of a full side down by one factor.)
+fn grown_radii(node: &JsonMap<String, Value>, radii: [f64; 4]) -> [f64; 4] {
+    let side = |k: &str| node.get("size").and_then(|f| f.get(k)).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
+    let (Some(w), Some(h)) = (side("x"), side("y")) else { return radii };
+    let sides = [w, h, w, h];
+    // The corner after `i`, across side `i`.
+    let next = |i: usize| (i + 1) % 4;
+    let sum = |r: &[f64; 4], i: usize| r[i] + r[next(i)];
+    // Equal ones come to the same either way.
+    if radii == [radii[0]; 4] || (0..4).all(|i| sum(&radii, i) <= sides[i]) {
+        return radii;
+    }
+    let (mut r, mut grows) = ([0.0; 4], radii.map(|v| v > 0.0));
+    // A corner at least stops each time.
+    for _ in 0..4 {
+        let own = (0..4).filter(|i| grows[*i]).map(|i| radii[i] - r[i]);
+        let shared = (0..4).filter_map(|i| {
+            let growing = f64::from(u8::from(grows[i]) + u8::from(grows[next(i)]));
+            (growing > 0.0).then(|| (sides[i] - sum(&r, i)) / growing)
+        });
+        let Some(by) = own.chain(shared).reduce(f64::min) else { break };
+        (0..4).filter(|i| grows[*i]).for_each(|i| r[i] += by.max(0.0));
+        let full = [0, 1, 2, 3].map(|i| sum(&r, i) >= sides[i] - 1e-9);
+        grows = [0, 1, 2, 3].map(|i| grows[i] && r[i] < radii[i] - 1e-9 && !full[i] && !full[(i + 3) % 4]);
+    }
+    r
 }
 
 /// Layer `l`'s style into `node`, and its links to the styles made from its shared style.
