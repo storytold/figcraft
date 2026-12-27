@@ -507,3 +507,22 @@ fn inner_shadows_on_a_lit_glass_are_apart_from_what_it_shows() {
     assert_eq!(edge(0.0), 255);
     assert!(edge(0.8) < 230, "{}", edge(0.8));
 }
+
+/// A stretched glass that pulls and splits its colours reads none of them past the backdrop it took: over one
+/// colour it shows that colour.
+#[test]
+fn a_stretched_pulling_glass_splits_nothing_from_past_its_backdrop() {
+    let mut d = Document::new("stretched");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 2000.0, 80.0).unwrap();
+    d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::new(0.5, 0.5, 0.5, 1.0))];
+    let r = d.create(f, NodeKind::Rectangle, "R", 0.0, 0.0, 20.0, 60.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.transform = Affine::translate((600.0, 10.0)) * Affine::scale_non_uniform(40.0, 1.0);
+    n.fills = vec![];
+    let glass = Glass { refraction: 1.0, dispersion: 1.0, light_intensity: 0.0, ..lit_glass() };
+    n.effects = vec![Effect { kind: EffectKind::Glass(glass), visible: true }];
+    let pix = render_node(&d, f, 1.0).unwrap();
+    let off = (600..1400).find(|x| px(&pix, *x, 40) != [128, 128, 128, 255]);
+    assert!(off.is_none(), "{off:?}: {:?}", off.map(|x| px(&pix, x, 40)));
+}

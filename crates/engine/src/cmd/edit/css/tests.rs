@@ -249,3 +249,15 @@ fn a_backdrop_filter_keeps_its_saturation() {
         assert_eq!(paint::blur(not), None, "{not}");
     }
 }
+
+/// A layer's blur has no saturation: a declaration that gives it one is dropped, and the one before it counts.
+#[test]
+fn a_filter_with_a_saturation_leaves_the_one_before_it() {
+    let css = "width: 20px; height: 20px; filter: blur(2px); filter: blur(5px) saturate(1.8);";
+    let mut s = Session::new();
+    s.execute(CMD, &json!({"css": css, "x": 0, "y": 0})).unwrap();
+    let id = s.selection()[0];
+    let effects = &s.doc().unwrap().node(id).unwrap().effects;
+    let [Effect { kind: EffectKind::LayerBlur(b), .. }] = effects.as_slice() else { panic!("{effects:?}") };
+    assert_eq!((b.radius, b.saturation), (4.0, 1.0));
+}

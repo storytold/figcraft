@@ -1051,13 +1051,16 @@ fn pulled(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
                 let out = ((at.x - centre.x) / half.0, (at.y - centre.y) / half.1);
                 let (lx, ly) = (-out.0 * by, -out.1 * by);
                 let (bx, by) = (x as f32 + pad as f32 + 0.5, y as f32 + pad as f32 + 0.5);
-                // A stretched layer is moved further than what was read round it: no further than that.
-                let within = |v: f64, at: f32, side: u32| (v as f32).clamp(-at, (side + 2 * pad) as f32 - at);
+                // A stretched layer is moved further than what was read round it: no further than the middle of its
+                // last pixels.
+                let within = |v: f64, at: f32, side: u32| (v as f32).clamp(0.5 - at, (side + 2 * pad) as f32 - 0.5 - at);
                 let (mx, my) = (within(a * lx + c * ly, bx, w), within(b * lx + d * ly, by, h));
                 let mut seen = sample(&frosted, bx + mx, by + my);
                 if k > 0.001 && mx.abs().max(my.abs()) * k * PULL_RED > ONE_SAMPLE_SPLIT_PX {
                     let (r, b) = (1.0 + PULL_RED * k, 1.0 - PULL_BLUE * k);
-                    let (red, blue) = (sample(&frosted, bx + mx * r, by + my * r), sample(&frosted, bx + mx * b, by + my * b));
+                    let moved =
+                        |by_much: f32| sample(&frosted, bx + within(f64::from(mx * by_much), bx, w), by + within(f64::from(my * by_much), by, h));
+                    let (red, blue) = (moved(r), moved(b));
                     seen = [red[0], seen[1], blue[2], seen[3].max(red[3]).max(blue[3])];
                 }
                 let shine = light.as_ref().map_or(0.0, |l| l.at(i, out)) * bright;
