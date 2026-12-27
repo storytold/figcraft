@@ -129,6 +129,8 @@ pub struct Live {
     synced: Option<Arc<Document>>,
     /// Server batches waiting for a gesture or preview on the session document to end.
     deferred: Vec<ServerMsg>,
+    /// Coalesce within one file until the UI next drains notifications.
+    comment_notice: Option<String>,
     /// Nesting of [`Session::grouped`] on the session document: its edits sync once, at the end.
     hold: u32,
     /// The address of the server this session's file was published to, or is yours on (empty
@@ -399,6 +401,11 @@ pub struct Lives {
 }
 
 impl Lives {
+    /// Pending mentions and replies, kept apart from errors and from other files.
+    pub fn take_comment_notices(&mut self) -> Vec<String> {
+        self.sessions.values_mut().filter_map(|live| live.comment_notice.take()).collect()
+    }
+
     /// Install the networking (the app does this once at startup).
     pub fn install(&mut self, link: Box<dyn LiveLink>) {
         self.link = Some(link);

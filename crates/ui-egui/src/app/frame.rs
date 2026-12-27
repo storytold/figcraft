@@ -218,6 +218,20 @@ impl FigApp {
         self.toast_as(shown, english);
     }
 
+    /// Both network polling and the end of a gesture can deliver peer comments. Keep
+    /// every file in the bell without covering an error or another file's toast.
+    pub(super) fn comment_notices(&mut self, ctx: &egui::Context) {
+        for text in self.session.live.take_comment_notices() {
+            let shown = crate::live::failure_text(&text);
+            if self.ui.toast.is_none() && self.session.message.is_none() {
+                self.toast_translated(shown.into_owned(), text);
+            } else {
+                self.ui.notices.push_translated(&shown, Some(&text), figcraft_engine::cmd::comment::now_secs());
+            }
+            ctx.request_repaint();
+        }
+    }
+
     fn toast_as(&mut self, msg: String, english: Option<String>) {
         self.ui.notices.push_translated(&msg, english.as_deref(), figcraft_engine::cmd::comment::now_secs());
         self.ui.toast = Some((msg, ToastClock::Raised));

@@ -494,6 +494,7 @@ impl FigApp {
                 self.toast(live::failure_text(&m));
             }
             self.background_done(ctx);
+            self.comment_notices(ctx);
             plugins_ui::wake_detached_panels(self, ctx, &panels);
         }
         // A pass applies others' batches for a limited time: the rest come next frame.

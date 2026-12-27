@@ -337,11 +337,13 @@ impl Session {
             let previous = live.synced.replace(doc.clone());
             if !notices.is_empty() {
                 self.message = Some(notices.join("; "));
-            } else if peer_comments
-                && self.message.is_none()
+            }
+            if peer_comments
                 && let Some(before) = previous
+                && let Some(text) = super::comment_notices::notice(self, &before, &doc)
+                && let Some(live) = self.live.sessions.get_mut(&id)
             {
-                self.message = super::comment_notices::notice(self, &before, &doc);
+                live.comment_notice = Some(text);
             }
             self.live.send(id, out);
             self.apply_remote(uid, doc);
