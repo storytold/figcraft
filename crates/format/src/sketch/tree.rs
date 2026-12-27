@@ -1058,8 +1058,15 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             .then(|| n.get("opacity").and_then(Value::as_f64))
             .flatten()
             .filter(|o| o.is_finite() && *o < 1.0);
+        // A border inside the mask lies over what it clips.
+        let over = i.checked_sub(1).and_then(|k| built.get(k)).filter(|(_, copy, _)| *copy).and_then(|(_, _, n)| border_over(n, fade.is_some()));
         let end = if n.get("isMask").and_then(Value::as_bool) == Some(true) {
-            built.iter().skip(i + 1).position(|(b, _, _)| *b).map(|k| i + 1 + k).or_else(|| fade.map(|_| built.len()))
+            built
+                .iter()
+                .skip(i + 1)
+                .position(|(b, _, _)| *b)
+                .map(|k| i + 1 + k)
+                .or_else(|| (fade.is_some() || over.is_some() && i + 1 < built.len()).then_some(built.len()))
         } else {
             None
         };
@@ -1076,7 +1083,7 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             }
             _ => i,
         };
-        let masked: Vec<Value> = built
+        let mut masked: Vec<Value> = built
             .get(start..end)
             .unwrap_or_default()
             .iter()
@@ -1091,6 +1098,8 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
                 n
             })
             .collect();
+        let (inside, outside) = if fade.is_some() { (over, None) } else { (None, over) };
+        masked.extend(inside);
         let mut g = JsonMap::new();
         g.insert("type".into(), json!("GROUP"));
         g.insert("name".into(), json!("Mask group"));
@@ -1105,6 +1114,7 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
         }
         g.insert("children".into(), Value::Array(masked));
         out.push(Value::Object(g));
+        out.extend(outside);
         i = end;
     }
     out
@@ -1129,6 +1139,26 @@ fn drawn_mask(n: &Value) -> Option<Value> {
     let name = m.get("name").and_then(Value::as_str).unwrap_or("Mask").to_string();
     m.insert("name".into(), json!(format!("{name} (drawn)")));
     Some(copy)
+}
+
+/// The border of a mask's drawn copy `n` alone, when that lies inside it; at full opacity in a group that fades (`faded`).
+fn border_over(n: &Value, faded: bool) -> Option<Value> {
+    let shows =
+        n.get("strokes").and_then(Value::as_array).is_some_and(|l| l.iter().any(|p| p.get("visible").and_then(Value::as_bool) != Some(false)));
+    if !shows || n.get("strokeAlign").and_then(Value::as_str) != Some("INSIDE") {
+        return None;
+    }
+    let mut over = n.clone();
+    let m = over.as_object_mut()?;
+    m.insert("fills".into(), json!([]));
+    m.remove("effects");
+    m.remove("children");
+    if faded {
+        m.remove("opacity");
+    }
+    let name = m.get("name").and_then(Value::as_str).unwrap_or("Mask").replace("(drawn)", "(border)");
+    m.insert("name".into(), json!(name));
+    Some(over)
 }
 
 /// A text layer whose string is a binary property list (Sketch 43–47).

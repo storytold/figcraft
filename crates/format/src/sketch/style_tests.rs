@@ -314,6 +314,24 @@ fn clipping_mask_chain() {
     assert_eq!((bb.x0, bb.y0), (0.0, 0.0));
 }
 
+/// A border inside a mask lies over what the mask clips, also where that goes on to the end of its group.
+#[test]
+fn a_border_inside_a_mask_lies_over_what_it_clips() {
+    let line = |position: i64| json!([{"_class": "border", "isEnabled": true, "fillType": 0, "thickness": 1, "position": position, "color": color(0.0, 0.0, 0.0, 1.0)}]);
+    let order = |position: i64| {
+        let mask = styled(with(r("Mask"), "hasClippingMask", json!(true)), "borders", line(position));
+        let (doc, _) = open(vec![group("G", 0.0, 0.0, 100.0, 50.0, vec![mask, r("A")])]);
+        let over = doc.nodes().find(|n| n.name == "Mask (border)").map(|n| (n.id, n.parent, n.strokes.len(), n.fills.len(), n.is_mask));
+        over.map(|(id, parent, strokes, fills, masks)| {
+            let last = parent.and_then(|p| doc.node(p)).and_then(|p| p.children.last().copied());
+            (last == Some(id), parent == node(&doc, "A").parent, strokes, fills, masks)
+        })
+    };
+    assert_eq!(order(1), Some((true, false, 1, 0, false)));
+    // One on its centre or outside is drawn under it only, as before.
+    assert_eq!([order(0), order(2)], [None, None]);
+}
+
 #[test]
 fn display_p3_document() {
     let mut d = document(&["P"]);
