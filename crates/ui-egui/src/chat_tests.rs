@@ -414,6 +414,54 @@ fn the_documents_take_only_the_room_the_rest_of_a_request_leaves() {
 }
 
 #[test]
+fn choosing_video_frames_attaches_one_ordered_image_only_for_a_visual_model() {
+    use crate::component_swap_default_tests::{centre, click, tree};
+    use base64::Engine as _;
+    use std::io::Write as _;
+
+    struct ClipPicker(std::path::PathBuf);
+    impl crate::Services for ClipPicker {
+        fn pick_open(&mut self, _: &str, _: &[&str]) -> crate::DialogFuture {
+            Box::pin(std::future::ready(Some(self.0.clone())))
+        }
+    }
+
+    let mut u = crate::layers_drag_tests::Ui::new(figcraft_engine::Session::new());
+    let mut provider = figcraft_agent::Provider::new("Preview", figcraft_agent::ApiKind::OpenAiCompletions, "");
+    provider.vision = false;
+    u.app.chat.agents.providers.push(provider);
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let attach = tree(&mut u).into_iter().find(|n| n.label() == Some("Attach")).unwrap();
+    click(&mut u, centre(&attach));
+    let choice = |u: &mut crate::layers_drag_tests::Ui| tree(u).into_iter().find(|n| n.label() == Some("Choose video frames…"));
+    assert!(choice(&mut u).is_none());
+    u.app.chat.agents.providers[0].vision = true;
+    u.frame(vec![]);
+    let item = choice(&mut u).expect("a video picker for a model that reads images");
+    let path = std::env::temp_dir().join(format!("figcraft-agent-clip-{}.webm", std::process::id()));
+    let data = figcraft_format::video::test_vp9_webm(&[30, 220, 110]).unwrap();
+    std::fs::File::create_new(&path).unwrap().write_all(&data).unwrap();
+    u.app.services = Box::new(ClipPicker(path.clone()));
+    click(&mut u, centre(&item));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while u.app.pending_dialog.is_some() && Instant::now() < deadline {
+        u.frame(vec![]);
+        std::thread::yield_now();
+    }
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(u.app.chat.images.len(), 1, "{:?}", u.app.chat.error);
+    let attachment = &u.app.chat.images[0];
+    assert!(attachment.name.contains(".webm"));
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&attachment.image.data).unwrap();
+    let sheet = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).unwrap().to_rgba8();
+    let sample = |i| sheet.get_pixel(sheet.width() * i / 6, sheet.height() / 2)[0];
+    assert!(sample(1u32) < sample(5) && sample(5) < sample(3), "dark, bright, then midtone");
+    assert!(!u.app.chat.running);
+}
+
+#[test]
 fn a_request_with_an_image_still_fits_when_the_file_has_long_documents() {
     let mut app = populated().expect("file");
     // A small window, reported by the model's endpoint.
