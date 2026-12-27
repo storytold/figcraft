@@ -271,7 +271,9 @@ pub(crate) fn part_box_blur(p: &mut Pixmap, width: f64) {
     let (w, h) = (p.width() as usize, p.height() as usize);
     // Whole pixels to either side of the middle one, and how much the next one counts.
     let side = (width - 1.0) / 2.0;
-    let (whole, part) = (side.floor().min(w.max(h) as f64) as usize, side.fract() as f32);
+    // Wide as it is however few pixels there are: their share of it is the same. (Past any radius a
+    // document can have at a common scale, a limit keeps the rows short.)
+    let (whole, part) = (side.floor().min(65_536.0) as usize, side.fract() as f32);
     let n = p.data().len() / 4;
     let mut a = vec![[0u8; 4]; n];
     let mut b = vec![[0u8; 4]; n];

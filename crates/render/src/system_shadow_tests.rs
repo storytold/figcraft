@@ -150,3 +150,18 @@ fn the_tail_of_a_childs_small_shadow_casts_the_frames_shadow_too() {
         assert!(at(&new) > 0 && off <= Some(2), "scale {scale}: {} {off:?}", at(&new));
     }
 }
+
+/// A few pixels of a shadow, which an export can be left with at the edge of its page, are as faint as they
+/// are on a large picture.
+#[test]
+fn a_wide_shadow_is_as_faint_on_few_pixels() {
+    let middle = |side: u32| {
+        let mut p = crate::Pixmap::new(side, side).unwrap();
+        let at = side / 2;
+        let px = p.data_mut().as_chunks_mut::<4>().0;
+        px[(at * side + at) as usize] = [255; 4];
+        crate::fx::part_box_blur(&mut p, 5.4);
+        p.pixel(at, at).unwrap().alpha()
+    };
+    assert_eq!(middle(1), middle(41));
+}
