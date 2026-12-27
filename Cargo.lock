@@ -3562,6 +3562,7 @@ dependencies = [
  "craft-host",
  "craft-i18n",
  "craft-keymap",
+ "craft-pdf",
  "craft-theme",
  "craft-ui",
  "craft-update",
