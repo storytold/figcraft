@@ -166,8 +166,8 @@ fn finer(
         for (o, c) in edges.data_mut().iter_mut().zip(&cover) {
             *o = if plain { crate::area::box_level(*c) } else { crate::area::level(*c) };
         }
-        // Outlines that overlap cover a pixel no more than once, and a hole in one is a hole.
-        if lines.outlines > 1 || cover.iter().any(|c| c.abs() > 1.0 + 1e-6) {
+        // Outlines that overlap, or cross themselves, cover a pixel no more than once, and a hole in one is a hole.
+        if lines.outlines > 1 || lines.crossed || cover.iter().any(|c| c.abs() > 1.0 + 1e-6) {
             let mut fine = Mask::new(w * FINER, h * FINER)?;
             fine.fill_path(path, rule, true, xf.post_translate(-x0, -(at as f32)).post_scale(FINER as f32, FINER as f32));
             let mut once = Mask::new(w, h)?;
@@ -239,6 +239,24 @@ mod tests {
             let got = f32::from(pix.pixel(10, 10).unwrap().alpha()) / 255.0;
             assert!((got - part).abs() <= 1.0 / 32.0 + 0.01, "{part}: {got}");
             assert_eq!([3, 4, 9, 11].map(|x| pix.pixel(x, 10).unwrap().alpha()), [0, 255, 255, 0]);
+        }
+    }
+
+    /// Two lobes of one outline that run opposite ways, within one pixel: each covers a quarter of it.
+    #[test]
+    fn an_outline_that_crosses_itself_covers_both_its_lobes() {
+        let mut pb = PathBuilder::new();
+        pb.move_to(2.0, 2.0);
+        pb.line_to(3.0, 3.0);
+        pb.line_to(2.0, 3.0);
+        pb.line_to(3.0, 2.0);
+        pb.close();
+        let path = pb.finish().unwrap();
+        for rule in [FillRule::Winding, FillRule::EvenOdd] {
+            let mut pix = Pixmap::new(6, 6).unwrap();
+            fill(&mut pix, &path, &black(), rule, Transform::identity(), true);
+            let got = pix.pixel(2, 2).unwrap().alpha();
+            assert!(got.abs_diff(128) < 20, "{rule:?}: {got}");
         }
     }
 
