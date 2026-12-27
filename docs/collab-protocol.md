@@ -839,10 +839,14 @@ resuming with its offline edits, and leaving the session going back to snapshot 
     next start. A router is asked only for ports 47901 to 47916, and no session on the network
     listens on one of those, private or not: it is refused when `port` names one. While other networks
     are let in, a private session has a second listener, on the first of them that is free, beside its
-    own port. It closes when this is turned off, when sharing stops, and when the router says the port
+    own port, and only at the address the router leads to. It closes when this is turned off, when sharing stops, and when the router says the port
     isn't open. So a port left open by this session, an earlier one, a crash or another window leads
-    to nobody, or to a session that is open to other networks itself. Whoever came in that way stays
-    in the session when it closes.
+    to nobody, or to a session that is open to other networks itself. When it closes, whoever came
+    in that way and was let in stays in the session; whoever still waits, or hasn't said hello yet,
+    is turned away, and their invite stays valid. When a renewal fails, the mapping is removed
+    before the listener closes: its port may be another session's a moment later. Which ports
+    routers kept is one list for all sessions: a port that another session opens again is no
+    longer reported.
   - Not there: hole punching or a relay for hosts whose router can't do that (a VPN or a port
     forwarded by hand still works), and PCP or NAT-PMP. The browser can't join (it can't pin a
     certificate).

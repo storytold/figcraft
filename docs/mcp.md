@@ -2909,7 +2909,8 @@ only: a host stops hosting it, a guest leaves it.
   (20 symbols, carrying this machine's IPv4 address, the port and the session's secret; `bind:
   "local"` keeps it to this machine); it has an edit code, a view-only code and a comment code
   (`share` lists all three, each with its link), and `access` picks which one `code`, `link` and
-  `url` are, as online. **Calling it publishes the
+  `url` are, as online. `port` and `bind` say where this app hosts the document: without
+  `via: "local"` (or `"private"`, below) it would go online, so they are refused. **Calling it publishes the
   document to a server other people run: do it only when asked to share.** `collab.stop {}` stops
   the sharing. Local: the session ends for everyone (`{ended: true}`). Online: `{ended: false,
   shared: false}`: the others' links and codes are revoked and they are disconnected at once (with
@@ -3073,8 +3074,10 @@ only: a host stops hosting it, a guest leaves it.
   `waiting`), `collab.decline {request}` turns them away and ends their invite; both return
   `{request, name, admitted}`. `collab.admit` fails, and says why, when they didn't get in: they
   stopped waiting, someone at their address was removed, or the session is full. `collab.decline`
-  fails when they had already stopped waiting (nothing is turned away then, and their invite stays
-  valid). Either fails when the session doesn't answer within two seconds, and then nothing is done, now or
+  fails when the session knew they had stopped waiting (nothing is turned away then, and their invite
+  stays valid). It learns that only at its next word to them, some seconds after they hung up:
+  declined before that, their invite ends as if they still waited, so make another
+  (`collab.invite`). Either fails when the session doesn't answer within two seconds, and then nothing is done, now or
   later: whoever waits still does. So does `collab.invite`. An option given as `null`, a list or an object is refused in the commands that share (`collab.share`, `collab.host`,
   `collab.publish`, `collab.invite`, `collab.outside`), and nothing is shared: leave an option out for its default. So are parameters that aren't an object. A name is whatever
   was typed, without the characters that can't be seen: have the person read out the code their app shows and compare it with `code`. Theirs is
@@ -3086,8 +3089,11 @@ only: a host stops hosting it, a guest leaves it.
   networks reach the session, which opens that port to the internet while it is on; `private.outside`
   then is `{status: "off" | "asking" | "open" | "failed" | "kept", address?, reason?, port?, router?}`, and the invites not
   used yet name the open address (`kept`: the router at `router`, its address on your network, didn't
-  remove outside port `port`, so remove the FigCraft entry for that port in its settings; asking again
-  keeps `kept` unless the new request opens that same port on that router). Quitting the app waits for
+  remove outside port `port`, so remove the FigCraft entry for that port in its settings; it stays
+  `kept` until a private session of this app, this one or another, opens that same port on that
+  router). Turned off, or closed by the router, it turns away whoever came that way and still waits
+  (their invite stays valid); people already let in stay. `collab.outside` that fails leaves it
+  closed, with status `failed`, also when it was open before. Quitting the app waits for
   the router to close the port, at most 8.5 seconds; a port it kept, or gave no word on by then, is told at the next start. The router
   leads people to one of ports 47901 to 47916, on which the session listens only while this is on; `port`
   can't name one of them for a session on the network. While
