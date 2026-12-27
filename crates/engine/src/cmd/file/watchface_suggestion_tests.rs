@@ -206,13 +206,92 @@ fn rejects_duplicate_source_guids_even_when_both_supplied_keys_match() {
     assert_eq!(error, Some(WatchfaceKitError::Identity));
 }
 
+fn verify_suggested_resources<'a, R: std::io::Read + std::io::Seek>(
+    name: &str,
+    resources: &'a [serde_json::Value],
+    slots: &Slots,
+    archive: &mut zip::ZipArchive<R>,
+    paths: &mut BTreeSet<&'a str>,
+    total: &mut usize,
+) -> [u64; 5] {
+    use super::super::role_name;
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut samples = [0u64; 5];
+    for item in resources {
+        let path = item["path"].as_str().unwrap();
+        assert!(path.starts_with(&format!("{name}/")) && paths.insert(path));
+        let mut png = Vec::new();
+        archive.by_name(path).unwrap().read_to_end(&mut png).unwrap();
+        assert_eq!(item["bytes"], png.len());
+        *total += png.len();
+        assert_eq!(item["sha256"], format!("{:x}", Sha256::digest(&png)));
+        let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap().into_rgba8();
+        let c = if item["role"] == "background" {
+            assert_eq!(path, format!("{name}/background.png"));
+            PixelCell { x: 0, y: 0, width: SIDE, height: SIDE }
+        } else {
+            let j = ROLES.iter().position(|&r| item["role"] == role_name(r)).unwrap();
+            samples[j] += item["samples"].as_u64().unwrap();
+            assert!(image.pixels().all(|p| p.0[3] == 255));
+            slots[j].cell
+        };
+        assert_eq!(image.dimensions(), (c.width, c.height));
+        assert_eq!(item["x"], c.x);
+        assert_eq!(item["y"], c.y);
+        assert_eq!(item["width"], c.width);
+        assert_eq!(item["height"], c.height);
+    }
+    assert_eq!(samples, [1440; 5]);
+    samples
+}
+
+fn verify_suggested_zip(
+    kit: &super::super::WatchfaceKitArchive,
+    source: &figcraft_doc::Document,
+    ds: &DocState,
+    specs: &[WatchfaceKitFace; 2],
+    suggested: &[Slots; 2],
+) {
+    use sha2::{Digest, Sha256};
+    use std::io::Cursor;
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(&kit.bytes)).unwrap();
+    assert_eq!(archive.len(), 63);
+    let manifest: serde_json::Value = serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
+    assert_eq!(manifest["source_document_sha256"], kit.source_sha256);
+    assert_eq!(manifest["page_id"], ds.page.0);
+    assert_eq!(manifest["vendor_hwt"], false);
+    let modes = manifest["modes"].as_array().unwrap();
+    assert_eq!(modes.len(), 2);
+    let mut paths = BTreeSet::new();
+    let mut total = 0;
+    for (i, name) in ["active", "aod"].into_iter().enumerate() {
+        let spec = &specs[i];
+        let mode = &modes[i];
+        assert_eq!(mode["mode"], name);
+        assert_eq!(mode["frame_guid"], spec.root.guid.to_string());
+        assert_eq!(mode["text_guid"], spec.text.guid.to_string());
+        assert_eq!(mode["observed_minutes"], 1440);
+        assert_eq!(mode["exhaustive_hhmm"], true);
+        let font = exact_face(source, spec.text).unwrap();
+        let hash = format!("{:x}", Sha256::digest(font.bytes.data()));
+        assert_eq!(mode["font"]["file_sha256"], hash);
+        let resources = mode["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 31);
+        let samples = verify_suggested_resources(name, resources, &suggested[i], &mut archive, &mut paths, &mut total);
+        eprintln!("mode={name} role_samples={samples:?} pngs={} font_sha256={hash}", resources.len());
+    }
+    assert_eq!(manifest["resource_bytes"], total);
+}
+
 // Slow end-to-end acceptance. Always build both modes in memory from the cells returned
 // by the guarded request. The unmodified collector replays each of 0..1440, including
 // the hidden-text backing and exact per-patch and full-frame pixel checks.
 fn suggested_native_zip(padding: Padding) {
-    use super::super::{build_watchface_kit_bytes, role_name};
+    use super::super::build_watchface_kit_bytes;
     use sha2::{Digest, Sha256};
-    use std::io::{Cursor, Read};
 
     figcraft_text::scan_system_fonts();
     let (ds, mut specs) = pair("Liberation Mono");
@@ -244,58 +323,7 @@ fn suggested_native_zip(padding: Padding) {
     assert_eq!(generation, figcraft_text::layout_generation());
     assert_eq!(before, serde_json::to_vec(ds.doc.as_ref()).unwrap());
     assert_eq!(kit.source_sha256, format!("{:x}", Sha256::digest(&before)));
-    let mut archive = zip::ZipArchive::new(Cursor::new(&kit.bytes)).unwrap();
-    assert_eq!(archive.len(), 63);
-    let manifest: serde_json::Value = serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
-    assert_eq!(manifest["source_document_sha256"], kit.source_sha256);
-    assert_eq!(manifest["page_id"], ds.page.0);
-    assert_eq!(manifest["vendor_hwt"], false);
-    let modes = manifest["modes"].as_array().unwrap();
-    assert_eq!(modes.len(), 2);
-    let mut paths = BTreeSet::new();
-    let mut total = 0;
-    for (i, name) in ["active", "aod"].into_iter().enumerate() {
-        let spec = &specs[i];
-        let mode = &modes[i];
-        assert_eq!(mode["mode"], name);
-        assert_eq!(mode["frame_guid"], spec.root.guid.to_string());
-        assert_eq!(mode["text_guid"], spec.text.guid.to_string());
-        assert_eq!(mode["observed_minutes"], 1440);
-        assert_eq!(mode["exhaustive_hhmm"], true);
-        let font = exact_face(&source, spec.text).unwrap();
-        let hash = format!("{:x}", Sha256::digest(font.bytes.data()));
-        assert_eq!(mode["font"]["file_sha256"], hash);
-        let resources = mode["resources"].as_array().unwrap();
-        assert_eq!(resources.len(), 31);
-        let mut samples = [0u64; 5];
-        for item in resources {
-            let path = item["path"].as_str().unwrap();
-            assert!(path.starts_with(&format!("{name}/")) && paths.insert(path));
-            let mut png = Vec::new();
-            archive.by_name(path).unwrap().read_to_end(&mut png).unwrap();
-            assert_eq!(item["bytes"], png.len());
-            total += png.len();
-            assert_eq!(item["sha256"], format!("{:x}", Sha256::digest(&png)));
-            let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap().into_rgba8();
-            let c = if item["role"] == "background" {
-                assert_eq!(path, format!("{name}/background.png"));
-                PixelCell { x: 0, y: 0, width: SIDE, height: SIDE }
-            } else {
-                let j = ROLES.iter().position(|&r| item["role"] == role_name(r)).unwrap();
-                samples[j] += item["samples"].as_u64().unwrap();
-                assert!(image.pixels().all(|p| p.0[3] == 255));
-                suggested[i][j].cell
-            };
-            assert_eq!(image.dimensions(), (c.width, c.height));
-            assert_eq!(item["x"], c.x);
-            assert_eq!(item["y"], c.y);
-            assert_eq!(item["width"], c.width);
-            assert_eq!(item["height"], c.height);
-        }
-        assert_eq!(samples, [1440; 5]);
-        eprintln!("mode={name} role_samples={samples:?} pngs={} font_sha256={hash}", resources.len());
-    }
-    assert_eq!(manifest["resource_bytes"], total);
+    verify_suggested_zip(&kit, source.as_ref(), &ds, &specs, &suggested);
     eprintln!("source_sha256={} zip_bytes={} zip_sha256={:x}", kit.source_sha256, kit.bytes.len(), Sha256::digest(&kit.bytes));
 }
 
