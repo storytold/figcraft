@@ -115,11 +115,12 @@ fn a_repeat_that_fails_at_once_doesnt_stay_open() {
 }
 
 /// A request that can't be read, while other networks are let in: it is refused before the router is
-/// asked for anything, so they still are, and `collab.peers` says so. Only a request to stop does.
+/// asked for anything, so they still are, and `collab.peers` says so. Only a request to stop closes
+/// it, and the router's word that it kept the port may follow.
 #[test]
 fn a_refused_request_leaves_what_is_open_open() {
     let (mut s, script) = session();
-    ex(&mut s, "collab.share", json!({"via": "private"}));
+    let own = ex(&mut s, "collab.share", json!({"via": "private"}))["link"].clone();
     ex(&mut s, "collab.outside", json!({}));
     script.lock().unwrap().events.push(is_open(1));
     s.live_poll();
@@ -132,7 +133,12 @@ fn a_refused_request_leaves_what_is_open_open() {
         assert_eq!(script.lock().unwrap().outside, [true], "{p}: the transport isn't asked");
     }
     ex(&mut s, "collab.outside", json!({"on": false}));
-    assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"], json!({"status": "off"}));
+    let now = ex(&mut s, "collab.peers", json!({}));
+    assert_eq!((&now["private"]["outside"], &now["link"]), (&json!({"status": "off"}), &own));
+    assert_eq!(script.lock().unwrap().outside, [true, false]);
+    script.lock().unwrap().events.push(is_kept(1));
+    s.live_poll();
+    assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"]["status"], "kept");
 }
 
 /// Where to listen, given without saying that this app hosts: the file isn't put on a server, and

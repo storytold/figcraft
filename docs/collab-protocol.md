@@ -834,13 +834,14 @@ resuming with its offline edits, and leaving the session going back to snapshot 
     did what it was asked only when a whole SOAP answer to that request says so, whatever its HTTP
     status. An opening without that word isn't given out and is undone; after a removal without it
     the router is asked whose the port is now. A port is asked for only once the router says that
-    nobody has it, or that it leads to this very port already: some routers let a computer's new
-    mapping replace one it had for another program. A router
+    nobody has it, and renewed only while it leads nowhere else: some routers let a computer's new
+    mapping replace one it had for another program, or one made by hand. A port that a crash left
+    open is therefore not used again while it is there; the session gets another one. A router
     that doesn't remove the mapping when asked, or doesn't say whose it is, or never answered the
     request to open it, is reported
     (`private.outside.status` `kept`, with the router's address and the port): the
     port may still be open there, though an invite and the host are still needed to get in.
-    Stopping doesn't wait for the router; quitting the app does, at most 10.5 seconds, also for a
+    Stopping doesn't wait for the router; quitting the app does, at most 8.5 seconds, also for a
     port turned off just before. One it still kept, or gave no word on by then, is told at the
     next start. A router is asked only for ports 47901 to 47916, and no session on the network
     listens on one of those, private or not: it is refused when `port` names one. While other networks
