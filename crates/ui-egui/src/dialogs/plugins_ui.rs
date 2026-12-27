@@ -183,7 +183,7 @@ pub(crate) fn picked(app: &mut FigApp, path: String) {
     let Some(v) = app.run("plugin.import", json!({"path": path, "check": true})) else { return };
     match serde_json::from_value::<figcraft_engine::plugins::Manifest>(v) {
         Ok(manifest) if manifest.permissions.needs_approval() => {
-            app.ui.plugins_manage.import = Some(InstalledPlugin { manifest, path: Some(path), source: None });
+            app.ui.plugins_manage.import = Some(InstalledPlugin { manifest, path: Some(path), source: None, pinned_command: None });
         }
         _ => import(app, &path, Value::Bool(false)),
     }
@@ -446,6 +446,7 @@ fn panel_windows(app: &mut FigApp, ctx: &Context) {
 /// The sidebar's Plugins tab: each docked panel under its title, with a button that closes it
 /// (ending its plugin's session); its controls call the plugin back as a window's do.
 pub fn docked(app: &mut FigApp, ui: &mut Ui) {
+    let mut pin = None;
     let t = Tokens::get(ui.ctx());
     let mut actions: Vec<(String, Option<Used>)> = Vec::new();
     egui::ScrollArea::vertical().id_salt("plugin_docked").auto_shrink([false, false]).show(ui, |ui| {
@@ -461,6 +462,25 @@ pub fn docked(app: &mut FigApp, ui: &mut Ui) {
                         if widgets::icon_button(ui, crate::icons::Icon::Close, &close) {
                             actions.push((id.to_string(), None));
                         }
+                        if open.widget.is_none()
+                            && let Some(entry) = app.session.prefs.plugins.iter().find(|p| p.manifest.id == id)
+                        {
+                            let name = &entry.manifest.name;
+                            let pinned = entry.pinned_command.as_ref() == Some(&open.command);
+                            let label = if pinned {
+                                trf("Unpin {name}", &[("name", name)])
+                            } else if entry.path.is_none() {
+                                trf("Pin {name} for this session", &[("name", name)])
+                            } else {
+                                trf("Pin {name}", &[("name", name)])
+                            };
+                            let icon = if pinned { crate::icons::Icon::StarFilled } else { crate::icons::Icon::Star };
+                            let response = crate::icons::button(ui, icon, 24.0, pinned, &label);
+                            crate::a11y::toggle(&response, &label, pinned);
+                            if response.clicked() {
+                                pin = Some((id.to_string(), !pinned));
+                            }
+                        }
                     });
                 });
                 ui.add_space(6.0);
@@ -470,6 +490,9 @@ pub fn docked(app: &mut FigApp, ui: &mut Ui) {
             }
         });
     });
+    if let Some((id, pinned)) = pin {
+        app.run("plugin.pin", json!({"id": id, "pinned": pinned}));
+    }
     apply(app, actions);
 }
 
@@ -489,6 +512,7 @@ fn apply(app: &mut FigApp, actions: Vec<(String, Option<Used>)>) {
 
 /// What the Manage plugins window asks for.
 enum Manage {
+    Unpin(String),
     Remove(String),
     Import,
     Browse(String),
@@ -591,6 +615,9 @@ fn manage_window(app: &mut FigApp, ctx: &Context) {
     app.ui.plugins_manage.tab = tab;
     app.ui.plugins_window = open;
     match asked {
+        Some(Manage::Unpin(id)) => {
+            app.run("plugin.pin", json!({"id": id, "pinned": false}));
+        }
         Some(Manage::Remove(id)) => {
             // An update of it on its way would put it back: stop waiting for it.
             if app.ui.plugins_manage.updating.as_deref() == Some(id.as_str()) && app.session.waiting_for(INSTALL) {
@@ -656,6 +683,12 @@ fn installed_tab(app: &FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
                 ui.set_width(ROW_TEXT_W - TILE - ui.spacing().item_spacing.x);
                 ui.label(RichText::new(&p.manifest.name).font(semibold(12.0)).color(t.text));
                 widgets::label(ui, &summary(p), t.text_secondary);
+                if p.pinned_command.is_some() {
+                    let label = trf("Unpin {name}", &[("name", &p.manifest.name)]);
+                    if widgets::button(ui, &label, false, true).clicked() {
+                        asked = Some(Manage::Unpin(p.manifest.id.clone()));
+                    }
+                }
                 if let Some(u) = update {
                     let notice = if team_libraries_change(&p.manifest, &u.entry) {
                         trf("Version {version} is available. It enables other team libraries.", &[("version", &u.entry.version)])

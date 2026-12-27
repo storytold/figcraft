@@ -34,6 +34,10 @@ pub struct InstalledPlugin {
     /// The plugin directory it was installed from (`ws://host:port/`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// The command that opened a pinned sidebar panel. Never replay parameters or
+    /// start it on load. Replacing the install also removes its shortcut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_command: Option<String>,
 }
 
 /// Saves only the plugins imported from a manifest file (the others can't be loaded again).
@@ -929,6 +933,9 @@ fn describe(s: &Session, p: &InstalledPlugin) -> Value {
     let mut v = serde_json::to_value(&p.manifest).unwrap_or_else(|_| json!({"id": p.manifest.id}));
     v["path"] = json!(p.path);
     v["source"] = json!(p.source);
+    if let Some(command) = &p.pinned_command {
+        v["pinnedCommand"] = json!(command);
+    }
     v["loaded"] = json!(p.path.is_some() || s.plugins.modules.contains_key(&p.manifest.id));
     v
 }
@@ -964,7 +971,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     };
     figcraft_plugin::check_module(&wasm, &Limits::default()).map_err(|e| plugin_error(&manifest.name, e))?;
     crate::plugin_team::check_manifest(&manifest).map_err(|e| bad(cmd, format!("manifest: {e}")))?;
-    let mut out = describe(s, &InstalledPlugin { manifest: manifest.clone(), path: path.clone(), source: None });
+    let mut out = describe(s, &InstalledPlugin { manifest: manifest.clone(), path: path.clone(), source: None, pinned_command: None });
     if let Some(shown) = approval(&manifest) {
         out["approval"] = shown;
     }
@@ -984,7 +991,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("{} asks to {}: check that (`check: true`) and pass `confirm: true`", manifest.name, asks(&manifest))));
         }
     }
-    out["replaced"] = json!(register(s, InstalledPlugin { manifest, path, source: None }, wasm));
+    out["replaced"] = json!(register(s, InstalledPlugin { manifest, path, source: None, pinned_command: None }, wasm));
     out["loaded"] = json!(true);
     Ok(out)
 }
@@ -1360,6 +1367,26 @@ fn keep(s: &mut Session, at: usize, open: OpenPanel) {
     s.plugins.panels.insert(at, open);
 }
 
+fn pin(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "plugin.pin";
+    let id = string(p, "id").ok_or_else(|| bad(cmd, "`id` required"))?;
+    let pinned = get(p, "pinned").and_then(Value::as_bool).ok_or_else(|| bad(cmd, "`pinned` must be a boolean"))?;
+    let command = if pinned {
+        let open = s
+            .plugins
+            .panel(&id)
+            .filter(|o| o.panel.placement == Placement::Sidebar && o.widget.is_none())
+            .ok_or_else(|| bad(cmd, "open a sidebar plugin panel first"))?;
+        Some(open.command.clone())
+    } else {
+        None
+    };
+    let entry = s.prefs.plugins.iter_mut().find(|x| x.manifest.id == id).ok_or_else(|| bad(cmd, format!("no plugin `{id}` is installed")))?;
+    entry.pinned_command = command;
+    s.plugins.unsaved = true;
+    Ok(json!({"pinnedCommand": entry.pinned_command, "sessionOnly": entry.path.is_none()}))
+}
+
 fn close(s: &mut Session, p: &Value) -> Result<Value> {
     let id = string(p, "id").ok_or_else(|| bad("plugin.close", "`id` required"))?;
     let closed = s.plugins.panel(&id).is_some();
@@ -1390,7 +1417,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.list",
             "List plugins",
-            "{} → {plugins: [{id, name, version, main, permissions, commands, icon, color, path, loaded}], last}",
+            "{} → {plugins: [{id, name, version, main, permissions, commands, icon, color, path, loaded, pinnedCommand?}], last}",
             false,
             list
         ),
@@ -1422,6 +1449,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id, control?, value?, changes?} presses a control, sets a field or delivers pending editor changes (changes: true, API 16) as one undo step → like plugin.run",
             false,
             event
+        ),
+        spec!(
+            "plugin.pin",
+            "Pin plugin shortcut",
+            "{id, pinned: boolean} remember the open sidebar panel’s command or remove the shortcut → {pinnedCommand, sessionOnly}",
+            false,
+            pin
         ),
         spec!("plugin.close", "Close plugin panel", "{id} → {closed}", false, close),
         spec!("plugins.runLast", "Run last plugin", "{}", false, run_last),

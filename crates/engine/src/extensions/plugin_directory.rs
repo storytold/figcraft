@@ -471,7 +471,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         // The directory's count with this install in it (null: the server doesn't count).
         "installs": entry.installs,
     });
-    let replaced = register(s, InstalledPlugin { manifest, path, source: Some(source) }, bundle.wasm);
+    let replaced = register(s, InstalledPlugin { manifest, path, source: Some(source), pinned_command: None }, bundle.wasm);
     let mut out = out;
     out["replaced"] = json!(replaced);
     Ok(out)
