@@ -379,7 +379,8 @@ fn discard_invalid_declarations(block: &mut Block<'_>, notes: &mut Vec<String>) 
             ("visibility", v) => matches!(v, "visible" | "hidden"),
             ("flex-direction", v) => matches!(v, "row" | "column"),
             ("background-color", v) => css_color(v).is_some(),
-            ("filter" | "backdrop-filter", v) => v == "none" || paint::blur(v).is_some(),
+            ("filter", v) => v == "none" || paint::blur(v).is_some_and(|(_, saturation)| saturation == 1.0),
+            ("backdrop-filter", v) => v == "none" || paint::blur(v).is_some(),
             ("text-shadow" | "box-shadow", v) => v == "none" || parts(v, b',').all(|shadow| paint::shadow(shadow, Color::BLACK).is_some()),
             _ => true,
         };
