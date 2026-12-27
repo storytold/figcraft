@@ -476,9 +476,12 @@ impl Session {
             // the later steps keep lose it too, so that taking them back keeps it as it is now.
             let mut doc = (*ds.doc).clone();
             e.footprint.take_from(&mut doc, &e.doc);
+            doc.take_dirty();
             ds.doc = Arc::new(doc);
             for later in &mut stack[at..] {
-                e.footprint.take_from(Arc::make_mut(&mut later.doc), &e.doc);
+                let later_doc = Arc::make_mut(&mut later.doc);
+                e.footprint.take_from(later_doc, &e.doc);
+                later_doc.take_dirty();
             }
         }
         cmd::facilitate::keep(&before, &mut ds.doc);

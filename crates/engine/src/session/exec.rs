@@ -659,12 +659,17 @@ impl Session {
     /// auto layout…).
     fn normalize_edit(&mut self, spec: &CommandSpec, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>, result: &mut Value) {
         let Some((bdoc, _, _, uid)) = before else { return };
-        let deletes = spec.id == "edit.delete" || (spec.id == "edit.repeat" && self.last_command.as_ref().is_some_and(|(id, _)| id == "edit.delete"));
+        let effective = match (&self.last_command, spec.id) {
+            (Some((last, _)), "edit.repeat") => last.as_str(),
+            _ => spec.id,
+        };
+        let deletes = effective == "edit.delete";
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == *uid) else { return };
-        // Saving may adopt the chosen filename as the document title, and exiting a version
-        // preview only restores the already-normalised document; normalising either again would
-        // detach it from the saved baseline.
-        if !Arc::ptr_eq(&ds.doc, bdoc) && !matches!(spec.id, "file.save" | "file.saveAs" | "version.exitPreview") {
+        // Saving may adopt the chosen filename as the document title, and version/history
+        // reinstatements (plus `command.batch`, whose steps were already normalised) put back an
+        // already-normalised document; normalising again would diff the restored state against the
+        // replaced document or detach a saved baseline.
+        if !Arc::ptr_eq(&ds.doc, bdoc) && !REINSTATES.contains(&effective) && !matches!(effective, "file.save" | "file.saveAs") {
             normalize(ds.doc_mut(), bdoc);
             if deletes {
                 cmd::edit::report_orphaned_instances(result, bdoc, &ds.doc);
