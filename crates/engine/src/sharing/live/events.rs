@@ -56,6 +56,7 @@ fn welcome_in(live: &mut Live, mut info: SessionInfo, peers: Vec<Peer>) {
         info.pages = old.pages.clone();
     }
     live.status = Status::Live;
+    live.code = None;
     live.info = Some(info);
     live.peers = peers.into_iter().take(MAX_PEERS).map(|p| (p.client_id, p)).collect();
     live.presence.retain(|id, _| live.peers.contains_key(id));
@@ -178,7 +179,7 @@ impl Session {
     /// UI when something arrives). Returns whether anything changed.
     pub fn live_poll(&mut self) -> bool {
         self.library_notices_due();
-        let Some(link) = self.live.link.as_mut() else { return false };
+        let Some(link) = self.live.link.unchecked() else { return false };
         let events = link.poll();
         // This pass decides afresh whether time runs out with batches left.
         let sliced = std::mem::take(&mut self.live.sliced);
@@ -252,6 +253,12 @@ impl Session {
                 }
                 live.peers.insert(p.client_id, p);
             }
+            Event::Lobby { waiting, closed } => {
+                if let Some(name) = live.private.as_mut().and_then(|p| p.update(waiting, &closed)) {
+                    self.message = Some(format!("{name} asks to join{behind}: let them in or turn them away in Share"));
+                }
+            }
+            Event::Code(code) => live.code = Some(code),
             Event::PeerLeft(peer) => {
                 live.presence.remove(&peer);
                 live.chats.remove(&peer);
@@ -700,7 +707,7 @@ impl Session {
             return Err(crate::bad(cmd, "this file has no live session to join again"));
         };
         self.live.leave(id);
-        let net = self.live.reach(cmd, Some(&link))?;
+        let net = self.live.link.reach(cmd, Some(&link))?;
         // As the client you were when the server still knows it, so the layers you made are yours to
         // send; the whole document is asked for (no change is "after" this number).
         net.join_resuming(id, &link, &name, Some(Resume { seq: u64::MAX, ..resume })).map_err(|e| crate::bad(cmd, e))?;

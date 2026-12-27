@@ -77,3 +77,18 @@ fn no_box_asks_the_app_for_one_and_bad_boxes_are_refused() {
     }
     assert_eq!(s.selection(), vec![a]);
 }
+
+#[test]
+fn shift_keeps_the_old_selection_order_then_appends_new_hits_in_layer_order() {
+    let mut s = Session::new();
+    let a = rect(&mut s, 100.0, 0.0, None);
+    let b = rect(&mut s, 50.0, 0.0, None);
+    let c = rect(&mut s, 0.0, 0.0, None);
+    let d = rect(&mut s, 200.0, 0.0, None);
+    let e = rect(&mut s, 250.0, 0.0, None);
+    ex(&mut s, "select.set", json!({"ids": [e, b, d]}));
+    area(&mut s, -10.0, -10.0, 140.0, 40.0, json!({"add": true}));
+    assert_eq!(s.selection(), [e, d, a, c]);
+    area(&mut s, -10.0, -10.0, 140.0, 40.0, json!({"add": true}));
+    assert_eq!(s.selection(), [e, d, b]);
+}

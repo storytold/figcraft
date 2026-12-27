@@ -878,9 +878,8 @@ impl W<'_> {
                             j += 1;
                         }
                         let end = glyphs.get(j).map_or(line.char_end, |g| g.char_start).max(start).min(chars.len());
-                        let text: String = chars.get(start.min(end)..end).unwrap_or(&[]).iter().collect();
-                        let prev = start.checked_sub(1).and_then(|k| chars.get(k)).copied();
-                        let before = start.checked_sub(2).and_then(|k| chars.get(k)).copied();
+                        let text = layout.drawn_text(line, &chars, start.min(end)..end);
+                        let (prev, before) = figcraft_text::chars_before(&chars, start);
                         let text = st.case.apply_between(text.trim_end_matches(['\n', '\r']), before, prev);
                         let own = layout
                             .styles
@@ -899,9 +898,8 @@ impl W<'_> {
                     }
                     continue;
                 }
-                let text: String = chars.get(line.char_start..line.char_end.min(chars.len())).unwrap_or(&[]).iter().collect();
-                let prev = line.char_start.checked_sub(1).and_then(|k| chars.get(k)).copied();
-                let before = line.char_start.checked_sub(2).and_then(|k| chars.get(k)).copied();
+                let text = layout.drawn_text(line, &chars, line.char_start..line.char_end.min(chars.len()));
+                let (prev, before) = figcraft_text::chars_before(&chars, line.char_start);
                 let text = st.case.apply_between(text.trim_end_matches(['\n', '\r']), before, prev);
                 let (x, y) = layout.glyphs.get(line.glyph_start).map_or((0.0, line.baseline), |g| (g.x, g.y));
                 condensed(spans.tag("tspan").attr("x", num(x)).attr("y", num(y)), glyphs).text(&text);
