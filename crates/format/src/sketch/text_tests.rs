@@ -225,6 +225,17 @@ fn font_variations() {
     assert_eq!(v.len(), 2, "{v:?}");
 }
 
+/// A kerning of 0 turns the font's own kerning off; with another one, or none, it stays on.
+#[test]
+fn a_kerning_of_zero_turns_the_fonts_off() {
+    for (kerning, kern) in [(json!(null), None), (json!(0), Some(false)), (json!(0.5), None)] {
+        let mut t = text("T", 0.0, 0.0, 200.0, 50.0, "AVATAR", &[(0, 6, "Helvetica", 40.0, BLACK)]);
+        t["attributedString"]["attributes"][0]["attributes"]["kerning"] = kerning.clone();
+        let (doc, _) = open(vec![t]);
+        assert_eq!(data(&doc, "T").features.get("kern").copied(), kern, "{kerning}");
+    }
+}
+
 /// Font references without font data are only the fonts the document uses: no note.
 #[test]
 fn font_references_without_data_are_no_embedded_fonts() {
@@ -280,4 +291,17 @@ fn runs_that_overlap_a_great_deal_stop_being_applied() {
     runs.extend((0..17).map(|i| (0, n, "Helvetica", 11.0 + f64::from(i), BLACK)));
     let (_, warnings) = open(vec![text("Long", 0.0, 0.0, 200.0, 20.0, &"a".repeat(n), &runs)]);
     assert!(warnings.iter().any(|w| w.contains("overlap a great deal")), "{warnings:?}");
+}
+
+/// A text has one switch for all its runs: only where each of them has a kerning of 0 is it off.
+#[test]
+fn a_kerning_of_zero_in_one_run_of_two_leaves_the_fonts_on() {
+    for (second, kern) in [(json!(0), Some(false)), (json!(null), None)] {
+        let mut t = text("T", 0.0, 0.0, 200.0, 50.0, "AVATAR", &[(0, 3, "Helvetica", 40.0, BLACK), (3, 3, "Helvetica", 20.0, BLACK)]);
+        for (run, kerning) in [json!(0), second].into_iter().enumerate() {
+            t["attributedString"]["attributes"][run]["attributes"]["kerning"] = kerning;
+        }
+        let (doc, _) = open(vec![t]);
+        assert_eq!(data(&doc, "T").features.get("kern").copied(), kern);
+    }
 }

@@ -39,6 +39,15 @@ pub(crate) fn node(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
         .collect();
     let base = styles.first().map(|s| s.2.clone()).or_else(|| fallback.map(|f| type_style(cx, f))).unwrap_or_else(|| type_style(cx, &json!({})));
     let mut style = base.clone();
+    // The layer has one set of features for all its runs: the pairs lose their kerning only where
+    // every run turns it off.
+    let off = |s: &Value| s["opentypeFlags"]["kern"] == json!(0);
+    if off(&style)
+        && !styles.iter().all(|(_, _, s)| off(s))
+        && let Some(flags) = style["opentypeFlags"].as_object_mut()
+    {
+        flags.remove("kern");
+    }
     let mut fills = None;
     if let Some(m) = style.as_object_mut() {
         fills = m.remove("fills");
@@ -149,7 +158,13 @@ pub(crate) fn type_style(cx: &mut Cx, a: &Value) -> Value {
     } else {
         s["lineHeightUnit"] = json!("INTRINSIC_%");
     }
-    s["letterSpacing"] = json!(a.get("kerning").and_then(Value::as_f64).filter(|k| k.is_finite()).unwrap_or(0.0).clamp(-1e4, 1e4));
+    let kerning = a.get("kerning").and_then(Value::as_f64).filter(|k| k.is_finite());
+    s["letterSpacing"] = json!(kerning.unwrap_or(0.0).clamp(-1e4, 1e4));
+    // The attribute goes to the system's text drawing as it is. There a value adds to the font's
+    // own kerning, and 0, unlike none, turns that off.
+    if kerning == Some(0.0) {
+        s["opentypeFlags"]["kern"] = json!(0);
+    }
     let set = |k: &str| a.get(k).and_then(Value::as_i64).is_some_and(|v| v != 0);
     s["textDecoration"] = json!(if set("underlineStyle") {
         "UNDERLINE"
