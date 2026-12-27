@@ -73,3 +73,9 @@ are as the FreeBSD ports declare them.
 | Path | Contributor | Source | Licence | Review |
 |---|---|---|---|---|
 | `crates/ui-egui/locales/ar.toml` | @hussain-hz with OpenAI Codex (AI-assisted) | Original Arabic wording from FigCraft's English catalog and engine command labels; no proprietary localisation consulted | MIT OR Apache-2.0 | Draft; native-speaker review and maintainer approval pending |
+
+## Code adapted from other projects
+
+| Path | Author | Source | Licence | Notes |
+|---|---|---|---|---|
+| `crates/collab-net/src/portmap.rs`, `crates/collab-net/src/portmap/search.rs`, `crates/collab-net/src/portmap/text.rs` | @Jeremy8776 | Adapted from `veil-portmap`, the author's own code in the Veil project, which maps UDP ports for calls; changed here to map one TCP port for a private session | MIT OR Apache-2.0, offered here by its author under FigCraft's licence | The author owns the original and contributed this adaptation; no third-party code |
