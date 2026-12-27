@@ -103,6 +103,7 @@ enum Action {
     Delete(String),
     CancelDelete,
     NewBranch,
+    BranchFrom(String),
     OpenBranch(String),
     ReviewBranch(String),
     ArchiveBranch(String),
@@ -154,6 +155,8 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         })
         .unwrap_or_default();
     let previewing = app.session.ds().ok().and_then(|ds| ds.preview.as_ref().map(|p| p.id.clone()));
+    let can_branch =
+        app.session.ds().is_ok_and(|ds| ds.branch_of.is_none()) && !app.session.live().status.active() && app.session.live().client().is_none();
     // The branches of the file shown, or of the file a branch tab belongs to.
     let branches: Vec<BranchRow> = app
         .session
@@ -217,7 +220,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
                 inline_row(ui, i == last, |ui| form(ui, f, tr("Save"), TEXT_X))
             } else {
                 let previous = rows.get(i + 1).map(|r| r.id.as_str());
-                version_row(ui, row, previous, i == last, previewing.as_deref() == Some(row.id.as_str()))
+                version_row(ui, row, previous, i == last, previewing.as_deref() == Some(row.id.as_str()), can_branch)
             };
             if a.is_some() {
                 action = a;
@@ -271,6 +274,12 @@ fn act(app: &mut FigApp, a: Action, rows: &[Row]) {
         Action::NewBranch => {
             st.confirm_delete = None;
             st.form = if st.form.as_ref().is_some_and(|f| f.branch) { None } else { Some(Form::branch()) };
+        }
+        Action::BranchFrom(id) => {
+            let name = trf("Branch from {name}", &[("name", &name_of(&id))]);
+            if app.run("branch.create", json!({"version": id, "name": name})).is_some() {
+                app.toast(trf("Opened “{name}” in a new tab", &[("name", &name)]));
+            }
         }
         Action::OpenBranch(id) => {
             app.run("branch.open", json!({"id": id}));
@@ -425,7 +434,7 @@ fn current_row(ui: &mut Ui, more: bool, active: bool) -> bool {
 /// Draw one version row with timeline, name, time, up to three description lines and a
 /// more/context menu; returns the chosen preview, restore, compare, edit, duplicate or delete
 /// action. `previous`: the version saved before this one, if any.
-fn version_row(ui: &mut Ui, row: &Row, previous: Option<&str>, last: bool, previewing: bool) -> Option<Action> {
+fn version_row(ui: &mut Ui, row: &Row, previous: Option<&str>, last: bool, previewing: bool, can_branch: bool) -> Option<Action> {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
     let text_w = (w - TEXT_X - 36.0).max(40.0);
@@ -461,13 +470,14 @@ fn version_row(ui: &mut Ui, row: &Row, previous: Option<&str>, last: bool, previ
     let br = Rect::from_center_size(pos2(flip_x(rtl, r, r.max.x - 22.0), name_y), vec2(24.0, 24.0));
     let more = ui.interact(br, Id::unique(("version_more", &row.id)), Sense::click());
     let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&more));
-    if hovered || menu_open {
+    if hovered || menu_open || more.has_focus() {
         if more.hovered() || menu_open {
             ui.painter().rect_filled(br, CornerRadius::same(5), t.pressed);
         }
         icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(br), Icon::Dots, t.icon);
     }
     let more = more.tip(tr("More"));
+    crate::a11y::menu_button(&more, &trf("More actions for {name}", &[("name", &row.name)]), menu_open);
     let mut menu = |ui: &mut Ui| {
         let mut items = vec![
             (tr("Restore this version"), Action::Restore(row.id.clone())),
@@ -475,6 +485,9 @@ fn version_row(ui: &mut Ui, row: &Row, previous: Option<&str>, last: bool, previ
         ];
         if let Some(p) = previous {
             items.push((tr("Compare with previous version"), Action::Compare(p.to_string(), Some(row.id.clone()))));
+        }
+        if can_branch {
+            items.push((tr("Create branch from this version"), Action::BranchFrom(row.id.clone())));
         }
         items.extend([
             (tr("Rename"), Action::Edit(row.id.clone())),
@@ -668,7 +681,7 @@ mod icon_size_tests {
         let over = Some(pos2(20.0, 20.0));
         let row = Row { id: "v".into(), name: "Draft".into(), description: String::new(), time: 0, auto: false };
         let version = painted_rects(over, |ui| {
-            version_row(ui, &row, None, true, false);
+            version_row(ui, &row, None, true, false, true);
         });
         assert!(paints_icon_at_button_size(&version, Icon::Dots), "version row menu is not 16 pt");
         let branch = BranchRow { id: "b".into(), name: "Try".into(), time: 0, state: BranchState::Active };
