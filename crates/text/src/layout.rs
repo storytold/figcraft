@@ -232,15 +232,26 @@ fn natural_ratio(face: &Face) -> f64 {
     ((face.ascent + face.descent + face.line_gap.max(0.0)) / face.upem).max(0.5)
 }
 
-/// The ascent less the descent `face` has at `size` px, exactly. `None` where `text` isn't the
-/// system's, which takes them as they are.
-fn exact_rise(text: &TextData, face: Option<&Arc<Face>>, size: f64) -> Option<f64> {
-    face.filter(|_| text.system_text).map(|f| (f.ascent - f.descent) * size / f.upem)
+/// The ascent less the descent and the height of the capitals of a line of `text`, exactly: the largest of
+/// its `fonts`, each at its size in pixels. `None` where `text` isn't the system's, which takes them as
+/// they are.
+fn exact_line<'a>(text: &TextData, fonts: impl Iterator<Item = (&'a Arc<Face>, f64)>) -> Option<(f64, f64)> {
+    text.system_text.then_some(())?;
+    let [asc, desc, cap] = fonts.fold([0.0_f64; 3], |[a, d, c], (f, size)| {
+        let px = size / f.upem;
+        [a.max(f.ascent * px), d.max(f.descent * px), c.max(f.cap_height * px)]
+    });
+    Some((asc - desc, cap))
 }
 
-/// The height of `face`'s capitals at `size` px, exactly. `None` where `text` isn't the system's.
-fn exact_caps(text: &TextData, face: Option<&Arc<Face>>, size: f64) -> Option<f64> {
-    face.filter(|_| text.system_text).map(|f| f.cap_height * size / f.upem)
+/// The styles on a line, in runs. An empty last line has the one at the break before it, as its metrics do.
+fn line_styles(items: &[Item], s: usize, e: usize) -> Vec<usize> {
+    let mut on_line: Vec<usize> = items.get(s..e).unwrap_or(&[]).iter().map(|it| it.style).collect();
+    on_line.dedup();
+    if on_line.is_empty() {
+        on_line.push(items.get(s.saturating_sub(1)).map_or(0, |it| it.style));
+    }
+    on_line
 }
 
 /// A line's ascent, descent, height and cap height, the largest of the styles on the line (or of
@@ -1378,6 +1389,7 @@ fn fit_saved_height(out: &mut TextLayout, finish: &LayoutFinish<'_>) -> f64 {
         let Some(l) = out.lines.get_mut(li) else { continue };
         let old = l.baseline;
         (l.top, l.height, l.baseline) = (l.top * k, l.height * k, l.baseline * k);
+        (l.exact_lean, l.caps_lean) = (l.exact_lean * k, l.caps_lean * k);
         let (baseline, gs, ge) = (l.baseline, l.glyph_start, l.glyph_end);
         // The glyphs shrink with their lines, about their baseline, so their ink stays as far
         // inside the box as the stand-in's lines would have it; a glyph set above or below the
@@ -1787,11 +1799,13 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         // The system puts a font's descent at the bottom of a line whose height goes by the font,
         // whatever that leaves above the text.
         let of_font = |st: usize| matches!(styles.get(st).unwrap_or(&default_style).line_height, LineHeight::Percent(_));
-        // An empty last line has the style at the break before it, as its other metrics do.
-        let line_style = items.get(*s).or_else(|| items.get(s.saturating_sub(1))).map_or(0, |it| it.style);
-        let on_descent = text.system_text && shared_px.is_none() && of_font(line_style);
-        let face = faces.get(line_style).and_then(Option::as_ref).or(default_face.as_ref());
-        let size = sanitize_size(styles.get(line_style).unwrap_or(&default_style).font_size);
+        let on_line = line_styles(&items, *s, *e);
+        let on_descent = text.system_text && shared_px.is_none() && on_line.iter().all(|&st| of_font(st));
+        let fonts = on_line.iter().filter_map(|&st| {
+            let face = faces.get(st).and_then(Option::as_ref).or(default_face.as_ref())?;
+            Some((face, sanitize_size(styles.get(st).unwrap_or(&default_style).font_size)))
+        });
+        let exact = exact_line(text, fonts);
         let baseline = if on_descent { y + lh - desc } else { y + lh / 2.0 + lean };
         // Trailing spaces (and soft hyphens that draw nothing) don't count for width/alignment.
         let mut vis_end = *e;
@@ -1953,8 +1967,8 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             para_end: *para_end,
             break_after: line_break_after(&items, *e),
             rtl: rtl_line,
-            exact_lean: exact_rise(text, face, size).map_or(0.0, |rise| y + (lh + rise) / 2.0 - baseline),
-            caps_lean: exact_caps(text, face, size).map_or(0.0, |caps| y + (lh + caps) / 2.0 - baseline),
+            exact_lean: exact.map_or(0.0, |(rise, _)| y + (lh + rise) / 2.0 - baseline),
+            caps_lean: exact.map_or(0.0, |(_, caps)| y + (lh + caps) / 2.0 - baseline),
             fixed: shared_px.is_some(),
             splits_word: !para_end
                 && e.checked_sub(1).and_then(|k| items.get(k)).zip(items.get(*e)).is_some_and(|(a, b)| policy.splits(&chars, a, b)),
@@ -2362,7 +2376,7 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     // The soft hyphens from char `at` on, up to the next other char.
     let hyphen = hyphen_gid(face).map(|gid| {
         let own = face.advance_at(gid, &coords);
-        let ems = if seg.exact { (own + face.advance_fraction(gid, &coords)) / face.upem } else { on_grid(own, face.upem) };
+        let ems = if seg.exact { (own + face.advance_fraction(gid, &coords, true)) / face.upem } else { on_grid(own, face.upem) };
         (gid, ems * seg.size * script_scale)
     });
     let push_soft_hyphens = |items: &mut Vec<Item>, at: usize| {
@@ -2397,8 +2411,11 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
         let spacing = if last_in_cluster { seg.spacing * letters() as f64 } else { 0.0 };
         // The glyph's own advance and what shaping added to it (kerning) each land on the grid.
         let own = face.advance_at(gid, &coords);
-        let ems =
-            if seg.exact { (xa + face.advance_fraction(gid, &coords)) / face.upem } else { on_grid(own, face.upem) + on_grid(xa - own, face.upem) };
+        let ems = if seg.exact {
+            (xa + face.advance_fraction(gid, &coords, false)) / face.upem
+        } else {
+            on_grid(own, face.upem) + on_grid(xa - own, face.upem)
+        };
         let adv = ems * seg.size * scale + spacing;
         items.push(Item {
             face: face.clone(),
