@@ -32,11 +32,12 @@ fn turns_once(lines: &[Line]) -> bool {
 impl Lines {
     pub fn new(path: &Path, xf: Transform) -> Self {
         let place = |p: Point| {
-            let mut p = p;
-            xf.map_point(&mut p);
             // A render's bands and patches place a path whole pixels apart: rounded, they agree.
-            let round = |v: f32| (f64::from(v) * 4096.0).round() / 4096.0;
-            (round(p.x), round(p.y))
+            let on = |x: f32, y: f32, t: f32| {
+                let at = f64::from(x) * f64::from(p.x) + f64::from(y) * f64::from(p.y) + f64::from(t);
+                (at * 4096.0).round() / 4096.0
+            };
+            (on(xf.sx, xf.kx, xf.tx), on(xf.ky, xf.sy, xf.ty))
         };
         let mut lines = Vec::with_capacity(path.points().len());
         let mut outlines = 0;

@@ -87,3 +87,21 @@ fn stacked_paints_round_to_the_nearest_level() {
     let p = pix.pixel(4, 4).unwrap();
     assert_eq!((u32::from(p.red()), u32::from(p.alpha())), (color, alpha));
 }
+
+/// A path covers the same shares of its pixels wherever whole pixels away it is drawn.
+#[test]
+fn a_path_far_away_covers_as_much() {
+    let mut b = tiny_skia::PathBuilder::new();
+    b.move_to(0.137, 0.211);
+    b.line_to(9.773, 3.419);
+    b.line_to(4.331, 9.877);
+    b.close();
+    let path = b.finish().unwrap();
+    let cover = |by: i32| {
+        let xf = tiny_skia::Transform::from_row(0.977, 0.0, 0.0, 0.977, by as f32, by as f32);
+        crate::area::Lines::new(&path, xf).cover((by, by), (12, 12)).iter().map(|c| crate::area::level(*c)).collect::<Vec<u8>>()
+    };
+    for by in [16, 1024, 8192, 100_000] {
+        assert_eq!(cover(by), cover(0), "{by}");
+    }
+}
