@@ -123,3 +123,19 @@ fn text_painted_by_its_runs_counts_for_the_export() {
     td.runs.clear();
     assert!(n.draws_nothing(), "without the runs' fills, nothing");
 }
+
+/// A shadow cast from the outline that its spread makes smaller reaches past the layer by its
+/// offset less that.
+#[test]
+fn an_outline_shadow_with_a_negative_spread_exports_no_more_than_it_covers() {
+    let (mut d, p) = page();
+    let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 40.0, 20.0).unwrap();
+    d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    let mut x1 = |spread: f64, radius: f64, from_outline: bool| {
+        let s = figcraft_doc::Shadow { offset: (3.0, 0.0), radius, spread, from_outline, ..Default::default() };
+        d.get_mut(r).unwrap().effects = vec![Effect { kind: EffectKind::DropShadow(s), visible: true }];
+        export_bounds(&d, r).unwrap().x1
+    };
+    assert_eq!([x1(-2.0, 0.0, true), x1(-2.0, 4.0, true), x1(-9.0, 0.0, true), x1(-1e9, 0.0, true)], [41.0, 45.0, 40.0, 40.0]);
+    assert_eq!(x1(-2.0, 0.0, false), 43.0, "one cast from the pixels counts as before");
+}
