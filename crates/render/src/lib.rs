@@ -469,7 +469,7 @@ pub fn export_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
     let system = doc.system_drawing(id);
     let holder = |n: &figcraft_doc::Node| system && n.id != id && n.kind.is_frame_like() && n.paints_nothing();
     let own = |n: &figcraft_doc::Node, world: Affine| {
-        if holder(n) && !n.clip && n.is_mask && n.mask_type == figcraft_doc::MaskType::Vector {
+        if holder(n) && n.is_mask && n.mask_type == figcraft_doc::MaskType::Vector {
             use figcraft_geom::kurbo::Shape;
             let (mut outline, _) = subtree_outline(doc, n, 0)?;
             outline.apply_affine(world);

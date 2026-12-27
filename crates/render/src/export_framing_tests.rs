@@ -227,3 +227,43 @@ fn text_painted_by_its_runs_counts_for_the_export() {
     td.runs.clear();
     assert!(n.draws_nothing(), "without the runs' fills, nothing");
 }
+
+/// Each layer in such a frame counts for what shows of it, however deep it is, not for the gap to one
+/// that is cut off.
+#[test]
+fn layers_cut_off_by_an_unpainted_frame_leave_no_gap() {
+    let (mut d, p) = page();
+    set_system_drawing(&mut d, p, true);
+    let f = d.create(p, NodeKind::Frame, "Card", 0.0, 0.0, 10.0, 60.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    (n.fills, n.clip) = (vec![Paint::solid(Color::WHITE)], false);
+    let holder = d.create(f, NodeKind::Frame, "Holder", 0.0, 10.0, 100.0, 20.0).unwrap();
+    let n = d.get_mut(holder).unwrap();
+    (n.fills, n.clip) = (vec![], true);
+    let inner = d.create(holder, NodeKind::Frame, "Inner", 0.0, 0.0, 100.0, 20.0).unwrap();
+    let n = d.get_mut(inner).unwrap();
+    (n.fills, n.clip) = (vec![], false);
+    for x in [10.0, 110.0] {
+        let label = d.create(inner, NodeKind::Rectangle, "Label", x, 5.0, 20.0, 10.0).unwrap();
+        d.get_mut(label).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    }
+    assert_eq!(export_bounds(&d, f).unwrap().x1, 30.0);
+}
+
+/// An unpainted frame that masks does so by the outline of what it holds, whether it clips or not.
+#[test]
+fn a_clipping_frame_that_masks_counts_for_its_outline() {
+    let (mut d, p) = page();
+    set_system_drawing(&mut d, p, true);
+    let f = d.create(p, NodeKind::Frame, "Card", 0.0, 0.0, 40.0, 60.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    (n.fills, n.clip) = (vec![Paint::solid(Color::WHITE)], false);
+    let mask = d.create(f, NodeKind::Frame, "Mask", 50.0, 10.0, 80.0, 20.0).unwrap();
+    let shape = d.create(mask, NodeKind::Rectangle, "Shape", 5.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(shape).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    let n = d.get_mut(mask).unwrap();
+    (n.fills, n.clip, n.is_mask, n.mask_type) = (vec![], true, true, figcraft_doc::MaskType::Vector);
+    let content = d.create(f, NodeKind::Rectangle, "Content", 50.0, 10.0, 80.0, 20.0).unwrap();
+    d.get_mut(content).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    assert_eq!(export_bounds(&d, f).unwrap().x1, 75.0);
+}
