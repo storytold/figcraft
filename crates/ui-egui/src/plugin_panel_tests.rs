@@ -558,7 +558,7 @@ fn editor_changes_call_the_panel_once_after_the_pointer_is_released() {
 #[test]
 fn plugin_tabs_wrap_and_only_changing_the_choice_calls_the_plugin() {
     use egui::accesskit::{Role, Toggled};
-    let names = ["Local", "Team", "Recent", "Saved", "Shared", "Archived"];
+    let names = ["Local", "Team", "Recent", "Saved", "Shared", "Local  files", "Local  styles", "Archived"];
     for placement in ["floating", "sidebar"] {
         let mut s = Session::new();
         let panel = json!({"placement":placement, "controls":[
@@ -582,6 +582,9 @@ fn plugin_tabs_wrap_and_only_changing_the_choice_calls_the_plugin() {
         };
         let buttons = tabs(&mut u);
         assert_eq!(buttons.len(), names.len());
+        assert!(buttons.iter().all(|n| n.keyboard_shortcut().is_none()));
+        assert!(buttons.iter().any(|n| n.label() == Some("Local  files")));
+        assert!(buttons.iter().any(|n| n.label() == Some("Local  styles")));
         let button = |label| buttons.iter().find(|n| n.label() == Some(label)).unwrap();
         assert_eq!(button("Team").toggled(), Some(Toggled::True));
         assert!(button("Archived").bounds().unwrap().y0 >= button("Local").bounds().unwrap().y1, "{placement}");

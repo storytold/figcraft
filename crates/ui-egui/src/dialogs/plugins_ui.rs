@@ -1315,7 +1315,7 @@ fn field(ui: &mut Ui, id: Id, p: &Param, current: &Value, field_w: f32) -> Optio
                         let label = RichText::new(option).font(regular(11.0));
                         let label = if on { label.underline() } else { label };
                         let resp = ui.add(egui::Button::selectable(on, label).wrap());
-                        crate::a11y::toggle(&resp, option, on);
+                        crate::a11y::named_toggle(&resp, option, on);
                         if !on && resp.clicked() {
                             picked = Some(Value::String(option.clone()));
                         }

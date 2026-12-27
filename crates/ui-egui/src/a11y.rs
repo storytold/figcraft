@@ -968,6 +968,14 @@ pub fn toggle(resp: &Response, tip: &str, on: bool) {
     });
 }
 
+/// A toggle whose label is literal, including any repeated spaces.
+pub fn named_toggle(resp: &Response, label: &str, on: bool) {
+    node(resp, label, |n| {
+        n.set_role(Role::Button);
+        n.set_toggled(toggled(on));
+    });
+}
+
 /// A static, non-editable text label.
 pub fn label(resp: &Response, text: &str) {
     node(resp, text, |n| n.set_role(Role::Label));
