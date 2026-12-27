@@ -154,11 +154,18 @@ fn damaged_files_and_design_files_are_refused_and_change_nothing() {
     let draws_form = "<</Length 7>>\nstream\n/Fm0 Do\nendstream";
     let form = "<</Type/XObject/Subtype/Form/BBox[0 0 10 10]/Length 7>>\nstream\n/Im0 Do\nendstream";
     let grey = "<</Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace/DeviceGray/BitsPerComponent 8/Length 1>>\nstream\nA\nendstream";
-    for (catalog, fourth, sixth) in
-        [("2 0 R", looped, draws), ("9 0 R", looped, draws), ("2 0 R", blank_scan, draws), ("2 0 R", shares_form, draws_form)]
-    {
+    // And a second page holding the picture, drawing a form whose own resources the file lacks.
+    let holds_both = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]/Resources<</XObject<</Fm0 7 0 R/Im0 8 0 R>>>>/Contents 6 0 R>>";
+    let lost_resources = "<</Type/XObject/Subtype/Form/BBox[0 0 10 10]/Resources 99 0 R/Length 7>>\nstream\n/Im0 Do\nendstream";
+    for (catalog, fourth, sixth, seventh) in [
+        ("2 0 R", looped, draws, form),
+        ("9 0 R", looped, draws, form),
+        ("2 0 R", blank_scan, draws, form),
+        ("2 0 R", shares_form, draws_form, form),
+        ("2 0 R", holds_both, draws_form, lost_resources),
+    ] {
         let catalog = format!("<</Type/Catalog/Pages {catalog}>>");
-        let objects = [catalog.as_str(), "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>", page, fourth, content, sixth, form, grey];
+        let objects = [catalog.as_str(), "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>", page, fourth, content, sixth, seventh, grey];
         let mut damaged = String::from("%PDF-1.4\n");
         let mut offsets = Vec::new();
         for (i, o) in objects.iter().enumerate() {

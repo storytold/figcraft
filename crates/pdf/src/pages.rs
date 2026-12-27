@@ -73,8 +73,9 @@ fn contents_found(dict: &craft_pdf::syntax::object::Dict) -> bool {
 struct Drawn {
     /// Bytes of decoded drawing instructions still to read.
     left: usize,
-    /// Forms with resources of their own already read (each once).
-    forms: std::collections::HashSet<craft_pdf::syntax::object::ObjectIdentifier>,
+    /// Forms with resources of their own already read (each once), with how many forms deep they
+    /// reach, themselves included.
+    forms: std::collections::HashMap<craft_pdf::syntax::object::ObjectIdentifier, usize>,
 }
 
 impl Drawn {
@@ -99,7 +100,7 @@ impl Drawn {
             content.extend_from_slice(&bytes);
             content.push(b'\n');
         }
-        self.content(&content, &scopes, 0)
+        Ok(self.content(&content, &scopes, 0)?.is_some())
     }
 
     /// `stream` decoded, counted against what is left (`None` when it can't be decoded).
@@ -109,38 +110,57 @@ impl Drawn {
         Ok(Some(bytes))
     }
 
-    /// Whether every object `content` draws is found in `scopes` (nearest first), and all that
-    /// the forms among them draw too. A form with resources of its own draws from those alone, as
-    /// the renderer does; one without draws from the scopes it is drawn in, so it is read again
-    /// in each. Forms more than [`MAX_FORM_DEPTH`] deep are refused, not left unread.
-    fn content(&mut self, content: &[u8], scopes: &[craft_pdf::syntax::object::Dict], depth: usize) -> Result<bool, PagesError> {
+    /// Whether every object `content` draws is found in `scopes` (nearest first) and is one the
+    /// renderer draws, and all that the forms among them draw too: how many forms deep they go
+    /// (`None` when something is missing). A form with resources of its own draws from those
+    /// alone, as the renderer does; one without draws from the scopes it is drawn in, so it is read
+    /// again in each. Forms more than [`MAX_FORM_DEPTH`] deep are refused, not left unread.
+    fn content(&mut self, content: &[u8], scopes: &[craft_pdf::syntax::object::Dict], depth: usize) -> Result<Option<usize>, PagesError> {
         use craft_pdf::syntax::content::{TypedIter, ops::TypedInstruction};
-        use craft_pdf::syntax::object::{Dict, Name, Stream};
+        use craft_pdf::syntax::object::{Dict, Name, Rect, Stream};
         let mut ops = TypedIter::new(content);
+        let mut height = 0;
         while let Some(op) = ops.next() {
             let TypedInstruction::XObject(x) = op else { continue };
-            let Some(object) = scopes.iter().find_map(|d| d.get::<Stream>(x.0.as_ref())) else { return Ok(false) };
-            if object.dict().get::<Name>(b"Subtype").as_deref() != Some(b"Form".as_slice()) {
-                continue;
+            let Some(object) = scopes.iter().find_map(|d| d.get::<Stream>(x.0.as_ref())) else { return Ok(None) };
+            let dict = object.dict();
+            // Neither a picture nor a form, or a form with no box: the renderer draws nothing.
+            match dict.get::<Name>(b"Subtype").as_deref() {
+                Some(b"Image") => continue,
+                Some(b"Form") if dict.get::<Rect>(b"BBox").is_some() => {}
+                _ => return Ok(None),
             }
-            let own = object.dict().get::<Dict>(b"Resources");
-            // A form with its own resources reads the same wherever it is drawn: once is enough.
-            if own.is_some() && !self.forms.insert(object.obj_id()) {
-                continue;
+            // Resources it names but that can't be read leave the renderer none at all.
+            let own = dict.get::<Dict>(b"Resources");
+            if own.is_none() && dict.contains_key(b"Resources") {
+                return Ok(None);
             }
-            if depth >= MAX_FORM_DEPTH {
+            // A form with its own resources reads the same wherever it is drawn: once is enough,
+            // as long as it isn't drawn deeper than it reaches.
+            let form_height = match own.as_ref().and_then(|_| self.forms.get(&object.obj_id())) {
+                Some(&h) => h,
+                None => {
+                    if depth >= MAX_FORM_DEPTH {
+                        return Err(PagesError::FormsTooDeep);
+                    }
+                    let Some(bytes) = self.decode(&object)? else { return Ok(None) };
+                    let inner: Vec<Dict> = match &own {
+                        Some(r) => r.get::<Dict>(b"XObject").into_iter().collect(),
+                        None => scopes.to_vec(),
+                    };
+                    let Some(below) = self.content(&bytes, &inner, depth + 1)? else { return Ok(None) };
+                    if own.is_some() {
+                        self.forms.insert(object.obj_id(), below + 1);
+                    }
+                    below + 1
+                }
+            };
+            if depth + form_height > MAX_FORM_DEPTH {
                 return Err(PagesError::FormsTooDeep);
             }
-            let Some(bytes) = self.decode(&object)? else { return Ok(false) };
-            let inner: Vec<Dict> = match own {
-                Some(r) => r.get::<Dict>(b"XObject").into_iter().collect(),
-                None => scopes.to_vec(),
-            };
-            if !self.content(&bytes, &inner, depth + 1)? {
-                return Ok(false);
-            }
+            height = height.max(form_height);
         }
-        Ok(true)
+        Ok(Some(height))
     }
 }
 
@@ -225,7 +245,7 @@ pub(crate) fn pictures_within(bytes: &[u8], max_pages: usize, max_bytes: usize, 
         return Err(PagesError::Damaged);
     }
     let cache = RenderCache::new();
-    let mut drawn = Drawn { left: max_content, forms: std::collections::HashSet::new() };
+    let mut drawn = Drawn { left: max_content, forms: std::collections::HashMap::new() };
     let (mut out, mut used) = (Vec::with_capacity(pages.len().min(max_pages)), 0usize);
     for (i, page) in pages.iter().take(max_pages).enumerate() {
         let n = i + 1;

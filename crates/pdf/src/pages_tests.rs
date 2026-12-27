@@ -207,6 +207,57 @@ fn forms_nested_past_what_is_checked_are_refused() {
     assert_eq!(page_pictures(&nested(deepest + 1), 5, NO_BUDGET).unwrap_err(), PagesError::FormsTooDeep);
 }
 
+/// A one-page PDF whose page names `xobjects` and draws `body`, with `objects` numbered from 5.
+fn drawing(xobjects: &str, body: &[u8], objects: Vec<Vec<u8>>) -> Vec<u8> {
+    let page = format!("/Resources<</XObject<<{xobjects}>>>>/Contents 4 0 R");
+    pdf_from(&one_page(&page, [vec![stream(body)], objects].concat()), "")
+}
+
+/// `n` forms numbered from `first`, each drawing the next with resources of its own, the last
+/// drawing object `target` as `/T`.
+fn chain(first: u32, n: u32, target: u32) -> Vec<Vec<u8>> {
+    (first..first + n)
+        .map(|k| match k + 1 < first + n {
+            true => form(&format!("/Resources<</XObject<</F {} 0 R>>>>", k + 1), "/F Do"),
+            false => form(&format!("/Resources<</XObject<</T {target} 0 R>>>>"), "/T Do"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_form_whose_resources_cant_be_read_is_refused() {
+    // The form names resources at `99 0 R`, which the file lacks: the renderer gives it none, so
+    // the page's `/Im0` doesn't stand in.
+    let objects = vec![form("/Resources 99 0 R", "/Im0 Do"), grey()];
+    assert_eq!(page_pictures(&drawing("/Fm0 5 0 R/Im0 6 0 R", b"/Fm0 Do", objects), 5, NO_BUDGET).unwrap_err(), PagesError::Incomplete(1));
+}
+
+#[test]
+fn a_form_read_once_is_held_to_the_depth_it_is_drawn_at() {
+    let deepest = crate::pages::MAX_FORM_DEPTH as u32;
+    // Form 5, drawn on its own first, then at the end of a chain of forms: it is the `n + 1`th deep.
+    let reused = |n: u32| drawing("/A 5 0 R/F 6 0 R", b"/A Do /F Do", [vec![form("/Resources<<>>", "")], chain(6, n, 5)].concat());
+    assert!(page_pictures(&reused(deepest - 1), 5, NO_BUDGET).is_ok());
+    assert_eq!(page_pictures(&reused(deepest), 5, NO_BUDGET).unwrap_err(), PagesError::FormsTooDeep);
+    // Form 5 reaches 4 deep itself (5 to 8): at the end of a chain, its last form passes the limit.
+    let below = |n: u32| {
+        let reach = [chain(5, 3, 8), vec![form("/Resources<<>>", "")]].concat();
+        drawing("/B 5 0 R/F 9 0 R", b"/B Do /F Do", [reach, chain(9, n, 5)].concat())
+    };
+    assert!(page_pictures(&below(deepest - 4), 5, NO_BUDGET).is_ok());
+    assert_eq!(page_pictures(&below(deepest - 3), 5, NO_BUDGET).unwrap_err(), PagesError::FormsTooDeep);
+}
+
+#[test]
+fn objects_the_renderer_doesnt_draw_are_refused() {
+    let no_subtype = b"<</Type/XObject/Length 0>>\nstream\n\nendstream".to_vec();
+    let no_box = b"<</Type/XObject/Subtype/Form/Length 0>>\nstream\n\nendstream".to_vec();
+    for object in [no_subtype, no_box] {
+        let pdf = drawing("/X 5 0 R", b"/X Do", vec![object.clone()]);
+        assert_eq!(page_pictures(&pdf, 5, NO_BUDGET).unwrap_err(), PagesError::Incomplete(1), "{}", String::from_utf8_lossy(&object));
+    }
+}
+
 #[test]
 fn content_that_unpacks_past_the_budget_is_refused() {
     use std::io::Write as _;

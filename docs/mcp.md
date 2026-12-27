@@ -1370,7 +1370,8 @@ one undo step and returns the ids it made:
   or without a password), one whose page list names a page it lacks (or a part of the list that
   can't be read), and one with a page that
   can't be drawn whole (a picture that fails to decode, or content or a picture it names, itself
-  or in a form it draws, but lacks), is refused with the reason, and so is one whose pages unpack
+  or in a form it draws, but lacks or can't read, such as a form whose own resources are missing,
+  a drawing with no type or a form with no bounding box), is refused with the reason, and so is one whose pages unpack
   to more than 256 MB of drawing instructions or draw forms inside forms more than 16 deep; a file
   over 512 MB is refused
   before it is read or decoded; a design file refuses it.
