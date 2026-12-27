@@ -5,6 +5,7 @@ use rustls::ServerConfig;
 use super::ask::{Unanswered, ask};
 use super::backend::Backend;
 use super::conn::{Shared, accept};
+use super::door::{Door, Shutter, Way};
 use super::limits::PerAddress;
 use super::queue::{Blocks, HubIn, InFlight};
 use super::{
@@ -52,36 +53,6 @@ pub struct Hosting {
     /// For another way in ([`also_on`](Self::also_on)).
     shared: Shared,
     limits: NetLimits,
-}
-
-/// Another listener into a running hub ([`Hosting::also_on`]). Dropping it stops listening there;
-/// whoever came in through it stays.
-pub(crate) struct Door {
-    port: u16,
-    shut: Arc<AtomicBool>,
-    accept_thread: Option<JoinHandle<()>>,
-}
-
-impl Door {
-    /// The port it listens on.
-    pub(crate) fn port(&self) -> u16 {
-        self.port
-    }
-
-    /// Set it from any thread to stop listening there within moments, without waiting for it.
-    pub(crate) fn shut(&self) -> Arc<AtomicBool> {
-        self.shut.clone()
-    }
-}
-
-impl Drop for Door {
-    fn drop(&mut self) {
-        self.shut.store(true, Ordering::SeqCst);
-        // Only once its thread has ended is the port free.
-        if let Some(t) = self.accept_thread.take() {
-            let _ = t.join();
-        }
-    }
 }
 
 impl Hosting {
@@ -133,6 +104,7 @@ impl Hosting {
             readers: Readers::default(),
             tls,
             last: Arc::new(AtomicU64::new(0)),
+            way: Way::default(),
         };
         let shared_tls = shared.tls.is_some();
         let queued = shared.queued.clone();
@@ -168,18 +140,19 @@ impl Hosting {
     }
 
     /// Let people in through `listener` too, under the same limits, until what is given back is
-    /// dropped.
+    /// dropped or shut ([`super::door`]).
     pub(crate) fn also_on(&self, listener: TcpListener) -> io::Result<Door> {
         let at = listener.local_addr()?;
         listener.set_nonblocking(true)?;
         let shut = Arc::new(AtomicBool::new(false));
-        let (hub, stop, open, limits, shared) = (self.hub.clone(), shut.clone(), self.open.clone(), self.limits, self.shared.clone());
+        let (hub, stop, open, limits) = (self.hub.clone(), shut.clone(), self.open.clone(), self.limits);
+        let shared = Shared { way: Way::door(shut.clone()), ..self.shared.clone() };
         let accept_thread = spawn("live-door", move || {
             accept(&listener, &hub, &stop, &open, limits, shared);
             log::info!("live session: stopped listening on {at} too");
         })?;
         log::info!("live session: listening on {at} too");
-        Ok(Door { port: at.port(), shut, accept_thread: Some(accept_thread) })
+        Ok(Door::new(at.port(), Shutter::new(shut, self.hub.clone()), accept_thread))
     }
 
     /// Bytes waiting to be sent to clients, all connections together.

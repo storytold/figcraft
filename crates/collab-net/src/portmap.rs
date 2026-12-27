@@ -494,6 +494,8 @@ fn spare_port() -> u16 {
 }
 
 #[cfg(test)]
+mod door_tests;
+#[cfg(test)]
 mod link_tests;
 #[cfg(test)]
 mod tests;

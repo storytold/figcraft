@@ -15,12 +15,17 @@ use crate::invite::Invite;
 use crate::loopback_tests::{Probe, fast_limits, quick};
 use crate::net::NetLimits;
 
-fn private_host(limits: NetLimits) -> (Host, Probe) {
+pub(crate) fn private_host(limits: NetLimits) -> (Host, Probe) {
+    private_host_on([127, 0, 0, 1], limits)
+}
+
+/// A private session that listens on `ip`, on any free port.
+pub(crate) fn private_host_on(ip: [u8; 4], limits: NetLimits) -> (Host, Probe) {
     let probe = Probe::new();
     let mut doc = Document::new("Shared file");
     doc.repair();
     let cfg = HostConfig {
-        addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        addr: SocketAddr::from((ip, 0)),
         any_port_if_taken: false,
         file: "0123456789abcdef".into(),
         token: "AbCdEfGhIjKlMnOpQrStUv".into(),
@@ -36,7 +41,7 @@ fn private_host(limits: NetLimits) -> (Host, Probe) {
     (Host::start(cfg, probe.inbox.clone()).unwrap(), probe)
 }
 
-fn invite(host: &Host, access: Access) -> Invite {
+pub(crate) fn invite(host: &Host, access: Access) -> Invite {
     let (_, token) = host.invite(access).unwrap();
     Invite { server: host.endpoint(host.addr().to_string()), file: host.file().to_string(), token }
 }
@@ -46,24 +51,24 @@ fn join_with(cfg: GuestConfig) -> (Guest, Probe) {
     (Guest::start(cfg, probe.inbox.clone()).unwrap(), probe)
 }
 
-fn join(invite: &Invite, name: &str) -> (Guest, Probe) {
+pub(crate) fn join(invite: &Invite, name: &str) -> (Guest, Probe) {
     join_with(quick(GuestConfig::new(invite.clone(), name.into())))
 }
 
-fn waiting(e: &[Event]) -> &[Knock] {
+pub(crate) fn waiting(e: &[Event]) -> &[Knock] {
     e.iter().rev().find_map(|e| if let Event::Lobby { waiting, .. } = e { Some(waiting.as_slice()) } else { None }).unwrap_or(&[])
 }
 
-fn welcomes(e: &[Event]) -> usize {
+pub(crate) fn welcomes(e: &[Event]) -> usize {
     e.iter().filter(|e| matches!(e, Event::Sync(figcraft_collab::message::ServerMsg::Welcome { .. }))).count()
 }
 
-fn failed(e: &[Event]) -> bool {
+pub(crate) fn failed(e: &[Event]) -> bool {
     e.iter().any(|e| matches!(e, Event::Status(Status::Failed { .. })))
 }
 
 /// Wait until `n` people wait; the last of them.
-fn knock(host: &mut Probe, n: usize) -> Knock {
+pub(crate) fn knock(host: &mut Probe, n: usize) -> Knock {
     host.wait("a knock", |e| waiting(e).len() == n);
     waiting(&host.events).last().unwrap().clone()
 }

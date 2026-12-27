@@ -25,7 +25,9 @@ pub const NOTE: &str = tr_noop(
 const INVITE_NOTE: &str = tr_noop("For one person, once: it carries a secret, so send it to them alone. They need FigCraft 0.19.0 or later.");
 
 /// What opening the session to other networks does.
-const OUTSIDE_NOTE: &str = tr_noop("Opens a port on your router while you share. People still need an invite, and you still let each of them in.");
+const OUTSIDE_NOTE: &str = tr_noop(
+    "Opens a port on your router while you share. People still need an invite, and you still let each of them in. Turning it off turns away whoever came that way and still waits. People you let in stay.",
+);
 
 /// What to do before letting someone in.
 const CHECK_NOTE: &str = tr_noop("Anyone can type any name. Call them and compare the code first.");

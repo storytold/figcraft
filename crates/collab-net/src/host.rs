@@ -6,7 +6,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use figcraft_collab::message::{Access, ClientMsg, Hello, PROTOCOL, Peer, Presence, ServerMsg};
@@ -15,7 +15,7 @@ use figcraft_doc::Document;
 use figcraft_engine::live::{Event, Kept, Opened, PEOPLE};
 
 pub use crate::hub::REMOVED;
-use crate::hub::{Admission, Backend, Closing, Door, Hosting, Local, clean_name, to_local};
+use crate::hub::{Admission, Backend, Closing, Door, Hosting, Local, Shutter, clean_name, to_local};
 use crate::inbox::Inbox;
 use crate::invite::Endpoint;
 pub use crate::join::ENDED;
@@ -272,10 +272,11 @@ impl Host {
 
     /// Let people on other networks in, through a port the home router opens, or stop that. The
     /// session listens on one of [`PORTS`] for them meanwhile, and stops as soon as the router says it
-    /// isn't open. Only a private session, where an invite alone lets nobody in. Returns at once, with
-    /// the number of this attempt: what the router says arrives as [`Event::Outside`] with that number,
-    /// so news of an earlier attempt can be told apart; a mapping the router didn't remove as
-    /// [`Event::OutsideKept`].
+    /// isn't open; whoever came in that way and still waits is turned away then, whoever was let in
+    /// stays. An error leaves it closed, also when it was open before. Only a private session, where an
+    /// invite alone lets nobody in. Returns at once, with the number of this attempt: what the router
+    /// says arrives as [`Event::Outside`] with that number, so news of an earlier attempt can be told
+    /// apart; a mapping the router didn't remove as [`Event::OutsideKept`].
     pub fn outside(&mut self, open: bool) -> Result<u32, String> {
         if !self.private {
             return Err("only a private session can be opened to other networks".into());
@@ -309,17 +310,19 @@ impl Host {
         forward: impl FnOnce(SocketAddrV4, Box<dyn Fn(Report) + Send>) -> io::Result<Forward>,
     ) -> Result<u32, String> {
         self.attempt = self.attempt.saturating_add(1);
-        let door = self.open_door()?;
-        let tell = shutting(door.shut(), self.reporter(self.attempt));
+        let door = self.open_door(ip)?;
+        let tell = shutting(door.shutter(), self.reporter(self.attempt));
         self.outside = Some(forward(SocketAddrV4::new(ip, door.port()), Box::new(tell)).map_err(|e| format!("can't ask the router: {e}"))?);
         self.door = Some(door);
         Ok(self.attempt)
     }
 
-    /// Listen for people from other networks, on the first of [`PORTS`] that is free.
-    fn open_door(&self) -> Result<Door, String> {
-        let ip = self.addr().ip();
-        let listener = PORTS.into_iter().find_map(|port| TcpListener::bind(SocketAddr::new(ip, port)).ok()).ok_or_else(|| {
+    /// Listen for people from other networks at `ip`, on the first of [`PORTS`] that is free there.
+    /// Only where the router leads them, not on every address the session has: another session may
+    /// have the same port on one of those (Windows and macOS let an address and "every address"
+    /// share a port), and the router's people would reach whichever the system picks.
+    fn open_door(&self, ip: Ipv4Addr) -> Result<Door, String> {
+        let listener = PORTS.into_iter().find_map(|port| TcpListener::bind((ip, port)).ok()).ok_or_else(|| {
             let (first, last) = (PORTS.start(), PORTS.end());
             format!("ports {first} to {last} are all taken on this computer: stop sharing another file with other networks first")
         })?;
@@ -368,7 +371,7 @@ impl Host {
     /// The port it lets people from other networks in through now, if any.
     #[cfg(test)]
     pub(crate) fn door(&self) -> Option<u16> {
-        self.door.as_ref().filter(|d| !d.shut().load(Ordering::SeqCst)).map(Door::port)
+        self.door.as_ref().filter(|d| !d.shutter().is_shut()).map(Door::port)
     }
 
     /// End the session: everyone is told and disconnected, the port is released.
@@ -424,13 +427,13 @@ fn listen(cfg: &HostConfig) -> io::Result<TcpListener> {
     listener
 }
 
-/// `tell`, which also shuts the door behind `shut` once the router says the port isn't open: the
+/// `tell`, which also shuts the door behind `shutter` once the router says the port isn't open: the
 /// person hosting reads that people outside can't get in, so none must, whatever a router still
 /// leads there.
-fn shutting(shut: Arc<AtomicBool>, tell: impl Fn(Report) + Send + 'static) -> impl Fn(Report) + Send + 'static {
+fn shutting(shutter: Shutter, tell: impl Fn(Report) + Send + 'static) -> impl Fn(Report) + Send + 'static {
     move |r: Report| {
         if matches!(r, Report::Failed(_)) {
-            shut.store(true, Ordering::SeqCst);
+            shutter.shut();
         }
         tell(r);
     }

@@ -13,6 +13,12 @@ use crate::{Invite, NetLink};
 
 const SESSION: u64 = 7;
 
+/// Where the fake router is told to lead people: the same port, at the address it knows this
+/// computer by. (The session listens on this computer only.)
+fn as_seen(at: SocketAddrV4) -> SocketAddrV4 {
+    SocketAddrV4::new(*LOCAL.ip(), at.port())
+}
+
 /// A link that hosts [`SESSION`] privately, whose port `r` holds open.
 fn open_through(r: Router) -> NetLink {
     let mut link = NetLink::new(Arc::new(|| {}));
@@ -25,7 +31,7 @@ fn open_through(r: Router) -> NetLink {
     let (tx, rx) = mpsc::channel();
     let forward = |at, tell: Box<dyn Fn(Report) + Send>| {
         Forward::with(
-            at,
+            as_seen(at),
             Leaving::shared(),
             move |_| Ok(r),
             move |r| {
@@ -34,7 +40,7 @@ fn open_through(r: Router) -> NetLink {
             },
         )
     };
-    host.let_in(*LOCAL.ip(), forward).unwrap();
+    host.let_in(Ipv4Addr::LOCALHOST, forward).unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true), "the port opens");
     link
 }
@@ -173,7 +179,7 @@ fn a_session_listens_for_other_networks_only_while_they_are_let_in() {
     let host = link.host_handle_mut(SESSION).unwrap();
     let forward = |at, tell: Box<dyn Fn(Report) + Send>| {
         Forward::with(
-            at,
+            as_seen(at),
             Leaving::shared(),
             move |_| Ok(r),
             move |r| {
@@ -183,7 +189,7 @@ fn a_session_listens_for_other_networks_only_while_they_are_let_in() {
             },
         )
     };
-    host.let_in(*LOCAL.ip(), forward).unwrap();
+    host.let_in(Ipv4Addr::LOCALHOST, forward).unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
     assert_eq!(host.door(), None);
 }

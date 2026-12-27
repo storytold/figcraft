@@ -1,5 +1,6 @@
 use std::sync::atomic::AtomicU64;
 
+use super::door::Way;
 use super::hosting::{Open, spawn};
 use super::limits::{Counted, PerAddress, ip_key};
 use super::queue::{Blocks, HubIn, InFlight, Line, Out, wide_block};
@@ -98,6 +99,8 @@ pub(super) struct Shared {
     pub(super) tls: Option<Arc<rustls::ServerConfig>>,
     /// The last connection's number, whichever listener took it.
     pub(super) last: Arc<AtomicU64>,
+    /// Which listener this is for: the hub's own, or a door ([`super::door`]).
+    pub(super) way: Way,
 }
 
 pub(super) fn accept(listener: &TcpListener, hub: &Sender<HubIn>, stop: &AtomicBool, open: &Arc<AtomicUsize>, limits: NetLimits, shared: Shared) {
@@ -368,9 +371,10 @@ fn serve(mut stream: TcpStream, conn: u64, hub: &Sender<HubIn>, limits: NetLimit
                     end(Some(BUSY));
                 } else {
                     let (admitted, verdict) = sync_channel(1);
+                    let way = shared.way.clone();
                     let opened = sock
                         .try_clone()
-                        .is_ok_and(|s| hub.send(HubIn::Open { conn, ip, first, out: out.clone(), sock: s, bytes, admitted, code }).is_ok());
+                        .is_ok_and(|s| hub.send(HubIn::Open { conn, ip, first, out: out.clone(), sock: s, bytes, admitted, code, way }).is_ok());
                     // Nothing more is read until the hub took the connection in (its token checked):
                     // only then may it send messages of the full size.
                     if opened && verdict.recv().is_ok() && ws.get_ref().set_read_timeout(Some(idle)).is_ok() {
