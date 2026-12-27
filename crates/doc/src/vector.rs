@@ -71,6 +71,13 @@ pub struct SegmentStroke {
     pub weight: Option<f64>,
 }
 
+impl SegmentStroke {
+    /// Exact paint and weight for grouping edges and comparing mirror records.
+    pub fn to_bits(self) -> (Option<[u32; 4]>, Option<u64>) {
+        (self.color.map(|c| [c.r, c.g, c.b, c.a].map(f32::to_bits)), self.weight.map(f64::to_bits))
+    }
+}
+
 /// A segment from vertex `a` to `b` with tangent handles relative to each end vertex.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Segment {

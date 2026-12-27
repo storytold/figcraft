@@ -152,6 +152,27 @@ pub(crate) fn design_system_doc(num_instances: usize) -> (Document, NodeId, Vec<
 }
 
 #[test]
+fn segment_stroke_survives_delta_catch_up_on_a_mirror() {
+    let mut doc = Document::new("Mirrored edge");
+    let page = doc.first_page().unwrap();
+    let mut net = sample_vector_icon(0, 12);
+    net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { color: Some(Color::BLACK), weight: None });
+    let src = doc.create(page, NodeKind::Vector { network: net.clone().into() }, "Source", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let mut copy = doc.node(src).unwrap().clone();
+    copy.id = doc.alloc_id();
+    copy.parent = None;
+    copy.source = Some(src);
+    net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { color: Some(Color::TRANSPARENT), weight: None });
+    net.segments[1].stroke = Some(figcraft_doc::SegmentStroke { color: None, weight: Some(5.0) });
+    copy.kind = NodeKind::Vector { network: net.into() };
+    doc.insert(copy, page, None).unwrap();
+    doc.take_dirty();
+    let replica = Replica::new(doc);
+    let decoded = decode_delta_snapshot(&encode_delta_snapshot(&replica).unwrap(), 16 << 20, Limits::default().max_nodes).unwrap();
+    assert_docs_json_eq(replica.document(), decoded.document(), "edge paints and weights on the mirror");
+}
+
+#[test]
 fn mirror_delta_preserves_paint_color_alpha_and_signed_zero() {
     let mut doc = Document::new("ExactEq");
     let page = doc.first_page().unwrap();

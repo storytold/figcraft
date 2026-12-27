@@ -247,7 +247,15 @@ pub(super) fn vector_fingerprint(net: &VectorNetwork) -> Option<[u8; 32]> {
 /// sanitizes them directly).
 pub(super) fn is_finite_network(net: &VectorNetwork) -> bool {
     let verts_ok = net.vertices.iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.radius.is_finite());
-    let segs_ok = net.segments.iter().all(|s| s.ta.0.is_finite() && s.ta.1.is_finite() && s.tb.0.is_finite() && s.tb.1.is_finite());
+    let segs_ok = net.segments.iter().all(|s| {
+        s.ta.0.is_finite()
+            && s.ta.1.is_finite()
+            && s.tb.0.is_finite()
+            && s.tb.1.is_finite()
+            && s.stroke.is_none_or(|edge| {
+                edge.weight.is_none_or(f64::is_finite) && edge.color.is_none_or(|c| [c.r, c.g, c.b, c.a].into_iter().all(f32::is_finite))
+            })
+    });
     let regs_ok = net.regions.iter().all(is_finite_region);
     verts_ok && segs_ok && regs_ok
 }
@@ -474,7 +482,13 @@ fn eq_vertex(a: &Vertex, b: &Vertex) -> bool {
 }
 
 fn eq_segment(a: &Segment, b: &Segment) -> bool {
-    a.a == b.a && a.b == b.b && eq_f64(&a.ta.0, &b.ta.0) && eq_f64(&a.ta.1, &b.ta.1) && eq_f64(&a.tb.0, &b.tb.0) && eq_f64(&a.tb.1, &b.tb.1)
+    a.a == b.a
+        && a.b == b.b
+        && eq_f64(&a.ta.0, &b.ta.0)
+        && eq_f64(&a.ta.1, &b.ta.1)
+        && eq_f64(&a.tb.0, &b.tb.0)
+        && eq_f64(&a.tb.1, &b.tb.1)
+        && a.stroke.map(|s| s.to_bits()) == b.stroke.map(|s| s.to_bits())
 }
 
 fn eq_region(a: &Region, b: &Region) -> bool {

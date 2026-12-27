@@ -93,6 +93,26 @@ fn build_component_instances_doc(instances: usize, layers_per_component: usize, 
 }
 
 #[test]
+fn segment_stroke_survives_compact_save_on_a_mirror() {
+    let mut doc = Document::new("Mirrored edge");
+    let page = doc.first_page().unwrap();
+    let mut net = star_vector(12, 10.0);
+    net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { color: Some(Color::BLACK), weight: None });
+    let src = doc.create(page, NodeKind::Vector { network: net.clone().into() }, "Source", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let mut copy = doc.node(src).unwrap().clone();
+    copy.id = doc.alloc_id();
+    copy.parent = None;
+    copy.source = Some(src);
+    net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { color: Some(Color::TRANSPARENT), weight: None });
+    net.segments[1].stroke = Some(figcraft_doc::SegmentStroke { color: None, weight: Some(5.0) });
+    copy.kind = NodeKind::Vector { network: net.into() };
+    doc.insert(copy, page, None).unwrap();
+    let (back, issues) = load_bytes(&save_bytes(&doc, None).unwrap()).unwrap();
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_docs_exact(&doc, &back);
+}
+
+#[test]
 fn mirrored_layers_are_elided_and_roundtrip_deterministically() {
     let doc = build_component_instances_doc(128, 20, 32);
     let mut compact_json = Vec::new();
