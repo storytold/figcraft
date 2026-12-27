@@ -515,3 +515,14 @@ fn a_server_without_a_team_list_shows_none_and_the_shipped_public_server_isnt_as
     open(&mut h);
     assert!(script.lock().unwrap().asked.is_empty());
 }
+
+#[test]
+fn same_name_team_files_show_distinct_ids_even_when_their_prefixes_match() {
+    let files = ["abcdefgh1", "abcdefgh2"].map(|id| team_file(id, "Draft", 0, Access::Edit));
+    let (mut h, _) = team_harness(Some((String::new(), files.into())));
+    let shapes = open(&mut h);
+    for id in ["abcdefgh1", "abcdefgh2"] {
+        let detail = texts(&shapes).into_iter().find(|(t, _, _)| t.contains(id)).expect("a distinct file id on each row").0;
+        assert!(detail.contains("Created 2026-10-12") && detail.contains("900 B") && detail.contains("Changed"), "{detail}");
+    }
+}

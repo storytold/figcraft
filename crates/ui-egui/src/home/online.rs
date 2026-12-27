@@ -11,6 +11,8 @@
 //! in it) for the app, or for the server's browser build. Files on a server… lists every file of a
 //! server you run, with its key ([`crate::home::server_files`]).
 
+use std::collections::BTreeMap;
+
 use egui::{Align2, CornerRadius, Rect, Sense, Ui, pos2, vec2};
 use figcraft_engine::live::utc_date;
 use figcraft_engine::online::{FileState, OnlineFile, ServerProblem, server_host};
@@ -278,16 +280,63 @@ fn team_section(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &Team) {
         _ if files.is_empty() => widgets::label(ui, tr("Nobody shares a file there now."), t.text_secondary),
         _ => {
             widgets::label(ui, tr("Everyone who reaches this server can open these files while they are shared."), t.text_secondary);
+            let names = FileNames::team(files);
             for f in files {
-                team_row(app, ui, t, &team.server, web, f);
+                team_row(app, ui, t, &team.server, web, f, &names);
             }
         }
     }
 }
 
-/// What a team row says after the file's name.
-fn team_detail(f: &TeamFile) -> String {
-    activity(f.updated, f.people.into())
+/// Count names and short IDs once per list. In a group with the same name, a shared prefix
+/// needs the full ID so that even files created on the same day can be told apart.
+#[derive(Default)]
+pub(super) struct FileNames<'a> {
+    counts: BTreeMap<&'a str, usize>,
+    prefixes: BTreeMap<(&'a str, &'a str), usize>,
+}
+
+fn prefix(file: &str) -> &str {
+    file.get(..8).unwrap_or(file)
+}
+
+impl<'a> FileNames<'a> {
+    pub(super) fn new(files: impl Iterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut names = Self::default();
+        for (name, file) in files {
+            *names.counts.entry(name).or_default() += 1;
+            *names.prefixes.entry((name, prefix(file))).or_default() += 1;
+        }
+        names
+    }
+
+    fn team(files: &'a [TeamFile]) -> Self {
+        Self::new(files.iter().map(|f| (f.name.as_str(), f.file.as_str())))
+    }
+
+    fn repeated(&self, name: &str) -> bool {
+        self.counts.get(name).is_some_and(|&n| n > 1)
+    }
+
+    pub(super) fn identity(&self, name: &str, file: &str, created: u64, bytes: u64) -> Option<String> {
+        if !self.repeated(name) {
+            return None;
+        }
+        let short = prefix(file);
+        let id = if self.prefixes.get(&(name, short)) == Some(&1) { short } else { file };
+        let date = utc_date(created);
+        let created = trf("Created {when}", &[("when", &date.get(..10).unwrap_or(&date))]);
+        let size = crate::dialogs::plugins_ui::size(bytes);
+        Some(format!("{} · {created} · {size}", trf("File ID: {id}", &[("id", &id)])))
+    }
+}
+
+fn team_detail(f: &TeamFile, names: &FileNames<'_>) -> String {
+    let activity = activity(f.updated, f.people.into());
+    match names.identity(&f.name, &f.file, f.created, f.bytes) {
+        Some(id) => format!("{id} · {activity}"),
+        None => activity,
+    }
 }
 
 /// Who is in a file now and when it last changed (`updated`: seconds since 1970).
@@ -308,12 +357,12 @@ fn open_team(app: &mut FigApp, server: &str, f: &TeamFile) {
 }
 
 /// One file of the team list: a click joins it; its menu copies its links.
-fn team_row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, server: &str, web: &str, f: &TeamFile) {
+fn team_row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, server: &str, web: &str, f: &TeamFile, names: &FileNames<'_>) {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
     // The menu button at the row's end: its left in a right-to-left window.
     let (more, rest) = end_button(ui, r);
-    let details = team_detail(f);
-    a11y::button(&resp, &format!("{}, {details}", f.name));
+    let details = team_detail(f, names);
+    a11y::named_button(&resp, &format!("{}, {details}", f.name));
     let shown = FileRow {
         mark: Some((Icon::LiveShared, t.success)),
         name: &f.name,
@@ -323,9 +372,10 @@ fn team_row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, server: &str, web: &str, 
         detail_ink: t.text_secondary,
     };
     file_row(ui, t, rest, &resp, &shown);
-    let mresp =
-        ui.interact(more, ui.scope_id().with(("team_more", server, &f.file)), Sense::click()).tip(trf("Actions for {name}", &[("name", &f.name)]));
-    a11y::menu_button(&mresp, &trf("Actions for {name}", &[("name", &f.name)]), a11y::menu_open(&mresp));
+    let actions = trf("Actions for {name}", &[("name", &f.name)]);
+    let actions = if names.repeated(&f.name) { format!("{actions}, {details}") } else { actions };
+    let mresp = ui.interact(more, ui.scope_id().with(("team_more", server, &f.file)), Sense::click()).tip(&actions);
+    a11y::menu_button(&mresp, &actions, a11y::menu_open(&mresp));
     if mresp.hovered() {
         ui.painter().rect_filled(more, CornerRadius::same(5), t.pressed);
     }
@@ -383,6 +433,7 @@ pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
             ui.set_width(380.0);
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             widgets::label(ui, &trf("Remove {name} from {server}?", &[("name", &name), ("server", &server_host(&server))]), t.text);
+            widgets::label(ui, &trf("File ID: {id}", &[("id", &file)]), t.text_secondary);
             widgets::label(
                 ui,
                 tr("The file is deleted from the server: nobody can open or join it from there again, and this can't be undone. Copies that are open stay with whoever has them."),
@@ -443,10 +494,13 @@ pub fn inspect(app: &FigApp) -> Value {
         .map(|f| json!({"file": f.file, "name": f.name, "detail": detail(f), "shared": f.shared.is_some(), "state": f.state, "hasOwnerToken": true}))
         .collect();
     let team = app.session.team().map(|team| match &team.list {
-        TeamList::Files { files, .. } => json!({
-            "state": "listed",
-            "files": files.iter().map(|f| json!({"file": f.file, "name": f.name, "detail": team_detail(f)})).collect::<Vec<_>>(),
-        }),
+        TeamList::Files { files, .. } => {
+            let names = FileNames::team(files);
+            json!({
+                "state": "listed",
+                "files": files.iter().map(|f| json!({"file": f.file, "name": f.name, "detail": team_detail(f, &names)})).collect::<Vec<_>>(),
+            })
+        }
         TeamList::None => json!({"state": "none", "files": []}),
         TeamList::Offline(_) => json!({"state": "offline", "files": []}),
     });
@@ -479,10 +533,10 @@ mod icon_size_tests {
             row(&mut app, ui, &t, &file, false);
         });
         assert!(paints_icon_at_button_size(&rows, Icon::Dots), "file row menu is not 16 pt");
-        let team = TeamFile { file: "f".into(), name: "Trail".into(), updated: 0, people: 0, access: Access::Edit };
+        let team = TeamFile { file: "f".into(), name: "Trail".into(), created: 0, bytes: 0, updated: 0, people: 0, access: Access::Edit };
         let teams = painted_rects(None, |ui| {
             let t = Tokens::get(ui.ctx());
-            team_row(&mut app, ui, &t, "wss://share.example/", "", &team);
+            team_row(&mut app, ui, &t, "wss://share.example/", "", &team, &super::FileNames::default());
         });
         assert!(paints_icon_at_button_size(&teams, Icon::Dots), "team row menu is not 16 pt");
     }

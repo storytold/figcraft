@@ -172,6 +172,10 @@ no owner token and belongs to the server's operator: it isn't listed. Its operat
 every file the server keeps, and **Remove from server…** on one asks first, then deletes it and its
 links for everyone (whoever is in it is disconnected). The key stays in that window; it isn't saved.
 
+When names repeat in **Files on a server…** or **Shared by your team**, compare the file ID,
+creation date and size. IDs are shortened unless the prefix is shared by files of the same name.
+The removal confirmation shows the full file ID.
+
 Scripts and agents use `collab.files {refresh?}`, `collab.openFile {file}`,
 `collab.forgetFile {file}` and `collab.manageFile {file, action}` ([MCP](mcp.md#live-sessions)).
 

@@ -114,8 +114,9 @@ fn body(ui: &mut Ui, t: &Tokens, w: &mut ServerFiles, asking: bool) -> Acts {
         Some(files) if files.is_empty() => widgets::label(ui, tr("No files on this server"), t.text_secondary),
         Some(files) => {
             egui::ScrollArea::vertical().id_salt("server_files").max_height(280.0).show(ui, |ui| {
+                let names = super::online::FileNames::new(files.iter().map(name_and_id));
                 for f in files {
-                    acts.remove = row(ui, t, f).or(acts.remove.take());
+                    acts.remove = row(ui, t, f, &names).or(acts.remove.take());
                 }
             });
         }
@@ -124,18 +125,32 @@ fn body(ui: &mut Ui, t: &Tokens, w: &mut ServerFiles, asking: bool) -> Acts {
     acts
 }
 
+fn name_and_id(f: &Value) -> (&str, &str) {
+    (f["name"].as_str().unwrap_or_default(), f["file"].as_str().unwrap_or_default())
+}
+
 /// One file: its name, who is in it and when it changed, and Remove from server… (clicked: its
 /// id and name).
-fn row(ui: &mut Ui, t: &Tokens, f: &Value) -> Option<(String, String)> {
-    let (file, name) = (f["file"].as_str().unwrap_or_default(), f["name"].as_str().unwrap_or_default());
+fn row(ui: &mut Ui, t: &Tokens, f: &Value, names: &super::online::FileNames<'_>) -> Option<(String, String)> {
+    let (name, file) = name_and_id(f);
+    let identity = names.identity(name, file, f["created"].as_u64().unwrap_or_default(), f["bytes"].as_u64().unwrap_or_default());
     let detail = crate::home::online::activity(f["updated"].as_u64().unwrap_or_default(), f["people"].as_u64().unwrap_or_default());
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
+            ui.set_max_width(W * 0.58);
             ui.label(egui::RichText::new(name).font(semibold(12.0)).color(t.text));
+            if let Some(id) = &identity {
+                widgets::label(ui, id, t.text_secondary);
+            }
             widgets::label(ui, &detail, t.text_secondary);
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            widgets::button(ui, tr("Remove from server…"), false, true).clicked().then(|| (file.to_string(), name.to_string()))
+            let label = tr("Remove from server…");
+            let remove = widgets::button(ui, label, false, true);
+            if let Some(id) = &identity {
+                a11y::named_button(&remove, &format!("{label} {name}, {id}"));
+            }
+            remove.clicked().then(|| (file.to_string(), name.to_string()))
         })
         .inner
     })
@@ -152,4 +167,32 @@ pub fn inspect(app: &FigApp) -> Value {
             "asking": app.session.waiting_for(LIST),
         })
     })
+}
+
+#[test]
+fn duplicate_names_are_distinct_before_removal_and_confirmation_shows_the_full_id() {
+    use crate::live_tests::has_text;
+    use crate::online_tests::{SERVER, click, harness, open};
+
+    let (mut h, _) = harness(vec![]);
+    h.app.session.prefs.publish_server = SERVER.into();
+    open(&mut h);
+    self::open(&mut h.app);
+    let list = h.app.ui.online.server_files.as_mut().unwrap();
+    list.files = Some(
+        ["one23456long", "two23456long"]
+            .map(|file| {
+                json!({
+                    "name":"Poster", "file":file, "created":1_791_800_000, "updated":1_791_800_000, "bytes":900, "people":0
+                })
+            })
+            .into(),
+    );
+    let shapes = h.frames(3);
+    let labels = crate::live_tests::texts(&shapes);
+    for prefix in ["one23456", "two23456"] {
+        assert!(labels.iter().any(|(t, _, _)| t.contains(prefix) && t.contains("Created 2026-10-12") && t.contains("900 B")));
+    }
+    let shapes = click(&mut h, &shapes, "Remove from server…");
+    assert!(has_text(&shapes, "File ID: one23456long"));
 }
