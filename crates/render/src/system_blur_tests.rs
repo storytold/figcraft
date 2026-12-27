@@ -101,3 +101,20 @@ fn a_blur_the_system_draws_is_a_gaussian() {
         assert!(system < 1.6 && system < other, "radius {radius}: {system:.2}, elsewhere {other:.2}");
     }
 }
+
+/// The widest blur there is, on a few pixels: it neither overflows nor works through all the pixels its
+/// larger ones would take up.
+#[test]
+fn the_widest_blur_is_quick_and_keeps_the_colour() {
+    let mut p = Pixmap::new(48, 32).unwrap();
+    p.fill(tiny_skia::Color::from_rgba8(200, 100, 50, 255));
+    for origin in [(0.0, 0.0), (-7.0, 13.0)] {
+        let mut b = p.clone();
+        crate::fx::system_blur(&mut b, crate::fx::MAX_SIGMA, origin, 4);
+        // Nothing lies past the pixels, so it fades; the colour stays.
+        for px in b.pixels().iter().filter(|px| px.alpha() > 40) {
+            let share = f32::from(px.red()) / f32::from(px.alpha());
+            assert!((share - 200.0 / 255.0).abs() < 0.03, "{px:?}");
+        }
+    }
+}

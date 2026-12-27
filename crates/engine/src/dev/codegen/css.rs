@@ -343,7 +343,14 @@ fn effect_decls(n: &Node, put: &mut impl FnMut(&str, String), svg_owned: bool) {
                 }
             }
             // CSS has no refraction: the frost is the nearest.
-            EffectKind::Glass(ref g) => put("backdrop-filter", format!("blur({}px)", num(g.sanitized().frost / 2.0))),
+            EffectKind::Glass(ref g) => {
+                let g = g.sanitized();
+                let blur = format!("blur({}px)", num(g.frost / 2.0));
+                match g.saturation {
+                    1.0 => put("backdrop-filter", blur),
+                    v => put("backdrop-filter", format!("{blur} saturate({})", num(v))),
+                }
+            }
             _ => {}
         }
     }

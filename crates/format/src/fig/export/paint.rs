@@ -287,6 +287,9 @@ impl<'d> Exporter<'d> {
                 if g.saturation != 1.0 {
                     self.warn("glass saturation is left out: the format has none");
                 }
+                if g.pull || g.brightness != 0.0 {
+                    self.warn("the lens and brightness of glass from other apps are left out: the format has none");
+                }
                 let deep = (g.depth - d.depth).abs() > 1e-6 && (g.refraction - d.refraction).abs() <= 1e-6 && g.depth > 1.0;
                 if deep {
                     glass.push(("refractionRadius", fl(g.depth)));

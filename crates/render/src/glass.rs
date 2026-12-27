@@ -1013,7 +1013,9 @@ fn pulled(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
                 let at = inv * Point::new(x as f64 + 0.5, y as f64 + 0.5);
                 let by = most * f64::from(pull_at(soft.get(i).copied().unwrap_or(1.0)));
                 let (lx, ly) = ((centre.x - at.x) / half.0 * by, (centre.y - at.y) / half.1 * by);
-                let (mx, my) = ((a * lx + c * ly) as f32, (b * lx + d * ly) as f32);
+                // A stretched layer is moved further than what was read round it: no further than that.
+                let within = |v: f64| v.clamp(-f64::from(pad), f64::from(pad)) as f32;
+                let (mx, my) = (within(a * lx + c * ly), within(b * lx + d * ly));
                 let (bx, by) = (x as f32 + pad as f32 + 0.5, y as f32 + pad as f32 + 0.5);
                 let mut seen = sample(&frosted, bx + mx, by + my);
                 if k > 0.001 && mx.abs().max(my.abs()) * k * PULL_RED > ONE_SAMPLE_SPLIT_PX {
