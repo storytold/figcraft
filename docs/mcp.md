@@ -3720,15 +3720,17 @@ turned off 0°.
   selection), measured when it runs: Alt-drag or duplicate and move a copy, then each
   `edit.duplicate` steps out the next one as far again. Copies placed by an auto layout set no
   step; explicit `dx`/`dy` always win.
-- **Adding a frame beside a frame**: `frame.addBeside {id?, empty?}` → `{id}` puts a copy of a frame
-  placed on the page (`edit.duplicate`) to its right, at the gap to its nearest neighbour in its row
-  (the one on its right, else on its left, else 100), and selects it; the layers to its right that
-  share its row move right by its width plus that gap, all one undo step. Hidden layers neither set
-  the gap nor move; a locked layer in the way, or a layer that stays (it starts left of the
-  frame's right edge) but reaches into the new frame's place, refuses it (Disabled). `empty: true`
-  makes an empty frame there instead, with the frame's size and turn. In the app, a
-  "+" right of a hovered, visible, unlocked frame on the page does it with a click, and with Alt
-  held the empty frame; Dev Mode shows no "+".
+- **Adding frames beside a selection**. `frame.addBeside {id?, ids?, side?, empty?}` accepts frames
+  placed directly on the same page. It defaults to the current selection and copies the set as a unit.
+  Set `side` to `right` (default), `left`, `above` or `below`. The gap comes from the nearest visible
+  neighbour along that axis, preferring the chosen side, then the opposite side, then 100. Neighbours
+  on the chosen side that share the row or column move by the set's width or height plus that gap.
+  A locked neighbour or a stationary layer reaching into the destination blocks the operation.
+  `empty: true` creates empty frames with the same sizes and rotations. The command selects new frames
+  on the active page. It returns `{id}` for one or `{ids}` for several on any page, all in one undo step.
+  With the Frame tool,
+  hover an unlocked page frame to reveal four dots. Hover or focus a dot to see the plus, then click
+  to copy or Alt-click for empty frames. Dev Mode has no copy handles.
 - **Scale tool** (`tool.scale`, K): dragging a selection handle with `pointer` scales everything by
   one factor (sizes and positions whatever the constraints, strokes, effects, corner radii, auto
   layout spacing, min/max sizes, layout grids, guides, tiled images, text), one undo step per drag,
