@@ -1031,11 +1031,10 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             // `bordered`), and the mask only clips by its outline. An alpha mask masks by all it
             // draws: `bordered` wraps it with its border copies (a shape group's here, a layer's
             // already in `layer`).
-            // The copy ends an earlier mask's chain as the mask itself would. Its borders inside the mask go over what
-            // that clips.
+            // The copy ends an earlier mask's chain as the mask itself would. Its borders go over what the mask clips.
             let copy = match drawn_mask(&n) {
                 Some(Value::Object(mut m)) => {
-                    let over = if clips { inside_borders(cx, &mut m) } else { Vec::new() };
+                    let over = if clips { borders_over(cx, &mut m) } else { Vec::new() };
                     Some((Value::Object(bordered(cx, m)), over))
                 }
                 _ => None,
@@ -1064,7 +1063,7 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             .then(|| n.get("opacity").and_then(Value::as_f64))
             .flatten()
             .filter(|o| o.is_finite() && *o < 1.0);
-        // The borders inside the mask lie over what it clips.
+        // The mask's borders lie over what it clips.
         let over = i.checked_sub(1).and_then(|k| built.get(k)).map_or(&[][..], |(.., over)| over);
         let end = if n.get("isMask").and_then(Value::as_bool) == Some(true) {
             built.iter().skip(i + 1).position(|(b, ..)| *b).map(|k| i + 1 + k).or_else(|| (fade.is_some() || !over.is_empty()).then_some(built.len()))
@@ -1076,51 +1075,44 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             i += 1;
             continue;
         };
-        // A faded mask's drawn copy goes into the group too, at full opacity.
-        let start = match (fade, i.checked_sub(1).and_then(|k| built.get(k))) {
-            (Some(_), Some((_, true, ..))) => {
-                out.pop();
-                i - 1
+        // A faded mask fades with all it goes with, as one group.
+        let copy = i.checked_sub(1).and_then(|k| built.get(k)).filter(|(_, copy, ..)| *copy && fade.is_some()).map(|(_, _, n, _)| n);
+        if copy.is_some() {
+            out.pop();
+        }
+        // What is in that group is at full opacity in it.
+        let full = |n: &Value| {
+            let mut n = n.clone();
+            if let Some(m) = n.as_object_mut().filter(|_| fade.is_some()) {
+                m.remove("opacity");
             }
-            _ => i,
+            n
         };
-        let mut masked: Vec<Value> = built
-            .get(start..end)
-            .unwrap_or_default()
-            .iter()
-            .map(|(_, copy, n, _)| {
-                let mut n = n.clone();
-                if *copy
-                    && fade.is_some()
-                    && let Some(m) = n.as_object_mut()
-                {
-                    m.remove("opacity");
-                }
-                n
-            })
-            .collect();
-        if fade.is_some() {
-            masked.extend(over.iter().cloned().map(|mut o| {
-                o.as_object_mut().map(|m| m.remove("opacity"));
-                o
-            }));
-        }
-        let mut g = JsonMap::new();
-        g.insert("type".into(), json!("GROUP"));
-        g.insert("name".into(), json!("Mask group"));
-        g.insert("relativeTransform".into(), json!([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]));
-        g.insert("size".into(), json!({"x": size.0, "y": size.1}));
-        if !root {
-            let bb = world.transform_rect_bbox(Rect::new(0.0, 0.0, size.0, size.1));
-            g.insert("absoluteBoundingBox".into(), json!({"x": bb.x0, "y": bb.y0, "width": bb.width(), "height": bb.height()}));
-        }
-        if let Some(o) = fade {
-            g.insert("opacity".into(), json!(o.clamp(0.0, 1.0)));
-        }
-        g.insert("children".into(), Value::Array(masked));
-        out.push(Value::Object(g));
-        if fade.is_none() {
-            out.extend(over.iter().cloned());
+        let group = |children: Vec<Value>, fade: Option<f64>| {
+            let mut g = JsonMap::new();
+            g.insert("type".into(), json!("GROUP"));
+            g.insert("name".into(), json!("Mask group"));
+            g.insert("relativeTransform".into(), json!([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]));
+            g.insert("size".into(), json!({"x": size.0, "y": size.1}));
+            if !root {
+                let bb = world.transform_rect_bbox(Rect::new(0.0, 0.0, size.0, size.1));
+                g.insert("absoluteBoundingBox".into(), json!({"x": bb.x0, "y": bb.y0, "width": bb.width(), "height": bb.height()}));
+            }
+            if let Some(o) = fade {
+                g.insert("opacity".into(), json!(o.clamp(0.0, 1.0)));
+            }
+            g.insert("children".into(), Value::Array(children));
+            Value::Object(g)
+        };
+        let clipped = built.get(i..end).unwrap_or_default().iter().map(|(_, _, n, _)| n.clone());
+        let own = copy.map(full).into_iter().chain(clipped).collect();
+        // The borders lie past the mask's own edge too: they are out of the group it clips.
+        match fade.filter(|_| !over.is_empty()) {
+            None => {
+                out.push(group(own, fade));
+                out.extend(over.iter().cloned());
+            }
+            Some(o) => out.push(group([group(own, None)].into_iter().chain(over.iter().map(full)).collect(), Some(o))),
         }
         i = end;
     }
@@ -1153,40 +1145,64 @@ fn drawn_mask(n: &Value) -> Option<Value> {
     Some(copy)
 }
 
-/// The borders of a mask's drawn copy `node` that lie inside it, taken out of it, as stroked copies to go over what
-/// the mask clips, bottom to top (see [`border_copies`]). Within the file's budgets: past them they stay under it.
-fn inside_borders(cx: &mut Cx, node: &mut JsonMap<String, Value>) -> Vec<Value> {
+/// The borders of a mask's drawn copy `node`, taken out of it, as stroked copies to go over what the mask clips, bottom
+/// to top (see [`border_copies`]): Sketch draws them last, wherever they lie. None where they stay under it: past the
+/// file's budgets, and in a mask with a layer blur, which blurs them with its fills.
+/// Its shadows still reach as far as the borders do; those of a mask without a fill are cast by its borders, which then
+/// stay under it as well (alone, where they aren't opaque: they would show twice).
+fn borders_over(cx: &mut Cx, node: &mut JsonMap<String, Value>) -> Vec<Value> {
+    use super::symbols::weight;
     const OWN: [&str; 4] = ["strokes", "strokeWeight", "strokeAlign", "individualStrokeWeights"];
-    let shows =
-        |v: Option<&Value>| v.and_then(Value::as_array).is_some_and(|l| l.iter().any(|p| p.get("visible").and_then(Value::as_bool) != Some(false)));
-    let mut runs: Vec<Value> = match node.get(super::style::MORE_BORDERS) {
-        Some(Value::Array(more)) => more.clone(),
-        _ => Vec::new(),
-    };
-    if shows(node.get("strokes")) {
+    let list = |m: &JsonMap<String, Value>, k: &str| m.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+    let shows = |v: &Value| v.get("visible").and_then(Value::as_bool) != Some(false);
+    let has = |ty: &str| list(node, "effects").iter().any(|e| shows(e) && e.get("type").and_then(Value::as_str) == Some(ty));
+    let mut runs = list(node, super::style::MORE_BORDERS);
+    if list(node, "strokes").iter().any(shows) {
         runs.insert(0, Value::Object(OWN.iter().filter_map(|k| Some(((*k).to_string(), node.get(*k)?.clone()))).collect()));
     }
-    let (inside, others): (Vec<Value>, Vec<Value>) =
-        runs.into_iter().partition(|r| shows(r.get("strokes")) && r.get("strokeAlign").and_then(Value::as_str) == Some("INSIDE"));
-    if inside.is_empty() {
+    let solid = |p: &Value| {
+        let zero = |v: Option<&Value>| v.and_then(Value::as_f64) == Some(0.0);
+        shows(p) && !zero(p.get("opacity")) && !zero(p.get("color").and_then(|c| c.get("a")))
+    };
+    let opaque = |p: &Value| {
+        let whole = |v: Option<&Value>| v.and_then(Value::as_f64).is_none_or(|v| v >= 1.0);
+        p.get("type").and_then(Value::as_str) == Some("SOLID") && whole(p.get("opacity")) && whole(p.get("color").and_then(|c| c.get("a")))
+    };
+    let bare = has("DROP_SHADOW") && !list(node, "fills").iter().any(solid);
+    // Drawn under it and over it, one that isn't opaque would show twice.
+    let twice = || runs.iter().filter_map(|r| r.get("strokes")?.as_array()).flatten().any(|p| shows(p) && !opaque(p));
+    if runs.is_empty() || has("LAYER_BLUR") || bare && twice() {
         return Vec::new();
     }
+    // All of them or none: with the copy left under them and the group of what is clipped.
+    let operands = node.get("children").filter(|_| node.get("type").and_then(Value::as_str) == Some("BOOLEAN_OPERATION"));
+    let layers = 2 + runs.len() * (1 + operands.map_or(0, |k| layers_in(k, 0)));
+    let work = weight(&Value::Object(node.clone()), 0).saturating_mul(runs.len() as u64);
+    if cx.nodes.saturating_add(layers) > cx.max_nodes || work > cx.work_left() {
+        cx.warn("borders of masks past the layers and work the import handles stay under what the masks clip");
+        return Vec::new();
+    }
+    cx.nodes += layers;
+    cx.work += work;
+    let past = |r: &Value| {
+        let w = r.get("strokeWeight").and_then(Value::as_f64).unwrap_or(0.0);
+        match r.get("strokeAlign").and_then(Value::as_str) {
+            Some("INSIDE") => 0.0,
+            Some("OUTSIDE") => w,
+            _ => w / 2.0,
+        }
+    };
+    let reach = runs.iter().map(past).fold(0.0, f64::max);
     let mut over = node.clone();
-    over.insert(super::style::MORE_BORDERS.into(), Value::Array(inside));
-    if !afford_copies(cx, &mut over, false, 0) {
-        return Vec::new();
-    }
-    // Shadows of a mask without a fill are cast by its borders: those stay under it too.
-    if shows(node.get("fills")) || !shows(node.get("effects")) {
+    over.insert(super::style::MORE_BORDERS.into(), Value::Array(runs));
+    if !bare {
         for k in OWN.iter().copied().chain([super::style::MORE_BORDERS]) {
             node.remove(k);
         }
-        let mut others = others.into_iter();
-        if let Some(Value::Object(first)) = others.next() {
-            node.extend(first);
-        }
-        if others.len() > 0 {
-            node.insert(super::style::MORE_BORDERS.into(), others.collect());
+        for e in node.get_mut("effects").and_then(Value::as_array_mut).into_iter().flatten() {
+            if reach > 0.0 && e.get("type").and_then(Value::as_str) == Some("DROP_SHADOW") {
+                e["spread"] = json!(e.get("spread").and_then(Value::as_f64).unwrap_or(0.0) + reach);
+            }
         }
     }
     border_copies(&mut over)
