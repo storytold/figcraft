@@ -1385,13 +1385,21 @@ fn draw_inner_shadows(
     uncut: bool,
 ) {
     let cast = if uncut { shadow::inner_shadow_uncut } else { shadow::inner_shadow };
-    for e in n.effects.iter().filter(|e| e.visible) {
-        if let EffectKind::InnerShadow(s) = &e.kind
-            && let Some(inner) = shape.and_then(|sh| cast(sh, size.0, size.1, lxf, ctx.scale, s))
-        {
-            ctx.composite(p, at, &inner, 1.0, s.blend);
-        }
+    let shadows = n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::InnerShadow(s) = &e.kind { Some(s) } else { None });
+    let shadows = shadows.filter_map(|s| Some((shape.and_then(|sh| cast(sh, size.0, size.1, lxf, ctx.scale, s))?, s.blend)));
+    let mut draw = |sh: &Pixmap, blend: BlendMode| {
+        ctx.composite(p, at, sh, 1.0, blend);
+    };
+    // On a glass with light, the system draws them by themselves first: their blend modes reach only each
+    // other.
+    if n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::Glass(g) if g.pull && g.light_intensity > 0.0))
+        && let Some(_held) = crate::layer_budget::Held::take(size.0, size.1, 1)
+        && let Some(mut own) = Pixmap::new(size.0, size.1)
+    {
+        shadows.for_each(|(sh, blend)| ctx.composite(&mut own, (0, 0), &sh, 1.0, blend));
+        return draw(&own, BlendMode::Normal);
     }
+    shadows.for_each(|(sh, blend)| draw(&sh, blend));
 }
 
 /// Whether pass-through layer `n` draws straight onto the canvas after its shadows instead of as

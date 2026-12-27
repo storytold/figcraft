@@ -980,6 +980,39 @@ fn soft_coverage(cov: &Pixmap, sigma: f64, m: usize, w: usize, h: usize) -> Vec<
     out
 }
 
+/// The light on a glass that pulls, measured on what the source app exports for glass of several sizes: a line
+/// half a unit wide just inside the edge, and past it a shade that fades.
+struct Light {
+    /// How much of each pixel lies inside the outline drawn in by [`Self::RINGS`].
+    rings: [Pixmap; 4],
+}
+
+impl Light {
+    const RINGS: [f64; 4] = [0.0, 0.5, 1.0, 2.0];
+    /// Of the line, where the layer is dimmest and what it gains towards its brightest corners; and of the
+    /// shade there, near the line and further in. In levels of 255.
+    const LINE: (f32, f32) = (22.0, 25.0);
+    const SHADE: (f32, f32) = (4.0, 2.0);
+
+    fn new(shape: &Outline, xf: Affine, scale: f64, (w, h): (u32, u32)) -> Option<Self> {
+        let _held = crate::layer_budget::Held::take(w, h, 4)?;
+        let local = scale / xf.determinant().abs().sqrt().max(1e-12);
+        let [a, b, c, d] = Self::RINGS.map(|r| spread_alpha(std::slice::from_ref(shape), -r * local, xf, w, h));
+        Some(Self { rings: [a?, b?, c?, d?] })
+    }
+
+    /// What it adds to pixel `i`, `out` from the layer's middle in halves of its size: the most towards the top
+    /// left and the bottom right.
+    fn at(&self, i: usize, (x, y): (f64, f64)) -> f32 {
+        let [a, b, c, d] = self.rings.each_ref().map(|r| f32::from(r.data().get(i * 4 + 3).copied().unwrap_or(0)) / 255.0);
+        let far = (x * x + y * y).max(1e-12);
+        let near = ((x + y) * (x + y) / (2.0 * far)) as f32;
+        let line = (a - b).max(0.0) * (Self::LINE.0 + Self::LINE.1 * near);
+        let shade = ((b - c).max(0.0) * Self::SHADE.0 + (c - d).max(0.0) * Self::SHADE.1) * near;
+        (line - shade) / a.max(1e-3)
+    }
+}
+
 /// [`glass`] whose lens pulls the backdrop towards the centre of the layer's bounds ([`Glass::pull`]):
 /// each way by how far out it is of the half size, and by how much of the outline's blur
 /// (`depth`) is missing there.
@@ -1000,6 +1033,9 @@ fn pulled(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
     let (inv, [a, b, c, d, _, _]) = (xf.inverse(), xf.as_coeffs());
     let most = g.refraction * Glass::PULL;
     let k = g.dispersion as f32;
+    // An imported light has the usual intensity, which is as bright as measured.
+    let bright = (g.light_intensity / Glass::default().light_intensity) as f32;
+    let light = (bright > 0.0).then(|| Light::new(shape, xf, scale, (w, h))).flatten();
     let mut out = Pixmap::new(w, h)?;
     fx::rows_mut(out.data_mut(), w as usize, |y0, dst| {
         for (dy, row) in dst.chunks_exact_mut(w as usize * 4).enumerate() {
@@ -1012,18 +1048,21 @@ fn pulled(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
                 }
                 let at = inv * Point::new(x as f64 + 0.5, y as f64 + 0.5);
                 let by = most * f64::from(pull_at(soft.get(i).copied().unwrap_or(1.0)));
-                let (lx, ly) = ((centre.x - at.x) / half.0 * by, (centre.y - at.y) / half.1 * by);
-                // A stretched layer is moved further than what was read round it: no further than that.
-                let within = |v: f64| v.clamp(-f64::from(pad), f64::from(pad)) as f32;
-                let (mx, my) = (within(a * lx + c * ly), within(b * lx + d * ly));
+                let out = ((at.x - centre.x) / half.0, (at.y - centre.y) / half.1);
+                let (lx, ly) = (-out.0 * by, -out.1 * by);
                 let (bx, by) = (x as f32 + pad as f32 + 0.5, y as f32 + pad as f32 + 0.5);
+                // A stretched layer is moved further than what was read round it: no further than that.
+                let within = |v: f64, at: f32, side: u32| (v as f32).clamp(-at, (side + 2 * pad) as f32 - at);
+                let (mx, my) = (within(a * lx + c * ly, bx, w), within(b * lx + d * ly, by, h));
                 let mut seen = sample(&frosted, bx + mx, by + my);
                 if k > 0.001 && mx.abs().max(my.abs()) * k * PULL_RED > ONE_SAMPLE_SPLIT_PX {
                     let (r, b) = (1.0 + PULL_RED * k, 1.0 - PULL_BLUE * k);
                     let (red, blue) = (sample(&frosted, bx + mx * r, by + my * r), sample(&frosted, bx + mx * b, by + my * b));
                     seen = [red[0], seen[1], blue[2], seen[3].max(red[3]).max(blue[3])];
                 }
-                dst_px.copy_from_slice(&lit(seen, 0.0, coverage));
+                let shine = light.as_ref().map_or(0.0, |l| l.at(i, out)) * bright;
+                // Nothing behind the glass, nothing lit.
+                dst_px.copy_from_slice(&lit(seen, shine * seen[3] / 255.0, coverage));
             }
         }
     });

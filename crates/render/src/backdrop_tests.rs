@@ -462,3 +462,48 @@ fn a_pulling_glass_draws_its_backdrop_in_from_the_edges() {
     let bright = shown(Glass { brightness: 0.1, ..lens });
     assert!((bright(127, 100) - at(127, 100) - 25.5).abs() < 1.5, "{}", bright(127, 100));
 }
+
+/// A pane of `glass` over a grey frame, with `more` effects: its pixels.
+fn lit_pane(glass: Glass, more: Vec<Effect>, grey: Option<Color>) -> Pixmap {
+    let mut d = Document::new("lit");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 96.0, 72.0).unwrap();
+    d.get_mut(f).unwrap().fills = grey.map(Paint::solid).into_iter().collect();
+    let r = d.create(f, NodeKind::Rectangle, "R", 16.0, 16.0, 64.0, 40.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills = vec![];
+    n.effects = [vec![Effect { kind: EffectKind::Glass(glass), visible: true }], more].concat();
+    render_node(&d, f, 1.0).unwrap()
+}
+
+fn lit_glass() -> Glass {
+    Glass { pull: true, refraction: 0.0, depth: 4.0, frost: 0.0, dispersion: 0.0, ..Glass::default() }
+}
+
+/// The light on a glass that pulls is a line half a pixel wide along its edge, brightest at the top left and
+/// the bottom right, as measured (16 levels at the middle of a side). Nothing behind the glass, nothing lit.
+#[test]
+fn a_pulling_glass_is_lit_along_its_edge() {
+    let grey = Color::new(0.5, 0.5, 0.5, 1.0);
+    let pix = lit_pane(lit_glass(), vec![], Some(grey));
+    let at = |x: u32, y: u32| i32::from(px(&pix, x, y)[0]) - 128;
+    for (x, y) in [(48, 16), (48, 55), (16, 36), (79, 36)] {
+        assert!((at(x, y) - 16).abs() <= 1, "({x}, {y}): {}", at(x, y));
+    }
+    assert!(at(22, 16) >= 21 && at(73, 55) >= 21 && at(73, 16) <= 13 && at(22, 55) <= 13, "{} {}", at(22, 16), at(73, 16));
+    assert_eq!((at(48, 15), at(48, 36)), (0, 0), "outside and in the middle");
+    let off = lit_pane(Glass { light_intensity: 0.0, ..lit_glass() }, vec![], Some(grey));
+    assert_eq!(px(&off, 48, 16)[0], 128);
+    assert_eq!(px(&lit_pane(lit_glass(), vec![], None), 48, 16), [0; 4]);
+}
+
+/// The inner shadows on a glass with light blend among themselves only: a black one that lightens darkens.
+#[test]
+fn inner_shadows_on_a_lit_glass_are_apart_from_what_it_shows() {
+    let black = figcraft_doc::Shadow { color: Color::BLACK, offset: (0.0, 0.0), radius: 4.0, blend: BlendMode::Screen, ..Default::default() };
+    let shadow = || vec![Effect { kind: EffectKind::InnerShadow(black.clone()), visible: true }];
+    let white = Some(Color::new(1.0, 1.0, 1.0, 1.0));
+    let edge = |light_intensity: f64| px(&lit_pane(Glass { light_intensity, ..lit_glass() }, shadow(), white), 48, 17)[0];
+    assert_eq!(edge(0.0), 255);
+    assert!(edge(0.8) < 230, "{}", edge(0.8));
+}
