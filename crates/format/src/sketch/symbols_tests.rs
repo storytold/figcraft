@@ -445,3 +445,55 @@ fn swap_to_a_missing_symbol_keeps_the_original() {
     assert!(doc.subtree(inst.id).into_iter().filter_map(|i| doc.node(i)).any(|n| n.name == "Dot A"));
     assert!(!warnings.iter().any(|w| w.contains("empty frames")), "{warnings:?}");
 }
+
+/// An instance can be the mask of the layers after it: it clips them by what it draws, and shows
+/// itself under them as other masks do.
+#[test]
+fn an_instance_masks_the_layers_after_it() {
+    let mut clip = instance("Clip", "S1", 0.0, 0.0, 40.0, 40.0, &[]);
+    clip["hasClippingMask"] = json!(true);
+    clip["clippingMaskMode"] = json!(0);
+    let dot = styled(rect("Dot", 0.0, 0.0, 10.0, 10.0), "fills", json!([solid_fill(1.0, 0.0, 0.0, 1.0)]));
+    let under = styled(rect("Under", 0.0, 0.0, 40.0, 40.0), "fills", json!([solid_fill(0.0, 0.0, 1.0, 1.0)]));
+    let (doc, _) = open(vec![group("G", 0.0, 0.0, 40.0, 40.0, vec![clip, under])], vec![master("M1", "S1", "Shape", 40.0, 40.0, vec![dot])]);
+    let clip = named(&doc, "Clip").into_iter().find(|n| n.is_mask).expect("the instance masks");
+    assert_eq!(clip.mask_type, figcraft_doc::MaskType::Vector);
+    let drawn = named(&doc, "Clip (drawn)");
+    assert_eq!(drawn.len(), 1, "and shows itself");
+    assert!(!drawn[0].is_mask);
+}
+
+/// Masks inside masks: each one's drawn copy holds the copies in it, so thirty symbols would come to
+/// a billion layers. The file's budget ends that.
+#[test]
+fn instances_that_mask_inside_one_another_stop_at_the_budget() {
+    let masking = |id: &str| {
+        let mut l = instance("Clip", id, 0.0, 0.0, 40.0, 40.0, &[]);
+        (l["hasClippingMask"], l["clippingMaskMode"]) = (json!(true), json!(0));
+        l
+    };
+    let dot = styled(rect("Dot", 0.0, 0.0, 10.0, 10.0), "fills", json!([solid_fill(1.0, 0.0, 0.0, 1.0)]));
+    let mut masters = vec![master("M0", "S0", "Shape", 40.0, 40.0, vec![dot])];
+    for i in 1..30 {
+        masters.push(master(&format!("M{i}"), &format!("S{i}"), "Shape", 40.0, 40.0, vec![masking(&format!("S{}", i - 1))]));
+    }
+    let z = sketch_zip("50.2", 103, document(&["P", "S"]), &[page("P", "Page", vec![masking("S29")]), page("S", "Symbols", masters)], &[]);
+    let (_, warnings) = super::import_within_nodes(&z, "f", 10_000).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("only mask")), "{warnings:?}");
+}
+
+/// Layers nested as deep as the import takes them are all counted against its budgets.
+#[test]
+fn deep_layers_are_all_counted() {
+    let mut deep = json!({"type": "RECTANGLE"});
+    for _ in 0..299 {
+        deep = json!({"type": "FRAME", "children": [deep]});
+    }
+    assert_eq!(super::tree::layers_in(&deep, 0), 300);
+    assert!(super::symbols::weight(&deep, 0) > 600);
+    // Deeper than any import nests them, they are past any budget.
+    for _ in 0..600 {
+        deep = json!({"type": "FRAME", "children": [deep]});
+    }
+    assert!(super::tree::layers_in(&deep, 0) >= super::tree::PAST_LAYERS && super::symbols::weight(&deep, 0) >= super::tree::PAST_WORK);
+}

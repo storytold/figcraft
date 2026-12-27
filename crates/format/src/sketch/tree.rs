@@ -18,6 +18,12 @@ const MAX_WORK: u64 = 60_000_000;
 const MAX_WORK: u64 = 15_000_000;
 /// Deepest layer nesting followed (deeper layers are skipped with a warning).
 const MAX_DEPTH: usize = 200;
+/// Levels of JSON counted in an imported layer: each layer in it takes two, and wrappers (masks, borders,
+/// fades) can go round each.
+pub(crate) const MAX_JSON_DEPTH: usize = 8 * MAX_DEPTH;
+/// How many layers and how much work count for more than any import handles, small enough to add up.
+pub(super) const PAST_LAYERS: usize = 1 << 26;
+pub(super) const PAST_WORK: u64 = 1 << 40;
 /// Largest size and farthest position kept (the REST importer's own bounds).
 const MAX_SIZE: f64 = 1e6;
 const MAX_COORD: f64 = 1e7;
@@ -615,10 +621,11 @@ fn afford_copies(cx: &mut Cx, node: &mut JsonMap<String, Value>, own: bool, hold
 }
 
 /// How many layers the REST nodes in `v` hold, theirs too.
-fn layers_in(v: &Value, depth: usize) -> usize {
+pub(super) fn layers_in(v: &Value, depth: usize) -> usize {
     match v {
-        _ if depth > 256 => 0,
-        Value::Array(a) => a.iter().map(|k| layers_in(k, depth + 1)).sum(),
+        // Deeper than that is past any budget.
+        _ if depth > MAX_JSON_DEPTH => PAST_LAYERS,
+        Value::Array(a) => a.iter().fold(0, |n, k| (n + layers_in(k, depth + 1)).min(PAST_LAYERS)),
         Value::Object(m) => 1 + m.get("children").map_or(0, |k| layers_in(k, depth + 1)),
         _ => 0,
     }
@@ -1030,7 +1037,8 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             // draws: `bordered` wraps it with its border copies (a shape group's here, a layer's
             // already in `layer`).
             // The copy ends an earlier mask's chain as the mask itself would.
-            let copy = match drawn_mask(&n) {
+            // A copy of an instance holds a copy of all in it: one inside another each time doubles that.
+            let copy = match drawn_mask(&n).filter(|_| afford_mask(cx, &n)) {
                 Some(Value::Object(m)) => Some(Value::Object(bordered(cx, m))),
                 _ => None,
             };
@@ -1110,7 +1118,8 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
     out
 }
 
-/// A plain copy of outline mask `n` when its style shows something (fills, borders or effects).
+/// A plain copy of outline mask `n` when its style shows something (fills, borders or effects), or,
+/// for an instance, its layers do.
 /// An alpha mask only masks.
 fn drawn_mask(n: &Value) -> Option<Value> {
     if n.get("isMask").and_then(Value::as_bool) != Some(true) || n.get("maskType").and_then(Value::as_str) == Some("ALPHA") {
@@ -1118,7 +1127,8 @@ fn drawn_mask(n: &Value) -> Option<Value> {
     }
     let shows =
         |key: &str| n.get(key).and_then(Value::as_array).is_some_and(|l| l.iter().any(|p| p.get("visible").and_then(Value::as_bool) != Some(false)));
-    if !(shows("fills") || shows("strokes") || shows("effects")) {
+    let holds = n.get("type").and_then(Value::as_str) == Some("INSTANCE") && shows("children");
+    if !(holds || shows("fills") || shows("strokes") || shows("effects")) {
         return None;
     }
     let mut copy = n.clone();
@@ -1129,6 +1139,22 @@ fn drawn_mask(n: &Value) -> Option<Value> {
     let name = m.get("name").and_then(Value::as_str).unwrap_or("Mask").to_string();
     m.insert("name".into(), json!(format!("{name} (drawn)")));
     Some(copy)
+}
+
+/// Count the copy of the instance `n` drawn under what it masks against the file's layer and work
+/// budgets: whether it may be made. Other masks hold no layers.
+fn afford_mask(cx: &mut Cx, n: &Value) -> bool {
+    if n.get("type").and_then(Value::as_str) != Some("INSTANCE") {
+        return true;
+    }
+    let (layers, work) = (layers_in(n, 0), super::symbols::weight(n, 0));
+    if cx.nodes.saturating_add(layers) > cx.max_nodes || work > cx.work_left() {
+        cx.warn("instances used as masks past what the import handles only mask, without being drawn");
+        return false;
+    }
+    cx.nodes += layers;
+    cx.work += work;
+    true
 }
 
 /// A text layer whose string is a binary property list (Sketch 43–47).
