@@ -642,6 +642,16 @@ whatever FigCraft's settings say, as above.
   `textPosition` (`none`, `superscript`, `subscript`) is one as well, so `text.style` with
   `start`/`end` raises or lowers only those chars; it wins over the layer's `sups` / `subs`
   features, which move onto the chars the first time a position is set.
+- **Local icons** (desktop, #3896). Choose **Icons folder** in the Icons tab to reveal
+  the `local` folder under FigCraft’s icons folder. Put your SVGs directly in it, then choose
+  **Reload icons**. File names use 1–64 lowercase ASCII letters, digits or hyphens followed
+  by `.svg`. Only regular files up to 256 KiB are listed. Use `currentColor` in the SVG to
+  follow the icon color setting. Rename, replace or remove files there and reload to update
+  the library across projects. Existing placed layers stay independent.
+  `icons.libraries` includes `local` (variant `regular`). `icons.reloadLocal {}` refreshes the
+  list and returns `total`. Use `icons.search`, `icons.sketch` and `icons.insert` with
+  `"library":"local"`. These commands accept no custom folder path. Local icons require
+  no download permission and cannot be fetched with `icons.download`.
 - **Icon libraries** (desktop): `icons.libraries` lists the openly licensed icon sets FigCraft
   can download (Phosphor Icons, Bootstrap Icons and Hugeicons Free, all MIT), whether each is downloaded, and
   whether downloading them is allowed (`{allowed, libraries: [{id, name, licence, variants,

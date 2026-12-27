@@ -2,7 +2,7 @@
 //! placed as vector layers at any size, in any colour and in any of the set's variants. Desktop
 //! only.
 //!
-//! Each library is one pinned npm package archive. Its size and sha256 are checked before its icons
+//! Each downloadable library is one pinned npm package archive. Its size and sha256 are checked before its icons
 //! are saved as `<icons folder>/<library>/<variant>/<name>.svg`, with the library's licence
 //! beside them. As with fonts, nothing is downloaded until the user allows it in the app's own
 //! window ([`allow_downloads`], which is not a command). After that, agents can download too.
@@ -33,7 +33,13 @@ mod hugeicons;
 /// Read a single icon's vector data as SVG when the package doesn't ship standalone SVGs.
 type ToSvg = fn(&[u8]) -> Option<String>;
 
-/// An icon set: where its archive comes from and how its files map to variants and names.
+struct Archive {
+    url: &'static str,
+    size: u64,
+    sha256: &'static str,
+}
+
+/// An icon set and how its files map to variants and names.
 pub struct Library {
     /// The id commands name it by.
     pub id: &'static str,
@@ -41,9 +47,7 @@ pub struct Library {
     pub licence: &'static str,
     /// The first is the default.
     pub variants: &'static [&'static str],
-    url: &'static str,
-    size: u64,
-    sha256: &'static str,
+    archive: Option<Archive>,
     /// An archive path → `<variant>/<name>.svg`, or None for a file that isn't an icon.
     place: fn(&str) -> Option<String>,
     to_svg: Option<ToSvg>,
@@ -51,16 +55,18 @@ pub struct Library {
 
 const PHOSPHOR_WEIGHTS: [&str; 6] = ["regular", "thin", "light", "bold", "fill", "duotone"];
 
-/// The libraries the Icons tab offers.
+/// The libraries the Icons tab offers to download.
 pub const LIBRARIES: [Library; 3] = [
     Library {
         id: "phosphor",
         name: "Phosphor Icons",
         licence: "MIT",
         variants: &PHOSPHOR_WEIGHTS,
-        url: "https://registry.npmjs.org/@phosphor-icons/core/-/core-2.1.1.tgz",
-        size: 1_443_064,
-        sha256: "313332be6190b724da24107addd781799b48bf76b13963f24501112ffe1baadd",
+        archive: Some(Archive {
+            url: "https://registry.npmjs.org/@phosphor-icons/core/-/core-2.1.1.tgz",
+            size: 1_443_064,
+            sha256: "313332be6190b724da24107addd781799b48bf76b13963f24501112ffe1baadd",
+        }),
         place: place_phosphor,
         to_svg: None,
     },
@@ -69,9 +75,11 @@ pub const LIBRARIES: [Library; 3] = [
         name: "Bootstrap Icons",
         licence: "MIT",
         variants: &["regular", "fill"],
-        url: "https://registry.npmjs.org/bootstrap-icons/-/bootstrap-icons-1.13.2.tgz",
-        size: 883_452,
-        sha256: "7b5960145e1ab14a49a117f96a9e5a54a94fdf07f21e302d9e4f88d73dd19f9c",
+        archive: Some(Archive {
+            url: "https://registry.npmjs.org/bootstrap-icons/-/bootstrap-icons-1.13.2.tgz",
+            size: 883_452,
+            sha256: "7b5960145e1ab14a49a117f96a9e5a54a94fdf07f21e302d9e4f88d73dd19f9c",
+        }),
         place: place_bootstrap,
         to_svg: None,
     },
@@ -80,13 +88,47 @@ pub const LIBRARIES: [Library; 3] = [
         name: "Hugeicons Free",
         licence: "MIT",
         variants: &["regular"],
-        url: "https://registry.npmjs.org/@hugeicons/core-free-icons/-/core-free-icons-4.5.0.tgz",
-        size: 13_566_589,
-        sha256: "bf8d9738c585555670542a97794dbc437451fe7521c658e24c774765df16b942",
+        archive: Some(Archive {
+            url: "https://registry.npmjs.org/@hugeicons/core-free-icons/-/core-free-icons-4.5.0.tgz",
+            size: 13_566_589,
+            sha256: "bf8d9738c585555670542a97794dbc437451fe7521c658e24c774765df16b942",
+        }),
         place: hugeicons::place,
         to_svg: Some(hugeicons::svg),
     },
 ];
+
+/// The user's own SVGs, kept separate from every downloaded archive.
+pub static LOCAL: Library =
+    Library { id: "local", name: "Local icons", licence: "User supplied", variants: &["regular"], archive: None, place: |_| None, to_svg: None };
+
+pub fn libraries() -> impl Iterator<Item = &'static Library> {
+    LIBRARIES.iter().chain([&LOCAL])
+}
+
+/// Called only by the desktop folder button. Agents cannot create or choose this folder.
+pub fn local_folder() -> Result<PathBuf> {
+    let path = dir().ok_or_else(|| EngineError::Other("this system has no folder for app data".into()))?.join(LOCAL.id);
+    fa::create_dir_all(&path)?;
+    if !installed(&LOCAL) {
+        return Err(EngineError::Other("the local icon folder must be a directory, not a link".into()));
+    }
+    Ok(path)
+}
+
+fn folder(lib: &Library, variant: &str) -> Option<PathBuf> {
+    let root = dir()?;
+    let path = root.join(lib.id);
+    if lib.archive.is_none() {
+        return (fa::link_metadata(&path).is_ok_and(|m| m.is_dir()) && fa::within_app_folder(&path, &root)).then_some(path);
+    }
+    Some(path.join(variant))
+}
+
+fn local_svg(path: &Path) -> bool {
+    fa::link_metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_SVG)
+        && dir().is_some_and(|root| fa::within_app_folder(path, &root.join(LOCAL.id)))
+}
 
 /// `package/assets/<weight>/<name>-<weight>.svg` (`<name>.svg` for regular).
 fn place_phosphor(path: &str) -> Option<String> {
@@ -147,12 +189,12 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 pub fn library(id: &str) -> Option<&'static Library> {
-    LIBRARIES.iter().find(|l| l.id == id)
+    libraries().find(|l| l.id == id)
 }
 
 /// Whether `lib`'s icons are on this computer.
 pub fn installed(lib: &Library) -> bool {
-    dir().is_some_and(|d| fa::app_owned(|| fa::is_dir(d.join(lib.id).join(lib.variants[0]))))
+    fa::app_owned(|| folder(lib, lib.variants[0]).is_some_and(fa::is_dir))
 }
 
 /// Whether the user allowed downloading icon libraries.
@@ -174,24 +216,37 @@ pub fn download_state(lib: &Library) -> Option<Download> {
 
 /// The names of `lib`'s icons in `variant`, sorted (empty when it isn't installed).
 pub fn names(lib: &'static Library, variant: &str) -> Arc<[String]> {
+    read_names(lib, variant).unwrap_or_else(|_| Arc::from([]))
+}
+
+fn read_names(lib: &'static Library, variant: &str) -> Result<Arc<[String]>> {
+    if !lib.variants.contains(&variant) {
+        return Ok(Arc::from([]));
+    }
     let mut cache = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
     let cache = cache.get_or_insert_with(HashMap::new);
     if let Some(found) = cache.get(&(lib.id, variant.to_string())) {
-        return found.clone();
+        return Ok(found.clone());
     }
-    let mut list: Vec<String> = dir()
-        .and_then(|d| fa::app_owned(|| fa::read_dir(d.join(lib.id).join(variant))).ok())
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p.file_name()?.to_str()?.strip_suffix(".svg").filter(|n| is_name(n)).map(str::to_string))
-        .collect();
+    let mut list: Vec<String> = fa::app_owned(|| {
+        let path = folder(lib, variant).ok_or_else(|| EngineError::Other("icon folder unavailable".into()))?;
+        Ok::<_, EngineError>(
+            fa::read_dir(path)?
+                .into_iter()
+                .filter_map(|path| {
+                    let name = path.file_name()?.to_str()?.strip_suffix(".svg").filter(|n| is_name(n))?;
+                    (lib.archive.is_some() || local_svg(&path)).then(|| name.to_string())
+                })
+                .collect(),
+        )
+    })?;
     list.sort();
     let list: Arc<[String]> = list.into();
-    // An empty list isn't kept: the library may be installing.
-    if !list.is_empty() {
+    // An empty download may be installing. Local edits are picked up by Reload icons.
+    if !list.is_empty() || lib.archive.is_none() {
         cache.insert((lib.id, variant.to_string()), list.clone());
     }
-    list
+    Ok(list)
 }
 
 /// The names in `names` holding every word of `query` (any case).
@@ -210,9 +265,15 @@ pub fn svg(lib: &Library, variant: &str, name: &str, color: Color) -> std::resul
         return Err(format!("`{name}` is not an icon name"));
     }
     if !installed(lib) {
+        if lib.archive.is_none() {
+            return Err("add SVGs to the local icon folder in the Icons tab first".into());
+        }
         return Err(format!("{} isn't downloaded; download it in the Icons tab or with icons.download", lib.name));
     }
-    let path = dir().ok_or("this system has no folder for app data")?.join(lib.id).join(variant).join(format!("{name}.svg"));
+    let path = fa::app_owned(|| folder(lib, variant)).ok_or("icon folder unavailable")?.join(format!("{name}.svg"));
+    if lib.archive.is_none() && !fa::app_owned(|| local_svg(&path)) {
+        return Err(format!("no readable local SVG named `{name}` (regular files up to 256 KiB only)"));
+    }
     let bytes = fa::app_owned(|| fa::read_capped(&path, MAX_SVG)).map_err(|_| format!("{} has no icon `{name}` in {variant}", lib.name))?;
     let text = String::from_utf8(bytes).map_err(|_| format!("{}'s icon `{name}` isn't text", lib.name))?;
     Ok(text.replace("currentColor", &color.to_css_hex()))
@@ -269,18 +330,22 @@ fn unpack_into(lib: &Library, tgz: &[u8], into: &Path) -> std::result::Result<us
         fa::remove_dir_all(&dest).map_err(|e| fail(&e))?;
     }
     fa::rename(&part, &dest).map_err(|e| fail(&e))?;
+    forget(lib);
+    Ok(icons)
+}
+
+fn forget(lib: &Library) {
     if let Some(cache) = NAMES.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
         cache.retain(|(id, _), _| *id != lib.id);
     }
     sketch::forget(lib.id);
-    Ok(icons)
 }
 
 /// Download `lib`'s archive, reporting bytes read, and check it against its pinned size and sha256.
-fn fetch(lib: &'static Library) -> std::result::Result<Vec<u8>, String> {
+fn fetch(lib: &'static Library, archive: &Archive) -> std::result::Result<Vec<u8>, String> {
     let fail = |e: &dyn std::fmt::Display| format!("couldn't download {}: {e}", lib.name);
-    let response = ureq::get(lib.url).call().map_err(|e| fail(&e))?;
-    let mut reader = response.into_body().into_with_config().limit(lib.size + 1).reader();
+    let response = ureq::get(archive.url).call().map_err(|e| fail(&e))?;
+    let mut reader = response.into_body().into_with_config().limit(archive.size + 1).reader();
     let mut bytes = Vec::new();
     let mut chunk = vec![0; 64 * 1024];
     loop {
@@ -289,10 +354,10 @@ fn fetch(lib: &'static Library) -> std::result::Result<Vec<u8>, String> {
             break;
         }
         bytes.extend_from_slice(&chunk[..n]);
-        set(lib.id, Download::Running { done: bytes.len() as u64, total: lib.size });
+        set(lib.id, Download::Running { done: bytes.len() as u64, total: archive.size });
     }
     let sum = format!("{:x}", Sha256::digest(&bytes));
-    if bytes.len() as u64 != lib.size || sum != lib.sha256 {
+    if bytes.len() as u64 != archive.size || sum != archive.sha256 {
         return Err(format!("{}'s download isn't the expected file (size or checksum differs); nothing was installed", lib.name));
     }
     Ok(bytes)
@@ -300,7 +365,7 @@ fn fetch(lib: &'static Library) -> std::result::Result<Vec<u8>, String> {
 
 fn lib_param(cmd: &str, p: &Value) -> Result<&'static Library> {
     let id = req_string(cmd, p, "library")?;
-    library(&id).ok_or_else(|| bad(cmd, format!("no icon library `{id}`; there are {}", LIBRARIES.map(|l| l.id).join(", "))))
+    library(&id).ok_or_else(|| bad(cmd, format!("no icon library `{id}`; there are {}", libraries().map(|l| l.id).collect::<Vec<_>>().join(", "))))
 }
 
 fn state_json(lib: &Library) -> Value {
@@ -324,6 +389,7 @@ fn state_json(lib: &Library) -> Value {
 fn download(_: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "icons.download";
     let lib = lib_param(CMD, p)?;
+    let archive = lib.archive.as_ref().ok_or_else(|| bad(CMD, "local icons are supplied by the user and cannot be downloaded"))?;
     if matches!(download_state(lib), Some(Download::Running { .. })) || installed(lib) {
         return Ok(state_json(lib));
     }
@@ -337,9 +403,9 @@ fn download(_: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let dir = dir().ok_or_else(|| EngineError::Other("this system has no folder for app data".into()))?;
-    set(lib.id, Download::Running { done: 0, total: lib.size });
+    set(lib.id, Download::Running { done: 0, total: archive.size });
     let spawned = std::thread::Builder::new().name("figcraft-icon-download".into()).spawn(move || {
-        let done = fetch(lib).and_then(|tgz| unpack(lib, &tgz, &dir));
+        let done = fetch(lib, archive).and_then(|tgz| unpack(lib, &tgz, &dir));
         set(lib.id, done.map_or_else(Download::Failed, |_| Download::Installed));
     });
     if let Err(e) = spawned {
@@ -355,8 +421,8 @@ fn search_cmd(_: &mut Session, p: &Value) -> Result<Value> {
     // Without a library, a variant only some libraries have searches just those.
     let libs: Vec<&'static Library> = match (p.get("library"), string(p, "variant")) {
         (Some(_), _) => vec![lib_param(CMD, p)?],
-        (None, Some(v)) => LIBRARIES.iter().filter(|l| installed(l) && l.variants.contains(&v.as_str())).collect(),
-        (None, None) => LIBRARIES.iter().filter(|l| installed(l)).collect(),
+        (None, Some(v)) => libraries().filter(|l| installed(l) && l.variants.contains(&v.as_str())).collect(),
+        (None, None) => libraries().filter(|l| installed(l)).collect(),
     };
     let query = string(p, "query").unwrap_or_default();
     let limit = num(p, "limit").map_or(200, |n| n.clamp(1.0, 2000.0) as usize);
@@ -411,10 +477,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "icons.libraries",
             "Icon libraries",
-            "{}  the icon libraries (Phosphor Icons, Bootstrap Icons, Hugeicons Free), whether each is downloaded, and whether downloading them is turned on → {allowed, libraries: [{id, name, licence, variants, installed, state?: downloading|failed, done?, total?, error?}]}",
+            "{}  the icon libraries (including local SVGs), whether each is installed, and whether downloading them is turned on → {allowed, libraries: [{id, name, licence, variants, installed, state?: downloading|failed, done?, total?, error?}]}",
             false,
-            |_, _| Ok(json!({"allowed": downloads_allowed(), "libraries": LIBRARIES.iter().map(state_json).collect::<Vec<_>>()}))
+            |_, _| Ok(json!({"allowed": downloads_allowed(), "libraries": libraries().map(state_json).collect::<Vec<_>>()}))
         ),
+        spec!("icons.reloadLocal", "Reload local icons", "{}  re-read the user’s local SVG folder → {total}", false, |_, _| {
+            forget(&LOCAL);
+            Ok(json!({"total":read_names(&LOCAL,"regular")?.len()}))
+        }),
         spec!(
             "icons.download",
             "Download icon library",
@@ -425,7 +495,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "icons.search",
             "Search icons",
-            "{query? (words the name holds; empty: all), library? (default: every downloaded one), variant? (default: the library's first), limit? (default 200, at most 2000)}  icons of the downloaded libraries by name → {icons: [{library, variant, name}], total}",
+            "{query? (words the name holds; empty: all), library? (default: every installed one), variant? (default: the library's first), limit? (default 200, at most 2000)}  icons of the installed libraries by name → {icons: [{library, variant, name}], total}",
             false,
             search_cmd
         ),
