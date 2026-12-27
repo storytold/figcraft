@@ -335,7 +335,13 @@ fn effect_decls(n: &Node, put: &mut impl FnMut(&str, String), svg_owned: bool) {
         match e.kind {
             // CSS blurs are uniform: a progressive blur has no CSS equivalent and is left out.
             EffectKind::LayerBlur(ref b) if !svg_owned && !b.is_progressive() => put("filter", format!("blur({}px)", num(b.radius / 2.0))),
-            EffectKind::BackgroundBlur(ref b) if !b.is_progressive() => put("backdrop-filter", format!("blur({}px)", num(b.radius / 2.0))),
+            EffectKind::BackgroundBlur(ref b) if !b.is_progressive() => {
+                let blur = format!("blur({}px)", num(b.radius / 2.0));
+                match b.sanitized().saturation {
+                    1.0 => put("backdrop-filter", blur),
+                    v => put("backdrop-filter", format!("{blur} saturate({})", num(v))),
+                }
+            }
             // CSS has no refraction: the frost is the nearest.
             EffectKind::Glass(ref g) => put("backdrop-filter", format!("blur({}px)", num(g.sanitized().frost / 2.0))),
             _ => {}

@@ -452,6 +452,10 @@ pub fn properties_with(doc: &Document, id: NodeId, fmt: ColorFormat) -> Vec<Sect
                 } else {
                     num(b.radius)
                 };
+                let v = match b.sanitized().saturation {
+                    s if s != 1.0 && matches!(e.kind, EffectKind::BackgroundBlur(_)) => format!("{v} saturation {}%", pct(s)),
+                    _ => v,
+                };
                 prop(label, v)
             }
             EffectKind::Noise(nz) => {
@@ -469,14 +473,18 @@ pub fn properties_with(doc: &Document, id: NodeId, fmt: ColorFormat) -> Vec<Sect
             EffectKind::Glass(g) => prop(
                 "Glass",
                 format!(
-                    "{}° {}% refraction {}% depth {} dispersion {}% frost {} splay {}%",
+                    "{}° {}% refraction {}% depth {} dispersion {}% frost {} splay {}%{}",
                     num(g.light_angle),
                     pct(g.light_intensity),
                     pct(g.refraction),
                     num(g.depth),
                     pct(g.dispersion),
                     num(g.sanitized().frost),
-                    pct(g.splay)
+                    pct(g.splay),
+                    match g.sanitized().saturation {
+                        1.0 => String::new(),
+                        v => format!(" saturation {}%", pct(v)),
+                    }
                 ),
             ),
             EffectKind::Shader(s) => prop(

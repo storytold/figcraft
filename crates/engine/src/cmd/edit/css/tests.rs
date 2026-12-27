@@ -234,3 +234,23 @@ fn css_cascade_ignores_invalid_replacements_and_sizes_the_final_flex_box() {
     assert_eq!(n.effects.len(), 1);
     assert_eq!(r["warnings"].as_array().unwrap().len(), 3);
 }
+
+/// A background blur with a saturation, as this app writes it, comes back as both.
+#[test]
+fn a_backdrop_filter_keeps_its_saturation() {
+    let css = "position: absolute; width: 100px; height: 60px; backdrop-filter: blur(5px) saturate(1.8);";
+    let mut s = Session::new();
+    s.execute(CMD, &json!({"css": css, "x": 0, "y": 0})).unwrap();
+    let id = s.selection()[0];
+    let EffectKind::BackgroundBlur(b) = &s.doc().unwrap().node(id).unwrap().effects[0].kind else { panic!("no background blur") };
+    assert_eq!((b.radius, b.saturation), (10.0, 1.8));
+    assert_eq!(paint::blur("blur(5px)"), Some((5.0, 1.0)));
+    for not in ["blur(5px) saturate(x)", "saturate(1.8)", "blur(5px) saturate(1) hue-rotate(4deg)"] {
+        assert_eq!(paint::blur(not), None, "{not}");
+    } // A layer's own blur has none: what can't be kept doesn't take the place of what can.
+    let css = "position: absolute; width: 100px; height: 60px; filter: blur(2px); filter: blur(5px) saturate(1.8);";
+    s.execute(CMD, &json!({"css": css, "x": 0, "y": 0})).unwrap();
+    let id = s.selection()[0];
+    let EffectKind::LayerBlur(b) = &s.doc().unwrap().node(id).unwrap().effects[0].kind else { panic!("no layer blur") };
+    assert_eq!(b.radius, 4.0);
+}

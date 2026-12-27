@@ -9,7 +9,7 @@
 //! The PDF and SVG exports, which have no pixels to read, render what lies under the layer instead
 //! ([`effects_beneath`]) and draw the same [`effects`] from it.
 
-use figcraft_doc::{Document, EffectKind, Node, NodeId, NodeKind};
+use figcraft_doc::{Document, Effect, EffectKind, Node, NodeId, NodeKind};
 use figcraft_geom::{Affine, Rect};
 use tiny_skia::{Mask, Pixmap, PixmapPaint, Transform};
 
@@ -145,7 +145,12 @@ pub(crate) fn replace(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, clip: Opti
 
 /// Whether a node has a visible background blur or glass.
 pub fn has_effects(n: &Node) -> bool {
-    n.effects.iter().any(|e| (e.visible && matches!(e.kind, EffectKind::Glass(_))) || e.backdrop_radius() > 0.0)
+    n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::Glass(_)) || e.backdrop_radius() > 0.0 || saturates(e))
+}
+
+/// Whether `e` is a background blur that changes how colourful the backdrop is, blurred or not.
+fn saturates(e: &Effect) -> bool {
+    e.visible && matches!(&e.kind, EffectKind::BackgroundBlur(b) if b.sanitized().saturation != 1.0)
 }
 
 /// Pixels around a layer its backdrop effects read at `scale`.
@@ -164,9 +169,10 @@ pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
     let mut cov: Option<Pixmap> = None;
     for e in n.effects.iter().filter(|e| e.visible) {
         let layer = match &e.kind {
-            EffectKind::BackgroundBlur(blur) if blur.max_radius() > 0.0 => {
+            EffectKind::BackgroundBlur(blur) if blur.max_radius() > 0.0 || saturates(e) => {
                 let mut b = back.clone();
                 crate::blur::apply(&mut b, blur, (n.width, n.height), Affine::translate((f64::from(pad), f64::from(pad))) * xf, scale);
+                fx::saturate(&mut b, blur.sanitized().saturation as f32, fx::REC_709);
                 let mut l = Pixmap::new(w, h)?;
                 let copy = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
                 l.draw_pixmap(-pad_i, -pad_i, b.as_ref(), &copy, Transform::identity(), None);
