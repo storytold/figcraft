@@ -3078,7 +3078,9 @@ only: a host stops hosting it, a guest leaves it.
   declined before that, their invite ends as if they still waited, so make another
   (`collab.invite`). Either fails when the session doesn't answer within two seconds, and then nothing is done, now or
   later: whoever waits still does. So does `collab.invite`. An option given as `null`, a list or an object is refused in the commands that share (`collab.share`, `collab.host`,
-  `collab.publish`, `collab.invite`), and nothing is shared: leave an option out for its default. So are parameters that aren't an object. A name is whatever
+  `collab.publish`, `collab.invite`), and nothing is shared: leave an option out for its default. So are parameters that aren't an object, except
+  `params: null` in `run_command` and `batch`, which is the same as leaving `params` out: the
+  defaults, so `collab.share` goes online. A name is whatever
   was typed, without the characters that can't be seen: have the person read out the code their app shows and compare it with `code`. Theirs is
   `sessionCode` in their `collab.peers` while they join: always read it from `sessions[]`, in the
   entry whose `session` is the id `collab.join` returned. The top-level `sessionCode` is the open
