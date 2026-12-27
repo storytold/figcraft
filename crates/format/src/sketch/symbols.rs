@@ -319,9 +319,12 @@ fn resize_axis(pos: f64, size: f64, old: f64, new: f64, (start, fixed, end): (bo
     (if p.is_finite() { p } else { pos }, if s.is_finite() { s.max(0.0) } else { size })
 }
 
-/// An instance's overrides by name (`<path>_<property>` → value), without those its symbol `master` has turned off:
-/// they stay in the file and do nothing.
+/// An instance's overrides by name (`<path>_<property>` → value), without those its symbol `master` has turned off: they
+/// stay in the file and do nothing. One that allows none (`allowsOverrides`) has them all off, whatever it lists.
 fn overrides(l: &Value, master: &Value) -> BTreeMap<String, Value> {
+    if bool_field(master, "allowsOverrides") == Some(false) {
+        return BTreeMap::new();
+    }
     let off: std::collections::BTreeSet<&str> = master
         .get("overrideProperties")
         .and_then(Value::as_array)
