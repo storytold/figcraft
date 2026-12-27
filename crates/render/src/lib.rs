@@ -919,6 +919,8 @@ mod system_clip_tests;
 #[cfg(test)]
 mod system_edge_tests;
 #[cfg(test)]
+mod system_mask_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod unclipped_spread_tests;
