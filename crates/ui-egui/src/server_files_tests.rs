@@ -11,6 +11,50 @@ use crate::online_tests::{SERVER, click, harness, open, toast};
 const KEYED: &str = "wss://share.example/?key=ServerKey";
 
 #[test]
+fn editing_the_address_retires_the_previous_servers_removal_buttons() {
+    let (mut h, script) = harness(vec![]);
+    script.lock().unwrap().files = vec!["k1".into()];
+    h.app.session.prefs.publish_server = SERVER.into();
+    h.app.ui.live.share_key = Some((SERVER.into(), "ServerKey".into()));
+    let shapes = open(&mut h);
+    let shapes = click(&mut h, &shapes, "Files on a server…");
+    let shapes = click(&mut h, &shapes, "Show files");
+    assert!(has_text(&shapes, "File k1"));
+    click(&mut h, &shapes, SERVER);
+    h.frame(vec![egui::Event::Text("other".into())]);
+    let shapes = h.frames(2);
+    assert!(!has_text(&shapes, "Remove from server…"));
+    assert!(h.app.inspect()["online"]["serverFiles"]["files"].is_null());
+}
+
+#[test]
+fn removal_keeps_the_listed_dates_and_size_and_enter_cancels() {
+    use egui::{Event, Key};
+    use figcraft_engine::live::utc_date;
+
+    let (mut h, script) = harness(vec![]);
+    script.lock().unwrap().files = vec!["k1".into()];
+    h.app.session.prefs.publish_server = SERVER.into();
+    h.app.ui.live.share_key = Some((SERVER.into(), "ServerKey".into()));
+    let shapes = open(&mut h);
+    let shapes = click(&mut h, &shapes, "Files on a server…");
+    let shapes = click(&mut h, &shapes, "Show files");
+    click(&mut h, &shapes, "Remove from server…");
+    // The operator can close the listing while the confirmation remains open.
+    h.app.ui.online.server_files = None;
+    let shapes = h.frames(2);
+    assert!(has_text(&shapes, &format!("Created {}", utc_date(1))));
+    assert!(has_text(&shapes, &format!("Changed {}", utc_date(1_791_800_000))));
+    assert!(has_text(&shapes, "9 B"));
+    assert_eq!(crate::a11y::focused_name(&h.ctx), "Cancel");
+    let enter = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    h.frame(vec![enter(true), enter(false)]);
+    h.frames(2);
+    assert!(h.app.inspect()["online"]["confirmRemove"].is_null());
+    assert_eq!(script.lock().unwrap().files, ["k1"]);
+}
+
+#[test]
 fn a_server_key_lists_every_file_and_removes_one_after_asking() {
     let (mut h, script) = harness(vec![]);
     script.lock().unwrap().files = vec!["k1".into(), "k2".into()];

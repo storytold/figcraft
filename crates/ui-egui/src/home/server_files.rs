@@ -48,6 +48,7 @@ pub fn removed(app: &mut FigApp, file: &str) {
 #[derive(Default)]
 struct Acts {
     list: bool,
+    target_changed: bool,
     /// Remove from server… on this file: (id, name).
     remove: Option<(String, String)>,
 }
@@ -64,9 +65,16 @@ pub fn dialog(app: &mut FigApp, ctx: &egui::Context) {
     // Escape closes it, unless the removal it asked about is in front.
     open &= app.ui.online.remove.is_some() || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     let (server, key) = (w.server.trim().to_string(), w.key.trim().to_string());
+    if let Some((file, name)) = acts.remove {
+        let listing = w.files.as_deref().unwrap_or_default().iter().find(|f| f["file"] == file);
+        if let Some(f) = listing {
+            app.ui.online.remove = Some(super::online::Removal::new(with_key(&server, &key), file, name, removal_details(f)));
+        }
+    }
     if open {
         app.ui.online.server_files = Some(w);
-    } else {
+    }
+    if !open || acts.target_changed {
         app.cancel_background(LIST);
     }
     if acts.list && !server.is_empty() && !key.is_empty() {
@@ -77,9 +85,23 @@ pub fn dialog(app: &mut FigApp, ctx: &egui::Context) {
         });
         app.run_background(ctx, LIST, json!({"server": server, "key": key}), done);
     }
-    if let Some((file, name)) = acts.remove {
-        app.ui.online.remove = Some((with_key(&server, &key), file, name));
+}
+
+/// Only the metadata the server supplied. In particular a missing date is not 1970.
+fn removal_details(f: &Value) -> Vec<String> {
+    use crate::i18n::trf;
+    use figcraft_engine::live::utc_date;
+    let mut details = Vec::new();
+    if let Some(created) = f["created"].as_u64() {
+        details.push(trf("Created {when}", &[("when", &utc_date(created))]));
     }
+    if let Some(updated) = f["updated"].as_u64() {
+        details.push(trf("Changed {date}", &[("date", &utc_date(updated))]));
+    }
+    if let Some(bytes) = f["bytes"].as_u64() {
+        details.push(crate::dialogs::plugins_ui::size(bytes));
+    }
+    details
 }
 
 fn body(ui: &mut Ui, t: &Tokens, w: &mut ServerFiles, asking: bool) -> Acts {
@@ -97,13 +119,19 @@ fn body(ui: &mut Ui, t: &Tokens, w: &mut ServerFiles, asking: bool) -> Acts {
     let resp = widgets::text_input(ui, Id::unique("server_files_server"), &mut w.server, W, "wss://server/");
     // The address may carry the key: it isn't read out.
     a11y::text(&resp, tr("Server address"), "");
+    acts.target_changed = resp.changed();
     if std::mem::take(&mut w.focus) {
         resp.request_focus();
     }
     widgets::label(ui, tr("Server key"), t.text_secondary);
     if let Some(key) = widgets::secret_field_named(ui, Id::unique("server_files_key"), &w.key, W, tr("Server key")) {
+        acts.target_changed |= key != w.key;
         w.key = key;
         acts.list = ui.input(|i| i.key_pressed(egui::Key::Enter));
+    }
+    // A removal can only refer to the listing for the address and key still displayed.
+    if acts.target_changed {
+        w.files = None;
     }
     let ready = !w.server.trim().is_empty() && !w.key.trim().is_empty() && !asking;
     acts.list = (acts.list || widgets::button(ui, tr("Show files"), true, ready).clicked()) && ready;
