@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use figcraft_color::{Paint, PaintKind};
 use figcraft_doc::{BoolOp, Document, EffectKind, Node, NodeKind, SPREAD_MITER_LIMIT, Shadow};
-use figcraft_geom::{Affine, BezPath};
+use figcraft_geom::{Affine, BezPath, Rect, Shape};
 use tiny_skia::{FillRule, Pixmap, PixmapPaint, Transform};
 
 use crate::draw::{fill_to_stroke_middle, hash_path, node_outline, stroke_area, stroke_rule, ts_path, ts_transform};
@@ -224,6 +224,8 @@ pub struct Caster<'a> {
     pub solid: Option<Vec<Outline>>,
     /// The node's opacity, which the layer is drawn over its shadows at.
     pub opacity: f32,
+    /// See [`translucent_cover`].
+    pub translucent: Option<BezPath>,
 }
 
 fn drop_shadows(n: &Node) -> impl Iterator<Item = &Shadow> {
@@ -250,8 +252,39 @@ impl<'a> Caster<'a> {
         let cover = hiding_cover(doc, n, false).and_then(draw);
         let solid_cover = hiding_cover(doc, n, true).and_then(draw);
         let solid = solid_outline(doc, n);
-        Caster { layer, xf, scale, silhouette, cover, solid_cover, solid, opacity: n.opacity.clamp(0.0, 1.0) }
+        let translucent = translucent_cover(doc, n);
+        Caster { layer, xf, scale, silhouette, cover, solid_cover, solid, opacity: n.opacity.clamp(0.0, 1.0), translucent }
     }
+}
+
+/// What covers the shadows node `n` casts from its outline and hides (see [`hiding_cover`]), as one
+/// even-odd path, when its fills are all translucent: [`cut`] then shows them.
+pub fn translucent_cover(doc: &Document, n: &Node) -> Option<BezPath> {
+    solid_outline(doc, n)?;
+    let cover = hiding_cover(doc, n, true)?;
+    let translucent = n.fills.iter().any(|f| f.visible) && !n.fills.iter().any(|f| fills_opaque(doc, n, f));
+    translucent.then(|| union(&cover)).flatten().map(|(p, _)| p)
+}
+
+/// What shows of the shadow `s` that `solid` casts through `xf`, moved by `offset`, round a layer whose
+/// translucent fills cover `cover`: one path, of the box the shadow can reach and the cover, filled
+/// even-odd. A pixel both cover in part keeps what only one of them covers.
+pub fn cut(cover: &BezPath, solid: &[Outline], s: &Shadow, xf: Affine, offset: (f64, f64)) -> Option<BezPath> {
+    let reach = |(path, rule): &Outline| {
+        let own = Shape::bounding_box(path);
+        // Grown, corners reach past the spread: as far as their mitres do.
+        let grown = (s.spread > 0.0).then(|| band(path, *rule, s.spread, false, 1.0)).flatten().and_then(|b| b.compute_tight_bounds());
+        match grown {
+            Some(b) => own.union(Rect::new(b.left().into(), b.top().into(), b.right().into(), b.bottom().into())),
+            None => own.inflate(s.spread.min(0.0), s.spread.min(0.0)),
+        }
+    };
+    // Measured: blurred, it ends its radius out, short of the blur's faint tail.
+    let blur = if s.radius.is_finite() { s.radius.max(0.0) } else { 0.0 };
+    let area = solid.iter().map(reach).reduce(|a, b| a.union(b))?.inflate(blur, blur);
+    let mut path = xf * cover.clone();
+    path.extend((Affine::translate(offset) * xf) * area.to_path(0.1));
+    Some(path)
 }
 
 /// A drop shadow in the layer's pixels: offset, spread, blurred, tinted and (unless it shows
@@ -274,7 +307,10 @@ pub fn drop_shadow(c: &Caster, s: &Shadow) -> Option<Pixmap> {
     };
     fx::blur(&mut sh, s.radius / 2.0 * c.scale);
     fx::tint(&mut sh, color4(s.color));
-    if !s.show_behind {
+    if let (false, Some(outline), Some(cover)) = (s.show_behind, solid, &c.translucent) {
+        let shown = cut(cover, outline, s, c.xf, (dx, dy))?;
+        fx::mask_by(&mut sh, &spread_alpha(&[(shown, FillRule::EvenOdd)], 0.0, Affine::IDENTITY, w, h)?, false);
+    } else if !s.show_behind {
         match if s.from_outline { &c.solid_cover } else { &c.cover } {
             Some(cover) => fx::hide_behind(&mut sh, cover, c.layer, c.opacity),
             None => fx::mask_by(&mut sh, c.layer, true),

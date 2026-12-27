@@ -75,10 +75,110 @@ fn a_shadow_from_the_pixels_beside_it_is_hidden_by_them() {
 fn it_spreads_and_moves_by_fractions_of_a_pixel() {
     for opacity in [0.5, 1.0] {
         let (d, n) = layer(NodeKind::Frame, opacity, vec![shadow((0.0, 0.0), 0.5)]);
-        assert_eq!(alphas(&d, n, [(50, 18), (50, 19)]).map(|a| a.div_ceil(4)), [0, 32], "spread, a fill at {opacity}");
+        // Half a pixel of a translucent fill's shadow is cut by as much again.
+        let half = if opacity < 1.0 { 16 } else { 32 };
+        assert_eq!(alphas(&d, n, [(50, 18), (50, 19)]).map(|a| a.div_ceil(4)), [0, half], "spread, a fill at {opacity}");
         let (d, n) = layer(NodeKind::Frame, opacity, vec![shadow((0.5, 50.5), 0.0)]);
-        assert_eq!(alphas(&d, n, [(50, 70), (50, 71), (30, 90), (70, 90)]).map(|a| a.div_ceil(4)), [32, 64, 32, 32], "moved, a fill at {opacity}");
+        assert_eq!(
+            alphas(&d, n, [(50, 70), (50, 71), (30, 90), (70, 90)]).map(|a| a.div_ceil(4)),
+            [half, 64, half, half],
+            "moved, a fill at {opacity}"
+        );
     }
+}
+
+/// A hairline ring round a translucent fill, a shadow half a pixel larger than its layer: along a
+/// side on a whole pixel it covers half of the next one and is half of itself there. Round an
+/// opaque fill it is cast in full.
+#[test]
+fn a_hairline_ring_is_fainter_round_a_translucent_fill() {
+    for (opacity, want) in [(0.01, 64), (0.5, 64), (1.0, 128)] {
+        let (d, n) = layer(NodeKind::Frame, opacity, vec![shadow((0.0, 0.0), 0.5)]);
+        let [out, near, far] = alphas(&d, n, [(50, 18), (50, 19), (29, 40)]);
+        assert!(out == 0 && near.abs_diff(want) <= 2 && near.abs_diff(far) <= 1, "a fill at {opacity}: {out}, {near}, {far}");
+        // Where the layer lies, only its fill shows.
+        let [inside] = alphas(&d, n, [(50, 20)]);
+        assert!(inside.abs_diff((opacity * 255.0).round() as u8) <= 1, "a fill at {opacity}: {inside}");
+    }
+}
+
+/// What cuts the ring outside is a box round it: along a circle, away from the box's sides, the
+/// pixels beside the layer show all of the shadow.
+#[test]
+fn a_hairline_ring_is_whole_along_a_curve() {
+    let ring = |show_behind| {
+        let (mut d, n) = layer(NodeKind::Rectangle, 0.01, vec![shadow((0.0, 0.0), 0.5)]);
+        let node = d.get_mut(n).unwrap();
+        node.corners.radii = [20.0; 4];
+        if let EffectKind::DropShadow(s) = &mut node.effects[0].kind {
+            s.show_behind = show_behind;
+        }
+        // Down and right of the circle: the pixels just past it.
+        alphas(&d, n, [(66, 52), (65, 53), (63, 55), (62, 56)])
+    };
+    let (cut, whole) = (ring(false), ring(true));
+    assert!(whole.iter().any(|a| (1..200).contains(a)), "{whole:?}");
+    assert!(cut.iter().zip(whole).all(|(c, w)| c.abs_diff(w) <= 2), "{cut:?}, {whole:?}");
+}
+
+/// The layer's side in the middle of a pixel: outside and inside share it, and a shadow that
+/// covers it whole shows on the half outside.
+#[test]
+fn a_shadow_past_a_side_between_pixels_shows_outside_it() {
+    let (mut d, n) = layer(NodeKind::Frame, 0.5, vec![shadow((0.0, 0.0), 3.0)]);
+    d.get_mut(n).unwrap().transform = figcraft_geom::Affine::translate((30.0, 20.5));
+    // The pixel holds half a shadow and half of the half-opaque fill, one over the other.
+    let [above, edge, inside] = alphas(&d, n, [(50, 19), (50, 20), (50, 21)]);
+    assert!(above == 255 && edge.abs_diff(160) <= 2 && inside == 128, "{above}, {edge}, {inside}");
+}
+
+/// A pixel whose upper left corner the layer covers and whose lower right one its shadow does: the
+/// two have nothing in common there, so neither takes from the other.
+#[test]
+fn a_shadow_and_its_layer_at_opposite_corners_of_a_pixel_both_show() {
+    let (mut d, n) = layer(NodeKind::Rectangle, 0.5, vec![shadow((40.0, 40.0), 0.0)]);
+    d.get_mut(n).unwrap().transform = figcraft_geom::Affine::translate((30.5, 20.5));
+    let [corner, layer_only] = alphas(&d, n, [(70, 60), (70, 20)]);
+    assert!(layer_only.abs_diff(32) <= 2 && corner >= layer_only + 24, "{corner}, {layer_only}");
+}
+
+/// The points a triangle's corners grow to reach past the spread: none of them is cut off.
+#[test]
+fn a_translucent_fills_spread_shadow_keeps_its_points() {
+    let draw = |show_behind| {
+        let (mut d, n) = layer(NodeKind::Polygon { count: 3 }, 0.5, vec![shadow((0.0, 0.0), 8.0)]);
+        let node = d.get_mut(n).unwrap();
+        node.transform = figcraft_geom::Affine::translate((50.0, 50.0));
+        if let EffectKind::DropShadow(s) = &mut node.effects[0].kind {
+            s.show_behind = show_behind;
+        }
+        let mut pix = Pixmap::new(140, 140).unwrap();
+        render_nodes_into(&d, &[n], &View { origin: (0.0, 0.0), scale: 1.0, width: 140, height: 140 }, &mut pix);
+        pix
+    };
+    let (cut, whole) = (draw(false), draw(true));
+    let alpha = |p: &Pixmap, i: usize| p.pixels()[i].alpha();
+    // Above the triangle's box, past the spread.
+    assert!((0..140 * 40).any(|i| alpha(&whole, i) > 0));
+    assert!((0..140 * 50).all(|i| alpha(&whole, i) == alpha(&cut, i)));
+}
+
+/// Measured on the system's graphics: round a translucent fill a blurred shadow ends its radius out,
+/// where round an opaque one its tail goes on.
+#[test]
+fn a_translucent_fills_blurred_shadow_ends_its_radius_out() {
+    let past = |opacity| {
+        let mut s = shadow((0.0, 0.0), 0.0);
+        if let EffectKind::DropShadow(s) = &mut s.kind {
+            s.radius = 12.0;
+        }
+        let (mut d, n) = layer(NodeKind::Rectangle, opacity, vec![s]);
+        d.get_mut(n).unwrap().transform = figcraft_geom::Affine::translate((50.0, 50.0));
+        alphas(&d, n, [(37, 70), (38, 70)])
+    };
+    let ([out, _], [tail, _]) = (past(0.5), past(1.0));
+    assert!(out == 0 && tail > 0, "{out}, {tail}");
+    assert!(past(0.5)[1] > 0, "up to there it shows");
 }
 
 /// The fill and an outside stroke shrink as one shape: a square 40 wide with a stroke of 4 casts one 48

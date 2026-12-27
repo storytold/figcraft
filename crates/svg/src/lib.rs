@@ -222,6 +222,13 @@ fn matrix(a: Affine) -> String {
     format!("matrix({} {} {} {} {} {})", k(c[0]), k(c[1]), k(c[2]), k(c[3]), num(c[4]), num(c[5]))
 }
 
+/// `b` grown to whole units: an image set between pixels is moved onto them, or smoothed. A side that
+/// only the noise of arithmetic keeps off one (a turned layer's) is on it.
+fn whole_units(b: Rect) -> Rect {
+    const HAIR: f64 = 1e-6;
+    Rect::new((b.x0 + HAIR).floor(), (b.y0 + HAIR).floor(), (b.x1 - HAIR).ceil(), (b.y1 - HAIR).ceil())
+}
+
 /// A view of page area `b` at `k` device pixels per unit (fewer when that makes it larger than
 /// [`MAX_RASTER_SIDE`] a side).
 fn raster_view(b: Rect, k: f64) -> Option<View> {
@@ -1294,8 +1301,9 @@ impl W<'_> {
     }
 
     /// A Gaussian blur filter over `region` (page units), cut out by `cover` (a filter input
-    /// named `cover`, see [`W::cover_input`]); `None` for no blur and no cover.
-    fn blur_filter(&mut self, radius: f64, region: Rect, cover: Option<&str>) -> Option<String> {
+    /// named `cover`, see [`W::cover_input`]) or, `inside`, down to it; `None` for no blur and no
+    /// cover.
+    fn blur_filter(&mut self, radius: f64, region: Rect, cover: Option<&str>, inside: bool) -> Option<String> {
         let blur = radius.is_finite() && radius > 0.0;
         if !blur && cover.is_none() {
             return None;
@@ -1316,7 +1324,12 @@ impl W<'_> {
         }
         if let Some(c) = cover {
             self.defs.raw(c);
-            self.defs.tag("feComposite").attr("in", if blur { "b" } else { "SourceGraphic" }).attr("in2", "cover").attr("operator", "out").empty();
+            self.defs
+                .tag("feComposite")
+                .attr("in", if blur { "b" } else { "SourceGraphic" })
+                .attr("in2", "cover")
+                .attr("operator", if inside { "in" } else { "out" })
+                .empty();
         }
         self.defs.close();
         Some(fid)
@@ -1340,9 +1353,8 @@ impl W<'_> {
             .iter()
             .map(|(p, _)| figcraft_geom::transform_rect_bbox(xf, figcraft_geom::Shape::bounding_box(p)))
             .reduce(|a, b| a.union(b))?
-            .inflate(reach * a.hypot(c) + 1.0, reach * b_.hypot(d) + 1.0)
-            // In whole units: an image set between pixels is moved onto them, or smoothed.
-            .expand();
+            .inflate(reach * a.hypot(c) + 1.0, reach * b_.hypot(d) + 1.0);
+        let b = whole_units(b);
         if !(b.width() > 0.0 && b.height() > 0.0 && [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())) {
             return None;
         }
@@ -1363,13 +1375,15 @@ impl W<'_> {
         let view = raster_view(figcraft_render::raster_bounds(&doc, n.id)?, RASTER_SCALE)?;
         let pix = figcraft_render::render_alone(&doc, n.id, &view, Alone::WithEffects, self.mask.is_some())?;
         let area = Rect::new(0.0, 0.0, f64::from(view.width), f64::from(view.height));
-        let b = figcraft_geom::transform_rect_bbox(self.page * Affine::translate(view.origin) * Affine::scale(1.0 / view.scale), area).expand();
+        let b = figcraft_geom::transform_rect_bbox(self.page * Affine::translate(view.origin) * Affine::scale(1.0 / view.scale), area);
+        let b = whole_units(b);
         Some(image_input(&self.image(&pix, &view, None, None)?, b, "cover"))
     }
 
     /// Drop shadows cast from an outline ([`Casters`]), as geometry under the layer: the outline
     /// offset by the spread (exactly, like the renderer), moved, blurred and faded.
     fn drop_shadows(&mut self, n: &Node, cast: &Casters, xf: Affine, clip: Option<&str>) {
+        let translucent = figcraft_render::shadow::translucent_cover(self.doc, n);
         // As the renderer has it: under a layer with a blend mode of its own (Normal included)
         // they blend among themselves, then lie under it as one.
         let blends = |s: &Shadow| cast.of(s).is_some() && blend_css(s.blend).is_some() && s.color.a > 0.0;
@@ -1394,14 +1408,16 @@ impl W<'_> {
             let [a, b_, c, d, _, _] = xf.as_coeffs();
             let blur = s.radius.abs() * 1.5 + 2.0;
             let region = b.inflate(spread * a.hypot(c) + blur, spread * b_.hypot(d) + blur);
-            let cover = if s.show_behind {
-                None
-            } else if cast.blurred && s.from_outline {
-                self.pixels_input(n)
-            } else {
-                self.cover_input(n, xf, s.from_outline)
+            // Round translucent fills, what shows of it is one path, not all but the cover.
+            let shown = translucent.as_ref().filter(|_| s.from_outline && !s.show_behind && !cast.blurred);
+            let shown = shown.and_then(|c| figcraft_render::shadow::cut(c, sil, s, xf, s.offset));
+            let (cover, inside) = match shown {
+                Some(p) => (self.outline_input(&[(p, figcraft_render::FillRule::EvenOdd)], 0.0, Affine::IDENTITY, "cover"), true),
+                None if s.show_behind => (None, false),
+                None if cast.blurred && s.from_outline => (self.pixels_input(n), false),
+                None => (self.cover_input(n, xf, s.from_outline), false),
             };
-            let filter = self.blur_filter(s.radius, region, cover.as_deref());
+            let filter = self.blur_filter(s.radius, region, cover.as_deref(), inside);
             let op = f64::from(s.color.a) * if grouped { 1.0 } else { opacity };
             let style = blend_css(s.blend).map(|b| format!("mix-blend-mode:{b}"));
             let body = self.spread_paths(sil, s.spread, at, &hex(s.color));
@@ -1453,7 +1469,7 @@ impl W<'_> {
         rect(&mut self.defs, "white");
         self.defs.raw(&hole);
         self.defs.close();
-        let filter = self.blur_filter(s.radius, r, None);
+        let filter = self.blur_filter(s.radius, r, None, false);
         self.body.tag("g").attr("clip-path", clip_url(&cid)).open();
         self.body.tag("g").attr("opacity", num(f64::from(s.color.a))).attr_opt("filter", filter.as_deref().map(clip_url)).open();
         self.body.tag("g").attr("mask", clip_url(&mid)).open();
