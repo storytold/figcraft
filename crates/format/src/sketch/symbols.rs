@@ -81,7 +81,7 @@ impl Symbols {
 
 /// What copying and mapping `v` costs, in work units: one per JSON value, one per 8 bytes of text.
 pub(crate) fn weight(v: &Value, depth: usize) -> u64 {
-    if depth > 256 {
+    if depth > super::tree::MAX_JSON_DEPTH {
         return 1;
     }
     match v {

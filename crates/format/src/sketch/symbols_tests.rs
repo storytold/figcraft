@@ -481,3 +481,14 @@ fn instances_that_mask_inside_one_another_stop_at_the_budget() {
     let (_, warnings) = super::import_within_nodes(&z, "f", 10_000).unwrap();
     assert!(warnings.iter().any(|w| w.contains("only mask")), "{warnings:?}");
 }
+
+/// Layers nested as deep as the import takes them are all counted against its budgets.
+#[test]
+fn deep_layers_are_all_counted() {
+    let mut deep = json!({"type": "RECTANGLE"});
+    for _ in 0..299 {
+        deep = json!({"type": "FRAME", "children": [deep]});
+    }
+    assert_eq!(super::tree::layers_in(&deep, 0), 300);
+    assert!(super::symbols::weight(&deep, 0) > 600);
+}

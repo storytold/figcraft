@@ -18,6 +18,9 @@ const MAX_WORK: u64 = 60_000_000;
 const MAX_WORK: u64 = 15_000_000;
 /// Deepest layer nesting followed (deeper layers are skipped with a warning).
 const MAX_DEPTH: usize = 200;
+/// Levels of JSON counted in an imported layer: each layer in it takes two, and wrappers (masks, borders,
+/// fades) can go round each.
+pub(crate) const MAX_JSON_DEPTH: usize = 8 * MAX_DEPTH;
 /// Largest size and farthest position kept (the REST importer's own bounds).
 const MAX_SIZE: f64 = 1e6;
 const MAX_COORD: f64 = 1e7;
@@ -615,9 +618,9 @@ fn afford_copies(cx: &mut Cx, node: &mut JsonMap<String, Value>, own: bool, hold
 }
 
 /// How many layers the REST nodes in `v` hold, theirs too.
-fn layers_in(v: &Value, depth: usize) -> usize {
+pub(super) fn layers_in(v: &Value, depth: usize) -> usize {
     match v {
-        _ if depth > 256 => 0,
+        _ if depth > MAX_JSON_DEPTH => 0,
         Value::Array(a) => a.iter().map(|k| layers_in(k, depth + 1)).sum(),
         Value::Object(m) => 1 + m.get("children").map_or(0, |k| layers_in(k, depth + 1)),
         _ => 0,
