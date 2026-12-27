@@ -190,9 +190,11 @@ fn each_letter_is_filled_by_itself_on_a_page_the_system_draws() {
         let pix = render_view(&d, p, &VIEW, &Options { lod: false, ..Options::default() }).unwrap();
         pix.pixels().iter().map(|c| 255 - u64::from(c.red())).sum::<u64>()
     };
-    if ink("H", true) == ink("", true) {
+    let (d, _, id) = scene(41.0, 20.0, |_, _| {});
+    if figcraft_text::layout_node(d.node(id).unwrap()).is_none_or(|(l, _)| l.to_path().elements().is_empty()) {
         return; // No font.
     }
+    assert!(ink("H", true) > ink("", true), "it is drawn");
     assert!(ink("HH", true) > ink("H", true), "the edges are drawn twice");
     assert_eq!(ink("HH", false), ink("H", false), "one outline");
 }

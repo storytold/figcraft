@@ -291,7 +291,7 @@ fn fill_letters(ctx: &Ctx, pix: &mut Pixmap, paints: &[Paint], letters: &[tiny_s
     let plain = |p: &Paint| {
         matches!(p.kind, PaintKind::Solid { .. } | PaintKind::Gradient(_)) && matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough)
     };
-    if paints.iter().any(|p| p.visible && !plain(p)) {
+    if paints.iter().any(|p| p.visible && p.opacity > 0.0 && !plain(p)) {
         return false;
     }
     let scale = xf.determinant().abs().sqrt();
