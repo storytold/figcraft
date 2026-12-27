@@ -2902,7 +2902,10 @@ only: a host stops hosting it, a guest leaves it.
   (20 symbols, carrying this machine's IPv4 address, the port and the session's secret; `bind:
   "local"` keeps it to this machine); it has an edit code, a view-only code and a comment code
   (`share` lists all three, each with its link), and `access` picks which one `code`, `link` and
-  `url` are, as online. **Calling it publishes the
+  `url` are, as online. `port` and `bind` say where this app hosts the document: without
+  `via: "local"` it would go online, so they are refused. An option given as `null`, a list or an
+  object is refused in the commands that share (`collab.share`, `collab.host`, `collab.publish`), and
+  nothing is shared: leave an option out for its default. So are parameters that aren't an object. **Calling it publishes the
   document to a server other people run: do it only when asked to share.** `collab.stop {}` stops
   the sharing. Local: the session ends for everyone (`{ended: true}`). Online: `{ended: false,
   shared: false}`: the others' links and codes are revoked and they are disconnected at once (with
