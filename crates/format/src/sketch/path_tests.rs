@@ -277,3 +277,15 @@ fn a_large_rectangle_a_little_short_is_drawn_short() {
     tall["points"] = json!([point(0.0, 0.0), point(1.0, 0.0), point(1.0, 1.0), point(0.0, 0.999_999_9)]);
     assert!(super::path::fills_box(&tall));
 }
+
+/// An entry among a short rectangle's points that is none is skipped, whatever corners its style has.
+#[test]
+fn a_broken_point_of_a_short_rectangle_is_skipped() {
+    let mut line = rect("Line", 0.0, 0.0, 40.0, 10.0);
+    line["points"] = json!([point(0.0, 0.0), false, point(1.0, 0.0), point(1.0, 0.5), point(0.0, 0.5)]);
+    line["style"]["corners"] = json!({"_class": "MSImmutableStyleCorners", "style": 0, "radii": [2]});
+    line["edited"] = json!(true);
+    let doc = open(vec![line]);
+    let NodeKind::Vector { network } = &node(&doc, "Line").kind else { panic!("{:?}", node(&doc, "Line").kind) };
+    assert_eq!(network.vertices.len(), 4);
+}

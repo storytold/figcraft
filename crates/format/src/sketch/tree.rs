@@ -350,7 +350,11 @@ fn style_radii(l: &Value) -> Option<Value> {
     let radii: Vec<f64> = l.get("style")?.get("corners")?.get("radii")?.as_array()?.iter().filter_map(Value::as_f64).collect();
     let mut l = l.clone();
     for (i, p) in l.get_mut("points")?.as_array_mut()?.iter_mut().enumerate() {
-        p["cornerRadius"] = json!(radii.get(i).or(radii.first())?);
+        let radius = json!(radii.get(i).or(radii.first())?);
+        // What isn't a point stays for the path to skip.
+        if let Some(p) = p.as_object_mut() {
+            p.insert("cornerRadius".into(), radius);
+        }
     }
     Some(l)
 }
