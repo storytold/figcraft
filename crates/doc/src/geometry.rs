@@ -98,7 +98,8 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
             let separate = net.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some());
             let styled_edges = net.has_segment_strokes();
             let aligned = styled_edges && !outline && n.stroke.align != StrokeAlign::Center && !net.regions.is_empty();
-            let inside = !outline && (aligned || !separate) && net.fill_contains(lp);
+            let fill = (!outline && (aligned || !separate)).then(|| net.fill_path());
+            let inside = fill.as_ref().is_some_and(|p| net.fill_path_contains(p, lp));
             if !outline && separate {
                 for (i, region) in net.regions.iter().enumerate().rev() {
                     let paints = region.fills.as_deref().unwrap_or(&n.fills);
@@ -115,13 +116,16 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
             if styled_edges {
                 use figcraft_geom::kurbo::ParamCurveNearest;
                 let painted = n.strokes.iter().any(|p| p.visible);
-                let uses = aligned.then(|| net.loop_uses());
+                let boundaries = fill
+                    .as_ref()
+                    .filter(|_| aligned)
+                    .map(|p| net.stroke_boundaries(p, &n.stroke, painted, crate::VectorNetwork::MAX_STROKE_CLIP_ELEMENTS));
                 return net.segments.iter().enumerate().any(|(i, segment)| {
                     let style = segment.stroke.unwrap_or_default();
                     let visible = style.color.map_or(painted, |c| c.a > 0.0);
                     let weight = style.weight.unwrap_or(n.stroke.weight);
                     // Only the fill boundary is stroked at twice the width and clipped to one side.
-                    let boundary = uses.as_ref().and_then(|u| u.get(i)).is_some_and(|count| count % 2 == 1);
+                    let boundary = boundaries.as_ref().and_then(|edges| edges.get(i)).copied().unwrap_or(false);
                     let clipped = boundary && inside != (n.stroke.align == StrokeAlign::Inside);
                     let reach = if outline || !visible || weight <= 0.0 || clipped {
                         tolerance

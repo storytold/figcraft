@@ -12,18 +12,19 @@ struct Group {
     width: f64,
     part: VectorNetwork,
     turns: BezPath,
+    spans: Vec<[f64; 2]>,
 }
 
 /// Missing corners where a run continues in a different paint. The layer owns
 /// the join when one edge inherits its paint. Otherwise use the narrower pen,
 /// breaking ties by colour so reordering segments cannot change a corner.
-fn join_groups(net: &VectorNetwork, props: &StrokeProps, groups: &mut [Group], v: usize, ends: [(usize, usize); 2]) {
+fn join_groups(net: &VectorNetwork, props: &StrokeProps, groups: &mut [Group], v: usize, ends: [(usize, usize); 2], scale: f64) {
     let [(s1, g1), (s2, g2)] = ends;
     if g1 == g2 {
         return;
     }
     let (Some(a), Some(b), Some(vertex)) = (groups.get(g1), groups.get(g2), net.vertices.get(v)) else { return };
-    let width = a.width.min(b.width);
+    let width = (a.width.min(b.width) * scale).min(crate::MAX_STROKE_WIDTH);
     if width <= 0.0 {
         return;
     }
@@ -41,62 +42,93 @@ fn join_groups(net: &VectorNetwork, props: &StrokeProps, groups: &mut [Group], v
     }
 }
 
+#[derive(Default)]
+struct Junction {
+    degree: usize,
+    first: Option<(usize, usize)>,
+    mixed: bool,
+}
+
 /// Stroke areas grouped by the edge settings they use. `original` is the network with
 /// rounded corners already drawn in, so splitting it here cannot change a corner.
 pub fn segment_outlines(original: &VectorNetwork, props: &StrokeProps, layer_painted: bool) -> Vec<(Option<SegmentStroke>, BezPath)> {
+    outlines(original, props, layer_painted, VectorNetwork::MAX_STROKE_CLIP_ELEMENTS)
+}
+
+fn outlines(original: &VectorNetwork, props: &StrokeProps, layer_painted: bool, clip_budget: usize) -> Vec<(Option<SegmentStroke>, BezPath)> {
     let aligned = !original.regions.is_empty() && props.align != StrokeAlign::Center;
-    let uses = aligned.then(|| original.loop_uses());
-    let dashed = if props.dashes.is_empty() {
+    let fill = aligned.then(|| original.fill_path());
+    let boundaries = fill.as_ref().map(|p| original.stroke_boundaries(p, props, layer_painted, clip_budget));
+    // As in stroke_outline_of, wobble the whole path, then fit dashes along it.
+    // A brush ignores dashes. Colour changes don't restart the wobble or dash phase.
+    let wobbled = crate::dynamic::wobble_edges(original, props);
+    let path = wobbled.as_ref().map_or(original, |(net, _)| net);
+    let dashed = if props.dashes.is_empty() || props.brush.is_some() {
         None
     } else {
-        crate::stroke_dashes(&original.stroke_path(), props).and_then(|pattern| crate::points::dashed_edges(original, props, &pattern))
+        crate::stroke_dashes(&path.stroke_path(), props).and_then(|pattern| crate::points::dashed_edges(path, props, &pattern))
     };
-    let net = dashed.as_ref().map_or(original, |(net, _)| net);
+    let net = dashed.as_ref().map_or(path, |(net, _)| net);
+    let profile = props.profile().filter(|_| props.brush.is_none()).map(|p| p.sanitized());
+    let solid = profile.as_ref().filter(|_| dashed.is_none()).and_then(|_| crate::points::profile_spans(net));
+    let span = |i: usize| dashed.as_ref().and_then(|(_, origins)| origins.get(i)).map(|o| o.span).or_else(|| solid.as_ref()?.get(i).copied());
     let mut groups = Vec::<Group>::new();
     let mut indices = HashMap::new();
-    let mut vertices = HashMap::new();
-    let mut degrees = vec![0usize; net.vertices.len()];
-    for s in &net.segments {
-        for v in [s.a, s.b] {
-            if let Some(d) = degrees.get_mut(v) {
-                *d += 1;
-            }
-        }
-    }
-    let mut previous = vec![None; net.vertices.len()];
+    let mut assigned = Vec::with_capacity(net.segments.len());
+    let mut ends: Vec<Junction> = net.vertices.iter().map(|_| Junction::default()).collect();
     for (i, s) in net.segments.iter().enumerate() {
-        // Only a boundary has an inside and an outside. A line through the fill
-        // or an edge shared between two regions stays centred.
-        let source = dashed.as_ref().and_then(|(_, origins)| origins.get(i)).copied().unwrap_or(i);
-        let boundary = uses.as_ref().and_then(|u| u.get(source)).is_some_and(|count| count % 2 == 1);
+        // Trace each dash and wobble step back to the original fill boundary.
+        let edge = dashed.as_ref().and_then(|(_, origins)| origins.get(i)).map_or(i, |o| o.edge);
+        let source = wobbled.as_ref().and_then(|(_, sources)| sources.get(edge)).copied().unwrap_or(edge);
+        let boundary = boundaries.as_ref().and_then(|u| u.get(source)).copied().unwrap_or(false);
         let style = s.stroke.unwrap_or_default();
-        let ink = style.color.map(|c| [c.r, c.g, c.b, c.a].map(f32::to_bits));
-        let key = (ink, style.weight.map(f64::to_bits), boundary);
-        let index = *indices.entry(key).or_insert_with(|| {
+        let index = *indices.entry((style.to_bits(), boundary)).or_insert_with(|| {
             let w = style.weight.unwrap_or(props.weight);
             let visible = style.color.map_or(layer_painted, |c| c.a > 0.0);
             let width = if visible && w.is_finite() && w > 0.0 { (if boundary { 2.0 * w } else { w }).min(crate::MAX_STROKE_WIDTH) } else { 0.0 };
-            groups.push(Group { stroke: s.stroke, boundary, width, part: VectorNetwork::default(), turns: BezPath::new() });
+            groups.push(Group { stroke: s.stroke, boundary, width, part: VectorNetwork::default(), turns: BezPath::new(), spans: Vec::new() });
             groups.len() - 1
         });
+        assigned.push(index);
         for v in [s.a, s.b] {
-            if degrees.get(v) == Some(&2)
-                && let Some(end) = previous.get_mut(v)
-                && let Some(other) = end.replace((i, index))
-            {
-                join_groups(net, props, &mut groups, v, [other, (i, index)]);
+            if let Some(end) = ends.get_mut(v) {
+                end.degree += 1;
+                end.mixed |= end.first.get_or_insert((i, index)).1 != index;
             }
         }
-        let Some(Group { part, .. }) = groups.get_mut(index) else { continue };
+    }
+
+    let mut pen = props.clone();
+    pen.align = StrokeAlign::Center;
+    pen.dynamic = None;
+    if wobbled.is_some() {
+        pen.join = figcraft_doc::StrokeJoin::Round;
+    }
+    if props.brush.is_none() {
+        [pen.cap_start, pen.cap_end] = props.band_caps();
+    }
+    pen.dashes.clear();
+
+    let mut vertices = HashMap::new();
+    for (i, (s, index)) in net.segments.iter().zip(assigned).enumerate() {
+        for v in [s.a, s.b] {
+            if let Some(Junction { degree: 2, mixed: true, first: Some(other) }) = ends.get(v)
+                && other.0 != i
+            {
+                let scale = profile.as_ref().zip(span(i)).map_or(1.0, |(p, t)| p.scale_at(if v == s.a { t[0] } else { t[1] }));
+                join_groups(net, &pen, &mut groups, v, [*other, (i, index)], scale);
+            }
+        }
+        let Some(Group { part, spans, .. }) = groups.get_mut(index) else { continue };
         // Copy only points used by the group, once per group. Do not copy the whole
         // network for every colour in the file.
         let mut point = |v: usize| {
             let mut vertex = *net.vertices.get(v)?;
             Some(*vertices.entry((index, v)).or_insert_with(|| {
                 vertex.radius = 0.0;
-                // A colour change is not the end of the line. In particular it must
-                // not acquire the layer's arrowhead.
-                if degrees.get(v).copied().unwrap_or(0) > 1 {
+                // Do not add a cap at a colour change. At a junction where all
+                // arms share a paint, keep the same end caps as the unsplit stroke.
+                if ends.get(v).is_some_and(|end| end.mixed) {
                     vertex.cap = Some(StrokeCap::None);
                 }
                 part.vertices.push(vertex);
@@ -105,24 +137,21 @@ pub fn segment_outlines(original: &VectorNetwork, props: &StrokeProps, layer_pai
         };
         if let (Some(a), Some(b)) = (point(s.a), point(s.b)) {
             part.segments.push(Segment { a, b, stroke: None, ..*s });
+            if profile.is_some()
+                && let Some(range) = span(i)
+            {
+                spans.push(range);
+            }
         }
     }
-    let fill = aligned.then(|| original.fill_path());
     let even_odd = original.regions.iter().any(|r| r.winding == WindingRule::EvenOdd);
-    let mut pen = props.clone();
-    pen.align = StrokeAlign::Center;
-    // The full line has already been dashed (or exceeded the dash budget).
-    // A group must never start a fresh dash pattern at a colour change.
-    if !props.dashes.is_empty() {
-        [pen.cap_start, pen.cap_end] = props.band_caps();
-        pen.dashes.clear();
-    }
     groups
         .into_iter()
         .filter(|g| g.width > 0.0)
-        .map(|Group { stroke, boundary, width, part, turns }| {
+        .map(|Group { stroke, boundary, width, part, turns, spans }| {
             pen.weight = width;
-            let mut area = crate::stroke_outline_of(&part.stroke_path(), &pen, false, Some(&part));
+            let mut area = crate::points::profiled_edges(&part, &pen, &spans)
+                .unwrap_or_else(|| crate::stroke_outline_of(&part.stroke_path(), &pen, false, Some(&part)));
             area.extend(turns.elements().iter().copied());
             if boundary && let Some(fill) = &fill {
                 let op = if props.align == StrokeAlign::Inside { linesweeper::BinaryOp::Intersection } else { linesweeper::BinaryOp::Difference };
@@ -131,4 +160,21 @@ pub fn segment_outlines(original: &VectorNetwork, props: &StrokeProps, layer_pai
             (stroke, area)
         })
         .collect()
+}
+
+#[test]
+fn segment_stroke_limits_repeated_clips_over_the_whole_network() {
+    use figcraft_geom::{Point, Shape};
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)], true);
+    net.segments[0].stroke = Some(SegmentStroke { color: None, weight: Some(8.0) });
+    let props = StrokeProps { align: StrokeAlign::Inside, weight: 4.0, ..Default::default() };
+    // Enough to clip one group, too little for the two together. Both colours
+    // stay visible at their own centred weights, regardless of iteration order.
+    let parts = outlines(&net, &props, true, net.fill_path().elements().len());
+    let hit = |x, y| parts.iter().any(|(_, p)| p.winding(Point::new(x, y)) != 0);
+    assert!(hit(50.0, -3.0) && hit(50.0, 3.0) && !hit(50.0, 5.0));
+    assert!(hit(-1.0, 50.0) && hit(1.0, 50.0) && !hit(3.0, 50.0));
+    let ordinary = segment_outlines(&net, &props, true);
+    assert!(ordinary.iter().any(|(_, p)| p.winding(Point::new(50.0, 7.0)) != 0));
+    assert!(ordinary.iter().all(|(_, p)| p.winding(Point::new(50.0, -1.0)) == 0));
 }

@@ -508,6 +508,62 @@ fn flatten_keeps_open_paths() {
 }
 
 #[test]
+fn segment_stroke_outline_preserves_the_paint_of_each_edge() {
+    use figcraft_doc::color::{Color, Paint};
+    use figcraft_doc::{SegmentStroke, VectorNetwork};
+    for layer in [false, true] {
+        let mut s = Session::new();
+        let page = s.page().unwrap();
+        let doc = s.doc_mut().unwrap();
+        let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(30.0, 0.0), Point::new(60.0, 0.0)], false);
+        net.segments[0].stroke = Some(SegmentStroke { color: Some(Color::from_hex("00FF00").unwrap()), weight: Some(8.0) });
+        let id = doc.create(page, NodeKind::Vector { network: net.into() }, "Ink", 10.0, 10.0, 60.0, 1.0).unwrap();
+        let n = doc.get_mut(id).unwrap();
+        n.fills.clear();
+        n.strokes = if layer { vec![Paint::solid(Color::BLACK)] } else { Vec::new() };
+        n.stroke.weight = 4.0;
+        let result = ex(&mut s, "vector.outlineStroke", json!({"ids":[id]}));
+        let out = id_of(&result["ids"][0]).unwrap();
+        let n = node(&s, out);
+        assert!(!n.has_visible_stroke());
+        let img = figcraft_render::render_node(s.doc().unwrap(), out, 1.0).unwrap();
+        let mid = |x: usize| {
+            let at = (img.width() as usize * (img.height() as usize / 2) + x) * 4;
+            &img.data()[at..at + 4]
+        };
+        assert_eq!(mid(10), [0, 255, 0, 255]);
+        if layer {
+            assert_eq!(mid(45), [0, 0, 0, 255]);
+        } else {
+            assert_eq!(img.width(), 30);
+        }
+    }
+}
+
+#[test]
+fn segment_stroke_outline_leaves_no_second_stroke_on_the_original_fill() {
+    use figcraft_doc::color::{Color, Paint};
+    use figcraft_doc::{SegmentStroke, VectorNetwork};
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let doc = s.doc_mut().unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(0.0, 40.0)], true);
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(Color::BLACK), weight: Some(6.0) });
+    let id = doc.create(page, NodeKind::Vector { network: net.into() }, "Filled", 0.0, 0.0, 40.0, 40.0).unwrap();
+    let n = doc.get_mut(id).unwrap();
+    n.fills = vec![Paint::solid(Color::WHITE)];
+    n.strokes.clear();
+    assert!(n.has_visible_stroke());
+    let out = ex(&mut s, "vector.outlineStroke", json!({"ids":[id]}));
+    let group = id_of(&out["ids"][0]).unwrap();
+    assert_eq!(node(&s, group).children.len(), 2);
+    let fill = node(&s, id);
+    assert!(!fill.has_visible_stroke() && !fill.fills.is_empty());
+    s.undo().unwrap();
+    assert!(node(&s, id).has_visible_stroke());
+}
+
+#[test]
 fn flatten_and_outline_stroke() {
     // Flatten: one vector layer from the selection, in one step; Alt+Shift+F does it.
     let mut s = Session::new();

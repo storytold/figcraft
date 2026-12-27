@@ -436,8 +436,8 @@ impl VectorNetwork {
         Some(figcraft_geom::kurbo::CubicBez::new(a, c1, c2, b))
     }
 
-    /// How often each edge occurs in a region loop. Only odd counts are fill boundaries
-    /// for the purpose of aligning a stroke. Shared and loose edges stay centred.
+    /// How often each edge occurs in a region loop. For stroke alignment, see
+    /// [`Self::stroke_boundaries`], which also accounts for the fill rule.
     pub fn loop_uses(&self) -> Vec<usize> {
         let mut uses = vec![0usize; self.segments.len()];
         for &i in self.regions.iter().flat_map(|r| r.loops.iter().flatten()) {
@@ -458,8 +458,11 @@ impl VectorNetwork {
     /// Whether the rendered fill covers `p` (the renderer fills every region with one rule: even-odd
     /// when any region asks for it).
     pub fn fill_contains(&self, p: Point) -> bool {
+        self.fill_path_contains(&self.fill_path(), p)
+    }
+
+    pub(crate) fn fill_path_contains(&self, path: &BezPath, p: Point) -> bool {
         use figcraft_geom::Shape;
-        let path = self.fill_path();
         let w = path.winding(p);
         if self.regions.iter().any(|r| r.winding == WindingRule::EvenOdd) { w % 2 != 0 } else { w != 0 }
     }

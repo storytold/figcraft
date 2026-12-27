@@ -283,6 +283,27 @@ fn frame_clips_children() {
 }
 
 #[test]
+fn segment_stroke_export_includes_the_whole_overridden_weight() {
+    use figcraft_geom::Point;
+    let mut doc = figcraft_doc::Document::new("Wide edge");
+    let page = doc.first_page().unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0)], false);
+    net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { weight: Some(20.0), color: Some(Color::BLACK) });
+    let id = doc.create(page, NodeKind::Vector { network: net.into() }, "Line", 10.0, 30.0, 40.0, 1.0).unwrap();
+    let n = doc.get_mut(id).unwrap();
+    n.fills.clear();
+    n.strokes.clear();
+    n.stroke.weight = 1.0;
+    n.stroke.align = StrokeAlign::Center;
+    let bb = crate::export_bounds(&doc, id).unwrap();
+    assert!((bb.y0 - 20.0).abs() < 1e-6 && (bb.y1 - 40.0).abs() < 1e-6, "{bb:?}");
+    let pix = crate::render_node(&doc, id, 1.0).unwrap();
+    assert_eq!(pix.height(), 20);
+    assert_eq!(px(&pix, 20, 1), [0, 0, 0, 255]);
+    assert_eq!(px(&pix, 20, 18), [0, 0, 0, 255]);
+}
+
+#[test]
 fn segment_stroke_keeps_both_miters_across_a_colour_change() {
     use figcraft_geom::Point;
     let mut doc = figcraft_doc::Document::new("Joins");

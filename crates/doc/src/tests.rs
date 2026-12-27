@@ -634,6 +634,28 @@ fn segment_stroke_keeps_the_hole_between_inherited_even_odd_regions() {
 }
 
 #[test]
+fn segment_stroke_hits_both_sides_of_an_interior_nonzero_loop() {
+    let mut net = rounded_square([0.0; 4]);
+    net.vertices.extend([(25.0, 25.0), (75.0, 25.0), (75.0, 75.0), (25.0, 75.0)].map(|(x, y)| Vertex::new(x, y)));
+    net.segments.extend((4..8).map(|i| Segment::line(i, 4 + (i + 1) % 4)));
+    net.regions = vec![Region { loops: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]], winding: WindingRule::NonZero, ..Default::default() }];
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(color::Color::BLACK), weight: None });
+    let mut d = Document::new("Inner line");
+    let p = page(&d);
+    let id = d.create(p, NodeKind::Vector { network: net.into() }, "Loop", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let n = d.get_mut(id).unwrap();
+    n.fills.clear();
+    n.strokes = vec![color::Paint::solid(color::Color::BLACK)];
+    n.stroke.weight = 8.0;
+    for align in [StrokeAlign::Outside, StrokeAlign::Inside] {
+        d.get_mut(id).unwrap().stroke.align = align;
+        for (off, hit) in [(-3.0, Some(id)), (3.0, Some(id)), (6.0, None)] {
+            assert_eq!(d.hit_test(p, Point::new(50.0, 25.0 + off), 0.0, None), hit, "{align:?} {off}");
+        }
+    }
+}
+
+#[test]
 fn segment_stroke_hits_the_painted_side_of_the_boundary() {
     let mut net = rounded_square([0.0; 4]);
     net.segments[0].stroke = Some(SegmentStroke { color: Some(color::Color::BLACK), weight: Some(20.0) });

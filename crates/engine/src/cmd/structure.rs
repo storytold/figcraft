@@ -809,6 +809,50 @@ fn in_layer_paint_frame(network: &VectorNetwork, width: f64, height: f64) -> Vec
     net
 }
 
+/// Convert each colour to a region of the same outline. Inherited regions still
+/// use the layer's paints, in their original frame even when the box grows.
+fn stroke_network(doc: &Document, n: &Node) -> Option<(VectorNetwork, Rect)> {
+    if let Some(parts) = figcraft_render::draw::segment_areas(n) {
+        let mut net = VectorNetwork::default();
+        for (path, color) in parts {
+            let mut part = VectorNetwork::from_path(&path);
+            for r in &mut part.regions {
+                r.fills = color.map(|c| vec![Paint::solid(c)]);
+                r.paint_space = Some(RegionPaintSpace { width: n.width, height: n.height, transform: Affine::IDENTITY });
+            }
+            append_network(&mut net, part);
+        }
+        let bb = net.bounds()?;
+        net.translate(-bb.x0, -bb.y0);
+        return Some((net, bb));
+    }
+    let (area, rule) = match &n.kind {
+        // Stroked a style at a time in the layout's space and moved down after, as drawn.
+        NodeKind::Text(_) => figcraft_render::draw::text_stroke_areas(n).map(|(areas, dy)| {
+            let mut all = BezPath::new();
+            areas.iter().for_each(|a| all.extend(a.elements().iter().copied()));
+            all.apply_affine(Affine::translate((0.0, dy)));
+            (std::sync::Arc::new(all), figcraft_render::FillRule::Winding)
+        }),
+        _ => figcraft_render::stroke_fill(doc, n),
+    }?;
+    let mut path = (*area).clone();
+    // Inside/outside rings already use even-odd: interpreting their same-direction
+    // contours as non-zero would fill the hole.
+    if rule == figcraft_render::FillRule::Winding
+        && let Ok(u) = figcraft_pathops::simplify(&path)
+    {
+        path = u;
+    }
+    let bb = path.bounding_box();
+    path.apply_affine(Affine::translate((-bb.x0, -bb.y0)));
+    let mut net = VectorNetwork::from_path(&path);
+    for r in &mut net.regions {
+        r.winding = WindingRule::EvenOdd;
+    }
+    Some((net, bb))
+}
+
 fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets("vector.outlineStroke", s, p)?;
     let mut out = Vec::new();
@@ -834,32 +878,7 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let closed = figcraft_doc::geometry::is_closed(&n);
-        let Some((area, rule)) = (match &n.kind {
-            // Stroked a style at a time in the layout's space and moved down after, as drawn.
-            NodeKind::Text(_) => figcraft_render::draw::text_stroke_areas(&n).map(|(areas, dy)| {
-                let mut all = BezPath::new();
-                areas.iter().for_each(|a| all.extend(a.elements().iter().copied()));
-                all.apply_affine(Affine::translate((0.0, dy)));
-                (std::sync::Arc::new(all), figcraft_render::FillRule::Winding)
-            }),
-            _ => figcraft_render::stroke_fill(doc, &n),
-        }) else {
-            continue;
-        };
-        let mut path = (*area).clone();
-        // Simplify non-zero strokes into even-odd contours. Inside/outside rings already use
-        // even-odd: interpreting their same-direction contours as non-zero would fill the hole.
-        if rule == figcraft_render::FillRule::Winding
-            && let Ok(u) = figcraft_pathops::simplify(&path)
-        {
-            path = u;
-        }
-        let bb = path.bounding_box();
-        path.apply_affine(Affine::translate((-bb.x0, -bb.y0)));
-        let mut net = VectorNetwork::from_path(&path);
-        for r in &mut net.regions {
-            r.winding = WindingRule::EvenOdd;
-        }
+        let Some((net, bb)) = stroke_network(doc, &n) else { continue };
         let parent = n.parent.ok_or_else(|| bad("vector.outlineStroke", "page"))?;
         let idx = doc.index_in_parent(i);
         let vid = doc.alloc_id();
@@ -877,6 +896,13 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
             {
                 let f = doc.get_mut(fill_id)?;
                 f.strokes.clear();
+                if let NodeKind::Vector { network } = &mut f.kind
+                    && network.has_segment_strokes()
+                {
+                    for edge in &mut network.segments {
+                        edge.stroke = None;
+                    }
+                }
             }
             let r = wrap(s, &json!({"ids": [fill_id, vid], "name": n.name}), "vector.outlineStroke", Wrap::Group)?;
             if let Some(g) = id_of(&r["id"]) {

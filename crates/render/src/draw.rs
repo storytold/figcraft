@@ -539,11 +539,9 @@ fn cached_stroke_outline(n: &Node, path: &BezPath, closed: bool) -> Arc<BezPath>
     out
 }
 
-/// Painted areas for a vector whose edges do not all inherit the layer stroke.
-/// The canvas and vector writers use the same areas. No layer stroke is drawn
-/// under an override, so translucent or unpainted edges stay translucent or clear.
-pub fn segment_strokes(n: &Node) -> Option<impl Iterator<Item = (BezPath, std::borrow::Cow<'_, [Paint]>)>> {
-    use std::borrow::Cow;
+/// Visible edge outlines and the colour that fills each one. An inherited
+/// colour keeps the layer's complete paint stack, including its style link.
+pub fn segment_areas(n: &Node) -> Option<impl Iterator<Item = (BezPath, Option<figcraft_color::Color>)>> {
     let NodeKind::Vector { network } = &n.kind else { return None };
     if !network.has_segment_strokes() {
         return None;
@@ -551,12 +549,19 @@ pub fn segment_strokes(n: &Node) -> Option<impl Iterator<Item = (BezPath, std::b
     let net = figcraft_doc::geometry::drawn_network(network, n.corners.smoothing);
     let layer_painted = n.strokes.iter().any(|p| p.visible);
     let groups = figcraft_pathops::segment_outlines(&net, &n.stroke, layer_painted);
-    Some(groups.into_iter().filter_map(|(style, area)| {
-        let paints = match style.and_then(|s| s.color) {
+    Some(groups.into_iter().filter(|(_, area)| !area.elements().is_empty()).map(|(style, area)| (area, style.and_then(|s| s.color))))
+}
+
+/// The canvas and vector writers use the same areas. No layer stroke is drawn
+/// under an override, so translucent or unpainted edges stay translucent or clear.
+pub fn segment_strokes(n: &Node) -> Option<impl Iterator<Item = (BezPath, std::borrow::Cow<'_, [Paint]>)>> {
+    use std::borrow::Cow;
+    Some(segment_areas(n)?.map(|(area, color)| {
+        let paints = match color {
             Some(color) => Cow::Owned(vec![Paint::solid(color)]),
             None => Cow::Borrowed(n.strokes.as_slice()),
         };
-        (!area.elements().is_empty()).then_some((area, paints))
+        (area, paints)
     }))
 }
 
@@ -565,6 +570,13 @@ pub fn segment_strokes(n: &Node) -> Option<impl Iterator<Item = (BezPath, std::b
 pub fn stroke_fill(doc: &Document, n: &Node) -> Option<(Arc<BezPath>, FillRule)> {
     if !n.has_visible_stroke() {
         return None;
+    }
+    if let Some(parts) = segment_areas(n) {
+        let mut area = BezPath::new();
+        for (part, _) in parts {
+            area.extend(part.elements().iter().copied());
+        }
+        return (!area.elements().is_empty()).then(|| (Arc::new(area), FillRule::Winding));
     }
     let closed = figcraft_doc::geometry::is_closed(n) || matches!(n.kind, NodeKind::BooleanOp { .. });
     let geom = match &n.kind {
