@@ -59,7 +59,13 @@ impl Provider {
         if !self.api_key.is_empty() {
             headers.push(("Authorization", format!("Bearer {}", self.api_key)));
         }
-        let body = json!({"model": self.image_model.trim(), "prompt": prompt, "n": 1, "size": "1024x1024"});
+        let model = self.image_model.trim();
+        let mut body = json!({"model": model, "prompt": prompt, "n": 1, "size": "1024x1024"});
+        // These endpoints default to a URL. Newer image models always return inline
+        // bytes and may reject the response_format parameter.
+        if matches!(model, "dall-e-2" | "dall-e-3") {
+            body["response_format"] = json!("b64_json");
+        }
         let reply = Http::with_deadline(Duration::from_secs(120)).post(&endpoint, &headers, &body).map_err(|_| Error::Request)?;
         if !(200..300).contains(&reply.status) {
             return Err(Error::Status(reply.status));

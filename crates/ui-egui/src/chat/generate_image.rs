@@ -9,6 +9,7 @@ use crate::FigApp;
 use crate::i18n::{tr, trf};
 
 pub(super) struct Job {
+    window: u64,
     doc: u64,
     conversation: Option<String>,
     page: figcraft_doc::NodeId,
@@ -34,6 +35,7 @@ pub(super) fn start(app: &mut FigApp) {
     let (Ok(ds), Ok(page)) = (app.session.ds(), app.session.page()) else { return };
     let (doc, centre) = (ds.uid, (ds.view.cx, ds.view.cy));
     let prompt = app.chat.draft.trim().to_owned();
+    let window = app.windows.current;
     let (tx, result) = channel();
     let (text, wake) = (prompt.clone(), app.ui_context.clone());
     let spawned = std::thread::Builder::new().name("generate-image".into()).spawn(move || {
@@ -47,14 +49,18 @@ pub(super) fn start(app: &mut FigApp) {
         });
         let _ = tx.send(reply);
         if let Some(ctx) = wake {
-            ctx.request_repaint();
+            ctx.request_repaint_of(crate::windows::viewport(window));
+            // The main window also retires a job whose window was closed in the meantime.
+            if window != 0 {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
         }
     });
     if spawned.is_err() {
         app.toast(tr("Could not start image generation."));
         return;
     }
-    app.chat.image_job = Some(Job { doc, conversation: app.chat.conv(), page, centre, prompt, result });
+    app.chat.image_job = Some(Job { window, doc, conversation: app.chat.conv(), page, centre, prompt, result });
     app.toast(tr("Generating the image…"));
 }
 
@@ -72,6 +78,11 @@ fn failure(e: Error) -> String {
 
 pub(super) fn poll(app: &mut FigApp) {
     let Some(job) = &app.chat.image_job else { return };
+    // Every window polls the shared composer. Leave the reply queued for the window
+    // that requested it, even if another window draws first.
+    if app.windows.current != job.window && app.windows.exists(job.window) {
+        return;
+    }
     // Never fold placement into an unrelated gesture.
     if app.session.ds().is_ok_and(|d| d.interaction.is_some()) {
         return;
@@ -86,7 +97,11 @@ pub(super) fn poll(app: &mut FigApp) {
         Ok(image) => image,
         Err(e) => return app.toast(failure(e)),
     };
-    if !editable(app) || app.session.ds().ok().map(|d| d.uid) != Some(job.doc) || app.session.page().ok() != Some(job.page) {
+    if app.windows.current != job.window
+        || !editable(app)
+        || app.session.ds().ok().map(|d| d.uid) != Some(job.doc)
+        || app.session.page().ok() != Some(job.page)
+    {
         app.toast(tr("The original page is no longer active and editable. The image was not placed."));
         return;
     }
@@ -125,6 +140,10 @@ mod tests {
     }
 
     fn request(answer: serde_json::Value) -> FigApp {
+        request_model(answer, "illustration", None)
+    }
+
+    fn request_model(answer: serde_json::Value, model: &str, format: Option<&str>) -> FigApp {
         use std::io::Write;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -153,7 +172,7 @@ mod tests {
         });
         let mut provider = figcraft_agent::Provider::new("Local", figcraft_agent::ApiKind::OpenAiCompletions, &base);
         provider.model = "chat".into();
-        provider.image_model = "illustration".into();
+        provider.image_model = model.into();
         let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
         app.chat.ensure_loaded(None);
         app.chat.agents.providers.push(provider);
@@ -162,7 +181,8 @@ mod tests {
         assert!(app.chat.image_job.is_some());
         let (line, body) = server.join().unwrap();
         assert!(line.starts_with("POST /v1/images/generations "));
-        assert_eq!(body["model"], "illustration");
+        assert_eq!(body["model"], model);
+        assert_eq!(body.get("response_format"), format.map(|s| json!(s)).as_ref());
         assert_eq!(body["prompt"], "A mountain");
         assert!(body.get("messages").is_none());
         app
@@ -194,6 +214,26 @@ mod tests {
         assert_eq!(app.chat.draft, "A lake");
         app.session.undo().unwrap();
         assert_eq!(app.session.doc().unwrap().nodes().count(), before);
+    }
+
+    #[test]
+    fn a_second_window_cannot_consume_the_requested_inline_picture() {
+        let mut app = request_model(image(), "dall-e-3", Some("b64_json"));
+        // Ensure the result is ready before the other window draws.
+        let (tx, ready) = channel();
+        let job = app.chat.image_job.as_mut().unwrap();
+        tx.send(job.result.recv_timeout(std::time::Duration::from_secs(10)).unwrap()).unwrap();
+        job.result = ready;
+        let ctx = crate::framework::headless_context();
+        ctx.set_embed_viewports(false);
+        let before = app.session.doc().unwrap().nodes().count();
+        let main = app.session.active;
+        let other = crate::windows::open(&mut app, &ctx, None, None, None).unwrap();
+        app.session.execute("doc.switch", &json!({"index": main})).unwrap();
+        crate::windows::as_window(&mut app, other, poll).unwrap();
+        assert!(app.chat.image_job.is_some());
+        finish(&mut app);
+        assert_eq!(app.session.doc().unwrap().nodes().count(), before + 1);
     }
 
     #[test]
