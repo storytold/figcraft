@@ -101,8 +101,9 @@ pub(crate) fn node(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
         }
     }
     if !table.is_empty() {
-        let next = string.encode_utf16().skip(1).chain([0]);
-        let dropped = string.encode_utf16().zip(next).map(|(unit, next)| (unit, next) == (0x0D, 0x0A));
+        // A break is in the style of what starts it.
+        let before = [0].into_iter().chain(string.encode_utf16());
+        let dropped = before.zip(string.encode_utf16()).map(|pair| pair == (0x0D, 0x0A));
         let ids: Vec<u64> = ids.into_iter().zip(dropped).filter_map(|(id, dropped)| (!dropped).then_some(id)).collect();
         node.insert("characterStyleOverrides".into(), json!(ids));
         node.insert("styleOverrideTable".into(), Value::Object(table));

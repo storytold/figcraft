@@ -45,12 +45,13 @@ fn two_runs() {
 /// after it stay on their letters.
 #[test]
 fn carriage_returns_break_lines() {
-    let runs = [(0, 3, "Helvetica", 12.0, BLACK), (3, 2, "Helvetica", 16.0, BLACK), (5, 3, "Helvetica", 20.0, BLACK)];
+    let runs = [(0, 3, "Helvetica", 12.0, BLACK), (3, 3, "Helvetica", 16.0, BLACK), (6, 2, "Helvetica", 20.0, BLACK)];
     let (doc, _) = open(vec![text("T", 0.0, 0.0, 200.0, 80.0, "a\nb\rc\r\nd", &runs)]);
     let td = data(&doc, "T");
     assert_eq!(td.characters, "a\nb\nc\nd");
     let size = |i: usize| td.runs.iter().find(|r| r.start <= i && i < r.end).map_or(td.style.font_size, |r| r.style.font_size);
-    assert_eq!([0, 2, 4, 6].map(size), [12.0, 12.0, 16.0, 20.0]);
+    // The one break is in the carriage return's style.
+    assert_eq!([0, 2, 3, 4, 5, 6].map(size), [12.0, 12.0, 16.0, 16.0, 16.0, 20.0]);
 }
 
 #[test]
