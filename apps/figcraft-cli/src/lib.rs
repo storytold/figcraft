@@ -94,6 +94,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
         figcraft_text::opt_out_of_system_fonts();
     }
     match cli.command {
+        Command::Info(a) if a.fidelity => confined(&a.roots, || diff::fidelity(&a.file, a.json, io)),
         Command::Info(a) => confined(&a.roots, || files::info(&a.file, a.json, io)),
         Command::Diff(a) => confined(&a.roots, || diff::diff(&a.a, &a.b, a.json, io)),
         Command::Export(a) => {

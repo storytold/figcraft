@@ -49,6 +49,45 @@ const SUBCOMMANDS: [&[&str]; 10] = [
 ];
 
 #[test]
+fn fidelity_previews_the_same_loss_as_an_actual_conversion_without_writing() {
+    let dir = workdir("fig-preview");
+    let script = dir.join("steps.json");
+    let input = dir.join("screen.figcraft");
+    let output = dir.join("actual.fig");
+    std::fs::write(
+        &script,
+        r#"[
+      {"command":"frame.create","params":{"x":0,"y":0,"width":20,"height":40}},
+      {"command":"comment.add","params":{"x":5,"y":5,"text":"Review"}}
+    ]"#,
+    )
+    .unwrap();
+    let path = input.to_str().unwrap();
+    let made = invoke(["run", script.to_str().unwrap(), "--out", path]);
+    assert_eq!(made.code, 0, "{}", made.err);
+    let source = std::fs::read(&input).unwrap();
+    let preview = invoke(["info", "--fidelity", path, "--json", "--automation-read-root", dir.to_str().unwrap()]);
+    assert_eq!(preview.code, 1, "{}", preview.err);
+    let report: serde_json::Value = serde_json::from_str(&preview.out).unwrap();
+    assert!(report["exportWarnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("comments")));
+    assert_eq!(report["changed"]["comments"], serde_json::json!({"a":1,"b":0}));
+    let human = invoke(["info", path, "--fidelity"]);
+    assert_eq!(human.code, 1);
+    assert!(human.out.contains("comments") && human.err.contains("comments"));
+    assert_eq!(std::fs::read(&input).unwrap(), source);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    let fig = output.to_str().unwrap();
+    assert_eq!(invoke(["convert", path, fig]).code, 0);
+    let diff = invoke(["diff", path, fig, "--json"]);
+    let actual: serde_json::Value = serde_json::from_str(&diff.out).unwrap();
+    assert_eq!(report["changed"], actual["changed"]);
+    assert_eq!(report["reopened"], actual["b"]["counts"]);
+    let clean = invoke(["info", fig, "--fidelity"]);
+    assert_eq!(clean.code, 0, "{} {}", clean.out, clean.err);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn every_subcommand_takes_help_and_the_version() {
     let top = invoke(["--version"]);
     assert_eq!((top.code, top.err.as_str()), (0, ""));

@@ -92,6 +92,10 @@ pub struct InfoArgs {
     /// Print JSON
     #[arg(long)]
     pub json: bool,
+    /// Instead of file details, preview a .fig round trip in memory. Exit 1 for any notes,
+    /// export warnings or count changes. Matching counts do not guarantee identical content.
+    #[arg(long)]
+    pub fidelity: bool,
     #[command(flatten)]
     pub roots: RootArgs,
 }
