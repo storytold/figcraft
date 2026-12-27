@@ -222,6 +222,13 @@ fn matrix(a: Affine) -> String {
     format!("matrix({} {} {} {} {} {})", k(c[0]), k(c[1]), k(c[2]), k(c[3]), num(c[4]), num(c[5]))
 }
 
+/// `b` grown to whole units: an image set between pixels is moved onto them, or smoothed. A side that
+/// only the noise of arithmetic keeps off one (a turned layer's) is on it.
+fn whole_units(b: Rect) -> Rect {
+    const HAIR: f64 = 1e-6;
+    Rect::new((b.x0 + HAIR).floor(), (b.y0 + HAIR).floor(), (b.x1 - HAIR).ceil(), (b.y1 - HAIR).ceil())
+}
+
 /// A view of page area `b` at `k` device pixels per unit (fewer when that makes it larger than
 /// [`MAX_RASTER_SIDE`] a side).
 fn raster_view(b: Rect, k: f64) -> Option<View> {
@@ -1346,9 +1353,8 @@ impl W<'_> {
             .iter()
             .map(|(p, _)| figcraft_geom::transform_rect_bbox(xf, figcraft_geom::Shape::bounding_box(p)))
             .reduce(|a, b| a.union(b))?
-            .inflate(reach * a.hypot(c) + 1.0, reach * b_.hypot(d) + 1.0)
-            // In whole units: an image set between pixels is moved onto them, or smoothed.
-            .expand();
+            .inflate(reach * a.hypot(c) + 1.0, reach * b_.hypot(d) + 1.0);
+        let b = whole_units(b);
         if !(b.width() > 0.0 && b.height() > 0.0 && [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())) {
             return None;
         }
@@ -1369,7 +1375,8 @@ impl W<'_> {
         let view = raster_view(figcraft_render::raster_bounds(&doc, n.id)?, RASTER_SCALE)?;
         let pix = figcraft_render::render_alone(&doc, n.id, &view, Alone::WithEffects, self.mask.is_some())?;
         let area = Rect::new(0.0, 0.0, f64::from(view.width), f64::from(view.height));
-        let b = figcraft_geom::transform_rect_bbox(self.page * Affine::translate(view.origin) * Affine::scale(1.0 / view.scale), area).expand();
+        let b = figcraft_geom::transform_rect_bbox(self.page * Affine::translate(view.origin) * Affine::scale(1.0 / view.scale), area);
+        let b = whole_units(b);
         Some(image_input(&self.image(&pix, &view, None, None)?, b, "cover"))
     }
 
