@@ -494,3 +494,18 @@ fn a_jpg_setting_has_a_quality_field() {
     assert!(has_field(&mut u), "JPG again");
     assert_eq!(field(&mut u, "Quality").1, "64", "the setting kept its quality");
 }
+
+/// The preview of a setting that trims leaves out what the exported image does.
+#[test]
+fn a_trimmed_export_is_previewed_trimmed() {
+    let mut s = Session::new();
+    let f = crate::present_tests::id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    s.execute("node.set", &json!({"ids": [f], "props": {"fills": []}})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 30, "width": 40, "height": 10, "parent": f})).unwrap();
+    let doc = s.doc().unwrap();
+    for (format, trim, size) in [("png", false, (200, 200)), ("png", true, (80, 20)), ("svg", true, (200, 200))] {
+        let setting: figcraft_doc::ExportSetting = serde_json::from_value(json!({"format": format, "trim": trim})).unwrap();
+        let pix = crate::assets_panel::thumbnail_pixmap_for_setting(doc, f, &setting, 200.0).unwrap();
+        assert_eq!((pix.width(), pix.height()), size, "{format}, trim {trim}");
+    }
+}

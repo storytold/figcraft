@@ -85,7 +85,7 @@ fn export_options() {
     (trimmed["name"], trimmed["do_objectID"]) = (json!("Trimmed"), json!("T"));
     trimmed["exportOptions"]["shouldTrim"] = json!(true);
     let (doc, _) = open(vec![artboard("A", "Board", 0.0, 0.0, 100.0, 100.0, vec![r, trimmed])]);
-    assert!(node(&doc, "Trimmed").exports.iter().all(|e| e.trim));
+    assert_eq!(node(&doc, "Trimmed").exports.iter().map(|e| e.trim).collect::<Vec<_>>(), [true; 3]);
     let e = &node(&doc, "Icon").exports;
     assert_eq!(e.len(), 3);
     assert!(e.iter().all(|e| !e.trim));

@@ -32,7 +32,7 @@ pub(super) use export::quality_param;
 pub use export::{
     ExportJob, backdrop_layers, clipboard_selection_name, copy_png, copy_svg, design_bytes, drawn_layers, export_area, export_bytes,
     export_bytes_with, export_ids, export_jobs, export_scale, exportable_layers, fig_bytes, frames_pdf, jam_bytes, jobs_for, penpot_bytes,
-    safe_file_name,
+    safe_file_name, trimmed,
 };
 use export::{export, export_frames_pdf, export_layers, pdf_bytes};
 use export_html::export_prototype_html;

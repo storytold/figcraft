@@ -588,7 +588,7 @@ pub(super) fn export_markdown(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `pix` without the rows and columns at its edges that are fully transparent; as it is where
 /// nothing shows at all.
-pub(super) fn trimmed(pix: figcraft_render::Pixmap) -> figcraft_render::Pixmap {
+pub fn trimmed(pix: figcraft_render::Pixmap) -> figcraft_render::Pixmap {
     let (w, px) = (pix.width() as usize, pix.data().as_chunks::<4>().0);
     let shows = |p: &[u8; 4]| p[3] != 0;
     let mut rows = px.chunks_exact(w).enumerate().filter(|(_, r)| r.iter().any(shows)).map(|(y, _)| y);

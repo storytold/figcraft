@@ -391,6 +391,7 @@ struct PreviewTex {
     format: ExportFormat,
     contents_only: bool,
     include_bounding_box: bool,
+    trim: bool,
     revision: u64,
     at: f64,
     tex: Option<egui::TextureHandle>,
@@ -448,7 +449,11 @@ fn preview(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, settings: 
     let cache_id = Id::unique("export_preview_tex");
     let cached: Option<PreviewTex> = ui.data(|d| d.get_temp(cache_id));
     let same_opts = |c: &PreviewTex| {
-        c.id == id && c.format == setting.format && c.contents_only == setting.contents_only && c.include_bounding_box == setting.include_bounding_box
+        c.id == id
+            && c.format == setting.format
+            && c.contents_only == setting.contents_only
+            && c.include_bounding_box == setting.include_bounding_box
+            && c.trim == setting.trim
     };
     let stale = cached.as_ref().is_none_or(|c| !same_opts(c) || c.revision != revision);
     let due = cached.as_ref().is_none_or(|c| !same_opts(c) || now - c.at >= PREVIEW_REFRESH);
@@ -471,6 +476,7 @@ fn preview(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, settings: 
                         format: setting.format,
                         contents_only: setting.contents_only,
                         include_bounding_box: setting.include_bounding_box,
+                        trim: setting.trim,
                         revision,
                         at: now,
                         tex: tex.clone(),
