@@ -166,8 +166,8 @@ fn finer(
         for (o, c) in edges.data_mut().iter_mut().zip(&cover) {
             *o = if plain { crate::area::box_level(*c) } else { crate::area::level(*c) };
         }
-        // Outlines that overlap cover a pixel no more than once, and a hole in one is a hole.
-        if lines.outlines > 1 || cover.iter().any(|c| c.abs() > 1.0 + 1e-6) {
+        // Outlines that overlap, or cross themselves, cover a pixel no more than once, and a hole in one is a hole.
+        if lines.outlines > 1 || lines.crossed || cover.iter().any(|c| c.abs() > 1.0 + 1e-6) {
             let mut fine = Mask::new(w * FINER, h * FINER)?;
             fine.fill_path(path, rule, true, xf.post_translate(-x0, -(at as f32)).post_scale(FINER as f32, FINER as f32));
             let mut once = Mask::new(w, h)?;
@@ -196,6 +196,12 @@ fn is_box(path: &tiny_skia::Path, xf: Transform) -> bool {
         && path.points().iter().all(|p| {
             let b = path.bounds();
             (p.x == b.left() || p.x == b.right()) && (p.y == b.top() || p.y == b.bottom())
+        })
+        // All four corners: one that goes back the way it came holds nothing.
+        && [(false, false), (true, false), (true, true), (false, true)].iter().all(|(right, low)| {
+            let b = path.bounds();
+            let corner = (if *right { b.right() } else { b.left() }, if *low { b.bottom() } else { b.top() });
+            path.points().iter().any(|p| (p.x, p.y) == corner)
         })
         // Each side along one of the box's: a triangle has corners of it too.
         && path.points().iter().zip(path.points().iter().cycle().skip(1)).all(|(a, b)| a.x == b.x || a.y == b.y)
@@ -239,6 +245,38 @@ mod tests {
             let got = f32::from(pix.pixel(10, 10).unwrap().alpha()) / 255.0;
             assert!((got - part).abs() <= 1.0 / 32.0 + 0.01, "{part}: {got}");
             assert_eq!([3, 4, 9, 11].map(|x| pix.pixel(x, 10).unwrap().alpha()), [0, 255, 255, 0]);
+        }
+    }
+
+    /// A path along the sides of a box and back the same way holds nothing.
+    #[test]
+    fn a_path_back_the_way_it_came_is_no_box() {
+        let mut pb = PathBuilder::new();
+        pb.move_to(1.0, 1.0);
+        pb.line_to(4.0, 1.0);
+        pb.line_to(4.0, 4.0);
+        pb.line_to(4.0, 1.0);
+        pb.close();
+        let mut pix = Pixmap::new(6, 6).unwrap();
+        fill(&mut pix, &pb.finish().unwrap(), &black(), FillRule::Winding, Transform::identity(), true);
+        assert!(pix.data().iter().all(|v| *v == 0));
+    }
+
+    /// Two lobes of one outline that run opposite ways, within one pixel: each covers a quarter of it.
+    #[test]
+    fn an_outline_that_crosses_itself_covers_both_its_lobes() {
+        let mut pb = PathBuilder::new();
+        pb.move_to(2.0, 2.0);
+        pb.line_to(3.0, 3.0);
+        pb.line_to(2.0, 3.0);
+        pb.line_to(3.0, 2.0);
+        pb.close();
+        let path = pb.finish().unwrap();
+        for rule in [FillRule::Winding, FillRule::EvenOdd] {
+            let mut pix = Pixmap::new(6, 6).unwrap();
+            fill(&mut pix, &path, &black(), rule, Transform::identity(), true);
+            let got = pix.pixel(2, 2).unwrap().alpha();
+            assert!(got.abs_diff(128) < 20, "{rule:?}: {got}");
         }
     }
 

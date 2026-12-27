@@ -16,6 +16,17 @@ pub(crate) struct Lines {
     lines: Vec<Line>,
     /// How many closed outlines they make up.
     pub outlines: usize,
+    /// Whether an outline turns round more or less than once: it crosses itself then, and parts of it
+    /// that run opposite ways would cancel each other out.
+    pub crossed: bool,
+}
+
+/// Whether the closed outline `lines` turns round once, either way, as one that doesn't cross itself does.
+fn turns_once(lines: &[Line]) -> bool {
+    let ways: Vec<(f64, f64)> = lines.iter().map(|l| (l.to.0 - l.from.0, l.to.1 - l.from.1)).filter(|w| *w != (0.0, 0.0)).collect();
+    let next = ways.iter().cycle().skip(1);
+    let turn: f64 = ways.iter().zip(next).map(|(a, b)| (a.0 * b.1 - a.1 * b.0).atan2(a.0 * b.0 + a.1 * b.1)).sum();
+    (turn.abs() / std::f64::consts::TAU - 1.0).abs() < 0.5
 }
 
 impl Lines {
@@ -50,8 +61,9 @@ impl Lines {
             }
         }
         lines.push(Line { from: at, to: start });
+        let crossed = outlines == 1 && !turns_once(&lines);
         lines.retain(|l| l.from.1 != l.to.1);
-        Self { lines, outlines }
+        Self { lines, outlines, crossed }
     }
 
     /// The share of each pixel of the `w` × `h` ones from (`x`, `y`) they cover, row by row: how many
