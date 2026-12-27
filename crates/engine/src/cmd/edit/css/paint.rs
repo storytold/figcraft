@@ -87,6 +87,17 @@ pub(super) fn function<'a>(value: &'a str, name: &str) -> Option<&'a str> {
     value.strip_prefix(name)?.strip_prefix('(')?.strip_suffix(')').map(str::trim)
 }
 
+/// The blur of a `filter` or `backdrop-filter`: its CSS radius and, where a `saturate` follows it, that.
+pub(super) fn blur(value: &str) -> Option<(f64, f64)> {
+    let mut list = parts(value, b' ');
+    let radius = function(list.next()?, "blur").and_then(super::px).filter(|n| *n >= 0.0)?;
+    let saturation = match list.next() {
+        Some(s) => function(s, "saturate").and_then(super::number).filter(|n| *n >= 0.0)?,
+        None => 1.0,
+    };
+    list.next().is_none().then_some((radius, saturation))
+}
+
 fn linear(value: &str, (w, h): (f64, f64)) -> Option<Gradient> {
     let mut args = parts(value, b',').peekable();
     let first = *args.peek()?;

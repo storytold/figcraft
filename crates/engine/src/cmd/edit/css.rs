@@ -379,7 +379,7 @@ fn discard_invalid_declarations(block: &mut Block<'_>, notes: &mut Vec<String>) 
             ("visibility", v) => matches!(v, "visible" | "hidden"),
             ("flex-direction", v) => matches!(v, "row" | "column"),
             ("background-color", v) => css_color(v).is_some(),
-            ("filter" | "backdrop-filter", v) => v == "none" || paint::function(v, "blur").and_then(px).is_some_and(|n| n >= 0.0),
+            ("filter" | "backdrop-filter", v) => v == "none" || paint::blur(v).is_some(),
             ("text-shadow" | "box-shadow", v) => v == "none" || parts(v, b',').all(|shadow| paint::shadow(shadow, Color::BLACK).is_some()),
             _ => true,
         };
@@ -516,8 +516,8 @@ fn apply_declarations(
             "filter" | "backdrop-filter" => {
                 if v == "none" {
                     true
-                } else if let Some(radius) = paint::function(v, "blur").and_then(px).filter(|n| *n >= 0.0) {
-                    let blur = Blur::uniform(radius * 2.0);
+                } else if let Some((radius, saturation)) = paint::blur(v).filter(|(_, s)| k != "filter" || *s == 1.0) {
+                    let blur = Blur { saturation, ..Blur::uniform(radius * 2.0) };
                     node.effects.push(Effect {
                         kind: if k == "filter" { EffectKind::LayerBlur(blur) } else { EffectKind::BackgroundBlur(blur) },
                         visible: true,
