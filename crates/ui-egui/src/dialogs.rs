@@ -394,6 +394,17 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
             (tr("Invert zoom direction"), prefs.invert_zoom, "pref.invertZoom"),
         ],
     );
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        // The open file's cell (new files take the preferences' one).
+        let label = ui.label(tr("Pixel grid size"));
+        let mut size = app.session.ds().map_or(prefs.pixel_grid_size, |d| d.view.pixel_grid_size);
+        let max = figcraft_engine::ViewState::MAX_PIXEL_GRID_SIZE;
+        let r = ui.add(egui::DragValue::new(&mut size).range(1..=max).suffix(" px")).labelled_by(label.id);
+        if r.changed() {
+            app.run("view.pixelGridSize", json!({"size": size}));
+        }
+    });
     ui.add_space(8.0);
     crate::board_bar::grid_settings(app, ui);
 
