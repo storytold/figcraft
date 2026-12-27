@@ -340,7 +340,8 @@ const GLASS_BEND: f64 = 66.0;
 const GLASS_REACH: f64 = 37.0;
 
 /// A glass on a `w`×`h` layer. It frosts as Sketch's blurs do (`frost`), splits colours only by
-/// its chromatic aberration and draws no light rim of its own (kits draw theirs with shadows).
+/// its chromatic aberration and has a light rim only where the file
+/// turns its lighting on (kits draw theirs with shadows).
 ///
 /// Sketch's `distortion` and `depth` are shares; FigCraft's glass bends by `refraction` × `depth`
 /// and its depth is a length. [`GLASS_BEND`] and [`GLASS_REACH`] fit FigCraft's lens profile to
@@ -355,11 +356,17 @@ fn glass(b: &Value, frost: f64, w: f64, h: f64) -> Value {
         "type": "GLASS",
         "visible": true,
         "radius": frost,
-        "lightIntensity": 0,
+        "lightIntensity": glass_light(b),
         "dispersion": share("chromaticAberrationMultiplier", 0.0),
         "refraction": (share("distortion", 0.5) * GLASS_BEND).min(reach) / depth,
         "depth": depth,
     })
+}
+
+/// How bright the light rim of glass `b` is: FigCraft's usual one where the file turns the lighting on
+/// (`skipLightingEffects` is there and false), else none.
+fn glass_light(b: &Value) -> f64 {
+    if b.get("skipLightingEffects").and_then(Value::as_bool) == Some(false) { figcraft_doc::Glass::default().light_intensity } else { 0.0 }
 }
 
 /// A background blur; a progressive one (`isProgressive`) ramps along its gradient, whose stops'
