@@ -43,6 +43,12 @@ fn click(u: &mut Ui, at: Pos2) {
     u.frame(vec![]);
 }
 
+fn press(u: &mut Ui, key: egui::Key, modifiers: egui::Modifiers) {
+    let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    u.frame(vec![event(true), event(false)]);
+    u.frame(vec![]);
+}
+
 #[test]
 fn closing_a_pinned_plugin_leaves_a_launcher_until_it_is_unpinned() {
     let mut u = Ui::new(session(Some("sidebar")));
@@ -57,11 +63,6 @@ fn closing_a_pinned_plugin_leaves_a_launcher_until_it_is_unpinned() {
     assert!(u.app.session.plugins.panel(ID).is_none());
     let launch = find(&mut u, launcher).expect("still on the rail");
     assert!(launch.x < u.app.canvas.rect.min.x);
-    let press = |u: &mut Ui, key, modifiers| {
-        let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
-        u.frame(vec![event(true), event(false)]);
-        u.frame(vec![]);
-    };
     press(&mut u, egui::Key::F6, egui::Modifiers::SHIFT);
     for _ in 0..50 {
         if crate::a11y::focused_name(&u.ctx) == launcher {
@@ -77,6 +78,35 @@ fn closing_a_pinned_plugin_leaves_a_launcher_until_it_is_unpinned() {
     let close = find(&mut u, "Close Icon browser").unwrap();
     click(&mut u, close);
     assert!(find(&mut u, launcher).is_none());
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_pin_keeps_the_last_rail_tab_reachable_in_a_short_window() {
+    let mut u = Ui::new(session(Some("sidebar")));
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let pin = find(&mut u, "Pin Docked test for this session").unwrap();
+    click(&mut u, pin);
+    let close = find(&mut u, "Close Icon browser").unwrap();
+    click(&mut u, close);
+    u.screen.y = 410.0;
+    u.frame(vec![]);
+    press(&mut u, egui::Key::F6, egui::Modifiers::SHIFT);
+    for _ in 0..50 {
+        if crate::a11y::focused_name(&u.ctx) == "Variables" {
+            break;
+        }
+        press(&mut u, egui::Key::Tab, egui::Modifiers::NONE);
+    }
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Variables");
+    for _ in 0..24 {
+        u.frame(vec![]);
+    }
+    let at = find(&mut u, "Variables").expect("the bottom control");
+    assert!(at.y < u.screen.y, "focused control at {at:?} should be on screen");
+    click(&mut u, at);
+    assert!(u.app.ui.variables.is_some());
 }
 
 #[test]
