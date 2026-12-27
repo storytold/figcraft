@@ -38,6 +38,15 @@ Releases also ship it ready-built for Linux (`figcraft-server-<version>-linux-x8
   `event=report`, `event=expired`, `event=blocked`, and `event=unloaded file=… reason=…` when a
   file everyone left is let go: `idle` after its minute, `room` to make room for another,
   `too_large` at once).
+- The timestamped info log records the two initial share links on publish and later grants
+  (`event=link_granted actor=owner conn=17 file=… link=… access=comment expires=…`).
+  Expiry is in Unix seconds, with zero for no link expiry. A successful revocation records
+  `event=link_revoked` for each affected link, including team links removed with it.
+  `actor` identifies the authority used (`operator` for the server key, `owner` for the file
+  owner token or `publisher` for publishing without the key). The connection number is local
+  to this server run. Neither field identifies an individual. These events cover explicit
+  share changes. Expiring or deleting a file does not emit a revocation for each link.
+  Keep the server output to retain this history.
 - `GET /healthz` on the same port answers `200 ok` (on any path ending in `/healthz`), for uptime
   checks; nothing else listens. `figcraft-server healthcheck` asks the server on the `listen`
   address for it and exits 0 when it answers, for a container's health check where there is no
@@ -1105,4 +1114,4 @@ sudo systemctl start figcraft-server
   (`MemoryHigh`, `MemoryMax`, `IPAddressAllow=localhost`); `install.sh` builds as an unprivileged
   user, runs the binary only as the server's account, never replaces someone else's Caddyfile and
   never cuts off SSH or other services when it turns `ufw` on.
-- **Not there yet**: user accounts, per-person permissions, audit logs, end-to-end encryption.
+- **Not there yet**: user accounts, per-person permissions, a per-user audit trail, end-to-end encryption.
