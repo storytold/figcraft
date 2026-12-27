@@ -68,6 +68,7 @@ mod events;
 mod high_five;
 mod host;
 mod join;
+mod options;
 mod sync;
 mod types;
 
@@ -77,10 +78,11 @@ pub use host::{MAX_REPORT, hosting_json, with_key};
 pub(crate) use host::{clean_shared, share_answer};
 pub use join::{can_remove_people, specs};
 pub(crate) use join::{join_library_main, start_join};
+pub use options::{Bind, HostOptions, PublishOptions};
 pub use types::{
-    Bind, DEFAULT_SERVER, Event, HostOptions, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP,
-    NO_SESSION, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared,
-    SharedLink, Status, TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
+    DEFAULT_SERVER, Event, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP, NO_SESSION, NO_WEB,
+    NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, Published, Role, SessionId, SessionInfo, Share, Shared, SharedLink, Status,
+    TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
 };
 
 /// The view a follow last applied, and the canvas size it was fitted to: any other view means the
@@ -562,7 +564,7 @@ pub fn sanitize(mut p: Presence) -> Presence {
 /// host replaces.
 pub fn display_name(prefs: &crate::Prefs) -> String {
     let n = prefs.user_name.trim();
-    if n == crate::cmd::comment::DEFAULT_AUTHOR { String::new() } else { n.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect() }
+    if n == crate::cmd::comment::DEFAULT_AUTHOR { String::new() } else { figcraft_collab::clean_name(n, MAX_NAME) }
 }
 
 /// Initials for an avatar ("Ada Lovelace" → "AL"; "Claude (agent)" → "C": words that start with a

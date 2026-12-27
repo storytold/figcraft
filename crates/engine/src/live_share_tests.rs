@@ -17,6 +17,8 @@ use crate::live::{
 };
 use crate::{EngineError, Session};
 
+mod private;
+
 /// What the link was asked to do, and the events it hands out next (as the session started last).
 #[derive(Default)]
 struct Script {

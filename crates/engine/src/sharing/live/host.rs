@@ -1,4 +1,5 @@
-use super::types::{Bind, HostOptions, NetReply, NetRequest, ONLINE_OFF, PublishOptions, Role, SessionId, Share, Shared, SharedLink, Status, Via};
+use super::options::{Bind, HostOptions, PublishOptions};
+use super::types::{NetReply, NetRequest, ONLINE_OFF, Role, SessionId, Share, Shared, SharedLink, Status, Via};
 use super::{
     Access, Admin, AdminReply, ClientMsg, EngineError, HostInfo, IpAddr, Live, Result, Session, Value, bad, code, display_name, get, json,
     req_string, string,
@@ -54,8 +55,31 @@ fn check_sharable(cmd: &str, doc: &figcraft_doc::Document) -> Result<()> {
     ))
 }
 
+/// Refuse `p` when it isn't an object of options, or gives an option of command `cmd` as null, a
+/// list or an object. [`get`] and [`string`] read those as left out, and what is left out of a
+/// command that shares takes a default that gives more away than whoever wrote it may have meant:
+/// `via` goes to a server, `server` is the one in Preferences (and gets the `key` meant for
+/// another), `bind` is the local network, `access` lets people edit, `expires`
+/// never comes. No option of these commands is a list or an object. Anything but an object (a list,
+/// `false`, null) reads as one with every option left out, so it is refused for the same reason. Every command that opens a way into a file starts with this, so it holds for
+/// options added later too.
+fn check_options(cmd: &str, p: &Value) -> Result<()> {
+    let options = p.as_object().ok_or_else(|| bad(cmd, "the parameters must be an object of options ({} for the defaults)"))?;
+    for (option, v) in options {
+        let what = match v {
+            Value::Null => "null",
+            Value::Array(_) => "a list",
+            Value::Object(_) => "an object",
+            _ => continue,
+        };
+        return Err(bad(cmd, format!("`{option}` can't be {what}: give it a single value, or leave it out for its default")));
+    }
+    Ok(())
+}
+
 /// `collab.host`: host the open file (on this machine unless `p` says where) with an invite link.
 pub(super) fn host(s: &mut Session, p: &Value) -> Result<Value> {
+    check_options("collab.host", p)?;
     start_host(s, "collab.host", p, Bind::Local, false)?;
     Ok(s.live_summary())
 }
@@ -85,6 +109,7 @@ fn start_host(s: &mut Session, cmd: &str, p: &Value, bind: Bind, short: bool) ->
 
 pub(super) fn publish(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "collab.publish";
+    check_options(CMD, p)?;
     let server = req_string(CMD, p, "server")?;
     start_publish(s, CMD, &server, p, false, None)?;
     Ok(s.live_summary())
@@ -125,16 +150,24 @@ pub(crate) fn expires_param(cmd: &str, p: &Value) -> Result<Option<u64>> {
 
 /// The `access` parameter of `cmd`, if given.
 fn access_param(cmd: &str, p: &Value) -> Result<Option<Access>> {
-    string(p, "access").map(|a| Access::parse(&a).ok_or_else(|| bad(cmd, "`access` must be \"edit\", \"comment\" or \"view\""))).transpose()
+    // Anything given that isn't one of the three is refused, a list or an object too: left out by
+    // mistake it would fall back to edit, more than was asked for.
+    match get(p, "access") {
+        None => Ok(None),
+        Some(v) => v.as_str().and_then(Access::parse).map(Some).ok_or_else(|| bad(cmd, "`access` must be \"edit\", \"comment\" or \"view\"")),
+    }
 }
 
 /// `collab.share`: share the open file with join codes, online or on the local network, or (shared
 /// already) switch which code shows.
 pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "collab.share";
-    let via = match string(p, "via").as_deref().map(str::trim) {
-        None | Some("online") => Via::Online,
-        Some("local") => Via::Local,
+    check_options(CMD, p)?;
+    // Anything given that isn't one of the two is refused, a list or an object too: read as left
+    // out, a mistyped "local" would send the file to a server.
+    let via = match get(p, "via").map(|v| v.as_str().map(str::trim)) {
+        None | Some(Some("online")) => Via::Online,
+        Some(Some("local")) => Via::Local,
         Some(_) => return Err(bad(CMD, "`via` must be \"online\" or \"local\"")),
     };
     let access = access_param(CMD, p)?;
@@ -142,10 +175,24 @@ pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
     if expires.is_some() && via == Via::Local {
         return Err(bad(CMD, "`expires` is for sharing online: a local network share ends when its session does"));
     }
+    let shared = s.live().share.as_ref().filter(|_| s.live().status.active()).map(|sh| sh.via);
+    // Where a session listens says nothing of a server: whoever gave it meant to host the file from
+    // here, and it would go online instead.
+    if via == Via::Online
+        && shared.is_none_or(|v| v == Via::Online)
+        && let Some(option) = ["bind", "port"].into_iter().find(|o| get(p, o).is_some())
+    {
+        return Err(bad(
+            CMD,
+            format!(
+                "`{option}` is for a file this app hosts, and this would share it online: add via: \"local\" (people on your network, with a code), or leave `{option}` out"
+            ),
+        ));
+    }
     // A share of this file is there already: only which code is shown changes, or (the file is
     // on the server, not shared at the moment) it gets new links and codes. Nothing is published
     // twice.
-    if let Some(shared) = s.live().share.as_ref().filter(|_| s.live().status.active()).map(|sh| sh.via) {
+    if let Some(shared) = shared {
         if get(p, "via").is_some() && shared != via {
             return Err(bad(
                 CMD,
