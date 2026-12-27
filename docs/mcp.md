@@ -650,7 +650,8 @@ whatever FigCraft's settings say, as above.
   `start`/`end` raises or lowers only those chars; it wins over the layer's `sups` / `subs`
   features, which move onto the chars the first time a position is set.
 - **Icon libraries** (desktop): `icons.libraries` lists the openly licensed icon sets FigCraft
-  can download (Phosphor Icons, Bootstrap Icons and Hugeicons Free, all MIT), whether each is downloaded, and
+  can download (Phosphor Icons, Bootstrap Icons, Hugeicons Free and Tabler Icons under MIT,
+  plus Lucide under ISC and MIT), whether each is downloaded, and
   whether downloading them is allowed (`{allowed, libraries: [{id, name, licence, variants,
   installed, state?}]}`). `icons.download {library}` downloads one in the background: a pinned npm
   archive, checked against its size and sha256, unpacked into FigCraft's icons folder. Like
@@ -661,7 +662,8 @@ whatever FigCraft's settings say, as above.
   vector layers centred on the point (default: the middle of the view), `size` px wide (default
   24) and drawn in `color` (default black), and selects it (`{id}`). Variants: Phosphor
   `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`; Hugeicons Free
-  `regular` (Stroke Rounded). For example, after `icons.download {"library":"hugeicons"}` finishes,
+  `regular` (Stroke Rounded). Tabler (`tabler`) offers `regular` for outlines and `fill` for filled icons.
+  Lucide (`lucide`) has `regular`. For example, after `icons.download {"library":"hugeicons"}` finishes,
   `icons.search {"library":"hugeicons","query":"home"}` lists matching names and
   `icons.insert {"library":"hugeicons","name":"home-01"}` places one. FigCraft reads the SVG
   shapes from the free package without running its code and stores its MIT licence beside the icons.

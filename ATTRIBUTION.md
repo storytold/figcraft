@@ -22,6 +22,9 @@ MIT OR Apache-2.0. The optional libraries below are for use in documents.
 | Path | Author | Source | Licence | Notes |
 |---|---|---|---|---|
 | `FigCraft/Icons/hugeicons/` (app data) | Hugeicons | [Hugeicons Free, Stroke Rounded](https://github.com/hugeicons/hugeicons/tree/main/packages/core-free-icons), [@hugeicons/core-free-icons 4.5.0](https://registry.npmjs.org/@hugeicons/core-free-icons/-/core-free-icons-4.5.0.tgz) | MIT, copyright (c) 2025 Hugeicons, full text in `NOTICE` | On request, FigCraft verifies the archive, converts the icon data to SVG and keeps `LICENSE.md` as `LICENSE` beside the icons. No icons are bundled. |
+| `FigCraft/Icons/tabler/` (app data) | Paweł Kuna | [Tabler Icons](https://github.com/tabler/tabler-icons), [@tabler/icons 3.62.0](https://registry.npmjs.org/@tabler/icons/-/icons-3.62.0.tgz) | MIT, full text in `NOTICE` | On request, FigCraft verifies the archive, stores the SVGs with their licence and substitutes the chosen colour for `currentColor` when reading an icon. |
+| `FigCraft/Icons/lucide/` (app data) | Lucide Icons and Contributors, Cole Bemis | [Lucide](https://github.com/lucide-icons/lucide), [lucide-static 1.96.0](https://registry.npmjs.org/lucide-static/-/lucide-static-1.96.0.tgz) | ISC, MIT, full text in `NOTICE` | On request, FigCraft verifies the archive, stores the SVGs with their licence and substitutes the chosen colour for `currentColor` when reading an icon. |
+| `crates/engine/src/icons_tests.rs` (pack mapping test) | FigCraft contributors | The existing synthetic `SQUARE` packed by `tgz` under invented file names | MIT OR Apache-2.0 | No third-party geometry |
 | `crates/engine/src/icons_tests.rs` (`MARK`) | FigCraft contributors | Original synthetic path and circle in the package's data format, packed by `tgz` in the test | MIT OR Apache-2.0 | No third-party geometry |
 
 ## Fonts (build input, not in this repository)
