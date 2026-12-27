@@ -445,3 +445,37 @@ fn swap_to_a_missing_symbol_keeps_the_original() {
     assert!(doc.subtree(inst.id).into_iter().filter_map(|i| doc.node(i)).any(|n| n.name == "Dot A"));
     assert!(!warnings.iter().any(|w| w.contains("empty frames")), "{warnings:?}");
 }
+
+/// In an instance of another size, a stack's layer that is out of its layout follows its pins; its
+/// items don't move by theirs, the layout places them. A hugging stack its pins stretch stays so.
+#[test]
+fn layers_out_of_a_stack_follow_their_pins() {
+    // All four sides pinned: the size takes the change.
+    let pinned = |mut l: Value| {
+        l["resizingConstraint"] = json!(18);
+        l
+    };
+    let mut back = pinned(rect("Back", 0.0, 0.0, 100.0, 40.0));
+    back["flexItem"] = json!({"_class": "MSImmutableFlexItem", "ignoreLayout": true});
+    let item = pinned(rect("Item", 10.0, 10.0, 20.0, 20.0));
+    let bar = stack(master("M0", "S0", "Bar", 100.0, 40.0, vec![back, item]), 0, 0, 1, 0.0, [10.0; 4]);
+    let mut row = pinned(stack(group("Row", 0.0, 0.0, 100.0, 40.0, vec![rect("In it", 0.0, 0.0, 30.0, 40.0)]), 0, 0, 1, 0.0, [0.0; 4]));
+    (row["groupBehavior"], row["horizontalSizing"], row["verticalSizing"]) = (json!(1), json!(1), json!(1));
+    // As newer files have the pins: the start and the end.
+    (row["horizontalPins"], row["verticalPins"]) = (json!(5), json!(5));
+    let plain = master("M1", "S1", "Plain", 100.0, 40.0, vec![row]);
+    let (doc, _) = open_version(
+        "2026.3.1",
+        196,
+        vec![instance("Wide", "S0", 0.0, 0.0, 150.0, 60.0, &[]), instance("Holder", "S1", 0.0, 100.0, 150.0, 40.0, &[])],
+        vec![bar, plain],
+    );
+    let size = |n: &Node| (n.width, n.height);
+    let wide = instance_of(&doc, "Wide").0;
+    assert_eq!(size(inside(&doc, wide, "Back")), (150.0, 60.0));
+    assert_eq!(size(inside(&doc, wide, "Item")), (20.0, 20.0));
+    let row = inside(&doc, instance_of(&doc, "Holder").0, "Row");
+    assert_eq!(size(row), (150.0, 40.0));
+    let sizing = (row.child_layout.sizing_h, row.child_layout.sizing_v);
+    assert_eq!(sizing, (figcraft_doc::Sizing::Fixed, figcraft_doc::Sizing::Hug), "only the side that changed");
+}

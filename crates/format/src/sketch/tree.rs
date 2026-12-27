@@ -941,22 +941,26 @@ pub(crate) fn local(l: &Value, w: f64, h: f64) -> Affine {
 /// A layer's pins as a `resizingConstraint` mask. Sketch 2025 and newer keep them in
 /// `horizontalPins`/`verticalPins` (bits: 1 the start, 4 the end) and `horizontalSizing`/
 /// `verticalSizing` (fixed and fit keep the size; fill and relative don't), with
-/// `resizingConstraint` left at 63.
+/// `resizingConstraint` left at 63. There, the pins of both sides win over a fixed size: the layer
+/// stretches between them.
 pub(crate) fn pin_mask(l: &Value) -> i64 {
     if l.get("horizontalPins").is_none() && l.get("horizontalSizing").is_none() {
         return l.get("resizingConstraint").and_then(Value::as_i64).unwrap_or(63);
     }
     let int = |k: &str| l.get(k).and_then(Value::as_i64).unwrap_or(0);
-    let fixed = |k: &str| matches!(int(k), 0 | 1);
+    let keeps = |sizing: &str, pins: &str| match int(sizing) {
+        0 => int(pins) & 5 != 5,
+        s => s == 1,
+    };
     let mut mask = 63;
     // A cleared bit pins: right 1, width 2, left 4, bottom 8, height 16, top 32.
     for (on, bit) in [
         (int("horizontalPins") & 1 != 0, 4),
         (int("horizontalPins") & 4 != 0, 1),
-        (fixed("horizontalSizing"), 2),
+        (keeps("horizontalSizing", "horizontalPins"), 2),
         (int("verticalPins") & 1 != 0, 32),
         (int("verticalPins") & 4 != 0, 8),
-        (fixed("verticalSizing"), 16),
+        (keeps("verticalSizing", "verticalPins"), 16),
     ] {
         if on {
             mask &= !bit;
