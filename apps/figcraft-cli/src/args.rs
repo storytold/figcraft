@@ -316,7 +316,8 @@ pub struct McpArgs {
     /// How long the attached app may take over each request, in seconds (1–600; default 60)
     #[arg(long, value_name = "SECONDS", requires = "attach", value_parser = clap::value_parser!(u64).range(1..=600))]
     pub timeout: Option<u64>,
-    /// Allow a confined headless MCP session to join links on this server and publish to it (repeatable)
+    /// Allow a confined headless MCP session to join links on this server and publish to it (repeatable).
+    /// For a session an app hosts with its own certificate, add the link's pin: wss://host:port/?cert=PIN
     #[arg(long = "automation-allow-server", value_name = "URL", conflicts_with = "attach")]
     pub automation_allow_servers: Vec<String>,
     #[command(flatten)]
