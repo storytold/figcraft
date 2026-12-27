@@ -9,8 +9,9 @@
 //! Invariants:
 //! - What a router sent goes through [`plain`] before anything is read from it: a tag in a comment
 //!   or in CDATA is never taken for an element.
-//! - Only what is complete counts: a value has its closing tag, and an answer its whole envelope
-//!   ([`response`]). One that was cut off says nothing.
+//! - Only what is complete counts: a value has its closing tag, and an answer is a whole envelope
+//!   whose body holds one thing, the action's response or a fault ([`response`], [`error_code`]).
+//!   What is nested anywhere else in it, or cut off, says nothing.
 //! - A router URL is `http://IPV4[:PORT]/PATH` with a printable ASCII path ([`RouterUrl`]).
 //!   No names (nothing to resolve or spoof), no `https`, no user info.
 //! - A control URL must be on the same address and port as the description that named it.
@@ -162,17 +163,69 @@ pub(super) fn soap(service: &str, action: &str, args: &[(&str, &str)]) -> String
     )
 }
 
-/// The UPnP error code in a SOAP fault, such as 718 for a port already mapped.
-pub(super) fn error_code(body: &str) -> Option<u16> {
-    element(body, "errorCode")?.parse().ok()
+/// The UPnP error code when a whole SOAP answer is a fault, such as 718 for a port already mapped.
+pub(super) fn error_code(answer: &str) -> Option<u16> {
+    let (name, fault) = entry(answer)?;
+    let error = child(child(fault, "detail").filter(|_| name == "Fault")?, "UPnPError")?;
+    value(error, "errorCode")?.parse().ok()
 }
 
 /// What a SOAP answer to `action` says: what is inside its `<actionResponse>`, which may be nothing
 /// (`<actionResponse/>`). None when the answer isn't one to `action`, or was cut off anywhere: a web
-/// page, an empty body and half an envelope say nothing about what the router did.
+/// page, an empty body, a fault and half an envelope don't say that the router did it.
 pub(super) fn response<'a>(answer: &'a str, action: &str) -> Option<&'a str> {
-    let body = block(block(answer, "Envelope")?.0, "Body")?.0;
-    Some(block(body, &format!("{action}Response"))?.0)
+    let (name, inside) = entry(answer)?;
+    (name.strip_suffix("Response") == Some(action)).then_some(inside)
+}
+
+/// The one element in the body of a SOAP answer: its name and what is inside it.
+fn entry(answer: &str) -> Option<(&str, &str)> {
+    match children(child(child(answer, "Envelope")?, "Body")?)?[..] {
+        [only] => Some(only),
+        _ => None,
+    }
+}
+
+/// The text of the element called `name` directly inside `parent`, entities decoded.
+pub(super) fn value(parent: &str, name: &str) -> Option<String> {
+    child(parent, name).filter(|text| !text.contains('<')).map(|text| decode(text.trim()))
+}
+
+/// What is inside the first element called `name` directly inside `parent`.
+fn child<'a>(parent: &'a str, name: &str) -> Option<&'a str> {
+    children(parent)?.into_iter().find(|(n, _)| *n == name).map(|(_, inside)| inside)
+}
+
+/// The elements directly inside `parent`, without their namespace prefix, each with what is inside
+/// it. None when any tag in it isn't closed in its turn.
+fn children(parent: &str) -> Option<Vec<(&str, &str)>> {
+    let mut found = Vec::new();
+    // Those that are open now, and where what is inside the outermost one starts.
+    let (mut open, mut from): (Vec<&str>, usize) = (Vec::new(), 0);
+    let mut end = 0;
+    for tag in tags(parent) {
+        end = tag.after;
+        match tag.kind {
+            Kind::Opens => {
+                if open.is_empty() {
+                    from = tag.after;
+                }
+                open.push(tag.name);
+            }
+            Kind::Empty if open.is_empty() => found.push((tag.name, "")),
+            Kind::Empty => {}
+            Kind::Closes => {
+                if open.pop() != Some(tag.name) {
+                    return None;
+                }
+                if open.is_empty() {
+                    found.push((tag.name, &parent[from..tag.start]));
+                }
+            }
+        }
+    }
+    // (A `<` after the last tag is one that was cut off.)
+    (open.is_empty() && !parent[end..].contains('<')).then_some(found)
 }
 
 /// `text` as sent by a device, without its comments and processing instructions, and with its CDATA
@@ -388,7 +441,10 @@ mod tests {
         for end in 0..whole.len() {
             assert_eq!(response(&whole[..end], "A"), None, "cut off at {end}");
         }
-        for other in ["", "<html><body>Sign in</body></html>", &said(""), &said("<u:BResponse/>"), &said("<s:Fault/>"), "<u:AResponse/>"] {
+        let nested = said("<s:Fault><detail><u:AResponse/></detail></s:Fault>");
+        let both = said("<u:AResponse/><s:Fault/>");
+        let page = "<html><body>Sign in</body></html>";
+        for other in ["", page, &said(""), &said("<u:BResponse/>"), &said("<s:Fault/>"), "<u:AResponse/>", &nested, &both] {
             assert_eq!(response(other, "A"), None, "{other}");
         }
         assert_eq!(element("<port>479", "port"), None, "a value cut off");
@@ -401,11 +457,18 @@ mod tests {
         let answer = "<s:Envelope><s:Body><u:GetExternalIPAddressResponse>\
                       <NewExternalIPAddress>81.2.69.160</NewExternalIPAddress>\
                       </u:GetExternalIPAddressResponse></s:Body></s:Envelope>";
-        assert_eq!(element(answer, "NewExternalIPAddress").as_deref(), Some("81.2.69.160"));
-        let fault = "<s:Fault><detail><UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\">\
-                     <errorCode>718</errorCode><errorDescription>ConflictInMappingEntry\
-                     </errorDescription></UPnPError></detail></s:Fault>";
-        assert_eq!(error_code(fault), Some(718));
-        assert_eq!(error_code("<a/>"), None);
+        let said = response(answer, "GetExternalIPAddress").unwrap();
+        assert_eq!(value(said, "NewExternalIPAddress").as_deref(), Some("81.2.69.160"));
+        let fault = "<s:Envelope><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring>\
+                     <detail><UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\">\
+                     <errorCode>714</errorCode><errorDescription>NoSuchEntryInArray\
+                     </errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>";
+        assert_eq!(error_code(fault), Some(714));
+        for end in 0..fault.len() {
+            assert_eq!(error_code(&fault[..end]), None, "cut off at {end}");
+        }
+        for other in ["<a/>", "<errorCode>714</errorCode>", &answer.replace("81.2.69.160", "<errorCode>714</errorCode>")] {
+            assert_eq!(error_code(other), None, "{other}");
+        }
     }
 }

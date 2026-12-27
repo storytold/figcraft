@@ -31,8 +31,9 @@
 //!   ([`text::response`]), whatever its HTTP status. An opening without that word is undone and
 //!   never advertised; a removal without it is reported, unless the router then says the mapping
 //!   is gone or another device's ([`remove`]).
-//! - A port is asked for only once the router says nobody has it, or that it leads to this very
-//!   port already (left by a crash): a router may let a device's new mapping replace one it had.
+//! - A port is asked for only once the router says nobody has it, and renewed only while nobody else
+//!   does: a router may let a device's new mapping replace one it had, for another program or made
+//!   by hand. One that leads to this very port already isn't known to be ours either: left alone.
 //! - A mapping is removed only while the router says it leads to this machine ([`owner`]): a
 //!   port that went to another device since is left alone, and so is one the router gives no
 //!   readable word on (it is reported instead).
@@ -67,10 +68,10 @@ use text::RouterUrl;
 const LIFETIME: Duration = Duration::from_secs(20 * 60);
 /// How long to wait after a renewal that failed, while the lease still runs.
 const RETRY: Duration = Duration::from_secs(60);
-/// The longest quitting waits for the router. A dropped forward has at most five requests left,
-/// each within [`HTTP_TIMEOUT`]: a renewal's two, whose the port is, its removal, and whether that
+/// The longest quitting waits for the router. A dropped forward has at most four requests left,
+/// each within [`HTTP_TIMEOUT`]: the one under way, whose the port is, its removal, and whether that
 /// worked. Only a router that has stopped answering takes that long.
-const EXIT_LIMIT: Duration = Duration::from_millis(5 * HTTP_TIMEOUT.as_millis() as u64 + 500);
+const EXIT_LIMIT: Duration = Duration::from_millis(4 * HTTP_TIMEOUT.as_millis() as u64 + 500);
 /// The longest a new [`Forward`] waits for those before it to finish with the router (each of their
 /// requests ends within [`HTTP_TIMEOUT`], so they do end). Past it the new one fails ([`Leaving::turn`]).
 const SETTLE: Duration = Duration::from_secs(30);
@@ -249,14 +250,16 @@ fn hold(
     let mut wait = LIFETIME / 2;
     while stopped.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
         let before = lease.outside;
-        match lease.renew() {
+        match lease.renew(&over) {
             Ok(()) => {
                 wait = LIFETIME / 2;
                 if lease.outside != before && !over() {
                     report(Report::Open { at: lease.outside, router: home });
                 }
             }
-            Err(_) if lease.good.elapsed() + RETRY < LIFETIME => wait = RETRY,
+            // Stopped meanwhile: it is over, not failed.
+            Err(_) if over() => break,
+            Err(_) if !lease.lost && lease.good.elapsed() + RETRY < LIFETIME => wait = RETRY,
             Err(why) => return end(lease, home, Some(format!("the router stopped letting people in: {why}")), report),
         }
     }
@@ -305,8 +308,10 @@ struct Lease {
     /// When the router last confirmed both the mapping and a public address. A renewal that gets
     /// the mapping and no public address doesn't count: the address given out may be dead.
     good: Instant,
-    /// The last renewal got no answer, so the router may still act on it.
+    /// A renewal got no answer and none after it worked, so the router may still act on it.
     silent: bool,
+    /// The port leads elsewhere now, so there is nothing left to renew.
+    lost: bool,
 }
 
 impl Lease {
@@ -322,10 +327,11 @@ impl Lease {
                 return Err(stopped());
             }
             // Asked first: some routers let a device's new mapping replace one it already had, for
-            // another program. One that can't say whose the port is couldn't be asked to close it.
+            // another program. One that leads here may have been made by hand, and closing would
+            // remove it. A router that can't say whose the port is couldn't be asked to close it.
             match owner(&router, port, local) {
-                Ok(Owner::Nobody | Owner::Us) => {}
-                Ok(Owner::Other) => {
+                Ok(Owner::Nobody) => {}
+                Ok(Owner::Us | Owner::Other) => {
                     last = TAKEN.into();
                     continue;
                 }
@@ -344,7 +350,17 @@ impl Lease {
                 made = add(&router, port, local, Duration::ZERO);
             }
             match made {
-                Ok(()) => return Ok(Self { router, local, outside: SocketAddrV4::new(ip, port), permanent, good: Instant::now(), silent: false }),
+                Ok(()) => {
+                    return Ok(Self {
+                        router,
+                        local,
+                        outside: SocketAddrV4::new(ip, port),
+                        permanent,
+                        good: Instant::now(),
+                        silent: false,
+                        lost: false,
+                    });
+                }
                 Err(e) if e.code == Some(CONFLICT) => last = e.text,
                 // No word from the router (no answer, or one that can't be read): it may have
                 // made the mapping all the same, and nothing would ever remove it.
@@ -357,12 +373,27 @@ impl Lease {
         Err(last.into())
     }
 
-    /// Ask for the mapping again, and where it is now (a provider may change the address).
-    fn renew(&mut self) -> Result<(), String> {
-        let lease = if self.permanent { Duration::ZERO } else { LIFETIME };
-        let made = add(&self.router, self.outside.port(), self.local, lease);
-        self.silent = made.as_ref().is_err_and(|e| e.silent);
+    /// Ask for the mapping again, unless the port went to something else, and where it is now (a
+    /// provider may change the address). Once `over` says the forward was stopped, nothing more is
+    /// asked for.
+    fn renew(&mut self, over: &dyn Fn() -> bool) -> Result<(), String> {
+        let port = self.outside.port();
+        let go_on = || if over() { Err("sharing with other networks was turned off".to_string()) } else { Ok(()) };
+        match owner(&self.router, port, self.local) {
+            // Nobody: the router started again, or the lease ran out.
+            Ok(Owner::Us | Owner::Nobody) => {}
+            Ok(Owner::Other) => {
+                self.lost = true;
+                return Err(TAKEN.into());
+            }
+            Err(why) => return Err(format!("it didn't say whose port {port} is now ({why})")),
+        }
+        go_on()?;
+        let made = add(&self.router, port, self.local, if self.permanent { Duration::ZERO } else { LIFETIME });
+        // A refusal settles only the request it answers, not an earlier one without an answer.
+        self.silent = made.as_ref().is_err_and(|e| self.silent || e.silent);
         made.map_err(|e| e.text)?;
+        go_on()?;
         self.outside.set_ip(public_ip(&self.router)?);
         self.good = Instant::now();
         Ok(())
@@ -376,7 +407,7 @@ impl Lease {
             // Gone already (the lease ran out, the router started again).
             Ok(Owner::Nobody) => {}
             // Another device's since: not ours to remove.
-            Ok(Owner::Other) => return Ok(()),
+            Ok(Owner::Other) => {}
             // No word on whose it is now. An earlier answer doesn't settle it (the router may
             // have started again since), so nothing is removed on a guess: it is told.
             Err(why) => return Err(format!("it didn't say whose port {port} is now ({why})")),
@@ -407,8 +438,8 @@ fn owner(router: &Router, port: u16, local: SocketAddrV4) -> Result<Owner, Strin
         Err(e) if e.code == Some(NO_ENTRY) => return Ok(Owner::Nobody),
         Err(e) => return Err(e.text),
     };
-    let client = text::element(&entry, "NewInternalClient").and_then(|c| c.parse::<Ipv4Addr>().ok());
-    let inside = text::element(&entry, "NewInternalPort").and_then(|p| p.parse::<u16>().ok());
+    let client = text::value(&entry, "NewInternalClient").and_then(|c| c.parse::<Ipv4Addr>().ok());
+    let inside = text::value(&entry, "NewInternalPort").and_then(|p| p.parse::<u16>().ok());
     match (client, inside) {
         (Some(client), Some(inside)) if SocketAddrV4::new(client, inside) == local => Ok(Owner::Us),
         (Some(_), Some(_)) => Ok(Owner::Other),
@@ -428,21 +459,20 @@ fn remove(router: &Router, port: u16, local: SocketAddrV4) -> Result<(), String>
     }
 }
 
-/// Why `port` may open though the router has no mapping there: it never answered a request for one.
+/// Why `port` may open though our mapping isn't there: the router never answered a request for one.
 fn may_yet_open(port: u16) -> String {
     format!("it didn't answer the last request to open port {port}, and may still open it")
 }
 
 /// After a request for `port` the router gave no word on: remove the mapping when the router has
 /// it and it leads to `local` (another device's is left alone). Why it may still be there: the
-/// router keeps it, or it didn't say whether it has it or where it leads, or it has none yet and was
-/// `silent` when asked for it. Nothing only when the router answered and says there is none, or
-/// names another device.
+/// router keeps it, or it didn't say whether it has it or where it leads, or it doesn't have it and
+/// was `silent` when asked for it. (When it has it, that request was carried out: the port was
+/// nobody's before.) Nothing only when it is removed, or the router answered and doesn't have it.
 fn undo(router: &Router, port: u16, local: SocketAddrV4, silent: bool) -> Option<String> {
     match owner(router, port, local) {
         Ok(Owner::Us) => remove(router, port, local).err(),
-        Ok(Owner::Nobody) => silent.then(|| may_yet_open(port)),
-        Ok(Owner::Other) => None,
+        Ok(Owner::Nobody | Owner::Other) => silent.then(|| may_yet_open(port)),
         Err(why) => Some(format!("it may have opened port {port} and didn't say ({why})")),
     }
 }
@@ -467,7 +497,7 @@ fn add(router: &Router, port: u16, local: SocketAddrV4, lease: Duration) -> Resu
 /// The router's outside address, when people outside can reach it.
 fn public_ip(router: &Router) -> Result<Ipv4Addr, String> {
     let body = call(router, "GetExternalIPAddress", &[]).map_err(|e| e.text)?;
-    let ip = text::element(&body, "NewExternalIPAddress").and_then(|ip| ip.parse().ok());
+    let ip = text::value(&body, "NewExternalIPAddress").and_then(|ip| ip.parse().ok());
     let ip: Ipv4Addr = ip.ok_or("the router gave no outside address")?;
     match is_public(ip) {
         true => Ok(ip),
@@ -476,7 +506,8 @@ fn public_ip(router: &Router) -> Result<Ipv4Addr, String> {
 }
 
 /// Ask the router for `action`: what it says in its answer. An answer that doesn't say it did what it
-/// was asked (a web page, half a reply) is a failure without a code, whatever its HTTP status.
+/// was asked is a failure, whatever its HTTP status: with a code only when it is a whole fault that
+/// names one, and without for anything else (a web page, half a reply).
 fn call(router: &Router, action: &str, args: &[(&str, &str)]) -> Result<String, Failed> {
     let sent = agent()
         .post(router.control.to_string())
@@ -485,16 +516,17 @@ fn call(router: &Router, action: &str, args: &[(&str, &str)]) -> Result<String, 
         .send(text::soap(&router.service, action, args));
     let mut response = sent.map_err(|e| Failed { code: None, text: format!("can't reach the router: {e}"), silent: true })?;
     let status = response.status().as_u16();
-    let body = read(&mut response).map_err(|text| Failed { code: None, text, silent: false })?;
-    if status == 200 {
-        let said = text::response(&body, action).map(str::to_string);
-        return said.ok_or_else(|| Failed { code: None, text: "the router's answer can't be read".into(), silent: false });
+    // (An answer that never came to its end isn't the router's word that it is done.)
+    let body = read(&mut response).map_err(|text| Failed { code: None, text, silent: true })?;
+    if let Some(said) = text::response(&body, action).filter(|_| status == 200) {
+        return Ok(said.to_string());
     }
     let code = text::error_code(&body);
     let text = match code {
         Some(CONFLICT) => TAKEN.into(),
         Some(606) => "the router doesn't let apps open ports (it is turned off in its settings)".into(),
         Some(c) => format!("the router refused ({c})"),
+        None if status == 200 => "the router's answer can't be read".into(),
         None => format!("the router answered {status}"),
     };
     Err(Failed { code, text, silent: false })
