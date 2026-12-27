@@ -275,6 +275,19 @@ pub fn read(tls: &Mutex<Connection>, sock: &mut TcpStream, out: &Mutex<TcpStream
     }
 }
 
+/// What both ends of one TLS session, and nobody else, can work out: eight digits to compare by
+/// voice. A host reads the code of whoever waits to be let in off the screen, and they read theirs
+/// out; someone else who got hold of the invite has a connection, so a code, of their own.
+pub fn session_code(tls: &Mutex<Connection>) -> Option<String> {
+    const LABEL: &[u8] = b"EXPORTER-figcraft-session-code";
+    let out = match &*lock(tls) {
+        Connection::Client(c) => c.export_keying_material([0u8; 8], LABEL, None),
+        Connection::Server(c) => c.export_keying_material([0u8; 8], LABEL, None),
+    };
+    let n = u64::from_be_bytes(out.ok()?) % 100_000_000;
+    Some(format!("{:04} {:04}", n / 10_000, n % 10_000))
+}
+
 /// Encrypt and send all of `buf`.
 pub fn write(tls: &Mutex<Connection>, out: &Mutex<TcpStream>, buf: &[u8]) -> io::Result<usize> {
     send(tls, out, buf)?;
