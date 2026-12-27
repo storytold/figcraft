@@ -158,6 +158,9 @@ pub(crate) fn component(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, ro
     cx.chain.pop();
     node.insert("children".into(), Value::Array(kids));
     super::stack::apply(l, &mut node);
+    if root {
+        super::tree::keep_out_of_export(l, &mut node);
+    }
     Some(Value::Object(node))
 }
 

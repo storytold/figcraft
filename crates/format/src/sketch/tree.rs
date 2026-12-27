@@ -291,9 +291,24 @@ pub(crate) fn layer(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, root: 
         node.insert("children".into(), Value::Array(kids));
         super::stack::apply(l, &mut node);
     }
+    if root {
+        keep_out_of_export(l, &mut node);
+    }
     // A shape group's operand is wrapped (if at all) once the group's own style replaced its own.
     let node = if cx.operand_fill.is_some() { node } else { bordered(cx, node) };
     Some(fade(cx, l, node, world, w, h))
+}
+
+/// Mark the background of `node`, made from `l` on a page, where `l` leaves it out of its export. (Frames
+/// inside others keep theirs in it, whatever they say.) A symbol keeps out of exports what it keeps
+/// out of its instances, too.
+pub(super) fn keep_out_of_export(l: &Value, node: &mut JsonMap<String, Value>) {
+    let out = |k: &str| bool_field(l, k) == Some(false);
+    if out("includeBackgroundColorInExport") || out("includeBackgroundColorInInstance") {
+        for f in node.get_mut("fills").and_then(Value::as_array_mut).into_iter().flatten() {
+            f["showInExport"] = json!(false);
+        }
+    }
 }
 
 /// Layer `node` with a progressive opacity (Fade: the style's `contextSettings` with
@@ -1023,16 +1038,7 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
         .iter()
         .flat_map(|c| {
             let breaks = bool_field(c, "shouldBreakMaskChain") == Some(true) || bool_field(c, "hasClippingMask") == Some(true);
-            let Some(mut n) = layer(cx, c, world, depth + 1, root) else { return Vec::new() };
-            // A frame on the page can leave its background out of its export. Frames inside
-            // others keep theirs in it, whatever they say. A symbol keeps out of exports what it
-            // keeps out of its instances, too.
-            let out = |k: &str| bool_field(c, k) == Some(false);
-            if root && (out("includeBackgroundColorInExport") || out("includeBackgroundColorInInstance")) {
-                for f in n.get_mut("fills").and_then(Value::as_array_mut).into_iter().flatten() {
-                    f["showInExport"] = json!(false);
-                }
-            }
+            let Some(n) = layer(cx, c, world, depth + 1, root) else { return Vec::new() };
             // Sketch also draws a mask with its own style, under what it clips; a FigCraft mask
             // only clips, so a plain copy of it goes underneath, with its border copies (see
             // `bordered`), and the mask only clips by its outline. An alpha mask masks by all it

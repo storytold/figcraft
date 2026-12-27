@@ -630,3 +630,25 @@ fn stretching_stacks_fill_items_across() {
     assert_eq!(sizing("Stretch", "Fixed"), LayoutSizing::Fill);
     assert_eq!(sizing("Stretch", "Hug"), LayoutSizing::Fill);
 }
+
+/// So it is where borders of several widths or a fade put the frame in a group of its own.
+#[test]
+fn a_wrapped_frame_leaves_its_background_out_of_the_export_too() {
+    let border = |thickness: f64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "position": 1, "thickness": thickness, "color": color(0.0, 0.0, 0.0, 1.0)});
+    let frame = |name: &str| {
+        with(
+            styled(frame_group(name, 0.0, 0.0, 50.0, 50.0, vec![]), "fills", json!([solid_fill(1.0, 0.0, 0.0, 1.0)])),
+            "includeBackgroundColorInExport",
+            json!(false),
+        )
+    };
+    let bordered = styled(frame("Bordered"), "borders", json!([border(1.0), border(4.0)]));
+    let (doc, _) = open(vec![bordered]);
+    let red = |d: &Document| {
+        d.nodes()
+            .flat_map(|n| n.fills.iter())
+            .filter(|f| f.visible && matches!(f.kind, figcraft_doc::color::PaintKind::Solid { color } if color.r == 1.0 && color.g == 0.0))
+            .count()
+    };
+    assert_eq!((red(&doc), red(&doc.for_export())), (1, 0));
+}
