@@ -1200,7 +1200,9 @@ fn borders_over(cx: &mut Cx, node: &mut JsonMap<String, Value>) -> Vec<Value> {
     let fades = node.get("opacity").and_then(Value::as_f64).is_some_and(|o| o.is_finite() && o < 1.0);
     let layers = own * (1 + runs.len()) + 1 + usize::from(fades);
     let work = weight(&Value::Object(node.clone()), 0).saturating_mul(runs.len() as u64);
-    if cx.nodes.saturating_add(layers) > cx.max_nodes || work > cx.work_left() {
+    // Several that stay under it as well are copies there too, which `bordered` makes and counts.
+    let (under, again) = if bare && runs.len() > 1 { (own * (1 + runs.len()) + 1, work) } else { (0, 0) };
+    if cx.nodes.saturating_add(layers + under) > cx.max_nodes || work.saturating_add(again) > cx.work_left() {
         cx.warn("borders of masks past the layers and work the import handles stay under what the masks clip");
         return Vec::new();
     }

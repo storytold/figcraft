@@ -410,8 +410,17 @@ fn borders_of_a_mask_within_the_budget() {
     let mut faded = r("Mask");
     faded["style"]["contextSettings"] = json!({"_class": "graphicsContextSettings", "blendMode": 0, "opacity": 0.5});
     let combined = shape_group("Mask", 0.0, 0.0, 100.0, 50.0, vec![part("One", 0.0), part("Two", 40.0)]);
-    for (kind, mask) in [("plain", r("Mask")), ("faded", faded), ("combined", combined)] {
-        let layers = vec![group("G", 0.0, 0.0, 100.0, 50.0, vec![masks(mask), r("A")])];
+    // One whose borders stay under it too, for its shadow.
+    let mut dashed = styled(r("Mask"), "fills", json!([solid_fill(1.0, 1.0, 1.0, 1.0)]));
+    dashed["style"]["borderOptions"] =
+        json!({"_class": "borderOptions", "isEnabled": true, "dashPattern": [4, 4], "lineCapStyle": 0, "lineJoinStyle": 0});
+    dashed["style"]["shadows"] = json!([{"_class": "shadow", "isEnabled": true, "blurRadius": 4, "offsetX": 0, "offsetY": 2, "spread": 0, "color": color(0.0, 0.0, 0.0, 0.3)}]);
+    for (kind, mask) in [("plain", r("Mask")), ("faded", faded), ("combined", combined), ("dashed", dashed)] {
+        let mut mask = masks(mask);
+        if kind == "dashed" {
+            mask["style"]["borders"].as_array_mut().unwrap().iter_mut().for_each(|b| b["position"] = json!(2));
+        }
+        let layers = vec![group("G", 0.0, 0.0, 100.0, 50.0, vec![mask, r("A")])];
         let z = sketch_zip("2026.3.1", 196, document(&["P"]), &[page("P", "Page", layers)], &[]);
         let mut moved = 0;
         for limit in 4..24 {
@@ -424,7 +433,9 @@ fn borders_of_a_mask_within_the_budget() {
                 assert!(mask.is_none() || copy.is_some(), "{kind}, {limit}: no border at all");
                 continue;
             }
-            assert_eq!(over, 2, "{kind}, {limit}");
+            // The two over it, and for the shadow the two under it, one of them the copy's own.
+            let stroked = doc.nodes().filter(|n| !n.is_mask && !n.strokes.is_empty()).count();
+            assert_eq!((over, stroked), if kind == "dashed" { (3, 4) } else { (2, 2) }, "{kind}, {limit}");
             moved += 1;
         }
         assert!(moved > 0 && moved < 20, "{kind}: {moved}");
