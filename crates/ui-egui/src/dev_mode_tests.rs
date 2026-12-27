@@ -481,6 +481,52 @@ fn a_typed_rule_stays_when_the_field_loses_focus() {
     assert_eq!(draft.as_deref(), Some("Cards stack"));
 }
 
+#[test]
+fn inspect_lists_only_open_threads_for_the_selected_frame_and_opens_one() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x":0,"y":0,"width":200,"height":200})).unwrap());
+    let child = id(&s.execute("shape.rectangle", &json!({"parent":f,"x":20,"y":20,"width":80,"height":80})).unwrap());
+    let first = s.execute("comment.add", &json!({"x":30,"y":30,"anchor":child,"text":"Check contrast"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("comment.add", &json!({"x":150,"y":150,"text":"Check margin"})).unwrap();
+    let closed = s.execute("comment.add", &json!({"x":10,"y":10,"text":"Already fixed"})).unwrap();
+    s.execute("comment.resolve", &json!({"id":closed["id"]})).unwrap();
+    s.execute("comment.add", &json!({"x":500,"y":500,"text":"Outside"})).unwrap();
+    s.execute("select.set", &json!({"ids":[f]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let label = "Unresolved comments (2)";
+    let menu = tree(&mut u).into_iter().find(|n| n.label() == Some(label) && n.role() == Role::Button).expect("Inspect feedback");
+    assert_eq!(menu.is_expanded(), Some(false));
+    let press = |u: &mut crate::layers_drag_tests::Ui, key, modifiers| {
+        let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        u.frame(vec![event(true), event(false)]);
+        u.frame(vec![]);
+    };
+    press(&mut u, Key::F6, egui::Modifiers::SHIFT);
+    for _ in 0..50 {
+        if crate::a11y::focused_name(&u.ctx) == label {
+            break;
+        }
+        press(&mut u, Key::Tab, egui::Modifiers::NONE);
+    }
+    assert_eq!(crate::a11y::focused_name(&u.ctx), label);
+    press(&mut u, Key::Enter, egui::Modifiers::NONE);
+    u.frame(vec![]);
+    let rows: Vec<_> = tree(&mut u).into_iter().filter(|n| n.role() == Role::MenuItem).collect();
+    let contains = |needle: &str| rows.iter().any(|n| n.label().is_some_and(|s| s.contains(needle)));
+    assert!(contains("Check margin"));
+    assert!(!contains("Already fixed") && !contains("Outside"));
+    let item = rows.iter().find(|n| n.label().is_some_and(|s| s.contains("Check contrast"))).unwrap();
+    click(&mut u, centre(item));
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.comments.open, Some(first));
+    assert_eq!(u.app.ui.right_tab, crate::RightTab::Inspect);
+    u.app.run("comment.resolve", json!({"id":first}));
+    assert!(tree(&mut u).iter().any(|n| n.label() == Some("Unresolved comments (1)")));
+}
+
 /// The Status section's Focus view button.
 fn focus_button(u: &mut crate::layers_drag_tests::Ui) -> Node {
     tree(u).into_iter().find(|n| n.role() == Role::Button && n.label() == Some("Focus view")).expect("the Focus view button")

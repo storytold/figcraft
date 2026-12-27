@@ -100,6 +100,8 @@ pub struct DevUi {
     pub filter: usize,
     pub categories: CategoryFilter,
     pub compare: Option<crate::dev_compare::CompareView>,
+    feedback_key: Option<(u64, u64, NodeId)>,
+    feedback_count: usize,
     annotated: Vec<NodeId>,
     annotated_key: Option<(u64, u64, NodeId)>,
     /// The measurements kept on the current page, with their lines.
@@ -967,8 +969,46 @@ pub fn status(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                 }
             }
         });
+        if !previewing {
+            unresolved_threads(app, ui, doc, *id);
+        }
     }
     ui.add_space(4.0);
+}
+
+/// Use the same frame and resolution rules as comment.list. Finding the frame under a loose
+/// pin can walk the whole page, so keep the count until the selection or document changes.
+fn unresolved_threads(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId) {
+    use figcraft_engine::cmd::comment::{self, Filter, Query};
+
+    let Some(page) = doc.node(id).and_then(|n| n.parent).filter(|p| doc.pages.contains(p)) else { return };
+    let Ok(ds) = app.session.ds() else { return };
+    let key = (ds.uid, ds.revision, id);
+    let list = || comment::query(doc, &Query { page: Some(page), frame: Some(id), filter: Filter::Open, ..Query::default() }, "", None);
+    let dev = &mut app.ui.dev;
+    if dev.feedback_key != Some(key) {
+        dev.feedback_count = list().len();
+        dev.feedback_key = Some(key);
+    }
+    if dev.feedback_count == 0 {
+        return;
+    }
+    let label = trf("Unresolved comments ({n})", &[("n", &dev.feedback_count)]);
+    row(ui, 32.0, |ui| {
+        let resp = widgets::dropdown(ui, &label, ui.available_width(), None);
+        crate::a11y::menu_button(&resp, &label, crate::a11y::menu_open(&resp));
+        menu_popup(&resp).show(|ui| {
+            let width = ui.ctx().content_rect().width().min(300.0) - 48.0;
+            for (i, c) in list().into_iter().enumerate() {
+                let excerpt: String = c.first.text.chars().take(80).map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
+                let text = widgets::elide_font(ui, &format!("{}. {excerpt}", i + 1), width, regular(11.0));
+                if ui.push_id(c.id, |ui| menu_item(ui, &text, "")).inner {
+                    app.run("comment.open", json!({"id": c.id, "view":"center"}));
+                    ui.close();
+                }
+            }
+        });
+    });
 }
 
 /// The selected layer's annotations: each note editable in place with its pinned properties (click
