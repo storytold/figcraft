@@ -14,9 +14,9 @@ use crate::{Invite, NetLink};
 const SESSION: u64 = 7;
 
 /// Held by each test here that opens a port through a link: they share the line of one app
-/// ([`Leaving::shared`]) and its ports. Side by side, one test's forward could take the port that
-/// another one, quitting, had just given up, and take what that waits for out of the line with it.
-/// In an app every session quits together, so whoever took it is waited for instead.
+/// ([`Leaving::shared`]) and its ports. Quitting waits for all of the line and tells of every port
+/// in it, so side by side one test would hear of another's, which is still open. In an app every
+/// session quits together.
 fn one_app() -> std::sync::MutexGuard<'static, ()> {
     static APP: Mutex<()> = Mutex::new(());
     APP.lock().unwrap_or_else(PoisonError::into_inner)
@@ -181,7 +181,7 @@ fn a_new_session_is_never_behind_a_port_left_open() {
     let (r, home) = router(Home { ip: PUBLIC.into(), keeps: true, ..Home::default() });
     let mut link = open_through(r);
     link.leave(SESSION);
-    let left: u16 = home.lock().unwrap().inside.parse().unwrap();
+    let left: u16 = home.lock().unwrap().open.values().next().unwrap().parse().unwrap();
     for private in [false, true] {
         assert!(share(Some(left), network, private).unwrap_err().contains("other networks"));
         assert!(PORTS.into_iter().all(|p| share(Some(p), network, private).is_err()));
@@ -203,7 +203,7 @@ fn a_session_listens_for_other_networks_only_while_they_are_let_in() {
     let host = link.host_handle(SESSION).unwrap();
     let door = host.door().expect("the port is open");
     assert!(PORTS.contains(&door) && door != host.addr().port());
-    assert_eq!(home.lock().unwrap().inside, door.to_string());
+    assert!(home.lock().unwrap().open.values().eq([&door.to_string()]));
     link.outside(SESSION, false).unwrap();
     assert_eq!(link.host_handle(SESSION).unwrap().door(), None);
 

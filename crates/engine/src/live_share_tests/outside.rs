@@ -114,6 +114,27 @@ fn a_repeat_that_fails_at_once_doesnt_stay_open() {
     assert_eq!((&now["link"], &now["private"]["invites"][0]["near"]), (&own, &Value::Null));
 }
 
+/// A request that can't be read, while other networks are let in: it is refused before the router is
+/// asked for anything, so they still are, and `collab.peers` says so. Only a request to stop does.
+#[test]
+fn a_refused_request_leaves_what_is_open_open() {
+    let (mut s, script) = session();
+    ex(&mut s, "collab.share", json!({"via": "private"}));
+    ex(&mut s, "collab.outside", json!({}));
+    script.lock().unwrap().events.push(is_open(1));
+    s.live_poll();
+    let open = ex(&mut s, "collab.peers", json!({}));
+    assert_eq!(open["private"]["outside"], json!({"status": "open", "address": AT}));
+    for p in [json!({"on": "false"}), json!({"on": 0}), json!({"on": null}), json!({"on": [false]}), json!("off")] {
+        err(&mut s, "collab.outside", p.clone());
+        let now = ex(&mut s, "collab.peers", json!({}));
+        assert_eq!((&now["private"], &now["link"]), (&open["private"], &open["link"]), "{p}");
+        assert_eq!(script.lock().unwrap().outside, [true], "{p}: the transport isn't asked");
+    }
+    ex(&mut s, "collab.outside", json!({"on": false}));
+    assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"], json!({"status": "off"}));
+}
+
 /// Where to listen, given without saying that this app hosts: the file isn't put on a server, and
 /// the error names what to add. A share from here takes both, and goes on when asked again.
 #[test]

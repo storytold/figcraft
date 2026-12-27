@@ -3095,9 +3095,16 @@ only: a host stops hosting it, a guest leaves it.
   remove outside port `port`, so remove the FigCraft entry for that port in its settings; it stays
   `kept` until a private session of this app, this one or another, opens that same port on that
   router). Turned off, or closed by the router, it turns away whoever came that way and still waits
-  (their invite stays valid); people already let in stay. `collab.outside` that fails leaves it
-  closed, with status `failed`, also when it was open before. Quitting the app waits for
-  the router to close the port, at most 8.5 seconds; a port it kept, or gave no word on by then, is told at the next start. The router
+  (their invite stays valid); people already let in stay. A `collab.outside` request that
+  is refused changes nothing, so what was open stays open: `{"on": "false"}` (`on` must be `true` or
+  `false`), no private session, or automation roots that confine the app. An attempt to open that
+  fails is different: it leaves other networks closed, also when they were open before, with status
+  `failed` (or `kept`, when the router still has a port of an earlier attempt). So don't take an error for closed: read
+  `private.outside.status` in `collab.peers`. `off` and `failed`: closed. `asking` and `open`: not
+  closed. `kept`: the session lets nobody in that way any more, but the router may still have the
+  port open. After `{"on": false}` the status is `off` at once, and becomes `kept` a moment later if
+  the router didn't remove the port (within some 10 seconds, longer if it was still busy with an earlier request). Quitting the app waits for
+  the router to close the port, at most 10.5 seconds; a port it kept, or gave no word on by then, is told at the next start. The router
   leads people to one of ports 47901 to 47916, on which the session listens only while this is on; `port`
   can't name one of them for a session on the network. While
   automation roots confine the app, `collab.invite`, `collab.admit`, `collab.decline` and
