@@ -19,6 +19,11 @@ impl Session {
         )
     }
 
+    /// The file in front (a branch tab: its main file) is one its page keeps ([`DocState::hosted`]).
+    pub fn front_is_hosted(&self) -> bool {
+        self.docs.get(crate::branches::file_tab(self)).is_some_and(|d| d.hosted)
+    }
+
     /// Lets the UI distinguish explicit file selection from temporary request routing.
     pub fn document_selection_revision(&self) -> u64 {
         self.document_selection_revision

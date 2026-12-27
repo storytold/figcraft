@@ -161,9 +161,15 @@ pub(crate) fn file_row(ui: &Ui, t: &Tokens, r: Rect, resp: &Response, row: &File
 /// A row of Recents' own lists: laid out in place, named for screen readers, ringed with the
 /// keyboard on it; true when chosen.
 pub(crate) fn listed(ui: &mut Ui, t: &Tokens, id: Id, height: f32, row: &FileRow) -> bool {
+    listed_as(ui, t, id, height, row, row.name)
+}
+
+/// [`listed`], named `said` for screen readers (the row's name and what else it shows, such as a
+/// folder's colour).
+pub(crate) fn listed_as(ui: &mut Ui, t: &Tokens, id: Id, height: f32, row: &FileRow, said: &str) -> bool {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(640.0), height), Sense::hover());
     let mut resp = ui.interact(r, id, Sense::click());
-    a11y::button(&resp, row.name);
+    a11y::button(&resp, said);
     if file_row(ui, t, r, &resp, row) {
         // Cut to fit: in full on hover.
         resp = resp.on_hover_text(format!("{}\n{}", row.name, row.detail));

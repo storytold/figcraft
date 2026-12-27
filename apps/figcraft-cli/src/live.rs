@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use craft_control::agents::{self, AgentSettings, Consent, HeadlessFolders, Live, LiveConfig, Route, WhenAppClosed, Window};
 use craft_control::auth;
 use figcraft_engine::file_access::{Roots, confined};
-use figcraft_mcp::{Attached, Backend, CallFailure, Headless};
+use figcraft_mcp::{Attached, Backend, CallFailure, DesignDocument, Headless};
 use serde_json::Value;
 
 /// FigCraft's id in the ArtCraft Launcher's app list.
@@ -165,9 +165,23 @@ fn checks_within(a: &mut Attached) -> Result<(), String> {
     }
 }
 
+/// Both discovery and ordinary calls must sign in and enforce the same automation roots.
+fn attach(w: &Window, roots: &Roots, timeout: Option<std::time::Duration>) -> Result<Attached, String> {
+    let mut a = Attached::signed_in(&w.addr(), w.token.clone()).map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?;
+    checks_within(&mut a)?;
+    let a = a.within(roots);
+    match timeout {
+        Some(t) => a.with_timeout(t).map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr())),
+        None => Ok(a),
+    }
+}
+
 /// The MCP backend that routes each call ([`Options`]).
 pub struct LiveBackend {
     live: Live<WindowRoute, Session>,
+    config_dir: PathBuf,
+    roots: Roots,
+    timeout: Option<std::time::Duration>,
 }
 
 impl LiveBackend {
@@ -176,24 +190,15 @@ impl LiveBackend {
         let write_root = write_roots.first().cloned();
         let default_folder = agents::default_folder(APP_NAME);
         let headless_default = default_folder.clone();
+        let window_roots = roots.clone();
         let mut cfg = LiveConfig::new(
             APP_NAME,
-            config_dir,
+            config_dir.clone(),
             move |dir: &Path| {
                 let (saved_consent, settings) = saved(dir);
                 Consent::new(consent(saved_consent), settings)
             },
-            move |w: &Window| {
-                let mut a =
-                    Attached::signed_in(&w.addr(), w.token.clone()).map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?;
-                checks_within(&mut a)?;
-                let a = a.within(&roots);
-                let a = match timeout {
-                    Some(t) => a.with_timeout(t).map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?,
-                    None => a,
-                };
-                Ok(Arc::new(Mutex::new(a)))
-            },
+            move |w: &Window| Ok(Arc::new(Mutex::new(attach(w, &window_roots, timeout)?))),
             move |folders: &HeadlessFolders| session(folders, &write_roots, &servers, headless_default.as_deref()),
         );
         cfg.read_roots = read_roots;
@@ -201,7 +206,7 @@ impl LiveBackend {
         cfg.default_folder = default_folder;
         cfg.launch = launch;
         cfg.when_closed = when_closed;
-        Self { live: Live::new(cfg) }
+        Self { live: Live::new(cfg), config_dir, roots, timeout }
     }
 
     /// Run `window` or `headless` on the route the next call takes.
@@ -230,6 +235,18 @@ impl Backend for LiveBackend {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let p = params.clone();
         self.route(|w| w.call(method, params), |h| h.call(method, p))
+    }
+
+    fn list_design_documents(&mut self) -> Result<Vec<DesignDocument>, String> {
+        // An established headless session stays headless. Let the router recheck consent
+        // and confine the walk to the current session’s roots.
+        if matches!(self.live.current(), Some(Route::Headless(_))) {
+            return self.route(figcraft_mcp::design_documents, figcraft_mcp::design_documents);
+        }
+        // Otherwise resolving could start the app or pin a new headless session. Attach only
+        // to an open window and keep the whole walk, including deeper layers, on that connection.
+        let Some(window) = agents::find_window(&self.config_dir, APP_NAME)? else { return Ok(Vec::new()) };
+        figcraft_mcp::design_documents(&mut attach(&window, &self.roots, self.timeout)?)
     }
 
     fn call_with_outcome(&mut self, method: &str, params: Value) -> Result<Value, CallFailure> {

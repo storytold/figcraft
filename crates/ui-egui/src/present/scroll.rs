@@ -57,7 +57,7 @@ impl Presenter {
     /// Move a fling on to `now`; true while it is still moving.
     pub(super) fn step_fling(&mut self, now: f64) -> bool {
         let Some(mut f) = self.fling.take() else { return false };
-        let Some(base) = self.doc.as_ref() else { return false };
+        let Some(base) = self.base() else { return false };
         let r = self.limits(base, f.target);
         let x = self.offset(f.target);
         let dt = (now - f.at).clamp(0.0, 0.25);
@@ -113,7 +113,7 @@ impl Presenter {
 
     /// Scroll the presented frame to `(x, y)` (page units, clamped to what it can scroll).
     pub fn scroll_to(&mut self, x: f64, y: f64) {
-        let Some(doc) = self.doc.as_ref() else { return };
+        let Some(doc) = self.base() else { return };
         if !x.is_finite() || !y.is_finite() {
             return;
         }

@@ -29,7 +29,7 @@ fn follow_drag(p: &mut Presenter, pos: Option<egui::Pos2>, down: bool, now: f64)
 fn release_drag_scroll(p: &mut Presenter, l: &Layout, down: bool, velocity: Vec2, now: f64) {
     if !down && let Some((t, _)) = p.drag_scroll.take() {
         let u = units_per_point(t, l.scale);
-        let r = p.doc.as_ref().map_or((0.0, 0.0), |b| p.limits(b, t));
+        let r = p.base().map_or((0.0, 0.0), |b| p.limits(b, t));
         let along = |v: f32, r: f64| if r > 0.0 { -f64::from(v) * u } else { 0.0 };
         p.fling = Some(Fling { target: t, vel: (along(velocity.x, r.0), along(velocity.y, r.1)), decay: DECAY_DRAG, bounce: true, at: now });
     }
@@ -131,7 +131,7 @@ fn wheel_scroll(p: &mut Presenter, l: &Layout, base: &Document, targets: Vec<Scr
 /// screen. The device body stays in place even when the drag begins outside its screen.
 /// Panning the whole view remains available only without a mobile device.
 fn begin_drag_scroll(p: &mut Presenter, doc: &Document, root: NodeId, place: &Place, start: Pos2, d: Vec2) {
-    if let Some(base) = p.doc.clone() {
+    if let Some(base) = p.base().cloned() {
         let horizontal = d.x.abs() >= d.y.abs();
         let scrolls = scrollers_at(p, &base, doc, root, place, start);
         let on_axis = |range: (f64, f64)| if horizontal { range.0 > 0.0 } else { range.1 > 0.0 };
@@ -154,7 +154,7 @@ fn begin_drag_scroll(p: &mut Presenter, doc: &Document, root: NodeId, place: &Pl
 fn drag_scrolls(p: &mut Presenter, ctx: &egui::Context, l: &Layout, down: bool, pos: Option<Pos2>) {
     if down
         && let (Some((t, from)), Some(start), Some(q)) = (p.drag_scroll, p.press, pos)
-        && let Some(base) = p.doc.as_ref()
+        && let Some(base) = p.base()
     {
         let (d, u) = (q - start, units_per_point(t, l.scale));
         let r = p.limits(base, t);
@@ -524,7 +524,7 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
     // pans a view bigger than the window. When it stops it coasts on, slowing down.
     if wheel != Vec2::ZERO
         && let Some(q) = pos
-        && let Some(base) = p.doc.clone()
+        && let Some(base) = p.base().cloned()
     {
         let mut targets: Vec<Scroller> = scrollers_at(p, &base, doc, root, &place, q).into_iter().map(Scroller::Frame).collect();
         if p.pan_range != (0.0, 0.0) {
@@ -553,7 +553,7 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
         p.press = pos;
         p.dragged = false;
         // Pressing catches a fling (one springing back from past an end carries on).
-        let overscrolled = |f: &Fling| p.doc.as_ref().is_some_and(|b| clamp_scroll(p.offset(f.target), p.limits(b, f.target)) != p.offset(f.target));
+        let overscrolled = |f: &Fling| p.base().is_some_and(|b| clamp_scroll(p.offset(f.target), p.limits(b, f.target)) != p.offset(f.target));
         p.fling = p.fling.filter(overscrolled);
         p.wheel = None;
         if let (Some((_, _, orect)), Some(o), Some(q)) = (l.overlays.last(), p.overlays.last(), pos)
