@@ -366,7 +366,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Puts `image` in `paint`, keeping its fill mode, crop, position and adjustments; a paint that
 /// isn't an image becomes one, filling its layer.
-fn set_image(paint: &mut Paint, image: &str) {
+pub(crate) fn set_image(paint: &mut Paint, image: &str) {
     match &mut paint.kind {
         PaintKind::Image(img) => {
             if img.image != image {
