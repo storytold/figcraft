@@ -205,6 +205,8 @@ pub enum Via {
     Online,
     /// From this app, to people on the same network.
     Local,
+    /// From this app, to people with an invite of their own whom you let in one by one.
+    Private,
 }
 
 /// One way into a shared file: an invite link, and the join code that stands for it.
@@ -258,7 +260,8 @@ pub struct Share {
     pub via: Via,
     /// Online: the server's address as it was given (it may carry the server's key: never shown).
     pub server: String,
-    /// What the code shown lets people do.
+    /// What the code shown lets people do. Privately each invite has its own instead: ask
+    /// [`Live::shared_access`](super::Live::shared_access).
     pub access: Access,
     /// What others join with now. `None`: on its way, or (online) not shared at the moment: the
     /// file is on the server, open only to its owner.
@@ -266,6 +269,11 @@ pub struct Share {
 }
 
 impl Share {
+    /// Others can get in now: with its links, or (privately) by asking the host.
+    pub fn is_shared(&self) -> bool {
+        self.links.is_some() || self.via == Via::Private
+    }
+
     /// The way in to show: the one for [`access`](Self::access).
     fn shown(&self) -> Option<&SharedLink> {
         self.links.as_ref()?.of(self.access)
