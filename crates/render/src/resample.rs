@@ -171,7 +171,7 @@ pub(crate) fn system(src: &Pixmap, m: Transform, area: IntRect, clip: Rect) -> O
     let (rows, high) = scaled_axis((area.y(), area.height() as usize), (ty, sy), src.height() as usize)?;
     let (mut cols, mut rows) = (cols, rows);
     let small = scaled(src, (&mut cols, wide), (&mut rows, high), plain)?;
-    let small = small.as_ref().unwrap_or(src);
+    let small = small.as_ref().map_or(src, |(p, _)| p);
     end_at(&mut cols, area.x(), (clip.left().into(), clip.right().into()), (tx, tx + shown_x));
     end_at(&mut rows, area.y(), (clip.top().into(), clip.bottom().into()), (ty, ty + shown_y));
     weighted(small, &cols, &rows)
@@ -253,7 +253,12 @@ fn scaled_axis((start, n): (i32, usize), (t, s): (f64, f64), len: usize) -> Opti
 /// The part of `src`, scaled to `wide` by `high` pixels, that `cols` and `rows` show, which then
 /// count from its corner; `None` inside for an image that keeps its size. With `plain` each pixel is
 /// the one under its middle, unblended.
-fn scaled(src: &Pixmap, (cols, wide): (&mut [Span], usize), (rows, high): (&mut [Span], usize), plain: bool) -> Option<Option<Pixmap>> {
+fn scaled(
+    src: &Pixmap,
+    (cols, wide): (&mut [Span], usize),
+    (rows, high): (&mut [Span], usize),
+    plain: bool,
+) -> Option<Option<(Pixmap, crate::layer_budget::Held)>> {
     let (w, h) = (src.width() as usize, src.height() as usize);
     if wide == w && high == h {
         return Some(None);
@@ -279,7 +284,8 @@ fn scaled(src: &Pixmap, (cols, wide): (&mut [Span], usize), (rows, high): (&mut 
     let same = |range: std::ops::Range<usize>| range.map(|first| Span { first, weights: vec![1.0] }).collect::<Vec<_>>();
     let _held = crate::layer_budget::Held::take(across.len() as u32, (end - top) as u32, 1)?;
     let half = weighted(src, &across, &same(top..end))?;
-    weighted(&half, &same(0..across.len()), &down).map(Some)
+    let held = crate::layer_budget::Held::take(across.len() as u32, down.len() as u32, 1)?;
+    weighted(&half, &same(0..across.len()), &down).map(|p| Some((p, held)))
 }
 
 /// The first of `len` pixels that pixel `at` of the `whole` they are scaled down to shows, and the
