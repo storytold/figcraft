@@ -206,8 +206,9 @@ fn scaled_by_the_system(ctx: &Ctx, p: &Paint, (w, h): (f64, f64), path: &tiny_sk
     }
     let takes = |placed| crate::resample::takes(device.pre_concat(placed));
     let (image, transform) = crate::paint::whole_image(img, (w, h), ctx.time, ctx.doc, takes)?;
+    let covers = crate::paint::covers_box(img, f64::from(image.width()), f64::from(image.height()), w, h);
     on_device_pixels(path, xf, limit, p.opacity.clamp(0.0, 1.0), |device, area, clip| {
-        crate::resample::system(&image, device.pre_concat(transform), area, clip)
+        crate::resample::system(&image, device.pre_concat(transform), area, clip, covers)
     })
 }
 
@@ -234,7 +235,7 @@ fn system_tile(ctx: &Ctx, img: &ImagePaint, device: Transform, opacity: f32) -> 
     let pixmap = if (tw as u32, th as u32) == (image.width(), image.height()) {
         image
     } else {
-        std::sync::Arc::new(crate::resample::system(&image, onto, area, area.to_rect())?)
+        std::sync::Arc::new(crate::resample::system(&image, onto, area, area.to_rect(), false)?)
     };
     Some(Prepared::Pattern {
         pixmap,

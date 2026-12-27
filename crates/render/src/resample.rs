@@ -142,13 +142,14 @@ fn spans(start: i32, n: usize, clip: (f64, f64), t: f64, s: f64, len: usize) -> 
 /// - what that leaves, a fraction of a pixel or an enlargement, blends neighbours by [`BLENDS`].
 ///
 /// The image ends where its own edge cuts a pixel; not again where the edge of `clip` (the shape it
-/// fills, in device pixels) does, which fades it once already.
-pub(crate) fn system(src: &Pixmap, m: Transform, area: IntRect, clip: Rect) -> Option<Pixmap> {
+/// fills, in device pixels) does, which fades it once already. One that `goes_on` shows its edge pixels
+/// past its edge instead, for a stroke round the box it covers.
+pub(crate) fn system(src: &Pixmap, m: Transform, area: IntRect, clip: Rect, goes_on: bool) -> Option<Pixmap> {
     let ((mut sx, tx), (mut sy, ty)) = straight(m)?;
     let (shown_x, shown_y) = (sx * f64::from(src.width()), sy * f64::from(src.height()));
     let fraction = |s: f64, len: u32| ((1.0 / s.abs()).round() * s.abs() - 1.0).abs() * f64::from(len) < 0.01;
     let see_through = || src.data().as_chunks::<4>().0.iter().any(|p| p[3] < 255);
-    let plain = fraction(sx, src.width()) && fraction(sy, src.height()) && see_through();
+    let whole = fraction(sx, src.width()) && fraction(sy, src.height());
     // The half drawn from, with its share of the layers' budget: none is held where none is made.
     let mut half: Option<(Pixmap, crate::layer_budget::Held)> = None;
     loop {
@@ -170,10 +171,12 @@ pub(crate) fn system(src: &Pixmap, m: Transform, area: IntRect, clip: Rect) -> O
     let (cols, wide) = scaled_axis((area.x(), area.width() as usize), (tx, sx), src.width() as usize)?;
     let (rows, high) = scaled_axis((area.y(), area.height() as usize), (ty, sy), src.height() as usize)?;
     let (mut cols, mut rows) = (cols, rows);
-    let small = scaled(src, (&mut cols, wide), (&mut rows, high), plain)?;
+    let small = scaled(src, (&mut cols, wide), (&mut rows, high), &|| whole && see_through())?;
     let small = small.as_ref().map_or(src, |(p, _)| p);
-    end_at(&mut cols, area.x(), (clip.left().into(), clip.right().into()), (tx, tx + shown_x));
-    end_at(&mut rows, area.y(), (clip.top().into(), clip.bottom().into()), (ty, ty + shown_y));
+    if !goes_on {
+        end_at(&mut cols, area.x(), (clip.left().into(), clip.right().into()), (tx, tx + shown_x));
+        end_at(&mut rows, area.y(), (clip.top().into(), clip.bottom().into()), (ty, ty + shown_y));
+    }
     weighted(small, &cols, &rows)
 }
 
@@ -257,12 +260,13 @@ fn scaled(
     src: &Pixmap,
     (cols, wide): (&mut [Span], usize),
     (rows, high): (&mut [Span], usize),
-    plain: bool,
+    plain: &dyn Fn() -> bool,
 ) -> Option<Option<(Pixmap, crate::layer_budget::Held)>> {
     let (w, h) = (src.width() as usize, src.height() as usize);
     if wide == w && high == h {
         return Some(None);
     }
+    let plain = plain();
     // What of the scaled image shows, and what each of its pixels is made of.
     let made = |shown: &mut [Span], len: usize, whole: usize| -> Option<Vec<Span>> {
         let first = shown.iter().map(|s| s.first).min()?;
