@@ -2905,7 +2905,9 @@ only: a host stops hosting it, a guest leaves it.
   `url` are, as online. `port` and `bind` say where this app hosts the document: without
   `via: "local"` it would go online, so they are refused. An option given as `null`, a list or an
   object is refused in the commands that share (`collab.share`, `collab.host`, `collab.publish`), and
-  nothing is shared: leave an option out for its default. So are parameters that aren't an object. **Calling it publishes the
+  nothing is shared: leave an option out for its default. So are parameters that aren't an object, except
+  `params: null` in `run_command` and `batch`, which is the same as leaving `params` out: the
+  defaults, so `collab.share` goes online. **Calling it publishes the
   document to a server other people run: do it only when asked to share.** `collab.stop {}` stops
   the sharing. Local: the session ends for everyone (`{ended: true}`). Online: `{ended: false,
   shared: false}`: the others' links and codes are revoked and they are disconnected at once (with
