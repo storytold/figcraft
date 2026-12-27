@@ -13,6 +13,15 @@ use crate::{Invite, NetLink};
 
 const SESSION: u64 = 7;
 
+/// Held by each test here that opens a port through a link: they share the line of one app
+/// ([`Leaving::shared`]) and its ports. Side by side, one test's forward could take the port that
+/// another one, quitting, had just given up, and take what that waits for out of the line with it.
+/// In an app every session quits together, so whoever took it is waited for instead.
+fn one_app() -> std::sync::MutexGuard<'static, ()> {
+    static APP: Mutex<()> = Mutex::new(());
+    APP.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Where the fake router is told to lead people: the same port, at the address it knows this
 /// computer by. (The session listens on this computer only.)
 fn as_seen(at: SocketAddrV4) -> SocketAddrV4 {
@@ -50,6 +59,7 @@ fn open_through(r: Router) -> NetLink {
 /// before: its forward is no session's any more, and still has the port to close.
 #[test]
 fn quitting_closes_the_port_on_a_slow_router() {
+    let _app = one_app();
     for turned_off_first in [false, true] {
         let (r, home) = router(Home { ip: PUBLIC.into(), slow_lookup: Duration::from_millis(1200), ..Home::default() });
         let mut link = open_through(r);
@@ -65,6 +75,7 @@ fn quitting_closes_the_port_on_a_slow_router() {
 /// The router refuses as the app quits: it is told after the sessions are over, for the next start.
 #[test]
 fn a_port_the_router_keeps_as_the_app_quits_is_told() {
+    let _app = one_app();
     let (r, _home) = router(Home { ip: PUBLIC.into(), keeps: true, ..Home::default() });
     let mut link = open_through(r);
     link.finish();
@@ -113,6 +124,7 @@ fn a_port_the_router_says_nothing_about_as_the_app_quits_is_told() {
 /// for someone on the same network: many home routers don't lead them back in from outside.
 #[test]
 fn an_invite_keeps_a_way_in_for_people_on_the_same_network() {
+    let _app = one_app();
     let (r, _home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
     let mut link = open_through(r);
     let own = link.host_handle(SESSION).unwrap().addr().to_string();
@@ -144,6 +156,7 @@ fn share(port: Option<u16>, bind: Bind, private: bool) -> Result<u16, String> {
 /// never ends up behind it, private or not: it would be open to the internet unasked.
 #[test]
 fn a_new_session_is_never_behind_a_port_left_open() {
+    let _app = one_app();
     let network = Bind::Addr(Ipv4Addr::UNSPECIFIED.into());
     let (r, home) = router(Home { ip: PUBLIC.into(), keeps: true, ..Home::default() });
     let mut link = open_through(r);
@@ -164,6 +177,7 @@ fn a_new_session_is_never_behind_a_port_left_open() {
 /// session listens there only while its host lets other networks in and the router does too.
 #[test]
 fn a_session_listens_for_other_networks_only_while_they_are_let_in() {
+    let _app = one_app();
     let (r, home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
     let mut link = open_through(r);
     let host = link.host_handle(SESSION).unwrap();
