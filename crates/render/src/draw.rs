@@ -1566,7 +1566,9 @@ fn letters_on_pixels(n: &Node, xf: Affine) -> Option<(BezPath, FillRule)> {
     let to_box = Affine::translate((0.0, dy));
     let mut all = BezPath::new();
     for g in &layout.glyphs {
-        all.extend(g.pixel_path(xf * to_box).unwrap_or_else(|| g.path()));
+        // A picture's own outline isn't what is drawn: it stays as designed.
+        let held = if g.color(1.0).is_some() { None } else { g.pixel_path(xf * to_box) };
+        all.extend(held.unwrap_or_else(|| g.path()));
     }
     for d in &layout.decorations {
         all.extend(d.path());

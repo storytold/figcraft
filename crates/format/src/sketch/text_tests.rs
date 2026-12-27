@@ -310,8 +310,18 @@ fn texts_drawn_as_shapes_are_marked() {
         group("Several", vec![rect("Box", 0.0, 0.0, 40.0, 20.0), cut]),
         mask,
     ];
+    // A shadow that is off changes nothing, and a blend mode of the layer's own stays.
+    let mut multiplied = layers[2].clone();
+    (multiplied["name"], multiplied["do_objectID"]) = (json!("Multiplied"), json!("Multiplied"));
+    multiplied["style"]["shadows"] =
+        json!([{"_class": "shadow", "isEnabled": false, "blurRadius": 4, "color": {"red": 0, "green": 0, "blue": 0, "alpha": 1}}]);
+    multiplied["style"]["contextSettings"] = json!({"_class": "graphicsContextSettings", "blendMode": 2, "opacity": 1});
+    let mut layers = layers;
+    layers.insert(3, multiplied);
     let (doc, _) = open(layers);
     let how = |name: &str| data(&doc, name).outlined;
+    assert_eq!(how("Multiplied"), Letters);
+    assert_eq!(doc.nodes().find(|n| n.name == "Multiplied").unwrap().blend, figcraft_doc::color::BlendMode::Multiply);
     assert_eq!(["Plain", "Turned", "Blended", "Only", "Operand", "Mask"].map(how), [No, Letters, Letters, Shape, Letters, Letters]);
     assert_eq!(doc.nodes().find(|n| n.name == "Blended").unwrap().blend, figcraft_doc::color::BlendMode::Normal, "in a group of its own");
 }

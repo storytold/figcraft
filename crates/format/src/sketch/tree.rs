@@ -391,8 +391,9 @@ pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
 /// glass or a blur the fills blend with what those show.
 fn blended_fills(node: &JsonMap<String, Value>) -> bool {
     let fills = node.get("fills").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    let bare = node.get("effects").and_then(Value::as_array).is_none_or(Vec::is_empty);
-    let mut fills = fills.iter().filter(|f| f.get("visible").and_then(Value::as_bool) != Some(false));
+    let shows = |v: &&Value| v.get("visible").and_then(Value::as_bool) != Some(false);
+    let bare = node.get("effects").and_then(Value::as_array).is_none_or(|e| !e.iter().any(|e| shows(&e)));
+    let mut fills = fills.iter().filter(shows);
     bare && fills.clone().count() > 1 && fills.any(|f| f.get("blendMode").and_then(Value::as_str).is_some_and(|b| b != "NORMAL"))
 }
 
@@ -408,7 +409,10 @@ pub(crate) fn styles(cx: &mut Cx, l: &Value, w: f64, h: f64, node: &mut JsonMap<
         // system's text drawing, in a group of its own. One in a combined shape is that shape's path.
         if str_field(l, "_class") == Some("text") && blended_fills(node) {
             super::path::outlined(node, "LETTERS");
-            node.insert("blendMode".into(), json!("NORMAL"));
+            // (One with a blend mode of its own is a group already.)
+            if matches!(node.get("blendMode").and_then(Value::as_str), None | Some("PASS_THROUGH")) {
+                node.insert("blendMode".into(), json!("NORMAL"));
+            }
         }
     }
     // So is one that is turned, if only all the way round.
