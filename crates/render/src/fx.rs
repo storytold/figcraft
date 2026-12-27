@@ -212,24 +212,34 @@ pub(crate) fn keep_within(p: &mut Pixmap, area: figcraft_geom::Rect) {
 /// Core Graphics' own shadows are): its radius in pixels, and the width of the box they
 /// average it over three times each way, a pixel at either end counting in part. Measured on the
 /// edges of black shadows in such exports; between two radii, and past the last, the width goes on in a line.
-const SHADOW_BOXES: [(f64, f64); 17] = [
+const SHADOW_BOXES: [(f64, f64); 27] = [
     (0.0, 1.3),
-    (1.0, 1.4),
+    (0.5, 1.319),
+    (1.0, 1.377),
     (2.0, 1.6),
-    (3.0, 2.05),
-    (4.0, 3.05),
-    (5.0, 3.55),
-    (6.0, 4.5),
-    (7.0, 5.45),
-    (8.0, 6.55),
-    (9.0, 7.8),
-    (9.5, 8.52),
-    (10.0, 9.87),
-    (16.0, 14.97),
-    (30.0, 26.62),
-    (60.0, 51.52),
-    (80.0, 69.7),
-    (100.0, 86.4),
+    (3.0, 2.065),
+    (4.0, 3.068),
+    (5.0, 3.569),
+    (6.0, 4.4545),
+    (7.0, 5.465),
+    (8.0, 6.6),
+    (8.5, 7.231),
+    (9.0, 7.7975),
+    (9.5, 8.504),
+    (10.0, 9.8765),
+    (10.5, 10.311),
+    (11.0, 10.78),
+    (12.0, 11.573),
+    (14.0, 13.27),
+    (16.0, 14.964),
+    (20.0, 18.246),
+    (24.0, 21.579),
+    (30.0, 26.584),
+    (40.0, 34.917),
+    (46.0, 39.884),
+    (60.0, 51.533),
+    (80.0, 69.8),
+    (100.0, 86.23),
 ];
 
 /// The radius (pixels) from which a shadow the system blurs shows no further than one and a half
@@ -263,7 +273,7 @@ pub fn blur_shadow(p: &mut Pixmap, radius: f64, system: bool) {
 }
 
 /// Three box passes along the rows, then three down the columns, by a box `width` pixels wide whose
-/// end pixels count in part: exact between the passes, unlike [`blur`]'s.
+/// end pixels count in part, each pass rounded to whole levels.
 pub(crate) fn part_box_blur(p: &mut Pixmap, width: f64) {
     if !(width.is_finite() && width > 1.0) {
         return;
@@ -273,7 +283,7 @@ pub(crate) fn part_box_blur(p: &mut Pixmap, width: f64) {
     let side = (width - 1.0) / 2.0;
     // Wide as it is however few pixels there are: their share of it is the same. (Past any radius a
     // document can have at a common scale, a limit keeps the rows short.)
-    let (whole, part) = (side.floor().min(65_536.0) as usize, side.fract() as f32);
+    let (whole, part) = (side.floor().min(65_536.0) as usize, side.fract());
     let n = p.data().len() / 4;
     let mut a = vec![[0u8; 4]; n];
     let mut b = vec![[0u8; 4]; n];
@@ -284,7 +294,7 @@ pub(crate) fn part_box_blur(p: &mut Pixmap, width: f64) {
 }
 
 /// Each `w`-pixel row of `src` through three passes of [`part_box_blur`]'s box into `dst`.
-fn part_box_rows(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, whole: usize, part: f32) {
+fn part_box_rows(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, whole: usize, part: f64) {
     if w == 0 {
         return;
     }
@@ -311,11 +321,12 @@ fn part_box_rows(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, whole: usize, p
     });
 }
 
-/// `src` averaged over `whole` pixels to either side and `part` of the next ones into `dst`.
-fn part_box(src: &[[f32; 4]], dst: &mut [[f32; 4]], whole: usize, part: f32) {
-    let width = 2.0 * (whole as f32 + part) + 1.0;
+/// `src` averaged over `whole` pixels to either side and `part` of the next ones into `dst`, to whole
+/// levels.
+fn part_box(src: &[[f32; 4]], dst: &mut [[f32; 4]], whole: usize, part: f64) {
+    let width = 2.0 * (whole as f64 + part) + 1.0;
     let at = |i: Option<usize>| i.and_then(|i| src.get(i)).copied().unwrap_or([0.0; 4]);
-    // The sum of the whole pixels: of whole bytes at first, and exact enough at 32 bits after.
+    // The sum of the whole pixels.
     let mut sum = [0.0_f64; 4];
     let add = |sum: &mut [f64; 4], p: [f32; 4], by: f64| sum.iter_mut().zip(p).for_each(|(s, v)| *s += f64::from(v) * by);
     for i in 0..=whole {
@@ -324,8 +335,9 @@ fn part_box(src: &[[f32; 4]], dst: &mut [[f32; 4]], whole: usize, part: f32) {
     for (x, d) in dst.iter_mut().enumerate() {
         let (before, after) = (at(x.checked_sub(whole + 1)), at(Some(x + whole + 1)));
         for (i, o) in d.iter_mut().enumerate() {
-            let ends = (before.get(i).copied().unwrap_or(0.0) + after.get(i).copied().unwrap_or(0.0)) * part;
-            *o = (sum.get(i).copied().unwrap_or(0.0) as f32 + ends) / width;
+            let ends = f64::from(before.get(i).copied().unwrap_or(0.0) + after.get(i).copied().unwrap_or(0.0)) * part;
+            // A hair more: a half is a half however it was worked out, and goes up.
+            *o = ((sum.get(i).copied().unwrap_or(0.0) + ends) / width + 1e-9).round() as f32;
         }
         add(&mut sum, after, 1.0);
         add(&mut sum, at(x.checked_sub(whole)), -1.0);
@@ -425,15 +437,25 @@ pub fn tint(p: &mut Pixmap, color: [f32; 4], system: bool) {
     }
 }
 
-/// What [`tint`] makes of each alpha: the premultiplied pixel of `color` at that coverage. The
-/// `system`'s graphics round a half down, so the faint end of a shadow stops a little sooner.
+/// What [`tint`] makes of each alpha: the premultiplied pixel of `color` at that coverage. An app
+/// that draws with the `system`'s graphics exports the colour premultiplied and cut to whole levels
+/// first, which then take their share to the nearest one (measured on such exports).
 pub fn tints(color: [f32; 4], system: bool) -> [[u8; 4]; 256] {
     let [r, g, b, a] = color;
-    let round = |v: f32| if system { (v - 0.5 - 1e-3).ceil() } else { v.round() };
+    if system {
+        // A hair more: a whole level is one however it was worked out.
+        let level = |c: f32| (f64::from(c) * f64::from(a) * 255.0 + 1e-3).clamp(0.0, 255.0) as u8;
+        let color = [r, g, b, 1.0].map(level);
+        let mut out = [[0u8; 4]; 256];
+        for (i, px) in out.iter_mut().enumerate() {
+            *px = color.map(|c| ((u32::from(c) * i as u32 + 127) / 255) as u8);
+        }
+        return out;
+    }
     let mut out = [[0u8; 4]; 256];
     for (i, px) in out.iter_mut().enumerate() {
         let alpha = i as f32 / 255.0 * a;
-        let q = |c: f32| round(c * alpha * 255.0).clamp(0.0, 255.0) as u8;
+        let q = |c: f32| (c * alpha * 255.0).round().clamp(0.0, 255.0) as u8;
         *px = [q(r), q(g), q(b), q(1.0)];
     }
     out

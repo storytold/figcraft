@@ -165,3 +165,26 @@ fn a_wide_shadow_is_as_faint_on_few_pixels() {
     };
     assert_eq!(middle(1), middle(41));
 }
+
+/// A shadow blurs in whole levels, to the nearest at each pass, and its colour is cut to whole levels before the
+/// blur takes its share: a black one of radius 2 crosses a straight edge in these (as measured on such exports), and
+/// a quarter of black is 63.
+#[test]
+fn a_shadow_crosses_an_edge_in_whole_levels() {
+    let across = |color: Color| {
+        let mut d = Document::new("levels");
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = true;
+        }
+        let id = d.create(page, NodeKind::Rectangle, "Box", -80.0, 0.0, 60.0, 60.0).unwrap();
+        let s = Shadow { color, offset: (50.0, 0.0), radius: 2.0, spread: 0.0, ..Shadow::default() };
+        let n = d.get_mut(id).unwrap();
+        (n.fills, n.effects) = (vec![Paint::solid(Color::WHITE)], vec![Effect { kind: EffectKind::DropShadow(s), visible: true }]);
+        let v = View { origin: (0.0, 0.0), scale: 1.0, width: 60, height: 60 };
+        let p = render_view(&d, page, &v, &Options { background: Some(Color::TRANSPARENT), ..Default::default() }).unwrap();
+        (26..36).map(|x| p.pixel(x, 30).unwrap().alpha()).collect::<Vec<u8>>()
+    };
+    assert_eq!(across(Color::BLACK), [255, 253, 236, 175, 80, 19, 2, 0, 0, 0]);
+    assert_eq!(across(Color { a: 0.25, ..Color::BLACK }), [63, 63, 58, 43, 20, 5, 0, 0, 0, 0]);
+}
