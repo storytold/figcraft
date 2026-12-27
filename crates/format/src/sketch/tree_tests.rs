@@ -298,6 +298,17 @@ fn corners_too_large_for_their_box_share_its_sides() {
     assert_eq!(radii(120.0, 60.0, [80.0, 30.0, 0.0, 0.0]), [60.0, 30.0, 0.0, 0.0]);
     assert_eq!(radii(100.0, 60.0, [80.0, 60.0, 0.0, 0.0]), [50.0, 50.0, 0.0, 0.0]);
     assert_eq!(radii(120.0, 90.0, [1000.0, 10.0, 0.0, 0.0]), [90.0, 10.0, 0.0, 0.0]);
-    // Those that fit are left as they are.
+    // Those that fit are left as they are, and so are four of the same, written once or four times.
     assert_eq!(radii(120.0, 90.0, [20.0, 30.0, 40.0, 5.0]), [20.0, 30.0, 40.0, 5.0]);
+    assert_eq!(radii(120.0, 60.0, [80.0; 4]), [80.0; 4]);
+}
+
+/// An instance's corners have its own size to fit in, not its symbol's.
+#[test]
+fn an_instances_corners_fit_its_own_size() {
+    let corners = json!({"_class": "MSImmutableStyleCorners", "radii": [80, 30, 0, 0], "style": 1});
+    let mut m = styled(master("M", "S", "Main", 120.0, 60.0, vec![]), "corners", corners);
+    m["groupBehavior"] = json!(1);
+    let (doc, _) = open(vec![m, instance("Large", "S", 0.0, 100.0, 240.0, 120.0, &[])]);
+    assert_eq!(node(&doc, "Large").corners.radii, [80.0, 30.0, 0.0, 0.0]);
 }
