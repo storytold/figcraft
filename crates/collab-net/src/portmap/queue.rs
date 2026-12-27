@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -80,6 +80,21 @@ impl Leaving {
         let (ahead, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut all.1).into_iter().partition(|l| l.port == port && l.place < place);
         all.1 = rest;
         ahead.into_iter().map(|l| l.done).collect()
+    }
+
+    /// Wait until it is the turn of the forward at `place`, for `port` ([`turn`]), and say whether it
+    /// came within `limit`. One whose turn didn't come stays in line, though nobody stopped it, until
+    /// those before it have finished: `busy` gives its port up, and whoever takes that port next must
+    /// wait for them too, which this one took out of the line.
+    pub(super) fn turn(&self, place: u64, port: u16, limit: Duration, busy: impl FnOnce()) -> bool {
+        let before = self.take(place, port);
+        let (waits, waited) = channel::<()>();
+        let came = turn(&before, limit, || {
+            self.add(place, port, waited);
+            busy();
+        });
+        drop(waits);
+        came
     }
 
     /// Wait until every stopped forward has finished with the router, at most `limit`; whether they

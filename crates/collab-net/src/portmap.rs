@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use figcraft_engine::live::Kept;
-use queue::{Leaving, turn};
+use queue::Leaving;
 use text::RouterUrl;
 
 /// The lease asked for, renewed at half of it.
@@ -99,7 +99,8 @@ impl Failed {
 pub(crate) enum Report {
     /// The port is open at this address outside, on `router` (told again when the address changes).
     Open { at: SocketAddrV4, router: Ipv4Addr },
-    /// It isn't open, or no longer: why. Only [`Report::Kept`] may follow.
+    /// It isn't open, or no longer: why. The forward asks nothing more of the router, and
+    /// only [`Report::Kept`] may follow.
     Failed(String),
     /// Asked to remove the mapping of `port`, `router` didn't, or it gave no word on whether it
     /// made one or whose it is now: the port may still be open. Why.
@@ -152,12 +153,11 @@ impl Forward {
         let (at, line) = (address.clone(), leaving.clone());
         let place = leaving.enter();
         std::thread::Builder::new().name("port-forward".into()).spawn(move || {
+            let busy = || report(Report::Failed("the router is still busy with the last request: try again in a moment".into()));
             // Taken on this thread: when it can't be started, nothing is taken and the next one
             // still waits for them. Only those ahead of it: stopped before it first runs, its own
             // end is in that list too.
-            let before = line.take(place, local.port());
-            let busy = || report(Report::Failed("the router is still busy with the last request: try again in a moment".into()));
-            if turn(&before, SETTLE, busy) {
+            if line.turn(place, local.port(), SETTLE, busy) {
                 hold(local, find, &stopped, &|router, port| line.may_have(place, router, port), |r| {
                     *at.lock().unwrap_or_else(PoisonError::into_inner) = if let Report::Open { at, .. } = &r { Some(*at) } else { None };
                     report(r);
@@ -259,16 +259,27 @@ fn hold(
                 }
             }
             Err(_) if lease.good.elapsed() + RETRY < LIFETIME => wait = RETRY,
-            Err(why) => {
-                report(Report::Failed(format!("the router stopped letting people in: {why}")));
-                break;
-            }
+            Err(why) => return end(lease, home, Some(format!("the router stopped letting people in: {why}")), report),
         }
     }
+    end(lease, home, None, report);
+}
+
+/// Remove the mapping of `lease` on `router`, and report how it ended: `failed` when it wasn't
+/// stopped but failed, and a mapping the router kept.
+///
+/// Reported only once this is done with the router: at [`Report::Failed`] the local port is given
+/// up, another session may take it and have the same port mapped, and a removal still to come would
+/// take that mapping away.
+fn end(lease: Lease, router: Ipv4Addr, failed: Option<String>, report: impl Fn(Report)) {
     let port = lease.outside.port();
-    if let Err(why) = lease.close() {
+    let closed = lease.close();
+    if let Some(why) = failed {
+        report(Report::Failed(why));
+    }
+    if let Err(why) = closed {
         log::warn!("private session: the router kept the port open: {why}");
-        report(Report::Kept { router: home, port, why });
+        report(Report::Kept { router, port, why });
     }
 }
 

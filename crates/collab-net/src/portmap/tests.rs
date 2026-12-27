@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
 
+use super::queue::turn;
 use super::*;
 
 pub(super) const LOCAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 47900);
@@ -415,6 +416,45 @@ fn a_replacement_fails_when_the_forward_before_it_doesnt_finish() {
     let (old, before) = mpsc::channel::<()>();
     drop(old);
     assert!(turn(&[before], Duration::from_secs(10), || panic!("nothing to report")));
+}
+
+/// A forward that gives up on its turn gives its port up too, and whoever takes that port next must
+/// not have a mapping made while the removal both waited for is still to come: it waits as well.
+#[test]
+fn a_forward_that_gave_up_on_its_turn_keeps_the_next_one_waiting() {
+    let leaving: Arc<Leaving> = Arc::default();
+    let (stuck, done) = mpsc::channel::<()>();
+    leaving.add(leaving.enter(), LOCAL.port(), done);
+    let (gave_up, heard) = mpsc::channel();
+    let (line, place) = (leaving.clone(), leaving.enter());
+    let second = std::thread::spawn(move || line.turn(place, LOCAL.port(), Duration::from_millis(20), || gave_up.send(()).unwrap()));
+    heard.recv_timeout(Duration::from_secs(10)).unwrap();
+    let before = leaving.take(leaving.enter(), LOCAL.port());
+    assert!(!turn(&before[..], Duration::from_millis(20), || drop(stuck)), "the first is still with the router");
+    assert!(!second.join().unwrap());
+}
+
+/// A renewal that failed for good: whoever hears of it gives the port up, so by then the mapping
+/// must be gone. Another session may have the same port mapped the moment it is free, and a removal
+/// that came later would take that mapping away.
+#[test]
+fn a_forward_that_failed_has_nothing_left_to_remove() {
+    for keeps in [false, true] {
+        let (r, home) = router(Home { ip: PUBLIC.into(), keeps, ..Home::default() });
+        let at = r.control.host;
+        let lease = Lease::open(r.clone(), public_ip(&r).unwrap(), LOCAL, &|| false, &|_| ()).unwrap();
+        let said = Mutex::new(Vec::new());
+        end(lease, at, Some("no answer".into()), |report| {
+            // As another session would, once it has the port.
+            if matches!(report, Report::Failed(_)) && !keeps {
+                assert!(home.lock().unwrap().open.is_empty(), "removed before it is told");
+                add(&r, LOCAL.port(), LOCAL, LIFETIME).unwrap();
+            }
+            said.lock().unwrap().push(matches!(report, Report::Kept { .. }));
+        });
+        assert_eq!(home.lock().unwrap().open.len(), 1, "the other session's mapping is there");
+        assert_eq!(*said.lock().unwrap(), if keeps { vec![false, true] } else { vec![false] }, "that it is kept comes last");
+    }
 }
 
 #[test]
