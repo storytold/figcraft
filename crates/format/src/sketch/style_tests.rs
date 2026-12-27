@@ -335,6 +335,134 @@ fn clipping_mask_chain() {
     assert_eq!((bb.x0, bb.y0), (0.0, 0.0));
 }
 
+/// Borders inside a mask lie over what the mask clips, also where that goes on to the end of its group, and no longer under
+/// it: a translucent one would show twice.
+#[test]
+fn borders_of_a_mask_lie_over_what_it_clips() {
+    let line = |position: i64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "thickness": 1, "position": position, "color": color(0.0, 0.0, 0.0, 0.5)});
+    let borders = |mask: Value, positions: &[i64]| {
+        let mask = with(mask, "hasClippingMask", json!(true));
+        let mask = styled(mask, "borders", positions.iter().map(|p| line(*p)).collect());
+        open(vec![group("G", 0.0, 0.0, 100.0, 50.0, vec![mask, r("A")])]).0
+    };
+    let over = |doc: &Document| doc.nodes().filter(|n| n.name.ends_with("(border)")).map(|n| n.id).collect::<Vec<_>>();
+    // On its centre, inside, outside, and two of them.
+    for positions in [&[0][..], &[1], &[2], &[2, 1]] {
+        let doc = borders(r("Mask"), positions);
+        let ids = over(&doc);
+        assert_eq!(ids.len(), positions.len(), "{positions:?}");
+        let holder = doc.node(ids[0]).unwrap().parent;
+        let siblings = &doc.node(holder.unwrap()).unwrap().children;
+        assert!(siblings.ends_with(&ids), "{positions:?}: under what is clipped");
+        assert_ne!(holder, node(&doc, "A").parent, "{positions:?}: clipped by the mask too");
+        assert!(ids.iter().map(|id| doc.node(*id).unwrap()).all(|n| (n.strokes.len(), n.fills.len(), n.is_mask) == (1, 0, false)), "{positions:?}");
+        assert_eq!(node(&doc, "Mask (drawn)").strokes.len(), 0, "{positions:?}: drawn twice");
+    }
+    // A combined shape keeps what it is made of.
+    let part = |id: &str, x: f64| with(rect(id, x, 0.0, 60.0, 50.0), "booleanOperation", json!(1));
+    let doc = borders(shape_group("Mask", 0.0, 0.0, 100.0, 50.0, vec![part("One", 0.0), part("Two", 40.0)]), &[1]);
+    let [id] = over(&doc)[..] else { panic!("{:?}", over(&doc)) };
+    assert_eq!(doc.node(id).unwrap().children.len(), 2);
+}
+
+/// What a mask's border does beside being drawn stays as it is: it casts the shadow, and a layer blur takes it in.
+#[test]
+fn borders_of_a_mask_with_effects() {
+    let shadow = json!([{"_class": "shadow", "isEnabled": true, "blurRadius": 4, "offsetX": 0, "offsetY": 2, "spread": 1, "color": color(0.0, 0.0, 0.0, 0.3)}]);
+    let mask = |fill: f64, border: f64, position: i64| {
+        let line = json!([{"_class": "border", "isEnabled": true, "fillType": 0, "thickness": 3, "position": position, "color": color(0.0, 0.0, 0.0, border)}]);
+        let mask = styled(styled(r("Mask"), "borders", line), "fills", json!([solid_fill(1.0, 1.0, 1.0, fill)]));
+        with(mask, "hasClippingMask", json!(true))
+    };
+    let import = |mask: Value| open(vec![group("G", 0.0, 0.0, 100.0, 50.0, vec![mask, r("A")])]).0;
+    let counts = |doc: &Document| (node(doc, "Mask (drawn)").strokes.len(), doc.nodes().filter(|n| n.name.ends_with("(border)")).count());
+    let spread = |doc: &Document| {
+        node(doc, "Mask (drawn)").effects.iter().find_map(|e| match &e.kind {
+            figcraft_doc::EffectKind::DropShadow(s) => Some(s.spread),
+            _ => None,
+        })
+    };
+    // Over a fill the shadow is cast as far out as the border reaches: not at all, by half of it, by all of it.
+    for (position, reaches) in [(1, 1.0), (0, 2.5), (2, 4.0)] {
+        let doc = import(styled(mask(1.0, 1.0, position), "shadows", shadow.clone()));
+        assert_eq!((counts(&doc), spread(&doc)), ((0, 1), Some(reaches)), "position {position}");
+    }
+    // Without one that shows, the border casts it: it is there under the clipped layers too, but where it would show twice.
+    for (border, drawn) in [(1.0, (1, 1)), (0.5, (1, 0))] {
+        let doc = import(styled(mask(0.0, border, 1), "shadows", shadow.clone()));
+        assert_eq!((counts(&doc), spread(&doc)), (drawn, Some(1.0)), "border of {border}");
+    }
+    // So it is past the edge of a translucent fill, whose shadow is as faint as it is; inside the edge it casts nothing.
+    for (position, drawn) in [(2, (1, 1)), (1, (0, 1))] {
+        let doc = import(styled(mask(0.5, 1.0, position), "shadows", shadow.clone()));
+        assert_eq!((counts(&doc), spread(&doc)), (drawn, Some(1.0)), "position {position}");
+    }
+    // One wider on one side isn't as wide as a shadow all round.
+    for (top, expected) in [(3, ((1, 1), Some(1.0))), (0, ((0, 1), Some(4.0)))] {
+        let mut sides = styled(mask(1.0, 1.0, 2), "shadows", shadow.clone());
+        sides["style"]["borders"][0]["sides"] = json!({"topInset": top, "rightInset": 0, "bottomInset": 0, "leftInset": 0});
+        let doc = import(sides);
+        assert_eq!((counts(&doc), spread(&doc)), expected, "{top} less at the top");
+    }
+    // Neither is one with dashes.
+    let mut dashes = styled(mask(1.0, 1.0, 2), "shadows", shadow.clone());
+    dashes["style"]["borderOptions"] =
+        json!({"_class": "borderOptions", "isEnabled": true, "dashPattern": [4, 4], "lineCapStyle": 0, "lineJoinStyle": 0});
+    let doc = import(dashes);
+    assert_eq!((counts(&doc), spread(&doc)), ((1, 1), Some(1.0)));
+    // A text's fill can be that of a later run.
+    let runs = [(0, 1, "Helvetica", 20.0, [0.0, 0.0, 0.0, 0.0]), (1, 1, "Helvetica", 20.0, [0.0, 0.0, 0.0, 1.0])];
+    let line = json!([{"_class": "border", "isEnabled": true, "fillType": 0, "thickness": 1, "position": 1, "color": color(0.0, 0.0, 0.0, 0.5)}]);
+    let mut letters = styled(styled(text("Mask", 0.0, 0.0, 100.0, 50.0, "ab", &runs), "borders", line), "shadows", shadow.clone());
+    letters["hasClippingMask"] = json!(true);
+    assert_eq!(counts(&import(letters)), (0, 1));
+    // Blurred with the mask, it stays with it.
+    let blur = json!({"_class": "blur", "isEnabled": true, "radius": 2, "type": 0});
+    assert_eq!(counts(&import(styled(mask(1.0, 1.0, 1), "blur", blur))), (1, 0));
+}
+
+/// The borders move over what a mask clips together, with all the import makes for that, or not at all.
+#[test]
+fn borders_of_a_mask_within_the_budget() {
+    let line =
+        |t: f64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "thickness": t, "position": 1, "color": color(0.0, 0.0, 0.0, 1.0)});
+    let masks = |mask: Value| with(styled(mask, "borders", json!([line(1.0), line(4.0)])), "hasClippingMask", json!(true));
+    let part = |id: &str, x: f64| with(rect(id, x, 0.0, 60.0, 50.0), "booleanOperation", json!(1));
+    let mut faded = r("Mask");
+    faded["style"]["contextSettings"] = json!({"_class": "graphicsContextSettings", "blendMode": 0, "opacity": 0.5});
+    let combined = shape_group("Mask", 0.0, 0.0, 100.0, 50.0, vec![part("One", 0.0), part("Two", 40.0)]);
+    // One whose borders stay under it too, for its shadow.
+    let mut dashed = styled(r("Mask"), "fills", json!([solid_fill(1.0, 1.0, 1.0, 1.0)]));
+    dashed["style"]["borderOptions"] =
+        json!({"_class": "borderOptions", "isEnabled": true, "dashPattern": [4, 4], "lineCapStyle": 0, "lineJoinStyle": 0});
+    dashed["style"]["shadows"] = json!([{"_class": "shadow", "isEnabled": true, "blurRadius": 4, "offsetX": 0, "offsetY": 2, "spread": 0, "color": color(0.0, 0.0, 0.0, 0.3)}]);
+    for (kind, mask) in [("plain", r("Mask")), ("faded", faded), ("combined", combined), ("dashed", dashed)] {
+        let mut mask = masks(mask);
+        if kind == "dashed" {
+            mask["style"]["borders"].as_array_mut().unwrap().iter_mut().for_each(|b| b["position"] = json!(2));
+        }
+        let layers = vec![group("G", 0.0, 0.0, 100.0, 50.0, vec![mask, r("A")])];
+        let z = sketch_zip("2026.3.1", 196, document(&["P"]), &[page("P", "Page", layers)], &[]);
+        let mut moved = 0;
+        for limit in 4..24 {
+            let (doc, _) = super::import_within_nodes(&z, "f", limit).unwrap();
+            let over = doc.nodes().filter(|n| n.name.ends_with("(border)")).count();
+            let mask = doc.nodes().find(|n| n.is_mask);
+            let copy = doc.nodes().find(|n| n.name.starts_with("Mask") && !n.is_mask && !n.strokes.is_empty());
+            // Both over what is clipped, or, with room for the mask at all, still there under it.
+            if over < 2 {
+                assert!(mask.is_none() || copy.is_some(), "{kind}, {limit}: no border at all");
+                continue;
+            }
+            // The two over it, and for the shadow the two under it, one of them the copy's own.
+            let stroked = doc.nodes().filter(|n| !n.is_mask && !n.strokes.is_empty()).count();
+            assert_eq!((over, stroked), if kind == "dashed" { (3, 4) } else { (2, 2) }, "{kind}, {limit}");
+            moved += 1;
+        }
+        assert!(moved > 0 && moved < 20, "{kind}: {moved}");
+    }
+}
+
 #[test]
 fn display_p3_document() {
     let mut d = document(&["P"]);
