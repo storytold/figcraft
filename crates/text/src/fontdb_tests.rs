@@ -569,12 +569,24 @@ fn trak_tracking_by_size() {
     assert!((face.tracking(13.0) - (-12.0 * 13.0 / 2048.0)).abs() < 1e-9, "{}", face.tracking(13.0));
     assert!(face.tracking(12.0).abs() < 1e-9);
     assert!((face.tracking(12.5) - (-6.0 * 12.5 / 2048.0)).abs() < 1e-9);
+    // Between two sizes, whole units: −3.6 there.
+    assert!((face.tracking(12.3) - (-3.0 * 12.3 / 2048.0)).abs() < 1e-9, "{}", face.tracking(12.3));
     // Past the table's ends: its last values.
     assert!(face.tracking(500.0).is_finite());
     let plain = crate::fontdb::db().write().unwrap().default_face();
     if let Some(f) = plain.filter(|f| f.family != "System Font") {
         let _ = f.tracking(12.0);
     }
+}
+
+/// A `trak` table counts only in a font with a `STAT` one.
+#[test]
+fn trak_without_stat_is_no_tracking() {
+    let Ok(mut bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") else { return };
+    let at = bytes.windows(4).position(|w| w == b"STAT").unwrap();
+    bytes[at + 3] = b'X';
+    let face = Face::from_bytes(FontBytes::Shared(std::sync::Arc::new(bytes)), 0, None, None).unwrap();
+    assert_eq!(face.tracking(16.0), 0.0);
 }
 
 /// A face is found by its PostScript name (ignoring case), loaded or only scanned: the family and

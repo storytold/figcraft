@@ -34,6 +34,8 @@ pub struct Ctx<'a, 'd> {
     /// A canvas preview at any zoom ([`crate::Options::lod`]): large images shown smaller than
     /// their pixels draw from smaller copies (see [`crate::images::shown`]).
     pub preview: bool,
+    /// For the canvas: `preview`, or a pattern's cell in one, whose images are an export's.
+    pub canvas: bool,
     pub magnified_image_pixels: bool,
     /// The surfaces under the one being drawn into, when it is an isolated layer (for backdrops).
     pub under: Option<&'a Under<'a>>,
@@ -50,8 +52,24 @@ pub struct Ctx<'a, 'd> {
     /// Drawing a mask's pixels: a shown mask in it masks without drawing itself too (nested shown
     /// masks would otherwise draw twice at each level).
     pub masking: bool,
+    /// Letters are drawn as designed, not where the system's text drawing puts them
+    /// ([`has_letters_on_pixels`]): for what lies under or over text an export has as vectors.
+    pub designed_letters: bool,
     /// [`crate::Options::dark_sections`].
     pub dark_sections: bool,
+    /// The page drawn is one the system's own graphics draw ([`Document::system_drawing`]).
+    pub system_drawing: bool,
+    /// It is, and not for the canvas: its edges lie on the pixels where the system puts them.
+    pub system_edges: bool,
+}
+
+impl Ctx<'_, '_> {
+    /// This render for layer `id`, drawn as its page is ([`Document::system_drawing`]).
+    #[must_use]
+    pub fn on_page_of(self, id: NodeId) -> Self {
+        let system_drawing = self.doc.system_drawing(id);
+        Self { system_drawing, system_edges: system_drawing && !self.canvas, ..self }
+    }
 }
 
 /// What one render works out about layers with children, which a walk down their subtree finds:
@@ -235,7 +253,8 @@ fn paint_each(
     let stretch = crate::paint::max_stretch(a, b, c, d);
     for p in paints {
         let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
-        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), ctx.preview) else { continue };
+        let preview = if matches!(p.kind, PaintKind::Pattern(_)) { ctx.canvas } else { ctx.preview };
+        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), preview) else { continue };
         let prep = if ctx.magnified_image_pixels && matches!(p.kind, PaintKind::Image(_)) { pixels_when_magnified(prep, scale) } else { prep };
         let prep = if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, path, xf, (pix.width(), pix.height())) } else { prep };
         let paint = tiny_skia::Paint { shader: prep.shader(), anti_alias: true, blend_mode: ts_blend(p.blend), ..Default::default() };
@@ -253,12 +272,37 @@ fn paint_each(
                 continue;
             };
             let t = ts_transform(Affine::translate((-f64::from(r.x()), -f64::from(r.y()))) * xf);
-            alone.fill_path(path, &tiny_skia::Paint { blend_mode: tiny_skia::BlendMode::SourceOver, ..paint }, rule, t, None);
+            let over = tiny_skia::Paint { blend_mode: tiny_skia::BlendMode::SourceOver, ..paint };
+            crate::fine_edges::fill(&mut alone, path, &over, rule, t, ctx.system_edges);
             crate::paint::composite(pix, (r.x(), r.y()), &alone, 1.0, p.blend);
             continue;
         }
-        pix.fill_path(path, &paint, rule, ts_transform(xf), mask);
+        match mask {
+            None => crate::fine_edges::fill(pix, path, &paint, rule, ts_transform(xf), ctx.system_edges),
+            _ => pix.fill_path(path, &paint, rule, ts_transform(xf), mask),
+        }
     }
+}
+
+/// Paint `paints`, bottom first, over each of `letters` by itself, as the system's text drawing does
+/// ([`crate::fine_edges::fill_letter`]). False, with nothing drawn, for paints that have to see the
+/// text as a whole: pictures, and those that blend with each other.
+fn fill_letters(ctx: &Ctx, pix: &mut Pixmap, paints: &[Paint], letters: &[tiny_skia::Path], (w, h): (f64, f64), xf: Affine) -> bool {
+    let plain = |p: &Paint| {
+        matches!(p.kind, PaintKind::Solid { .. } | PaintKind::Gradient(_)) && matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough)
+    };
+    if paints.iter().any(|p| p.visible && p.opacity > 0.0 && !plain(p)) {
+        return false;
+    }
+    let scale = xf.determinant().abs().sqrt();
+    for p in paints {
+        let Some(prep) = prepare_at(p, w, h, scale, ctx.doc, (ctx.time, ctx.live.time), ctx.preview) else { continue };
+        let paint = tiny_skia::Paint { shader: prep.shader(), anti_alias: true, ..Default::default() };
+        for letter in letters {
+            crate::fine_edges::fill_letter(pix, letter, &paint, ts_transform(xf));
+        }
+    }
+    true
 }
 
 /// Stroke outline cache: (geometry hash) → outline path.
@@ -915,7 +959,7 @@ fn shadows_hidden(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
     (n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle))
         && n.corners.style.is_round()
         && n.fills.iter().any(|f| f.visible)
-        && clip_covers(n, xf, size)
+        && clip_covers(n, xf, size, false)
 }
 
 /// The outlines the drop shadows of `n` are cast from in a render (`lod`: one that draws small
@@ -1091,10 +1135,11 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let Some(_held) = crate::layer_budget::Held::take(lw, lh, 1) else { return };
     let Some(mut layer) = Pixmap::new(lw, lh) else { return };
     let lxf = Affine::translate((-f64::from(lx), -f64::from(ly))) * xf;
-    let shape = node_outline(ctx.doc, n);
+    let letters = if ctx.designed_letters { None } else { letters_on_pixels(n, lxf) };
+    let shape = letters.clone().or_else(|| node_outline(ctx.doc, n));
     // Background blur and glass: the whole backdrop under the layer (every surface below this
     // one, composited), through the shape, under the content.
-    let back_shape = if backdrop::has_effects(n) { backdrop::outline(ctx.doc, n) } else { None };
+    let back_shape = backdrop::shown_through(ctx.doc, n, letters.as_ref());
     let read_backdrop = |pix: &Pixmap| back_shape.as_ref().and_then(|sh| backdrop_layer(ctx, pix, n, sh, (lx, ly), (lw, lh), lxf));
     // With drop shadows too, the layer casts them from what it paints, not from the backdrop, and
     // the backdrop is read again once they lie under it (a shadow showing behind is seen through
@@ -1209,7 +1254,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             layer_effects(ctx, &mut c, n, id, lxf);
             c
         });
-        let caster = shadow::Caster::new(ctx.doc, n, content.as_ref().unwrap_or(&layer), lxf, ctx.scale);
+        let caster = shadow::Caster::new(ctx.doc, n, content.as_ref().unwrap_or(&layer), lxf, ctx.scale, letters.as_ref());
         let held = if blended { crate::layer_budget::Held::take(lw, lh, 1) } else { None };
         let mut group = held.as_ref().and_then(|_| Pixmap::new(lw, lh));
         for e in n.effects.iter().filter(|e| e.visible) {
@@ -1481,8 +1526,13 @@ fn covering(edges: &Edges, side: usize, at: f64, (lo, hi): (f64, f64), tol: f64)
 /// what lies under them show through (#544). Sides whose stretches match round to the nearest
 /// pixel alike; a side meeting part of a longer one, which keeps its place, rounds outward over
 /// it when both are [`opaque_box`]es (translucent, the strip drawn twice would show darker) and
-/// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage.
+/// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage. An
+/// export of a page the system draws ([`Ctx::system_edges`]) moves none: its graphics fill each
+/// box where it lies, hairline and all.
 pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
+    if ctx.system_edges {
+        return None;
+    }
     let b = snapping_box(n)?;
     let parent = n.parent?;
     if !lod::axis_aligned(xf) {
@@ -1545,6 +1595,32 @@ fn fill_outline(ctx: &Ctx, pix: &mut Pixmap, n: &Node, paints: &[Paint], path: &
     }
 }
 
+/// Whether text `n` has its letters on the pixels the system's text drawing puts them on: not where
+/// they follow a path or have a stroke, which follows the outline as designed.
+fn has_letters_on_pixels(n: &Node, t: &figcraft_doc::TextData) -> bool {
+    t.system_text && t.path.is_none() && !n.has_visible_stroke()
+}
+
+/// The outline of text `n` as its fills draw it at `xf`, where that isn't as designed
+/// ([`has_letters_on_pixels`]).
+fn letters_on_pixels(n: &Node, xf: Affine) -> Option<(BezPath, FillRule)> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    if !has_letters_on_pixels(n, t) {
+        return None;
+    }
+    let (layout, dy) = figcraft_text::layout_node(n)?;
+    let to_box = Affine::translate((0.0, dy));
+    let mut all = BezPath::new();
+    for g in &layout.glyphs {
+        all.extend(g.pixel_path(xf * to_box).unwrap_or_else(|| g.path()));
+    }
+    for d in &layout.decorations {
+        all.extend(d.path());
+    }
+    all.apply_affine(to_box);
+    Some((all, FillRule::Winding))
+}
+
 /// Fills, `over_fills`, children (clipped), strokes and text of a node, without opacity/effects.
 fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize, over_fills: OverFills) {
     let doc = ctx.doc;
@@ -1569,6 +1645,10 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             let mut ink: Vec<(usize, Ink)> = Vec::new();
             // Group glyphs by style so runs with their own fills paint with them.
             let mut by_style: HashMap<usize, BezPath> = HashMap::new();
+            let mut letters: HashMap<usize, Vec<tiny_skia::Path>> = HashMap::new();
+            // Letters on the pixels the system's text drawing puts them on. A stroke follows the
+            // outline as designed, so stroked text keeps it.
+            let on_pixels = !ctx.designed_letters && has_letters_on_pixels(n, t);
             for g in &layout.glyphs {
                 match g.color(gs) {
                     Some(figcraft_text::ColorInk::Bitmap(bitmap, place)) => ink.push((g.style, Ink::Bitmap(bitmap, place))),
@@ -1577,11 +1657,21 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                             ink.push((g.style, Ink::Layer(g.layer_path(layer.gid), layer.rgba)));
                         }
                     }
-                    None => by_style.entry(g.style).or_default().extend(g.path().elements().iter().copied()),
+                    None => {
+                        let path = on_pixels.then(|| g.pixel_path(gxf)).flatten().unwrap_or_else(|| g.path());
+                        if on_pixels && ctx.system_edges {
+                            letters.entry(g.style).or_default().extend(ts_path(&path));
+                        }
+                        by_style.entry(g.style).or_default().extend(path.elements().iter().copied());
+                    }
                 }
             }
             for d in &layout.decorations {
-                by_style.entry(d.style).or_default().extend(d.path().elements().iter().copied());
+                let path = d.path();
+                if on_pixels && ctx.system_edges {
+                    letters.entry(d.style).or_default().extend(ts_path(&path));
+                }
+                by_style.entry(d.style).or_default().extend(path.elements().iter().copied());
             }
             // A run can have ink and no outline at all (bitmap-only fonts).
             let mut keys: Vec<usize> = by_style.keys().copied().chain(ink.iter().map(|(style, _)| *style)).collect();
@@ -1591,7 +1681,9 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             // strokes on top.
             for k in &keys {
                 let fills = layout.styles.get(*k).and_then(|s| s.fills.as_ref()).unwrap_or(&n.fills);
-                if let Some(path) = by_style.get(k) {
+                if let Some(path) = by_style.get(k)
+                    && !letters.get(k).is_some_and(|l| fill_letters(ctx, pix, fills, l, (w, h), gxf))
+                {
                     fill_outline(ctx, pix, n, fills, path, FillRule::Winding, gxf);
                 }
                 for (_, item) in ink.iter().filter(|(style, _)| style == k) {
@@ -1807,7 +1899,7 @@ fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, dept
     let Some(ir) = int_rect(dev, (pw, ph)) else { return };
     // A clip that takes in the whole pixmap cuts nothing off here (a frame larger than the view,
     // or than the band or patch of it being drawn): the children draw as they are.
-    if clip_covers(n, xf, (pw, ph)) {
+    if clip_covers(n, xf, (pw, ph), ctx.system_edges) {
         draw_children(ctx, pix, n, xf, depth);
         return;
     }
@@ -1830,7 +1922,7 @@ fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, dept
         let own_box = (square_aligned && clip.is_none()).then(|| n.local_rect().to_path(0.1));
         clip.or(own_box.as_ref()).and_then(ts_path).and_then(|cp| {
             let mut m = Mask::new(ir.width(), ir.height())?;
-            m.fill_path(&cp, FillRule::Winding, true, ts_transform(lxf));
+            crate::fine_edges::clip(&mut m, &cp, FillRule::Winding, ts_transform(lxf), ctx.system_edges);
             Some(m)
         })
     };
@@ -1887,8 +1979,9 @@ fn on_whole_pixels(r: Rect, size: (u32, u32)) -> bool {
 
 /// Whether the box of frame `n` (its rounded corners cut off), drawn at `xf`, takes in every
 /// pixel of a `size` pixmap: its clip then cuts nothing there. Errs towards `false`: smoothed,
-/// chamfered and concave corners count as cut off square.
-pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
+/// chamfered and concave corners count as cut off square, and so do round ones drawn in straight
+/// `pieces`, which lie inside their arc ([`crate::system_curves`]).
+pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32), pieces: bool) -> bool {
     #[cfg(test)]
     if NO_COVER_SHORTCUTS.with(std::cell::Cell::get) {
         return false;
@@ -1912,7 +2005,7 @@ pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
             let (dx, dy) = ((p.x - cx).abs(), (p.y - cy).abs());
             let zone = r * (1.0 + smooth);
             // Outside the corner's square, or (a round corner) within its arc.
-            dx >= zone || dy >= zone || (smooth == 0.0 && (r - dx).powi(2) + (r - dy).powi(2) <= r * r)
+            dx >= zone || dy >= zone || (smooth == 0.0 && !pieces && (r - dx).powi(2) + (r - dy).powi(2) <= r * r)
         })
     };
     let inv = xf.inverse();
