@@ -4,7 +4,8 @@
 //! person hosting lets them in or turns them away (`collab.admit`, `collab.decline`). The
 //! transport holds them (`figcraft-collab-net`'s lobby): the engine keeps what the host decides on.
 //! Automation roots keep a confined agent out of all of it ([`hosted`]): an invite and a yes to
-//! whoever knocks hand the file to another computer.
+//! whoever knocks hand the file to another computer. `collab.peers` doesn't give it the invites or
+//! who waits either ([`closed_to_caller`]).
 //! There is no join code: a code has no room for the pin of the session's certificate, so a code's
 //! join isn't encrypted. Never give a private session one.
 
@@ -131,11 +132,26 @@ impl Private {
         new
     }
 
-    /// As `collab.peers` gives it.
+    /// As `collab.peers` gives it. `waiting` and `invites` are null, not empty, for a caller who may
+    /// not see them ([`closed_to_caller`]).
     pub(super) fn json(&self) -> Value {
+        if closed_to_caller() {
+            return json!({"waiting": null, "invites": null, "outside": self.outside.json()});
+        }
         let invites: Vec<Value> = self.invites.iter().map(Invitation::json).collect();
         json!({"waiting": self.waiting, "invites": invites, "outside": self.outside.json()})
     }
+}
+
+/// Whether automation roots confine the work, so that it gets no way into a private session and
+/// isn't told who waits: an unused invite's link is a secret for one person.
+fn closed_to_caller() -> bool {
+    crate::file_access::current().is_some()
+}
+
+/// The link and URL of session `l` ([`Live::invite`]) that `collab.peers` may give the caller.
+pub(super) fn way_in(l: &Live) -> (Option<&str>, Option<&str>) {
+    if l.private.is_some() && closed_to_caller() { (None, None) } else { l.invite() }
 }
 
 /// `collab.share {via: "private"}`: host the open file privately, with a first invite.
