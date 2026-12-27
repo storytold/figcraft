@@ -1148,8 +1148,9 @@ fn drawn_mask(n: &Value) -> Option<Value> {
 /// The borders of a mask's drawn copy `node`, taken out of it, as stroked copies to go over what the mask clips, bottom
 /// to top (see [`border_copies`]): Sketch draws them last, wherever they lie. None where they stay under it: past the
 /// file's budgets, and in a mask with a layer blur, which blurs them with its fills.
-/// Its shadows still reach as far as the borders do; those of a mask without a fill are cast by its borders, which then
-/// stay under it as well (alone, where they aren't opaque: they would show twice).
+/// Its shadows still reach as far as the borders do. The borders stay under it as well where they cast what a wider shadow
+/// wouldn't be: without a fill, or past the edge of one that isn't opaque or with other widths by side (alone, where they
+/// aren't opaque: they would show twice).
 fn borders_over(cx: &mut Cx, node: &mut JsonMap<String, Value>) -> Vec<Value> {
     use super::symbols::weight;
     const OWN: [&str; 4] = ["strokes", "strokeWeight", "strokeAlign", "individualStrokeWeights"];
@@ -1168,22 +1169,6 @@ fn borders_over(cx: &mut Cx, node: &mut JsonMap<String, Value>) -> Vec<Value> {
         let whole = |v: Option<&Value>| v.and_then(Value::as_f64).is_none_or(|v| v >= 1.0);
         p.get("type").and_then(Value::as_str) == Some("SOLID") && whole(p.get("opacity")) && whole(p.get("color").and_then(|c| c.get("a")))
     };
-    let bare = has("DROP_SHADOW") && !list(node, "fills").iter().any(solid);
-    // Drawn under it and over it, one that isn't opaque would show twice.
-    let twice = || runs.iter().filter_map(|r| r.get("strokes")?.as_array()).flatten().any(|p| shows(p) && !opaque(p));
-    if runs.is_empty() || has("LAYER_BLUR") || bare && twice() {
-        return Vec::new();
-    }
-    // All of them or none: with the copy left under them and the group of what is clipped.
-    let operands = node.get("children").filter(|_| node.get("type").and_then(Value::as_str) == Some("BOOLEAN_OPERATION"));
-    let layers = 2 + runs.len() * (1 + operands.map_or(0, |k| layers_in(k, 0)));
-    let work = weight(&Value::Object(node.clone()), 0).saturating_mul(runs.len() as u64);
-    if cx.nodes.saturating_add(layers) > cx.max_nodes || work > cx.work_left() {
-        cx.warn("borders of masks past the layers and work the import handles stay under what the masks clip");
-        return Vec::new();
-    }
-    cx.nodes += layers;
-    cx.work += work;
     let past = |r: &Value| {
         let w = r.get("strokeWeight").and_then(Value::as_f64).unwrap_or(0.0);
         match r.get("strokeAlign").and_then(Value::as_str) {
@@ -1193,6 +1178,32 @@ fn borders_over(cx: &mut Cx, node: &mut JsonMap<String, Value>) -> Vec<Value> {
         }
     };
     let reach = runs.iter().map(past).fold(0.0, f64::max);
+    // A text's other runs have fills of their own.
+    let of_runs = || node.get("styleOverrideTable").and_then(Value::as_object).into_iter().flat_map(|t| t.values());
+    let fills = || list(node, "fills").into_iter().chain(of_runs().filter_map(|r| r.get("fills")?.as_array()).flatten().cloned());
+    let all_round = |r: &Value| {
+        let sides = r.get("individualStrokeWeights").and_then(Value::as_object);
+        sides.is_none_or(|s| s.values().all(|w| Some(w) == r.get("strokeWeight")))
+    };
+    // Past the edge a wider shadow is what the borders cast only under an opaque fill, and where they are as wide on every side.
+    let even = || fills().any(|f| shows(&f) && opaque(&f)) && runs.iter().all(all_round);
+    let bare = has("DROP_SHADOW") && (!fills().any(|f| solid(&f)) || reach > 0.0 && !even());
+    // Drawn under it and over it, one that isn't opaque would show twice.
+    let twice = || runs.iter().filter_map(|r| r.get("strokes")?.as_array()).flatten().any(|p| shows(p) && !opaque(p));
+    if runs.is_empty() || has("LAYER_BLUR") || bare && twice() {
+        return Vec::new();
+    }
+    // All of them or none: with the copy left under them, the group of what is clipped and the one that fades.
+    let operands = node.get("children").filter(|_| node.get("type").and_then(Value::as_str) == Some("BOOLEAN_OPERATION"));
+    let own = 1 + operands.map_or(0, |k| layers_in(k, 0));
+    let layers = own * (1 + runs.len()) + 1 + usize::from(node.contains_key("opacity"));
+    let work = weight(&Value::Object(node.clone()), 0).saturating_mul(runs.len() as u64);
+    if cx.nodes.saturating_add(layers) > cx.max_nodes || work > cx.work_left() {
+        cx.warn("borders of masks past the layers and work the import handles stay under what the masks clip");
+        return Vec::new();
+    }
+    cx.nodes += layers;
+    cx.work += work;
     let mut over = node.clone();
     over.insert(super::style::MORE_BORDERS.into(), Value::Array(runs));
     if !bare {

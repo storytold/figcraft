@@ -371,6 +371,24 @@ fn borders_of_a_mask_with_effects() {
         let doc = import(styled(mask(0.0, border, 1), "shadows", shadow.clone()));
         assert_eq!((counts(&doc), spread(&doc)), (drawn, Some(1.0)), "border of {border}");
     }
+    // So it is past the edge of a translucent fill, whose shadow is as faint as it is; inside the edge it casts nothing.
+    for (position, drawn) in [(2, (1, 1)), (1, (0, 1))] {
+        let doc = import(styled(mask(0.5, 1.0, position), "shadows", shadow.clone()));
+        assert_eq!((counts(&doc), spread(&doc)), (drawn, Some(1.0)), "position {position}");
+    }
+    // One wider on one side isn't as wide as a shadow all round.
+    for (top, expected) in [(3, ((1, 1), Some(1.0))), (0, ((0, 1), Some(4.0)))] {
+        let mut sides = styled(mask(1.0, 1.0, 2), "shadows", shadow.clone());
+        sides["style"]["borders"][0]["sides"] = json!({"topInset": top, "rightInset": 0, "bottomInset": 0, "leftInset": 0});
+        let doc = import(sides);
+        assert_eq!((counts(&doc), spread(&doc)), expected, "{top} less at the top");
+    }
+    // A text's fill can be that of a later run.
+    let runs = [(0, 1, "Helvetica", 20.0, [0.0, 0.0, 0.0, 0.0]), (1, 1, "Helvetica", 20.0, [0.0, 0.0, 0.0, 1.0])];
+    let line = json!([{"_class": "border", "isEnabled": true, "fillType": 0, "thickness": 1, "position": 1, "color": color(0.0, 0.0, 0.0, 0.5)}]);
+    let mut letters = styled(styled(text("Mask", 0.0, 0.0, 100.0, 50.0, "ab", &runs), "borders", line), "shadows", shadow.clone());
+    letters["hasClippingMask"] = json!(true);
+    assert_eq!(counts(&import(letters)), (0, 1));
     // Blurred with the mask, it stays with it.
     let blur = json!({"_class": "blur", "isEnabled": true, "radius": 2, "type": 0});
     assert_eq!(counts(&import(styled(mask(1.0, 1.0, 1), "blur", blur))), (1, 0));
@@ -381,21 +399,27 @@ fn borders_of_a_mask_with_effects() {
 fn borders_of_a_mask_within_the_budget() {
     let line =
         |t: f64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "thickness": t, "position": 1, "color": color(0.0, 0.0, 0.0, 1.0)});
-    let mask = with(styled(r("Mask"), "borders", json!([line(1.0), line(4.0)])), "hasClippingMask", json!(true));
-    let layers = vec![group("G", 0.0, 0.0, 100.0, 50.0, vec![mask, r("A")])];
-    let z = sketch_zip("2026.3.1", 196, document(&["P"]), &[page("P", "Page", layers)], &[]);
-    let mut moved = 0;
-    for limit in 4..14 {
-        let (doc, _) = super::import_within_nodes(&z, "f", limit).unwrap();
-        let mut copies = doc.nodes().filter(|n| n.name == "Mask (drawn)" && n.fills.len() + n.strokes.len() + n.children.len() > 0);
-        // Taken out of the copy under what is clipped, they are both over it.
-        if copies.any(|n| !n.strokes.is_empty()) {
-            continue;
+    let masks = |mask: Value| with(styled(mask, "borders", json!([line(1.0), line(4.0)])), "hasClippingMask", json!(true));
+    let part = |id: &str, x: f64| with(rect(id, x, 0.0, 60.0, 50.0), "booleanOperation", json!(1));
+    let mut faded = r("Mask");
+    faded["style"]["contextSettings"] = json!({"_class": "graphicsContextSettings", "blendMode": 0, "opacity": 0.5});
+    let combined = shape_group("Mask", 0.0, 0.0, 100.0, 50.0, vec![part("One", 0.0), part("Two", 40.0)]);
+    for (kind, mask) in [("plain", r("Mask")), ("faded", faded), ("combined", combined)] {
+        let layers = vec![group("G", 0.0, 0.0, 100.0, 50.0, vec![masks(mask), r("A")])];
+        let z = sketch_zip("2026.3.1", 196, document(&["P"]), &[page("P", "Page", layers)], &[]);
+        let mut moved = 0;
+        for limit in 4..24 {
+            let (doc, _) = super::import_within_nodes(&z, "f", limit).unwrap();
+            let mut copies = doc.nodes().filter(|n| n.name == "Mask (drawn)" && n.fills.len() + n.strokes.len() + n.children.len() > 0);
+            // Taken out of the copy under what is clipped, they are both over it.
+            if copies.any(|n| !n.strokes.is_empty()) || !doc.nodes().any(|n| n.name.ends_with("(border)")) {
+                continue;
+            }
+            assert_eq!(doc.nodes().filter(|n| n.name.ends_with("(border)")).count(), 2, "{kind}, {limit}");
+            moved += 1;
         }
-        assert_eq!(doc.nodes().filter(|n| n.name.ends_with("(border)")).count(), 2, "{limit}");
-        moved += 1;
+        assert!(moved > 0 && moved < 20, "{kind}: {moved}");
     }
-    assert!(moved > 0 && moved < 10, "{moved}");
 }
 
 #[test]
