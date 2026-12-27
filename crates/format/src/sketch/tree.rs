@@ -1021,8 +1021,9 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
     // (ends a mask chain, is a drawn copy of the mask after it, the node)
     let built: Vec<(bool, bool, Value)> = layers(l)
         .iter()
-        .flat_map(|c| {
-            let breaks = bool_field(c, "shouldBreakMaskChain") == Some(true) || bool_field(c, "hasClippingMask") == Some(true);
+        .enumerate()
+        .flat_map(|(at, c)| {
+            let breaks = breaks_chain(c);
             let Some(n) = layer(cx, c, world, depth + 1, root) else { return Vec::new() };
             // Sketch also draws a mask with its own style, under what it clips; a FigCraft mask
             // only clips, so a plain copy of it goes underneath, with its border copies (see
@@ -1043,7 +1044,15 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
                 }
                 other => other,
             };
+            // One that clips nothing takes no second place in a stack.
+            let clips = || matches!(layers(l).get(at + 1), Some(next) if !breaks_chain(next));
             match copy {
+                Some(mut copy) if super::stack::is_stack(l) && !clips() => {
+                    for k in ["id", "name"] {
+                        copy[k] = n[k].clone();
+                    }
+                    vec![(breaks, false, copy)]
+                }
                 Some(copy) => vec![(breaks, true, copy), (breaks, false, n)],
                 None => vec![(breaks, false, n)],
             }
@@ -1108,6 +1117,11 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
         i = end;
     }
     out
+}
+
+/// Whether `l` ends the mask chain of the layers under it.
+fn breaks_chain(l: &Value) -> bool {
+    bool_field(l, "shouldBreakMaskChain") == Some(true) || bool_field(l, "hasClippingMask") == Some(true)
 }
 
 /// A plain copy of outline mask `n` when its style shows something (fills, borders or effects).

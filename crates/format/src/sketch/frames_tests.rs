@@ -598,3 +598,19 @@ fn stretching_stacks_fill_items_across() {
     assert_eq!(sizing("Stretch", "Fixed"), LayoutSizing::Fill);
     assert_eq!(sizing("Stretch", "Hug"), LayoutSizing::Fill);
 }
+
+/// A stack's last item can be a mask with nothing after it to clip: it takes one place, not a
+/// second for the mask itself.
+#[test]
+fn a_mask_that_clips_nothing_takes_one_place_in_a_stack() {
+    let red = json!([solid_fill(1.0, 0.0, 0.0, 1.0)]);
+    let mut last = styled(rect("Last", 24.0, 0.0, 20.0, 20.0), "fills", red);
+    last["hasClippingMask"] = json!(true);
+    let row = stack(frame_group("Row", 0.0, 0.0, 44.0, 20.0, vec![rect("First", 0.0, 0.0, 20.0, 20.0), last]), 0, 0, 0, 4.0, [0.0; 4]);
+    let z = sketch_zip("2026.1", 190, document(&["P"]), &[page("P", "Page", vec![row])], &[]);
+    let (doc, _) = import(&z, "f").unwrap();
+    let row = doc.nodes().find(|n| n.name == "Row").unwrap();
+    let items: Vec<_> = row.children.iter().filter_map(|c| doc.node(*c)).map(|n| (n.name.as_str(), n.is_mask)).collect();
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert!(items.contains(&("Last", false)), "{items:?}");
+}
