@@ -53,3 +53,23 @@ fn asking_for_the_source_opens_a_hidden_or_narrow_windows_panel() {
         assert!(u.ctx.memory(|m| m.has_focus(field_id(d).with("te"))), "narrow {narrow}: the source field is shown and takes the keyboard");
     }
 }
+
+#[test]
+fn placing_a_document_reopens_the_sidebar_for_typing() {
+    let mut u = Ui::new(Session::new());
+    u.frame(vec![]);
+    u.app.run("view.rightSidebar", json!({})).unwrap();
+    u.frame(vec![]);
+    assert!(u.app.ui.right_panel_rect.is_none());
+    u.app.run("tool.set", json!({"tool": "document"})).unwrap();
+    let at = pos2(490.0, 300.0);
+    u.button(at, true);
+    u.frame(vec![]);
+    u.button(at, false);
+    u.frame(vec![]);
+    let d = u.app.session.selection()[0];
+    assert!(u.ctx.memory(|m| m.has_focus(field_id(d).with("te"))));
+    u.frame(vec![Event::Text("# Notes".into())]);
+    click(&mut u, pos2(900.0, 800.0));
+    assert_eq!(u.app.session.doc().unwrap().node(d).unwrap().markdown.as_deref().map(String::as_str), Some("# Notes"));
+}

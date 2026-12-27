@@ -371,14 +371,23 @@ impl FigApp {
         need
     }
 
-    /// Whether the right panel shows: never with the UI `hidden`; always on a design file; on a
-    /// board, which has no prototypes or Dev Mode (its tab stays Design), only when asked for.
+    /// On boards, Design keeps its own visibility switch. A manual choice while minimized
+    /// lasts until Expand and never overwrites the regular layout.
     pub(super) fn right_panel_shown(&mut self, hidden: bool) -> bool {
-        let board = self.session.doc().is_ok_and(figcraft_engine::board::is_board);
-        if board {
+        if self.session.doc().is_ok_and(figcraft_engine::board::is_board) {
             self.ui.right_tab = RightTab::Design;
+            return !hidden && self.ui.board_panel && self.session.ds().is_ok_and(|d| !d.view.ui_minimized || !d.selection.is_empty());
         }
-        !hidden && (!board || self.ui.board_panel)
+        !hidden
+            && self.session.ds().is_ok_and(|d| {
+                if d.view.ui_minimized {
+                    d.view
+                        .minimized_right
+                        .unwrap_or(!self.ui.right_collapsed && !self.session.prefs.keep_sidebar_minimized && !d.selection.is_empty())
+                } else {
+                    !self.ui.right_collapsed
+                }
+            })
     }
 
     /// A narrow window's two buttons for the side panels (touch-sized); the open one closes again.
@@ -448,16 +457,22 @@ impl FigApp {
         if self.session.ds().is_ok_and(|d| d.view.rulers_shown()) { crate::canvas::RULER } else { 0.0 }
     }
 
-    pub(super) fn expand_button(&mut self, ctx: &egui::Context, at: egui::Pos2) {
+    pub(super) fn expand_button(&mut self, ctx: &egui::Context, at: egui::Pos2, right: bool) {
         use a11y::Tip as _;
         let t = theme::Tokens::get(ctx);
-        egui::Area::new(egui::Id::unique("expand_interface")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
+        let (id, label, cmd, icon) = if right {
+            let arrow = if self.ui.mirrored { icons::Icon::ChevronRight } else { icons::Icon::ChevronLeft };
+            ("expand_right_sidebar", i18n::tr("Show right sidebar"), "view.rightSidebar", arrow)
+        } else {
+            ("expand_interface", i18n::tr("Expand the interface"), "view.minimize", icons::Icon::Panels)
+        };
+        egui::Area::new(egui::Id::unique(id)).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
-            let resp = resp.tip(i18n::tr("Expand the interface"));
+            let resp = resp.tip(label);
             ui.painter().rect(r, 8.0, t.panel, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-            icons::paint(ui.painter(), r.shrink(8.0), icons::Icon::Panels, t.icon);
+            icons::paint(ui.painter(), r.shrink(8.0), icon, t.icon);
             if resp.clicked() {
-                self.run("view.minimize", serde_json::json!({}));
+                self.run(cmd, serde_json::json!({}));
             }
         });
     }

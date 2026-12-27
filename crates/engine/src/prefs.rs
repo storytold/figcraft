@@ -131,6 +131,8 @@ pub struct Prefs {
     /// The navigation bar at the window's edge (Main menu, File, Assets, Variables) hides: the
     /// canvas takes its width, and it shows over the layers panel while the pointer is at that edge.
     pub nav_bar_auto_hide: bool,
+    /// Keep a minimized Design sidebar closed when selecting layers.
+    pub keep_sidebar_minimized: bool,
     /// How large the whole interface is drawn, relative to the system's display scale: 1.0 is the
     /// system's own size, 1.25 a quarter larger (kept between [`UI_SCALE_MIN`] and
     /// [`UI_SCALE_MAX`]). The canvas zoom is separate.
@@ -355,6 +357,7 @@ impl Default for Prefs {
             was_default_name: false,
             reduce_motion: false,
             nav_bar_auto_hide: false,
+            keep_sidebar_minimized: false,
             ui_scale: 1.0,
             auto_save: false,
             start_on_home: false,

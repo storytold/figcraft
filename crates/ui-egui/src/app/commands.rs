@@ -211,7 +211,7 @@ impl FigApp {
 
     /// The Design panel's Markdown field shown, with the keyboard in it.
     fn edit_document_source(&mut self) {
-        self.ui.right_tab = RightTab::Design;
+        self.show_right_tab(RightTab::Design);
         // Boards hide the Design panel until asked for: the field is in it.
         self.ui.board_panel |= self.session.doc().is_ok_and(figcraft_engine::board::is_board);
         // So does a hidden interface, and a narrow window until its button opens the panel.
@@ -222,6 +222,49 @@ impl FigApp {
             self.ui.mobile_panel = Some(MobilePanel::Right);
         }
         self.ui.focus_markdown = true;
+    }
+
+    /// A direct request for a tab also reveals it when its sidebar is closed.
+    fn show_right_tab(&mut self, tab: RightTab) {
+        self.ui.right_tab = tab;
+        if self.session.doc().is_ok_and(figcraft_engine::board::is_board) {
+            return;
+        }
+        if self.ui.narrow {
+            self.ui.mobile_panel = Some(MobilePanel::Right);
+        } else if let Ok(ds) = self.session.ds_mut()
+            && ds.view.ui_minimized
+        {
+            ds.view.minimized_right = Some(true);
+        } else {
+            self.ui.right_collapsed = false;
+        }
+    }
+
+    fn toggle_sidebar(&mut self, side: MobilePanel) {
+        if self.ui.narrow {
+            self.ui.mobile_panel = (self.ui.mobile_panel != Some(side)).then_some(side);
+            return;
+        }
+        if side == MobilePanel::Right && self.session.doc().is_ok_and(figcraft_engine::board::is_board) {
+            self.ui.board_panel = !self.ui.board_panel;
+            return;
+        }
+        if self.session.ds().is_ok_and(|d| d.view.ui_minimized) {
+            let right = self.right_panel_shown(false);
+            if let Ok(ds) = self.session.ds_mut() {
+                match side {
+                    MobilePanel::Left => ds.view.minimized_left = !ds.view.minimized_left,
+                    MobilePanel::Right => ds.view.minimized_right = Some(!right),
+                }
+            }
+            return;
+        }
+        match side {
+            MobilePanel::Left if self.ui.left_collapsed => self.ui.open_left_panel(),
+            MobilePanel::Left => self.ui.close_left_panel(),
+            MobilePanel::Right => self.ui.right_collapsed = !self.ui.right_collapsed,
+        }
     }
 
     /// Act on UI requests queued by commands (dialogs, panels).
@@ -239,7 +282,7 @@ impl FigApp {
                 "panel.shortcuts" => self.ui.shortcuts_panel = !self.ui.shortcuts_panel,
                 "palette.actions" => menus::toggle_palette(&mut self.ui),
                 "panel.design" if self.session.doc().is_ok_and(figcraft_engine::board::is_board) => self.ui.board_panel = !self.ui.board_panel,
-                "panel.design" => self.ui.right_tab = RightTab::Design,
+                "panel.design" => self.show_right_tab(RightTab::Design),
                 "board.editText" => {
                     if let Some(id) = r.data.get("id").and_then(figcraft_engine::params::id_of)
                         && let Err(e) = figcraft_engine::board::edit_text(&mut self.session, id)
@@ -259,21 +302,15 @@ impl FigApp {
                         crate::variables_panel::replace(self, Some(next));
                     }
                 }
-                "panel.prototype" => self.ui.right_tab = RightTab::Prototype,
+                "panel.prototype" => self.show_right_tab(RightTab::Prototype),
                 "panel.designPrototype" => {
-                    self.ui.right_tab = if self.ui.right_tab == RightTab::Prototype { RightTab::Design } else { RightTab::Prototype };
+                    self.show_right_tab(if self.ui.right_tab == RightTab::Prototype { RightTab::Design } else { RightTab::Prototype });
                 }
                 "panel.devMode" => {
-                    self.ui.right_tab = if self.ui.right_tab == RightTab::Inspect { RightTab::Design } else { RightTab::Inspect };
+                    self.show_right_tab(if self.ui.right_tab == RightTab::Inspect { RightTab::Design } else { RightTab::Inspect });
                 }
-                "panel.leftSidebar" => {
-                    let shown = if self.ui.narrow { self.ui.mobile_panel == Some(MobilePanel::Left) } else { !self.ui.left_collapsed };
-                    if shown {
-                        self.ui.close_left_panel();
-                    } else {
-                        self.ui.open_left_panel();
-                    }
-                }
+                "panel.leftSidebar" => self.toggle_sidebar(MobilePanel::Left),
+                "panel.rightSidebar" => self.toggle_sidebar(MobilePanel::Right),
                 "panel.widths" => {
                     let width = |k: &str| r.data.get(k).and_then(Value::as_f64).map(|w| w as f32);
                     let (left, right) = (width("left"), width("right"));
@@ -444,7 +481,7 @@ impl FigApp {
                     let shown =
                         |id| self.session.selection().contains(&id) && self.session.doc().is_ok_and(|d| d.node(id).is_some_and(|n| !n.is_page()));
                     if let Some(id) = r.data.get("id").and_then(figcraft_engine::params::id_of).filter(|id| shown(*id)) {
-                        self.ui.right_tab = RightTab::Inspect;
+                        self.show_right_tab(RightTab::Inspect);
                         self.ui.dev.focus_new_note = Some(id);
                     }
                 }

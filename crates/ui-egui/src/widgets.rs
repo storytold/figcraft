@@ -956,6 +956,18 @@ pub fn multiline_field(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize
     multiline_in(ui, id, value, hint, rows, regular(11.0))
 }
 
+/// Give a just-drawn multiline field the keyboard once the tool's click is over.
+/// On release egui sees a click outside the field and drops focus during drawing.
+/// Return false while the caller should keep the request for the next frame.
+pub(crate) fn focus_after_canvas_press(ui: &Ui, id: Id) -> bool {
+    if ui.input(|i| i.pointer.primary_down()) {
+        return false;
+    }
+    ui.memory_mut(|m| m.request_focus(id.with("te")));
+    ui.ctx().request_repaint();
+    true
+}
+
 /// [`multiline_field`] for code, in a monospace font.
 pub fn code_field(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize) -> Option<String> {
     multiline_in(ui, id, value, hint, rows, egui::FontId::monospace(11.0))

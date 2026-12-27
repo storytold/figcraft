@@ -196,7 +196,21 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
     let present_icon = Rect::from_center_size(play.center() - vec2(7.0, 0.0), vec2(16.0, 16.0));
     icons::paint(ui.painter(), present_icon, Icon::Preview, t.icon);
     icons::paint(ui.painter(), Rect::from_center_size(play.center() + vec2(12.0, 0.0), vec2(10.0, 10.0)), Icon::Chevron, t.icon_secondary);
-    crate::live::people_bar(app, ui, Rect::from_min_max(pos2(top.min.x + 12.0, top.min.y), pos2(play.min.x - 6.0, top.max.y)));
+    let mut people = Rect::from_min_max(pos2(top.min.x + 12.0, top.min.y), pos2(play.min.x - 6.0, top.max.y));
+    if !app.ui.narrow && !app.session.doc().is_ok_and(figcraft_engine::board::is_board) {
+        let r = Rect::from_center_size(pos2(top.min.x + 20.0, top.center().y), vec2(24.0, 24.0));
+        let resp = ui.interact(r, ui.scope_id().with("hide_right"), Sense::click()).tip(tr("Hide right sidebar"));
+        if resp.hovered() {
+            ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
+        }
+        let icon = if app.ui.mirrored { Icon::ChevronLeft } else { Icon::ChevronRight };
+        icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(r), icon, t.icon);
+        if resp.clicked() {
+            app.run("view.rightSidebar", json!({}));
+        }
+        people.min.x = r.max.x + 8.0;
+    }
+    crate::live::people_bar(app, ui, people);
     if presp.clicked() {
         app.run("proto.present", json!({}));
     }
