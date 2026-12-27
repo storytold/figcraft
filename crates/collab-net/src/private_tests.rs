@@ -77,7 +77,7 @@ fn someone_waits_unseen_until_let_in_and_both_ends_have_one_code() {
     let k = knock(&mut hp, 1);
     gp.wait("the code", |e| e.iter().any(|e| matches!(e, Event::Code(_))));
     let code = gp.events.iter().find_map(|e| if let Event::Code(c) = e { Some(c.clone()) } else { None });
-    assert!(code.is_some() && code == k.code, "{code:?} {k:?}");
+    assert!(code.is_some() && code == k.code && k.shows_code, "{code:?} {k:?}");
     assert_eq!((k.name.as_str(), k.access), ("Ada", Access::View));
     std::thread::sleep(Duration::from_millis(200));
     gp.events.extend(gp.inbox.drain());
