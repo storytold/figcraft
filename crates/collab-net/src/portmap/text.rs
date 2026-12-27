@@ -4,9 +4,13 @@
 //!
 //! Purpose: everything here reads text a device on the local network sent, so it is pure,
 //! tested, and strict. Only the few elements FigCraft needs are read; this is not a general XML
-//! parser, and it does not need to be: unknown elements, comments and namespaces are skipped.
+//! parser, and it does not need to be: unknown elements and namespaces are skipped.
 //!
 //! Invariants:
+//! - What a router sent goes through [`plain`] before anything is read from it: a tag in a comment
+//!   or in CDATA is never taken for an element.
+//! - Only what is complete counts: a value has its closing tag, and an answer its whole envelope
+//!   ([`response`]). One that was cut off says nothing.
 //! - A router URL is `http://IPV4[:PORT]/PATH` with a printable ASCII path ([`RouterUrl`]).
 //!   No names (nothing to resolve or spoof), no `https`, no user info.
 //! - A control URL must be on the same address and port as the description that named it.
@@ -41,20 +45,56 @@ impl RouterUrl {
         (port != 0 && printable(&url.path)).then_some(url)
     }
 
-    /// Resolves a control URL found in this description: absolute (same address and port
-    /// only), absolute path, or relative to the root.
-    pub(super) fn join(&self, control: &str) -> Option<Self> {
+    /// Resolves a control URL found in this description, as RFC 3986 does: against `base` (the
+    /// description's `URLBase`) when it has one, else against the description's own URL. Only one
+    /// on the description's address and port is given back.
+    pub(super) fn join(&self, base: Option<&str>, control: &str) -> Option<Self> {
         let control = control.trim();
-        if control.starts_with("http://") {
-            let url = Self::parse(control)?;
-            return (url.host == self.host && url.port == self.port).then_some(url);
-        }
-        if control.contains("://") || control.is_empty() {
+        let url = if control.starts_with("http://") {
+            Self::parse(control)?
+        } else if control.starts_with("//") {
+            Self::parse(&format!("http:{control}"))?
+        } else {
+            base.map_or_else(|| Some(self.clone()), Self::parse)?.resolve(control)?
+        };
+        (url.host == self.host && url.port == self.port).then_some(url)
+    }
+
+    /// A reference without a host, seen from this URL.
+    fn resolve(&self, reference: &str) -> Option<Self> {
+        if reference.contains("://") || reference.is_empty() {
             return None;
         }
-        let path = if control.starts_with('/') { control.to_string() } else { format!("/{control}") };
+        let here = self.path.split('?').next().unwrap_or("/");
+        let (path, query) = reference.find('?').map_or((reference, ""), |i| reference.split_at(i));
+        let path = if path.is_empty() {
+            here.to_string()
+        } else if path.starts_with('/') {
+            without_dots(path)
+        } else {
+            let folder = here.rfind('/').map_or("/", |i| &here[..=i]);
+            without_dots(&format!("{folder}{path}"))
+        };
+        let path = path + query;
         printable(&path).then_some(Self { host: self.host, port: self.port, path })
     }
+}
+
+/// `path` (it starts with `/`) with its `.` and `..` steps taken.
+fn without_dots(path: &str) -> String {
+    let mut steps: Vec<&str> = Vec::new();
+    for step in path.split('/').skip(1) {
+        match step {
+            "." => {}
+            ".." => drop(steps.pop()),
+            _ => steps.push(step),
+        }
+    }
+    // One that ends in such a step names a folder.
+    if path.ends_with("/.") || path.ends_with("/..") {
+        steps.push("");
+    }
+    format!("/{}", steps.join("/"))
 }
 
 impl fmt::Display for RouterUrl {
@@ -93,6 +133,11 @@ pub(super) fn wan_service(description: &str) -> Option<(String, String)> {
     found.into_iter().next()
 }
 
+/// The base a device description names for its relative URLs, when it does.
+pub(super) fn url_base(description: &str) -> Option<String> {
+    element(description, "URLBase").filter(|base| !base.is_empty())
+}
+
 fn valid_service(service: &str) -> bool {
     let Some(rest) = service.strip_prefix("urn:schemas-upnp-org:service:") else {
         return false;
@@ -122,22 +167,47 @@ pub(super) fn error_code(body: &str) -> Option<u16> {
     element(body, "errorCode")?.parse().ok()
 }
 
-/// The text of the first element called `name` (any namespace prefix), entities decoded.
-pub(super) fn element(text: &str, name: &str) -> Option<String> {
+/// What a SOAP answer to `action` says: what is inside its `<actionResponse>`, which may be nothing
+/// (`<actionResponse/>`). None when the answer isn't one to `action`, or was cut off anywhere: a web
+/// page, an empty body and half an envelope say nothing about what the router did.
+pub(super) fn response<'a>(answer: &'a str, action: &str) -> Option<&'a str> {
+    let body = block(block(answer, "Envelope")?.0, "Body")?.0;
+    Some(block(body, &format!("{action}Response"))?.0)
+}
+
+/// `text` as sent by a device, without its comments and processing instructions, and with its CDATA
+/// as ordinary escaped text. One that never ends takes the rest of the text with it.
+pub(super) fn plain(text: &str) -> String {
+    const CDATA: &str = "<![CDATA[";
+    let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('<') {
-        rest = &rest[start + 1..];
-        let end = rest.find('>')?;
-        let tag = &rest[..end];
-        rest = &rest[end + 1..];
-        let tag_name = tag.split_whitespace().next().unwrap_or("");
-        let local = tag_name.rsplit(':').next().unwrap_or(tag_name);
-        if local == name && !tag.ends_with('/') {
-            let content = &rest[..rest.find('<').unwrap_or(rest.len())];
-            return Some(decode(content.trim()));
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let kinds = [("<!--", "-->"), (CDATA, "]]>"), ("<?", "?>")];
+        let Some((open, close)) = kinds.into_iter().find(|(open, _)| rest.starts_with(open)) else {
+            out.push('<');
+            rest = &rest[1..];
+            continue;
+        };
+        let inside = &rest[open.len()..];
+        let Some(end) = inside.find(close) else { return out };
+        if open == CDATA {
+            out.push_str(&inside[..end].replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"));
         }
+        rest = &inside[end + close.len()..];
     }
-    None
+    out.push_str(rest);
+    out
+}
+
+/// The text of the first element called `name` (any namespace prefix), entities decoded. None when
+/// its closing tag doesn't follow: a value that was cut off is another value.
+pub(super) fn element(text: &str, name: &str) -> Option<String> {
+    let opening = tags(text).find(|t| t.name == name && t.kind == Kind::Opens)?;
+    let closing = tags(&text[opening.after..]).next()?;
+    let content = &text[opening.after..opening.after + closing.start];
+    (closing.name == name && closing.kind == Kind::Closes).then(|| decode(content.trim()))
 }
 
 /// Each `<name>...</name>` block, by local name (any namespace prefix, attributes or none),
@@ -145,30 +215,58 @@ pub(super) fn element(text: &str, name: &str) -> Option<String> {
 fn blocks<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
     let mut rest = text;
     std::iter::from_fn(move || {
-        let (_, start) = tag(rest, name, false)?;
-        let (len, end) = tag(&rest[start..], name, true)?;
-        let block = &rest[start..start + len];
-        rest = &rest[start + end..];
-        Some(block)
+        let (inside, after) = block(rest, name)?;
+        rest = after;
+        Some(inside)
     })
 }
 
-/// The next opening tag called `name` (any namespace prefix), or the next closing one: where it
-/// starts and where the text after it starts. `<` and `>` are ASCII, so both are char boundaries.
-fn tag(text: &str, name: &str, closing: bool) -> Option<(usize, usize)> {
-    let mut at = 0;
-    while let Some(start) = text[at..].find('<').map(|i| at + i) {
-        let end = start + text[start..].find('>')?;
-        let inner = &text[start + 1..end];
-        let (closes, inner) = inner.strip_prefix('/').map_or((false, inner), |rest| (true, rest));
-        let tag_name = inner.split_whitespace().next().unwrap_or("");
-        let local = tag_name.rsplit(':').next().unwrap_or(tag_name);
-        if closes == closing && local == name && !inner.ends_with('/') {
-            return Some((start, end + 1));
-        }
-        at = end + 1;
+/// What is inside the first complete element called `name` (nothing for `<name/>`), and the text
+/// after it.
+fn block<'a>(text: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
+    let opening = tags(text).find(|t| t.name == name && t.kind != Kind::Closes)?;
+    let rest = &text[opening.after..];
+    if opening.kind == Kind::Empty {
+        return Some(("", rest));
     }
-    None
+    let closing = tags(rest).find(|t| t.name == name && t.kind == Kind::Closes)?;
+    Some((&rest[..closing.start], &rest[closing.after..]))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Opens,
+    Closes,
+    /// `<name/>`.
+    Empty,
+}
+
+struct Tag<'a> {
+    /// Without its namespace prefix.
+    name: &'a str,
+    kind: Kind,
+    /// Where it starts, and where the text after it does. `<` and `>` are ASCII, so both are char
+    /// boundaries.
+    start: usize,
+    after: usize,
+}
+
+/// The tags in `text` ([`plain`]), in order.
+fn tags(text: &str) -> impl Iterator<Item = Tag<'_>> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let start = at + text[at..].find('<')?;
+        let end = start + text[start..].find('>')?;
+        at = end + 1;
+        let inner = &text[start + 1..end];
+        let (inner, kind) = match (inner.strip_prefix('/'), inner.strip_suffix('/')) {
+            (Some(inner), _) => (inner, Kind::Closes),
+            (None, Some(inner)) => (inner, Kind::Empty),
+            (None, None) => (inner, Kind::Opens),
+        };
+        let name = inner.split_whitespace().next().unwrap_or("");
+        Some(Tag { name: name.rsplit(':').next().unwrap_or(name), kind, start, after: at })
+    })
 }
 
 fn decode(text: &str) -> String {
@@ -227,17 +325,73 @@ mod tests {
     fn router_urls() {
         let base = RouterUrl::parse("http://192.168.1.1:5000/rootDesc.xml").unwrap();
         assert_eq!(base.to_string(), "http://192.168.1.1:5000/rootDesc.xml");
-        assert_eq!(base.join("ctl/IPConn").map(|u| u.to_string()), Some("http://192.168.1.1:5000/ctl/IPConn".into()));
-        assert_eq!(base.join("/ctl").map(|u| u.to_string()), Some("http://192.168.1.1:5000/ctl".into()));
-        assert!(base.join("http://192.168.1.1:5000/x").is_some());
-        assert!(base.join("http://192.168.1.66:5000/x").is_none(), "another host");
-        assert!(base.join("http://192.168.1.1:80/x").is_none(), "another port");
-        assert!(base.join("https://192.168.1.1:5000/x").is_none());
-        assert!(base.join("/a b").is_none());
+        assert!(base.join(None, "http://192.168.1.1:5000/x").is_some());
+        assert!(base.join(None, "http://192.168.1.66:5000/x").is_none(), "another host");
+        assert!(base.join(None, "//192.168.1.66:5000/x").is_none(), "another host");
+        assert!(base.join(None, "http://192.168.1.1:80/x").is_none(), "another port");
+        assert!(base.join(None, "https://192.168.1.1:5000/x").is_none());
+        assert!(base.join(None, "/a b").is_none());
         assert_eq!(RouterUrl::parse("http://192.168.1.1/").map(|u| u.port), Some(80));
         for bad in ["https://192.168.1.1/", "http://router.lan/", "http://user@192.168.1.1/", "http://192.168.1.1:0/", "ftp://192.168.1.1/"] {
             assert!(RouterUrl::parse(bad).is_none(), "{bad}");
         }
+    }
+
+    /// A control URL that isn't absolute is seen from the folder the description is in, or from the
+    /// `URLBase` it names, and stays on the router all the same.
+    #[test]
+    fn relative_control_urls() {
+        let description = RouterUrl::parse("http://192.168.1.1:5000/upnp/desc.xml?v=1").unwrap();
+        let path = |base: Option<&str>, control: &str| description.join(base, control).map(|u| u.path);
+        for (base, control, expected) in [
+            (None, "ctl", "/upnp/ctl"),
+            (None, "ctl/IPConn?a=/b/../c", "/upnp/ctl/IPConn?a=/b/../c"),
+            (None, "/ctl", "/ctl"),
+            (None, "../ctl", "/ctl"),
+            (None, "./a/../../../ctl", "/ctl"),
+            (None, "?a=1", "/upnp/desc.xml?a=1"),
+            (Some("http://192.168.1.1:5000"), "ctl", "/ctl"),
+            (Some("http://192.168.1.1:5000/igd/"), "ctl", "/igd/ctl"),
+            (Some("http://192.168.1.1:5000/igd/"), "/ctl", "/ctl"),
+        ] {
+            assert_eq!(path(base, control).as_deref(), Some(expected), "{base:?} {control}");
+        }
+        for elsewhere in ["http://192.168.1.66:5000/", "http://192.168.1.1/", "http://router.lan:5000/"] {
+            assert_eq!(path(Some(elsewhere), "ctl"), None, "{elsewhere}");
+        }
+        assert_eq!(url_base("<root><URLBase>http://192.168.1.1/</URLBase></root>").as_deref(), Some("http://192.168.1.1/"));
+        assert_eq!(url_base("<root><URLBase></URLBase></root>"), None);
+    }
+
+    /// Tags in a comment or in CDATA are no elements, and a comment inside a value doesn't end it.
+    #[test]
+    fn comments_and_cdata_hold_no_elements() {
+        let real = "<c>192.168.1.<!-- <c>1</c> -->77</c>";
+        for before in ["<!-- <c>192.168.1.20</c> -->", "<d><![CDATA[<c>192.168.1.20</c>]]></d>", "<?x <c>192.168.1.20</c> ?>"] {
+            assert_eq!(element(&plain(&format!("{before}{real}")), "c").as_deref(), Some("192.168.1.77"), "{before}");
+        }
+        assert_eq!(element(&plain("<c><![CDATA[a<b&amp;]]></c>"), "c").as_deref(), Some("a<b&amp;"));
+        assert_eq!(element(&plain("<!-- <c>1</c>"), "c"), None);
+        let service = "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl</controlURL></service>";
+        assert_eq!(wan_service(&plain(&format!("<!-- {service} -->"))), None);
+    }
+
+    /// Only a whole answer to the action asked for says what the router did.
+    #[test]
+    fn only_a_whole_answer_to_the_action_counts() {
+        let said = |inside: &str| format!("<s:Envelope xmlns:s=\"x\"><s:Body>{inside}</s:Body></s:Envelope>");
+        for empty in ["<u:AResponse xmlns:u=\"y\"/>", "<AResponse />", "<u:AResponse></u:AResponse>"] {
+            assert_eq!(response(&said(empty), "A"), Some(""), "{empty}");
+        }
+        let whole = said("<u:AResponse><b>1</b></u:AResponse>");
+        assert_eq!(response(&whole, "A"), Some("<b>1</b>"));
+        for end in 0..whole.len() {
+            assert_eq!(response(&whole[..end], "A"), None, "cut off at {end}");
+        }
+        for other in ["", "<html><body>Sign in</body></html>", &said(""), &said("<u:BResponse/>"), &said("<s:Fault/>"), "<u:AResponse/>"] {
+            assert_eq!(response(other, "A"), None, "{other}");
+        }
+        assert_eq!(element("<port>479", "port"), None, "a value cut off");
     }
 
     #[test]

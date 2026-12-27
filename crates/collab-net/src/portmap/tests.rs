@@ -5,7 +5,6 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
 
-use super::queue::turn;
 use super::*;
 
 pub(super) const LOCAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 47900);
@@ -14,11 +13,12 @@ pub(super) const PUBLIC: &str = "81.2.69.160";
 
 /// What the fake router holds: its outside address, ports other devices have, whether it refuses
 /// leases, whether it refuses to remove a mapping, whether it makes a mapping and then answers
-/// nothing that can be read, how long it thinks before it says whose a mapping is, the status it answers a question about a mapping with and nothing
-/// else, where it says a mapping leads when that isn't to [`LOCAL`] (address and port, as it
+/// nothing that can be read, how long it thinks before it says whose a mapping is, the status it
+/// answers a question about a mapping with and nothing else (once it was asked for one), a request
+/// it answers in an odd way, where it says a mapping leads when that isn't to [`LOCAL`] (address and port, as it
 /// writes them), a stop in the middle of answering for its outside address (it says it got there,
 /// then waits for word), how often it was asked for a mapping, and the mappings made (outside
-/// port to lease seconds).
+/// port to the port on this computer).
 #[derive(Default)]
 pub(super) struct Home {
     pub(super) ip: String,
@@ -28,12 +28,28 @@ pub(super) struct Home {
     pub(super) garbles: bool,
     pub(super) slow_lookup: Duration,
     pub(super) blank_lookup: Option<u16>,
+    pub(super) odd: Option<Odd>,
     pub(super) leads_to: Option<(String, String)>,
     pub(super) pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     pub(super) asked: u32,
     pub(super) open: BTreeMap<u16, String>,
-    /// The port on this computer that the last mapping leads to.
-    pub(super) inside: String,
+}
+
+/// What a router says to `action`, whatever it did: status 200 and `body`, or nothing at all. `acts`:
+/// it did as it was asked all the same.
+#[derive(Clone)]
+pub(super) struct Odd {
+    pub(super) action: &'static str,
+    pub(super) body: Option<String>,
+    pub(super) acts: bool,
+}
+
+/// A router's word that it did `action`: `values` in a whole envelope.
+pub(super) fn said(action: &str, values: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>\
+         <u:{action}Response xmlns:u=\"{SERVICE}\">{values}</u:{action}Response></s:Body></s:Envelope>"
+    )
 }
 
 pub(super) fn router(home: Home) -> (Router, Arc<Mutex<Home>>) {
@@ -54,7 +70,7 @@ pub(super) fn router(home: Home) -> (Router, Arc<Mutex<Home>>) {
                 let thinks = held.lock().unwrap().slow_lookup;
                 std::thread::sleep(thinks);
             }
-            let (status, body) = answer(&request, &mut held.lock().unwrap());
+            let Some((status, body)) = reply(&request, &mut held.lock().unwrap()) else { continue };
             let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
             stream.write_all((head + &body).as_bytes()).unwrap();
         }
@@ -77,6 +93,17 @@ fn read_request(stream: &mut impl Read) -> String {
     }
 }
 
+/// What the router sends back, if anything.
+fn reply(request: &str, home: &mut Home) -> Option<(u16, String)> {
+    let Some(odd) = home.odd.clone().filter(|o| request.contains(&format!("#{}\"", o.action))) else {
+        return Some(answer(request, home));
+    };
+    if odd.acts {
+        answer(request, home);
+    }
+    odd.body.map(|body| (200, body))
+}
+
 fn answer(request: &str, home: &mut Home) -> (u16, String) {
     let refuse = |code: u16| (500, format!("<errorCode>{code}</errorCode>"));
     let field = |name: &str| text::element(request, name).unwrap_or_default();
@@ -85,49 +112,49 @@ fn answer(request: &str, home: &mut Home) -> (u16, String) {
         return (200, format!("<service><serviceType>{SERVICE}</serviceType><controlURL>/ctl</controlURL></service>"));
     }
     if request.contains("#GetExternalIPAddress") {
-        return (200, format!("<NewExternalIPAddress>{}</NewExternalIPAddress>", home.ip));
+        return (200, said("GetExternalIPAddress", &format!("<NewExternalIPAddress>{}</NewExternalIPAddress>", home.ip)));
     }
     if request.contains("#DeletePortMapping") {
         if home.keeps {
             return refuse(501);
         }
         home.open.remove(&port);
-        return (200, String::new());
+        return (200, said("DeletePortMapping", ""));
     }
-    if let Some(status) = home.blank_lookup.filter(|_| request.contains("#GetSpecificPortMappingEntry")) {
+    if let Some(status) = home.blank_lookup.filter(|_| home.asked > 0 && request.contains("#GetSpecificPortMappingEntry")) {
         return (status, String::new());
     }
     if request.contains("#GetSpecificPortMappingEntry") {
-        let (client, inside) = home.leads_to.clone().unwrap_or((LOCAL.ip().to_string(), home.inside.clone()));
+        let Some(inside) = home.open.get(&port) else { return refuse(NO_ENTRY) };
+        let (client, inside) = home.leads_to.clone().unwrap_or((LOCAL.ip().to_string(), inside.clone()));
         let entry = format!("<NewInternalPort>{inside}</NewInternalPort><NewInternalClient>{client}</NewInternalClient>");
-        return if home.open.contains_key(&port) { (200, entry) } else { refuse(714) };
+        return (200, said("GetSpecificPortMappingEntry", &entry));
     }
     assert_eq!((field("NewProtocol"), field("NewInternalClient")), ("TCP".into(), LOCAL.ip().to_string()));
     let lease = field("NewLeaseDuration");
     home.asked += 1;
-    home.inside = field("NewInternalPort");
     if home.taken.contains(&port) {
         return refuse(CONFLICT);
     }
     if home.permanent_only && lease != "0" {
         return refuse(ONLY_PERMANENT);
     }
-    home.open.insert(port, lease);
+    home.open.insert(port, field("NewInternalPort"));
     if home.garbles {
         return (500, String::new());
     }
-    (200, String::new())
+    (200, said("AddPortMapping", ""))
 }
 
 /// Drops `f` and waits, as quitting does, until it has finished with the router.
-fn close(f: Forward) {
+pub(super) fn close(f: Forward) {
     let leaving = f.leaving.clone();
     drop(f);
     assert!(leaving.settle(EXIT_LIMIT));
 }
 
 /// Opens a forward on `router`; what it reported first, and what it reports after.
-fn forward_and_more(router: Router) -> (Forward, Result<SocketAddrV4, String>, mpsc::Receiver<Report>) {
+pub(super) fn forward_and_more(router: Router) -> (Forward, Result<SocketAddrV4, String>, mpsc::Receiver<Report>) {
     let (tx, rx) = mpsc::channel();
     let f = Forward::with(LOCAL, Arc::default(), move |_| Ok(router), move |r| drop(tx.send(r))).unwrap();
     let first = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
@@ -175,11 +202,21 @@ fn a_router_without_leases_still_forgets_the_port() {
 /// A router behind another one opens nothing people can reach, so nothing is opened on it.
 #[test]
 fn a_router_without_a_public_address_opens_nothing() {
-    for ip in ["100.64.0.9", "10.0.0.2", "0.0.0.0", "not an address"] {
+    for ip in ["100.64.0.9", "10.0.0.2", "192.0.0.4", "198.19.0.1", "0.0.0.0", "not an address"] {
         let (r, home) = router(Home { ip: ip.into(), ..Home::default() });
         let (f, opened) = forward(r);
         assert!(opened.is_err() && f.address().is_none(), "{ip}");
         assert!(home.lock().unwrap().open.is_empty(), "{ip}");
+    }
+}
+
+#[test]
+fn which_addresses_people_outside_can_reach() {
+    for public in [PUBLIC, "192.0.0.9", "192.0.0.10", "192.0.1.1", "198.17.255.255", "198.20.0.0"] {
+        assert!(is_public(public.parse().unwrap()), "{public}");
+    }
+    for not in ["192.0.0.1", "192.0.0.8", "192.0.0.11", "192.0.0.255", "198.18.0.0", "198.19.255.255", "192.0.2.1"] {
+        assert!(!is_public(not.parse().unwrap()), "{not}");
     }
 }
 
@@ -256,23 +293,6 @@ fn a_replacement_waits_for_the_forward_before_it() {
     let Report::Open { at, .. } = rx.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("the second forward opens") };
     assert_eq!(*order.lock().unwrap(), ["first", "second"]);
     assert!(home.lock().unwrap().open.contains_key(&at.port()));
-}
-
-/// A forward waits only for those ahead of it, for its own port: another port's mapping isn't the
-/// one a late removal names, and its own end (it may be stopped before its thread first runs) is
-/// nothing to wait for. What it leaves is for the next one.
-#[test]
-fn a_forward_waits_only_for_those_ahead_of_it_on_its_port() {
-    let leaving = Leaving::default();
-    let (first, second) = (leaving.enter(), leaving.enter());
-    let (_busy, other) = mpsc::channel::<()>();
-    leaving.add(first, LOCAL.port() + 1, other);
-    assert!(leaving.take(second, LOCAL.port()).is_empty(), "another port");
-    let (_own, done) = mpsc::channel::<()>();
-    leaving.add(second, LOCAL.port(), done);
-    assert!(leaving.take(second, LOCAL.port()).is_empty(), "its own end");
-    assert!(leaving.take(first, LOCAL.port()).is_empty(), "one that came after it");
-    assert_eq!(leaving.take(leaving.enter(), LOCAL.port()).len(), 1);
 }
 
 /// Turned off at once, before the forward's thread first runs: it ends, and the next one's turn
@@ -399,39 +419,6 @@ fn a_port_that_went_to_another_device_isnt_removed() {
     home.lock().unwrap().leads_to = Some((String::new(), String::new()));
     assert!(lease.close().is_err(), "it may be anyone's: told");
     assert!(!home.lock().unwrap().open.is_empty(), "and left alone");
-}
-
-/// A forward before this one that is still with the router when the wait is up: the new one fails
-/// and asks for nothing, and it isn't done until the old one is, so the next still waits its turn.
-#[test]
-fn a_replacement_fails_when_the_forward_before_it_doesnt_finish() {
-    let (old, before) = mpsc::channel::<()>();
-    let (tx, rx) = mpsc::channel();
-    let waiting = std::thread::spawn(move || turn(&[before], Duration::from_millis(20), || tx.send(()).unwrap()));
-    assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(()), "it says the router is busy");
-    assert!(!waiting.is_finished(), "the old forward hasn't finished");
-    drop(old);
-    assert!(!waiting.join().unwrap());
-    // One that finishes in time lets the next go on, with nothing reported.
-    let (old, before) = mpsc::channel::<()>();
-    drop(old);
-    assert!(turn(&[before], Duration::from_secs(10), || panic!("nothing to report")));
-}
-
-/// A forward that gives up on its turn gives its port up too, and whoever takes that port next must
-/// not have a mapping made while the removal both waited for is still to come: it waits as well.
-#[test]
-fn a_forward_that_gave_up_on_its_turn_keeps_the_next_one_waiting() {
-    let leaving: Arc<Leaving> = Arc::default();
-    let (stuck, done) = mpsc::channel::<()>();
-    leaving.add(leaving.enter(), LOCAL.port(), done);
-    let (gave_up, heard) = mpsc::channel();
-    let (line, place) = (leaving.clone(), leaving.enter());
-    let second = std::thread::spawn(move || line.turn(place, LOCAL.port(), Duration::from_millis(20), || gave_up.send(()).unwrap()));
-    heard.recv_timeout(Duration::from_secs(10)).unwrap();
-    let before = leaving.take(leaving.enter(), LOCAL.port());
-    assert!(!turn(&before[..], Duration::from_millis(20), || drop(stuck)), "the first is still with the router");
-    assert!(!second.join().unwrap());
 }
 
 /// A renewal that failed for good: whoever hears of it gives the port up, so by then the mapping
