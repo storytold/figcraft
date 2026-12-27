@@ -540,6 +540,12 @@ whatever FigCraft's settings say, as above.
   like a resize they set a fixed size and let go of a size bound to a variable. They refuse a text
   layer (its box follows its text), a box its auto layout won't let it take (a minimum or maximum
   size) and a ratio too far out to draw, and then change nothing.
+  `image.removeSolidBackground {ids?}` edits one layer's top visible image fill. A still PNG
+  must have the same opaque colour along all four edges. Matching pixels connected to the
+  edges horizontally or vertically turn transparent. Enclosed areas keep their colour.
+  It refuses a blank result, more than 8 million pixels or a side over 8192 pixels.
+  The result is a new sRGB PNG. The crop and adjustments stay on the fill. Other uses of
+  the original image are unchanged. Returns `{id, index, removed}` with the number of cleared pixels.
   `image.vectorize {ids?, colors? (1–32, default 8), detail? (0–1, default 0.5), keepOriginal?}`
   traces each layer's visible image fills, as they draw in its box, into a group of filled vector
   layers in its place, one per colour, the largest area at the bottom and each reaching under the

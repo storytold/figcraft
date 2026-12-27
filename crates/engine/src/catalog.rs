@@ -174,6 +174,7 @@ pub static MENU: &[MenuItem] = &[
     m!("Object", "Set as thumbnail", "object.setThumbnail"),
     // FigCraft's own (in `OWN`): the way into crop mode that the Design panel also offers.
     m!("Object", "Crop image", "image.crop"),
+    m!("Object", "Remove solid background", "image.removeSolidBackground"),
     m!("Object", "Vectorize", "image.vectorize"),
     m!("Object", "Edit in PhotoCraft", "image.editInPhotoCraft"),
     m!("Object", SEP, ""),
@@ -334,7 +335,7 @@ pub fn items() -> impl Iterator<Item = &'static MenuItem> {
 /// Items the parity count leaves out (as it does the `collab.` ones): FigCraft's own, and the
 /// navigation bar's auto-hide and the document tool and export, whose places in the reference menu
 /// aren't recorded here.
-const OWN: [&str; 20] = [
+const OWN: &[&str] = &[
     "edit.duplicateAsInstances",
     "bool.subtractEach",
     "bool.intersectEach",
@@ -347,6 +348,7 @@ const OWN: [&str; 20] = [
     "text.missingFonts",
     "text.calculate",
     "image.crop",
+    "image.removeSolidBackground",
     "image.editInPhotoCraft",
     "text.directionAuto",
     "view.autoHideNavBar",
