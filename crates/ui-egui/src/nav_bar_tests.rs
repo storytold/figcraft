@@ -131,6 +131,22 @@ fn the_window_edge_brings_the_bar_out_over_the_layers_panel() {
     assert!(!out(&u));
 }
 
+/// The bar's Preferences button opens and closes them, and a window too short for it under the tabs
+/// leaves it out rather than drawing it over them.
+#[test]
+fn preferences_open_from_the_bottom_of_the_bar() {
+    let mut u = ui(false);
+    let at = control(&mut u, Role::Button, "Preferences").expect("the bar's Preferences button");
+    let last = control(&mut u, Role::Button, "Variables").expect("the bar's Variables button");
+    assert!(at.x < layers::RAIL_WIDTH && at.y > last.y, "on the bar, under the tabs: {at:?}");
+    click(&mut u, at);
+    assert!(u.app.ui.preferences);
+    u.app.ui.preferences = false;
+    u.screen.y = last.y + 40.0;
+    u.frame(vec![]);
+    assert!(control(&mut u, Role::Button, "Preferences").is_none(), "no room under the tabs");
+}
+
 #[test]
 fn a_mirrored_window_brings_it_out_at_the_right_edge() {
     let mut u = ui_with(session(true), true);
