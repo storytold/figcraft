@@ -154,3 +154,33 @@ fn a_mask_set_to_show_cuts_what_it_masks_once() {
     let side = f64::from(at((&d, page), &[], (10, 15))[3]) / 255.0;
     assert!((side - 0.51).abs() < 0.02, "{side}");
 }
+
+/// The edge of a frame round the mask cuts such a layer as well.
+#[test]
+fn a_frame_cuts_a_masked_layer_that_blends() {
+    let side = |blend| {
+        let (mut d, page, _) = group();
+        let frame = d.create(page, NodeKind::Frame, "Frame", 4.5, 4.0, 20.0, 20.0).unwrap();
+        let n = d.get_mut(frame).unwrap();
+        (n.fills, n.clip) = (vec![], true);
+        let id = shape(&mut d, frame, [-8.0, -8.0, 40.0, 40.0], Color::WHITE);
+        mask(&mut d, id);
+        let over = shape(&mut d, frame, [-8.0, -8.0, 40.0, 40.0], Color::BLACK);
+        d.get_mut(over).unwrap().fills.push(Paint { blend, ..Paint::solid(Color::BLACK) });
+        f64::from(at((&d, page), &[], (4, 14))[3]) / 255.0
+    };
+    assert!((side(BlendMode::Multiply) - 0.5).abs() < 0.01, "{}", side(BlendMode::Multiply));
+}
+
+/// Without room for the layers a mask takes, the copy that shows it is still drawn.
+#[test]
+fn a_shown_mask_past_the_budget_shows() {
+    let (mut d, page, group) = group();
+    shape(&mut d, group, SHOWN, Color::WHITE);
+    let id = shape(&mut d, group, SHOWN, Color::WHITE);
+    mask(&mut d, id);
+    shape(&mut d, group, [0.0, 0.0, 40.0, 40.0], Color::BLACK);
+    let red = |limit| crate::layer_budget::within(limit, || at((&d, page), &[], (20, 20))).0;
+    assert_eq!(red(u64::MAX), [0, 0, 0, 255]);
+    assert_eq!(red(1), [255; 4]);
+}

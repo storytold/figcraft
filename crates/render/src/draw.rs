@@ -1888,7 +1888,13 @@ fn draw_children_once(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: 
             }
             // Everything above the mask (until the next mask) is clipped by its alpha.
             let content = kids.get(run.start + 1..run.end).unwrap_or(&[]);
-            draw_masked(ctx, pix, (c, content), left.take(), xf, depth, once);
+            let filled = left.take();
+            // Past the layers' budget the mask draws nothing, and what lies under it is drawn as without it.
+            if !draw_masked(ctx, pix, (c, content), filled, xf, depth, once)
+                && let Some(n) = filled
+            {
+                draw_layer(ctx, pix, n, xf, depth + 1);
+            }
         } else {
             left = look(run.start);
             if left.is_none() {
@@ -1989,7 +1995,7 @@ fn is_drawn_mask(ctx: &Ctx, n: &Node, m: &Node) -> bool {
 
 /// Draw `content` through the outline mask whose pixels are `mask_px`, at `area` of `pix`, as the system's graphics
 /// clip by an outline: each layer as it comes out, cut by the outline on its own. Where the mask shows, as `filled`
-/// does, its fill and the layers over it are cut once, together.
+/// does, its fill and the layers over it are cut once, together. False, with nothing drawn, where that takes too much.
 fn draw_clipped_by(
     ctx: &Ctx,
     pix: &mut Pixmap,
@@ -1998,7 +2004,7 @@ fn draw_clipped_by(
     filled: Option<&Node>,
     xf: Affine,
     depth: usize,
-) {
+) -> bool {
     let (at, w, h) = ((area.x(), area.y()), area.width(), area.height());
     let mask = Mask::from_pixmap(mask_px.as_ref(), MaskType::Alpha);
     // Also where nothing lies over a mask that shows.
@@ -2008,13 +2014,13 @@ fn draw_clipped_by(
         if let (None, [c]) = (filled, run)
             && ctx.doc.node(*c).is_some_and(|c| blends_below(ctx.doc, c))
         {
-            let Some(mut onto) = pix.clone_rect(area) else { return };
+            let Some(mut onto) = pix.clone_rect(area) else { return false };
             let under = Under { clip: Some(&mask), replaces: true, ..Under::new(pix, at, ctx.under) };
             draw_node(&Ctx { under: Some(&under), cut: None, ..*ctx }, &mut onto, *c, xf, depth + 1);
-            backdrop::replace(pix, at, &onto, Some((&mask, (0, 0))));
+            ctx.step(pix, |pix| backdrop::replace(pix, at, &onto, Some((&mask, (0, 0)))));
             continue;
         }
-        let Some(mut layer) = Pixmap::new(w, h) else { return };
+        let Some(mut layer) = Pixmap::new(w, h) else { return false };
         {
             let under = Under { clip: Some(&mask), ..Under::new(pix, at, ctx.under) };
             let sub = Ctx { under: Some(&under), cut: None, ..*ctx };
@@ -2033,16 +2039,25 @@ fn draw_clipped_by(
         crate::fx::mask_by(&mut layer, mask_px, false);
         ctx.lay(pix, at, &layer, 1.0, BlendMode::Normal);
     }
+    true
 }
 
 /// With `shown`, the mask also draws under `content`, from the pixels it masks with; `filled` shows there as the mask
-/// itself would ([`is_drawn_mask`]).
-fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, (mask_id, content): (NodeId, &[NodeId]), filled: Option<&Node>, xf: Affine, depth: usize, shown: bool) {
+/// itself would ([`is_drawn_mask`]). False where nothing was drawn.
+fn draw_masked(
+    ctx: &Ctx,
+    pix: &mut Pixmap,
+    (mask_id, content): (NodeId, &[NodeId]),
+    filled: Option<&Node>,
+    xf: Affine,
+    depth: usize,
+    shown: bool,
+) -> bool {
     // Only over the pixels the group can paint, not the whole pixmap.
-    let Some(area) = masked_area(ctx, pix, mask_id, content, xf) else { return };
+    let Some(area) = masked_area(ctx, pix, mask_id, content, xf) else { return false };
     let (ax, ay, w, h) = (area.x(), area.y(), area.width(), area.height());
     // The mask (and its own layer), the content, and the pixels it goes onto.
-    let Some(_held) = crate::layer_budget::Held::take(w, h, 4) else { return };
+    let Some(_held) = crate::layer_budget::Held::take(w, h, 4) else { return false };
     let axf = Affine::translate((-f64::from(ax), -f64::from(ay))) * xf;
     let m = ctx.doc.node(mask_id);
     let mask_px = match m {
@@ -2054,11 +2069,11 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, (mask_id, content): (NodeId, &[NodeI
         Some(m) => mask_pixels(&Ctx { cut: None, ..*ctx }, m, (w, h), axf, depth),
         None => Pixmap::new(w, h),
     };
-    let Some(mask_px) = mask_px else { return };
+    let Some(mask_px) = mask_px else { return false };
     if ctx.system_edges && !ctx.casting && m.is_some_and(|m| m.mask_type == figcraft_doc::MaskType::Vector && !m.show_mask) {
         return draw_clipped_by(ctx, pix, (area, &mask_px), content, filled, axf, depth);
     }
-    let Some(mut layer) = Pixmap::new(w, h) else { return };
+    let Some(mut layer) = Pixmap::new(w, h) else { return false };
     let kind = if m.is_some_and(|m| m.mask_type == figcraft_doc::MaskType::Luminance) { MaskType::Luminance } else { MaskType::Alpha };
     let mask = Mask::from_pixmap(mask_px.as_ref(), kind);
     {
@@ -2069,12 +2084,13 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, (mask_id, content): (NodeId, &[NodeI
         }
     }
     // A mask applies to a pixmap of its own size: through it onto a copy of the area, put back.
-    let Some(mut onto) = pix.clone_rect(area) else { return };
+    let Some(mut onto) = pix.clone_rect(area) else { return false };
     if shown {
         onto.draw_pixmap(0, 0, mask_px.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     }
     onto.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), Some(&mask));
     backdrop::replace(pix, (ax, ay), &onto, None);
+    true
 }
 
 fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize, clip: Option<&BezPath>) {
