@@ -78,6 +78,7 @@ pub fn cell_pixmap(
         live: crate::Live { time: shader_time, pointer: None },
         casting: false,
         masking: false,
+        designed_letters: false,
         dark_sections: false,
         bounds: &bounds,
     };

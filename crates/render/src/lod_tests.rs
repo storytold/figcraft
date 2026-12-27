@@ -183,6 +183,7 @@ fn exports_never_use_lod() {
         live: crate::Live::default(),
         casting: false,
         masking: false,
+        designed_letters: false,
         dark_sections: false,
         bounds: &bounds,
     };

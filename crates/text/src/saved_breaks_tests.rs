@@ -278,8 +278,14 @@ fn saved_breaks_hold_with_a_stand_in_font_however_wide_it_sets() {
     assert_eq!(lines(&t, w), ["Lorem ipsum ", "a"]);
     // The wider line is condensed into the box: its ink, its width and its carets stay inside it
     // whatever the alignment, so it doesn't run over the layers beside the box.
-    for align in [TextAlignH::Left, TextAlignH::Center, TextAlignH::Right] {
-        let t = TextData { align_h: align, ..t.clone() };
+    // System text ends with its last letter's spacing, condensed with it.
+    let aligned = [false, true].into_iter().flat_map(|system| [TextAlignH::Left, TextAlignH::Center, TextAlignH::Right].map(|a| (a, system)));
+    for (align, system) in aligned {
+        let mut t = TextData { align_h: align, system_text: system, ..t.clone() };
+        if system {
+            t.style.letter_spacing = figcraft_doc::LetterSpacing::Pixels(4.0);
+            t.save_breaks(vec![12], w);
+        }
         let l = layout(&t, Some(w), None);
         let (x0, x1) = ink_x(&l);
         assert!(x0 >= -1.0 && x1 <= w + 1.0, "{align:?}: ink {x0}..{x1} in a box {w} wide");
@@ -408,4 +414,22 @@ fn a_saved_size_stops_applying_after_a_size_edit() {
     assert_eq!(fixed.saved_size_for(100.0), None, "a fixed box has no auto size");
     t.save_size(f64::NAN, 40.0);
     assert_eq!(t.saved_size_for(100.0), None, "an unusable size");
+}
+
+/// A saved line of tightly spaced text wider than its box by more than the slack is wrapped anew,
+/// its last letter's spacing not counted; the system's text, measured with it, fits.
+#[test]
+fn saved_lines_of_tight_text_are_measured_as_the_text_is() {
+    let family = "Saved Tight Test";
+    crate::load_font_bytes(crate::fontdb::fallback_tests::synthetic_font_with(family, 500, &[], &[]));
+    let mut t = TextData::new("aaa aaa");
+    (t.style.font_family, t.style.font_style, t.style.font_size) = (family.into(), "Regular".into(), 40.0);
+    (t.style.letter_spacing, t.auto_resize) = (figcraft_doc::LetterSpacing::Pixels(-4.0), TextAutoResize::Height);
+    // Three letters are 52 wide to the last one's end, 48 with its spacing; the slack ends at 49.4.
+    let w = 47.0;
+    for (system, held) in [(false, false), (true, true)] {
+        t.system_text = system;
+        t.save_breaks(vec![4], w);
+        assert_eq!(lines(&t, w) == ["aaa ", "aaa"], held, "system {system}: {:?}", lines(&t, w));
+    }
 }
