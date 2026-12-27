@@ -422,26 +422,18 @@ fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                     return;
                 }
                 hex_area = Some(text_r);
-                // A typed colour keeps the page's opacity unless it carries one: 4 or 8 hex digits
-                // (`FF000080`; `FF0000FF` asks for opaque).
                 if let Some(h) = widgets::text_field_inline(child, Id::unique("pagebg"), &bg.to_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0))
-                    && let Some(c) = figcraft_color::Color::from_hex_or_name(&h)
+                    && let Some(c) = widgets::typed_color(&h, bg)
                 {
-                    let digits = h.trim().trim_start_matches('#');
-                    let carries_alpha = matches!(digits.len(), 4 | 8) && digits.chars().all(|ch| ch.is_ascii_hexdigit());
-                    new_color = Some((if carries_alpha { c } else { c.with_alpha(bg.a) }, None));
+                    new_color = Some((c, None));
                 }
             });
         if let Some(area) = hex_area {
             crate::variable_ui::bind_button(ui, area, &[page], "background", VariableType::Color);
         }
         app.picker_control(crate::colorpicker::PickerTarget::PageBackground, &sw);
-        // The opacity: a field like every other opacity field, not a label (#1748).
-        let alpha = |v: f64| bg.with_alpha((v / 100.0).clamp(0.0, 1.0) as f32);
-        match opacity {
-            Some(FieldEdit::Set(v)) => new_color = Some((alpha(v), None)),
-            Some(FieldEdit::Scrub(v, done)) => new_color = Some((alpha(v), Some(done))),
-            None => {}
+        if let Some(edit) = opacity {
+            new_color = Some(widgets::color_opacity_edit(bg, edit));
         }
     });
     if let Some((c, scrub)) = new_color {

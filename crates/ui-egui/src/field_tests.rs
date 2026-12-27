@@ -2204,6 +2204,556 @@ fn page_background_shows_fractional_opacity_like_fill_and_keeps_it_when_opening_
     assert_eq!(undo_steps(&u), steps, "neither toggle creates an edit");
 }
 
+/// The Prototype settings' Background row is the shared paint control: its swatch toggles the
+/// colour picker on the prototype background, and its opacity field keeps the colour's alpha.
+#[test]
+fn prototype_background_swatch_opens_the_picker_and_shows_its_opacity() {
+    let mut u = Ui::new(Session::new());
+    u.ctx.enable_accesskit();
+    u.app.run("proto.settings", json!({"background": "#00FF0080"}));
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.frame(vec![]);
+    assert_eq!(field(&mut u, "Opacity").1, "50.2%");
+    let page = u.app.session.page().unwrap();
+    let background = |u: &Ui| match &u.app.session.doc().unwrap().node(page).unwrap().kind {
+        figcraft_doc::NodeKind::Page { prototype, .. } => prototype.background,
+        _ => panic!("the page"),
+    };
+    let original = background(&u);
+    let steps = undo_steps(&u);
+    let swatch = u.ctx.read_response(Id::unique("proto_bg_swatch")).expect("shared prototype background swatch").rect.center();
+    click(&mut u, swatch);
+    assert!(matches!(u.app.ui.picker, Some(crate::colorpicker::PickerTarget::PrototypeBackground)));
+    assert_eq!(background(&u), original, "opening the picker does not edit the colour");
+    click(&mut u, swatch);
+    assert!(u.app.ui.picker.is_none(), "the swatch toggles the picker closed");
+    assert_eq!(undo_steps(&u), steps, "neither toggle creates an edit");
+    // The hex field is named for what it edits.
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let named = nodes.iter().find(|(_, n)| n.label() == Some("Background color (hex)")).expect("the hex field's name");
+    assert_eq!(named.1.value(), Some("00FF00"), "it reads the colour");
+    // A typed colour without alpha keeps the opacity.
+    let hex = u.ctx.read_response(Id::unique("proto_bg").with("click")).expect("the hex field").rect.center();
+    click(&mut u, hex);
+    // The editor that takes the keyboard has the same name.
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let focused = update.nodes.iter().find(|(id, _)| *id == update.focus).expect("the focused node");
+    assert_eq!(focused.1.label(), Some("Background color (hex)"));
+    u.frame(vec![Event::Text("336699".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(background(&u).to_css_hex(), "#33669980");
+    assert_eq!(undo_steps(&u), steps + 1, "a typed colour is one undo step");
+    // The opacity field changes only the alpha.
+    type_into(&mut u, "Opacity", "25", Key::Enter);
+    let c = background(&u);
+    assert!(c.a < original.a, "{c:?}");
+    assert_eq!(c.to_hex(), "336699");
+    assert_eq!(undo_steps(&u), steps + 2);
+
+    let edge = lead(&u, Id::unique("proto_bg_a"));
+    drag(&mut u, edge, 30.0, Modifiers::NONE);
+    let scrubbed = background(&u);
+    assert!(scrubbed.a > c.a);
+    assert_eq!(scrubbed.to_hex(), c.to_hex());
+    assert_eq!(undo_steps(&u), steps + 3, "releasing the scrub commits one step");
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(background(&u), c);
+}
+
+/// A background opacity scrub cut off by Shift+E (the row gone before it is let go) is one undo
+/// step of its own: the edit after it doesn't join it.
+#[test]
+fn a_prototype_background_scrub_ends_when_its_panel_goes_away() {
+    let mut u = Ui::new(Session::new());
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.frame(vec![]);
+    let page = u.app.session.page().unwrap();
+    let settings = |u: &Ui| match &u.app.session.doc().unwrap().node(page).unwrap().kind {
+        figcraft_doc::NodeKind::Page { prototype, .. } => prototype.clone(),
+        _ => panic!("the page"),
+    };
+    let before = settings(&u);
+    let steps = undo_steps(&u);
+    let from = lead(&u, Id::unique("proto_bg_a"));
+    let m = Modifiers::NONE;
+    u.frame_with(
+        vec![Event::PointerMoved(from), Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: m }],
+        m,
+    );
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 5.0 * k as f32, from.y))], m);
+    }
+    assert!(settings(&u).background.a < before.background.a, "the scrub is live");
+    assert!(u.app.session.ds().unwrap().interaction.is_some(), "held open while scrubbing");
+    key(&mut u, Key::E, Modifiers::SHIFT);
+    assert_eq!(u.app.ui.right_tab, crate::state::RightTab::Design);
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the scrub ended with its row");
+    let to = pos2(from.x - 50.0, from.y);
+    u.frame_with(vec![Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: m }], m);
+    u.frame(vec![]);
+    let scrubbed = settings(&u).background;
+    u.app.run("proto.settings", json!({"responsive": !before.responsive}));
+    assert_eq!(undo_steps(&u), steps + 2, "the scrub and the next edit are separate steps");
+    u.app.run("edit.undo", json!({}));
+    assert_eq!((settings(&u).responsive, settings(&u).background), (before.responsive, scrubbed), "undo takes back the later edit alone");
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(settings(&u).background, before.background);
+}
+
+/// A background opacity scrub cut off by switching to another open file ends in the file it began
+/// in, as one undo step of its own; the rest of the drag doesn't change the other file.
+#[test]
+fn a_prototype_background_scrub_ends_in_its_own_file_on_a_tab_switch() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"name": "Other"})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.frame(vec![]);
+    let settings = |u: &Ui, index: usize| {
+        let ds = &u.app.session.docs[index];
+        let page = ds.page;
+        match &ds.doc.node(page).unwrap().kind {
+            figcraft_doc::NodeKind::Page { prototype, .. } => prototype.clone(),
+            _ => panic!("the page"),
+        }
+    };
+    let (owner, other) = (u.app.session.active, 1 - u.app.session.active);
+    let (before, other_before) = (settings(&u, owner), settings(&u, other));
+    let steps = |u: &Ui, index: usize| u.app.session.docs[index].history.undo.len();
+    let (owner_steps, other_steps) = (steps(&u, owner), steps(&u, other));
+    let from = lead(&u, Id::unique("proto_bg_a"));
+    let m = Modifiers::NONE;
+    let press = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
+    u.frame_with(vec![Event::PointerMoved(from), press(from, true)], m);
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 5.0 * k as f32, from.y))], m);
+    }
+    assert!(settings(&u, owner).background.a < before.background.a, "the scrub is live");
+    u.app.run("doc.nextTab", json!({}));
+    assert_eq!(u.app.session.active, other);
+    u.frame_with(vec![Event::PointerMoved(pos2(from.x - 60.0, from.y))], m);
+    assert!(u.app.session.docs[owner].interaction.is_none(), "the scrub ended in its own file");
+    for k in 1..=5 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 60.0 - 5.0 * k as f32, from.y))], m);
+    }
+    u.frame_with(vec![press(pos2(from.x - 85.0, from.y), false)], m);
+    u.frame(vec![]);
+    assert_eq!(settings(&u, other), other_before, "the rest of the drag leaves the other file alone");
+    assert_eq!(steps(&u, other), other_steps);
+    u.app.run("doc.nextTab", json!({}));
+    assert_eq!(u.app.session.active, owner);
+    u.frame(vec![]);
+    let scrubbed = settings(&u, owner).background;
+    u.app.run("proto.settings", json!({"responsive": !before.responsive}));
+    assert_eq!(steps(&u, owner), owner_steps + 2, "the scrub and the next edit are separate steps");
+    u.app.run("edit.undo", json!({}));
+    assert_eq!((settings(&u, owner).responsive, settings(&u, owner).background), (before.responsive, scrubbed));
+}
+
+/// A background opacity scrub cut off by going to the next page ends on its own page, as an undo
+/// step of that page; the rest of the drag doesn't change the next page's background.
+#[test]
+fn a_prototype_background_scrub_ends_on_its_own_page_on_a_page_switch() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    let second = NodeId(s.execute("page.add", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("page.select", &json!({"id": first})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.frame(vec![]);
+    let background = |u: &Ui, page: NodeId| match &u.app.session.doc().unwrap().node(page).unwrap().kind {
+        figcraft_doc::NodeKind::Page { prototype, .. } => prototype.background,
+        _ => panic!("the page"),
+    };
+    let (before, second_before) = (background(&u, first), background(&u, second));
+    let steps = undo_steps(&u);
+    let from = lead(&u, Id::unique("proto_bg_a"));
+    let m = Modifiers::NONE;
+    let press = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
+    u.frame_with(vec![Event::PointerMoved(from), press(from, true)], m);
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 5.0 * k as f32, from.y))], m);
+    }
+    let scrubbed = background(&u, first);
+    assert!(scrubbed.a < before.a, "the scrub is live");
+    key(&mut u, Key::PageDown, m);
+    assert_eq!(u.app.session.page().unwrap(), second);
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the scrub ended with its page");
+    for k in 1..=5 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 50.0 - 5.0 * k as f32, from.y))], m);
+    }
+    u.frame_with(vec![press(pos2(from.x - 75.0, from.y), false)], m);
+    u.frame(vec![]);
+    assert_eq!(background(&u, second), second_before, "the rest of the drag leaves the next page alone");
+    assert_eq!(background(&u, first), scrubbed);
+    let history = &u.app.session.ds().unwrap().history.undo;
+    assert_eq!(history.len(), steps + 1, "one step for the scrub");
+    assert_eq!(history.last().map(|entry| entry.page), Some(first), "filed under the page it was made on");
+}
+
+/// A prototype background drag held in `u` (`picker`: in the colour picker's square, else the
+/// Background row's opacity scrub), pressed and moved left: where it started.
+fn hold_background_drag(u: &mut Ui, picker: bool) -> Pos2 {
+    hold_background_drag_by(u, picker, -5.0)
+}
+
+/// [`hold_background_drag`], each of its moves `dx` across.
+fn hold_background_drag_by(u: &mut Ui, picker: bool, dx: f32) -> Pos2 {
+    let from = if picker {
+        u.app.open_picker(crate::colorpicker::PickerTarget::PrototypeBackground, None);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        u.ctx.read_response(Id::unique("cp_sv")).expect("the picker's square").rect.center()
+    } else {
+        u.app.ui.right_tab = crate::state::RightTab::Prototype;
+        u.frame(vec![]);
+        lead(u, Id::unique("proto_bg_a"))
+    };
+    let m = Modifiers::NONE;
+    u.frame_with(
+        vec![Event::PointerMoved(from), Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: m }],
+        m,
+    );
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x + dx * k as f32, from.y))], m);
+    }
+    from
+}
+
+/// Send `method` with `params` down the control channel and draw the frame that runs it, the
+/// pointer (still held) moved to `to`: the reply.
+fn control_mid_drag(u: &mut Ui, method: &str, params: serde_json::Value, to: Pos2) -> Result<serde_json::Value, String> {
+    let (reply, rx) = std::sync::mpsc::channel();
+    u.app.control_queue.push(crate::ControlRequest {
+        roots: None,
+        id: json!("mid-drag"),
+        method: method.into(),
+        params,
+        reply,
+        state: Default::default(),
+    });
+    u.frame_with(vec![Event::PointerMoved(to)], Modifiers::NONE);
+    rx.try_recv().expect("the control channel answered in that frame").result
+}
+
+/// Move the held pointer further left from `from` and let go.
+fn finish_background_drag(u: &mut Ui, from: Pos2) {
+    let m = Modifiers::NONE;
+    for k in 1..=5 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 55.0 - 5.0 * k as f32, from.y))], m);
+    }
+    let to = pos2(from.x - 80.0, from.y);
+    u.frame_with(vec![Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: m }], m);
+    u.frame(vec![]);
+}
+
+/// An edit from automation or a menu request that arrives during a prototype background drag
+/// (the opacity scrub or the picker) doesn't join its undo step: the drag ends first, the rest of
+/// it changes nothing, and each undoes on its own.
+#[test]
+fn an_outside_edit_mid_background_drag_is_its_own_undo_step() {
+    // A new page (which goes to it) and a new layer on the page shown.
+    let routes = [
+        ("engine.execute", json!({"command": "page.add", "params": {}, "window": 0})),
+        ("ui.menu.invoke", json!({"id": "page.add", "window": 0})),
+        ("engine.execute", json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}, "window": 0})),
+        ("engine.execute", json!({"command": "command.batch", "params": {"commands": [{"command": "page.add", "params": {}}]}, "window": 0})),
+    ];
+    for picker in [false, true] {
+        for (method, params) in &routes {
+            let mut u = Ui::new(Session::new());
+            u.app.run("proto.settings", json!({"background": "#336699"}));
+            let page = u.app.session.page().unwrap();
+            let background = |u: &Ui| match &u.app.session.doc().unwrap().node(page).unwrap().kind {
+                figcraft_doc::NodeKind::Page { prototype, .. } => prototype.background,
+                _ => panic!("the page"),
+            };
+            let nodes = |u: &Ui| u.app.session.doc().unwrap().nodes().count();
+            let (before, nodes_before, steps) = (background(&u), nodes(&u), undo_steps(&u));
+            let from = hold_background_drag(&mut u, picker);
+            let held = background(&u);
+            assert_ne!(held, before, "the drag is live (picker: {picker})");
+            let reply = control_mid_drag(&mut u, method, params.clone(), pos2(from.x - 55.0, from.y));
+            assert!(reply.is_ok(), "{method}: {reply:?}");
+            finish_background_drag(&mut u, from);
+            let why = format!("picker: {picker}, {method} {params}");
+            assert_eq!(background(&u), held, "the rest of the drag changes nothing ({why})");
+            assert!(nodes(&u) > nodes_before, "{why}");
+            assert_eq!(undo_steps(&u), steps + 2, "the drag and the edit are separate steps ({why})");
+            u.app.run("edit.undo", json!({}));
+            assert_eq!((nodes(&u), background(&u)), (nodes_before, held), "undo takes back the edit alone ({why})");
+            u.app.run("edit.undo", json!({}));
+            assert_eq!(background(&u), before, "{why}");
+        }
+    }
+}
+
+/// The prototype background of the page `u` shows.
+fn shown_background(u: &Ui) -> figcraft_color::Color {
+    let doc = u.app.session.doc().unwrap();
+    match &doc.node(u.app.session.page().unwrap()).unwrap().kind {
+        figcraft_doc::NodeKind::Page { prototype, .. } => prototype.background,
+        _ => panic!("the page"),
+    }
+}
+
+/// A read from automation, or a batch that fails and changes nothing, during a prototype
+/// background drag leaves the drag going: it still changes the colour, as one undo step.
+#[test]
+fn a_read_or_failed_batch_mid_background_drag_leaves_it_going() {
+    let failed = json!({"command": "command.batch", "params": {"commands": [{"command": "page.add", "params": {}}, {"command": "no.such", "params": {}}]}, "window": 0});
+    for picker in [false, true] {
+        for read in [true, false] {
+            let mut u = Ui::new(Session::new());
+            u.app.run("proto.settings", json!({"background": "#336699"}));
+            let (before, steps, nodes) = (shown_background(&u), undo_steps(&u), u.app.session.doc().unwrap().nodes().count());
+            let from = hold_background_drag(&mut u, picker);
+            let held = shown_background(&u);
+            let why = format!("picker: {picker}, read: {read}");
+            let params = if read { json!({"command": "proto.settings", "params": {}, "window": 0}) } else { failed.clone() };
+            let reply = control_mid_drag(&mut u, "engine.execute", params, pos2(from.x - 55.0, from.y));
+            if read {
+                assert_eq!(reply.expect("the settings")["background"], json!(held.to_css_hex()), "the read sees the live colour ({why})");
+            } else {
+                assert!(reply.is_err(), "{why}");
+            }
+            finish_background_drag(&mut u, from);
+            assert_ne!(shown_background(&u), held, "the drag goes on ({why})");
+            assert_eq!(u.app.session.doc().unwrap().nodes().count(), nodes, "{why}");
+            assert_eq!(undo_steps(&u), steps + 1, "as one undo step ({why})");
+            u.app.run("edit.undo", json!({}));
+            assert_eq!(shown_background(&u), before, "{why}");
+        }
+    }
+}
+
+/// Undo from automation during a prototype background drag takes back the drag, not the edit
+/// before it, and the rest of the drag changes nothing.
+#[test]
+fn an_outside_undo_mid_background_drag_takes_back_the_drag() {
+    for picker in [false, true] {
+        let mut u = Ui::new(Session::new());
+        u.app.run("proto.settings", json!({"background": "#336699"}));
+        let rect = u.app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        // With nothing selected, the Prototype tab shows the page's settings.
+        u.app.run("select.none", json!({}));
+        let before = shown_background(&u);
+        let from = hold_background_drag(&mut u, picker);
+        let reply =
+            control_mid_drag(&mut u, "engine.execute", json!({"command": "edit.undo", "params": {}, "window": 0}), pos2(from.x - 55.0, from.y));
+        assert!(reply.is_ok(), "{reply:?}");
+        finish_background_drag(&mut u, from);
+        assert_eq!(shown_background(&u), before, "undo took back the drag and the rest changed nothing (picker: {picker})");
+        assert!(u.app.session.doc().unwrap().node(NodeId(rect)).is_some(), "the rectangle stays (picker: {picker})");
+    }
+}
+
+/// Cmd/Ctrl+Z pressed during a prototype background drag takes back the drag, not the edit before
+/// it, and the rest of the drag changes nothing.
+#[test]
+fn the_undo_key_mid_background_drag_takes_back_the_drag() {
+    for picker in [false, true] {
+        let mut u = Ui::new(Session::new());
+        u.app.run("proto.settings", json!({"background": "#336699"}));
+        let rect = u.app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        u.app.run("select.none", json!({}));
+        let before = shown_background(&u);
+        let from = hold_background_drag(&mut u, picker);
+        assert_ne!(shown_background(&u), before, "the drag is live (picker: {picker})");
+        let m = Modifiers::COMMAND;
+        let z = |pressed| Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed, repeat: false, modifiers: m };
+        u.frame_with(vec![z(true), z(false)], m);
+        u.frame(vec![]);
+        finish_background_drag(&mut u, from);
+        assert_eq!(shown_background(&u), before, "undo took back the drag and the rest changed nothing (picker: {picker})");
+        assert!(u.app.session.doc().unwrap().node(NodeId(rect)).is_some(), "the rectangle stays (picker: {picker})");
+    }
+}
+
+/// Cmd/Ctrl+V during a prototype background drag: the paste is an undo step of its own after the
+/// drag's, and the rest of the drag changes nothing.
+#[test]
+fn the_paste_key_mid_background_drag_is_its_own_undo_step() {
+    let mut u = Ui::new(Session::new());
+    u.app.run("proto.settings", json!({"background": "#336699"}));
+    u.app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    u.app.run("edit.copy", json!({}));
+    u.app.run("select.none", json!({}));
+    let (before, nodes) = (shown_background(&u), u.app.session.doc().unwrap().nodes().count());
+    let from = hold_background_drag(&mut u, false);
+    let held = shown_background(&u);
+    assert_ne!(held, before, "the drag is live");
+    let m = Modifiers::COMMAND;
+    let v = |pressed| Event::Key { key: Key::V, physical_key: Some(Key::V), pressed, repeat: false, modifiers: m };
+    u.frame_with(vec![v(true), v(false)], m);
+    u.frame(vec![]);
+    finish_background_drag(&mut u, from);
+    let count = |u: &Ui| u.app.session.doc().unwrap().nodes().count();
+    assert!(count(&u) > nodes, "pasted");
+    assert_eq!(shown_background(&u), held, "the rest of the drag changed nothing");
+    u.app.run("edit.undo", json!({"scope": "file"}));
+    assert_eq!((count(&u), shown_background(&u)), (nodes, held), "undo takes back the paste alone");
+    u.app.run("edit.undo", json!({"scope": "file"}));
+    assert_eq!(shown_background(&u), before, "then the drag");
+}
+
+/// A hex typed into the Background row and not committed doesn't follow a switch to another file:
+/// Enter there leaves that file's colour and undo history alone.
+#[test]
+fn a_background_hex_draft_stays_with_its_file() {
+    let mut s = Session::new();
+    s.execute("proto.settings", &json!({"background": "#336699"})).unwrap();
+    s.execute("file.new", &json!({"name": "Other"})).unwrap();
+    s.execute("proto.settings", &json!({"background": "#AA5500"})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.frame(vec![]);
+    let hex = u.ctx.read_response(Id::unique("proto_bg").with("click")).expect("the hex field").rect.center();
+    click(&mut u, hex);
+    u.frame(vec![Event::Text("112233".into())]);
+    let (before, steps) = (shown_background(&u), undo_steps(&u));
+    u.app.run("doc.nextTab", json!({}));
+    u.frame(vec![]);
+    let (other, other_steps) = (shown_background(&u), undo_steps(&u));
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!((shown_background(&u), undo_steps(&u)), (other, other_steps), "the other file is untouched");
+    u.app.run("doc.nextTab", json!({}));
+    u.frame(vec![]);
+    assert_eq!((shown_background(&u), undo_steps(&u)), (before, steps), "the draft went uncommitted");
+}
+
+/// In a live file, an agent shows a version during the person's background drag, goes back and
+/// makes a layer: the drag, sent when the preview ends, stays the person's, and Undo answer takes
+/// back the layer alone.
+#[test]
+fn undo_answer_leaves_a_live_drag_sent_after_a_version_preview() {
+    use crate::chat::Entry;
+    let (mut h, _) = crate::live_tests::Harness::new();
+    h.joined();
+    h.sync();
+    let mut u = Ui::new(Session::new());
+    std::mem::swap(&mut u.app, &mut h.app);
+    u.frame(vec![]);
+    u.app.session.execute("file.saveVersion", &json!({"name": "Before"})).unwrap();
+    let nodes = u.app.session.doc().unwrap().nodes().count();
+    let from = hold_background_drag(&mut u, false);
+    let held = shown_background(&u);
+    u.app.chat.begin_turn(&u.app.session);
+    let at = pos2(from.x - 50.0, from.y);
+    let calls = [
+        ("version.preview", json!({"index": 0})),
+        ("version.exitPreview", json!({})),
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})),
+    ];
+    for (command, params) in calls {
+        let call = json!({"command": command, "params": params, "window": 0, "agent": figcraft_agent::AGENT_NAME});
+        assert!(control_mid_drag(&mut u, "engine.execute", call, at).is_ok(), "{command}");
+    }
+    u.frame_with(
+        vec![Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        Modifiers::NONE,
+    );
+    u.app.chat.apply(figcraft_agent::ChatEvent::Done { stopped: false });
+    u.app.chat.finish_turn(&u.app.session);
+    let i = u.app.chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("the answer's changes");
+    let Entry::Changes { steps, .. } = u.app.chat.entries[i] else { panic!("a changes line") };
+    assert!(u.app.chat.can_undo(i), "Undo answer is offered");
+    assert_eq!(steps, 1, "the agent's layer alone");
+    u.app.run("edit.undo", json!({"scope": "file"}));
+    assert_eq!((u.app.session.doc().unwrap().nodes().count(), shown_background(&u)), (nodes, held));
+}
+
+/// An agent's edit that arrives during a prototype background drag the person began before the
+/// turn: Undo answer takes back the agent's edit alone, and the person's colour stays.
+#[test]
+fn undo_answer_leaves_a_background_drag_held_through_the_turn() {
+    use crate::chat::Entry;
+    let mut u = Ui::new(Session::new());
+    u.app.run("proto.settings", json!({"background": "#336699"}));
+    let nodes = u.app.session.doc().unwrap().nodes().count();
+    let from = hold_background_drag(&mut u, false);
+    let held = shown_background(&u);
+    u.app.chat.begin_turn(&u.app.session);
+    let params = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}, "window": 0, "agent": figcraft_agent::AGENT_NAME});
+    // The pointer stays where it was, so the file is as the turn found it until the agent's edit.
+    let at = pos2(from.x - 50.0, from.y);
+    assert!(control_mid_drag(&mut u, "engine.execute", params, at).is_ok());
+    u.frame_with(
+        vec![Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        Modifiers::NONE,
+    );
+    u.app.chat.apply(figcraft_agent::ChatEvent::Done { stopped: false });
+    u.app.chat.finish_turn(&u.app.session);
+    let i = u.app.chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("the answer's changes");
+    let Entry::Changes { steps, .. } = u.app.chat.entries[i] else { panic!("a changes line") };
+    assert!(u.app.chat.can_undo(i), "Undo answer is offered");
+    assert_eq!(steps, 1, "the agent's edit alone");
+    for _ in 0..steps {
+        u.app.run("edit.undo", json!({"scope": "file"}));
+    }
+    assert_eq!((u.app.session.doc().unwrap().nodes().count(), shown_background(&u)), (nodes, held));
+}
+
+/// In a live file, an opacity drag that changes nothing (right from 100%) during an agent's edit
+/// sends no step of its own: the agent's edit is still its answer's, and Undo answer takes it back.
+#[test]
+fn undo_answer_counts_an_agents_edit_beside_a_live_drag_that_changes_nothing() {
+    use crate::chat::Entry;
+    let (mut h, _) = crate::live_tests::Harness::new();
+    h.joined();
+    h.sync();
+    let mut u = Ui::new(Session::new());
+    std::mem::swap(&mut u.app, &mut h.app);
+    u.frame(vec![]);
+    let uid = u.app.session.ds().unwrap().uid;
+    assert!(u.app.session.live_doc(uid), "the file in front is live");
+    let (nodes, before) = (u.app.session.doc().unwrap().nodes().count(), shown_background(&u));
+    let from = hold_background_drag_by(&mut u, false, 5.0);
+    assert_eq!(shown_background(&u), before, "the drag changed nothing");
+    assert!(u.app.session.ds().unwrap().interaction.is_some(), "but is held");
+    u.app.chat.begin_turn(&u.app.session);
+    let params = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}, "window": 0, "agent": figcraft_agent::AGENT_NAME});
+    let at = pos2(from.x + 50.0, from.y);
+    assert!(control_mid_drag(&mut u, "engine.execute", params, at).is_ok());
+    u.frame_with(
+        vec![Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        Modifiers::NONE,
+    );
+    u.app.chat.apply(figcraft_agent::ChatEvent::Done { stopped: false });
+    u.app.chat.finish_turn(&u.app.session);
+    let i = u.app.chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("the answer's changes");
+    let Entry::Changes { steps, .. } = u.app.chat.entries[i] else { panic!("a changes line") };
+    assert!(u.app.chat.can_undo(i), "Undo answer is offered");
+    assert_eq!(steps, 1, "the agent's edit");
+    u.app.run("edit.undo", json!({"scope": "file"}));
+    assert_eq!((u.app.session.doc().unwrap().nodes().count(), shown_background(&u)), (nodes, before));
+}
+
+/// The picker's Hex field: a colour typed without alpha keeps the opacity, one with `FF` is opaque.
+#[test]
+fn the_picker_hex_field_keeps_opacity_unless_alpha_is_typed() {
+    let mut u = Ui::new(Session::new());
+    u.app.run("proto.settings", json!({"background": "#33669980"}));
+    u.ctx.data_mut(|d| d.insert_temp(Id::unique("cp_model"), 0usize));
+    u.app.open_picker(crate::colorpicker::PickerTarget::PrototypeBackground, None);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let page = u.app.session.page().unwrap();
+    let background = |u: &Ui| match &u.app.session.doc().unwrap().node(page).unwrap().kind {
+        figcraft_doc::NodeKind::Page { prototype, .. } => prototype.background.to_css_hex(),
+        _ => panic!("the page"),
+    };
+    for (typed, want) in [("112233", "#11223380"), ("112233FF", "#112233")] {
+        let hex = u.ctx.read_response(Id::unique("cp_hex").with("click")).expect("the Hex field").rect.center();
+        click(&mut u, hex);
+        u.frame(vec![Event::Text(typed.into())]);
+        key(&mut u, Key::Enter, Modifiers::NONE);
+        assert_eq!(background(&u), want, "typed {typed}");
+    }
+}
+
 /// The shared page colour row uses the sidebar's width without hiding either field.
 #[test]
 fn page_background_colour_and_opacity_fit_a_resized_sidebar() {

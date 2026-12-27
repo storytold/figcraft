@@ -492,11 +492,16 @@ pub fn number_field_bindable(
 /// Drop only this editor's transient state, before a natural focus-loss branch can read it.
 fn cancel_retargeted_field_save(ui: &mut Ui, id: Id) {
     let editor = id.with("te");
-    if !crate::shortcuts::take_field_save_cancellation(ui.ctx(), editor) {
-        return;
+    if crate::shortcuts::take_field_save_cancellation(ui.ctx(), editor) {
+        drop_field_edit(ui.ctx(), id);
     }
+}
+
+/// End what text field `id` is editing without committing it: its draft and its focus go.
+pub(crate) fn drop_field_edit(ctx: &egui::Context, id: Id) {
+    let editor = id.with("te");
     let select_all = select_all_id(editor);
-    ui.data_mut(|d| {
+    ctx.data_mut(|d| {
         d.remove::<String>(id);
         d.remove::<String>(id.with("editing"));
         d.remove::<String>(id.with("kept"));
@@ -505,7 +510,7 @@ fn cancel_retargeted_field_save(ui: &mut Ui, id: Id) {
         d.remove::<bool>(select_all);
         d.remove::<egui::text_edit::TextEditState>(editor);
     });
-    ui.memory_mut(|m| m.surrender_focus(editor));
+    ctx.memory_mut(|m| m.surrender_focus(editor));
 }
 
 /// A snapshot of the active document and selection generation.
@@ -1837,6 +1842,24 @@ pub fn checker(painter: &egui::Painter, rect: Rect, cell: f32) {
     }
 }
 
+/// The colour typed into a background's hex field. It keeps `current`'s opacity unless it carries
+/// one: 4 or 8 hex digits (`FF000080`; `FF0000FF` asks for opaque).
+pub fn typed_color(text: &str, current: figcraft_color::Color) -> Option<figcraft_color::Color> {
+    let c = figcraft_color::Color::from_hex_or_name(text)?;
+    let digits = text.trim().trim_start_matches('#');
+    let carries_alpha = matches!(digits.len(), 4 | 8) && digits.chars().all(|ch| ch.is_ascii_hexdigit());
+    Some(if carries_alpha { c } else { c.with_alpha(current.a) })
+}
+
+/// Apply an opacity percentage to a colour and carry the scrub's release state to the caller.
+pub(crate) fn color_opacity_edit(color: figcraft_color::Color, edit: FieldEdit) -> (figcraft_color::Color, Option<bool>) {
+    let (percent, scrub_done) = match edit {
+        FieldEdit::Set(value) => (value, None),
+        FieldEdit::Scrub(value, done) => (value, Some(done)),
+    };
+    (color.with_alpha((percent / 100.0).clamp(0.0, 1.0) as f32), scrub_done)
+}
+
 /// Shared sidebar paint control: one background, a 16 pt swatch,
 /// caller-provided colour content, and a separated, scrubbable opacity field.
 /// The caller owns picker routing and commands; this widget only draws and reports edits.
@@ -2149,7 +2172,7 @@ pub fn text_field_inline_named(ui: &mut Ui, id: Id, value: &str, rect: Rect, fon
 }
 
 /// [`text_field_inline`] named `name`; `owned`: its edit belongs to the selection it began on.
-fn text_field_inline_in(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui::FontId, name: &str, owned: bool) -> Option<String> {
+pub(crate) fn text_field_inline_in(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui::FontId, name: &str, owned: bool) -> Option<String> {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
     let te_id = id.with("te");

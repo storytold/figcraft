@@ -1746,6 +1746,12 @@ fn host_save(app: &FigApp, cmd: &str, params: &Value, p: &Value) -> Option<Strin
 
 /// Handle one control method (also used by tests and the headless snapshot tool).
 pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
+    // A request is no part of a gesture the user holds: what it edits is an undo step of its own,
+    // and the gesture's step is the user's, not the agent's.
+    crate::proto_panel::apart_from_background_gesture(app, ctx, |app| handle_counted(app, ctx, method, p))
+}
+
+fn handle_counted(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
     // The in-app agent's calls on the file its turn works in count their undo steps, so the
     // panel can tell its steps from the person's (Undo answer takes back only the agent's).
     #[cfg(not(target_arch = "wasm32"))]
