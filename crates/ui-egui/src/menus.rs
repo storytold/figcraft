@@ -713,7 +713,7 @@ const TOP_MENUS: &[&str] = &[
 /// Draw the main and context menu trees: forget closed/stale submenu state, apply
 /// control-channel Select-layer open/close, close on outside click or Escape, then draw the
 /// colour picker and palette popups.
-pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
+pub fn popups(app: &mut FigApp, ctx: &egui::Context, picker_drawn: bool) {
     let t = Tokens::get(ctx);
     // Set again below while Shift is held on Select matching; the canvas drew before the menus,
     // so a change repaints it.
@@ -1055,7 +1055,9 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
     } else {
         app.ui.context_menu_shown = false;
     }
-    crate::colorpicker::show(app, ctx);
+    if !picker_drawn {
+        crate::colorpicker::show(app, ctx);
+    }
     palette(app, ctx);
     if app.ui.match_preview != previewed {
         ctx.request_repaint();

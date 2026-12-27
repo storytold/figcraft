@@ -90,6 +90,8 @@ pub struct Prefs {
     /// selection outline follows the pointer, and the canvas shows them where they were until the
     /// drag ends, so a move in a heavy file asks for no render while it lasts (`pref.liveDrag`).
     pub live_drag: bool,
+    /// Keep a fill or stroke colour picker open between layer selections on this page.
+    pub keep_color_picker_open: bool,
     /// A mouse wheel zooms the canvas about the pointer, and Cmd/Ctrl+wheel scrolls it (off: the
     /// other way round). Trackpads are unchanged.
     pub scroll_wheel_zoom: bool,
@@ -342,6 +344,7 @@ impl Default for Prefs {
             number_keys_opacity: true,
             show_dimensions: true,
             live_drag: true,
+            keep_color_picker_open: false,
             scroll_wheel_zoom: false,
             invert_zoom: false,
             wheel_steps_fields: false,

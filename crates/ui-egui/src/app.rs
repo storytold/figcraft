@@ -450,7 +450,10 @@ impl FigApp {
         // A narrow window shows the right panel when its button asks for it, a board's too.
         let right_open = (self.right_panel_shown(hidden) && !narrow && !right_minimized) || mobile == Some(MobilePanel::Right);
         // A field left for the canvas commits as the panels draw, before the canvas takes the press.
-        canvas::release_fields_for_press(&ctx);
+        let released = canvas::release_fields_for_press(&ctx);
+        // A kept picker must commit its draft to the old selection before the canvas
+        // selects another layer or starts a move interaction.
+        let picker_drawn = !embed_canvas && released.is_some_and(|field| crate::colorpicker::show_on_blur(self, &ctx, field));
         // A highlighted fill, stroke or effect row goes with the panel it's in, before it draws.
         crate::property_rows::reconcile(self, &ctx, right_open);
         // A right-to-left UI language mirrors the window: the "left" rail and panel go on the
@@ -624,7 +627,7 @@ impl FigApp {
             // interface been hidden: the panels drew its row this frame if it still shows.
             crate::proto_panel::finish_lost_scrub(self, &ctx, true);
             shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
-            menus::popups(self, &ctx);
+            menus::popups(self, &ctx, picker_drawn);
             variable_ui::picker(self, &ctx);
             style_picker::show(self, &ctx);
             crate::component_panel::prop_edit_window(self, &ctx);
