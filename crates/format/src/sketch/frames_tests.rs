@@ -425,6 +425,38 @@ fn layering_type_decides_tint_or_background() {
     assert_eq!(solid_of(doc.nodes().find(|n| n.name == "C").unwrap()), Some([1.0, 0.0, 0.0]));
 }
 
+/// A frame, master or artboard on the page that leaves its background out of its export (a master, of
+/// its instances) keeps it on the canvas. Its tint still colours its layers, and a frame inside it keeps its own background.
+#[test]
+fn a_background_left_out_of_the_export_shows_on_the_canvas_only() {
+    let fill = |kind: i64, c: [f64; 3]| with(solid_fill(c[0], c[1], c[2], 1.0), "layeringType", json!(kind));
+    let red = || json!([fill(0, [1.0, 0.0, 0.0])]);
+    let left_out = |l: Value| with(l, "includeBackgroundColorInExport", json!(false));
+    let dot = styled(rect("Dot", 0.0, 0.0, 10.0, 10.0), "fills", json!([solid_fill(0.0, 0.0, 0.0, 1.0)]));
+    let inner = left_out(styled(frame_group("Inner", 0.0, 0.0, 20.0, 20.0, vec![]), "fills", red()));
+    let both = json!([fill(0, [1.0, 0.0, 0.0]), fill(1, [0.0, 0.0, 1.0])]);
+    let board = with(artboard("Board", "Board", 0.0, 200.0, 50.0, 50.0, vec![]), "hasBackgroundColor", json!(true));
+    let board = with(board, "backgroundColor", color(1.0, 0.0, 0.0, 1.0));
+    let mut main = master("M", "S", "Main", 50.0, 50.0, vec![]);
+    main["groupBehavior"] = json!(1);
+    main["style"]["fills"] = red();
+    let mut own = with(main.clone(), "do_objectID", json!("M2"));
+    (own["name"], own["symbolID"], own["includeBackgroundColorInInstance"]) = (json!("Own"), json!("S2"), json!(false));
+    let (doc, _) = open(vec![
+        with(own, "includeBackgroundColorInExport", json!(true)),
+        left_out(styled(frame_group("Out", 0.0, 0.0, 50.0, 50.0, vec![dot]), "fills", both)),
+        with(styled(frame_group("In", 100.0, 0.0, 50.0, 50.0, vec![inner]), "fills", red()), "includeBackgroundColorInExport", json!(true)),
+        left_out(board),
+        left_out(main),
+    ]);
+    let exported = doc.for_export();
+    for (name, shown) in [("Out", false), ("In", true), ("Board", false), ("Main", false), ("Own", false), ("Inner", true)] {
+        assert_eq!(solid_of(node(&doc, name)), Some([1.0, 0.0, 0.0]), "{name} on the canvas");
+        assert_eq!(node(&exported, name).fills.iter().any(|f| f.visible), shown, "{name} in an export");
+    }
+    assert_eq!(solid_of(node(&exported, "Dot")), Some([0.0, 0.0, 1.0]));
+}
+
 #[test]
 fn inner_shadows_in_the_shadow_list() {
     let mut sh =
@@ -597,4 +629,26 @@ fn stretching_stacks_fill_items_across() {
     assert_eq!(sizing("Start", "Fixed"), LayoutSizing::Fixed);
     assert_eq!(sizing("Stretch", "Fixed"), LayoutSizing::Fill);
     assert_eq!(sizing("Stretch", "Hug"), LayoutSizing::Fill);
+}
+
+/// So it is where borders of several widths or a fade put the frame in a group of its own.
+#[test]
+fn a_wrapped_frame_leaves_its_background_out_of_the_export_too() {
+    let border = |thickness: f64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "position": 1, "thickness": thickness, "color": color(0.0, 0.0, 0.0, 1.0)});
+    let frame = |name: &str| {
+        with(
+            styled(frame_group(name, 0.0, 0.0, 50.0, 50.0, vec![]), "fills", json!([solid_fill(1.0, 0.0, 0.0, 1.0)])),
+            "includeBackgroundColorInExport",
+            json!(false),
+        )
+    };
+    let bordered = styled(frame("Bordered"), "borders", json!([border(1.0), border(4.0)]));
+    let (doc, _) = open(vec![bordered]);
+    let red = |d: &Document| {
+        d.nodes()
+            .flat_map(|n| n.fills.iter())
+            .filter(|f| f.visible && matches!(f.kind, figcraft_doc::color::PaintKind::Solid { color } if color.r == 1.0 && color.g == 0.0))
+            .count()
+    };
+    assert_eq!((red(&doc), red(&doc.for_export())), (1, 0));
 }

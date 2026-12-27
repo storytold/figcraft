@@ -291,9 +291,24 @@ pub(crate) fn layer(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, root: 
         node.insert("children".into(), Value::Array(kids));
         super::stack::apply(l, &mut node);
     }
+    if root {
+        keep_out_of_export(l, &mut node);
+    }
     // A shape group's operand is wrapped (if at all) once the group's own style replaced its own.
     let node = if cx.operand_fill.is_some() { node } else { bordered(cx, node) };
     Some(fade(cx, l, node, world, w, h))
+}
+
+/// Mark the background of `node`, made from `l` on a page, where `l` leaves it out of its export. (Frames
+/// inside others keep theirs in it, whatever they say.) A symbol keeps out of exports what it keeps
+/// out of its instances, too.
+pub(super) fn keep_out_of_export(l: &Value, node: &mut JsonMap<String, Value>) {
+    let out = |k: &str| bool_field(l, k) == Some(false);
+    if out("includeBackgroundColorInExport") || out("includeBackgroundColorInInstance") {
+        for f in node.get_mut("fills").and_then(Value::as_array_mut).into_iter().flatten() {
+            f["showInExport"] = json!(false);
+        }
+    }
 }
 
 /// Layer `node` with a progressive opacity (Fade: the style's `contextSettings` with

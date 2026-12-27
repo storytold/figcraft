@@ -146,7 +146,9 @@ fn paint(cx: &mut Ctx, p: &Value) -> Option<Paint> {
             return None;
         }
     };
-    Some(Paint { kind, opacity, visible: flag(p, "visible").unwrap_or(true), blend: paint_blend(p), color_alpha, show_in_export: true })
+    // Not in the REST API; the `.sketch` import writes it.
+    let show_in_export = flag(p, "showInExport").unwrap_or(true);
+    Some(Paint { kind, opacity, visible: flag(p, "visible").unwrap_or(true), blend: paint_blend(p), color_alpha, show_in_export })
 }
 
 /// Gradient handles are already in the node's unit box (start, end, width), like ours.
