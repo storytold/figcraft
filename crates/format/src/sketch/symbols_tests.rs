@@ -491,4 +491,9 @@ fn deep_layers_are_all_counted() {
     }
     assert_eq!(super::tree::layers_in(&deep, 0), 300);
     assert!(super::symbols::weight(&deep, 0) > 600);
+    // Deeper than any import nests them, they are past any budget.
+    for _ in 0..600 {
+        deep = json!({"type": "FRAME", "children": [deep]});
+    }
+    assert!(super::tree::layers_in(&deep, 0) >= super::tree::PAST_LAYERS && super::symbols::weight(&deep, 0) >= super::tree::PAST_WORK);
 }
