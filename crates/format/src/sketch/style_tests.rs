@@ -314,22 +314,38 @@ fn clipping_mask_chain() {
     assert_eq!((bb.x0, bb.y0), (0.0, 0.0));
 }
 
-/// A border inside a mask lies over what the mask clips, also where that goes on to the end of its group.
+/// Borders inside a mask lie over what the mask clips, also where that goes on to the end of its group, and no longer under
+/// it: a translucent one would show twice.
 #[test]
-fn a_border_inside_a_mask_lies_over_what_it_clips() {
-    let line = |position: i64| json!([{"_class": "border", "isEnabled": true, "fillType": 0, "thickness": 1, "position": position, "color": color(0.0, 0.0, 0.0, 1.0)}]);
-    let order = |position: i64| {
-        let mask = styled(with(r("Mask"), "hasClippingMask", json!(true)), "borders", line(position));
-        let (doc, _) = open(vec![group("G", 0.0, 0.0, 100.0, 50.0, vec![mask, r("A")])]);
-        let over = doc.nodes().find(|n| n.name == "Mask (border)").map(|n| (n.id, n.parent, n.strokes.len(), n.fills.len(), n.is_mask));
-        over.map(|(id, parent, strokes, fills, masks)| {
-            let last = parent.and_then(|p| doc.node(p)).and_then(|p| p.children.last().copied());
-            (last == Some(id), parent == node(&doc, "A").parent, strokes, fills, masks)
-        })
+fn borders_inside_a_mask_lie_over_what_it_clips() {
+    let line = |position: i64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "thickness": 1, "position": position, "color": color(0.0, 0.0, 0.0, 0.5)});
+    let borders = |mask: Value, positions: &[i64]| {
+        let mask = with(mask, "hasClippingMask", json!(true));
+        let mask = styled(mask, "borders", positions.iter().map(|p| line(*p)).collect());
+        open(vec![group("G", 0.0, 0.0, 100.0, 50.0, vec![mask, r("A")])]).0
     };
-    assert_eq!(order(1), Some((true, false, 1, 0, false)));
+    let over = |doc: &Document| doc.nodes().filter(|n| n.name.ends_with("(border)")).map(|n| (n.id, n.stroke.align)).collect::<Vec<_>>();
+    let inside = figcraft_doc::StrokeAlign::Inside;
+    // Alone, or after one outside, which stays under what is clipped.
+    for (positions, left) in [(&[1][..], 0), (&[2, 1][..], 1)] {
+        let doc = borders(r("Mask"), positions);
+        let [(id, align)] = over(&doc)[..] else { panic!("{positions:?}: {:?}", over(&doc)) };
+        let n = doc.node(id).unwrap();
+        let siblings = &doc.node(n.parent.unwrap()).unwrap().children;
+        assert_eq!((align, n.strokes.len(), n.fills.len(), n.is_mask, siblings.last()), (inside, 1, 0, false, Some(&id)), "{positions:?}");
+        assert_ne!(n.parent, node(&doc, "A").parent, "{positions:?}: clipped by the mask too");
+        assert_eq!(node(&doc, "Mask (drawn)").strokes.len(), left, "{positions:?}");
+    }
     // One on its centre or outside is drawn under it only, as before.
-    assert_eq!([order(0), order(2)], [None, None]);
+    for position in [0, 2] {
+        let doc = borders(r("Mask"), &[position]);
+        assert!(over(&doc).is_empty() && node(&doc, "Mask (drawn)").strokes.len() == 1, "{position}");
+    }
+    // A combined shape keeps what it is made of.
+    let part = |id: &str, x: f64| with(rect(id, x, 0.0, 60.0, 50.0), "booleanOperation", json!(1));
+    let doc = borders(shape_group("Mask", 0.0, 0.0, 100.0, 50.0, vec![part("One", 0.0), part("Two", 40.0)]), &[1]);
+    let [(id, _)] = over(&doc)[..] else { panic!("{:?}", over(&doc)) };
+    assert_eq!(doc.node(id).unwrap().children.len(), 2);
 }
 
 #[test]
