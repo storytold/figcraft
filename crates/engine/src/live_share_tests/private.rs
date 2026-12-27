@@ -88,7 +88,8 @@ fn letting_in_someone_the_session_refuses_fails() {
 
 /// Confined to automation roots, nothing that lets people into a private session that is already
 /// hosted works: no invite, no yes or no to whoever waits. Servers the roots allow change nothing:
-/// they are leave to reach those servers. The person at the window goes on using all of it.
+/// they are leave to reach those servers. Nor does `collab.peers` give it an invite or who waits.
+/// The person at the window goes on using all of it.
 #[test]
 fn a_confined_command_lets_nobody_in() {
     let ways = [
@@ -111,6 +112,7 @@ fn a_confined_command_lets_nobody_in() {
             let e = crate::file_access::confined(Some(&roots), || err(&mut s, cmd, p.clone()));
             assert!(e.contains(crate::file_access::NETWORK_REFUSED), "{allowed:?} {cmd} {p}: {e}");
         }
+        let told = crate::file_access::confined(Some(&roots), || ex(&mut s, "collab.peers", json!({})));
         let _ = std::fs::remove_dir_all(&dir);
         {
             let asked = script.lock().unwrap();
@@ -118,6 +120,11 @@ fn a_confined_command_lets_nobody_in() {
         }
         let now = ex(&mut s, "collab.peers", json!({}));
         assert_eq!(now["private"]["waiting"][0]["id"], json!(1), "{allowed:?}");
+        // It sees that there is a session, but not the invite or who waits.
+        let said = told.to_string();
+        let secrets = [now["link"].as_str().unwrap(), now["url"].as_str().unwrap(), "Ada"];
+        assert!(told["status"] == "live" && secrets.iter().all(|x| !said.contains(x)), "{said}");
+        assert_eq!((&told["private"]["invites"], &told["private"]["waiting"]), (&Value::Null, &Value::Null));
 
         ex(&mut s, "collab.invite", json!({}));
         ex(&mut s, "collab.admit", json!({"request": 1}));

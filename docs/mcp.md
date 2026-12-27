@@ -3066,7 +3066,8 @@ only: a host stops hosting it, a guest leaves it.
   encrypted, no server, no join code, and nobody gets in until you let them. `collab.peers` then has
   `private: {waiting: [{id, name, address, access, code, showsCode}], invites: [{id, access, link,
   url}]}` (the invites nobody has used), and `link` is the latest of them, with
-  its access in `share.access` (both null once every invite is used).
+  its access in `share.access` (both null once every invite is used). While automation roots confine
+  the app, `waiting`, `invites`, `link` and `url` are null: an invite is a secret for one person.
   `collab.invite {access?: "edit" | "comment" | "view"}` makes another → `{invite, access, link, url}`: each is
   for one person and works once.
   `collab.admit {request}` lets in who waits as `request` (an `id` in
