@@ -72,3 +72,16 @@ fn a_blurred_layer_in_a_clip_is_cut_once() {
     let got = at_the_side(true, blurred);
     assert!((got - 0.5).abs() < 0.01, "{got}");
 }
+
+/// A group's inner shadow is cast from its layers and drawn over them: the edge cuts both together.
+#[test]
+fn a_group_with_an_inner_shadow_in_a_clip_is_cut_once() {
+    let shaded = |d: &mut Document, f| {
+        let g = d.create(f, NodeKind::Group, "Group", 0.0, 0.0, 1.0, 1.0).unwrap();
+        black(d, g);
+        let s = figcraft_doc::Shadow { color: Color::BLACK, offset: (200.0, 0.0), radius: 0.0, ..Default::default() };
+        d.get_mut(g).unwrap().effects = vec![Effect { kind: EffectKind::InnerShadow(s), visible: true }];
+    };
+    let got = at_the_side(true, shaded);
+    assert!((got - 0.5).abs() < 0.01, "{got}");
+}

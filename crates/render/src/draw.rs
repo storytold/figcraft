@@ -1154,7 +1154,9 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let op = n.opacity.clamp(0.0, 1.0);
     // What a layer effect takes in isn't cut before it, nor is a layer its backdrop goes under last:
     // the clips' edges then cut what they come to.
+    // A group's inner shadows are cast from what its layers come to, uncut as well.
     let whole = casts
+        || matches!(n.kind, NodeKind::Group) && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_)))
         || n.effects
             .iter()
             .any(|e| e.shows() && matches!(e.kind, EffectKind::LayerBlur(_) | EffectKind::Noise(_) | EffectKind::Texture(_) | EffectKind::Shader(_)));
@@ -1689,7 +1691,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
     let (w, h) = (n.width, n.height);
     match &n.kind {
         NodeKind::Page { .. } | NodeKind::Group => {
-            surface.draw_back(pix);
+            ctx.step(pix, |pix| surface.draw_back(pix));
             draw_children(ctx, pix, n, xf, depth);
         }
         NodeKind::Text(_) if ctx.lod && lod::greeked(n, ctx.scale) => {
@@ -1698,7 +1700,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             surface.draw_inner(pix);
         }
         NodeKind::Text(t) => {
-            surface.draw_back(pix);
+            ctx.step(pix, |pix| surface.draw_back(pix));
             let Some((layout, dy)) = figcraft_text::layout_node(n) else { return };
             let gxf = xf * Affine::translate((0.0, dy));
             // Colour glyphs (emoji) carry their own ink, which draws instead of their outline: a
