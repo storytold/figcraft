@@ -50,6 +50,9 @@ pub struct Ctx<'a, 'd> {
     /// Drawing a mask's pixels: a shown mask in it masks without drawing itself too (nested shown
     /// masks would otherwise draw twice at each level).
     pub masking: bool,
+    /// Letters are drawn as designed, not where the system's text drawing puts them
+    /// ([`has_letters_on_pixels`]): for what lies under or over text an export has as vectors.
+    pub designed_letters: bool,
     /// [`crate::Options::dark_sections`].
     pub dark_sections: bool,
 }
@@ -1091,10 +1094,11 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let Some(_held) = crate::layer_budget::Held::take(lw, lh, 1) else { return };
     let Some(mut layer) = Pixmap::new(lw, lh) else { return };
     let lxf = Affine::translate((-f64::from(lx), -f64::from(ly))) * xf;
-    let shape = node_outline(ctx.doc, n);
+    let letters = if ctx.designed_letters { None } else { letters_on_pixels(n, lxf) };
+    let shape = letters.clone().or_else(|| node_outline(ctx.doc, n));
     // Background blur and glass: the whole backdrop under the layer (every surface below this
     // one, composited), through the shape, under the content.
-    let back_shape = if backdrop::has_effects(n) { backdrop::outline(ctx.doc, n) } else { None };
+    let back_shape = backdrop::shown_through(ctx.doc, n, letters.as_ref());
     let read_backdrop = |pix: &Pixmap| back_shape.as_ref().and_then(|sh| backdrop_layer(ctx, pix, n, sh, (lx, ly), (lw, lh), lxf));
     // With drop shadows too, the layer casts them from what it paints, not from the backdrop, and
     // the backdrop is read again once they lie under it (a shadow showing behind is seen through
@@ -1209,7 +1213,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             layer_effects(ctx, &mut c, n, id, lxf);
             c
         });
-        let caster = shadow::Caster::new(ctx.doc, n, content.as_ref().unwrap_or(&layer), lxf, ctx.scale);
+        let caster = shadow::Caster::new(ctx.doc, n, content.as_ref().unwrap_or(&layer), lxf, ctx.scale, letters.as_ref());
         let held = if blended { crate::layer_budget::Held::take(lw, lh, 1) } else { None };
         let mut group = held.as_ref().and_then(|_| Pixmap::new(lw, lh));
         for e in n.effects.iter().filter(|e| e.visible) {
@@ -1545,6 +1549,66 @@ fn fill_outline(ctx: &Ctx, pix: &mut Pixmap, n: &Node, paints: &[Paint], path: &
     }
 }
 
+/// Whether text `n` has its letters on the pixels the system's text drawing puts them on: not where
+/// they follow a path or have a stroke, which follows the outline as designed.
+fn has_letters_on_pixels(n: &Node, t: &figcraft_doc::TextData) -> bool {
+    t.system_text && t.path.is_none() && !n.has_visible_stroke()
+}
+
+/// The outline of text `n` as its fills draw it at `xf`, where that isn't as designed
+/// ([`has_letters_on_pixels`]).
+fn letters_on_pixels(n: &Node, xf: Affine) -> Option<(BezPath, FillRule)> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    if !has_letters_on_pixels(n, t) {
+        return None;
+    }
+    let (layout, dy) = figcraft_text::layout_node(n)?;
+    let to_box = Affine::translate((0.0, dy));
+    let mut all = BezPath::new();
+    for g in &layout.glyphs {
+        all.extend(g.pixel_path(xf * to_box).unwrap_or_else(|| g.path()));
+    }
+    for d in &layout.decorations {
+        all.extend(d.path());
+    }
+    all.apply_affine(to_box);
+    Some((all, FillRule::Winding))
+}
+
+/// The page area text `n` counts for in an export under `world`, where its letters are drawn as the
+/// system draws them ([`has_letters_on_pixels`]); `None` elsewhere, for text that is turned or
+/// stretched, and for text without letters or with pictures among them.
+///
+/// Exported by itself (`alone`), that is what its letters cover, less an edge too thin to show. In
+/// another layer it is the text's box from its first line down, wider where a letter leaves it at a
+/// side. Letters under the box, which it has no room for, don't count.
+pub(crate) fn system_text_bounds(n: &Node, world: Affine, alone: bool) -> Option<Rect> {
+    use figcraft_geom::kurbo::Shape;
+    /// The part of a pixel that doesn't show.
+    const FAINT: f64 = 0.01;
+    let NodeKind::Text(t) = &n.kind else { return None };
+    let [a, b, c, d, ..] = world.as_coeffs();
+    let upright = b == 0.0 && c == 0.0 && a > 0.0 && (a - d).abs() < 1e-9 * a;
+    if !upright || !has_letters_on_pixels(n, t) {
+        return None;
+    }
+    // Emoji and other pictures have no outline to go by.
+    if figcraft_text::layout_node(n)?.0.glyphs.iter().any(|g| g.color(1.0).is_some()) {
+        return None;
+    }
+    if alone {
+        let (mut letters, _) = letters_on_pixels(n, world)?;
+        letters.apply_affine(world);
+        let b = letters.bounding_box();
+        return (b.width() > 2.0 * FAINT && b.height() > 2.0 * FAINT).then(|| b.inset(-FAINT));
+    }
+    let (layout, dy) = figcraft_text::layout_node(n)?;
+    let letters = layout.to_path();
+    let ink = (!letters.elements().is_empty()).then(|| letters.bounding_box())?;
+    let b = Rect::new(ink.x0.min(0.0), dy.clamp(0.0, n.height), ink.x1.max(n.width), n.height);
+    Some(figcraft_geom::transform_rect_bbox(world, b))
+}
+
 /// Fills, `over_fills`, children (clipped), strokes and text of a node, without opacity/effects.
 fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize, over_fills: OverFills) {
     let doc = ctx.doc;
@@ -1569,6 +1633,9 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             let mut ink: Vec<(usize, Ink)> = Vec::new();
             // Group glyphs by style so runs with their own fills paint with them.
             let mut by_style: HashMap<usize, BezPath> = HashMap::new();
+            // Letters on the pixels the system's text drawing puts them on. A stroke follows the
+            // outline as designed, so stroked text keeps it.
+            let on_pixels = !ctx.designed_letters && has_letters_on_pixels(n, t);
             for g in &layout.glyphs {
                 match g.color(gs) {
                     Some(figcraft_text::ColorInk::Bitmap(bitmap, place)) => ink.push((g.style, Ink::Bitmap(bitmap, place))),
@@ -1577,7 +1644,10 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                             ink.push((g.style, Ink::Layer(g.layer_path(layer.gid), layer.rgba)));
                         }
                     }
-                    None => by_style.entry(g.style).or_default().extend(g.path().elements().iter().copied()),
+                    None => {
+                        let path = on_pixels.then(|| g.pixel_path(gxf)).flatten().unwrap_or_else(|| g.path());
+                        by_style.entry(g.style).or_default().extend(path.elements().iter().copied());
+                    }
                 }
             }
             for d in &layout.decorations {
