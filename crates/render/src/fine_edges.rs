@@ -197,6 +197,12 @@ fn is_box(path: &tiny_skia::Path, xf: Transform) -> bool {
             let b = path.bounds();
             (p.x == b.left() || p.x == b.right()) && (p.y == b.top() || p.y == b.bottom())
         })
+        // All four corners: one that goes back the way it came holds nothing.
+        && [(false, false), (true, false), (true, true), (false, true)].iter().all(|(right, low)| {
+            let b = path.bounds();
+            let corner = (if *right { b.right() } else { b.left() }, if *low { b.bottom() } else { b.top() });
+            path.points().iter().any(|p| (p.x, p.y) == corner)
+        })
         // Each side along one of the box's: a triangle has corners of it too.
         && path.points().iter().zip(path.points().iter().cycle().skip(1)).all(|(a, b)| a.x == b.x || a.y == b.y)
 }
@@ -240,6 +246,20 @@ mod tests {
             assert!((got - part).abs() <= 1.0 / 32.0 + 0.01, "{part}: {got}");
             assert_eq!([3, 4, 9, 11].map(|x| pix.pixel(x, 10).unwrap().alpha()), [0, 255, 255, 0]);
         }
+    }
+
+    /// A path along the sides of a box and back the same way holds nothing.
+    #[test]
+    fn a_path_back_the_way_it_came_is_no_box() {
+        let mut pb = PathBuilder::new();
+        pb.move_to(1.0, 1.0);
+        pb.line_to(4.0, 1.0);
+        pb.line_to(4.0, 4.0);
+        pb.line_to(4.0, 1.0);
+        pb.close();
+        let mut pix = Pixmap::new(6, 6).unwrap();
+        fill(&mut pix, &pb.finish().unwrap(), &black(), FillRule::Winding, Transform::identity(), true);
+        assert!(pix.data().iter().all(|v| *v == 0));
     }
 
     /// Two lobes of one outline that run opposite ways, within one pixel: each covers a quarter of it.
