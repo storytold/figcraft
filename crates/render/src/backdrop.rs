@@ -9,7 +9,7 @@
 //! The PDF and SVG exports, which have no pixels to read, render what lies under the layer instead
 //! ([`effects_beneath`]) and draw the same [`effects`] from it.
 
-use figcraft_doc::{Document, EffectKind, Node, NodeId, NodeKind};
+use figcraft_doc::{Document, Effect, EffectKind, Node, NodeId, NodeKind};
 use figcraft_geom::{Affine, Rect};
 use tiny_skia::{Mask, Pixmap, PixmapPaint, Transform};
 
@@ -201,7 +201,12 @@ pub(crate) fn extend_from(p: &mut Pixmap, r: Rect) {
 
 /// Whether a node has a visible background blur or glass.
 pub fn has_effects(n: &Node) -> bool {
-    n.effects.iter().any(|e| (e.visible && matches!(e.kind, EffectKind::Glass(_))) || e.backdrop_radius() > 0.0)
+    n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::Glass(_)) || e.backdrop_radius() > 0.0 || saturates(e))
+}
+
+/// Whether `e` is a background blur that changes how colourful the backdrop is, blurred or not.
+fn saturates(e: &Effect) -> bool {
+    e.visible && matches!(&e.kind, EffectKind::BackgroundBlur(b) if b.sanitized().saturation != 1.0)
 }
 
 /// Whether `n`'s backdrop effects only blur, in no blend mode of their own.
@@ -238,7 +243,7 @@ pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
     let mut cov: Option<Pixmap> = None;
     for e in n.effects.iter().filter(|e| e.visible) {
         let layer = match &e.kind {
-            EffectKind::BackgroundBlur(blur) if blur.max_radius() > 0.0 => {
+            EffectKind::BackgroundBlur(blur) if blur.max_radius() > 0.0 || saturates(e) => {
                 let mut b = back.clone();
                 if let Some(r) = seen {
                     extend_from(&mut b, r + figcraft_geom::kurbo::Vec2::new(f64::from(pad), f64::from(pad)));

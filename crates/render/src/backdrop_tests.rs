@@ -412,7 +412,7 @@ fn glass_saturation_moves_colours_from_their_grey() {
 /// does behind glass; 1 changes nothing. Its grey counts green more, as CSS does.
 #[test]
 fn background_blur_saturation_moves_colours_from_their_grey() {
-    let centre = |hex: &str, saturation: f64| {
+    let through = |hex: &str, saturation: f64, radius: f64| {
         let mut d = Document::new("t");
         let p = d.first_page().unwrap();
         let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 200.0, 200.0).unwrap();
@@ -420,14 +420,17 @@ fn background_blur_saturation_moves_colours_from_their_grey() {
         let r = d.create(f, NodeKind::Rectangle, "R", 40.0, 40.0, 120.0, 120.0).unwrap();
         let n = d.get_mut(r).unwrap();
         n.fills = vec![];
-        n.effects = vec![Effect { kind: EffectKind::BackgroundBlur(Blur { saturation, ..Blur::uniform(8.0) }), visible: true }];
+        n.effects = vec![Effect { kind: EffectKind::BackgroundBlur(Blur { saturation, ..Blur::uniform(radius) }), visible: true }];
         px(&render_node(&d, f, 1.0).unwrap(), 100, 100)
     };
+    let centre = |hex: &str, saturation: f64| through(hex, saturation, 8.0);
+    let unblurred = |hex: &str, saturation: f64| through(hex, saturation, 0.0);
     // Its grey: .2126 × 180 + .7152 × 90 + .0722 × 90 = 109.
     assert_eq!(centre("B45A5A", 1.0), [180, 90, 90, 255]);
     assert_eq!(centre("B45A5A", 0.0), [109, 109, 109, 255]);
     assert_eq!(centre("B45A5A", 2.0), [251, 71, 71, 255]);
     assert_eq!(centre("808080", 3.0), [128, 128, 128, 255]);
+    assert_eq!(unblurred("B45A5A", 0.0), [109, 109, 109, 255], "without a blur too");
 }
 
 /// A glass that pulls draws what is behind it towards the middle of its layer: at the middle of an
