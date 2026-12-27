@@ -108,13 +108,25 @@ fn a_blur_the_system_draws_is_a_gaussian() {
 fn the_widest_blur_is_quick_and_keeps_the_colour() {
     let mut p = Pixmap::new(48, 32).unwrap();
     p.fill(tiny_skia::Color::from_rgba8(200, 100, 50, 255));
-    for origin in [(0.0, 0.0), (-7.0, 13.0)] {
+    for (sigma, origin) in [(crate::fx::MAX_SIGMA, (0.0, 0.0)), (crate::fx::MAX_SIGMA, (-7.0, 13.0)), (9.5, (0.0, 0.0)), (9.5, (-7.0, 13.0))] {
         let mut b = p.clone();
-        crate::fx::system_blur(&mut b, crate::fx::MAX_SIGMA, origin, 4);
-        // Nothing lies past the pixels, so it fades; the colour stays.
-        for px in b.pixels().iter().filter(|px| px.alpha() > 40) {
+        crate::fx::system_blur(&mut b, sigma, origin, 4);
+        // Nothing lies past the pixels, so it fades, at the widest to nothing; the colour stays.
+        let shown: Vec<_> = b.pixels().iter().filter(|px| px.alpha() > 40).collect();
+        assert_eq!(shown.is_empty(), sigma > 10.0, "{sigma}");
+        for px in shown {
             let share = f32::from(px.red()) / f32::from(px.alpha());
             assert!((share - 200.0 / 255.0).abs() < 0.03, "{px:?}");
         }
     }
+}
+
+/// A blur that runs past what an export keeps of the page goes on from the edge of that.
+#[test]
+fn a_blur_past_the_page_an_export_keeps_doesnt_fade_at_its_edge() {
+    let (d, f) = scene(true, Color::new(0.0, 0.0, 0.0, 1.0), 0.0);
+    let pane = d.node(f).unwrap().children[1];
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: 100, height: 60 };
+    let p = backdrop::effects_beneath(&d, &[f], pane, &view, Some(figcraft_geom::Rect::new(0.0, 0.0, 50.0, 60.0))).unwrap();
+    assert!(alpha(&p, 48, 30) > 250, "{}", alpha(&p, 48, 30));
 }
