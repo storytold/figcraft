@@ -58,6 +58,8 @@ pub struct Ctx<'a, 'd> {
     pub system_drawing: bool,
     /// It is, and not for the canvas: its edges lie on the pixels where the system puts them.
     pub system_edges: bool,
+    /// What is drawn is all of an export, not a view or a part of one, whose parts have to agree.
+    pub whole: bool,
 }
 
 impl Ctx<'_, '_> {
@@ -255,7 +257,11 @@ fn shaded_by_the_system(ctx: &Ctx, p: &Paint, (w, h): (f64, f64), path: &tiny_sk
     let size = (crate::paint::paint_side(w), crate::paint::paint_side(h));
     let b = path.bounds().transform(ts_transform(xf))?;
     let corner = (b.left().floor() as i32, b.top().floor() as i32);
-    on_device_pixels(path, xf, limit, 1.0, |_, area, _| crate::shading::system(g, size, p.opacity.clamp(0.0, 1.0), xf, area, corner))
+    on_device_pixels(path, xf, limit, 1.0, |_, area, _| {
+        // The system starts the pattern where it starts to draw: past the export's edge there is nothing.
+        let corner = if ctx.whole { (area.x(), area.y()) } else { corner };
+        crate::shading::system(g, size, p.opacity.clamp(0.0, 1.0), xf, area, corner)
+    })
 }
 
 /// The device pixels `path` covers under `xf` (local → device) on a `limit`-sized pixmap, as

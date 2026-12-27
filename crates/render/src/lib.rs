@@ -367,6 +367,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         dark_sections: opts.dark_sections,
         system_drawing: false,
         system_edges: false,
+        whole: false,
         bounds: &bounds,
     }
     .on_page_of(page);
@@ -411,6 +412,7 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, liv
         dark_sections: false,
         system_drawing: false,
         system_edges: false,
+        whole: true,
         bounds: &bounds,
     };
     // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).

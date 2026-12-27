@@ -381,6 +381,7 @@ fn draw_roots(scene: &Document, roots: &[NodeId], view: &View, under: Option<&ba
         dark_sections: false,
         system_drawing: false,
         system_edges: false,
+        whole: true,
         bounds: &bounds,
     };
     // Counting depth from the page, as the export's own walk does.

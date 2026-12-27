@@ -86,7 +86,7 @@ fn levels([r, g, b, a]: [f64; 4]) -> [f64; 4] {
 }
 
 /// Gradient `g` of a `w` × `h` box at `opacity`, drawn by `xf` (local → device): its pixels in `area`.
-/// The pattern starts from `corner`, the layer's own, wherever a render cuts it off. `None` for the kinds and shapes that aren't known: an angular
+/// The pattern starts from `corner`, wherever `area` does. `None` for the kinds and shapes that aren't known: an angular
 /// or diamond gradient, and one that a layer or its handles skew or stretch.
 pub(crate) fn system(g: &Gradient, (w, h): (f64, f64), opacity: f32, xf: Affine, area: IntRect, corner: (i32, i32)) -> Option<Pixmap> {
     let at = |p: (f64, f64)| xf * Point::new(p.0 * w, p.1 * h);
@@ -215,6 +215,40 @@ mod tests {
             assert!((0..4).all(|y| (0..4).all(|x| cut.pixel(x, y) == px.pixel(x + 5, y + 6))));
             // 127.5: the higher level where the pattern is past its middle.
             assert_eq!(row, [128, 128, 127, 128, 127, 128, 128, 128], "from {corner}");
+        }
+    }
+
+    /// An export starts the pattern where it starts, where the layer began before that; a part of a view
+    /// has the pixels the whole view has there.
+    #[test]
+    fn exports_and_views_start_the_pattern_differently() {
+        let mut d = Document::new("cut");
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = true;
+        }
+        let f = d.create(page, NodeKind::Frame, "F", 0.0, 0.0, 32.0, 32.0).unwrap();
+        d.get_mut(f).unwrap().fills = vec![];
+        let id = d.create(f, NodeKind::Rectangle, "R", -5.0, -3.0, 64.0, 64.0).unwrap();
+        let g = Gradient::default_for(GradientKind::Linear, Color::new(0.5, 0.5, 0.5, 1.0));
+        let g = Gradient {
+            stops: vec![ColorStop { position: 0.0, color: Color::new(0.5, 0.5, 0.5, 1.0) }],
+            from: (0.0, 0.5),
+            to: (1.0, 0.5),
+            width: (0.0, 1.5),
+            ..g
+        };
+        d.get_mut(id).unwrap().fills = vec![Paint { kind: figcraft_color::PaintKind::Gradient(g), ..Paint::solid(Color::BLACK) }];
+        let up = |x: usize, y: usize| 127 + u8::from(PATTERN[y % 16 * 16 + x % 16] >= 128);
+        let export = crate::render_node(&d, f, 1.0).unwrap();
+        let view = |x: u32| {
+            let v = crate::View { origin: (f64::from(x), 0.0), scale: 1.0, width: 16, height: 16 };
+            crate::render_view(&d, page, &v, &crate::Options { lod: false, ..Default::default() }).unwrap()
+        };
+        for (x, y) in [(0_u32, 0_u32), (3, 7), (15, 9)] {
+            assert_eq!(export.pixel(x, y).unwrap().red(), up(x as usize, y as usize), "{x}, {y}");
+            assert_eq!(view(0).pixel(x, y).unwrap().red(), up(x as usize + 5, y as usize + 3), "{x}, {y}");
+            assert_eq!(view(4).pixel(x, y).unwrap().red(), up(x as usize + 9, y as usize + 3), "{x}, {y}");
         }
     }
 }
