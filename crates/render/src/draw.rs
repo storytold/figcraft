@@ -249,7 +249,9 @@ fn paint_each(
             // Past the layer budget, the paint draws in the nearest mode tiny-skia has instead.
             let held = crate::layer_budget::Held::take(r.width(), r.height(), 1);
             let Some(mut alone) = held.as_ref().and_then(|_| Pixmap::new(r.width(), r.height())) else {
-                pix.fill_path(path, &paint, rule, ts_transform(xf), mask);
+                // Not in one that can turn black there: then the paint covers instead.
+                let nearest = if crate::tones::has(paint.blend_mode) { tiny_skia::BlendMode::SourceOver } else { paint.blend_mode };
+                pix.fill_path(path, &tiny_skia::Paint { blend_mode: nearest, ..paint }, rule, ts_transform(xf), mask);
                 continue;
             };
             let t = ts_transform(Affine::translate((-f64::from(r.x()), -f64::from(r.y()))) * xf);
