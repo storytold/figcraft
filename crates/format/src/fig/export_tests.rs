@@ -87,6 +87,7 @@ fn effect(r: &mut Lcg) -> Effect {
         spread: r.f(-2.0, 2.0),
         blend: r.pick(&BLENDS),
         show_behind: r.chance(30),
+        from_outline: false,
     };
     let blur = |r: &mut Lcg| {
         let mut b = Blur { radius: r.f(1.0, 10.0), ..Blur::default() };
@@ -853,6 +854,21 @@ fn a_fill_hidden_from_exports_is_written_with_a_warning() {
     assert!(warnings.iter().any(|w| w.contains("hidden from exports")), "{warnings:?}");
     let (back, _) = import(&bytes, "x").unwrap();
     assert_eq!(back.nodes().find(|n| n.name == "R").unwrap().fills.len(), 1, "the fill itself is kept");
+}
+
+#[test]
+fn a_shadow_cast_from_the_outline_is_written_with_a_warning() {
+    let mut doc = Document::new("t");
+    let page = doc.first_page().unwrap();
+    let r = doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let mut warns = |from_outline, visible| {
+        let s = figcraft_doc::Shadow { from_outline, ..Default::default() };
+        doc.get_mut(r).unwrap().effects = vec![figcraft_doc::Effect { kind: figcraft_doc::EffectKind::DropShadow(s), visible }];
+        export(&doc, None).unwrap().1.iter().any(|w| w.contains("cast from a layer's outline"))
+    };
+    assert!(warns(true, true));
+    assert!(!warns(false, true), "an ordinary shadow is no loss");
+    assert!(!warns(true, false), "nor is a hidden one");
 }
 
 #[test]
