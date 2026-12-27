@@ -191,9 +191,12 @@ pub(super) fn value(parent: &str, name: &str) -> Option<String> {
     child(parent, name).filter(|text| !text.contains('<')).map(|text| decode(text.trim()))
 }
 
-/// What is inside the first element called `name` directly inside `parent`.
+/// What is inside the element called `name` directly inside `parent`. None when there are two: they
+/// may say different things.
 fn child<'a>(parent: &'a str, name: &str) -> Option<&'a str> {
-    children(parent)?.into_iter().find(|(n, _)| *n == name).map(|(_, inside)| inside)
+    let mut named = children(parent)?.into_iter().filter(|(n, _)| *n == name);
+    let (_, inside) = named.next()?;
+    named.next().is_none().then_some(inside)
 }
 
 /// The elements directly inside `parent`, without their namespace prefix, each with what is inside
@@ -438,13 +441,17 @@ mod tests {
         }
         let whole = said("<u:AResponse><b>1</b></u:AResponse>");
         assert_eq!(response(&whole, "A"), Some("<b>1</b>"));
+        let headed = whole.replace("<s:Body>", "<s:Header><h/></s:Header><s:Body>");
+        assert_eq!(response(&headed, "A"), Some("<b>1</b>"), "a header is allowed");
         for end in 0..whole.len() {
             assert_eq!(response(&whole[..end], "A"), None, "cut off at {end}");
         }
         let nested = said("<s:Fault><detail><u:AResponse/></detail></s:Fault>");
         let both = said("<u:AResponse/><s:Fault/>");
+        let bodies = said("<u:AResponse/></s:Body><s:Body><s:Fault/>");
+        let envelopes = said("<u:AResponse/>") + &said("<s:Fault/>");
         let page = "<html><body>Sign in</body></html>";
-        for other in ["", page, &said(""), &said("<u:BResponse/>"), &said("<s:Fault/>"), "<u:AResponse/>", &nested, &both] {
+        for other in ["", page, &said(""), &said("<u:BResponse/>"), &said("<s:Fault/>"), "<u:AResponse/>", &nested, &both, &bodies, &envelopes] {
             assert_eq!(response(other, "A"), None, "{other}");
         }
         assert_eq!(element("<port>479", "port"), None, "a value cut off");
