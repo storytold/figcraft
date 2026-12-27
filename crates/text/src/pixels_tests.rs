@@ -78,6 +78,10 @@ fn small_letters_are_whole_pixels_tall() {
         Some((drawn.height(), designed.height()))
     };
     let whole = |v: f64| (v - v.round()).abs() < 1e-6;
+    // Only a font that names its `o` has them fitted.
+    if !glyph('X', 14.0).is_some_and(|g| g.face.names_small_o()) {
+        return;
+    }
     let mut fitted = 0;
     for size in 8..=18 {
         // The top of `o` alone is what is fitted; `x` is flat but may be shorter.
@@ -153,4 +157,14 @@ fn turned_and_stretched_letters_are_drawn_as_designed() {
     for xf in [Affine::rotate(0.1), Affine::scale_non_uniform(2.0, 1.0), Affine::FLIP_X] {
         assert!(g.pixel_path(xf).is_none(), "{xf:?}");
     }
+}
+
+/// Small letters and capitals nearly as tall as each other are each drawn at the height they are given,
+/// and nothing between them jumps.
+#[test]
+fn heights_close_to_each_other_are_both_kept() {
+    let h = crate::pixels::Heights { kept: 0.7, small: 9.8, capital: 10.4, drawn_small: 10.0, drawn_capital: 11.0, top: 12.0 };
+    assert!((h.fitted(9.8) - 10.0).abs() < 1e-9 && (h.fitted(10.4) - 11.0).abs() < 1e-9);
+    let at: Vec<f64> = (0..130).map(|i| h.fitted(f64::from(i) / 10.0)).collect();
+    assert!(at.windows(2).all(|w| w[1] - w[0] > 0.0 && w[1] - w[0] < 0.4), "{at:?}");
 }
