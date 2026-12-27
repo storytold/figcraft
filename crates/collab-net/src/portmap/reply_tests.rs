@@ -3,7 +3,7 @@
 
 use std::sync::mpsc::Receiver;
 
-use super::tests::{Home, LOCAL, Odd, PUBLIC, close, forward_and_more, router, said};
+use super::tests::{Home, LOCAL, Odd, PUBLIC, close, fault, forward_and_more, router, said};
 use super::*;
 
 const PAGE: &str = "<!DOCTYPE html><html><head><title>Router</title></head><body><p>Sign in</p></body></html>";
@@ -61,7 +61,7 @@ fn a_renewal_without_the_routers_word_confirms_nothing() {
     let mut lease = Lease::open(r, PUBLIC.parse().unwrap(), LOCAL, &|| false, &|_| ()).unwrap();
     let confirmed = lease.good;
     home.lock().unwrap().odd = Some(Odd { action: "AddPortMapping", body: Some(PAGE.into()), acts: false });
-    assert!(lease.renew().is_err());
+    assert!(lease.renew(&|| false).is_err());
     assert_eq!(lease.good, confirmed);
 }
 
@@ -94,24 +94,80 @@ fn a_mapping_that_may_still_come_is_reported() {
     let (r, home) = router(at_home(Home::default()));
     let mut lease = Lease::open(r, PUBLIC.parse().unwrap(), LOCAL, &|| false, &|_| ()).unwrap();
     home.lock().unwrap().odd = silent();
-    assert!(lease.renew().is_err());
+    assert!(lease.renew(&|| false).is_err());
     assert!(lease.close().is_err(), "a renewal may come after the removal");
 }
 
 /// Some routers let this computer's new mapping replace one it had for another program: such a port
-/// is left alone, and still there afterwards. One that leads to this very port (a crash left it) is
-/// taken over.
+/// is left alone, and still there afterwards. So is one that leads to this very port: it may have been
+/// made by hand.
 #[test]
-fn a_port_another_program_has_isnt_replaced() {
+fn a_port_that_is_taken_already_is_left_alone() {
     let port = LOCAL.port();
-    for (inside, taken_over) in [("8080".to_string(), false), (port.to_string(), true)] {
+    for inside in ["8080".to_string(), port.to_string()] {
         let open = [(port, inside.clone())];
         let (r, home) = router(at_home(Home { open: open.clone().into(), ..Home::default() }));
         let (f, opened, _) = forward_and_more(r);
-        assert_eq!(opened.unwrap().port() == port, taken_over, "{inside}");
+        assert_ne!(opened.unwrap().port(), port, "{inside}");
         close(f);
-        let left = home.lock().unwrap().open.clone();
-        assert_eq!(left, if taken_over { Default::default() } else { open.into() });
+        assert_eq!(home.lock().unwrap().open, open.into());
+    }
+}
+
+/// Another program on this computer took the port over since: renewing would replace its mapping, so
+/// the forward gives up and leaves it there. A mapping that is gone is made again.
+#[test]
+fn a_renewal_replaces_nobody_elses_mapping() {
+    let (r, home) = router(at_home(Home::default()));
+    let port = LOCAL.port();
+    let mut lease = Lease::open(r, PUBLIC.parse().unwrap(), LOCAL, &|| false, &|_| ()).unwrap();
+    home.lock().unwrap().open.clear();
+    lease.renew(&|| false).unwrap();
+    assert!(home.lock().unwrap().open.contains_key(&port));
+
+    home.lock().unwrap().open.insert(port, "8080".into());
+    assert!(lease.renew(&|| false).is_err() && lease.lost);
+    assert_eq!(lease.close(), Ok(()));
+    assert_eq!(home.lock().unwrap().open, [(port, "8080".to_string())].into());
+}
+
+/// Stopped while a renewal is under way: the router is asked for nothing more than to close the port.
+#[test]
+fn a_renewal_that_is_stopped_asks_for_nothing_more() {
+    let (r, home) = router(at_home(Home::default()));
+    let mut lease = Lease::open(r, PUBLIC.parse().unwrap(), LOCAL, &|| false, &|_| ()).unwrap();
+    assert!(lease.renew(&|| true).is_err());
+    assert_eq!(home.lock().unwrap().asked, 1, "only the first time");
+    assert_eq!(lease.close(), Ok(()));
+}
+
+/// A refusal says nothing of an earlier request that got no answer. A renewal that works does: the
+/// router has caught up.
+#[test]
+fn a_refusal_doesnt_settle_an_earlier_request() {
+    for works in [false, true] {
+        let (r, home) = router(at_home(Home::default()));
+        let mut lease = Lease::open(r, PUBLIC.parse().unwrap(), LOCAL, &|| false, &|_| ()).unwrap();
+        home.lock().unwrap().odd = Some(Odd { action: "AddPortMapping", body: None, acts: false });
+        assert!(lease.renew(&|| false).is_err());
+        home.lock().unwrap().odd = (!works).then(|| Odd { action: "AddPortMapping", body: Some(fault(606)), acts: false });
+        assert_eq!(lease.renew(&|| false).is_ok(), works);
+        assert_eq!(lease.close().is_ok(), works);
+    }
+}
+
+/// A refusal of the removal whose details name the answer hoped for, and half an answer that there is
+/// no such mapping: neither says the port is closed.
+#[test]
+fn a_fault_is_never_the_routers_word_that_it_did_it() {
+    let nested = fault(501).replace("<detail>", "<detail><u:DeletePortMappingResponse/>");
+    let half = fault(NO_ENTRY).split_once("</detail>").unwrap().0.to_string();
+    for (action, body) in [("DeletePortMapping", nested), ("GetSpecificPortMappingEntry", half)] {
+        let (r, home) = router(at_home(Home::default()));
+        let lease = Lease::open(r, PUBLIC.parse().unwrap(), LOCAL, &|| false, &|_| ()).unwrap();
+        home.lock().unwrap().odd = Some(Odd { action, body: Some(body), acts: false });
+        assert!(lease.close().is_err(), "{action}");
+        assert!(!home.lock().unwrap().open.is_empty(), "{action}");
     }
 }
 

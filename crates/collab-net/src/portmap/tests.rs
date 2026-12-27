@@ -93,6 +93,16 @@ fn read_request(stream: &mut impl Read) -> String {
     }
 }
 
+/// A router's refusal, in a whole envelope.
+pub(super) fn fault(code: u16) -> String {
+    format!(
+        "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault>\
+         <faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail>\
+         <UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\"><errorCode>{code}</errorCode></UPnPError>\
+         </detail></s:Fault></s:Body></s:Envelope>"
+    )
+}
+
 /// What the router sends back, if anything.
 fn reply(request: &str, home: &mut Home) -> Option<(u16, String)> {
     let Some(odd) = home.odd.clone().filter(|o| request.contains(&format!("#{}\"", o.action))) else {
@@ -105,7 +115,7 @@ fn reply(request: &str, home: &mut Home) -> Option<(u16, String)> {
 }
 
 fn answer(request: &str, home: &mut Home) -> (u16, String) {
-    let refuse = |code: u16| (500, format!("<errorCode>{code}</errorCode>"));
+    let refuse = |code: u16| (500, fault(code));
     let field = |name: &str| text::element(request, name).unwrap_or_default();
     let port: u16 = field("NewExternalPort").parse().unwrap_or(0);
     if request.starts_with("GET ") {
@@ -332,10 +342,10 @@ fn a_renewal_without_a_public_address_confirms_nothing() {
     let mut lease = Lease::open(r.clone(), public_ip(&r).unwrap(), LOCAL, &|| false, &|_| ()).unwrap();
     let confirmed = lease.good;
     home.lock().unwrap().ip = "100.64.0.9".into();
-    assert!(lease.renew().is_err());
+    assert!(lease.renew(&|| false).is_err());
     assert_eq!(lease.good, confirmed);
     home.lock().unwrap().ip = PUBLIC.into();
-    lease.renew().unwrap();
+    lease.renew(&|| false).unwrap();
     assert!(lease.good > confirmed);
 }
 
