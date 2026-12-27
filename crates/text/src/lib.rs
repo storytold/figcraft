@@ -176,7 +176,9 @@ fn exactly(t: &figcraft_doc::TextData, line: &Line, dy: f64) -> Option<f64> {
     // A line of a set height is as tall as it says, however small its box.
     let centred = t.align_v == TextAlignV::Middle && (dy > 0.0 || dy < 0.0 && !line.fixed);
     t.system_text.then_some(())?;
-    if centred { Some(line.caps_lean) } else { line.fixed.then_some(line.exact_lean) }
+    // Trimmed to its capitals, a line has them in its middle already.
+    let trimmed = t.leading_trim == figcraft_doc::LeadingTrim::CapHeight;
+    if centred { Some(if trimmed { 0.0 } else { line.caps_lean }) } else { line.fixed.then_some(line.exact_lean) }
 }
 
 /// The box size a text node should have after its content or style changed, per its resize mode:

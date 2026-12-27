@@ -349,18 +349,21 @@ impl Face {
     }
 
     /// What a variable font's shaping rounds off glyph `gid`'s advance at variation `coords`: the
-    /// part of its change from the default instance under a font unit.
-    pub fn advance_fraction(&self, gid: u32, coords: &Coords) -> f64 {
+    /// part of its change from the default instance under a font unit. The shaper rounds both points a
+    /// glyph's advance lies between, [`Self::advance_at`] (`at`) their distance.
+    pub fn advance_fraction(&self, gid: u32, coords: &Coords, at: bool) -> f64 {
         use skrifa::raw::TableProvider;
         let gid = GlyphId::new(gid);
         let Ok(f) = skrifa::FontRef::from_index(self.bytes.data(), self.index) else { return 0.0 };
         if let Ok(hvar) = f.hvar() {
             return hvar.advance_delta(gid, coords).map_or(0.0, |d| d.to_f64() - f64::from(d.to_i32()));
         }
-        // Without that table the glyph's own variations move the points its advance lies between,
-        // each rounded.
+        // Without that table the glyph's own variations move the points its advance lies between.
         let moved = || f.gvar().ok()?.phantom_point_deltas(&f.glyf().ok()?, &f.loca(None).ok()?, coords, gid).ok()?;
-        moved().map_or(0.0, |[left, right, ..]| (right.x.to_f64() - left.x.to_f64()) - f64::from(right.x.to_i32().saturating_sub(left.x.to_i32())))
+        moved().map_or(0.0, |[left, right, ..]| {
+            let rounded = if at { (right.x - left.x).to_i32() } else { right.x.to_i32().saturating_sub(left.x.to_i32()) };
+            (right.x.to_f64() - left.x.to_f64()) - f64::from(rounded)
+        })
     }
 
     /// Horizontal advance in font units at variation `coords`.

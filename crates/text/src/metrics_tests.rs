@@ -220,7 +220,7 @@ fn system_text_advances_by_the_fonts_exact_widths() {
     t.system_text = true;
     let l = layout(&t, None, None);
     let g = &l.glyphs[0];
-    let own = (g.face.advance_at(g.gid, &g.coords) + g.face.advance_fraction(g.gid, &g.coords)) * 100.0 / g.face.upem;
+    let own = (g.face.advance_at(g.gid, &g.coords) + g.face.advance_fraction(g.gid, &g.coords, true)) * 100.0 / g.face.upem;
     // Kerning between two of the same letter, if any, is the same all along.
     let kerned = l.glyphs.iter().take(39).map(|g| g.advance).fold(f64::NAN, f64::min) - own;
     assert!((l.glyphs[39].advance - own).abs() < 1e-3, "{} for a letter {own} wide", l.glyphs[39].advance);
@@ -409,4 +409,43 @@ fn system_text_wider_than_its_box_starts_at_its_side() {
         let l = layout(&t, Some(10.0), None);
         assert_eq!(l.lines[0].x, 0.0, "{align:?}");
     }
+}
+
+/// Where the first baseline of system text of the runs `runs` (size, line height) is in a box 90 high.
+fn mixed_baseline(f: &Face, runs: [(f64, LineHeight); 2], align: figcraft_doc::TextAlignV) -> f64 {
+    let mut t = text("AbCd", f, runs[0].0);
+    (t.system_text, t.auto_resize, t.align_v) = (true, TextAutoResize::None, align);
+    t.style.line_height = runs[0].1;
+    let mut second = t.style.clone();
+    (second.font_size, second.line_height) = runs[1];
+    t.runs.push(figcraft_doc::StyleRun { start: 2, end: 4, style: second });
+    let n = figcraft_doc::Node::new(figcraft_doc::NodeId(1), figcraft_doc::NodeKind::Text(t.into()), "t", 200.0, 90.0);
+    let (l, dy) = crate::layout_node(&n).unwrap();
+    dy + l.lines[0].baseline
+}
+
+/// A line of several sizes or kinds of line height stands where it does whichever run comes first.
+#[test]
+fn a_lines_baseline_doesnt_go_by_its_first_run() {
+    let Some(f) = face() else { return };
+    let (px, pct) = (LineHeight::Pixels(60.0), LineHeight::Percent(150.0));
+    for align in [figcraft_doc::TextAlignV::Top, figcraft_doc::TextAlignV::Middle] {
+        for [a, b] in [[(12.0, px), (40.0, px)], [(12.0, pct), (40.0, pct)], [(20.0, pct), (20.0, px)]] {
+            let (one, other) = (mixed_baseline(&f, [a, b], align), mixed_baseline(&f, [b, a], align));
+            assert_eq!(one, other, "{a:?} and {b:?}, {align:?}");
+        }
+    }
+}
+
+/// Trimmed to its capitals, a line in the middle of its box isn't moved again to centre them.
+#[test]
+fn a_trimmed_line_is_centred_once() {
+    let Some(f) = face() else { return };
+    let mut t = text("Key", &f, 200.0);
+    (t.system_text, t.auto_resize, t.align_v) = (true, TextAutoResize::None, figcraft_doc::TextAlignV::Middle);
+    (t.leading_trim, t.style.line_height) = (figcraft_doc::LeadingTrim::CapHeight, LineHeight::Pixels(300.0));
+    let n = figcraft_doc::Node::new(figcraft_doc::NodeId(1), figcraft_doc::NodeKind::Text(t.into()), "t", 900.0, 600.0);
+    let (l, dy) = crate::layout_node(&n).unwrap();
+    let wanted = (600.0 + f.cap_height * 200.0 / f.upem) / 2.0;
+    assert!((dy + l.lines[0].baseline - wanted).abs() <= 1.0, "{} for {wanted}", dy + l.lines[0].baseline);
 }
