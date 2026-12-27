@@ -1,8 +1,11 @@
+use std::sync::atomic::AtomicU64;
+
 use rustls::ServerConfig;
 
 use super::ask::{Unanswered, ask};
 use super::backend::Backend;
 use super::conn::{Shared, accept};
+use super::door::{Door, Shutter, Way};
 use super::limits::PerAddress;
 use super::queue::{Blocks, HubIn, InFlight};
 use super::{
@@ -47,6 +50,9 @@ pub struct Hosting {
     reading: Arc<AtomicUsize>,
     hub_thread: Option<JoinHandle<()>>,
     accept_thread: Option<JoinHandle<()>>,
+    /// For another way in ([`also_on`](Self::also_on)).
+    shared: Shared,
+    limits: NetLimits,
 }
 
 impl Hosting {
@@ -97,13 +103,15 @@ impl Hosting {
             reading: Arc::default(),
             readers: Readers::default(),
             tls,
+            last: Arc::new(AtomicU64::new(0)),
+            way: Way::default(),
         };
         let shared_tls = shared.tls.is_some();
         let queued = shared.queued.clone();
         let blocks = shared.blocks.clone();
         let reading = shared.reading.clone();
         let accept_thread = {
-            let (hub_tx, stop, open) = (hub_tx.clone(), stop.clone(), open.clone());
+            let (hub_tx, stop, open, shared) = (hub_tx.clone(), stop.clone(), open.clone(), shared.clone());
             spawn("live-accept", move || accept(&listener, &hub_tx, &stop, &open, limits, shared))
         };
         let accept_thread = match accept_thread {
@@ -126,7 +134,25 @@ impl Hosting {
             reading,
             hub_thread: Some(hub_thread),
             accept_thread: Some(accept_thread),
+            shared,
+            limits,
         })
+    }
+
+    /// Let people in through `listener` too, under the same limits, until what is given back is
+    /// dropped or shut ([`super::door`]).
+    pub(crate) fn also_on(&self, listener: TcpListener) -> io::Result<Door> {
+        let at = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let shut = Arc::new(AtomicBool::new(false));
+        let (hub, stop, open, limits) = (self.hub.clone(), shut.clone(), self.open.clone(), self.limits);
+        let shared = Shared { way: Way::door(shut.clone()), ..self.shared.clone() };
+        let accept_thread = spawn("live-door", move || {
+            accept(&listener, &hub, &stop, &open, limits, shared);
+            log::info!("live session: stopped listening on {at} too");
+        })?;
+        log::info!("live session: listening on {at} too");
+        Ok(Door::new(at.port(), Shutter::new(shut, self.hub.clone()), accept_thread))
     }
 
     /// Bytes waiting to be sent to clients, all connections together.
@@ -293,6 +319,25 @@ mod tests {
                 "Hosting::stop() must not poke another listener on 127.0.0.1:{port}"
             );
         }
+    }
+
+    /// A second listener lets people into the same hub, and nobody once it is dropped; whoever came
+    /// in through it stays.
+    #[test]
+    fn a_door_lets_people_in_until_it_is_dropped() {
+        use std::net::TcpStream;
+
+        let limits = NetLimits { hello_timeout: Duration::from_secs(30), ..NetLimits::default() };
+        let mut hosting = Hosting::serve(TcpListener::bind("127.0.0.1:0").unwrap(), Noop, limits).unwrap();
+        let door = hosting.also_on(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        let at = ("127.0.0.1", door.port());
+        let _through = TcpStream::connect(at).unwrap();
+        until("whoever came through the door", || hosting.connections() == 1);
+        drop(door);
+        assert!(TcpStream::connect(at).is_err(), "nobody listens there any more");
+        assert_eq!(hosting.connections(), 1);
+        assert!(TcpStream::connect(hosting.addr()).is_ok());
+        hosting.stop();
     }
 
     /// Wait until `f` holds (at most 10 s).

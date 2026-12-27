@@ -239,7 +239,7 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
 - **The network:** confined calls cannot reach a FigCraft or plugin server, except for
   `collab.join`, `collab.publish` and `collab.share` to a server explicitly allowed with
   `--automation-allow-server` (below), and `collab.reconnect` of a session on such a server. Hosting a file (`collab.host`, `collab.share {via: "local"}` or `{via: "private"}`), letting
-  people into a private session the window already hosts (`collab.invite`, `collab.admit`, `collab.decline`), team
+  people into a private session the window already hosts (`collab.invite`, `collab.admit`, `collab.decline`, `collab.outside`), team
   libraries on a server (`library.check` refuses, and `library.updates` / `library.list` report the
   refusal for each instead of the last version fetched), plugin directories and plugins' web requests remain refused with
   `automation roots are set: commands don't reach the network …`. The app started with the flags
@@ -3065,10 +3065,11 @@ only: a host stops hosting it, a guest leaves it.
 - `collab.share {via: "private", access?, port?, bind?}` hosts the active document privately: always
   encrypted, no server, no join code, and nobody gets in until you let them. `collab.peers` then has
   `private: {waiting: [{id, name, address, access, code, showsCode}], invites: [{id, access, link,
-  url}]}` (the invites nobody has used), and `link` is the latest of them, with
+  url, near}]}` (the invites nobody has used), and `link` is the latest of them, with
   its access in `share.access` (both null once every invite is used).
-  `collab.invite {access?: "edit" | "comment" | "view"}` makes another → `{invite, access, link, url}`: each is
-  for one person and works once.
+  `collab.invite {access?: "edit" | "comment" | "view"}` makes another → `{invite, access, link, url, near}`: each is
+  for one person and works once. `near` is null, or while other networks can join (`collab.outside`)
+  `{link, url}`: the same invite with this computer's own address, for someone on its network.
   `collab.admit {request}` lets in who waits as `request` (an `id` in
   `waiting`), `collab.decline {request}` turns them away and ends their invite; both return
   `{request, name, admitted}`. `collab.admit` fails, and says why, when they didn't get in: they
@@ -3078,15 +3079,26 @@ only: a host stops hosting it, a guest leaves it.
   declined before that, their invite ends as if they still waited, so make another
   (`collab.invite`). Either fails when the session doesn't answer within two seconds, and then nothing is done, now or
   later: whoever waits still does. So does `collab.invite`. An option given as `null`, a list or an object is refused in the commands that share (`collab.share`, `collab.host`,
-  `collab.publish`, `collab.invite`), and nothing is shared: leave an option out for its default. So are parameters that aren't an object. A name is whatever
+  `collab.publish`, `collab.invite`, `collab.outside`), and nothing is shared: leave an option out for its default. So are parameters that aren't an object. A name is whatever
   was typed, without the characters that can't be seen: have the person read out the code their app shows and compare it with `code`. Theirs is
   `sessionCode` in their `collab.peers` while they join: always read it from `sessions[]`, in the
   entry whose `session` is the id `collab.join` returned. The top-level `sessionCode` is the open
   file's session, which may be another one (a session the file was in already, or a later join).
   `showsCode` false: their app is from before private sessions and shows none. FigCraft 0.19.0 and
-  later can join. While
-  automation roots confine the app, `collab.invite`, `collab.admit` and `collab.decline`
-  are refused, whatever servers are allowed.
+  later can join. `collab.outside {on?}` (default true) asks the home router to let people on other
+  networks reach the session, which opens that port to the internet while it is on; `private.outside`
+  then is `{status: "off" | "asking" | "open" | "failed" | "kept", address?, reason?, port?, router?}`, and the invites not
+  used yet name the open address (`kept`: the router at `router`, its address on your network, didn't
+  remove outside port `port`, so remove the FigCraft entry for that port in its settings; it stays
+  `kept` until a private session of this app, this one or another, opens that same port on that
+  router). Turned off, or closed by the router, it turns away whoever came that way and still waits
+  (their invite stays valid); people already let in stay. `collab.outside` that fails leaves it
+  closed, with status `failed`, also when it was open before. Quitting the app waits for
+  the router to close the port, at most 8.5 seconds; a port it kept, or gave no word on by then, is told at the next start. The router
+  leads people to one of ports 47901 to 47916, on which the session listens only while this is on; `port`
+  can't name one of them for a session on the network. While
+  automation roots confine the app, `collab.invite`, `collab.admit`, `collab.decline` and
+  `collab.outside` are refused, whatever servers are allowed.
 - `collab.removePerson {client}` removes that person from the session: they are told the session
   is over for them (they keep their copy and don't reconnect), and their address can't join the
   file again while the session runs. Only the person hosting, or the owner of a
