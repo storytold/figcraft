@@ -60,13 +60,24 @@ fn page_names(s: &Session) -> Vec<String> {
     doc.pages.iter().map(|p| doc.node(*p).unwrap().name.clone()).collect()
 }
 
+/// The colours of the pages from the `from`th on are those of a new file in the same theme (#4265).
+fn assert_themed(s: &Session, from: usize) {
+    let doc = s.doc().unwrap();
+    for p in &doc.pages[from..] {
+        let NodeKind::Page { background, .. } = doc.node(*p).unwrap().kind else { panic!("{p} is not a page") };
+        assert_eq!(background, s.new_page_background(), "{p}");
+    }
+}
+
 #[test]
 fn opened_sketch_files_have_their_pages_and_no_path() {
     let (dir, path) = temp("design.sketch", &sketch("50.2", &[("A", "Screens"), ("B", "Symbols")]));
     let mut s = Session::new();
+    s.set_ui_dark(true);
     let r = s.execute("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert!(r.get("summary").is_some());
     assert_eq!(page_names(&s), ["Screens", "Symbols"]);
+    assert_themed(&s, 0);
     // Never saved over: the document has no path, so Save asks for one.
     assert!(s.docs[s.active].path.is_none());
     let _ = std::fs::remove_dir_all(&dir);
@@ -77,11 +88,13 @@ fn sketch_import_appends_pages() {
     let (dir, path) = temp("more.sketch", &sketch("83.2", &[("A", "Imported")]));
     let mut s = Session::new();
     s.execute("file.new", &json!({})).unwrap();
+    s.set_ui_dark(true);
     let before = page_names(&s).len();
     s.execute("file.import", &json!({"path": path.to_string_lossy()})).unwrap();
     let names = page_names(&s);
     assert_eq!(names.len(), before + 1);
     assert_eq!(names.last().unwrap(), "Imported");
+    assert_themed(&s, before);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -89,9 +102,11 @@ fn sketch_import_appends_pages() {
 fn sketch_data_opens_with_a_summary() {
     let data = base64::engine::general_purpose::STANDARD.encode(sketch("50.2", &[("A", "Page")]));
     let mut s = Session::new();
+    s.set_ui_dark(true);
     let r = s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
     assert!(r.get("summary").is_some());
     assert_eq!(page_names(&s), ["Page"]);
+    assert_themed(&s, 0);
 }
 
 #[test]

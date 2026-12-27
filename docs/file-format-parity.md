@@ -215,6 +215,7 @@ scales and empty-style clears; they have not been checked in other software.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-27 | patch | #4265: The pages of an opened or imported `.sketch` or `.xd` file take the canvas colour of the interface's theme, as a new file's pages do. They were light in the dark theme. |
 | 2026-12-24 | patch | M6, #3985: A change to a nested library component could roll back the entire relink. Copies of local components now follow the edit after the engine checks the change to the main. |
 | 2026-12-18 | minor | #3807: placed and pasted SVGs can use groups by default. Empty SVGs keep their viewport frame. |
 | 2026-12-17 | patch | #3780: SVG import drew a pattern's tile once per exact scale, so a small file with one pattern and thousands of layers at slightly different scales drew and stored thousands of tiles up to 2048x2048 pixels each. The tile's scale is now rounded up to a power of two, so nearby scales share one tile, and an import's tiles, those inside other tiles included, add up to at most 64M pixels (sixteen of the largest tile); fills past that are left out with an import note. Uses of a default-unit (`objectBoundingBox`) pattern with equal bounds share a tile, and Paste to Replace shows an SVG's import notes. Tests: `tile_tests` (svg). Numbers unchanged |
