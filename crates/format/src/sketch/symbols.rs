@@ -195,7 +195,14 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
     // colour) only when the master includes it both in instances and in exports.
     let shown = bool_field(&m, "includeBackgroundColorInInstance") == Some(true) && bool_field(&m, "includeBackgroundColorInExport") == Some(true);
     if !shown {
-        node.remove("fills");
+        // Its shadows are still cast from the outline a fill it doesn't show has.
+        let casts = node.get("effects").and_then(Value::as_array).is_some_and(|e| e.iter().any(|e| str_field(e, "type") == Some("DROP_SHADOW")));
+        match node.get_mut("fills").and_then(Value::as_array_mut).filter(|_| casts) {
+            Some(fills) => fills.iter_mut().for_each(|f| f["opacity"] = json!(0)),
+            None => {
+                node.remove("fills");
+            }
+        }
     } else if let Some(f) = master_fills(&m) {
         node.insert("fills".into(), f);
     }
