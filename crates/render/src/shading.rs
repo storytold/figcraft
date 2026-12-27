@@ -85,10 +85,10 @@ fn levels([r, g, b, a]: [f64; 4]) -> [f64; 4] {
     [r * a, g * a, b * a, a].map(|v| v.clamp(0.0, 1.0) * 255.0)
 }
 
-/// Gradient `g` of a `w` × `h` box at `opacity`, drawn by `xf` (local → device): its pixels in `area`,
-/// from whose corner the pattern starts. `None` for the kinds and shapes that aren't known: an angular
+/// Gradient `g` of a `w` × `h` box at `opacity`, drawn by `xf` (local → device): its pixels in `area`.
+/// The pattern starts from `corner`, the layer's own, wherever a render cuts it off. `None` for the kinds and shapes that aren't known: an angular
 /// or diamond gradient, and one that a layer or its handles skew or stretch.
-pub(crate) fn system(g: &Gradient, (w, h): (f64, f64), opacity: f32, xf: Affine, area: IntRect) -> Option<Pixmap> {
+pub(crate) fn system(g: &Gradient, (w, h): (f64, f64), opacity: f32, xf: Affine, area: IntRect, corner: (i32, i32)) -> Option<Pixmap> {
     let at = |p: (f64, f64)| xf * Point::new(p.0 * w, p.1 * h);
     let (from, to, side) = (at(g.from), at(g.to), at(g.width));
     let (along, across) = (to - from, side - from);
@@ -96,7 +96,7 @@ pub(crate) fn system(g: &Gradient, (w, h): (f64, f64), opacity: f32, xf: Affine,
     let square = along.dot(across).abs() <= 1e-4 * length * across.hypot();
     let even = (across.hypot() - length).abs() <= 1e-4 * length;
     let known = match g.kind {
-        GradientKind::Linear => square,
+        GradientKind::Linear => square && across.hypot() > 1e-6,
         GradientKind::Radial => square && even,
         _ => false,
     };
@@ -113,6 +113,8 @@ pub(crate) fn system(g: &Gradient, (w, h): (f64, f64), opacity: f32, xf: Affine,
     let table: Vec<[f64; 4]> = (0..n).map(|k| color((k as f64 + 0.5) / n as f64)).collect();
     let (first, last) = (color(0.0), color(1.0));
     let radial = g.kind == GradientKind::Radial;
+    let past = |at: i32, from: i32| at.saturating_sub(from).max(0) as usize;
+    let (left_of, above) = (past(area.x(), corner.0), past(area.y(), corner.1));
     // How far short of an entry's start its colour already shows: the framework's own rounding.
     let short = if radial { 2.5e-3 } else { 1e-4 };
     let mut out = Pixmap::new(area.width(), area.height())?;
@@ -135,7 +137,7 @@ pub(crate) fn system(g: &Gradient, (w, h): (f64, f64), opacity: f32, xf: Affine,
             } else {
                 table.get(((t * n as f64 - short).max(0.0) as usize).min(n - 1)).unwrap_or(&last)
             };
-            let up = PATTERN.get(y % 16 * 16 + walk.column(x)).map_or(0.5, |v| (f64::from(*v) + 0.5) / 256.0);
+            let up = PATTERN.get((y + above) % 16 * 16 + walk.column(x + left_of)).map_or(0.5, |v| (f64::from(*v) + 0.5) / 256.0);
             let c = c.map(|v| (v + up) as u8);
             *px = [c[0].min(c[3]), c[1].min(c[3]), c[2].min(c[3]), c[3]];
         }
@@ -205,8 +207,12 @@ mod tests {
         };
         for corner in [0, 5] {
             let area = IntRect::from_xywh(corner, 3, 16, 16).unwrap();
-            let px = system(&g, (64.0, 64.0), 1.0, Affine::IDENTITY, area).unwrap();
+            let px = system(&g, (64.0, 64.0), 1.0, Affine::IDENTITY, area, (corner, 3)).unwrap();
             let row: Vec<u8> = px.pixels()[..8].iter().map(|p| p.red()).collect();
+            // A part of it has the same pixels.
+            let part = IntRect::from_xywh(corner + 5, 9, 4, 4).unwrap();
+            let cut = system(&g, (64.0, 64.0), 1.0, Affine::IDENTITY, part, (corner, 3)).unwrap();
+            assert!((0..4).all(|y| (0..4).all(|x| cut.pixel(x, y) == px.pixel(x + 5, y + 6))));
             // 127.5: the higher level where the pattern is past its middle.
             assert_eq!(row, [128, 128, 127, 128, 127, 128, 128, 128], "from {corner}");
         }
