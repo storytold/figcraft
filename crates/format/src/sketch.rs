@@ -21,6 +21,7 @@ mod path_tests;
 mod proto;
 #[cfg(test)]
 mod proto_tests;
+mod scale;
 mod shared;
 #[cfg(test)]
 mod shared_tests;
