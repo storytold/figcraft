@@ -226,20 +226,35 @@ pub(crate) fn system_blur(p: &mut Pixmap, sigma: f64, origin: (f64, f64), pad: u
     let Some(mut low) = Pixmap::new((w + ox).div_ceil(k) + 1, (h + oy).div_ceil(k) + 1) else { return };
     let (lw, step) = (low.width() as usize, k as usize);
     let src = p.data().as_chunks::<4>().0;
-    // Past the edges, the edge's own pixels.
-    let near = |v: usize, lead: u32, n: u32| v.saturating_sub(lead as usize).min(n as usize - 1);
-    for (y, row) in low.data_mut().as_chunks_mut::<4>().0.chunks_mut(lw).enumerate() {
-        for (x, out) in row.iter_mut().enumerate() {
-            let mut sum = [0u32; 4];
-            for j in 0..step {
-                let line = near(y * step + j, oy, h) * w as usize;
-                for i in 0..step {
-                    if let Some(px) = src.get(line + near(x * step + i, ox, w)) {
-                        sum.iter_mut().zip(px).for_each(|(s, v)| *s += u32::from(*v));
-                    }
-                }
+    // Of the block of `step` pixels that larger pixel `v` is: those of the `n` in it, and how many of
+    // it lie before the first and past the last, which stand for them.
+    let block = |v: usize, lead: u32, n: u32| {
+        let (from, n) = ((v * step) as i64 - i64::from(lead), i64::from(n));
+        let to = from + step as i64;
+        let (a, b) = (from.clamp(0, n), to.clamp(0, n));
+        (a as usize..b as usize, (to.min(0) - from.min(0)) as u64, (to.max(n) - from.max(n)) as u64)
+    };
+    let columns: Vec<_> = (0..lw).map(|x| block(x, ox, w)).collect();
+    let mut sums = vec![[0u64; 4]; lw];
+    let add = |sums: &mut [[u64; 4]], line: usize, times: u64| {
+        let line = src.get(line * w as usize..(line + 1) * w as usize).unwrap_or_default();
+        for (sum, (within, before, after)) in sums.iter_mut().zip(&columns) {
+            let ends = [(line.first(), *before), (line.last(), *after)];
+            let inside = line.get(within.clone()).unwrap_or_default().iter().map(|px| (Some(px), 1));
+            for (px, n) in inside.chain(ends).filter_map(|(px, n)| Some((px?, n * times))) {
+                sum.iter_mut().zip(px).for_each(|(s, v)| *s += u64::from(*v) * n);
             }
-            *out = sum.map(|s| ((s + k * k / 2) / (k * k)) as u8);
+        }
+    };
+    let all = u64::from(k) * u64::from(k);
+    for (y, row) in low.data_mut().as_chunks_mut::<4>().0.chunks_mut(lw).enumerate() {
+        sums.fill([0; 4]);
+        let (within, before, after) = block(y, oy, h);
+        for (line, times) in within.map(|l| (l, 1)).chain([(0, before), (h as usize - 1, after)]).filter(|l| l.1 > 0) {
+            add(&mut sums, line, times);
+        }
+        for (out, sum) in row.iter_mut().zip(&sums) {
+            *out = sum.map(|s| ((s + all / 2) / all) as u8);
         }
     }
     gaussian(&mut low, sigma / f64::from(k));
