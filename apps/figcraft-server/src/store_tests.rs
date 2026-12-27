@@ -600,3 +600,67 @@ fn every_leftover_temporary_file_is_removed_at_startup() {
         assert!(!path.exists(), "leftover not cleaned at startup: {}", path.display());
     }
 }
+
+#[test]
+fn usage_keeps_idle_writes_and_partial_writes_after_a_failed_flush() {
+    use std::io::Write;
+    let dir = TempDir::new("usage-after-write");
+    let settings = cfg(dir.path());
+    let mut store = Store::open(dir.path(), settings.clone()).unwrap();
+    let (id, _, _) = publish(&mut store, "Board");
+    let folder = dir.path().join(FILES).join(&id);
+    let disk_bytes = || fs::metadata(folder.join(SNAPSHOT)).unwrap().len() + fs::metadata(folder.join(LOG)).unwrap().len();
+    let mut server = store.open(&id).unwrap();
+    join(&mut server, Access::View);
+    store.changed(&id, &mut server);
+    let pending = store.list(&|_| None)[0].bytes;
+    assert!(pending > disk_bytes());
+    store.idle(&id, &mut server);
+    assert_eq!(store.list(&|_| None)[0].bytes, disk_bytes(), "a viewer left without compaction");
+    assert_eq!(pending, disk_bytes());
+    let mut server = store.open(&id).unwrap();
+    join(&mut server, Access::View);
+    store.changed(&id, &mut server);
+    // A prefix reached the disk before the device stopped accepting writes.
+    fs::OpenOptions::new().append(true).open(folder.join(LOG)).unwrap().write_all(&[1]).unwrap();
+    store.break_log(&id);
+    assert_eq!(store.flush(), [id]);
+    assert_eq!(store.list(&|_| None)[0].bytes, disk_bytes(), "count the prefix without the remaining pending bytes");
+    drop(store);
+    assert_eq!(Store::open(dir.path(), settings).unwrap().list(&|_| None)[0].bytes, disk_bytes());
+}
+
+#[test]
+fn compaction_rearms_capacity_before_another_flush() {
+    let dir = TempDir::new("capacity-compact");
+    let mut settings = StoreConfig { compact_after: 1000, ..cfg(dir.path()) };
+    let mut store = Store::open(dir.path(), settings.clone()).unwrap();
+    let (id, _, _) = publish(&mut store, "Compact");
+    let mut server = store.open(&id).unwrap();
+    let mut user = join(&mut server, Access::Edit);
+    store.changed(&id, &mut server);
+    for i in 0..20 {
+        rename(&mut server, &mut user, &format!("Page {i}"));
+        store.changed(&id, &mut server);
+    }
+    store.flush();
+    let limit = store.list(&|_| None)[0].bytes;
+    drop(store);
+    settings.hosting.max_total_bytes = limit;
+    settings.hosting.open = true;
+    let mut store = Store::open(dir.path(), settings).unwrap();
+    let mut server = store.open(&id).unwrap();
+    store.idle(&id, &mut server);
+    assert!(store.list(&|_| None)[0].bytes < limit - limit / 10);
+    let mut server = store.open(&id).unwrap();
+    let mut user = join(&mut server, Access::Edit);
+    store.changed(&id, &mut server);
+    let (_, lines) = crate::test_log::capture(|| {
+        for i in 0..25 {
+            rename(&mut server, &mut user, &format!("Next {i}"));
+            store.changed(&id, &mut server);
+        }
+        store.flush();
+    });
+    assert!(lines.iter().any(|l| l.contains("max_total_mb") && l.contains(&format!("limit={limit} "))), "{lines:?}");
+}

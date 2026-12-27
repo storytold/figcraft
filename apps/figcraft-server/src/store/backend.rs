@@ -96,12 +96,14 @@ impl Backend for Store {
 
     fn idle(&mut self, file: &str, server: &mut Server) -> bool {
         let mut synced = false;
+        let mut pending = false;
         let compact = self.files.get_mut(file).is_some_and(|entry| {
             let snapshot_seq = entry.meta.seq;
             entry.log.as_mut().is_some_and(|log| {
                 // Issued client ids and refusals are durable in the log; edits (on main or
                 // shared branches) need a new snapshot. Still try a snapshot if syncing failed.
-                synced = flush_log(file, log).is_ok();
+                pending = !log.pending.is_empty();
+                synced = flush_log(file, log, &mut entry.bytes);
                 !synced || (log.dirty && (server.seq() > snapshot_seq || log.branch_dirty))
             })
         });
@@ -111,6 +113,9 @@ impl Backend for Store {
         // It closes anyway, with its state in the snapshot and durable log.
         self.cut_short.retain(|f| f != file);
         let log = self.files.get_mut(file).and_then(|e| e.log.take());
+        if pending && !compact {
+            self.check_capacity();
+        }
         // Kept loaded a while, when its log was sound: a join soon after reads and rewrites
         // nothing (#1074). The hub drops its room as this returns: the session moves here.
         if let Some(log) = log.filter(|l| synced && l.pending.is_empty()) {
