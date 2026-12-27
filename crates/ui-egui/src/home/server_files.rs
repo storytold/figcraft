@@ -24,6 +24,7 @@ const W: f32 = 420.0;
 pub struct ServerFiles {
     pub server: String,
     key: String,
+    active_only: bool,
     /// What the server listed (`collab.serverFiles`' files), once asked.
     files: Option<Vec<Value>>,
     /// The keyboard goes to the address field on the next frame.
@@ -34,7 +35,7 @@ pub struct ServerFiles {
 pub fn open(app: &mut FigApp) {
     let server = app.session.prefs.publish_server.trim().to_string();
     let key = app.ui.live.share_key.as_ref().filter(|(at, _)| *at == server).map(|(_, k)| k.clone()).unwrap_or_default();
-    app.ui.online.server_files = Some(ServerFiles { server, key, files: None, focus: true });
+    app.ui.online.server_files = Some(ServerFiles { server, key, focus: true, ..Default::default() });
 }
 
 /// File `file` was removed from the server: its row goes.
@@ -135,6 +136,9 @@ fn body(ui: &mut Ui, t: &Tokens, w: &mut ServerFiles, asking: bool) -> Acts {
     }
     let ready = !w.server.trim().is_empty() && !w.key.trim().is_empty() && !asking;
     acts.list = (acts.list || widgets::button(ui, tr("Show files"), true, ready).clicked()) && ready;
+    if let Some(files) = w.files.as_deref().filter(|files| !files.is_empty()) {
+        activity(ui, t, files, &mut w.active_only);
+    }
     if asking {
         widgets::label(ui, tr("Asking the server…"), t.text_secondary);
     }
@@ -143,6 +147,9 @@ fn body(ui: &mut Ui, t: &Tokens, w: &mut ServerFiles, asking: bool) -> Acts {
         Some(files) => {
             egui::ScrollArea::vertical().id_salt("server_files").max_height(280.0).show(ui, |ui| {
                 for f in files {
+                    if w.active_only && connections(f) == 0 {
+                        continue;
+                    }
                     acts.remove = row(ui, t, f).or(acts.remove.take());
                 }
             });
@@ -150,6 +157,30 @@ fn body(ui: &mut Ui, t: &Tokens, w: &mut ServerFiles, asking: bool) -> Acts {
         None => {}
     }
     acts
+}
+
+fn connections(file: &Value) -> u64 {
+    file["people"].as_u64().unwrap_or_default()
+}
+
+/// A file is active while at least one client is in it. The same person can be in several
+/// files, so count connections, not distinct people.
+fn counts(files: &[Value]) -> (usize, u64) {
+    files.iter().map(connections).filter(|n| *n != 0).fold((0, 0), |(active, total), n| (active + 1, total.saturating_add(n)))
+}
+
+fn activity(ui: &mut Ui, t: &Tokens, files: &[Value], active_only: &mut bool) {
+    use crate::i18n::trf;
+    let (active, total) = counts(files);
+    let status =
+        trf("Last check · Active files {active}/{files} · Connections {total}", &[("active", &active), ("files", &files.len()), ("total", &total)]);
+    a11y::announce(&ui.label(egui::RichText::new(&status).color(t.text_secondary)), &status);
+    if widgets::checkbox(ui, *active_only, tr("Active sessions only")) {
+        *active_only = !*active_only;
+    }
+    if *active_only && active == 0 {
+        widgets::label(ui, tr("No active sessions"), t.text_secondary);
+    }
 }
 
 /// One file: its name, who is in it and when it changed, and Remove from server… (clicked: its
@@ -173,11 +204,16 @@ fn row(ui: &mut Ui, t: &Tokens, f: &Value) -> Option<(String, String)> {
 /// The window's state for `ui.inspect`: never the key.
 pub fn inspect(app: &FigApp) -> Value {
     app.ui.online.server_files.as_ref().map_or(Value::Null, |w| {
-        json!({
+        let mut state = json!({
             "server": figcraft_engine::online::server_host(&w.server),
             "hasKey": !w.key.trim().is_empty(),
             "files": w.files.as_ref().map(|f| f.iter().map(|f| json!({"file": f["file"], "name": f["name"]})).collect::<Vec<_>>()),
             "asking": app.session.waiting_for(LIST),
-        })
+        });
+        if let Some(files) = &w.files {
+            let (active, total) = counts(files);
+            state["activity"] = json!({"activeFiles":active,"connections":total,"activeOnly":w.active_only});
+        }
+        state
     })
 }

@@ -35,6 +35,7 @@ pub(crate) struct Script {
     shares: Vec<(String, String, Vec<String>, bool)>,
     /// Ids of the files on the servers.
     pub(crate) files: Vec<String>,
+    people: std::collections::BTreeMap<String, u32>,
     offline: bool,
     answers: Vec<LiveEvent>,
     events: Vec<LiveEvent>,
@@ -124,7 +125,7 @@ impl LiveLink for Link {
                         updated: 1_791_800_000,
                         seq: 1,
                         bytes: 9,
-                        people: 0,
+                        people: s.people.get(id).copied().unwrap_or_default(),
                     })
                     .collect(),
             ),
@@ -459,6 +460,55 @@ fn team_harness(team: Option<(String, Vec<TeamFile>)>) -> (Harness, Shared) {
     script.lock().unwrap().team = team;
     h.app.session.prefs.publish_server = SERVER.into();
     (h, script)
+}
+
+#[test]
+fn active_sessions_show_connections_filter_locally_and_refresh() {
+    use egui::{
+        Modifiers,
+        accesskit::{Role, Toggled},
+    };
+    let (mut h, script) = harness(vec![]);
+    h.app.session.prefs.publish_server = SERVER.into();
+    h.app.ui.live.share_key = Some((SERVER.into(), "ServerKey".into()));
+    {
+        let mut s = script.lock().unwrap();
+        s.files = vec!["busy".into(), "idle".into(), "solo".into()];
+        s.people.insert("busy".into(), 3);
+        s.people.insert("solo".into(), 1);
+    }
+    h.ctx.enable_accesskit();
+    open(&mut h);
+    crate::home::server_files::open(&mut h.app);
+    let shapes = h.frames(2);
+    let shapes = click(&mut h, &shapes, "Show files");
+    assert!(has_text(&shapes, "File idle"));
+    let asked = script.lock().unwrap().asked.len();
+    let summary = h.app.inspect()["online"]["serverFiles"]["activity"].clone();
+    assert_eq!(summary["activeFiles"], 2);
+    assert_eq!(summary["connections"], 4);
+    let key = |key, pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let label = "Active sessions only";
+    for _ in 0..30 {
+        if crate::a11y::focused_name(&h.ctx) == label {
+            break;
+        }
+        h.frame(vec![key(Key::Tab, true), key(Key::Tab, false)]);
+        h.frames(1);
+    }
+    assert_eq!(crate::a11y::focused_name(&h.ctx), label);
+    h.frame(vec![key(Key::Space, true), key(Key::Space, false)]);
+    let shapes = h.frames(2);
+    assert!(has_text(&shapes, "File busy") && has_text(&shapes, "File solo") && !has_text(&shapes, "File idle"));
+    let tree = h.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    assert!(tree.iter().any(|(_, n)| n.role() == Role::CheckBox && n.label() == Some(label) && n.toggled() == Some(Toggled::True)));
+    assert!(tree.iter().any(|(_, n)| n.role() == Role::Status && n.label().is_some_and(|l| l.contains("Connections 4"))));
+    assert_eq!(script.lock().unwrap().asked.len(), asked);
+    script.lock().unwrap().people.clear();
+    let shapes = click(&mut h, &shapes, "Show files");
+    assert!(has_text(&shapes, "No active sessions") && !has_text(&shapes, "File busy"));
+    assert_eq!(h.app.inspect()["online"]["serverFiles"]["activity"]["activeFiles"], 0);
+    assert!(!h.app.inspect().to_string().contains("ServerKey"));
 }
 
 #[test]

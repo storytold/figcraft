@@ -173,6 +173,12 @@ every file the server keeps. **Remove from server…** shows the file’s creati
 and size from that listing. Cancel has keyboard focus. Choosing **Remove** deletes the file and its
 links for everyone (whoever is in it is disconnected). The key stays in that window; it isn't saved.
 
+**Show files** takes a snapshot of activity. **Active sessions only** shows files with at least
+one connected client. The total counts connections across files, so one person in two files
+counts twice. Filtering is local. Choose **Show files** again to refresh. Scripts can filter
+`collab.serverFiles` by a positive `people` count. The window reports `activity.activeFiles`,
+`activity.connections` and `activity.activeOnly` under `online.serverFiles` in `ui.inspect`.
+
 Scripts and agents use `collab.files {refresh?}`, `collab.openFile {file}`,
 `collab.forgetFile {file}` and `collab.manageFile {file, action}` ([MCP](mcp.md#live-sessions)).
 
