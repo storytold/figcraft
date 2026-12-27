@@ -1305,6 +1305,25 @@ fn field(ui: &mut Ui, id: Id, p: &Param, current: &Value, field_w: f32) -> Optio
             let on = current.as_bool().unwrap_or(false);
             widgets::checkbox(ui, on, name).then_some(Value::Bool(!on))
         }
+        ParamKind::Tabs => {
+            let mut picked = None;
+            ui.push_id(id, |ui| {
+                ui.set_width(field_w);
+                ui.horizontal_wrapped(|ui| {
+                    for option in &p.options {
+                        let on = current.as_str() == Some(option.as_str());
+                        let label = RichText::new(option).font(regular(11.0));
+                        let label = if on { label.underline() } else { label };
+                        let resp = ui.add(egui::Button::selectable(on, label).wrap());
+                        crate::a11y::toggle(&resp, option, on);
+                        if !on && resp.clicked() {
+                            picked = Some(Value::String(option.clone()));
+                        }
+                    }
+                });
+            });
+            picked
+        }
         ParamKind::Select => {
             let value = current.as_str().unwrap_or_default();
             let resp = widgets::dropdown(ui, value, field_w, None);

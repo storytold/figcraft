@@ -556,6 +556,69 @@ fn editor_changes_call_the_panel_once_after_the_pointer_is_released() {
 }
 
 #[test]
+fn plugin_tabs_wrap_and_only_changing_the_choice_calls_the_plugin() {
+    use egui::accesskit::{Role, Toggled};
+    let names = ["Local", "Team", "Recent", "Saved", "Shared", "Archived"];
+    for placement in ["floating", "sidebar"] {
+        let mut s = Session::new();
+        let panel = json!({"placement":placement, "controls":[
+            {"type":"tabs","name":"view","options":names,"value":"Team"}
+        ]});
+        open_plugin(&mut s, "org.test.views", 2, &module_showing(&panel));
+        let mut u = Ui::new(s);
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        u.frame(vec![]);
+        let tabs = |u: &mut Ui| {
+            u.frame_output(vec![])
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .map(|(_, n)| n)
+                .filter(|n| n.role() == Role::Button && n.label().is_some_and(|s| names.contains(&s)))
+                .collect::<Vec<_>>()
+        };
+        let buttons = tabs(&mut u);
+        assert_eq!(buttons.len(), names.len());
+        let button = |label| buttons.iter().find(|n| n.label() == Some(label)).unwrap();
+        assert_eq!(button("Team").toggled(), Some(Toggled::True));
+        assert!(button("Archived").bounds().unwrap().y0 >= button("Local").bounds().unwrap().y1, "{placement}");
+        let before = layers(&u);
+        let at = centre(&mut u, "Team", Role::Button);
+        u.button(at, true);
+        u.button(at, false);
+        assert_eq!(layers(&u), before);
+        if placement == "sidebar" {
+            let press = |u: &mut Ui, key, modifiers| {
+                let key_event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+                u.frame(vec![key_event(true), key_event(false)]);
+                u.frame(vec![]);
+            };
+            press(&mut u, egui::Key::F6, egui::Modifiers::SHIFT);
+            for _ in 0..100 {
+                if crate::a11y::focused_name(&u.ctx) == "Saved" {
+                    break;
+                }
+                press(&mut u, egui::Key::Tab, egui::Modifiers::NONE);
+            }
+            assert_eq!(crate::a11y::focused_name(&u.ctx), "Saved");
+            press(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+        } else {
+            let at = centre(&mut u, "Saved", Role::Button);
+            u.button(at, true);
+            u.button(at, false);
+        }
+        assert_eq!(last_event(&u), json!({"control":"view","value":"Saved"}));
+        assert_eq!(layers(&u), before + 1);
+        let buttons = tabs(&mut u);
+        let selected: Vec<_> = buttons.iter().filter(|n| n.toggled() == Some(Toggled::True)).filter_map(|n| n.label()).collect();
+        assert_eq!(selected, ["Saved"]);
+    }
+}
+
+#[test]
 fn the_panel_names_its_controls_and_its_button_calls_the_plugin_back() {
     let mut u = Ui::new(session());
     u.ctx.enable_accesskit();

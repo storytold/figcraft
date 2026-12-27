@@ -483,7 +483,13 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `permissions.network` | API 9: `{allowedDomains, methods?}`, the exact hosts (1–16) the plugin may read from over HTTPS and the methods it uses (`GET`, `HEAD`; `GET` by default; from API 12 with `write` access also `POST`, `PUT`, `PATCH`, `DELETE`, see [Sending data to the web](#using-plugins)). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Reading the web](#using-plugins)). |
 | `permissions.teamLibraries` | API 11: up to 16 team libraries the plugin may enable with `library.add` (with `write` access) and check for updates with `library.check`, each a share link of the library's file on a `figcraft-server` or the server's address alone (`host:port`, `ws://…`, `wss://…`: any library there). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Team libraries](#using-plugins)). |
 | `commands` | The menu commands, each `{id, label, params?}`. Without any, the plugin has one, `run`, unless it declares a widget or a code generator. |
-| `params[]` | `{name, label?, type, default?, options?, min?, max?}`; `type` is `text`, `number` (clamped to `min`/`max`), `boolean`, `select` (one of `options`, a menu), `list` (one of `options`, shown as a list), `slider` (a number between `min` and `max`, both required, shown as a slider with its value beside it) or `color` (hex, `#RRGGBB` or `#RRGGBBAA`). A default that doesn't fit is dropped. |
+| `params[]` | `{name, label?, type, default?, options?, min?, max?}`; `type` is `text`, `number` (clamped to `min`/`max`), `boolean`, `select` (one of `options`, a menu), `list` (one of `options`, shown as a list), `tabs` (one of `options`, with the current choice underlined), `slider` (a number between `min` and `max`, both required, shown as a slider with its value beside it) or `color` (hex, `#RRGGBB` or `#RRGGBBAA`). A default that doesn't fit is dropped. |
+
+For a choice that stays visible, use a field such as
+`{"type":"tabs","name":"view","options":["Recent","Saved"],"value":"Saved"}` in a panel.
+Each option must be nonempty and distinct. Tabs wrap in narrow panels. Changing the tab sends the same event
+as a `select` field. Pressing the selected tab again does nothing. The plugin decides which
+controls to show in response. Older hosts that do not recognise `tabs` need a `select` field.
 
 ## Reading a layer without its children
 
@@ -733,7 +739,7 @@ plugin is removed.
 ```
 
 `title` defaults to the plugin's name. `placement` is `floating` (the default, a window over the
-canvas) or `sidebar` (docked in the left sidebar's Plugins tab). Controls are the manifest's parameter types (`text`,
+canvas) or `sidebar` (docked in the left sidebar's Plugins tab). Controls are the manifest's parameter types (`tabs`, `text`,
 `number`, `boolean`, `select`, `list`, `slider`, `color`) plus `button`, `note` (text in `label`, up to
 1,000 characters, no `name` needed) and `image` (`data`: a PNG, JPEG, WebP, GIF, BMP or TIFF file as
 base64, at most 256 KB and 4,096 pixels on a side; `label` is what screen readers say, and what
