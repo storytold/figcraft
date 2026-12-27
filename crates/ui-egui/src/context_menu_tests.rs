@@ -568,3 +568,34 @@ fn the_inspect_header_copies_the_selected_layers_link() {
     assert_eq!(rect.link().parse::<figcraft_doc::NodeId>(), Ok(rect));
     assert_eq!(u.app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Link copied"));
 }
+
+#[test]
+fn context_paste_keeps_the_copied_offset_on_a_frame_background_and_its_child() {
+    for over_child in [false, true] {
+        let mut s = Session::new();
+        let mut frame = |x| id(&s.execute("frame.create", &json!({"x":x,"y":0,"width":200,"height":200})).unwrap());
+        let (from, to) = (frame(-240), frame(0));
+        let source = id(&s.execute("shape.rectangle", &json!({"parent":from,"x":25,"y":35,"width":20,"height":20})).unwrap());
+        s.execute("shape.rectangle", &json!({"parent":to,"x":80,"y":80,"width":40,"height":40})).unwrap();
+        s.set_selection(vec![source]);
+        s.execute("edit.copy", &json!({})).unwrap();
+        let mut u = Ui::new(s);
+        u.app.control_synthetic = true;
+        u.frame(vec![]);
+        let at = u.app.to_screen(if over_child { 100.0 } else { 150.0 }, 100.0);
+        crate::canvas::open_context_menu(&mut u.app, at, false);
+        u.frame(vec![]);
+        let shapes = flat(&u.frame_output(vec![]).shapes);
+        assert!(has_text(&shapes, "Paste here") && has_text(&shapes, "Paste"));
+        let paste = text_center(&shapes, "Paste");
+        u.button(paste, true);
+        u.button(paste, false);
+        let s = &u.app.session;
+        let doc = s.doc().unwrap();
+        let pasted = s.selection()[0];
+        assert_ne!(pasted, source);
+        assert_eq!(doc.node(pasted).unwrap().parent, Some(to));
+        let offset = |id, parent| doc.world_bounds(id).unwrap().origin() - doc.world_bounds(parent).unwrap().origin();
+        assert_eq!(offset(pasted, to), offset(source, from));
+    }
+}

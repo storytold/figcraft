@@ -116,3 +116,30 @@ fn several_layers_that_are_not_all_frames_paste_once_as_before() {
     assert_eq!(pasted.len(), 1);
     assert_eq!(s.doc().unwrap().node(pasted[0]).unwrap().parent, Some(s.page().unwrap()));
 }
+
+#[test]
+fn pasting_between_sections_keeps_the_offset_with_the_section_or_its_child_selected() {
+    let mut s = Session::new();
+    let mut section = |x| id_of(&ex(&mut s, "node.create", json!({"type":"section","x":x,"y":0,"width":200,"height":200}))["id"]).unwrap();
+    let (from, to) = (section(0), section(280));
+    let source = rect(&mut s, from, 20.0, 30.0);
+    let sibling = rect(&mut s, to, 90.0, 20.0);
+    let (_, x, y, width) = placed(&s, source);
+    ex(&mut s, "edit.copy", json!({"ids":[source]}));
+    for target in [to, sibling] {
+        s.set_selection(vec![target]);
+        let pasted = ids(&ex(&mut s, "edit.paste", json!({})));
+        assert_eq!(placed(&s, pasted[0]), (to, x, y, width));
+        assert!(s.undo().unwrap());
+    }
+}
+
+#[test]
+fn copying_a_selected_section_does_not_nest_its_copy_inside_it() {
+    let mut s = Session::new();
+    let section = id_of(&ex(&mut s, "node.create", json!({"type":"section","width":200,"height":200}))["id"]).unwrap();
+    s.set_selection(vec![section]);
+    ex(&mut s, "edit.copy", json!({}));
+    let pasted = ids(&ex(&mut s, "edit.paste", json!({})));
+    assert_eq!(s.doc().unwrap().node(pasted[0]).unwrap().parent, Some(s.page().unwrap()));
+}
