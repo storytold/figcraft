@@ -65,14 +65,14 @@ fn steps(px: f64) -> f64 {
 
 /// The heights (device pixels above the baseline) of a face's small letters and capitals, as
 /// designed and as drawn.
-struct Heights {
-    kept: f64,
-    small: f64,
-    capital: f64,
-    drawn_small: f64,
-    drawn_capital: f64,
+pub(crate) struct Heights {
+    pub(crate) kept: f64,
+    pub(crate) small: f64,
+    pub(crate) capital: f64,
+    pub(crate) drawn_small: f64,
+    pub(crate) drawn_capital: f64,
     /// The top of the font's tallest glyph.
-    top: f64,
+    pub(crate) top: f64,
 }
 
 impl Heights {
@@ -94,12 +94,14 @@ impl Heights {
     /// Where height `y` is drawn. What moves the tops of the small letters and of the capitals
     /// grows evenly from just above the baseline, and between the two; from the capitals to the top of the
     /// font's tallest glyph it fades.
-    fn fitted(&self, y: f64) -> f64 {
+    pub(crate) fn fitted(&self, y: f64) -> f64 {
         let (small, capital) = (self.drawn_small - self.small, self.drawn_capital - self.capital);
+        // Where the two are too close for it, the capitals' move starts at their own height.
+        let level = self.capital - self.kept;
         let stops = [
             (self.kept, 0.0),
             (self.small, small),
-            ((self.capital - self.kept).max(self.small), capital),
+            (if level > self.small { level } else { self.capital }, capital),
             (self.capital, capital),
             (self.top.max(self.capital), 0.0),
         ];
