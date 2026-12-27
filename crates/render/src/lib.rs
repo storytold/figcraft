@@ -376,8 +376,9 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
 }
 
 /// Render several nodes (in z-order) into an existing pixmap through `view`.
+/// Letters are as designed, as the vectors these pixels go with have them.
 pub fn render_nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap) {
-    nodes_into(doc, ids, view, pix, Live::default(), None, (false, false));
+    nodes_into(doc, ids, view, pix, Live::default(), None, (false, true));
 }
 
 /// [`render_nodes_into`] `live.time` seconds into animated GIFs, with code shaders reading `live`.

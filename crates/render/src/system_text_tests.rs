@@ -161,7 +161,10 @@ fn text_drawn_for_a_vector_export_has_its_letters_as_designed() {
     let n = d.node(id).unwrap();
     let mut want = Pixmap::new(100, 100).unwrap();
     let (path, rule) = node_outline(&d, n).unwrap();
-    let Some(path) = draw::ts_path(&path) else { return }; // No font.
+    if figcraft_text::db().write().unwrap().default_face().is_none() {
+        return;
+    }
+    let path = draw::ts_path(&path).expect("letters");
     let xf = tiny_skia::Transform::from_translate(20.0, 20.3);
     want.fill_path(&path, &tiny_skia::Paint { anti_alias: true, ..Default::default() }, rule, xf, None);
     let off = |how| {

@@ -103,7 +103,8 @@ impl Heights {
             (self.small, small),
             (if level > self.small { level } else { self.capital }, capital),
             (self.capital, capital),
-            (self.top.max(self.capital), 0.0),
+            // Past where the capitals are drawn, so that what is higher stays higher.
+            (self.top.max(self.capital.max(self.drawn_capital) + self.kept), 0.0),
         ];
         let Some(next) = stops.iter().position(|&(at, _)| y < at) else { return y };
         if next == 0 {

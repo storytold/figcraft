@@ -168,3 +168,15 @@ fn heights_close_to_each_other_are_both_kept() {
     let at: Vec<f64> = (0..130).map(|i| h.fitted(f64::from(i) / 10.0)).collect();
     assert!(at.windows(2).all(|w| w[1] - w[0] > 0.0 && w[1] - w[0] < 0.4), "{at:?}");
 }
+
+/// What is higher in a letter stays higher, also in a font whose tallest glyph hardly passes its capitals
+/// or the height those are drawn at.
+#[test]
+fn heights_keep_their_order() {
+    for top in [6.7, 6.8, 7.0, 7.05, 9.0] {
+        let h = crate::pixels::Heights { kept: 0.1, small: 5.0, capital: 6.7, drawn_small: 5.0, drawn_capital: 7.0, top };
+        let drawn: Vec<f64> = (0..1200).map(|i| h.fitted(f64::from(i) / 100.0)).collect();
+        assert!(drawn.windows(2).all(|w| w[1] >= w[0]), "a top of {top}");
+        assert!((h.fitted(6.7) - 7.0).abs() < 1e-9, "a top of {top}: {}", h.fitted(6.7));
+    }
+}
