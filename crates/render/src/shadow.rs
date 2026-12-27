@@ -56,9 +56,10 @@ fn alpha_fills(doc: &Document, n: &Node, counts: impl Fn(&Paint) -> bool) -> boo
 }
 
 /// Whether `n`'s inner shadows are cast from around its pixels, not its outline: groups (no
-/// outline of their own) and layers whose fills paint their own alpha (see [`alpha_fills`]).
+/// outline of their own) and layers whose fills paint their own alpha (see [`alpha_fills`]). On a page
+/// the system's graphics draw, a fill that is see-through altogether doesn't count.
 pub fn inner_from_pixels(doc: &Document, n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group) || alpha_fills(doc, n, |f| f.visible && f.opacity > 0.0)
+    matches!(n.kind, NodeKind::Group) || alpha_fills(doc, n, |f| f.visible && (f.opacity > 0.0 || !doc.system_drawing(n.id)))
 }
 
 fn outlines(doc: &Document, n: &Node, fill_counts: fn(&Paint) -> bool) -> Option<Vec<Outline>> {

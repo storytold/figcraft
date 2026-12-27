@@ -273,10 +273,14 @@ fn a_fill_at_nothing_casts_no_inner_shadow_from_its_pixels() {
     let p = d.first_page().unwrap();
     let source = d.create(p, NodeKind::Rectangle, "Source", 100.0, 0.0, 4.0, 4.0).unwrap();
     let id = d.create(p, NodeKind::Rectangle, "Box", 0.0, 0.0, 40.0, 40.0).unwrap();
-    for (opacity, want) in [(1.0, true), (0.0, false)] {
+    // Elsewhere it does, as it did.
+    for (system, opacity, want) in [(true, 1.0, true), (true, 0.0, false), (false, 0.0, true)] {
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(p).unwrap().kind {
+            *system_drawing = system;
+        }
         let pattern =
             figcraft_color::PatternPaint { source: source.0, tile: Default::default(), scale: 1.0, spacing: (0.0, 0.0), align: Default::default() };
         d.get_mut(id).unwrap().fills = vec![Paint { kind: figcraft_color::PaintKind::Pattern(pattern), opacity, ..Paint::solid(Color::BLACK) }];
-        assert_eq!(crate::shadow::inner_from_pixels(&d, d.node(id).unwrap()), want, "{opacity}");
+        assert_eq!(crate::shadow::inner_from_pixels(&d, d.node(id).unwrap()), want, "{system}, {opacity}");
     }
 }
