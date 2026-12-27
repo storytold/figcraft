@@ -689,6 +689,9 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
         }
         return true;
     }
+    if m.is_none() && crate::dev_mode::focus_arrow(app, key) {
+        return true;
+    }
     // Arrow nudges, Alt held too (measuring stays on while the selection moves); with nothing
     // selected the arrows pan the view.
     let (dx, dy) = match key {

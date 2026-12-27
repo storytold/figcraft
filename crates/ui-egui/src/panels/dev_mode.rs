@@ -1489,66 +1489,97 @@ enum FocusAction {
     Exit,
 }
 
-/// The focus view's bar at the top of the canvas: the frame's name and status, Compare changes,
-/// previous / next ready-for-dev frame and exit.
+impl DevUi {
+    /// Index in the ready list (absent when inspecting a frame outside it) and whether
+    /// either direction can take us to another frame.
+    fn focus_position(&mut self, ds: &figcraft_engine::DocState, id: NodeId) -> (Option<usize>, bool) {
+        let key = (ds.uid, ds.revision);
+        if self.focus_key != Some(key) {
+            self.focus_list = devinspect::dev_items(&ds.doc, Some(DevStatus::ReadyForDev), false, None).into_iter().map(|i| i.id).collect();
+            self.focus_key = Some(key);
+        }
+        let at = self.focus_list.iter().position(|i| *i == id);
+        (at, self.focus_list.len() > usize::from(at.is_some()))
+    }
+}
+
+/// Called after fields, editing tools and custom shortcuts have had first refusal.
+pub(crate) fn focus_arrow(app: &mut FigApp, key: egui::Key) -> bool {
+    let action = match key {
+        egui::Key::ArrowLeft => FocusAction::Previous,
+        egui::Key::ArrowRight => FocusAction::Next,
+        _ => return false,
+    };
+    let Ok(ds) = app.session.ds() else { return false };
+    let Some(id) = ds.focused() else { return false };
+    if app.ui.dev.compare.is_some() {
+        return false;
+    }
+    let (_, can_step) = app.ui.dev.focus_position(ds, id);
+    if can_step {
+        run_focus_action(app, id, action);
+    }
+    true
+}
+
+/// Keep both buttons before the variable-width counter and frame details.
 pub fn focus_bar(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
     let Ok(ds) = app.session.ds() else { return };
-    // A version preview has the top of the canvas.
-    let (Some(id), None) = (ds.focused(), ds.preview.as_ref()) else { return };
+    let Some(id) = ds.focused() else { return };
+    let (at, can_step) = app.ui.dev.focus_position(ds, id);
     let doc = ds.doc.clone();
-    let key = (ds.uid, ds.revision);
-    if app.ui.dev.focus_key != Some(key) {
-        app.ui.dev.focus_list = devinspect::dev_items(&doc, Some(DevStatus::ReadyForDev), false, None).into_iter().map(|i| i.id).collect();
-        app.ui.dev.focus_key = Some(key);
-    }
     let Some(n) = doc.node(id) else { return };
     let list = &app.ui.dev.focus_list;
-    let at = list.iter().position(|i| *i == id);
-    // Somewhere to go: another ready frame, or into the list from outside it.
-    let can_step = list.len() > usize::from(at.is_some());
     let t = Tokens::get(ctx);
-    let action = widgets::canvas_banner(ctx, Id::unique("dev_focus_bar"), canvas, |ui| {
+    let anchor = canvas.min + vec2(12.0, 12.0);
+    let action = widgets::canvas_banner_at(ctx, Id::unique("dev_focus_bar"), Align2::LEFT_TOP, anchor, |ui| {
         let mut out = None;
+        if can_step {
+            if widgets::icon_button(ui, Icon::ChevronLeft, tr("Previous ready for dev")) {
+                out = Some(FocusAction::Previous);
+            }
+            if widgets::icon_button(ui, Icon::ChevronRight, tr("Next ready for dev")) {
+                out = Some(FocusAction::Next);
+            }
+            let pos = at.map_or_else(|| trn("{n} ready", list.len(), &[]), |k| trf("{n} of {total}", &[("n", &(k + 1)), ("total", &list.len())]));
+            ui.label(egui::RichText::new(pos).font(regular(11.0)).color(t.text_secondary));
+        }
         let icon = crate::layers::node_icon(&doc, id);
         icons::paint(ui.painter(), Rect::from_center_size(ui.cursor().min + vec2(7.0, 12.0), vec2(14.0, 14.0)), icon, t.icon_secondary);
         ui.add_space(20.0);
         let name = widgets::elide(ui, &n.name, 260.0);
-        ui.label(egui::RichText::new(name).font(semibold(11.0)).color(t.text));
+        let label = ui.label(egui::RichText::new(name).font(semibold(11.0)).color(t.text));
+        crate::a11y::announce(&label, &n.name);
+        label.on_hover_text(&n.name);
         if let Some(b) = crate::canvas::status_badge(ui.painter(), n, ui.cursor().min + vec2(0.0, 12.0)) {
             ui.add_space(b.width());
         }
         if n.has_dev_change() && widgets::button(ui, tr("Compare changes"), true, true).clicked() {
             out = Some(FocusAction::Compare);
         }
-        if can_step {
-            ui.add_space(4.0);
-            if widgets::icon_button(ui, Icon::ChevronLeft, tr("Previous ready for dev")) {
-                out = Some(FocusAction::Previous);
-            }
-            let pos = at.map_or_else(|| trn("{n} ready", list.len(), &[]), |k| trf("{n} of {total}", &[("n", &(k + 1)), ("total", &list.len())]));
-            ui.label(egui::RichText::new(pos).font(regular(11.0)).color(t.text_secondary));
-            if widgets::icon_button(ui, Icon::ChevronRight, tr("Next ready for dev")) {
-                out = Some(FocusAction::Next);
-            }
-        }
         if widgets::icon_button(ui, Icon::Close, tr("Exit focus view (Esc)")) {
             out = Some(FocusAction::Exit);
         }
         out
     });
+    if let Some(action) = action {
+        run_focus_action(app, id, action);
+    }
+}
+
+fn run_focus_action(app: &mut FigApp, id: NodeId, action: FocusAction) {
     match action {
-        Some(FocusAction::Previous) => {
+        FocusAction::Previous => {
             app.run("dev.focus", json!({"direction": "previous"}));
         }
-        Some(FocusAction::Next) => {
+        FocusAction::Next => {
             app.run("dev.focus", json!({"direction": "next"}));
         }
-        Some(FocusAction::Compare) => {
+        FocusAction::Compare => {
             app.run("dev.compare", json!({"id": id, "show": true}));
         }
-        Some(FocusAction::Exit) => {
+        FocusAction::Exit => {
             app.run("dev.unfocus", json!({}));
         }
-        None => {}
     }
 }

@@ -1769,14 +1769,19 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str) -> bool {
     icon_button_at(ui, id, rect, icon, tip)
 }
 
-/// A bar floating at the top centre of the `canvas` area (a version preview, the focus view):
+/// A bar floating at the top centre of the `canvas` area (for example, a version preview):
 /// `add` lays out its contents in a row.
 pub fn canvas_banner<R>(ctx: &egui::Context, id: Id, canvas: Rect, add: impl FnOnce(&mut Ui) -> R) -> R {
+    canvas_banner_at(ctx, id, Align2::CENTER_TOP, pos2(canvas.center().x, canvas.min.y + 12.0), add)
+}
+
+/// A banner anchored by a particular point, so one end can stay put as the content changes.
+pub fn canvas_banner_at<R>(ctx: &egui::Context, id: Id, pivot: Align2, at: egui::Pos2, add: impl FnOnce(&mut Ui) -> R) -> R {
     let t = Tokens::get(ctx);
     egui::Area::new(id)
         .order(egui::Order::Foreground)
-        .pivot(Align2::CENTER_TOP)
-        .fixed_pos(pos2(canvas.center().x, canvas.min.y + 12.0))
+        .pivot(pivot)
+        .fixed_pos(at)
         .show(ctx, |ui| {
             egui::Frame::NONE
                 .fill(t.panel)
