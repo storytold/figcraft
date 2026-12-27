@@ -163,16 +163,16 @@ fn live_a_read_beside_a_held_background_gesture_sends_nothing_and_leaves_it_one_
     assert_eq!(read.unwrap()["background"], json!("#33669980"), "the read sees the live colour");
     assert!(going, "the gesture goes on");
     room.settle();
-    assert_eq!(page_background(&room.server.document(), page), before, "nothing went out");
+    assert_eq!(page_background(room.server.document(), page), before, "nothing went out");
     let p = room.s(0);
     p.execute("proto.settings", &json!({"background": "#33669940"})).unwrap();
     p.commit_interaction().unwrap();
     assert_eq!(p.undo_depth().0, depth + 1, "the drag is one step");
     room.settle();
-    assert_eq!(page_background(&room.server.document(), page).to_css_hex(), "#33669940");
+    assert_eq!(page_background(room.server.document(), page).to_css_hex(), "#33669940");
     room.s(0).execute("edit.undo", &json!({})).unwrap();
     room.settle();
-    assert_eq!(page_background(&room.server.document(), page), before, "one undo takes the drag back");
+    assert_eq!(page_background(room.server.document(), page), before, "one undo takes the drag back");
     assert_eq!(background_of(room.s(1), page), before, "for everyone");
 }
 
@@ -205,7 +205,7 @@ fn live_an_edit_or_undo_beside_a_held_background_gesture_keeps_the_gesture_its_o
             assert_eq!(background_of(p, page), before, "then the drag");
         }
         room.settle();
-        assert_eq!(page_background(&room.server.document(), page), before, "undo: {undo}");
+        assert_eq!(page_background(room.server.document(), page), before, "undo: {undo}");
     }
 }
 
@@ -229,7 +229,7 @@ fn live_a_version_preview_beside_a_held_background_gesture_keeps_the_gesture_its
     p.execute("version.exitPreview", &json!({})).unwrap();
     assert_eq!(background_of(p, page).to_css_hex(), "#33669980", "the drag is back");
     room.settle();
-    assert_eq!(page_background(&room.server.document(), page).to_css_hex(), "#33669980", "and went out");
+    assert_eq!(page_background(room.server.document(), page).to_css_hex(), "#33669980", "and went out");
     room.s(0).execute("edit.undo", &json!({})).unwrap();
     room.settle();
     for i in 0..2 {

@@ -175,6 +175,7 @@ pub(crate) fn relink_with(doc: &mut Document, lib: &PublishedLibrary, found: Vec
 /// Resolve frames and previously unlinked instances against genuine definitions in this document.
 pub(super) fn link_local(doc: &mut Document, pairs: Vec<(NodeId, NodeId)>, sync_followers: bool) -> usize {
     let mut linked = BTreeSet::new();
+    let mut paired = BTreeSet::new();
     let mut graph = crate::components::RelinkGraph::default();
     for (frame, main) in pairs {
         let copies = library_layers(doc, frame, main);
@@ -198,6 +199,7 @@ pub(super) fn link_local(doc: &mut Document, pairs: Vec<(NodeId, NodeId)>, sync_
         for (source, copy) in copies {
             if let Some(child) = doc.node_mut(copy) {
                 child.source.get_or_insert(source);
+                paired.insert(copy);
             }
         }
         linked.insert(frame);
@@ -208,6 +210,14 @@ pub(super) fn link_local(doc: &mut Document, pairs: Vec<(NodeId, NodeId)>, sync_
     let mut mains = MainPaths::new();
     for (_, i) in &order {
         rebase_instance_with(doc, *i, &mut mains);
+    }
+    // A layer paired by its library layer id was found although its name drifted: it takes the
+    // library's name, as it did when layers were matched by name path (#4019). Its other
+    // overrides (text, visibility, swaps) stay.
+    for copy in &paired {
+        if let Some(n) = doc.node_mut(*copy) {
+            n.overrides.remove("name");
+        }
     }
     // Each new instance shows its main as the library has it, and the instances of this file's
     // mains holding one follow it.
