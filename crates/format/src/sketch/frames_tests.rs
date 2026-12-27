@@ -598,3 +598,14 @@ fn stretching_stacks_fill_items_across() {
     assert_eq!(sizing("Stretch", "Fixed"), LayoutSizing::Fill);
     assert_eq!(sizing("Stretch", "Hug"), LayoutSizing::Fill);
 }
+
+/// A stack's gap can be negative: its items lap over each other.
+#[test]
+fn a_negative_gap_laps_the_items() {
+    let items = vec![rect("A", 0.0, 0.0, 20.0, 20.0), rect("B", 14.0, 0.0, 20.0, 20.0)];
+    let row = stack(frame_group("Row", 0.0, 0.0, 34.0, 20.0, items), 0, 0, 0, -6.0, [0.0; 4]);
+    let z = sketch_zip("2026.1", 190, document(&["P"]), &[page("P", "Page", vec![row])], &[]);
+    let (doc, _) = import(&z, "f").unwrap();
+    let row = doc.nodes().find(|n| n.name == "Row").unwrap();
+    assert_eq!(row.layout.as_ref().unwrap().gap, -6.0);
+}
