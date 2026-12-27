@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use figcraft_color::{BlendMode, Paint, PaintKind};
+use figcraft_color::{BlendMode, ImagePaint, ImageScaleMode, Paint, PaintKind};
 use figcraft_doc::{Document, Effect, EffectKind, GrainAnchor, Node, NodeId, NodeKind, StrokeAlign, StrokeJoin};
 use figcraft_geom::{Affine, BezPath, Rect, Shape};
 use figcraft_pathops::PathOpsError;
@@ -34,6 +34,8 @@ pub struct Ctx<'a, 'd> {
     /// A canvas preview at any zoom ([`crate::Options::lod`]): large images shown smaller than
     /// their pixels draw from smaller copies (see [`crate::images::shown`]).
     pub preview: bool,
+    /// For the canvas: `preview`, or a pattern's cell in one, whose images are an export's.
+    pub canvas: bool,
     pub magnified_image_pixels: bool,
     /// The surfaces under the one being drawn into, when it is an isolated layer (for backdrops).
     pub under: Option<&'a Under<'a>>,
@@ -50,8 +52,24 @@ pub struct Ctx<'a, 'd> {
     /// Drawing a mask's pixels: a shown mask in it masks without drawing itself too (nested shown
     /// masks would otherwise draw twice at each level).
     pub masking: bool,
+    /// Letters are drawn as designed, not where the system's text drawing puts them
+    /// ([`has_letters_on_pixels`]): for what lies under or over text an export has as vectors.
+    pub designed_letters: bool,
     /// [`crate::Options::dark_sections`].
     pub dark_sections: bool,
+    /// The page drawn is one the system's own graphics draw ([`Document::system_drawing`]).
+    pub system_drawing: bool,
+    /// It is, and not for the canvas: its edges lie on the pixels where the system puts them.
+    pub system_edges: bool,
+}
+
+impl Ctx<'_, '_> {
+    /// This render for layer `id`, drawn as its page is ([`Document::system_drawing`]).
+    #[must_use]
+    pub fn on_page_of(self, id: NodeId) -> Self {
+        let system_drawing = self.doc.system_drawing(id);
+        Self { system_drawing, system_edges: system_drawing && !self.canvas, ..self }
+    }
 }
 
 /// What one render works out about layers with children, which a walk down their subtree finds:
@@ -172,21 +190,84 @@ fn pixels_when_magnified(prep: Prepared, device_scale: f64) -> Prepared {
 /// of the image under it (see [`crate::resample`]), laid on the pixel grid. Others as they are.
 fn averaged_when_shrunk(prep: Prepared, path: &tiny_skia::Path, xf: Affine, limit: (u32, u32)) -> Prepared {
     let Prepared::Pattern { pixmap, mode: tiny_skia::SpreadMode::Pad, opacity, transform, .. } = &prep else { return prep };
+    on_device_pixels(path, xf, limit, *opacity, |device, area, clip| {
+        crate::resample::area_averaged(pixmap, device.pre_concat(*transform), area, clip)
+    })
+    .unwrap_or(prep)
+}
+
+/// Image paint `p` of a `w` × `h` box, straight, drawn into `path` under `xf` (local → device) on a
+/// `limit`-sized pixmap as the system scales it ([`crate::resample::system`]). `None` for others.
+fn scaled_by_the_system(ctx: &Ctx, p: &Paint, (w, h): (f64, f64), path: &tiny_skia::Path, xf: Affine, limit: (u32, u32)) -> Option<Prepared> {
+    let PaintKind::Image(img) = &p.kind else { return None };
+    if !(ctx.system_edges && !ctx.magnified_image_pixels && p.visible && p.opacity > 0.0) {
+        return None;
+    }
     let device = ts_transform(xf);
-    let area = path
-        .bounds()
-        .transform(device)
-        .and_then(|b| int_rect(Rect::new(b.left().into(), b.top().into(), b.right().into(), b.bottom().into()), limit));
-    let (Some(area), Some(back)) = (area, device.invert()) else { return prep };
-    let Some(clip) = path.bounds().transform(device) else { return prep };
-    let Some(avg) = crate::resample::area_averaged(pixmap, device.pre_concat(*transform), area, clip) else { return prep };
-    Prepared::Pattern {
-        pixmap: std::sync::Arc::new(avg),
+    if img.scale_mode == ImageScaleMode::Tile {
+        return system_tile(ctx, img, device, p.opacity.clamp(0.0, 1.0));
+    }
+    let takes = |placed| crate::resample::takes(device.pre_concat(placed));
+    let (image, transform) = crate::paint::whole_image(img, (w, h), ctx.time, ctx.doc, takes)?;
+    on_device_pixels(path, xf, limit, p.opacity.clamp(0.0, 1.0), |device, area, clip| {
+        crate::resample::system(&image, device.pre_concat(transform), area, clip)
+    })
+}
+
+/// The longest side of an image tile scaled ahead of repeating it, in device pixels.
+const MAX_TILE: u32 = 4096;
+
+/// The tiles of image paint `img`, upright and drawn by `device` (local → device), as the system
+/// repeats them: one tile scaled to whole device pixels, rounded up, then laid side by side.
+fn system_tile(ctx: &Ctx, img: &ImagePaint, device: Transform, opacity: f32) -> Option<Prepared> {
+    let upright = device.kx == 0.0 && device.ky == 0.0 && device.sx > 0.0 && device.sy > 0.0;
+    let plain = img.rotation.rem_euclid(4) == 0 && img.tile_transform == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let whole = ImagePaint { scale_mode: ImageScaleMode::Fill, ..img.clone() };
+    if !(upright && plain && img.scale.is_finite() && img.scale > 0.0) {
+        return None;
+    }
+    let (image, _) = crate::paint::whole_image(&whole, (1.0, 1.0), ctx.time, ctx.doc, |_| true)?;
+    let side = |pixels: u32, scale: f32| (f64::from(pixels) * img.scale * f64::from(scale) - 1e-3).ceil().max(1.0);
+    let (tw, th) = (side(image.width(), device.sx), side(image.height(), device.sy));
+    if tw > f64::from(MAX_TILE) || th > f64::from(MAX_TILE) {
+        return None;
+    }
+    let onto = Transform::from_scale(tw as f32 / image.width() as f32, th as f32 / image.height() as f32);
+    let area = IntRect::from_xywh(0, 0, tw as u32, th as u32)?;
+    let pixmap = if (tw as u32, th as u32) == (image.width(), image.height()) {
+        image
+    } else {
+        std::sync::Arc::new(crate::resample::system(&image, onto, area, area.to_rect())?)
+    };
+    Some(Prepared::Pattern {
+        pixmap,
+        mode: tiny_skia::SpreadMode::Repeat,
+        quality: FilterQuality::Nearest,
+        opacity,
+        transform: Transform::from_scale(1.0 / device.sx, 1.0 / device.sy),
+    })
+}
+
+/// The device pixels `path` covers under `xf` (local → device) on a `limit`-sized pixmap, as
+/// `draw`n: given local → device, their area, and the path's bounds there.
+fn on_device_pixels(
+    path: &tiny_skia::Path,
+    xf: Affine,
+    limit: (u32, u32),
+    opacity: f32,
+    draw: impl FnOnce(Transform, IntRect, tiny_skia::Rect) -> Option<Pixmap>,
+) -> Option<Prepared> {
+    let device = ts_transform(xf);
+    let clip = path.bounds().transform(device)?;
+    let area = int_rect(Rect::new(clip.left().into(), clip.top().into(), clip.right().into(), clip.bottom().into()), limit)?;
+    let back = device.invert()?;
+    Some(Prepared::Pattern {
+        pixmap: std::sync::Arc::new(draw(device, area, clip)?),
         mode: tiny_skia::SpreadMode::Pad,
         quality: FilterQuality::Nearest,
-        opacity: *opacity,
+        opacity,
         transform: back.pre_translate(area.x() as f32, area.y() as f32),
-    }
+    })
 }
 
 /// Paint `paints` over `path`, bottom first. Each blends by its own mode with what lies under it:
@@ -234,10 +315,16 @@ fn paint_each(
     let [a, b, c, d, ..] = xf.as_coeffs();
     let stretch = crate::paint::max_stretch(a, b, c, d);
     for p in paints {
-        let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
-        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), ctx.preview) else { continue };
-        let prep = if ctx.magnified_image_pixels && matches!(p.kind, PaintKind::Image(_)) { pixels_when_magnified(prep, scale) } else { prep };
-        let prep = if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, path, xf, (pix.width(), pix.height())) } else { prep };
+        let limit = (pix.width(), pix.height());
+        let prep = if let Some(prep) = scaled_by_the_system(ctx, p, (w, h), path, xf, limit) {
+            prep
+        } else {
+            let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
+            let preview = if matches!(p.kind, PaintKind::Pattern(_)) { ctx.canvas } else { ctx.preview };
+            let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), preview) else { continue };
+            let prep = if ctx.magnified_image_pixels && matches!(p.kind, PaintKind::Image(_)) { pixels_when_magnified(prep, scale) } else { prep };
+            if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, path, xf, limit) } else { prep }
+        };
         let paint = tiny_skia::Paint { shader: prep.shader(), anti_alias: true, blend_mode: ts_blend(p.blend), ..Default::default() };
         if crate::paint::own_blend(p.blend) {
             // No tiny-skia mode: the paint alone over its pixels, then blended in.
@@ -1091,10 +1178,11 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let Some(_held) = crate::layer_budget::Held::take(lw, lh, 1) else { return };
     let Some(mut layer) = Pixmap::new(lw, lh) else { return };
     let lxf = Affine::translate((-f64::from(lx), -f64::from(ly))) * xf;
-    let shape = node_outline(ctx.doc, n);
+    let letters = if ctx.designed_letters { None } else { letters_on_pixels(n, lxf) };
+    let shape = letters.clone().or_else(|| node_outline(ctx.doc, n));
     // Background blur and glass: the whole backdrop under the layer (every surface below this
     // one, composited), through the shape, under the content.
-    let back_shape = if backdrop::has_effects(n) { backdrop::outline(ctx.doc, n) } else { None };
+    let back_shape = backdrop::shown_through(ctx.doc, n, letters.as_ref());
     let read_backdrop = |pix: &Pixmap| back_shape.as_ref().and_then(|sh| backdrop_layer(ctx, pix, n, sh, (lx, ly), (lw, lh), lxf));
     // With drop shadows too, the layer casts them from what it paints, not from the backdrop, and
     // the backdrop is read again once they lie under it (a shadow showing behind is seen through
@@ -1209,7 +1297,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             layer_effects(ctx, &mut c, n, id, lxf);
             c
         });
-        let caster = shadow::Caster::new(ctx.doc, n, content.as_ref().unwrap_or(&layer), lxf, ctx.scale);
+        let caster = shadow::Caster::new(ctx.doc, n, content.as_ref().unwrap_or(&layer), lxf, ctx.scale, letters.as_ref());
         let held = if blended { crate::layer_budget::Held::take(lw, lh, 1) } else { None };
         let mut group = held.as_ref().and_then(|_| Pixmap::new(lw, lh));
         for e in n.effects.iter().filter(|e| e.visible) {
@@ -1481,8 +1569,13 @@ fn covering(edges: &Edges, side: usize, at: f64, (lo, hi): (f64, f64), tol: f64)
 /// what lies under them show through (#544). Sides whose stretches match round to the nearest
 /// pixel alike; a side meeting part of a longer one, which keeps its place, rounds outward over
 /// it when both are [`opaque_box`]es (translucent, the strip drawn twice would show darker) and
-/// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage.
+/// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage. An
+/// export of a page the system draws ([`Ctx::system_edges`]) moves none: its graphics fill each
+/// box where it lies, hairline and all.
 pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
+    if ctx.system_edges {
+        return None;
+    }
     let b = snapping_box(n)?;
     let parent = n.parent?;
     if !lod::axis_aligned(xf) {
@@ -1545,6 +1638,32 @@ fn fill_outline(ctx: &Ctx, pix: &mut Pixmap, n: &Node, paints: &[Paint], path: &
     }
 }
 
+/// Whether text `n` has its letters on the pixels the system's text drawing puts them on: not where
+/// they follow a path or have a stroke, which follows the outline as designed.
+fn has_letters_on_pixels(n: &Node, t: &figcraft_doc::TextData) -> bool {
+    t.system_text && t.path.is_none() && !n.has_visible_stroke()
+}
+
+/// The outline of text `n` as its fills draw it at `xf`, where that isn't as designed
+/// ([`has_letters_on_pixels`]).
+fn letters_on_pixels(n: &Node, xf: Affine) -> Option<(BezPath, FillRule)> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    if !has_letters_on_pixels(n, t) {
+        return None;
+    }
+    let (layout, dy) = figcraft_text::layout_node(n)?;
+    let to_box = Affine::translate((0.0, dy));
+    let mut all = BezPath::new();
+    for g in &layout.glyphs {
+        all.extend(g.pixel_path(xf * to_box).unwrap_or_else(|| g.path()));
+    }
+    for d in &layout.decorations {
+        all.extend(d.path());
+    }
+    all.apply_affine(to_box);
+    Some((all, FillRule::Winding))
+}
+
 /// Fills, `over_fills`, children (clipped), strokes and text of a node, without opacity/effects.
 fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize, over_fills: OverFills) {
     let doc = ctx.doc;
@@ -1569,15 +1688,24 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             let mut ink: Vec<(usize, Ink)> = Vec::new();
             // Group glyphs by style so runs with their own fills paint with them.
             let mut by_style: HashMap<usize, BezPath> = HashMap::new();
+            // Letters on the pixels the system's text drawing puts them on. A stroke follows the
+            // outline as designed, so stroked text keeps it.
+            let on_pixels = !ctx.designed_letters && has_letters_on_pixels(n, t);
             for g in &layout.glyphs {
                 match g.color(gs) {
-                    Some(figcraft_text::ColorInk::Bitmap(bitmap, place)) => ink.push((g.style, Ink::Bitmap(bitmap, place))),
+                    Some(figcraft_text::ColorInk::Bitmap(bitmap, place)) => {
+                        let held = (on_pixels && ctx.system_edges).then(|| g.pixel_picture(gxf)).flatten();
+                        ink.push((g.style, held.map_or(Ink::Bitmap(bitmap, place), |(held, place)| Ink::Held(held, place))));
+                    }
                     Some(figcraft_text::ColorInk::Layers(layers)) => {
                         for layer in layers.iter() {
                             ink.push((g.style, Ink::Layer(g.layer_path(layer.gid), layer.rgba)));
                         }
                     }
-                    None => by_style.entry(g.style).or_default().extend(g.path().elements().iter().copied()),
+                    None => {
+                        let path = on_pixels.then(|| g.pixel_path(gxf)).flatten().unwrap_or_else(|| g.path());
+                        by_style.entry(g.style).or_default().extend(path.elements().iter().copied());
+                    }
                 }
             }
             for d in &layout.decorations {
@@ -1597,6 +1725,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                 for (_, item) in ink.iter().filter(|(style, _)| style == k) {
                     match item {
                         Ink::Bitmap(bitmap, place) => blit(pix, bitmap, ts_transform(gxf * *place)),
+                        Ink::Held(bitmap, place) => blit_held(pix, bitmap, *place),
                         Ink::Layer(path, rgba) => {
                             if let Some(tp) = ts_path(path) {
                                 let mut paint = tiny_skia::Paint::default();
@@ -1849,6 +1978,8 @@ fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, dept
 enum Ink {
     /// An embedded bitmap and the transform from its pixels into layout coordinates.
     Bitmap(Arc<figcraft_text::ColorBitmap>, Affine),
+    /// An embedded bitmap as its font holds it and the transform from its pixels to the device's.
+    Held(Arc<figcraft_text::ColorBitmap>, Affine),
     /// One COLR layer: its outline in layout coordinates and the colour to fill it with.
     Layer(BezPath, [u8; 4]),
 }
@@ -1938,4 +2069,24 @@ pub(crate) fn in_box(n: &Node, p: figcraft_geom::Point) -> bool {
         // Outside the corner's square, or (a round corner) within its arc.
         dx >= zone || dy >= zone || (smooth == 0.0 && (r - dx).powi(2) + (r - dy).powi(2) <= r * r)
     })
+}
+
+/// [`blit`] of a picture as its font holds it, scaled to its device place by `place` as the system
+/// scales images ([`crate::resample::system`]).
+fn blit_held(pix: &mut Pixmap, bitmap: &figcraft_text::ColorBitmap, place: Affine) {
+    let shown = || {
+        let image = tiny_skia::PixmapRef::from_bytes(&bitmap.rgba, bitmap.width, bitmap.height)?.to_owned();
+        let r = place.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(bitmap.width), f64::from(bitmap.height)));
+        let r = r.intersect(Rect::new(0.0, 0.0, f64::from(pix.width()), f64::from(pix.height())));
+        if r.width() <= 0.0 || r.height() <= 0.0 {
+            return None;
+        }
+        let area = tiny_skia::IntRect::from_ltrb(r.x0.floor() as i32, r.y0.floor() as i32, r.x1.ceil() as i32, r.y1.ceil() as i32)?;
+        let out = crate::resample::system(&image, ts_transform(place), area, area.to_rect())?;
+        Some((area, out))
+    };
+    match shown() {
+        Some((area, out)) => pix.draw_pixmap(area.x(), area.y(), out.as_ref(), &PixmapPaint::default(), Transform::identity(), None),
+        None => blit(pix, bitmap, ts_transform(place)),
+    }
 }

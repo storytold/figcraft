@@ -229,3 +229,53 @@ fn text_without_colour_ink_keeps_its_outlines() {
     assert!(gid != 0, "Inter draws A");
     assert!(face.color_layers(gid).is_none() && face.color_bitmap(gid, &no_coords(), 32.0).is_none());
 }
+
+/// System text has the system's emoji larger than their size below 24 px, further on, and lower, as
+/// Core Text answers and draws them; other text has them by the font's own numbers.
+#[test]
+fn the_systems_emoji_have_places_of_their_own_in_system_text() {
+    if emoji_face().is_none_or(|f| f.family != "Apple Color Emoji") {
+        return; // Another system.
+    }
+    // Size, side of the picture, advance, how far below the baseline it reaches.
+    for (size, em, advance, drop) in [(12.0, 15.0, 16.0, 3.0), (16.0, 20.0, 21.0, 4.0), (20.0, 22.0, 23.0, 3.5), (32.0, 32.0, 32.0, 4.0)] {
+        let mut t = TextData::new("\u{1F600}\u{1F600}");
+        t.style.font_size = size;
+        let own = layout(&t, None, None);
+        t.system_text = true;
+        let l = layout(&t, None, None);
+        let step = |l: &crate::TextLayout| l.glyphs[1].x - l.glyphs[0].x;
+        assert!((step(&l) - advance).abs() < 1e-6, "{size}: {}", step(&l));
+        assert!(size > 24.0 || (step(&own) - advance).abs() > 0.5, "{size}: {}", step(&own));
+        assert!((l.glyphs[0].size - em).abs() < 1e-6, "{size}: {}", l.glyphs[0].size);
+        assert!((l.glyphs[0].y - l.lines[0].baseline - drop).abs() < 1e-6, "{size}: {}", l.glyphs[0].y);
+        // The picture drawn is one the font holds, no smaller than the glyph, from its own place.
+        let (held, place) = l.glyphs[0].pixel_picture(figcraft_geom::Affine::IDENTITY).unwrap();
+        assert!(held.em >= em && f64::from(held.width) <= held.em * 1.01, "{size}: {} of {}", held.width, held.em);
+        assert!((place.as_coeffs()[0] - em / held.em).abs() < 1e-9);
+    }
+}
+
+/// Rasters that together are more than the cache keeps are read once while a drawing holds them, and
+/// let go when it no longer does.
+#[test]
+fn rasters_a_drawing_holds_are_not_read_twice() {
+    let mut cache = Rasters::default();
+    let key = |i: u32| (i, crate::fontdb::no_coords(), 0);
+    let big = || Arc::new(ColorBitmap { width: 1024, height: 1024, left: 0.0, top: 0.0, em: 1024.0, rgba: vec![0; 4 << 20].into() });
+    let glyphs = MAX_RASTER_BYTES as u32 / (4 << 20) + 1;
+    let mut held = Vec::new();
+    for i in (0..glyphs).chain(0..glyphs).chain(0..glyphs) {
+        if !cache.known(&key(i)) {
+            cache.insert(key(i), Some(big()));
+        }
+        held.push(cache.get(&key(i)).unwrap());
+    }
+    held.sort_by_key(|b| Arc::as_ptr(b) as usize);
+    held.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    assert_eq!(held.len(), glyphs as usize, "each once");
+    held.clear();
+    cache.insert(key(glyphs), Some(big()));
+    let kept = (0..=glyphs).filter(|&i| cache.known(&key(i))).count();
+    assert!(kept < glyphs as usize, "{kept} of {glyphs} kept");
+}

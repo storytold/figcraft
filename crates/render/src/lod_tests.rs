@@ -177,13 +177,17 @@ fn exports_never_use_lod() {
         skip: &[],
         lod: true,
         preview: false,
+        canvas: false,
         magnified_image_pixels: false,
         under: None,
         time: 0.0,
         live: crate::Live::default(),
         casting: false,
         masking: false,
+        designed_letters: false,
         dark_sections: false,
+        system_drawing: false,
+        system_edges: false,
         bounds: &bounds,
     };
     let parent = d.world_transform(p);
