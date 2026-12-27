@@ -46,6 +46,7 @@ use crate::join::{ENDED, RESTARTING};
 use crate::net::{Bucket, Duplex, Meter, NetLimits, Readers, config, shutdown};
 use crate::throttle::{PRESENCE_INTERVAL, Throttle, earliest};
 
+mod audit;
 mod backend;
 mod conn;
 mod hosting;
@@ -742,7 +743,11 @@ impl<B: Backend> Hub<B> {
     /// affects.
     fn handled(&mut self, conn: u64, handled: Handled) {
         let (comments, expiry) = match self.conns.get(&conn).map(|c| &c.kind) {
-            Some(Kind::Managing { comments, expiry } | Kind::Hosting { comments, expiry, .. }) => (*comments, *expiry),
+            Some(kind @ (Kind::Managing { comments, expiry } | Kind::Hosting { comments, expiry, .. })) => {
+                // Before downgrading the reply for older readers, while the actual grant is known.
+                audit::links(kind, conn, &handled, |event| log::info!("{event}"));
+                (*comments, *expiry)
+            }
             _ => (false, false),
         };
         self.answer(conn, &ServerMsg::Admin(Box::new(handled.reply.for_reader(comments).with_expiry(expiry))));
