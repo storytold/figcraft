@@ -6,6 +6,7 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use figcraft_collab::message::{Access, ClientMsg, Hello, PROTOCOL, Peer, Presence, ServerMsg};
 use figcraft_collab::{Outgoing, Server, same_secret};
@@ -44,6 +45,10 @@ pub struct HostConfig {
     /// connect over it, to exactly that certificate ([`Host::cert_sha256`] for their links). For
     /// a host others reach over a network, where the token would otherwise travel in the clear.
     pub tls: bool,
+    /// A private session: nobody gets in with `token`; each person joins with an invite of their
+    /// own ([`Host::invite`]), once, and waits until the person hosting lets them in
+    /// ([`Host::answer`]). Always over TLS.
+    pub private: bool,
 }
 
 /// A running session host. Dropping it stops it.
@@ -51,6 +56,10 @@ pub struct Host {
     hosting: Hosting,
     me: Peer,
     cert_sha256: Option<[u8; 32]>,
+    file: String,
+    private: bool,
+    /// The last invite's number.
+    invites: AtomicU32,
 }
 
 /// The app's one file and its tokens: whoever has the edit token edits, whoever has the view
@@ -61,11 +70,17 @@ struct OneFile {
     token: String,
     view: Option<String>,
     comment: Option<String>,
+    /// A private session: the lobby decides who gets in, never a token on its own (a team library
+    /// connection or the like gets nothing).
+    private: bool,
 }
 
 impl Backend for OneFile {
     /// Let in a hello for `file` with `token`, with what its token allows.
     fn admit(&mut self, file: &str, token: &str) -> Result<Admission, String> {
+        if self.private {
+            return Err("this session is private: join it with its invite link".into());
+        }
         if file != self.file {
             return Err("this invite is for another file or an earlier session".into());
         }
@@ -113,7 +128,7 @@ impl Host {
             )));
         }
         // A new certificate each session: an old invite's pin never matches a later session.
-        let (tls, cert_sha256) = match cfg.tls {
+        let (tls, cert_sha256) = match cfg.tls || cfg.private {
             true => {
                 let cert = crate::cert::generate().map_err(io::Error::other)?;
                 (Some(crate::cert::server_config(&cert).map_err(io::Error::other)?), Some(cert.sha256))
@@ -152,10 +167,10 @@ impl Host {
             }
         }
         let me = server.peers().find(|p| p.client_id == me).cloned().ok_or_else(|| io::Error::other("the host didn't join its own session"))?;
-        let backend = OneFile { file: cfg.file.clone(), token: cfg.token, view: cfg.view_token, comment: cfg.comment_token };
-        let local = Local { file: cfg.file, server, id: me.client_id, inbox };
+        let backend = OneFile { file: cfg.file.clone(), token: cfg.token, view: cfg.view_token, comment: cfg.comment_token, private: cfg.private };
+        let local = Local { file: cfg.file.clone(), server, id: me.client_id, inbox, lobby: cfg.private };
         let hosting = Hosting::start(listener, backend, cfg.limits, Some(local), tls)?;
-        Ok(Host { hosting, me, cert_sha256 })
+        Ok(Host { hosting, me, cert_sha256, file: cfg.file, private: cfg.private, invites: AtomicU32::new(0) })
     }
 
     /// Where it listens.
@@ -203,10 +218,49 @@ impl Host {
         self.hosting.remove(id);
     }
 
+    /// A new invite to a private session, for one person, with `access`: its number and secret.
+    pub fn invite(&self, access: Access) -> Result<(u32, String), String> {
+        if !self.private {
+            return Err("this session isn't private: its own link is its invite".into());
+        }
+        let token = crate::token::secret()?;
+        let id = self.invites.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        match self.hosting.invite(id, token.clone(), access) {
+            Ok(true) => Ok((id, token)),
+            Ok(false) => Err("this session has made all the invites it can: stop sharing and share again for more".into()),
+            Err(why) => Err(why.to_string()),
+        }
+    }
+
+    /// Let in, or turn away, who waits as `request`. An error says why someone who was to be let
+    /// in didn't get in (they stopped waiting, their address was removed, the session is full), or
+    /// that nothing was done: they had stopped waiting before they were turned away (their invite
+    /// stays), or the session didn't answer in time. One that isn't answered in time never happens
+    /// later either.
+    pub fn answer(&self, request: u32, admit: bool) -> Result<(), String> {
+        self.hosting.answer(request, admit)
+    }
+
+    /// Its address on the network it listens on, where people there reach it.
+    pub(crate) fn near_address(&self) -> SocketAddr {
+        crate::link::reachable(self.addr())
+    }
+
+    /// The session's file id (in its invites).
+    pub fn file(&self) -> &str {
+        &self.file
+    }
+
     /// Cut every connection as a network failure would (no close frame).
     #[cfg(test)]
     pub(crate) fn cut_connections(&self) {
         self.hosting.cut_connections();
+    }
+
+    /// Keep the hub from doing anything until the sender given back is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_hub(&self) -> std::sync::mpsc::Sender<()> {
+        self.hosting.hold()
     }
 
     /// End the session: everyone is told and disconnected, the port is released.

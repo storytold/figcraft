@@ -69,6 +69,7 @@ mod high_five;
 mod host;
 mod join;
 mod options;
+mod private;
 mod sync;
 mod types;
 
@@ -79,6 +80,7 @@ pub(crate) use host::{clean_shared, share_answer};
 pub use join::{can_remove_people, specs};
 pub(crate) use join::{join_library_main, start_join};
 pub use options::{Bind, HostOptions, PublishOptions};
+pub use private::{Invitation, Knock};
 pub use types::{
     DEFAULT_SERVER, Event, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP, NO_SESSION, NO_WEB,
     NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, Published, Role, SessionId, SessionInfo, Share, Shared, SharedLink, Status,

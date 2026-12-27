@@ -35,6 +35,9 @@ pub struct HostOptions {
     /// react to and resolve comment threads, and the session refuses their other changes
     /// ([`SessionInfo::comment`]).
     pub comment: bool,
+    /// A private session: nobody gets in but with an invite of their own ([`LiveLink::invite`]),
+    /// and once let in ([`LiveLink::answer`]).
+    pub private: bool,
 }
 
 /// What [`LiveLink::publish`] needs to put the open file on a server.
