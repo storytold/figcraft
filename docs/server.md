@@ -172,6 +172,12 @@ no owner token and belongs to the server's operator: it isn't listed. Its operat
 every file the server keeps, and **Remove from server…** on one asks first, then deletes it and its
 links for everyone (whoever is in it is disconnected). The key stays in that window; it isn't saved.
 
+**Show files** takes a snapshot of activity. **Active sessions only** shows files with at least
+one connected client. The total counts connections across files, so one person in two files
+counts twice. Filtering is local. Choose **Show files** again to refresh. Scripts can filter
+`collab.serverFiles` by a positive `people` count. The window reports `activity.activeFiles`,
+`activity.connections` and `activity.activeOnly` under `online.serverFiles` in `ui.inspect`.
+
 Scripts and agents use `collab.files {refresh?}`, `collab.openFile {file}`,
 `collab.forgetFile {file}` and `collab.manageFile {file, action}` ([MCP](mcp.md#live-sessions)).
 
