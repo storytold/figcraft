@@ -929,13 +929,14 @@ fn shadows_only(n: &Node) -> bool {
 /// Whether the drop shadows of `n` that hide behind it (cast from its outline, see
 /// [`shadow::outline_caster`]) show nowhere on a `size` pixmap it is drawn onto at `xf`: a
 /// box with a fill that takes in the whole pixmap (close up, a band or patch inside a card).
-fn shadows_hidden(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
+/// `pieces`: as for [`clip_covers`].
+fn shadows_hidden(n: &Node, xf: Affine, size: (u32, u32), pieces: bool) -> bool {
     // Round corners only: `clip_covers` takes a corner for an arc, and a chamfered or concave
     // one cuts off more.
     (n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle))
         && n.corners.style.is_round()
         && n.fills.iter().any(|f| f.visible)
-        && clip_covers(n, xf, size, false)
+        && clip_covers(n, xf, size, pieces)
 }
 
 /// The outlines the drop shadows of `n` are cast from in a render at `scale` (`lod`: one that draws
@@ -1082,7 +1083,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     {
         // Nothing else asks for a layer: the shadows go onto the pixmap and the node over them.
         let cover = shadow::hiding_cover(ctx.doc, n);
-        let hidden = shadows_hidden(n, xf, (pw, ph));
+        let hidden = shadows_hidden(n, xf, (pw, ph), ctx.system_edges);
         for s in n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::DropShadow(s) = &e.kind { Some(s) } else { None }) {
             if (!hidden || s.show_behind)
                 && let Some((sh, at)) =
