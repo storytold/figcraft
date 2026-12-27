@@ -1390,6 +1390,15 @@ fn content_blends(doc: &Document, n: &Node) -> bool {
         })
 }
 
+/// Whether `n` has a blend mode of its own, or lets one of what it paints reach what lies under it.
+fn blends_below(doc: &Document, n: &Node) -> bool {
+    match n.blend {
+        BlendMode::Normal => false,
+        BlendMode::PassThrough => content_blends(doc, n),
+        _ => true,
+    }
+}
+
 /// Whether one of `n`'s own paints (fills, strokes, region and text fills) has a blend mode of its own.
 fn paints_blend(n: &Node) -> bool {
     let own = |p: &Paint| p.visible && !matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough);
@@ -1866,6 +1875,8 @@ fn draw_children_once(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: 
         let (n, m) = (nodes.get(at).copied().flatten()?, nodes.get(at + 1).copied().flatten()?);
         (!top_first && is_drawn_mask(ctx, n, m)).then_some(n)
     };
+    // A layer left for the mask above it to draw.
+    let mut left = None;
     for run in Document::paint_runs_of(&nodes, top_first) {
         let (Some(&c), Some(Some(cn))) = (kids.get(run.start), nodes.get(run.start)) else { continue };
         if cn.is_mask && cn.visible {
@@ -1877,9 +1888,12 @@ fn draw_children_once(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: 
             }
             // Everything above the mask (until the next mask) is clipped by its alpha.
             let content = kids.get(run.start + 1..run.end).unwrap_or(&[]);
-            draw_masked(ctx, pix, (c, content), run.start.checked_sub(1).and_then(look), xf, depth, once);
-        } else if look(run.start).is_none() {
-            draw_layer(ctx, pix, cn, xf, depth + 1);
+            draw_masked(ctx, pix, (c, content), left.take(), xf, depth, once);
+        } else {
+            left = look(run.start);
+            if left.is_none() {
+                draw_layer(ctx, pix, cn, xf, depth + 1);
+            }
         }
     }
 }
@@ -1954,7 +1968,11 @@ fn is_drawn_mask(ctx: &Ctx, n: &Node, m: &Node) -> bool {
     let masks = m.is_mask && m.visible && !m.show_mask && m.mask_type == figcraft_doc::MaskType::Vector;
     let filled = n.visible
         && !n.is_mask
+        && !ctx.skip.contains(&n.id)
         && n.children.is_empty()
+        // What a mask holds past its box masks too.
+        && m.children.is_empty()
+        && region_painted(n).is_none()
         && n.fills.iter().any(|f| f.visible && f.opacity > 0.0)
         && !n.has_visible_stroke()
         && !matches!(n.kind, NodeKind::Text(_))
@@ -1986,6 +2004,16 @@ fn draw_clipped_by(
     // Also where nothing lies over a mask that shows.
     let runs: Vec<&[NodeId]> = if filled.is_some() { vec![content] } else { content.chunks(1).collect() };
     for run in runs {
+        // One that blends with what lies under it is drawn onto that, which it takes the place of through the mask.
+        if let (None, [c]) = (filled, run)
+            && ctx.doc.node(*c).is_some_and(|c| blends_below(ctx.doc, c))
+        {
+            let Some(mut onto) = pix.clone_rect(area) else { return };
+            let under = Under { clip: Some(&mask), replaces: true, ..Under::new(pix, at, ctx.under) };
+            draw_node(&Ctx { under: Some(&under), cut: None, ..*ctx }, &mut onto, *c, xf, depth + 1);
+            backdrop::replace(pix, at, &onto, Some((&mask, (0, 0))));
+            continue;
+        }
         let Some(mut layer) = Pixmap::new(w, h) else { return };
         {
             let under = Under { clip: Some(&mask), ..Under::new(pix, at, ctx.under) };
@@ -2027,7 +2055,7 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, (mask_id, content): (NodeId, &[NodeI
         None => Pixmap::new(w, h),
     };
     let Some(mask_px) = mask_px else { return };
-    if ctx.system_edges && !shown && !ctx.casting && m.is_some_and(|m| m.mask_type == figcraft_doc::MaskType::Vector) {
+    if ctx.system_edges && !ctx.casting && m.is_some_and(|m| m.mask_type == figcraft_doc::MaskType::Vector && !m.show_mask) {
         return draw_clipped_by(ctx, pix, (area, &mask_px), content, filled, axf, depth);
     }
     let Some(mut layer) = Pixmap::new(w, h) else { return };

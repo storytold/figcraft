@@ -1,7 +1,7 @@
 //! What an outline mask's edge does to the layers it masks, on a page drawn as the system draws
 //! ([`Document::system_drawing`]).
 
-use figcraft_color::{Color, Paint};
+use figcraft_color::{BlendMode, Color, Paint};
 use figcraft_doc::{Document, MaskType, NodeId, NodeKind};
 use tiny_skia::Pixmap;
 
@@ -63,4 +63,94 @@ fn a_mask_that_shows_is_cut_together_with_what_it_masks() {
     assert_eq!(over.pixel(20, 20).unwrap().red(), 0);
     let other = masked(false, at, 12.0, true, 1);
     assert!(alpha(&plain).iter().zip(alpha(&other)).any(|(a, b)| a.abs_diff(b) > 20));
+}
+
+/// A page drawn as the system draws, with an empty group on it.
+fn group() -> (Document, NodeId, NodeId) {
+    let mut d = Document::new("mask");
+    let page = d.first_page().unwrap();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let group = d.create(page, NodeKind::Group, "Group", 0.0, 0.0, 40.0, 40.0).unwrap();
+    (d, page, group)
+}
+
+/// Makes `id` an outline mask.
+fn mask(d: &mut Document, id: NodeId) {
+    let n = d.get_mut(id).unwrap();
+    (n.is_mask, n.mask_type) = (true, MaskType::Vector);
+}
+
+/// The pixel at (`x`, `y`) of a render on nothing without `skip`: its red, green, blue and alpha.
+fn at((d, page): (&Document, NodeId), skip: &[NodeId], (x, y): (u32, u32)) -> [u8; 4] {
+    let opts = Options { background: Some(Color::TRANSPARENT), lod: false, skip: skip.to_vec(), ..Default::default() };
+    let p = render_view(d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 40, height: 40 }, &opts).unwrap().pixel(x, y).unwrap();
+    [p.red(), p.green(), p.blue(), p.alpha()]
+}
+
+const SHOWN: [f64; 4] = [5.0, 5.0, 30.0, 30.0];
+
+/// A layer another mask cuts is drawn by that alone, though the mask over it looks the same.
+#[test]
+fn a_layer_in_another_mask_is_not_drawn_again() {
+    let (mut d, page, group) = group();
+    let small = shape(&mut d, group, [5.0, 5.0, 10.0, 10.0], Color::WHITE);
+    mask(&mut d, small);
+    shape(&mut d, group, SHOWN, Color::WHITE);
+    let same = shape(&mut d, group, SHOWN, Color::WHITE);
+    mask(&mut d, same);
+    assert_eq!(at((&d, page), &[], (10, 10))[3], 255);
+    assert_eq!(at((&d, page), &[], (25, 25))[3], 0);
+}
+
+/// A mask's copy that isn't to be drawn isn't, nor is it spread over what the mask holds past its box.
+#[test]
+fn a_shown_masks_copy_is_drawn_as_it_is() {
+    let (mut d, page, group) = group();
+    let copy = shape(&mut d, group, SHOWN, Color::WHITE);
+    let id = shape(&mut d, group, SHOWN, Color::WHITE);
+    mask(&mut d, id);
+    assert_eq!(at((&d, page), &[], (20, 20))[3], 255);
+    assert_eq!(at((&d, page), &[copy], (20, 20))[3], 0);
+
+    let (mut d, page, group) = self::group();
+    let frames = [(); 2].map(|()| d.create(group, NodeKind::Frame, "Frame", 5.0, 5.0, 10.0, 10.0).unwrap());
+    for id in frames {
+        let n = d.get_mut(id).unwrap();
+        n.fills = vec![Paint::solid(Color::WHITE)];
+        n.clip = false;
+    }
+    shape(&mut d, frames[1], [20.0, 0.0, 10.0, 10.0], Color::WHITE);
+    mask(&mut d, frames[1]);
+    assert_eq!(at((&d, page), &[], (10, 10))[3], 255);
+    assert_eq!(at((&d, page), &[], (30, 10))[3], 0);
+}
+
+/// Cut on its own, a masked layer still blends with those under it.
+#[test]
+fn a_masked_layer_blends_with_the_one_under_it() {
+    let (mut d, page, group) = group();
+    let id = shape(&mut d, group, SHOWN, Color::WHITE);
+    mask(&mut d, id);
+    shape(&mut d, group, [0.0, 0.0, 40.0, 40.0], Color::new(1.0, 0.0, 0.0, 1.0));
+    let blue = shape(&mut d, group, [0.0, 0.0, 40.0, 40.0], Color::new(0.0, 0.0, 1.0, 1.0));
+    d.get_mut(blue).unwrap().fills[0].blend = BlendMode::Multiply;
+    assert_eq!(at((&d, page), &[], (20, 20)), [0, 0, 0, 255]);
+    assert_eq!(at((&d, page), &[], (2, 2))[3], 0);
+}
+
+/// A mask set to show is as on other pages: what it masks is cut as one.
+#[test]
+fn a_mask_set_to_show_cuts_what_it_masks_once() {
+    let (mut d, page, group) = group();
+    let id = shape(&mut d, group, [10.7, 5.0, 20.0, 20.0], Color::WHITE);
+    mask(&mut d, id);
+    d.get_mut(id).unwrap().show_mask = true;
+    for _ in 0..2 {
+        shape(&mut d, group, [0.0, 0.0, 40.0, 40.0], Color::BLACK);
+    }
+    // Three tenths of the mask, then three tenths of what lies over it.
+    let side = f64::from(at((&d, page), &[], (10, 15))[3]) / 255.0;
+    assert!((side - 0.51).abs() < 0.02, "{side}");
 }
