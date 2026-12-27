@@ -196,10 +196,24 @@ pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
     if expires.is_some() && via != Via::Online {
         return Err(bad(CMD, "`expires` is for sharing online: what this app hosts ends when its session does"));
     }
+    let shared = s.live().share.as_ref().filter(|_| s.live().status.active()).map(|sh| sh.via);
+    // Where a session listens says nothing of a server: whoever gave it meant to host the file from
+    // here, and it would go online instead.
+    if via == Via::Online
+        && shared.is_none_or(|v| v == Via::Online)
+        && let Some(option) = ["bind", "port"].into_iter().find(|o| get(p, o).is_some())
+    {
+        return Err(bad(
+            CMD,
+            format!(
+                "`{option}` is for a file this app hosts, and this would share it online: add via: \"local\" (people on your network, with a code) or via: \"private\" (people you let in one by one), or leave `{option}` out"
+            ),
+        ));
+    }
     // A share of this file is there already: only which code is shown changes, or (the file is
     // on the server, not shared at the moment) it gets new links and codes. Nothing is published
     // twice.
-    if let Some(shared) = s.live().share.as_ref().filter(|_| s.live().status.active()).map(|sh| sh.via) {
+    if let Some(shared) = shared {
         if get(p, "via").is_some() && shared != via {
             return Err(bad(
                 CMD,

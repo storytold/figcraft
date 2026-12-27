@@ -113,3 +113,23 @@ fn a_repeat_that_fails_at_once_doesnt_stay_open() {
     assert_eq!(now["private"]["outside"], json!({"status": "failed", "reason": "the ports are all taken"}));
     assert_eq!((&now["link"], &now["private"]["invites"][0]["near"]), (&own, &Value::Null));
 }
+
+/// Where to listen, given without saying that this app hosts: the file isn't put on a server, and
+/// the error names what to add. A share from here takes both, and goes on when asked again.
+#[test]
+fn where_to_listen_never_shares_online() {
+    let (mut s, script) = session();
+    assert!(!s.prefs.publish_server.is_empty(), "there is a server it would go to");
+    for p in [json!({"bind": "local"}), json!({"port": 5000}), json!({"via": "online", "bind": "lan"}), json!({"via": "online", "port": 0})] {
+        let e = err(&mut s, "collab.share", p.clone());
+        assert!(e.contains("via: \"local\"") && e.contains("via: \"private\""), "{p}: {e}");
+    }
+    {
+        let asked = script.lock().unwrap();
+        assert!(asked.hosted.is_empty() && asked.published.is_empty() && asked.asked.is_empty());
+    }
+    ex(&mut s, "collab.share", json!({"via": "local", "bind": "local", "port": 5000}));
+    ex(&mut s, "collab.share", json!({"bind": "local", "access": "view"}));
+    let asked = script.lock().unwrap();
+    assert_eq!((asked.hosted.len(), asked.published.len()), (1, 0));
+}
