@@ -100,7 +100,7 @@ fn start_host(s: &mut Session, cmd: &str, p: &Value, bind: Bind, short: bool) ->
     };
     let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;
     check_sharable(cmd, &doc)?;
-    let opts = HostOptions { port, bind, name: display_name(&s.prefs), doc, short, view: short, comment: short };
+    let opts = HostOptions { port, bind, name: display_name(&s.prefs), doc, short, view: short, comment: short, private: false };
     let (id, info) =
         s.live.start(cmd, None, |l, id| l.host(id, opts).map_err(|e| EngineError::Other(format!("couldn't start the live session: {e}"))))?;
     s.live.open(Live { id, status: Status::Live, info: Some(info), doc_uid: Some(uid), tab: Some(uid), ..Live::default() });

@@ -252,6 +252,9 @@ impl Session {
                 }
                 live.peers.insert(p.client_id, p);
             }
+            // No command starts a private session yet, so nobody waits in one from here; and the code
+            // of a join is for its host to ask for, which none does.
+            Event::Lobby { .. } | Event::Code(_) => {}
             Event::PeerLeft(peer) => {
                 live.presence.remove(&peer);
                 live.chats.remove(&peer);

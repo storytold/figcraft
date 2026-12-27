@@ -1,4 +1,5 @@
 use super::options::{HostOptions, PublishOptions};
+use super::private::{Invitation, Knock};
 use super::{
     Access, Admin, AdminReply, ClientMsg, Code, HostInfo, LibraryReply, LibraryReq, NO_TEAM_LIBRARIES, Peer, PluginReply, PluginReq, Presence,
     Resume, Serialize, ServerMsg, Signal, code,
@@ -314,6 +315,15 @@ pub enum Event {
         peers: Vec<Peer>,
     },
     PeerJoined(Peer),
+    /// A private session this app hosts: everyone waiting to be let in now, and the invites that
+    /// let nobody in any more.
+    Lobby {
+        waiting: Vec<Knock>,
+        closed: Vec<u32>,
+    },
+    /// The code of your connection to a host on its own certificate, to read to them when they let
+    /// people in one by one.
+    Code(String),
     PeerLeft(u32),
     Presence(u32, Presence),
     /// Someone's cursor chat or spotlight, or (about you) the host's [`Signal::READY`].
@@ -450,6 +460,8 @@ pub enum NetReply {
     Http(std::result::Result<HttpResponse, String>),
 }
 
+/// What a link that can't host private sessions says.
+pub const NO_PRIVATE: &str = "private sessions need the desktop app or the MCP server";
 /// What a session without the network says about servers' hosting.
 pub const NO_HOSTING: &str = "publishing to a server needs the desktop app or the MCP server";
 /// What a session that doesn't fetch web pages says (the browser build, scripts without the network).
@@ -597,6 +609,18 @@ pub trait LiveLink: Send {
     /// disconnected and can't join again from their address while it runs. Returns at once.
     fn remove(&mut self, _session: SessionId, _client: u32) -> std::result::Result<(), String> {
         Err("removing people needs the desktop app or the MCP server".into())
+    }
+    /// A new invite, for one person, to private session `session`, which this link hosts.
+    fn invite(&mut self, _session: SessionId, _access: Access) -> std::result::Result<Invitation, String> {
+        Err(NO_PRIVATE.into())
+    }
+    /// Let in, or turn away, who waits as `request` in private session `session`. An error says
+    /// why someone who was to be let in didn't get in (they stopped waiting, their address was
+    /// removed, the session is full), or that nothing was done: they had stopped waiting before
+    /// they were turned away (their invite stays), or the session didn't answer in time (then it
+    /// never acts on it later either).
+    fn answer(&mut self, _session: SessionId, _request: u32, _admit: bool) -> std::result::Result<(), String> {
+        Err(NO_PRIVATE.into())
     }
     /// End session `session` (stop hosting or leave); the others go on. Nothing for a session
     /// that is over already.
