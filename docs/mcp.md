@@ -658,6 +658,12 @@ whatever FigCraft's settings say, as above.
   `icons.search {"library":"hugeicons","query":"home"}` lists matching names and
   `icons.insert {"library":"hugeicons","name":"home-01"}` places one. FigCraft reads the SVG
   shapes from the free package without running its code and stores its MIT licence beside the icons.
+  In **Manage icon libraries**, edit a library's local display name or turn off its visibility.
+  `icons.configure {library, displayName?, hidden?}` does the same. An empty name restores
+  the original. Names must be unique, single-line and at most 48 characters. `icons.libraries`
+  reports `displayName` and `hidden` alongside the original `name`. Hiding removes the library
+  from the Icons picker and download offers. It keeps the files and licence, and scripts can
+  still search and insert using the same library id.
   `icons.sketch {strokes, query?, library?, variant?, limit?}` finds icons by drawing: `strokes` is
   a list of strokes, each a list of points `[x, y]` or `{x, y}` (any units, y down, at most 20000
   points), and the answer is the icons ranked by how like the drawing their shape is

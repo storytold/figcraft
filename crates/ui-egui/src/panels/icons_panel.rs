@@ -94,21 +94,74 @@ fn sketch_key(lib: &'static str, c: &Choice) -> SketchKey {
     (lib, c.variant.clone(), c.query.clone(), c.strokes.clone())
 }
 
+/// Keep the manager reachable even when every library has been hidden.
+fn manage(app: &mut FigApp, ui: &mut Ui) -> bool {
+    let id = ui.scope_id().with("manage_icons");
+    let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or_default();
+    let title = tr("Manage icon libraries");
+    ui.horizontal(|ui| {
+        ui.add_space(PAD);
+        let button = widgets::button(ui, title, open, true);
+        a11y::toggle(&button, title, open);
+        if button.clicked() {
+            ui.data_mut(|d| d.insert_temp(id, !open));
+        }
+    });
+    if !open {
+        return false;
+    }
+    egui::ScrollArea::vertical().id_salt(id).show(ui, |ui| {
+        widgets::note(
+            ui,
+            tr("Clear a name to restore it. Hidden libraries stay on disk and remain available to scripts."),
+            Tokens::get(ui.ctx()).text_secondary,
+        );
+        for lib in &LIBRARIES {
+            widgets::separator(ui);
+            let label = trf("Display name for {name}", &[("name", &lib.name)]);
+            ui.push_id(lib.id, |ui| widgets::sublabels(ui, &label, None));
+            ui.horizontal(|ui| {
+                ui.add_space(PAD);
+                let width = (ui.available_width() - PAD).max(1.0);
+                if let Some(name) = widgets::text_field_named(ui, id.with(lib.id), lib.display_name(&app.session.prefs), width, &label) {
+                    app.run("icons.configure", json!({"library":lib.id,"displayName":name}));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(PAD);
+                let visible = !lib.hidden(&app.session.prefs);
+                if widgets::checkbox(ui, visible, &trf("Show {name}", &[("name", &lib.name)])) {
+                    app.run("icons.configure", json!({"library":lib.id,"hidden":visible}));
+                }
+            });
+        }
+    });
+    true
+}
+
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
+    if manage(app, ui) {
+        return;
+    }
     let t = Tokens::get(ui.ctx());
-    let installed: Vec<&'static Library> = LIBRARIES.iter().filter(|l| icons::installed(l)).collect();
+    let installed: Vec<&'static Library> = LIBRARIES.iter().filter(|l| !l.hidden(&app.session.prefs) && icons::installed(l)).collect();
     offer_downloads(app, ui, &installed);
     let choice_id = Id::unique("icons_choice");
     let mut c: Choice = ui.data(|d| d.get_temp(choice_id)).unwrap_or_default();
     let Some(lib) = installed.iter().find(|l| l.id == c.library).or(installed.first()).copied() else {
-        widgets::note(ui, tr("Download an icon library to search its icons and place them in your design."), t.text_secondary);
+        let hint = if LIBRARIES.iter().all(|l| l.hidden(&app.session.prefs)) {
+            tr("Show a library in Manage icon libraries to use it here.")
+        } else {
+            tr("Download an icon library to search its icons and place them in your design.")
+        };
+        widgets::note(ui, hint, t.text_secondary);
         return;
     };
     c.library = lib.id;
     if !lib.variants.contains(&c.variant.as_str()) {
         c.variant = lib.variants[0].to_string();
     }
-    controls(ui, &installed, lib, &mut c);
+    controls(ui, &installed, lib, &mut c, &app.session.prefs);
     sketch_pad(ui, &mut c);
     let names = icons::names(lib, &c.variant);
     let (hits, fresh) = sketch_hits(ui, lib, &c);
@@ -133,7 +186,8 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
 /// A row with Download (or its progress) for each library not downloaded yet.
 fn offer_downloads(app: &mut FigApp, ui: &mut Ui, installed: &[&Library]) {
     let t = Tokens::get(ui.ctx());
-    let missing: Vec<&'static Library> = LIBRARIES.iter().filter(|l| !installed.iter().any(|i| i.id == l.id)).collect();
+    let missing: Vec<&'static Library> =
+        LIBRARIES.iter().filter(|l| !l.hidden(&app.session.prefs) && !installed.iter().any(|i| i.id == l.id)).collect();
     if missing.is_empty() {
         return;
     }
@@ -183,7 +237,7 @@ fn variant_label(v: &str) -> &'static str {
 }
 
 /// Library and variant, search, size and colour.
-fn controls(ui: &mut Ui, installed: &[&'static Library], lib: &Library, c: &mut Choice) {
+fn controls(ui: &mut Ui, installed: &[&'static Library], lib: &Library, c: &mut Choice, prefs: &figcraft_engine::Prefs) {
     let w = ui.available_width();
     // The variant names are short; the library's name takes the rest.
     let variant_w = 84.0;
@@ -191,10 +245,10 @@ fn controls(ui: &mut Ui, installed: &[&'static Library], lib: &Library, c: &mut 
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.add_space(PAD);
-        let r = widgets::dropdown(ui, lib.name, library_w, None);
+        let r = widgets::dropdown(ui, lib.display_name(prefs), library_w, None);
         crate::right::menu_popup(&r).show(|ui| {
             for l in installed {
-                if crate::right::menu_item(ui, l.name, "") {
+                if crate::right::menu_item(ui, l.display_name(prefs), "") {
                     c.library = l.id;
                     ui.close();
                 }
@@ -458,6 +512,54 @@ fn thumbnail(ctx: &egui::Context, lib: &Library, variant: &str, name: &str, tint
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manage_libraries_edits_the_picker_and_can_restore_the_last_hidden_pack() {
+        use crate::component_swap_default_tests::{centre, click, tree};
+        use crate::layers_drag_tests::Ui;
+        use egui::accesskit::{Role, Toggled};
+
+        let mut u = Ui::new(figcraft_engine::Session::new());
+        u.app.ui.left_tab = crate::LeftTab::Icons;
+        u.ctx.enable_accesskit();
+        let press = |u: &mut Ui, key, modifiers| {
+            let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+            u.frame(vec![event(true), event(false)]);
+            u.frame(vec![]);
+        };
+        let find = |u: &mut Ui, role, label: &str| tree(u).into_iter().find(|n| n.role() == role && n.label() == Some(label)).unwrap();
+        u.frame(vec![]);
+        press(&mut u, egui::Key::F6, egui::Modifiers::SHIFT);
+        for _ in 0..50 {
+            if a11y::focused_name(&u.ctx) == "Manage icon libraries" {
+                break;
+            }
+            press(&mut u, egui::Key::Tab, egui::Modifiers::NONE);
+        }
+        assert_eq!(a11y::focused_name(&u.ctx), "Manage icon libraries");
+        press(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+        let field = find(&mut u, Role::TextInput, "Display name for Phosphor Icons");
+        click(&mut u, centre(&field));
+        u.frame(vec![egui::Event::Text("Toolbar".into())]);
+        press(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(LIBRARIES[0].display_name(&u.app.session.prefs), "Toolbar");
+        for lib in &LIBRARIES {
+            let show = find(&mut u, Role::CheckBox, &format!("Show {}", lib.name));
+            click(&mut u, centre(&show));
+        }
+        let toggle = |u: &mut Ui| {
+            let button = find(u, Role::Button, "Manage icon libraries");
+            click(u, centre(&button));
+            u.frame(vec![]);
+        };
+        toggle(&mut u);
+        assert!(!tree(&mut u).iter().any(|n| n.label() == Some("Download")));
+        toggle(&mut u);
+        let show = find(&mut u, Role::CheckBox, "Show Phosphor Icons");
+        assert_eq!(show.toggled(), Some(Toggled::False));
+        click(&mut u, centre(&show));
+        assert_eq!(find(&mut u, Role::CheckBox, "Show Phosphor Icons").toggled(), Some(Toggled::True));
+    }
 
     /// A drawing cleared and drawn again as another shape with as many points per stroke is ranked
     /// afresh, not shown the old drawing's matches.

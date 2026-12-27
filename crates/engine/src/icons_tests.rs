@@ -161,6 +161,35 @@ fn a_downloaded_library_is_searched_and_its_icons_placed_at_any_size_colour_and_
 }
 
 #[test]
+fn library_display_settings_survive_reopening_without_changing_library_identity() {
+    let mut s = Session::new();
+    let alias = json!({"library":"phosphor", "displayName":"  Toolbar  ", "hidden":true});
+    s.execute("icons.configure", &alias).unwrap();
+    let mut reopened = Session::new();
+    reopened.prefs = serde_json::from_value(serde_json::to_value(&s.prefs).unwrap()).unwrap();
+    let info = |s: &mut Session| {
+        let list = s.execute("icons.libraries", &json!({})).unwrap();
+        list["libraries"].as_array().unwrap().iter().find(|l| l["id"] == "phosphor").unwrap().clone()
+    };
+    let pack = info(&mut reopened);
+    assert_eq!(pack["name"], "Phosphor Icons");
+    assert_eq!(pack["displayName"], "Toolbar");
+    assert_eq!(pack["hidden"], true);
+    for name in ["toolbar", "Phosphor Icons", "a\nb"] {
+        assert!(reopened.execute("icons.configure", &json!({"library":"bootstrap","displayName":name})).is_err());
+    }
+    assert!(reopened.execute("icons.configure", &json!({"library":"phosphor","displayName":"New","hidden":"no"})).is_err());
+    assert_eq!(info(&mut reopened)["displayName"], "Toolbar", "invalid edits apply nothing");
+    assert_eq!(info(&mut reopened)["hidden"], true);
+    reopened.execute("icons.configure", &json!({"library":"phosphor","hidden":false})).unwrap();
+    assert_eq!(info(&mut reopened)["displayName"], "Toolbar");
+    reopened.execute("icons.configure", &json!({"library":"phosphor","displayName":""})).unwrap();
+    let reset = info(&mut reopened);
+    assert_eq!(reset["displayName"], reset["name"]);
+    assert_eq!(reset["hidden"], false);
+}
+
+#[test]
 fn nothing_downloads_until_the_user_turns_downloading_on() {
     let mut s = Session::new();
     assert!(!downloads_allowed(), "off by default");
