@@ -255,3 +255,27 @@ fn the_systems_emoji_have_places_of_their_own_in_system_text() {
         assert!((place.as_coeffs()[0] - em / held.em).abs() < 1e-9);
     }
 }
+
+/// Rasters that together are more than the cache keeps are read once while a drawing holds them, and
+/// let go when it no longer does.
+#[test]
+fn rasters_a_drawing_holds_are_not_read_twice() {
+    let mut cache = Rasters::default();
+    let key = |i: u32| (i, crate::fontdb::no_coords(), 0);
+    let big = || Arc::new(ColorBitmap { width: 1024, height: 1024, left: 0.0, top: 0.0, em: 1024.0, rgba: vec![0; 4 << 20].into() });
+    let glyphs = MAX_RASTER_BYTES as u32 / (4 << 20) + 1;
+    let mut held = Vec::new();
+    for i in (0..glyphs).chain(0..glyphs).chain(0..glyphs) {
+        if !cache.known(&key(i)) {
+            cache.insert(key(i), Some(big()));
+        }
+        held.push(cache.get(&key(i)).unwrap());
+    }
+    held.sort_by_key(|b| Arc::as_ptr(b) as usize);
+    held.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    assert_eq!(held.len(), glyphs as usize, "each once");
+    held.clear();
+    cache.insert(key(glyphs), Some(big()));
+    let kept = (0..=glyphs).filter(|&i| cache.known(&key(i))).count();
+    assert!(kept < glyphs as usize, "{kept} of {glyphs} kept");
+}

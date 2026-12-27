@@ -9,8 +9,8 @@
 //! left to the outline pipeline, which draws whatever outlines the face has, as before.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::PoisonError;
+use std::sync::{Arc, Weak};
 
 use figcraft_geom::Affine;
 use skrifa::bitmap::{BitmapData, BitmapGlyph, BitmapStrikes, Origin};
@@ -69,6 +69,9 @@ pub enum ColorInk {
 pub(crate) struct Rasters {
     entries: HashMap<(u32, Coords, u64), Option<Arc<ColorBitmap>>>,
     bytes: usize,
+    /// What was cached before the last times it started over, as long as a drawing holds it: one that
+    /// needs more than the cache keeps then still has each raster once.
+    held: HashMap<(u32, Coords, u64), Weak<ColorBitmap>>,
 }
 
 impl Rasters {
@@ -76,8 +79,13 @@ impl Rasters {
         self.entries.get(key).and_then(Option::clone)
     }
 
-    fn known(&self, key: &(u32, Coords, u64)) -> bool {
-        self.entries.contains_key(key)
+    fn known(&mut self, key: &(u32, Coords, u64)) -> bool {
+        if self.entries.contains_key(key) {
+            return true;
+        }
+        let Some(held) = self.held.remove(key).and_then(|w| w.upgrade()) else { return false };
+        self.insert(key.clone(), Some(held));
+        true
     }
 
     fn insert(&mut self, key: (u32, Coords, u64), bitmap: Option<Arc<ColorBitmap>>) {
@@ -85,7 +93,10 @@ impl Rasters {
             self.bytes += b.rgba.len();
         }
         if self.bytes > MAX_RASTER_BYTES || self.entries.len() > MAX_RASTER_ENTRIES {
-            self.entries.clear();
+            self.held.retain(|_, w| w.strong_count() > 0);
+            // Dropped from the cache first, so that only what a drawing holds is left.
+            let was: Vec<_> = self.entries.drain().filter_map(|(k, b)| Some((k, Arc::downgrade(&b?)))).collect();
+            self.held.extend(was.into_iter().filter(|(_, w)| w.strong_count() > 0));
             self.bytes = bitmap.as_ref().map(|b| b.rgba.len()).unwrap_or(0);
         }
         self.entries.insert(key, bitmap);
