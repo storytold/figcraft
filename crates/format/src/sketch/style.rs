@@ -339,6 +339,15 @@ const GLASS_BEND: f64 = 66.0;
 /// up to this much.
 const GLASS_REACH: f64 = 37.0;
 
+/// The share of its reach up to which a glass bends the backdrop as far as Sketch does.
+const GLASS_KNEE: f64 = 0.75;
+
+/// How far a glass of `distortion` and `reach` bends the backdrop at its edge.
+fn glass_bend(distortion: f64, reach: f64) -> f64 {
+    let (bend, knee) = (distortion * GLASS_BEND, reach * GLASS_KNEE);
+    if bend <= knee || GLASS_BEND <= reach { bend.min(reach) } else { knee + (bend - knee) / (GLASS_BEND - knee) * (reach - knee) }
+}
+
 /// A glass on a `w`×`h` layer. It frosts as Sketch's blurs do (`frost`), splits colours only by
 /// its chromatic aberration and has a light rim only where the file
 /// turns its lighting on (kits draw theirs with shadows).
@@ -346,8 +355,9 @@ const GLASS_REACH: f64 = 37.0;
 /// Sketch's `distortion` and `depth` are shares; FigCraft's glass bends by `refraction` × `depth`
 /// and its depth is a length. [`GLASS_BEND`] and [`GLASS_REACH`] fit FigCraft's lens profile to
 /// how far Sketch moves a position-coded backdrop, measured on synthetic files of several sizes,
-/// depths and distortions (within half a pixel). A bend longer than the reach is past what
-/// FigCraft's glass does: it stops at refraction 1.
+/// depths and distortions (within half a pixel). A bend as long as the reach is the most
+/// FigCraft's glass does (refraction 1), so from [`GLASS_KNEE`] of it on the bends share what is left:
+/// less than Sketch's, but more distortion still bends more.
 fn glass(b: &Value, frost: f64, w: f64, h: f64) -> Value {
     let share = |k: &str, neutral: f64| num(b, k).unwrap_or(neutral).clamp(0.0, 1.0);
     let reach = share("depth", 0.5) * (w.min(h) / 2.0).clamp(0.0, GLASS_REACH);
@@ -358,7 +368,7 @@ fn glass(b: &Value, frost: f64, w: f64, h: f64) -> Value {
         "radius": frost,
         "lightIntensity": glass_light(b),
         "dispersion": share("chromaticAberrationMultiplier", 0.0),
-        "refraction": (share("distortion", 0.5) * GLASS_BEND).min(reach) / depth,
+        "refraction": glass_bend(share("distortion", 0.5), reach) / depth,
         "depth": depth,
     })
 }

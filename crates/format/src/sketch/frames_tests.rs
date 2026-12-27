@@ -534,6 +534,24 @@ fn glass_bends_by_its_distortion_and_reaches_in_by_its_depth() {
     assert!(shallow.1 < large.1 && thin.1 < large.1 && thin.1 < 25.0, "{thin:?} {large:?} {shallow:?}");
 }
 
+/// More distortion bends more, also where the bend is longer than FigCraft's glass can be, and reaches in
+/// as far.
+#[test]
+fn more_distortion_bends_a_glass_more_however_strong_it_is() {
+    let glass = |distortion: f64| {
+        let blur = json!({"_class": "blur", "isEnabled": true, "type": 4, "radius": 0, "distortion": distortion, "depth": 0.9});
+        let (doc, _) = open(vec![styled(rect("Glass", 0.0, 0.0, 200.0, 62.0), "blurs", json!([blur]))]);
+        let figcraft_doc::EffectKind::Glass(g) = &node(&doc, "Glass").effects[0].kind else { panic!("no glass") };
+        (g.refraction * g.depth, g.depth)
+    };
+    let all = [0.2, 0.4, 0.6, 0.8, 1.0].map(glass);
+    for pair in all.windows(2) {
+        assert!(pair[1].0 > pair[0].0 + 1.0, "at least a pixel further: {all:?}");
+        assert_eq!(pair[1].1, pair[0].1, "{all:?}");
+    }
+    assert!(all[4].0 <= all[4].1, "no further than FigCraft's glass bends: {all:?}");
+}
+
 /// A glass keeps its lighting where the file turns it on, and only there.
 #[test]
 fn glass_is_lit_where_the_file_says_so() {
