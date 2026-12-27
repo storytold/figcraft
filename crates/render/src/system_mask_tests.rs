@@ -196,3 +196,18 @@ fn a_shown_mask_blends_with_what_is_under_it() {
     mask(&mut d, id);
     assert_eq!(at((&d, page), &[], (20, 20)), [0, 0, 0, 255]);
 }
+
+/// What blends in a mask that shows sees through the mask's fill what lies under both.
+#[test]
+fn what_blends_in_a_shown_mask_sees_what_is_under_it() {
+    let (mut d, page, group) = group();
+    shape(&mut d, group, [0.0, 0.0, 40.0, 40.0], Color::new(1.0, 0.0, 0.0, 1.0));
+    shape(&mut d, group, SHOWN, Color::new(1.0, 1.0, 1.0, 0.5));
+    let id = shape(&mut d, group, SHOWN, Color::WHITE);
+    mask(&mut d, id);
+    let light = shape(&mut d, group, SHOWN, Color::new(0.0, 0.0, 1.0, 1.0));
+    d.get_mut(light).unwrap().fills[0].blend = BlendMode::Multiply;
+    // Half white over red, times blue.
+    let [r, g, b, a] = at((&d, page), &[], (20, 20));
+    assert!(r == 0 && g == 0 && (127..=128).contains(&b) && a == 255, "{:?}", [r, g, b, a]);
+}

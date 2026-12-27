@@ -2011,32 +2011,34 @@ fn draw_clipped_by(
     let mask = Mask::from_pixmap(mask_px.as_ref(), MaskType::Alpha);
     // Also where nothing lies over a mask that shows.
     let runs: Vec<&[NodeId]> = if filled.is_some() { vec![content] } else { content.chunks(1).collect() };
+    let draw_run = |to: &mut Pixmap, sub: &Ctx, run: &[NodeId]| {
+        if let Some(n) = filled {
+            let own = xf * n.transform;
+            let all = figcraft_geom::transform_rect_bbox(own.inverse(), Rect::new(-1.0, -1.0, f64::from(w) + 1.0, f64::from(h) + 1.0));
+            if let (Some(all), Some(within)) = (ts_path(&all.to_path(0.1)), ts_path(&n.local_rect().to_path(0.1))) {
+                let on = PaintArea { path: &all, rule: FillRule::Winding, within: within.bounds() };
+                fill_with(to, on, &n.fills, n.width, n.height, own, sub, isolates_paints(n));
+            }
+        }
+        for c in run {
+            draw_node(sub, to, *c, xf, depth + 1);
+        }
+    };
     for run in runs {
-        // One that blends with what lies under it is drawn onto that, which it takes the place of through the mask.
-        if let (None, [c]) = (filled, run)
-            && ctx.doc.node(*c).is_some_and(|c| blends_below(ctx.doc, c))
-        {
+        // What blends with what lies under it is drawn onto that, which it takes the place of through the mask.
+        if run.iter().any(|c| ctx.doc.node(*c).is_some_and(|c| blends_below(ctx.doc, c))) {
             let Some(mut onto) = pix.clone_rect(area) else { return false };
-            let under = Under { clip: Some(&mask), replaces: true, ..Under::new(pix, at, ctx.under) };
-            draw_node(&Ctx { under: Some(&under), cut: None, ..*ctx }, &mut onto, *c, xf, depth + 1);
+            {
+                let under = Under { clip: Some(&mask), replaces: true, ..Under::new(pix, at, ctx.under) };
+                draw_run(&mut onto, &Ctx { under: Some(&under), cut: None, ..*ctx }, run);
+            }
             ctx.step(pix, |pix| backdrop::replace(pix, at, &onto, Some((&mask, (0, 0)))));
             continue;
         }
         let Some(mut layer) = Pixmap::new(w, h) else { return false };
         {
             let under = Under { clip: Some(&mask), ..Under::new(pix, at, ctx.under) };
-            let sub = Ctx { under: Some(&under), cut: None, ..*ctx };
-            if let Some(n) = filled {
-                let own = xf * n.transform;
-                let all = figcraft_geom::transform_rect_bbox(own.inverse(), Rect::new(-1.0, -1.0, f64::from(w) + 1.0, f64::from(h) + 1.0));
-                if let (Some(all), Some(within)) = (ts_path(&all.to_path(0.1)), ts_path(&n.local_rect().to_path(0.1))) {
-                    let on = PaintArea { path: &all, rule: FillRule::Winding, within: within.bounds() };
-                    fill_with(&mut layer, on, &n.fills, n.width, n.height, own, &sub, isolates_paints(n));
-                }
-            }
-            for c in run {
-                draw_node(&sub, &mut layer, *c, xf, depth + 1);
-            }
+            draw_run(&mut layer, &Ctx { under: Some(&under), cut: None, ..*ctx }, run);
         }
         crate::fx::mask_by(&mut layer, mask_px, false);
         ctx.lay(pix, at, &layer, 1.0, BlendMode::Normal);
