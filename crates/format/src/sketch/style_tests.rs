@@ -383,6 +383,12 @@ fn borders_of_a_mask_with_effects() {
         let doc = import(sides);
         assert_eq!((counts(&doc), spread(&doc)), expected, "{top} less at the top");
     }
+    // Neither is one with dashes.
+    let mut dashes = styled(mask(1.0, 1.0, 2), "shadows", shadow.clone());
+    dashes["style"]["borderOptions"] =
+        json!({"_class": "borderOptions", "isEnabled": true, "dashPattern": [4, 4], "lineCapStyle": 0, "lineJoinStyle": 0});
+    let doc = import(dashes);
+    assert_eq!((counts(&doc), spread(&doc)), ((1, 1), Some(1.0)));
     // A text's fill can be that of a later run.
     let runs = [(0, 1, "Helvetica", 20.0, [0.0, 0.0, 0.0, 0.0]), (1, 1, "Helvetica", 20.0, [0.0, 0.0, 0.0, 1.0])];
     let line = json!([{"_class": "border", "isEnabled": true, "fillType": 0, "thickness": 1, "position": 1, "color": color(0.0, 0.0, 0.0, 0.5)}]);
@@ -410,12 +416,15 @@ fn borders_of_a_mask_within_the_budget() {
         let mut moved = 0;
         for limit in 4..24 {
             let (doc, _) = super::import_within_nodes(&z, "f", limit).unwrap();
-            let mut copies = doc.nodes().filter(|n| n.name == "Mask (drawn)" && n.fills.len() + n.strokes.len() + n.children.len() > 0);
-            // Taken out of the copy under what is clipped, they are both over it.
-            if copies.any(|n| !n.strokes.is_empty()) || !doc.nodes().any(|n| n.name.ends_with("(border)")) {
+            let over = doc.nodes().filter(|n| n.name.ends_with("(border)")).count();
+            let mask = doc.nodes().find(|n| n.is_mask);
+            let copy = doc.nodes().find(|n| n.name.starts_with("Mask") && !n.is_mask && !n.strokes.is_empty());
+            // Both over what is clipped, or, with room for the mask at all, still there under it.
+            if over < 2 {
+                assert!(mask.is_none() || copy.is_some(), "{kind}, {limit}: no border at all");
                 continue;
             }
-            assert_eq!(doc.nodes().filter(|n| n.name.ends_with("(border)")).count(), 2, "{kind}, {limit}");
+            assert_eq!(over, 2, "{kind}, {limit}");
             moved += 1;
         }
         assert!(moved > 0 && moved < 20, "{kind}: {moved}");
