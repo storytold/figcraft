@@ -250,7 +250,7 @@ impl StraightImage {
 }
 
 fn decode_straight(bytes: &[u8], target: ColorProfile, max_side: u32, max_bytes: u64) -> Option<StraightImage> {
-    if figcraft_format::jpeg::finer_than_first(bytes) {
+    if figcraft_format::jpeg::unsupported_sampling(bytes) {
         return None;
     }
     if let Some(p) = figcraft_format::video::poster(bytes) {

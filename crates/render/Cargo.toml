@@ -34,3 +34,5 @@ rayon = "1"
 figcraft-format = { workspace = true, features = ["test-support"] }
 # Mask tests share scenes with the SVG and PDF exporters'.
 figcraft-doc = { workspace = true, features = ["test-support"] }
+# Generate progressive CMYK samples in memory for the canvas and thumbnail decoders.
+jpeg-encoder = "0.7"

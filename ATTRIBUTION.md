@@ -17,6 +17,11 @@ MIT OR Apache-2.0. The optional libraries below are for use in documents.
 | `assets/libraries/` (`ui-kit.json`, `ui-kit.figcraft`) | FigCraft contributors | Original work: the built-in UI kit library, made in FigCraft by running the command script `ui-kit.json` with `figcraft-cli run` (see [`assets/libraries/README.md`](assets/libraries/README.md)); invented copy, shapes and colours, no images, no embedded fonts, no third-party kit | MIT OR Apache-2.0 | Text names Inter (OFL, from craft-fonts or the system); the font itself is not embedded |
 | `examples/*.figcraft` | FigCraft contributors | Synthetic demo documents built through FigCraft's command API; invented copy, shapes and vectors drawn from scratch, no images or embedded fonts | MIT OR Apache-2.0 | Text uses Inter (OFL, from craft-fonts or the system); no third-party artwork |
 
+The progressive CMYK JPEGs in `crates/render/src/jpeg_sampling_tests.rs` are original
+FigCraft test data (MIT OR Apache-2.0). The test encodes solid cyan pixels in memory with
+[`jpeg-encoder` 0.7.1](https://crates.io/crates/jpeg-encoder/0.7.1) from crates.io
+((MIT OR Apache-2.0) AND IJG, used under MIT AND IJG).
+
 ## Icon libraries downloaded on request
 
 | Path | Author | Source | Licence | Notes |
