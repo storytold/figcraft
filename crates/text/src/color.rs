@@ -176,8 +176,8 @@ impl Face {
         let (left, top) = placement(&strike, size, self.upem);
         // Scale the strike's own pixels to the requested size (the caller blits them 1:1).
         let scale = size / f64::from(strike.ppem_y.max(1.0));
-        let w = ((f64::from(width) * scale).round() as i64).clamp(1, MAX_PX_PER_EM as i64) as u32;
-        let h = ((f64::from(height) * scale).round() as i64).clamp(1, MAX_PX_PER_EM as i64) as u32;
+        let side = |v: u32| ((f64::from(v) * scale).round() as i64).clamp(1, MAX_PX_PER_EM as i64) as u32;
+        let (w, h) = if as_held { (width, height) } else { (side(width), side(height)) };
         let rgba = if (w, h) == (width, height) { rgba } else { scaled(&rgba, width, height, w, h)? };
         Some(ColorBitmap { width: w, height: h, left, top, em: size, rgba: rgba.into() })
     }
