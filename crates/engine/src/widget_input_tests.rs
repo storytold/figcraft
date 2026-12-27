@@ -191,6 +191,21 @@ fn double_clicking_a_field_edits_it_on_the_canvas() {
 }
 
 #[test]
+fn paste_properties_in_a_field_is_refused_and_the_typing_still_reaches_the_plugin() {
+    let (mut s, w) = session();
+    let field = node(&s, w).children[0];
+    let bold = idv(&ex(&mut s, "text.create", json!({"text": "Bold", "x": 400, "y": 400, "props": {"fontStyle": "Bold"}})));
+    ex(&mut s, "edit.copyProperties", json!({"id": bold}));
+    let undo = undo_len(&s);
+    textedit::begin(&mut s, field, None, false).unwrap();
+    textedit::insert(&mut s, "Hi").unwrap();
+    assert!(s.execute("edit.pasteProperties", &json!({})).is_err(), "a field's look is the widget's");
+    assert_eq!(s.ds().unwrap().text_edit.as_ref().map(|te| te.id), Some(field), "the edit goes on");
+    ex(&mut s, "text.edit.end", json!({}));
+    assert_eq!((state(&mut s, w), label(&s, w), undo_len(&s)), (json!({"label": "Hi"}), "Hi".into(), undo + 1), "one step, saved and drawn");
+}
+
+#[test]
 fn a_field_edit_syncs_in_a_live_session() {
     use crate::live_tests::{push, relay, serve_as, session as live};
     let (mut s, script) = live();

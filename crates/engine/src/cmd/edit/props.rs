@@ -778,56 +778,9 @@ pub(super) fn paint_paste(s: &mut Session, p: &Value, fills: bool) -> Result<Val
         return Err(EngineError::Disabled(cmd.into(), format!("the copied paint is a {what}")));
     }
     let ids = req_targets(cmd, s, p)?;
-    // A copied pattern pointing at a target or a layer inside it would make the layer pattern
-    // itself; `fill.pattern` refuses the same, and the renderer would drop the pattern. Its node id
-    // only names something in the file it was copied from, where it may be an unrelated layer.
-    if let figcraft_color::PaintKind::Pattern(pt) = &paint.kind {
-        if s.ds()?.uid != s.clipboard.paint_source_doc {
-            return Err(bad(cmd, "a pattern can't be pasted into another file"));
-        }
-        let doc = s.doc()?;
-        if ids.iter().any(|t| doc.is_ancestor(*t, NodeId(pt.source))) {
-            return Err(bad(cmd, "a layer can't be filled with itself or a layer inside it"));
-        }
-    }
-    // An image paint names its data by key; a copy from another file brings the data with it.
-    if let figcraft_color::PaintKind::Image(img) = &mut paint.kind {
-        let mut place = |copied: String| -> Result<String> {
-            if let Some(d) = s.clipboard.paint_images.get(&copied).cloned() {
-                let Some(raw) = d.bytes() else {
-                    return Err(bad(cmd, "copied image data is unavailable"));
-                };
-                let d = figcraft_doc::ImageData::new(raw.clone(), d.width, d.height);
-                let doc = s.doc_mut()?;
-                // The destination may already use that key for different data (other layers keep
-                // that image): the pasted paint takes the copied data's content hash instead. That key
-                // can be taken too — images are usually keyed by their hash, so the copied key often
-                // is that hash — and then a numbered variant of it. Image keys become archive member
-                // names, which keep only letters and digits, so the number is appended plainly.
-                let base = if doc.images.get(&copied).is_some_and(|existing| existing != &d) { figcraft_format::image_hash(&raw) } else { copied };
-                let mut key = base.clone();
-                let mut n = 0u32;
-                while doc.images.get(&key).is_some_and(|existing| existing != &d) {
-                    n = n.saturating_add(1);
-                    if n > 999 {
-                        return Err(bad(cmd, "no free image key for the copied image"));
-                    }
-                    key = format!("{base}{n}");
-                }
-                doc.images.entry(key.clone()).or_insert(d);
-                return Ok(key);
-            }
-            Ok(copied)
-        };
-        let previous = img.image.clone();
-        img.image = place(previous.clone())?;
-        if let Some(r) = &mut img.rendition {
-            if r.original == previous {
-                r.original = img.image.clone();
-            }
-            r.image = place(r.image.clone())?;
-        }
-    }
+    check_copied_pattern(cmd, s.doc()?, &paint, s.ds()?.uid == s.clipboard.paint_source_doc, &ids)?;
+    let images = s.clipboard.paint_images.clone();
+    place_copied_image(cmd, s.doc_mut()?, &images, &mut paint)?;
     let mut q = json!({"ids": ids, "paint": serde_json::to_value(paint).map_err(|e| bad(cmd, e.to_string()))?});
     if let Some(regions) = get(p, "regions") {
         q["regions"] = regions.clone();
@@ -845,6 +798,78 @@ pub(super) fn paint_paste(s: &mut Session, p: &Value, fills: bool) -> Result<Val
         }
     }
     Ok(out)
+}
+
+/// Refuse copied `paint` on layers `ids` when it is a pattern that can't go there. A pattern
+/// pointing at a target or a layer inside it would make the layer pattern itself; `fill.pattern`
+/// refuses the same, and the renderer would drop the pattern. Its node id only names something in
+/// the file it was copied from (`same_file`), where it may be an unrelated layer.
+pub(super) fn check_copied_pattern(
+    cmd: &str,
+    doc: &figcraft_doc::Document,
+    paint: &figcraft_color::Paint,
+    same_file: bool,
+    ids: &[NodeId],
+) -> Result<()> {
+    if let figcraft_color::PaintKind::Pattern(pt) = &paint.kind {
+        if !same_file {
+            return Err(bad(cmd, "a pattern can't be pasted into another file"));
+        }
+        // Deleted since the copy: nothing would be drawn.
+        if doc.node(NodeId(pt.source)).is_none_or(|n| n.is_page()) {
+            return Err(bad(cmd, "the copied pattern's source layer is gone"));
+        }
+        if ids.iter().any(|t| doc.is_ancestor(*t, NodeId(pt.source))) {
+            return Err(bad(cmd, "a layer can't be filled with itself or a layer inside it"));
+        }
+    }
+    Ok(())
+}
+
+/// An image paint names its data by key; a copy from another file brings the data with it
+/// (`images`, by the keys it was copied under): put it into `doc` and point `paint` at it.
+pub(super) fn place_copied_image(
+    cmd: &str,
+    doc: &mut figcraft_doc::Document,
+    images: &BTreeMap<String, figcraft_doc::ImageData>,
+    paint: &mut figcraft_color::Paint,
+) -> Result<()> {
+    let figcraft_color::PaintKind::Image(img) = &mut paint.kind else { return Ok(()) };
+    let mut place = |copied: String| -> Result<String> {
+        if let Some(d) = images.get(&copied) {
+            let Some(raw) = d.bytes() else {
+                return Err(bad(cmd, "copied image data is unavailable"));
+            };
+            let d = figcraft_doc::ImageData::new(raw.clone(), d.width, d.height);
+            // The destination may already use that key for different data (other layers keep
+            // that image): the pasted paint takes the copied data's content hash instead. That key
+            // can be taken too — images are usually keyed by their hash, so the copied key often
+            // is that hash — and then a numbered variant of it. Image keys become archive member
+            // names, which keep only letters and digits, so the number is appended plainly.
+            let base = if doc.images.get(&copied).is_some_and(|existing| existing != &d) { figcraft_format::image_hash(&raw) } else { copied };
+            let mut key = base.clone();
+            let mut n = 0u32;
+            while doc.images.get(&key).is_some_and(|existing| existing != &d) {
+                n = n.saturating_add(1);
+                if n > 999 {
+                    return Err(bad(cmd, "no free image key for the copied image"));
+                }
+                key = format!("{base}{n}");
+            }
+            doc.images.entry(key.clone()).or_insert(d);
+            return Ok(key);
+        }
+        Ok(copied)
+    };
+    let previous = img.image.clone();
+    img.image = place(previous.clone())?;
+    if let Some(r) = &mut img.rendition {
+        if r.original == previous {
+            r.original = img.image.clone();
+        }
+        r.image = place(r.image.clone())?;
+    }
+    Ok(())
 }
 
 pub(super) fn pattern_fill(s: &mut Session, p: &Value) -> Result<Value> {

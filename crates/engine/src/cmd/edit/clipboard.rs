@@ -249,6 +249,7 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
     // still pastes afterwards.
     let props = s.clipboard.props.take();
     let props_source_doc = s.clipboard.props_source_doc;
+    let props_images = std::mem::take(&mut s.clipboard.props_images);
     let paint = s.clipboard.paint.take();
     let stroke = s.clipboard.stroke.take();
     let paint_images = std::mem::take(&mut s.clipboard.paint_images);
@@ -261,6 +262,7 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
         images,
         props,
         props_source_doc,
+        props_images,
         paint,
         stroke,
         paint_images,
@@ -875,12 +877,25 @@ pub(super) fn copy_props_of(doc: &Document, id: NodeId) -> Value {
     }
     if let NodeKind::Text(t) = &n.kind {
         v["textStyle"] = json!(n.styles.text);
-        v["fontFamily"] = json!(t.style.font_family);
-        v["fontStyle"] = json!(t.style.font_style);
-        v["fontSize"] = json!(t.style.font_size);
-        v["fontVariations"] = json!(t.style.variations);
-        v["lineHeight"] = serde_json::to_value(t.style.line_height).unwrap_or(Value::Null);
-        v["letterSpacing"] = serde_json::to_value(t.style.letter_spacing).unwrap_or(Value::Null);
+        // The look its chars show when they all show one (a run over every char, the base left
+        // only under deleted ones), else the layer's own.
+        let first = t.style_at(0);
+        let same = |o: &figcraft_doc::TextStyle| {
+            (&o.font_family, &o.font_style, o.font_size, &o.variations, o.line_height, o.letter_spacing)
+                == (&first.font_family, &first.font_style, first.font_size, &first.variations, first.line_height, first.letter_spacing)
+        };
+        let st = if t.spans().iter().all(|(_, _, o)| same(o)) { first } else { &t.style };
+        v["fontFamily"] = json!(st.font_family);
+        v["fontStyle"] = json!(st.font_style);
+        v["fontSize"] = json!(st.font_size);
+        v["fontVariations"] = json!(st.variations);
+        v["lineHeight"] = serde_json::to_value(st.line_height).unwrap_or(Value::Null);
+        v["letterSpacing"] = serde_json::to_value(st.letter_spacing).unwrap_or(Value::Null);
+        // The fill every character shows when it isn't the layer's (all of them coloured while
+        // editing): what a paste onto chars gives them.
+        if let Some(f) = crate::cmd::lists::character_fills(n).filter(|f| *f != n.fills) {
+            v["textFills"] = json!(f);
+        }
     }
     v
 }
@@ -893,7 +908,20 @@ pub(super) fn copy_props(s: &mut Session, p: &Value) -> Result<Value> {
 fn store_layer_props(s: &mut Session, id: NodeId) -> Result<&Value> {
     let ds = s.ds()?;
     let props = copy_props_of(&ds.doc, id);
+    // The images its paints show go along, for a paste into another file (one whose data can't be
+    // read stays named by its key only).
+    let mut images = BTreeMap::new();
+    for p in ds.doc.node(id).into_iter().flat_map(layer_paints) {
+        if let figcraft_color::PaintKind::Image(img) = &p.kind {
+            for key in img.assets() {
+                if let Some(d) = ds.doc.images.get(key).and_then(|d| d.materialize()) {
+                    images.insert(key.to_owned(), d);
+                }
+            }
+        }
+    }
     s.clipboard.props_source_doc = ds.uid;
+    s.clipboard.props_images = images;
     Ok(s.clipboard.props.insert(props))
 }
 
@@ -923,6 +951,8 @@ fn without_links(mut props: Value) -> Value {
 /// properties only to text, the corners only to a layer with corners.
 pub(crate) fn apply_copied_props(cmd: &str, doc: &mut Document, id: NodeId, props: &Value) -> Result<()> {
     let mut m = props.as_object().cloned().unwrap_or_default();
+    // The characters' own fill is for a paste onto chars; a layer takes the layer's fills.
+    m.remove("textFills");
     let n = doc.get(id)?;
     let (is_text, corners, frame) = (matches!(n.kind, NodeKind::Text(_)), n.kind.has_corner_radius(), n.kind.is_frame_like());
     let takes = |k: &str| {
@@ -1006,10 +1036,157 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
     if s.ds()?.uid != s.clipboard.props_source_doc {
         props = without_links(props);
     }
+    // While text is edited, its selected chars take the copied look, or with a collapsed caret the
+    // run of one style around it (the chars typing there would match).
     let ids = req_targets("edit.pasteProperties", s, p)?;
+    if let Some((id, a, b)) = crate::textedit::selected_range(s)
+        && ids == [id]
+    {
+        // A widget's field is its plugin's value, drawn in the widget's look: the typing stays to
+        // go to the widget when editing ends.
+        if crate::widgets::field_of(s.doc()?, id).is_some() {
+            return Err(EngineError::Disabled("edit.pasteProperties".into(), "a widget's field takes no formatting".into()));
+        }
+        let Some(t) = s.doc()?.get(id)?.kind.text() else { return ok() };
+        let (a, b) = if a < b { (a, b) } else { run_around(t, a) };
+        // A text made for this edit with nothing typed in it yet goes when the edit ends (a board
+        // object's stays): it is no step of its own.
+        let blank = t.characters.trim().is_empty()
+            && s.ds()?.text_edit.as_ref().is_some_and(|te| te.created)
+            && crate::board::owner_of_text(s.doc()?, id).is_none();
+        // Tried on the file as it is first, each step checked as it will be recorded: the typing
+        // (gone to the other variants as ending the edit sends it) from the edit's start, then the
+        // paste from the typing. A refusal leaves the edit, its typing and the history as they were.
+        let shown = s.ds()?.doc.clone();
+        let start = s.ds()?.interaction.as_ref().map_or_else(|| shown.clone(), |it| it.doc.clone());
+        let tried = (|| {
+            if !blank {
+                mirror_typing(s, id)?;
+                s.check_recorded_edit("edit.pasteProperties", start)?;
+            }
+            let typed = s.ds()?.doc.clone();
+            paste_on_shown_chars(s, id, a, b, &props)?;
+            s.check_recorded_edit("edit.pasteProperties", typed)
+        })();
+        if tried.is_err() || !blank {
+            s.ds_mut()?.doc = shown;
+        }
+        tried?;
+        // There the paste gives what is typed next its look, in the editing's own step.
+        if blank {
+            return ok();
+        }
+        // The typing so far is a step (the other variants' text too, as ending the edit makes it),
+        // the paste is a step of its own, and editing goes on with the same chars selected.
+        crate::textedit::checkpoint(s)?;
+        let ds = s.ds_mut()?;
+        // Its making is a step now: emptied later, the text goes in a step of its own.
+        if let Some(te) = ds.text_edit.as_mut() {
+            te.created = false;
+        }
+        let (selection, page, uid) = (ds.selection.clone(), ds.page, ds.uid);
+        let pasted = paste_on_shown_chars(s, id, a, b, &props);
+        // A paste that changed nothing (the same look again) is no step.
+        if let Ok(before) = &pasted
+            && *s.doc()? != **before
+        {
+            s.record(uid, Some("Paste properties"), before.clone(), selection, page);
+        }
+        crate::textedit::resume(s)?;
+        pasted?;
+        return ok();
+    }
     let doc = s.doc_mut()?;
     for i in ids {
         apply_copied_props("edit.pasteProperties", doc, i, &props)?;
     }
     ok()
+}
+
+/// The chars of `t` in the run of one style the caret at `caret` types in. Between two runs it is
+/// the one a char typed there joins, as the text's own typing rules decide. None when it joins
+/// none (just after a mention, whose look typing doesn't take): the empty range at the caret.
+fn run_around(t: &figcraft_doc::TextData, caret: usize) -> (usize, usize) {
+    let mut typed = t.clone();
+    typed.replace_range(caret, caret, "x");
+    let joins = typed.style_at(caret.min(t.char_count()));
+    let spans = t.spans();
+    spans.iter().find(|(a, b, st)| *a <= caret && caret <= *b && **st == *joins).map_or((caret, caret), |(a, b, _)| (*a, *b))
+}
+
+/// Send the typing in text layer `id` to the matching layers of the other variants, as ending the
+/// edit does when variants are edited together.
+fn mirror_typing(s: &mut Session, id: NodeId) -> Result<()> {
+    let ds = s.ds_mut()?;
+    if ds.view.variant_multi_edit
+        && let Some(start) = ds.interaction.as_ref().map(|it| it.doc.clone())
+    {
+        let typed = ds.doc.clone();
+        let doc = ds.doc_mut();
+        crate::components::mirror_variant_edits(doc, &start, crate::components::VariantEdit { text: Some(id), ..Default::default() });
+        crate::normalize(doc, &typed);
+    }
+    Ok(())
+}
+
+/// Give chars `a..b` of text layer `id`, in the file shown, the copied properties (`props`), and
+/// normalise it. Returns the file as it was.
+fn paste_on_shown_chars(s: &mut Session, id: NodeId, a: usize, b: usize, props: &Value) -> Result<std::sync::Arc<Document>> {
+    let images = s.clipboard.props_images.clone();
+    let same_file = s.ds()?.uid == s.clipboard.props_source_doc;
+    let ds = s.ds_mut()?;
+    let before = ds.doc.clone();
+    let doc = ds.doc_mut();
+    paste_props_on_chars(doc, id, a, b, props, &images, same_file)?;
+    crate::normalize(doc, &before);
+    Ok(before)
+}
+
+/// Give chars `a..b` of text layer `id` what of the copied properties (`props`) chars can hold:
+/// the font, size, line height, letter spacing, the fill as their own (with the image data it
+/// names, from `images`; a pattern only from the same file, `same_file`) and the text style link.
+/// The layer's own look (strokes, effects, opacity) is the layer's, and stays.
+fn paste_props_on_chars(
+    doc: &mut Document,
+    id: NodeId,
+    a: usize,
+    b: usize,
+    props: &Value,
+    images: &BTreeMap<String, ImageData>,
+    same_file: bool,
+) -> Result<()> {
+    const CHAR_KEYS: [&str; 6] = ["fontFamily", "fontStyle", "fontSize", "fontVariations", "lineHeight", "letterSpacing"];
+    let mut m: serde_json::Map<String, Value> =
+        CHAR_KEYS.iter().filter_map(|k| props.get(*k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone()))).collect();
+    if let Some(f) = props.get("textFills").or_else(|| props.get("fills")) {
+        let mut fills: Vec<figcraft_color::Paint> = serde_json::from_value(f.clone()).map_err(|e| bad("edit.pasteProperties", e.to_string()))?;
+        for p in &mut fills {
+            super::props::check_copied_pattern("edit.pasteProperties", doc, p, same_file, &[id])?;
+            super::props::place_copied_image("edit.pasteProperties", doc, images, p)?;
+        }
+        m.insert("textFills".into(), json!(fills));
+    }
+    m.insert("start".into(), json!(a));
+    m.insert("end".into(), json!(b));
+    // The layer's typography variables would write their value back over the pasted chars.
+    let bound = crate::cmd::styles::bound_before(doc, &[id]);
+    crate::cmd::props::apply("edit.pasteProperties", doc, id, &m)?;
+    crate::cmd::styles::detach_edited(doc, &bound);
+    // A text style the file doesn't have (deleted since the copy, or another file's) isn't linked.
+    if let Some(link) = props.get("textStyle") {
+        let link = link.as_str().filter(|sid| doc.style(sid).is_some()).map(str::to_string);
+        let n = doc.get_mut(id)?;
+        if let NodeKind::Text(t) = &mut n.kind {
+            // A layer linked as a whole with no link on its chars (imported) links them first, so
+            // the chars outside the paste keep the style.
+            if let Some(sid) = n.styles.text.clone().filter(|_| t.text_style_link() == Some(None)) {
+                let len = t.char_count();
+                t.restyle(0, len, |st| st.style_id = Some(sid.clone()));
+            }
+            t.restyle(a, b, |st| st.style_id = link.clone());
+            // The layer's link is the one all its chars share, as normalising keeps it.
+            n.styles.text = t.text_style_link().flatten().map(str::to_string);
+        }
+    }
+    Ok(())
 }

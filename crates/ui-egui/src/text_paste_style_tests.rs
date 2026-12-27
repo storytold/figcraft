@@ -158,3 +158,180 @@ fn the_chord_matches_the_style_though_its_keys_are_up_by_the_paste() {
     assert_eq!(t.characters, "TargetBold");
     assert!(t.runs.is_empty(), "the destination's look");
 }
+
+/// Editing "one two" with chars `a..b` selected, the properties of a bold label copied and other
+/// characters on the system clipboard.
+fn copied_properties(a: usize, b: usize) -> (Ui, NodeId) {
+    let mut s = Session::new();
+    let label = layer(&mut s, "Label", 24.0, 0.0);
+    s.execute("node.set", &json!({"ids": [label.0], "props": {"fontStyle": "Bold"}})).unwrap();
+    s.execute("edit.copyProperties", &json!({"id": label.0})).unwrap();
+    let target = layer(&mut s, "one two", 12.0, 100.0);
+    textedit::begin(&mut s, target, Some(a), false).unwrap();
+    textedit::set_caret(&mut s, b, true).unwrap();
+    let mut u = Ui::new(s);
+    u.app.services = Box::new(Clipboard(Rc::new(RefCell::new("junk".into()))));
+    (u, target)
+}
+
+const PROPS_CHORD: Modifiers = Modifiers { alt: true, command: true, mac_cmd: true, ..Modifiers::NONE };
+
+fn props_key() -> Event {
+    Event::Key { key: Key::V, physical_key: Some(Key::V), pressed: true, repeat: false, modifiers: PROPS_CHORD }
+}
+
+#[test]
+fn alt_cmd_v_pastes_copied_properties_onto_the_selected_word() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let (mut u, target) = copied_properties(4, 7);
+    u.frame_with(vec![props_key()], PROPS_CHORD);
+    let t = text(&u, target);
+    assert_eq!(t.characters, "one two", "the clipboard's characters stay out");
+    assert_eq!(t.style_at(5).font_style, "Bold");
+    assert_eq!(t.style_at(0).font_style, "Regular", "only the word changes");
+}
+
+#[test]
+fn the_browsers_paste_event_with_the_chord_pastes_properties_at_the_caret() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let (mut u, target) = copied_properties(2, 2);
+    u.frame_with(vec![props_key(), Event::Paste("junk".into())], PROPS_CHORD);
+    let t = text(&u, target);
+    assert_eq!(t.characters, "one two", "the clipboard's characters stay out");
+    assert_eq!(t.style_at(0).font_style, "Bold", "the run at the caret takes the copy");
+}
+
+#[test]
+fn a_reassigned_paste_properties_shortcut_takes_over_while_editing() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let (mut u, target) = copied_properties(4, 7);
+    u.app.run("pref.shortcut", json!({"id": "edit.pasteProperties", "keys": ["Alt+Shift+F9"]}));
+    u.frame_with(vec![props_key()], PROPS_CHORD);
+    let old_chord = text(&u, target);
+    let held = Modifiers { alt: true, shift: true, ..Modifiers::NONE };
+    let f9 = Event::Key { key: Key::F9, physical_key: Some(Key::F9), pressed: true, repeat: false, modifiers: held };
+    u.frame_with(vec![f9], held);
+    let new_chord = text(&u, target);
+    // Back to the default before asserting, so a failure leaves no other test with these keys.
+    u.app.run("pref.shortcut", json!({"id": "edit.pasteProperties", "reset": true}));
+
+    assert_eq!(old_chord.characters, "one junk", "the old chord pastes the characters, matching the style");
+    assert_eq!(old_chord.style_at(5).font_style, "Regular");
+    assert_eq!(new_chord.characters, "one junk", "the new chord pastes no characters");
+    assert_eq!(new_chord.style_at(5).font_style, "Bold", "and gives the run at the caret the copied look");
+}
+
+#[test]
+fn during_a_composition_the_chord_is_the_imes() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    // On the desktop the chord comes alone; in the browser with a paste event.
+    for paste in [None, Some(Event::Paste("junk".into()))] {
+        let (mut u, target) = copied_properties(4, 7);
+        textedit::preedit(&mut u.app.session, "k", None).unwrap();
+        let events = [Some(props_key()), paste, Some(Event::Ime(egui::ImeEvent::Commit("か".into())))];
+        u.frame_with(events.into_iter().flatten().collect(), PROPS_CHORD);
+        let t = text(&u, target);
+        assert_eq!(t.characters, "one か", "only the composition lands, no clipboard characters");
+        assert!(t.spans().iter().all(|(_, _, st)| st.font_style != "Bold"), "no properties pasted");
+    }
+}
+
+#[test]
+fn paste_properties_on_cmd_v_takes_the_desktops_paste_event() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let cmd = Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE };
+    let pressed = Event::ModifiersChanged(cmd);
+    let let_go = Event::ModifiersChanged(Modifiers::NONE);
+    // The desktop sends Cmd/Ctrl+V as a paste event alone (its keys swallowed), an image paste
+    // event for an image, and Cmd/Ctrl can be let go before the frame handles it. A clipboard
+    // that answers later hands the payload over in a later frame, the keys up by then; the
+    // browser's image paste takes the key away, and its image comes frames later too.
+    let mut cases: Vec<(Vec<Event>, Modifiers, Event)> = Vec::new();
+    for paste in [Event::Paste("junk".into()), Event::PasteImage(Default::default())] {
+        cases.push((vec![pressed.clone(), paste.clone(), let_go.clone()], Modifiers::NONE, let_go.clone()));
+        cases.push((vec![pressed.clone(), let_go.clone()], Modifiers::NONE, paste.clone()));
+    }
+    cases.push((Vec::new(), cmd, Event::PasteImage(Default::default())));
+    let mut runs = Vec::new();
+    for (request, held, delivered) in cases {
+        let (mut u, target) = copied_properties(4, 7);
+        u.app.run("pref.shortcut", json!({"id": "edit.pasteProperties", "keys": ["Cmd+V"], "replace": true}));
+        u.frame_with(request, held);
+        u.frame_with(vec![delivered], Modifiers::NONE);
+        let pasted = text(&u, target);
+        u.app.run("edit.undo", json!({}));
+        runs.push((pasted, text(&u, target)));
+        // Back to the defaults before asserting, so a failure leaves no other test with these keys.
+        u.app.run("pref.shortcut", json!({"id": "edit.pasteProperties", "reset": true}));
+        u.app.run("pref.shortcut", json!({"id": "edit.paste", "reset": true}));
+    }
+
+    for (pasted, undone) in runs {
+        assert_eq!(pasted.characters, "one two", "the clipboard's characters stay out");
+        assert_eq!(pasted.style_at(5).font_style, "Bold", "the word takes the copied look");
+        assert_eq!(pasted.style_at(0).font_style, "Regular", "only the word");
+        assert_eq!((undone.characters.as_str(), undone.style_at(5).font_style.as_str()), ("one two", "Regular"), "one undo takes it back");
+    }
+}
+
+#[test]
+fn input_beside_the_properties_chord_keeps_its_own_meaning() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let (mut u, target) = copied_properties(4, 7);
+    u.app.run("pref.shortcut", json!({"id": "edit.pasteProperties", "keys": ["Alt+Shift+F9"]}));
+    let held = Modifiers { alt: true, shift: true, ..Modifiers::NONE };
+    let f9 = Event::Key { key: Key::F9, physical_key: Some(Key::F9), pressed: true, repeat: false, modifiers: held };
+    let x = Event::Key { key: Key::X, physical_key: Some(Key::X), pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    // F9 types nothing: the letter typed after it in the same frame is the letter's.
+    u.frame_with(vec![f9, x, Event::Text("x".into())], Modifiers::NONE);
+    let typed = text(&u, target);
+    u.app.run("pref.shortcut", json!({"id": "edit.pasteProperties", "reset": true}));
+    assert_eq!(typed.characters, "one x");
+}
+
+#[test]
+fn a_rich_paste_beside_the_default_properties_chord_keeps_its_formatting() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let (mut u, target, _) = copy_the_bold_word();
+    // The target's own look copied: the chord's paste leaves "Target" as it is.
+    u.app.session.execute("edit.copyProperties", &json!({"id": target.0})).unwrap();
+    // The browser's chord, its key and its own paste event, then an ordinary paste of FigCraft's
+    // copied characters, in one frame.
+    let chord = [props_key(), Event::Paste("Bold".into()), Event::ModifiersChanged(Modifiers::NONE)];
+    u.frame_with(chord.into_iter().chain([Event::Paste("Bold".into())]).collect(), Modifiers::NONE);
+    let t = text(&u, target);
+    assert_eq!(t.characters, "TargetBold");
+    assert_eq!((t.style_at(6).font_style.as_str(), t.style_at(6).font_size), ("Bold", 24.0), "the pasted characters keep their look");
+}
+
+#[test]
+fn a_desktop_paste_after_the_properties_chord_in_one_frame_keeps_its_formatting() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let (mut u, target, _) = copy_the_bold_word();
+    u.app.session.clipboard.props = Some(json!({"fontSize": 40}));
+    u.app.session.clipboard.props_source_doc = u.app.session.ds().unwrap().uid;
+    // On the desktop the chord's keys come through, press and release, with no paste event; a plain
+    // Cmd/Ctrl+V then comes as a paste event alone.
+    let cmd = Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE };
+    let release = Event::Key { key: Key::V, physical_key: Some(Key::V), pressed: false, repeat: false, modifiers: PROPS_CHORD };
+    u.frame_with(vec![props_key(), release, Event::ModifiersChanged(cmd), Event::Paste("Bold".into())], cmd);
+    let t = text(&u, target);
+    assert_eq!(t.characters, "TargetBold", "the paste lands");
+    assert_eq!(t.style_at(0).font_size, 40.0, "the properties went on the run at the caret");
+    assert_eq!((t.style_at(6).font_style.as_str(), t.style_at(6).font_size), ("Bold", 24.0), "the pasted characters keep their look");
+}
+
+#[test]
+fn a_paste_before_the_properties_chord_in_one_frame_still_lands() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let (mut u, target) = copied_properties(4, 7);
+    u.app.run("pref.shortcut", json!({"id": "edit.pasteProperties", "keys": ["Alt+Shift+F9"]}));
+    let held = Modifiers { alt: true, shift: true, ..Modifiers::NONE };
+    let f9 = Event::Key { key: Key::F9, physical_key: Some(Key::F9), pressed: true, repeat: false, modifiers: held };
+    u.frame_with(vec![Event::Paste("junk".into()), f9], held);
+    let t = text(&u, target);
+    u.app.run("pref.shortcut", json!({"id": "edit.pasteProperties", "reset": true}));
+
+    assert_eq!(t.characters, "one junk", "the paste lands");
+    assert_eq!(t.style_at(5).font_style, "Bold", "and then the properties");
+}
