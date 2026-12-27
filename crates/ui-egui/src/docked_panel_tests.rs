@@ -44,6 +44,42 @@ fn click(u: &mut Ui, at: Pos2) {
 }
 
 #[test]
+fn closing_a_pinned_plugin_leaves_a_launcher_until_it_is_unpinned() {
+    let mut u = Ui::new(session(Some("sidebar")));
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let pin = find(&mut u, "Pin Docked test for this session").expect("pin the panel");
+    click(&mut u, pin);
+    let launcher = "Docked test — open pinned plugin";
+    assert!(find(&mut u, launcher).is_none(), "no launch while running");
+    let close = find(&mut u, "Close Icon browser").unwrap();
+    click(&mut u, close);
+    assert!(u.app.session.plugins.panel(ID).is_none());
+    let launch = find(&mut u, launcher).expect("still on the rail");
+    assert!(launch.x < u.app.canvas.rect.min.x);
+    let press = |u: &mut Ui, key, modifiers| {
+        let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        u.frame(vec![event(true), event(false)]);
+        u.frame(vec![]);
+    };
+    press(&mut u, egui::Key::F6, egui::Modifiers::SHIFT);
+    for _ in 0..50 {
+        if crate::a11y::focused_name(&u.ctx) == launcher {
+            break;
+        }
+        press(&mut u, egui::Key::Tab, egui::Modifiers::NONE);
+    }
+    assert_eq!(crate::a11y::focused_name(&u.ctx), launcher);
+    press(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(u.app.session.plugins.panel(ID).is_some());
+    let unpin = find(&mut u, "Unpin Docked test").unwrap();
+    click(&mut u, unpin);
+    let close = find(&mut u, "Close Icon browser").unwrap();
+    click(&mut u, close);
+    assert!(find(&mut u, launcher).is_none());
+}
+
+#[test]
 fn a_docked_panel_opens_the_plugins_tab_in_the_sidebar() {
     let mut u = Ui::new(session(Some("sidebar")));
     u.ctx.enable_accesskit();

@@ -92,6 +92,13 @@ different plugins open side by side (leftwards from the first, three to a row);
 running a plugin again replaces its own panel. An open panel costs nothing while nobody uses it (no
 frames are drawn).
 
+**Pinned shortcuts.** Use the star beside a sidebar panel’s close button to pin its command.
+Close the panel to see its launcher on the left rail. Opening the shortcut asks for parameters
+again. No plugin runs at startup. Pins for plugins installed on disk survive a restart, while
+in-memory plugins keep them for this session only. Unpin with the star or in Manage plugins.
+Removing or replacing an installation clears its shortcut. `plugin.list` includes the
+`pinnedCommand` for each pin.
+
 **Docked panels.** A panel whose spec says `"placement": "sidebar"` shows in the left sidebar
 instead, under a Plugins tab on the rail beside File and Assets (the tab is there only while such a
 panel is open). A newly docked panel opens the sidebar on that tab; the panels of several plugins
@@ -319,6 +326,7 @@ plugins: import them in the script.
 | `plugin.ui` | `{id?}` | Plugin `id`'s open panel: `{plugin, command, title, placement, controls, values}` (`values`: every field's current value by name), or null. Without `id`, the panel opened last. |
 | `plugin.event` | `{id, changes: true}` | Delivers pending editor changes to an API 16 panel. Returns null when nothing is pending or a gesture is in progress. |
 | `plugin.event` | `{id, control, value?}` | Uses a control of plugin `id`'s open panel, as a click would: a button (no `value`), or a field set to `value` (checked like a parameter: a number is clamped, a list or menu value must be one of its options, a colour must be hex). The plugin is called back; returns like `plugin.run`. |
+| `plugin.pin` | `{id, pinned}` | With `true`, keeps the command that opened a sidebar panel as a shortcut. With `false`, removes it even when the panel is closed. Returns `{pinnedCommand, sessionOnly}`. |
 | `plugin.close` | `{id}` | Closes plugin `id`'s panel and ends its session. `{closed}` says whether one was open. |
 | `plugins.runLast` | `{}` | Runs the last plugin command again. |
 | `plugins.manage` | `{}` | Opens the Plugins window; returns the list like `plugin.list`. |

@@ -113,6 +113,7 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     y += 44.0;
     ui.painter().line_segment([pos2(r.min.x + 18.0, y), pos2(r.max.x - 18.0, y)], Stroke::new(1.0, t.border));
     y += 12.0;
+    focused |= pinned_launchers(app, ui, &mut y, &t);
     let mut items = vec![
         (Icon::Page, tr("File"), Some(LeftTab::File)),
         (Icon::Assets, tr("Assets"), Some(LeftTab::Assets)),
@@ -169,6 +170,60 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
             }
         }
         y += 68.0;
+    }
+    focused
+}
+
+/// A pin is a launcher only while the panel is closed. Even a panel in another window
+/// must not be restarted: that would drop the running module's state.
+fn pinned_launchers(app: &mut FigApp, ui: &mut Ui, y: &mut f32, t: &Tokens) -> bool {
+    use crate::widgets::plugin_tile::{TILE, plugin_tile};
+
+    let pins: Vec<_> = app
+        .session
+        .prefs
+        .plugins
+        .iter()
+        .filter_map(|p| {
+            let command = p.pinned_command.as_deref()?;
+            app.session.plugins.panel(&p.manifest.id).is_none().then_some((&p.manifest, command))
+        })
+        .collect();
+    if pins.is_empty() {
+        return false;
+    }
+    let rail = ui.max_rect();
+    let height = 48.0 * pins.len().min(2) as f32;
+    let bounds = Rect::from_min_size(pos2(rail.min.x, *y), vec2(rail.width(), height));
+    *y += height + 6.0;
+    let mut strip = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+    let mut launch = None;
+    let mut focused = false;
+    egui::ScrollArea::vertical().id_salt("pinned_launchers").auto_shrink([false, false]).show(&mut strip, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (m, command) in pins {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+            let name = trf("{name} — open pinned plugin", &[("name", &m.name)]);
+            let resp = ui.interact(rect, ui.scope_id().with(("launch", &m.id)), Sense::click()).tip(&name);
+            if resp.gained_focus() {
+                resp.scroll_to_me(None);
+            }
+            focused |= resp.has_focus();
+            if resp.hovered() {
+                ui.painter().rect_filled(rect.shrink(2.0), CornerRadius::same(5), t.hover);
+            }
+            if ui.is_rect_visible(rect) {
+                plugin_tile(ui, t, &app.session, m, Rect::from_center_size(rect.center_top() + vec2(0.0, 15.0), Vec2::splat(TILE)));
+                let label = crate::widgets::elide_font(ui, &m.name, (rect.width() - 6.0).max(0.0), regular(10.0));
+                ui.painter().text(rect.center_top() + vec2(0.0, 35.0), Align2::CENTER_CENTER, label, regular(10.0), t.text);
+            }
+            if resp.clicked() {
+                launch = Some((m.id.clone(), command.to_string()));
+            }
+        }
+    });
+    if let Some((id, command)) = launch {
+        crate::plugins_ui::start(app, &id, &command);
     }
     focused
 }

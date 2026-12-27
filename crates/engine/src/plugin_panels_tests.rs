@@ -1119,3 +1119,32 @@ fn closing_or_removing_ends_the_session_and_panels_open_side_by_side() {
     ex(&mut s, "plugin.close", json!({"id": "org.test.a"}));
     assert_eq!(ui(&mut s), Value::Null);
 }
+
+#[test]
+fn a_sidebar_pin_remembers_its_opening_command_without_running_it_on_restart() {
+    let dir = crate::plugins_tests::TempDir(std::env::temp_dir().join(format!("figcraft-panel-pin-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let mut m = v2("tools");
+    m["commands"] = json!([{"id":"other","label":"Other"},{"id":"browse","label":"Browse"}]);
+    let mut spec = panel("Browse");
+    spec["placement"] = json!("sidebar");
+    let mut w = Wat::default();
+    let show = w.show(&spec);
+    std::fs::write(dir.0.join("plugin.wasm"), w.build(&[show])).unwrap();
+    std::fs::write(dir.0.join("figcraft-plugin.json"), m.to_string()).unwrap();
+    let mut s = Session::new();
+    let path = json!({"path":dir.0});
+    ex(&mut s, "plugin.import", path.clone());
+    let pin = json!({"id":"tools","pinned":true});
+    assert!(s.execute("plugin.pin", &pin).is_err());
+    ex(&mut s, "plugin.run", json!({"id":"tools","command":"browse"}));
+    ex(&mut s, "plugin.pin", pin);
+    let mut fresh = Session::new();
+    fresh.prefs = serde_json::from_value(serde_json::to_value(&s.prefs).unwrap()).unwrap();
+    assert!(fresh.plugins.panel("tools").is_none());
+    let list = |s: &mut Session| ex(s, "plugin.list", json!({}))["plugins"][0]["pinnedCommand"].clone();
+    assert_eq!(list(&mut fresh), "browse");
+    ex(&mut fresh, "plugin.remove", json!({"id":"tools"}));
+    ex(&mut fresh, "plugin.import", path);
+    assert!(list(&mut fresh).is_null());
+}
