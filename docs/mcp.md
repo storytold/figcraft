@@ -1131,6 +1131,7 @@ missing (keys no layer is named), files?, errors?}`. `errors` lists the exports 
 
 For a different picture in each copy, use `{"Photo": {"image": "…"}}` with the `image` key
 returned by `image.place` in this document. The top image fill keeps its crop and adjustments.
+Text uses the fills shared by its characters. Different fills across characters are refused.
 A layer without an image gets one above its existing fills. Use either `image` or `fill` for
 a layer. Unknown or unavailable images stop the batch before any copies or exports are made.
 The command accepts only document image keys for this field, never paths or URLs.

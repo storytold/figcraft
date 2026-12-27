@@ -172,7 +172,8 @@ fn fill_image(s: &mut Session, id: NodeId, image: &str) -> Result<()> {
     if !crate::cmd::create::accepts_image_fill(&node.kind) {
         return Err(bad(CMD, format!("{} cannot take an image fill", node.name)));
     }
-    if let Some((index, paint)) = node.fills.iter().enumerate().rfind(|(_, p)| matches!(p.kind, PaintKind::Image(_))) {
+    let fills = crate::cmd::lists::displayed_fills(node).ok_or_else(|| bad(CMD, format!("{} has different fills across characters", node.name)))?;
+    if let Some((index, paint)) = fills.iter().enumerate().rfind(|(_, p)| matches!(p.kind, PaintKind::Image(_))) {
         let mut paint = paint.clone();
         crate::cmd::image::set_image(&mut paint, image);
         s.execute("fill.set", &json!({"id":id, "index":index, "paint":paint}))?;

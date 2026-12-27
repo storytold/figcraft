@@ -199,3 +199,37 @@ fn rows_reuse_document_images_across_sizes_and_keep_the_templates_crop() {
         assert_eq!(s.doc().unwrap().node(s.page().unwrap()).unwrap().children, before, "the whole batch rolls back");
     }
 }
+
+#[test]
+fn an_image_row_uses_the_characters_shared_crop_and_refuses_mixed_fills() {
+    use base64::Engine as _;
+    use figcraft_color::{ImageScaleMode, Paint, PaintKind};
+
+    let mut s = Session::new();
+    let f = post(&mut s);
+    let title = |s: &Session, frame| {
+        let doc = s.doc().unwrap();
+        doc.subtree(frame).into_iter().find(|id| doc.node(*id).unwrap().name == "Title").unwrap()
+    };
+    let id = title(&s, f);
+    let bytes = figcraft_render::encode_png(&figcraft_render::Pixmap::new(4, 3).unwrap()).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let key = ex(&mut s, "image.place", json!({"data":data,"x":-30,"y":0}))["image"].as_str().unwrap().to_owned();
+    let mut paint = Paint::image("old", ImageScaleMode::Crop);
+    let PaintKind::Image(ref mut image) = paint.kind else { panic!() };
+    image.crop = Some([0.6, 0.0, 0.0, 0.5, 0.2, 0.1]);
+    let NodeKind::Text(t) = &mut s.doc_mut().unwrap().get_mut(id).unwrap().kind else { panic!() };
+    t.style.fills = Some(vec![paint.clone()]);
+    let params = json!({"id":f,"rows":[{"Title":{"image":key}}]});
+    let out = ex(&mut s, "data.fill", params.clone());
+    let copy = crate::params::id_of(&out["ids"][0]).unwrap();
+    let displayed = crate::cmd::lists::displayed_fills(s.doc().unwrap().node(title(&s, copy)).unwrap()).unwrap();
+    let PaintKind::Image(ref mut image) = paint.kind else { panic!() };
+    image.image = key;
+    assert_eq!(displayed, &[paint]);
+    s.undo().unwrap();
+    ex(&mut s, "text.style", json!({"id":id, "start":1,"end":3,"textFills":["#FF0000"]}));
+    let before = s.doc().unwrap().node(s.page().unwrap()).unwrap().children.clone();
+    assert!(s.execute("data.fill", &params).is_err());
+    assert_eq!(s.doc().unwrap().node(s.page().unwrap()).unwrap().children, before);
+}
