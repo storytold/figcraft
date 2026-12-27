@@ -717,6 +717,31 @@ pub struct TextData {
     /// that sets it slightly wider doesn't move it and the layers around it on the next edit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_size: Option<Box<SavedSize>>,
+    /// Lines are measured as the system's own text layout measures them, which the app this text
+    /// came from used (set by the `.sketch` import): letters advance by the font's exact widths,
+    /// the letter spacing after a line's last letter counts, auto-width text is aligned in its box,
+    /// a whole number of pixels wide, a font's ascent and descent are whole pixels, and a line whose
+    /// height goes by its font has the descent at its bottom. Its letters are drawn on the pixels
+    /// the system's text drawing puts them on.
+    #[serde(skip_serializing_if = "crate::node::is_default")]
+    pub system_text: bool,
+    /// Whether a [`Self::system_text`]'s app draws its letters as shapes (set by the `.sketch`
+    /// import).
+    #[serde(skip_serializing_if = "crate::node::is_default")]
+    pub outlined: TextOutlined,
+}
+
+/// How a text's letters are drawn as the outlines they are, wherever those fall between pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TextOutlined {
+    /// They aren't: the system's text drawing puts them on whole pixels.
+    #[default]
+    No,
+    /// The text's letters are its paint's shape, in the text's box.
+    Letters,
+    /// The text is a combined shape's only path: a layout takes it for as large as its letters.
+    Shape,
 }
 
 /// Line breaks a file saved with a text: the chars that start a wrapped line (not those after a

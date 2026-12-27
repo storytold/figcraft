@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use figcraft_doc::{
     DecorationLength, DecorationStyle, LetterSpacing, LineHeight, ListStyle, ParaList, StyleRun, TextAlignH, TextAlignV, TextAutoResize, TextCase,
-    TextData, TextDecoration, TextDirection, TextPath, TextPosition, TextStyle,
+    TextData, TextDecoration, TextDirection, TextOutlined, TextPath, TextPosition, TextStyle,
 };
 use serde_json::Value;
 
@@ -83,6 +83,11 @@ fn paragraph(s: &Value, td: &mut TextData) {
         Some("CENTER") => TextAlignV::Middle,
         Some("BOTTOM") => TextAlignV::Bottom,
         _ => TextAlignV::Top,
+    };
+    td.outlined = match text(s, "textOutlined") {
+        Some("LETTERS") => TextOutlined::Letters,
+        Some("SHAPE") => TextOutlined::Shape,
+        _ => TextOutlined::No,
     };
     td.auto_resize = match text(s, "textAutoResize") {
         Some("HEIGHT") => TextAutoResize::Height,

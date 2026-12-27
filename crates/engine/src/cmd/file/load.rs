@@ -201,6 +201,7 @@ fn load_sketch(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loade
         match_font_families(&mut doc);
         platform_tracking(&mut doc);
         sketch_line_heights(&mut doc);
+        system_text(&mut doc);
         link_instances(&mut doc, false);
         reflow_overridden_text(&mut doc);
         figcraft_format::Loaded { issues: warnings, ..doc.into() }
@@ -212,33 +213,85 @@ fn load_sketch(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loade
 /// re-flowing (Sketch saves layouts measured with the master's string). The rest keeps the layout
 /// Sketch saved.
 fn reflow_overridden_text(doc: &mut Document) {
+    // (An instance inside a main can already say otherwise than its own main, whose layout was saved.)
+    let mains = |n| std::iter::successors(Some(n), |n: &&figcraft_doc::Node| n.source.and_then(|s| doc.node(s))).skip(1).take(64);
     let changed: Vec<NodeId> = doc
         .nodes()
-        .filter(|n| match (&n.kind, n.source.and_then(|s| doc.node(s)).map(|s| &s.kind)) {
-            (NodeKind::Text(t), Some(NodeKind::Text(main))) => t.characters != main.characters,
+        .filter(|n| match &n.kind {
+            NodeKind::Text(t) => mains(n).any(|m| matches!(&m.kind, NodeKind::Text(main) if main.characters != t.characters)),
             _ => false,
         })
         .map(|n| n.id)
         .collect();
+    // Items shown or hidden, or of another component than their main's: the stacks around them again.
+    let swapped: Vec<NodeId> = doc
+        .nodes()
+        .filter(|n| {
+            let component = |n: &figcraft_doc::Node| match &n.kind {
+                NodeKind::Instance { component, .. } => Some(*component),
+                _ => None,
+            };
+            mains(n).any(|m| m.visible != n.visible || component(m).is_some_and(|m| Some(m) != component(n)))
+        })
+        .map(|n| n.id)
+        .collect();
+    let mut swapped: Vec<(usize, NodeId)> = swapped.into_iter().map(|id| (doc.ancestors(id).len(), id)).collect();
+    swapped.sort_by_key(|r| std::cmp::Reverse(r.0));
     let m = crate::measure::TextMeasure;
-    // Instances of a stack at another size than their main: the stack at their size, innermost first.
+    // A text as wide as its letters that fills its stack's height: the layout keeps the height.
+    let filling: Vec<NodeId> = doc.nodes().filter(|n| fills_height(doc, n)).map(|n| n.id).collect();
+    let grows = |doc: &mut Document, id: NodeId, mode| {
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            t.auto_resize = mode;
+        }
+    };
+    // Stacks at another size than their main's (instances, and those inside that these stretched):
+    // laid out at their size, innermost first.
     let mut resized: Vec<(usize, NodeId)> = doc
         .nodes()
         .filter(|n| n.layout.is_some())
-        .filter(|n| match &n.kind {
-            NodeKind::Instance { component, .. } => {
-                doc.node(*component).is_some_and(|c| (c.width - n.width).abs() > 1e-6 || (c.height - n.height).abs() > 1e-6)
-            }
-            _ => false,
+        .filter(|n| {
+            let component = match &n.kind {
+                NodeKind::Instance { component, .. } => doc.node(*component),
+                _ => None,
+            };
+            mains(n).chain(component).any(|m| (m.width - n.width).abs() > 1e-6 || (m.height - n.height).abs() > 1e-6)
         })
         .map(|n| (doc.ancestors(n.id).len(), n.id))
         .collect();
     resized.sort_by_key(|r| std::cmp::Reverse(r.0));
+    for id in &filling {
+        grows(doc, *id, figcraft_doc::TextAutoResize::None);
+    }
     for (_, id) in resized {
         figcraft_layout::layout_frame(doc, id, &m);
     }
+    for (_, id) in swapped {
+        if other_component(doc, id) {
+            layout_inside(doc, id, &m);
+        }
+        layout_instance(doc, id, &m);
+    }
+    // The texts a layout took for as large as their letters, and where those are in their boxes.
+    let mut shapes = Vec::new();
     for id in changed {
-        if let Some((w, h)) = doc.node(id).and_then(figcraft_text::auto_size) {
+        let fills = filling.contains(&id);
+        if fills {
+            grows(doc, id, figcraft_doc::TextAutoResize::WidthAndHeight);
+        }
+        // The instance the text is in keeps the size its file saved for it; one inside another has none.
+        let instances = doc.ancestors(id).iter().filter(|i| doc.node(**i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. }))).count();
+        if instances > 1
+            && let Some((n, b)) = doc.node(id).and_then(|n| Some((n, letters_box(n)?)))
+        {
+            shapes.push((id, b, figcraft_text::auto_size(n).unwrap_or((n.width, n.height))));
+            if let Some(n) = doc.node_mut(id)
+                && let NodeKind::Text(t) = &mut n.kind
+            {
+                t.auto_resize = figcraft_doc::TextAutoResize::None;
+                (n.width, n.height) = (b.width(), b.height());
+            }
+        } else if let Some((w, h)) = doc.node(id).and_then(figcraft_text::auto_size) {
             let shift = doc.node(id).map_or(0.0, |n| aligned_edge_shift(n, w));
             figcraft_layout::set_size(doc, id, w, h);
             if shift.is_finite()
@@ -248,7 +301,99 @@ fn reflow_overridden_text(doc: &mut Document) {
                 n.transform *= figcraft_doc::geom::Affine::translate((shift, 0.0));
             }
         }
-        figcraft_layout::layout_up(doc, id, &m);
+        if fills {
+            grows(doc, id, figcraft_doc::TextAutoResize::None);
+        }
+        layout_instance(doc, id, &m);
+    }
+    for id in filling {
+        grows(doc, id, figcraft_doc::TextAutoResize::WidthAndHeight);
+    }
+    for (id, b, (w, h)) in shapes {
+        if let Some(n) = doc.node_mut(id)
+            && let NodeKind::Text(t) = &mut n.kind
+        {
+            t.auto_resize = figcraft_doc::TextAutoResize::WidthAndHeight;
+            (n.width, n.height) = (w, h);
+            n.transform *= figcraft_doc::geom::Affine::translate((-b.x0, -b.y0));
+        }
+    }
+}
+
+/// The box of the letters of `n` in its own, when it is an auto-width text that is all of a combined
+/// shape: Sketch fits that shape to its path when the text in it changes.
+fn letters_box(n: &figcraft_doc::Node) -> Option<figcraft_doc::geom::Rect> {
+    use figcraft_doc::geom::Shape;
+    match &n.kind {
+        NodeKind::Text(t) if t.outlined == figcraft_doc::TextOutlined::Shape && t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight => {
+            let mut n = n.clone();
+            (n.width, n.height) = figcraft_text::auto_size(&n)?;
+            let (l, dy) = figcraft_text::layout_node(&n)?;
+            Some(l.to_path().bounding_box() + figcraft_doc::geom::Vec2::new(0.0, dy)).filter(|b| b.is_finite() && b.width() > 0.0 && b.height() > 0.0)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `n` is an auto-width text that takes the height of the stack it is in.
+fn fills_height(doc: &Document, n: &figcraft_doc::Node) -> bool {
+    use figcraft_doc::Sizing;
+    let fills = matches!(&n.kind, NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight)
+        && n.child_layout.sizing_v == Sizing::Fill
+        && n.child_layout.sizing_h != Sizing::Fill;
+    fills && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some() && p.child_layout.sizing_v != Sizing::Hug)
+}
+
+/// Whether `id` is an instance of another component than one it was made from.
+fn other_component(doc: &Document, id: NodeId) -> bool {
+    let component = |n: &figcraft_doc::Node| match &n.kind {
+        NodeKind::Instance { component, .. } => Some(*component),
+        _ => None,
+    };
+    let Some(n) = doc.node(id) else { return false };
+    std::iter::successors(Some(n), |n| n.source.and_then(|s| doc.node(s)))
+        .skip(1)
+        .take(64)
+        .any(|m| component(m).is_some_and(|c| Some(c) != component(n)))
+}
+
+/// Lay out the stacks in `id`, innermost first. A stack that hugs its items along its flow and has
+/// none left to show is a pixel long there.
+fn layout_inside(doc: &mut Document, id: NodeId, m: &dyn figcraft_layout::Measure) {
+    use figcraft_doc::{LayoutMode, Sizing};
+    let mut inside = vec![id];
+    let mut at = 0;
+    while let Some(n) = inside.get(at).and_then(|id| doc.node(*id)) {
+        inside.extend(n.children.iter().copied());
+        at += 1;
+    }
+    for id in inside.into_iter().rev() {
+        let Some(n) = doc.node(id) else { continue };
+        let Some(mode) = n.layout.as_ref().map(|l| l.mode) else { continue };
+        let flows = n.children.iter().filter_map(|c| doc.node(*c)).any(|c| c.visible && !c.child_layout.absolute);
+        let (hugs_w, hugs_h) = (n.child_layout.sizing_h == Sizing::Hug, n.child_layout.sizing_v == Sizing::Hug);
+        if flows {
+            figcraft_layout::layout_frame(doc, id, m);
+        } else if let Some(n) = doc.node_mut(id) {
+            match mode {
+                LayoutMode::Horizontal if hugs_w => n.width = 1.0,
+                LayoutMode::Vertical if hugs_h => n.height = 1.0,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Lay out the stacks around `id` up to the outermost instance it is in, innermost first. What lies
+/// around that one was saved laid out for it.
+fn layout_instance(doc: &mut Document, id: NodeId, m: &dyn figcraft_layout::Measure) {
+    let chain: Vec<NodeId> = std::iter::once(id).chain(doc.ancestors(id)).collect();
+    let inside = |n: &figcraft_doc::Node| n.source.is_some() || matches!(n.kind, NodeKind::Instance { .. });
+    let outermost = chain.iter().rposition(|i| doc.node(*i).is_some_and(inside));
+    for id in chain.into_iter().take(outermost.map_or(0, |i| i + 1)) {
+        if doc.node(id).is_some_and(|n| n.layout.is_some()) {
+            figcraft_layout::layout_frame(doc, id, m);
+        }
     }
 }
 
@@ -353,6 +498,18 @@ fn optical_size_follows_text_size(doc: &mut Document) {
     });
 }
 
+/// Sketch measures lines as the system's own text layout does ([`TextData::system_text`]).
+///
+/// [`TextData::system_text`]: figcraft_doc::TextData::system_text
+fn system_text(doc: &mut Document) {
+    let ids: Vec<NodeId> = doc.nodes().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id).collect();
+    for id in ids {
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            t.system_text = true;
+        }
+    }
+}
+
 /// A lookup of the installed face for a text style, cached per family and style.
 fn face_cache() -> impl FnMut(&figcraft_doc::TextStyle) -> Option<std::sync::Arc<figcraft_text::fontdb::Face>> {
     let mut cache: std::collections::BTreeMap<(String, String), Option<std::sync::Arc<figcraft_text::fontdb::Face>>> =
@@ -393,35 +550,30 @@ fn each_text_style(doc: &mut Document, f: &mut dyn FnMut(&mut figcraft_doc::Text
 const TALL_LINE_FAMILIES: [&str; 11] =
     ["Academy Engraved LET", "Courier", "Helvetica", "Hoefler Text", "Palatino", "Sathu", "Silom", "Skia", "Times", "Webdings", "Zapf Dingbats"];
 
-/// Sketch's natural line for a font of `ascent` and `descent` in `upem` units at `size` px: its
-/// height in px and how far down the text moves so its baseline sits where Sketch puts it. Sketch
-/// rounds the ascent and descent to whole pixels each and leaves the font's line gap out (a fifth
-/// more for [`TALL_LINE_FAMILIES`]), with the baseline above the rounded descent; FigCraft centres
-/// the font's own ascent and descent in the line. `(0, 0)` without metrics.
-pub(crate) fn sketch_line(ascent: f64, descent: f64, upem: f64, family: &str, size: f64) -> (f64, f64) {
+/// The height in px of Sketch's natural line for a font of `ascent` and `descent` in `upem` units
+/// at `size` px. Sketch rounds the ascent and descent to whole pixels each and leaves the font's
+/// line gap out (a fifth more for [`TALL_LINE_FAMILIES`]). 0 without metrics.
+pub(crate) fn sketch_line(ascent: f64, descent: f64, upem: f64, family: &str, size: f64) -> f64 {
     let k = size / upem;
     let (a, d) = (ascent * k, descent * k);
     if !(a.is_finite() && d.is_finite()) || a + d <= 0.0 {
-        return (0.0, 0.0);
+        return 0.0;
     }
     let natural = a.round() + d.round();
-    let line = if TALL_LINE_FAMILIES.iter().any(|f| f.eq_ignore_ascii_case(family)) { (natural * 1.2).round() } else { natural };
-    let sketch_baseline = line - d.round();
-    let figcraft_baseline = (line - (a + d)) / 2.0 + a;
-    (line, sketch_baseline - figcraft_baseline)
+    if TALL_LINE_FAMILIES.iter().any(|f| f.eq_ignore_ascii_case(family)) { (natural * 1.2).round() } else { natural }
 }
 
 /// Text without a fixed line height takes the line Sketch drew it with (FigCraft's natural line,
 /// like Figma's, counts the font's line gap and centres the font in it; Sketch's doesn't), as a
-/// share of its size so it still follows the size, and moves to Sketch's baseline. Shared text
-/// styles take the line too.
+/// share of its size so it still follows the size; [`system_text`] then has Sketch's baseline.
+/// Shared text styles take the line too.
 fn sketch_line_heights(doc: &mut Document) {
     // Per family and style: the face's ascent, descent and units per em.
     type Metrics = Option<(f64, f64, f64)>;
     let mut cache: std::collections::BTreeMap<(String, String), Metrics> = std::collections::BTreeMap::new();
-    let mut set = |style: &mut TextStyle| -> f64 {
+    let mut set = |style: &mut TextStyle| {
         if style.line_height != LineHeight::Auto || !style.font_size.is_finite() || style.font_size <= 0.0 {
-            return 0.0;
+            return;
         }
         let m = *cache.entry((style.font_family.clone(), style.font_style.clone())).or_insert_with(|| {
             figcraft_text::fontdb::has_family(&style.font_family)
@@ -429,27 +581,16 @@ fn sketch_line_heights(doc: &mut Document) {
                 .flatten()
                 .map(|f| (f.ascent, f.descent, f.upem))
         });
-        let Some((a, d, upem)) = m else { return 0.0 };
-        let (line, down) = sketch_line(a, d, upem, &style.font_family, style.font_size);
+        let line = m.map_or(0.0, |(a, d, upem)| sketch_line(a, d, upem, &style.font_family, style.font_size));
         if line > 0.0 {
             style.line_height = LineHeight::Percent(line / style.font_size * 100.0);
         }
-        down
     };
     let ids: Vec<NodeId> = doc.nodes().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id).collect();
     for id in ids {
-        // An auto layout places its texts itself (its next pass would take a move back).
-        let laid_out =
-            doc.node(id).is_some_and(|n| !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()));
-        let Some(n) = doc.node_mut(id) else { continue };
-        let NodeKind::Text(td) = &mut n.kind else { continue };
-        let down = set(&mut td.style);
-        for r in &mut td.runs {
-            set(&mut r.style);
-        }
-        // Down in the layer's own frame (a rotated text moves along its own axis).
-        if !laid_out && down.is_finite() && down != 0.0 {
-            n.transform *= figcraft_doc::geom::Affine::translate((0.0, down));
+        if let Some(NodeKind::Text(td)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            set(&mut td.style);
+            td.runs.iter_mut().for_each(|r| set(&mut r.style));
         }
     }
     for st in &mut doc.styles {

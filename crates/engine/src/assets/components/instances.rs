@@ -252,6 +252,8 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
                 b.features = a.features.clone();
                 b.word_break = a.word_break;
                 b.wrap_style = a.wrap_style;
+                b.system_text = a.system_text;
+                b.outlined = a.outlined;
             }
             to.styles.text = from.styles.text.clone();
         }
