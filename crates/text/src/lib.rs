@@ -145,13 +145,39 @@ pub fn layout_node(n: &Node) -> Option<(std::sync::Arc<TextLayout>, f64)> {
         return Some((layout_cached(t, None, None), 0.0));
     }
     let l = layout_cached(t, Some(n.width), Some(n.height));
-    let dy = match (t.auto_resize, t.align_v) {
-        (TextAutoResize::WidthAndHeight | TextAutoResize::Height, _) => 0.0,
+    let dy = aligned(n, t, &l);
+    // The first line is on a whole pixel of its box, wherever the box is.
+    let dy = l
+        .lines
+        .first()
+        .and_then(|line| Some((line.baseline, exactly(t, line, dy)?)))
+        .map_or(dy, |(baseline, lean)| (dy + baseline + lean + 0.5).floor() - baseline);
+    Some((l, dy))
+}
+
+/// How far down its box the lines `l` of text `n` start.
+fn aligned(n: &Node, t: &figcraft_doc::TextData, l: &TextLayout) -> f64 {
+    // A stack can stretch an auto-size text: the system's text drawing then aligns it in its box.
+    let stretched = t.system_text && n.height > l.height + 0.5;
+    match (t.auto_resize, t.align_v) {
+        (TextAutoResize::WidthAndHeight | TextAutoResize::Height, _) if !stretched => 0.0,
         (_, TextAlignV::Top) => 0.0,
         (_, TextAlignV::Middle) => (n.height - l.height) / 2.0,
         (_, TextAlignV::Bottom) => n.height - l.height,
-    };
-    Some((l, dy))
+    }
+}
+
+/// How much lower the system puts the first `line` of text `t`, its lines `dy` down, than its font's
+/// ascent and descent in whole pixels do: with its capitals in the middle of a box of another
+/// height than the lines, and by the exact ascent and descent for a line of a set height. `None` for
+/// the others.
+fn exactly(t: &figcraft_doc::TextData, line: &Line, dy: f64) -> Option<f64> {
+    // A line of a set height is as tall as it says, however small its box.
+    let centred = t.align_v == TextAlignV::Middle && (dy > 0.0 || dy < 0.0 && !line.fixed);
+    t.system_text.then_some(())?;
+    // Trimmed to its capitals, a line has them in its middle already.
+    let trimmed = t.leading_trim == figcraft_doc::LeadingTrim::CapHeight;
+    if centred { Some(if trimmed { 0.0 } else { line.caps_lean }) } else { line.fixed.then_some(line.exact_lean) }
 }
 
 /// The box size a text node should have after its content or style changed, per its resize mode:
