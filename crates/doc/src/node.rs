@@ -1197,7 +1197,16 @@ impl Node {
 
     /// Whether painted strokes are present.
     pub fn has_visible_stroke(&self) -> bool {
-        if !self.strokes.iter().any(|p| p.visible) {
+        let painted = self.strokes.iter().any(|p| p.visible);
+        if let NodeKind::Vector { network } = &self.kind
+            && network.has_segment_strokes()
+        {
+            return network.segments.iter().any(|segment| {
+                let edge = segment.stroke.unwrap_or_default();
+                edge.color.map_or(painted, |c| c.a > 0.0) && edge.weight.unwrap_or(self.stroke.weight) > 0.0
+            });
+        }
+        if !painted {
             return false;
         }
         if self.stroke.weight > 0.0 {
@@ -1343,11 +1352,20 @@ impl Node {
         })
     }
 
+    /// Maximum reach of a stroke band, including wider edges of a vector.
+    pub(crate) fn widest_stroke(&self) -> f64 {
+        let mut weight = self.stroke.sides.map_or(self.stroke.weight, |s| s.iter().copied().fold(0.0, f64::max));
+        if let NodeKind::Vector { network } = &self.kind {
+            weight = network.segments.iter().filter_map(|s| s.stroke?.weight).fold(weight, f64::max);
+        }
+        self.stroke.max_weight_at(weight)
+    }
+
     /// How far (local units) strokes and glyphs reach outside the box.
     pub fn outline_reach(&self) -> f64 {
         let stroke = if self.has_visible_stroke() {
             // Side weights are stroked with the brush, profile and wobble too (all of them, once wobbled).
-            let w = self.stroke.max_weight_at(self.stroke.sides.map_or(self.stroke.weight, |s| s.iter().copied().fold(0.0, f64::max)));
+            let w = self.widest_stroke();
             let base = match self.stroke.align {
                 StrokeAlign::Inside => 0.0,
                 StrokeAlign::Center => w / 2.0,

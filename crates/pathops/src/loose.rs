@@ -355,7 +355,7 @@ fn row(top: f64, height: f64, count: usize, y: f64) -> usize {
 }
 
 /// How often each segment is in the loops of the regions.
-fn loop_uses(net: &VectorNetwork) -> Vec<usize> {
+pub(super) fn loop_uses(net: &VectorNetwork) -> Vec<usize> {
     let mut uses = vec![0usize; net.segments.len()];
     for lp in net.regions.iter().flat_map(|r| &r.loops) {
         for i in lp {

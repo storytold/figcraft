@@ -63,7 +63,7 @@ pub(crate) fn sample_vector_icon(seed: usize, vertex_count: usize) -> VectorNetw
     for i in 0..vertex_count {
         let a = (i as f64) * std::f64::consts::TAU / (vertex_count as f64) + (seed as f64) * 0.1;
         vertices.push(Vertex::new(16.0 + 12.0 * a.cos(), 16.0 + 12.0 * a.sin()));
-        segments.push(Segment { a: i, b: (i + 1) % vertex_count, ta: (1.5, -0.5), tb: (-1.5, 0.5) });
+        segments.push(Segment { a: i, b: (i + 1) % vertex_count, ta: (1.5, -0.5), tb: (-1.5, 0.5), stroke: None });
     }
     VectorNetwork { vertices, segments, regions: Vec::new() }
 }

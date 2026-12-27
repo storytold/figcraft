@@ -446,6 +446,9 @@ pub(crate) fn fill_to_stroke_middle(n: &Node, path: &BezPath, rule: FillRule) ->
         .rev()
         .find(|p| p.visible && p.opacity > 0.0)
         .is_some_and(|p| p.blend == BlendMode::Normal && p.opacity >= 1.0 && matches!(p.kind, PaintKind::Solid { color } if color.a >= 1.0));
+    if matches!(&n.kind, NodeKind::Vector { network } if network.has_segment_strokes()) {
+        return None;
+    }
     if !(opaque && plain_stroke(n) && props.sides.is_none() && props.align != StrokeAlign::Center && n.has_visible_stroke()) {
         return None;
     }
@@ -534,6 +537,28 @@ fn cached_stroke_outline(n: &Node, path: &BezPath, closed: bool) -> Arc<BezPath>
     let out = Arc::new(figcraft_pathops::stroke_outline_of(path, props, closed, drawn.as_deref()));
     locked(stroke_cache()).insert(key, out.clone());
     out
+}
+
+/// Painted areas for a vector whose edges do not all inherit the layer stroke.
+/// The canvas and vector writers use the same areas. No layer stroke is drawn
+/// under an override, so translucent or unpainted edges stay translucent or clear.
+pub fn segment_strokes(n: &Node) -> Option<impl Iterator<Item = (BezPath, std::borrow::Cow<'_, [Paint]>)>> {
+    use std::borrow::Cow;
+    let NodeKind::Vector { network } = &n.kind else { return None };
+    if !network.has_segment_strokes() {
+        return None;
+    }
+    let net = figcraft_doc::geometry::drawn_network(network, n.corners.smoothing);
+    let groups = figcraft_pathops::segment_outlines(&net, &n.stroke);
+    Some(groups.into_iter().filter_map(|(style, area)| {
+        let paints = match style.and_then(|s| s.color) {
+            Some(color) if color.a > 0.0 => Cow::Owned(vec![Paint::solid(color)]),
+            Some(_) => return None,
+            None if n.strokes.iter().any(|p| p.visible) => Cow::Borrowed(n.strokes.as_slice()),
+            None => return None,
+        };
+        (!area.elements().is_empty()).then_some((area, paints))
+    }))
 }
 
 /// A node's painted stroke area in local coordinates with the rule to fill it by (`None` without a
@@ -1643,6 +1668,14 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             }
             let stroke = |pix: &mut Pixmap| {
                 if !n.has_visible_stroke() {
+                    return;
+                }
+                if let Some(parts) = segment_strokes(n) {
+                    for (area, paints) in parts {
+                        if let Some(tp) = ts_path(&area) {
+                            fill_with(pix, &tp, &paints, w, h, xf, FillRule::Winding, ctx, isolates_paints(n));
+                        }
+                    }
                     return;
                 }
                 let geom = match &n.kind {

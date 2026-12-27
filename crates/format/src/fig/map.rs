@@ -14,6 +14,7 @@ mod empty_stickies;
 mod guides;
 mod mind_maps;
 mod run_styles;
+mod segment_strokes;
 
 pub(crate) use guides::layer_guides;
 pub(crate) use mind_maps::MIND_NODE_STASH;
@@ -109,8 +110,9 @@ pub(super) fn to_rest_with(
     library_keys(msg, &mut mapped.json);
     region_fill_styles(msg, &mut mapped.json);
     // Each network passes the importer's own checks, as the JSON's `vectorNetwork` does.
-    let networks: Vec<Option<VectorNetwork>> =
+    let mut networks: Vec<Option<VectorNetwork>> =
         mapped.networks.into_iter().map(|n| serde_json::to_value(n?).ok().and_then(|v| crate::rest::network(&v))).collect();
+    segment_strokes::restore(msg, &mut mapped.json, &mut networks, &mut mapped.warnings);
     if board {
         native_board_shapes(msg, &mut mapped.json, &mut mapped.warnings);
         empty_stickies::native_empty_stickies(msg, &mut mapped.json, &mut mapped.warnings);

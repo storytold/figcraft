@@ -88,7 +88,9 @@ fn outlines_with(doc: &Document, n: &Node, fill_counts: fn(&Paint) -> bool, kids
         // stroke share no anti-aliased edge that would count twice.
         out.push(fill_to_stroke_middle(n, &path, rule).map_or((path, rule), |(p, r)| ((*p).clone(), r)));
     }
-    if n.has_visible_stroke() {
+    if let Some(parts) = crate::draw::segment_strokes(n) {
+        out.extend(parts.map(|(area, _)| (area, FillRule::Winding)));
+    } else if n.has_visible_stroke() {
         // Booleans and text are stroked along the outline they fill.
         let geom = if is_bool || is_text { outline.map(|(p, _)| p) } else { figcraft_doc::geometry::stroke_geometry(n) };
         if let Some(g) = geom {

@@ -283,6 +283,56 @@ fn frame_clips_children() {
 }
 
 #[test]
+fn segment_stroke_replaces_only_its_edge_and_follows_layer_changes_elsewhere() {
+    use figcraft_geom::Point;
+    let mut d = figcraft_doc::Document::new("Segment strokes");
+    let page = d.first_page().unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(40.0, 40.0), Point::new(0.0, 40.0)], true);
+    let green = Color::from_hex("00FF00").unwrap();
+    net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { color: Some(green), weight: Some(8.0) });
+    net.segments[2].stroke = Some(figcraft_doc::SegmentStroke { color: Some(green.with_alpha(0.0)), weight: None });
+    let id = d.create(page, NodeKind::Vector { network: net.into() }, "Loop", 10.0, 10.0, 40.0, 40.0).unwrap();
+    let n = d.get_mut(id).unwrap();
+    n.fills.clear();
+    n.stroke.align = StrokeAlign::Center;
+    n.stroke.weight = 2.0;
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    let draw = |d: &figcraft_doc::Document| render_view(d, page, &view(64, 64), &Options::default()).unwrap();
+    let pix = draw(&d);
+    let paper = px(&pix, 3, 3);
+    assert_eq!(px(&pix, 30, 7), [0, 255, 0, 255]);
+    assert_eq!(px(&pix, 10, 30), [0, 0, 0, 255]);
+    assert_eq!(px(&pix, 30, 50), paper, "the layer stroke must not show through");
+    d.get_mut(id).unwrap().strokes.clear();
+    let no_layer = draw(&d);
+    assert_eq!(px(&no_layer, 10, 30), paper);
+    assert_eq!(px(&no_layer, 30, 10), [0, 255, 0, 255]);
+}
+
+#[test]
+fn segment_stroke_aligns_to_the_whole_fill_even_when_the_edge_is_open() {
+    use figcraft_geom::Point;
+    let mut doc = figcraft_doc::Document::new("Segment alignment");
+    let page = doc.first_page().unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(40.0, 40.0), Point::new(0.0, 40.0)], true);
+    net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { weight: Some(6.0), color: None });
+    let id = doc.create(page, NodeKind::Vector { network: net.into() }, "Loop", 10.0, 10.0, 40.0, 40.0).unwrap();
+    let n = doc.get_mut(id).unwrap();
+    n.fills = vec![Paint::solid(Color::WHITE)];
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.weight = 2.0;
+    n.stroke.align = StrokeAlign::Inside;
+    let pix = render_view(&doc, page, &view(64, 64), &Options::default()).unwrap();
+    assert_eq!(px(&pix, 30, 8), px(&pix, 2, 2));
+    assert_eq!(px(&pix, 30, 14), [0, 0, 0, 255]);
+    assert_eq!(px(&pix, 14, 30), [255, 255, 255, 255]);
+    doc.get_mut(id).unwrap().stroke.align = StrokeAlign::Outside;
+    let pix = render_view(&doc, page, &view(64, 64), &Options::default()).unwrap();
+    assert_eq!(px(&pix, 30, 6), [0, 0, 0, 255]);
+    assert_eq!(px(&pix, 30, 12), [255, 255, 255, 255]);
+}
+
+#[test]
 fn strokes_align() {
     let (mut d, p, r) = doc_with_rect(Color::WHITE);
     let n = d.get_mut(r).unwrap();

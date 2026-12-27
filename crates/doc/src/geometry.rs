@@ -88,7 +88,9 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
             n.local_rect().inflate(tol_l, tol_l).contains(lp)
                 && (n.corners.style.is_round() || shape_path(n).is_some_and(|path| path.contains(lp) || (tol_l > 0.0 && near_path(&path, lp, tol_l))))
         }
-        NodeKind::Vector { network } if network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some()) => {
+        NodeKind::Vector { network }
+            if network.has_segment_strokes() || network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some()) =>
+        {
             let drawn = drawn_network(network, n.corners.smoothing);
             let net = drawn.as_ref();
             if !outline {
@@ -99,10 +101,22 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
                     }
                 }
             }
-            let path = net.stroke_path();
             let has_fill = net.regions.iter().any(|region| region.fills.as_deref().unwrap_or(&n.fills).iter().any(|paint| paint.visible));
             let stroke_only = n.has_visible_stroke() && !has_fill;
-            let reach = (n.stroke.max_weight() / 2.0).max(if stroke_only { tol_l * STROKE_REACH } else { tol_l });
+            let tolerance = if stroke_only { tol_l * STROKE_REACH } else { tol_l };
+            if net.has_segment_strokes() {
+                use figcraft_geom::kurbo::ParamCurveNearest;
+                let painted = n.strokes.iter().any(|p| p.visible);
+                return net.segments.iter().enumerate().any(|(i, segment)| {
+                    let style = segment.stroke.unwrap_or_default();
+                    let visible = style.color.map_or(painted, |c| c.a > 0.0);
+                    let weight = if outline || !visible { 0.0 } else { style.weight.unwrap_or(n.stroke.weight) };
+                    let reach = (n.stroke.max_weight_at(weight) / 2.0).max(tolerance);
+                    net.cubic(i).is_some_and(|c| c.nearest(lp, 0.01).distance_sq <= reach * reach)
+                });
+            }
+            let path = net.stroke_path();
+            let reach = (n.stroke.max_weight() / 2.0).max(tolerance);
             path.bounding_box().inflate(reach, reach).contains(lp) && near_path(&path, lp, reach)
         }
         // Outline mode shows no border widths, so there only the outline counts.

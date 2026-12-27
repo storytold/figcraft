@@ -751,7 +751,7 @@ fn two_segment_closed_loop_rounded_corners() {
     v1.radius = 2.0;
     let net = VectorNetwork {
         vertices: vec![v0, v1],
-        segments: vec![Segment { a: 0, b: 1, ta: (0.0, 0.0), tb: (0.0, 0.0) }, Segment { a: 1, b: 0, ta: (0.0, 5.0), tb: (0.0, -5.0) }],
+        segments: vec![Segment::line(0, 1), Segment { a: 1, b: 0, ta: (0.0, 5.0), tb: (0.0, -5.0), stroke: None }],
         regions: vec![Region { loops: vec![vec![0, 1]], winding: WindingRule::NonZero, ..Default::default() }],
     };
     let r = net.rounded().unwrap();

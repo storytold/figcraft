@@ -61,6 +61,16 @@ impl Vertex {
     }
 }
 
+/// Stroke settings local to one editable edge. An absent field follows the layer,
+/// including later changes to its paint or weight. Transparent ink hides only this edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SegmentStroke {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<figcraft_color::Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<f64>,
+}
+
 /// A segment from vertex `a` to `b` with tangent handles relative to each end vertex.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Segment {
@@ -70,11 +80,13 @@ pub struct Segment {
     pub ta: (f64, f64),
     #[serde(default)]
     pub tb: (f64, f64),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<SegmentStroke>,
 }
 
 impl Segment {
     pub fn line(a: usize, b: usize) -> Self {
-        Self { a, b, ta: (0.0, 0.0), tb: (0.0, 0.0) }
+        Self { a, b, ta: (0.0, 0.0), tb: (0.0, 0.0), stroke: None }
     }
     pub fn is_straight(&self) -> bool {
         self.ta == (0.0, 0.0) && self.tb == (0.0, 0.0)
@@ -302,7 +314,7 @@ impl VectorNetwork {
                     let c1 = pa + (c - pa) * (2.0 / 3.0);
                     let c2 = p + (c - p) * (2.0 / 3.0);
                     let b = push_v(&mut net, p);
-                    net.segments.push(Segment { a, b, ta: (c1.x - pa.x, c1.y - pa.y), tb: (c2.x - p.x, c2.y - p.y) });
+                    net.segments.push(Segment { a, b, ta: (c1.x - pa.x, c1.y - pa.y), tb: (c2.x - p.x, c2.y - p.y), stroke: None });
                     loop_segs.push(net.segments.len() - 1);
                     cur_v = Some(b);
                 }
@@ -310,7 +322,7 @@ impl VectorNetwork {
                     let Some(a) = cur_v else { continue };
                     let Some(pa) = net.vertices.get(a).map(Vertex::point) else { continue };
                     let b = push_v(&mut net, p);
-                    net.segments.push(Segment { a, b, ta: (c1.x - pa.x, c1.y - pa.y), tb: (c2.x - p.x, c2.y - p.y) });
+                    net.segments.push(Segment { a, b, ta: (c1.x - pa.x, c1.y - pa.y), tb: (c2.x - p.x, c2.y - p.y), stroke: None });
                     loop_segs.push(net.segments.len() - 1);
                     cur_v = Some(b);
                 }
@@ -515,7 +527,8 @@ impl VectorNetwork {
             for CornerCurve { ta, tb, end } in c.chain {
                 out.vertices.push(Vertex::new(end.x, end.y));
                 let to = out.vertices.len() - 1;
-                out.segments.push(Segment { a: from, b: to, ta, tb });
+                let stroke = self.segments.get(c.s1).and_then(|s| s.stroke);
+                out.segments.push(Segment { a: from, b: to, ta, tb, stroke });
                 arcs.push(out.segments.len() - 1);
                 from = to;
             }
@@ -696,6 +709,11 @@ impl VectorNetwork {
     /// The unit direction segment `seg` leaves its `a` end (`at_a`) or its `b` end in.
     pub fn tangent_out(&self, seg: usize, at_a: bool) -> Option<Vec2> {
         start_dir(&self.outward(seg, at_a)?)
+    }
+
+    /// Whether painting this network needs more than the layer's stroke.
+    pub fn has_segment_strokes(&self) -> bool {
+        self.segments.iter().any(|s| s.stroke.is_some())
     }
 
     /// Whether any point has a stroke cap of its own or a join other than the layer's `layer_join`.
