@@ -741,14 +741,17 @@ fn speaker_notes(app: &mut FigApp, ui: &mut Ui, node: &Node) {
     const KEY: &str = "figcraft.speakerNotes";
     let label = tr("Speaker notes");
     let shared = tr("Shared with the file");
-    let id = Id::unique(("speaker_notes", node.id));
-    let value = node.plugin_data.get(KEY).map_or("", String::as_str);
+    let Ok(ds) = app.session.ds() else { return };
+    let id = Id::unique(("speaker_notes", ds.uid, node.id));
+    let editable = ds.preview.is_none() && app.session.active_read_only().is_none();
+    let mut text = node.plugin_data.get(KEY).cloned().unwrap_or_default();
     widgets::section_header(ui, label, &[], false);
-    if let Some(text) = widgets::multiline_field(ui, id, value, tr("Add speaker notes"), 3) {
+    let response = ui.add_enabled_ui(editable, |ui| widgets::multiline_editor(ui, id, &mut text, tr("Add speaker notes"), 3, regular(11.0))).inner;
+    if editable && response.changed() {
         let next = (!text.is_empty()).then_some(text);
         app.set_props(&[node.id], json!({"pluginData": {(KEY): next}}));
     }
-    ui.ctx().accesskit_node_builder(id.with("te"), |n| {
+    ui.ctx().accesskit_node_builder(response.id, |n| {
         n.set_label(label);
         n.set_description(shared);
     });

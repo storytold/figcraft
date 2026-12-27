@@ -1106,9 +1106,26 @@ pub fn forget_field_draft(ctx: &egui::Context, id: Id) {
     });
 }
 
+/// A multiline field for callers that commit each edit, even when selection
+/// changes before the field can lose focus.
+pub(crate) fn multiline_editor(ui: &mut Ui, te: Id, text: &mut String, hint: &str, rows: usize, font: egui::FontId) -> Response {
+    let t = Tokens::get(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.add_space(PAD);
+        let w = ui.available_width() - PAD;
+        let r = egui::Frame::NONE.fill(t.field).corner_radius(CornerRadius::same(5)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(text).id(te).frame(egui::Frame::NONE).font(font).hint_text(hint).desired_rows(rows).desired_width(w - 12.0),
+            )
+        });
+        crate::shortcuts::release_field_for_save(&r.inner);
+        r.inner
+    })
+    .inner
+}
+
 fn multiline_in(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize, font: egui::FontId) -> Option<String> {
     cancel_retargeted_field_save(ui, id);
-    let t = Tokens::get(ui.ctx());
     let te = id.with("te");
     let focused = ui.memory(|m| m.has_focus(te));
     // A draft is dropped when the selection or the value it was typed over changes (another
@@ -1120,24 +1137,8 @@ fn multiline_in(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize, font:
     let held = ui.data(|d| d.get_temp::<u64>(id.with("held"))).is_some_and(|f| f + 1 == frame);
     let left = !focused && held && draft.is_some();
     let mut text = if focused || left { draft.clone().unwrap_or_else(|| value.to_string()) } else { value.to_string() };
-    let mut done = left;
-    ui.horizontal(|ui| {
-        ui.add_space(PAD);
-        let w = ui.available_width() - PAD;
-        let r = egui::Frame::NONE.fill(t.field).corner_radius(CornerRadius::same(5)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut text)
-                    .id(te)
-                    .frame(egui::Frame::NONE)
-                    .font(font)
-                    .hint_text(hint)
-                    .desired_rows(rows)
-                    .desired_width(w - 12.0),
-            )
-        });
-        crate::shortcuts::release_field_for_save(&r.inner);
-        done |= r.inner.lost_focus();
-    });
+    let response = multiline_editor(ui, te, &mut text, hint, rows, font);
+    let done = left || response.lost_focus();
     if done {
         clear_field_editor(ui, id);
         return (text != value).then_some(text);

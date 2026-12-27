@@ -308,3 +308,38 @@ fn speaker_notes_follow_the_preview_without_changing_the_other_screen() {
     assert_eq!(u.preview()["current"], json!(b));
     assert_eq!(notes(&mut u).value(), Some("Ask for questions"));
 }
+
+#[test]
+fn speaker_notes_survive_selection_changes_and_are_disabled_in_history() {
+    fn field(u: &mut Ui) -> egui::accesskit::Node {
+        u.frame_output(vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .map(|(_, n)| n)
+            .find(|n| n.label() == Some("Speaker notes") && n.role() == egui::accesskit::Role::MultilineTextInput)
+            .expect("speaker notes")
+    }
+    let (mut u, a, b, _) = setup();
+    u.ctx.enable_accesskit();
+    u.app.ui.right_tab = crate::RightTab::Prototype;
+    u.run("select.set", json!({"ids":[a]}));
+    u.frames(2, Vec::new);
+    let r = field(&mut u).bounds().unwrap();
+    let at = pos2((r.x0 + r.x1) as f32 * 0.5, (r.y0 + r.y1) as f32 * 0.5);
+    u.button(at, true);
+    u.button(at, false);
+    u.frame(vec![Event::Text("Introduction".into())]);
+    u.run("select.set", json!({"ids":[b]}));
+    u.frames(2, Vec::new);
+    let doc = &u.app.session.ds().unwrap().doc;
+    assert_eq!(doc.node(a).unwrap().plugin_data.get("figcraft.speakerNotes").map(String::as_str), Some("Introduction"));
+    assert!(!doc.node(b).unwrap().plugin_data.contains_key("figcraft.speakerNotes"));
+    u.run("file.saveVersion", json!({"name":"Before rehearsal"}));
+    u.run("version.preview", json!({"index":0}));
+    u.run("select.set", json!({"ids":[a]}));
+    u.frames(2, Vec::new);
+    assert!(field(&mut u).is_disabled());
+}
