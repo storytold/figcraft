@@ -287,7 +287,7 @@ fn resize(layers: &mut [Value], old: (f64, f64), new: (f64, f64), (legacy, stack
         }
         // A graphic's layers resize in proportion, whatever their pins.
         let graphic = l.get("groupBehavior").and_then(Value::as_i64) == Some(2);
-        let stacked = !graphic && super::stack::is_stack(l);
+        let stacked = !(legacy || graphic) && super::stack::is_stack(l);
         // A hugging stack its pins stretched keeps that size.
         for (k, was, now) in [("horizontalSizing", w, nw), ("verticalSizing", h, nh)] {
             if stacked && (was - now).abs() > 1e-9 && l.get(k).and_then(Value::as_i64) == Some(1) {
