@@ -445,3 +445,20 @@ fn swap_to_a_missing_symbol_keeps_the_original() {
     assert!(doc.subtree(inst.id).into_iter().filter_map(|i| doc.node(i)).any(|n| n.name == "Dot A"));
     assert!(!warnings.iter().any(|w| w.contains("empty frames")), "{warnings:?}");
 }
+
+/// An override its symbol has turned off stays in the file and does nothing.
+#[test]
+fn an_override_the_symbol_has_turned_off_does_nothing() {
+    let words = |id: &str| text(id, 0.0, 0.0, 80.0, 20.0, "Go", &[(0, 2, "Helvetica", 14.0, BLACK)]);
+    let mut m = master("M", "S", "Main", 80.0, 40.0, vec![words("Fixed"), words("Free")]);
+    let property = |name: &str, on: bool| json!({"_class": "MSImmutableOverrideProperty", "overrideName": name, "canOverride": on});
+    m["overrideProperties"] = json!([property("Fixed_stringValue", false), property("Free_stringValue", true)]);
+    let over = [("Fixed_stringValue", json!("Went")), ("Free_stringValue", json!("Went"))];
+    let (doc, _) = open(vec![instance("I", "S", 0.0, 0.0, 80.0, 40.0, &over)], vec![m]);
+    let (i, _) = instance_of(&doc, "I");
+    let says = |name: &str| match &inside(&doc, i, name).kind {
+        NodeKind::Text(t) => t.characters.clone(),
+        _ => panic!("not a text"),
+    };
+    assert_eq!([says("Fixed"), says("Free")], ["Go", "Went"]);
+}
