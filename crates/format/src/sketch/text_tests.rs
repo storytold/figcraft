@@ -294,3 +294,22 @@ fn runs_that_overlap_a_great_deal_stop_being_applied() {
     let (_, warnings) = open(vec![text("Long", 0.0, 0.0, 200.0, 20.0, &"a".repeat(n), &runs)]);
     assert!(warnings.iter().any(|w| w.contains("overlap a great deal")), "{warnings:?}");
 }
+
+/// A text whose fills are all switched off shows in its text colour.
+#[test]
+fn a_text_with_its_fills_off_keeps_its_colour() {
+    let label = |id: &str, on: bool| {
+        let mut fill = solid_fill(0.0, 0.0, 1.0, 1.0);
+        fill["isEnabled"] = json!(on);
+        styled(text(id, 0.0, 0.0, 80.0, 20.0, "Go", &[(0, 2, "Helvetica", 14.0, [1.0, 0.0, 0.0, 1.0])]), "fills", json!([fill]))
+    };
+    let z = sketch_zip("2025.1", 173, document(&["P"]), &[page("P", "Page", vec![label("Off", false), label("On", true)])], &[]);
+    let (doc, _) = import(&z, "f").unwrap();
+    let shown = |name: &str| {
+        let n = doc.nodes().find(|n| n.name == name).unwrap();
+        n.fills.iter().filter(|f| f.visible).map(|f| format!("{:?}", f.kind)).collect::<Vec<_>>()
+    };
+    let (off, on) = (shown("Off"), shown("On"));
+    assert_eq!((off.len(), on.len()), (1, 1));
+    assert!(off[0].contains("r: 1.0") && on[0].contains("b: 1.0"), "{off:?} {on:?}");
+}

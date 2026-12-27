@@ -261,6 +261,27 @@ fn shadows_and_blurs() {
 }
 
 #[test]
+fn shadows_keep_their_blend_mode() {
+    let shadow = |mode: i64| {
+        json!({"_class": "shadow", "isEnabled": true, "blurRadius": 4, "offsetX": 0, "offsetY": 1, "spread": -2, "color": color(0.2, 0.2, 0.2, 1.0),
+        "contextSettings": {"_class": "graphicsContextSettings", "blendMode": mode, "opacity": 1}})
+    };
+    // Sketch 2025 and newer mark inner shadows in the one `shadows` list.
+    let mut marked = shadow(17);
+    marked["isInnerShadow"] = json!(true);
+    let (doc, _) = open(vec![styled(styled(r("Lit"), "shadows", json!([shadow(16), marked])), "innerShadows", json!([shadow(2)]))]);
+    let blends: Vec<BlendMode> = node(&doc, "Lit")
+        .effects
+        .iter()
+        .map(|e| match &e.kind {
+            EffectKind::DropShadow(s) | EffectKind::InnerShadow(s) => s.blend,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(blends, [BlendMode::PlusDarker, BlendMode::PlusLighter, BlendMode::Multiply]);
+}
+
+#[test]
 fn opacity_and_blend() {
     let modes = [
         BlendMode::Normal,
@@ -590,4 +611,13 @@ fn oklab_gradients_become_srgb_stops() {
     let (_, mid) = middle("Oklch");
     assert!(near(mid, [214.0, 75.0, 186.0]), "{mid:?}");
     assert!(warnings.iter().any(|w| w.contains("OKLab")), "{warnings:?}");
+}
+
+/// Sketch keeps a shadow's blur as typed and draws at most 100 of it.
+#[test]
+fn a_shadow_blurs_by_a_hundred_at_most() {
+    let shadow = |blur: f64| json!([{"_class": "shadow", "isEnabled": true, "blurRadius": blur, "offsetX": 0, "offsetY": 30, "spread": 0, "color": color(0.0, 0.0, 0.0, 0.3)}]);
+    let (doc, _) = open(vec![styled(r("Wide"), "shadows", shadow(146.0)), styled(r("Under"), "shadows", shadow(90.0))]);
+    let blur = |name: &str| node(&doc, name).effects.iter().find_map(|e| if let EffectKind::DropShadow(s) = &e.kind { Some(s.radius) } else { None });
+    assert_eq!((blur("Wide"), blur("Under")), (Some(100.0), Some(90.0)));
 }

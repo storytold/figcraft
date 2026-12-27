@@ -1137,3 +1137,28 @@ fn sketch_overridden_text_grows_from_its_aligned_edge() {
     assert!(((centre.0 + centre.1) / 2.0 - 77.0).abs() < 0.5, "{centre:?}");
     assert!((right.1 - 84.0).abs() < 0.5, "{right:?}");
 }
+
+/// A layer two instances deep is linked to its main layer wherever the instances stand: one deep in
+/// groups is not taken for changed because the main it comes from, on top of the page, was linked later.
+#[test]
+fn sketch_nested_instances_are_linked_however_deep_they_stand() {
+    let dot = shape("rectangle", "Dot", [0.0, 0.0, 10.0, 10.0], json!({"points": []}));
+    let icon = shape("symbolMaster", "Icon", [0.0, 0.0, 10.0, 10.0], json!({"symbolID": "I", "layers": [dot]}));
+    let nested = shape("symbolInstance", "Nested", [5.0, 5.0, 10.0, 10.0], json!({"symbolID": "I", "overrideValues": []}));
+    let card = shape("symbolMaster", "Card", [0.0, 100.0, 20.0, 20.0], json!({"symbolID": "C", "layers": [nested]}));
+    let mut deep = shape("symbolInstance", "Deep", [0.0, 0.0, 20.0, 20.0], json!({"symbolID": "C", "overrideValues": []}));
+    for name in ["G1", "G2", "G3"] {
+        deep = shape("group", name, [0.0, 200.0, 20.0, 20.0], json!({"layers": [deep]}));
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("64", &[("A", "Page")], &[icon, card, deep]));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    let dot_in = |root: &str| {
+        let root = doc.nodes().find(|n| n.name == root).unwrap().id;
+        doc.subtree(root).into_iter().filter_map(|id| doc.node(id)).find(|n| n.name == "Dot").unwrap()
+    };
+    let (deep, card) = (dot_in("Deep"), dot_in("Card"));
+    assert_eq!(deep.source, Some(card.id));
+    assert!(deep.overrides.is_empty(), "{:?}", deep.overrides);
+}
