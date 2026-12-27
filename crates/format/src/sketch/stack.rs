@@ -82,9 +82,15 @@ pub(crate) fn apply(l: &Value, node: &mut JsonMap<String, Value>) {
 
 /// An item's place in its stack: absolute, or sized fixed, hugging or filling.
 fn item(src: &Value, m: &mut JsonMap<String, Value>, row: bool, stretch: bool) {
-    if src.get("flexItem").and_then(|f| f.get("ignoreLayout")).and_then(Value::as_bool) == Some(true) {
+    let on = |k: &str| src.get("flexItem").and_then(|f| f.get(k)).and_then(Value::as_bool) == Some(true);
+    if on("ignoreLayout") {
         m.insert("layoutPositioning".into(), json!("ABSOLUTE"));
         return;
+    }
+    // A hidden item that keeps its place is there with nothing to see: hidden ones take none.
+    if src.get("isVisible").and_then(Value::as_bool) == Some(false) && on("preserveSpaceWhenHidden") {
+        m.insert("visible".into(), json!(true));
+        m.insert("opacity".into(), json!(0.0));
     }
     let sizing = |k: &str| match src.get(k).and_then(Value::as_i64) {
         Some(1) => "HUG",
