@@ -1113,23 +1113,18 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     // Likewise with a backdrop of its own kept apart for its shadows: the content is drawn again,
     // onto that backdrop, so its blend modes reach it as they do without the shadows.
     // (A group's inner shadows are cast from its pixels alone, so a group stays as it is.)
-    let onto_backdrop =
-        casts && !ctx.casting && n.blend == BlendMode::PassThrough && !matches!(n.kind, NodeKind::Group) && content_blends(ctx.doc, n);
+    let onto_backdrop = casts && !ctx.casting && n.blend == BlendMode::PassThrough && !matches!(n.kind, NodeKind::Group) && reaches_under(ctx.doc, n);
+    // What its inner shadows are cast from, where that is the fills' own pixels: once they are on the
+    // backdrop they can't be told from it.
+    let kept = std::cell::RefCell::new(None);
     {
         // Inner shadows paint over the fills, under the children and strokes: cast from around the
         // outline, or around the fills' pixels where images paint their own alpha.
         let inner = |l: &mut Pixmap| {
             let fills = shadow::inner_from_pixels(ctx.doc, n).then(|| l.clone());
-            for e in n.effects.iter().filter(|e| e.visible) {
-                if let EffectKind::InnerShadow(s) = &e.kind
-                    && let Some(inner) = match &fills {
-                        Some(f) => shadow::inner_shadow_of(f, ctx.scale, s),
-                        None => shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, s)),
-                    }
-                {
-                    // Blended by its own mode with the fills under it (a linear burn darkens them).
-                    composite(l, (0, 0), &inner, 1.0, s.blend);
-                }
+            draw_inner_shadows(ctx, l, n, (shape.as_ref(), fills.as_ref()), (0, 0), (lw, lh), lxf);
+            if onto_backdrop && let Some(f) = fills {
+                *kept.borrow_mut() = crate::layer_budget::Held::take(lw, lh, 1).map(|held| (f, held));
             }
         };
         let has_inner = shape.is_some() && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_)));
@@ -1141,6 +1136,9 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let sub = Ctx { under: Some(content_under), casting: ctx.casting || through || onto_backdrop, ..*ctx };
         draw_content(&sub, &mut layer, n, lxf, depth, has_inner.then_some(&inner as &dyn Fn(&mut Pixmap)));
     }
+    let own_pixels = kept.into_inner();
+    // Past the layer budget the pixels aren't kept, and the layer stays apart.
+    let onto_backdrop = onto_backdrop && (own_pixels.is_some() || !(shadow::inner_from_pixels(ctx.doc, n) && has_inner_shadow(n)));
     // A group is no outline of its own: its inner shadows are cast from around what its layers
     // draw together, over them.
     if matches!(n.kind, NodeKind::Group) && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_))) {
@@ -1235,7 +1233,10 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         // The backdrop with the shadows under it, the content over it, then the layer effects.
         if let Some(mut b) = read_backdrop(pix) {
             if onto_backdrop {
-                let inner = |p: &mut Pixmap| draw_inner_shadows(ctx, p, n, shape.as_ref(), (0, 0), (lw, lh), lxf);
+                let inner = |p: &mut Pixmap| {
+                    let fills = own_pixels.as_ref().map(|(f, _)| f);
+                    draw_inner_shadows(ctx, p, n, (shape.as_ref(), fills), (0, 0), (lw, lh), lxf);
+                };
                 let under = Under { opacity: op, blend: n.blend, ..Under::new(pix, (lx, ly), ctx.under) };
                 draw_content(&Ctx { under: Some(&under), ..*ctx }, &mut b, n, lxf, depth, Some(&inner));
             } else {
@@ -1249,7 +1250,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         // A pass-through layer whose only effects are shadows isn't a group: once its shadows lie
         // under it, what it paints blends by its own modes with the backdrop, as without them
         // (the layer above was what the shadows were cast from).
-        let inner = |p: &mut Pixmap| draw_inner_shadows(ctx, p, n, shape.as_ref(), (lx, ly), (lw, lh), lxf);
+        let inner = |p: &mut Pixmap| draw_inner_shadows(ctx, p, n, (shape.as_ref(), None), (lx, ly), (lw, lh), lxf);
         let has_inner = shape.is_some() && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_)));
         draw_content(ctx, pix, n, xf, depth, has_inner.then_some(&inner as &dyn Fn(&mut Pixmap)));
         return;
@@ -1257,12 +1258,24 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     composite(pix, (lx, ly), &layer, op, n.blend);
 }
 
-/// `n`'s inner shadows, cast from its outline `shape`, over what `p` holds where its `size` layer
-/// lies (`at`; local → layer pixels through `lxf`), each blended by its own mode.
-fn draw_inner_shadows(ctx: &Ctx, p: &mut Pixmap, n: &Node, shape: Option<&shadow::Outline>, at: (i32, i32), size: (u32, u32), lxf: Affine) {
+/// `n`'s inner shadows, cast from its `fills`' pixels where these paint their own alpha, else from its
+/// outline `shape`, over what `p` holds where its `size` layer lies (`at`; local → layer pixels through
+/// `lxf`), each blended by its own mode with the fills under it (a linear burn darkens them).
+fn draw_inner_shadows(
+    ctx: &Ctx,
+    p: &mut Pixmap,
+    n: &Node,
+    (shape, fills): (Option<&shadow::Outline>, Option<&Pixmap>),
+    at: (i32, i32),
+    size: (u32, u32),
+    lxf: Affine,
+) {
     for e in n.effects.iter().filter(|e| e.visible) {
         if let EffectKind::InnerShadow(s) = &e.kind
-            && let Some(inner) = shape.and_then(|sh| shadow::inner_shadow(sh, size.0, size.1, lxf, ctx.scale, s))
+            && let Some(inner) = match fills {
+                Some(f) => shadow::inner_shadow_of(f, ctx.scale, s),
+                None => shape.and_then(|sh| shadow::inner_shadow(sh, size.0, size.1, lxf, ctx.scale, s)),
+            }
         {
             composite(p, at, &inner, 1.0, s.blend);
         }
@@ -1280,15 +1293,17 @@ fn blends_through(doc: &Document, n: &Node, backdrop: bool) -> bool {
     if !n.effects.iter().filter(|e| e.shows()).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))) {
         return false;
     }
-    content_blends(doc, n)
+    // Inner shadows cast from its own pixels can't be drawn there directly.
+    !(shadow::inner_from_pixels(doc, n) && has_inner_shadow(n)) && reaches_under(doc, n)
+}
+
+fn has_inner_shadow(n: &Node) -> bool {
+    n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_)))
 }
 
 /// Whether what `n` paints (its own paints, or layers inside it) has blend modes that reach what
-/// lies under it, and can be drawn there directly: inner shadows cast from its own pixels can't.
-fn content_blends(doc: &Document, n: &Node) -> bool {
-    if shadow::inner_from_pixels(doc, n) && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_))) {
-        return false;
-    }
+/// lies under it.
+fn reaches_under(doc: &Document, n: &Node) -> bool {
     paints_blend(n)
         || doc.subtree(n.id).iter().skip(1).filter_map(|c| doc.node(*c)).any(|c| match c.blend {
             // A hidden layer draws nothing (nor do the layers inside it).
