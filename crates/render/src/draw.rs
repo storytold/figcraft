@@ -549,13 +549,12 @@ pub fn segment_strokes(n: &Node) -> Option<impl Iterator<Item = (BezPath, std::b
         return None;
     }
     let net = figcraft_doc::geometry::drawn_network(network, n.corners.smoothing);
-    let groups = figcraft_pathops::segment_outlines(&net, &n.stroke);
+    let layer_painted = n.strokes.iter().any(|p| p.visible);
+    let groups = figcraft_pathops::segment_outlines(&net, &n.stroke, layer_painted);
     Some(groups.into_iter().filter_map(|(style, area)| {
         let paints = match style.and_then(|s| s.color) {
-            Some(color) if color.a > 0.0 => Cow::Owned(vec![Paint::solid(color)]),
-            Some(_) => return None,
-            None if n.strokes.iter().any(|p| p.visible) => Cow::Borrowed(n.strokes.as_slice()),
-            None => return None,
+            Some(color) => Cow::Owned(vec![Paint::solid(color)]),
+            None => Cow::Borrowed(n.strokes.as_slice()),
         };
         (!area.elements().is_empty()).then_some((area, paints))
     }))

@@ -620,6 +620,77 @@ fn stale_next_id_never_overwrites_existing_nodes() {
 }
 
 #[test]
+fn segment_stroke_keeps_the_hole_between_inherited_even_odd_regions() {
+    let mut net = rounded_square([0.0; 4]);
+    net.vertices.extend([(25.0, 25.0), (75.0, 25.0), (75.0, 75.0), (25.0, 75.0)].map(|(x, y)| Vertex::new(x, y)));
+    net.segments.extend((4..8).map(|i| Segment::line(i, 4 + (i + 1) % 4)));
+    net.regions = [0, 4].map(|i| Region { loops: vec![(i..i + 4).collect()], winding: WindingRule::EvenOdd, ..Default::default() }).into();
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(color::Color::BLACK), weight: Some(4.0) });
+    let mut d = Document::new("Hole");
+    let p = page(&d);
+    let id = d.create(p, NodeKind::Vector { network: net.into() }, "Ring", 0.0, 0.0, 100.0, 100.0).unwrap();
+    assert_eq!(d.hit_test(p, Point::new(10.0, 50.0), 0.0, None), Some(id));
+    assert_eq!(d.hit_test(p, Point::new(50.0, 50.0), 0.0, None), None);
+}
+
+#[test]
+fn segment_stroke_hits_the_painted_side_of_the_boundary() {
+    let mut net = rounded_square([0.0; 4]);
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(color::Color::BLACK), weight: Some(20.0) });
+    let mut d = Document::new("Stroke");
+    let p = page(&d);
+    let id = d.create(p, NodeKind::Vector { network: net.into() }, "Loop", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.get_mut(id).unwrap().fills.clear();
+    for (align, outside, inside) in [(StrokeAlign::Outside, Some(id), None), (StrokeAlign::Inside, None, Some(id)), (StrokeAlign::Center, None, None)]
+    {
+        d.get_mut(id).unwrap().stroke.align = align;
+        assert_eq!(d.hit_test(p, Point::new(50.0, -15.0), 1.0, None), outside, "{align:?}");
+        assert_eq!(d.hit_test(p, Point::new(50.0, 15.0), 1.0, None), inside, "{align:?}");
+    }
+}
+
+#[test]
+fn segment_stroke_does_not_give_a_clear_edge_the_reach_of_a_wobble() {
+    let mut net = rounded_square([0.0; 4]);
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(color::Color::TRANSPARENT), weight: None });
+    let mut d = Document::new("Clear edge");
+    let p = page(&d);
+    let id = d.create(p, NodeKind::Vector { network: net.into() }, "Loop", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let n = d.get_mut(id).unwrap();
+    n.fills.clear();
+    n.strokes = vec![color::Paint::solid(color::Color::BLACK)];
+    n.stroke.align = StrokeAlign::Center;
+    n.stroke.dynamic = Some(Box::new(DynamicStroke { wiggle: 20.0, ..Default::default() }));
+    assert_eq!(d.hit_test(p, Point::new(50.0, 15.0), 1.0, None), None);
+    assert_eq!(d.hit_test(p, Point::new(50.0, 85.0), 1.0, None), Some(id));
+}
+
+#[test]
+fn segment_stroke_on_a_rounded_corner_is_independent_of_segment_order() {
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0)], false);
+    net.vertices[1].radius = 20.0;
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(color::Color::TRANSPARENT), weight: None });
+    for _ in 0..2 {
+        let rounded = net.rounded().unwrap();
+        let mut upper = false;
+        let mut lower = false;
+        for (i, s) in rounded.segments.iter().enumerate().skip(2) {
+            use figcraft_geom::kurbo::ParamCurve;
+            let mid = rounded.cubic(i).unwrap().eval(0.5);
+            if 100.0 - mid.x > mid.y {
+                upper = true;
+                assert!(s.stroke.is_some(), "the hidden leg owns its half");
+            } else {
+                lower = true;
+                assert!(s.stroke.is_none(), "the visible leg owns its half");
+            }
+        }
+        assert!(upper && lower);
+        net.segments.swap(0, 1);
+    }
+}
+
+#[test]
 fn hit_test_even_odd_vector_hole_misses() {
     let ring = |rule| {
         let sq = |o: f64, s: f64, base: usize| {

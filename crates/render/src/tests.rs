@@ -283,6 +283,59 @@ fn frame_clips_children() {
 }
 
 #[test]
+fn segment_stroke_keeps_both_miters_across_a_colour_change() {
+    use figcraft_geom::Point;
+    let mut doc = figcraft_doc::Document::new("Joins");
+    let page = doc.first_page().unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(40.0, 40.0), Point::new(0.0, 40.0)], true);
+    net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { weight: None, color: Some(Color::from_hex("00FF00").unwrap()) });
+    let id = doc.create(page, NodeKind::Vector { network: net.into() }, "Loop", 10.0, 10.0, 40.0, 40.0).unwrap();
+    let n = doc.get_mut(id).unwrap();
+    n.fills.clear();
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.weight = 8.0;
+    n.stroke.align = StrokeAlign::Center;
+    let pix = render_view(&doc, page, &view(64, 64), &Options::default()).unwrap();
+    let paper = px(&pix, 2, 2);
+    let inherited = px(&pix, 7, 30);
+    assert_ne!(inherited, paper);
+    for x in [7, 52] {
+        assert_eq!(px(&pix, x, 7), inherited, "the outer tip of the miter at x = {x}");
+    }
+
+    // One dash wraps across the top left. The top right lies in a gap.
+    doc.get_mut(id).unwrap().stroke.dashes = vec![12.0, 10.0];
+    let dashed = render_view(&doc, page, &view(64, 64), &Options::default()).unwrap();
+    assert_eq!(px(&dashed, 7, 7), inherited);
+    assert_eq!(px(&dashed, 52, 7), paper);
+}
+
+#[test]
+fn segment_stroke_preserves_the_layer_dash_phase_through_a_colour_change() {
+    use figcraft_geom::Point;
+    let draw = |styled| {
+        let mut doc = figcraft_doc::Document::new("Dashes");
+        let page = doc.first_page().unwrap();
+        let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(15.0, 0.0), Point::new(30.0, 0.0)], false);
+        if styled {
+            net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { weight: None, color: Some(Color::from_hex("00FF00").unwrap()) });
+        }
+        let id = doc.create(page, NodeKind::Vector { network: net.into() }, "Line", 10.0, 10.0, 30.0, 1.0).unwrap();
+        let n = doc.get_mut(id).unwrap();
+        n.fills.clear();
+        n.strokes = vec![Paint::solid(Color::BLACK)];
+        n.stroke.weight = 4.0;
+        n.stroke.dashes = vec![10.0, 10.0];
+        render_view(&doc, page, &view(64, 64), &Options::default()).unwrap()
+    };
+    let (plain, styled) = (draw(false), draw(true));
+    assert_ne!(px(&plain, 11, 10), px(&styled, 11, 10));
+    for x in 25..40 {
+        assert_eq!(px(&styled, x, 10), px(&plain, x, 10), "the inherited edge at x = {x}");
+    }
+}
+
+#[test]
 fn segment_stroke_replaces_only_its_edge_and_follows_layer_changes_elsewhere() {
     use figcraft_geom::Point;
     let mut d = figcraft_doc::Document::new("Segment strokes");

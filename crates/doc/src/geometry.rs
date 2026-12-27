@@ -93,25 +93,41 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
         {
             let drawn = drawn_network(network, n.corners.smoothing);
             let net = drawn.as_ref();
-            if !outline {
+            let has_fill = net.regions.iter().any(|region| region.fills.as_deref().unwrap_or(&n.fills).iter().any(|paint| paint.visible));
+            let stroked = n.has_visible_stroke();
+            let separate = net.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some());
+            let styled_edges = net.has_segment_strokes();
+            let aligned = styled_edges && !outline && n.stroke.align != StrokeAlign::Center && !net.regions.is_empty();
+            let inside = !outline && (aligned || !separate) && net.fill_contains(lp);
+            if !outline && separate {
                 for (i, region) in net.regions.iter().enumerate().rev() {
                     let paints = region.fills.as_deref().unwrap_or(&n.fills);
                     if paints.iter().any(|p| paint_covers(p, n, lp, image)) && net.region_contains(i, lp) {
                         return true;
                     }
                 }
+            } else if inside && (if has_fill { fills_cover(n, lp, image) } else { !stroked }) {
+                // Inherited fills share a winding rule across regions, even when an edge changes colour.
+                return true;
             }
-            let has_fill = net.regions.iter().any(|region| region.fills.as_deref().unwrap_or(&n.fills).iter().any(|paint| paint.visible));
-            let stroke_only = n.has_visible_stroke() && !has_fill;
+            let stroke_only = stroked && !has_fill;
             let tolerance = if stroke_only { tol_l * STROKE_REACH } else { tol_l };
-            if net.has_segment_strokes() {
+            if styled_edges {
                 use figcraft_geom::kurbo::ParamCurveNearest;
                 let painted = n.strokes.iter().any(|p| p.visible);
+                let uses = aligned.then(|| net.loop_uses());
                 return net.segments.iter().enumerate().any(|(i, segment)| {
                     let style = segment.stroke.unwrap_or_default();
                     let visible = style.color.map_or(painted, |c| c.a > 0.0);
-                    let weight = if outline || !visible { 0.0 } else { style.weight.unwrap_or(n.stroke.weight) };
-                    let reach = (n.stroke.max_weight_at(weight) / 2.0).max(tolerance);
+                    let weight = style.weight.unwrap_or(n.stroke.weight);
+                    // Only the fill boundary is stroked at twice the width and clipped to one side.
+                    let boundary = uses.as_ref().and_then(|u| u.get(i)).is_some_and(|count| count % 2 == 1);
+                    let clipped = boundary && inside != (n.stroke.align == StrokeAlign::Inside);
+                    let reach = if outline || !visible || weight <= 0.0 || clipped {
+                        tolerance
+                    } else {
+                        (n.stroke.max_weight_at(if boundary { weight * 2.0 } else { weight }) / 2.0).max(tolerance)
+                    };
                     net.cubic(i).is_some_and(|c| c.nearest(lp, 0.01).distance_sq <= reach * reach)
                 });
             }

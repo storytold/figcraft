@@ -29,7 +29,7 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
     // Every segment in the loops once: the outline, when the loops say what is filled (one loop,
     // or the even-odd rule). Under the non-zero rule a loop inside another may bound nothing.
     let by_loops = even_odd || net.regions.iter().map(|r| r.loops.len()).sum::<usize>() <= 1;
-    if by_loops && loop_uses(net).iter().all(|u| u % 2 == 1) {
+    if by_loops && net.loop_uses().iter().all(|u| u % 2 == 1) {
         return None;
     }
     // Rounded points are drawn in on the whole network: a part of it would round other points.
@@ -38,7 +38,7 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
     let fill = net.fill_path();
     // A segment is placed by what is filled beside its middle, a little way off to either side:
     // the loops alone don't say (a loop inside another of the same direction bounds nothing).
-    let uses = loop_uses(net);
+    let uses = net.loop_uses();
     // Each region's own outline and fill rule, by the segments in it, when there are several.
     let regions: Vec<Option<(BezPath, bool)>> = if net.regions.len() > 1 {
         (0..net.regions.len()).map(|r| net.region_path(r).map(|p| (p, net.regions[r].winding == WindingRule::EvenOdd))).collect()
@@ -352,17 +352,4 @@ fn row(top: f64, height: f64, count: usize, y: f64) -> usize {
         return 0;
     }
     (((y - top) / height).floor().max(0.0) as usize).min(count.saturating_sub(1))
-}
-
-/// How often each segment is in the loops of the regions.
-pub(super) fn loop_uses(net: &VectorNetwork) -> Vec<usize> {
-    let mut uses = vec![0usize; net.segments.len()];
-    for lp in net.regions.iter().flat_map(|r| &r.loops) {
-        for i in lp {
-            if let Some(u) = uses.get_mut(*i) {
-                *u += 1;
-            }
-        }
-    }
-    uses
 }

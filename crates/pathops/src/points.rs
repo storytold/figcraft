@@ -7,7 +7,7 @@
 //! end of an open line takes the cap of the point there, if it has one. Every other dash end keeps
 //! the dash cap.
 
-use figcraft_doc::{StrokeCap, StrokeProps, StrokeRun, VectorNetwork, WidthProfile};
+use figcraft_doc::{Segment, StrokeCap, StrokeJoin, StrokeProps, StrokeRun, VectorNetwork, Vertex, WidthProfile};
 use figcraft_geom::kurbo::{self, BezPath, Cap, ParamCurve as _, ParamCurveArclen as _, PathEl, PathSeg, Point};
 
 use crate::width::{StyledRun, variable_outline_runs};
@@ -60,6 +60,29 @@ impl Traced {
         let total = lens.iter().sum();
         let eps = 1e-9 * (1.0 + f64::abs(total));
         Some(Traced { segs, lens, starts, verts: run.points.clone(), closed, total, eps })
+    }
+
+    /// Walk from distance `a` to `b`, including a wrap through the start of a loop.
+    /// Keep the index even for a zero-length edge so a point can still cut a run.
+    fn visit(&self, a: f64, b: f64, mut visit: impl FnMut(usize, Option<PathSeg>, f64)) {
+        let n = self.segs.len();
+        let first = self.starts.partition_point(|s| *s <= a).saturating_sub(1);
+        let mut c = self.starts.get(first).copied().unwrap_or(0.0);
+        for k in first..if self.closed { 2 * n } else { n } {
+            let i = k % n;
+            let (Some(seg), Some(&len)) = (self.segs.get(i), self.lens.get(i)) else { break };
+            let (s, e) = (a.max(c), b.min(c + len));
+            let piece = (e > s).then(|| {
+                let t0 = if s <= c { 0.0 } else { seg.inv_arclen(s - c, ARCLEN_ACCURACY) };
+                let t1 = if e >= c + len { 1.0 } else { seg.inv_arclen(e - c, ARCLEN_ACCURACY) };
+                if t0 == 0.0 && t1 == 1.0 { *seg } else { seg.subsegment(t0..t1) }
+            });
+            c += len;
+            visit(i, piece, c);
+            if c >= b {
+                break;
+            }
+        }
     }
 
     /// Whether a point on it has a style of its own: a join where it goes on, a cap at an open end.
@@ -128,6 +151,92 @@ impl Traced {
         }
         out
     }
+}
+
+/// Fit the pattern to each original run before splitting it into colours. Return
+/// the source edge of each piece so it still clips to the original fill boundary.
+pub(super) fn dashed_edges(net: &VectorNetwork, props: &StrokeProps, pattern: &[f64]) -> Option<(VectorNetwork, Vec<usize>)> {
+    let mut out = VectorNetwork::default();
+    let mut sources = Vec::new();
+    let caps = props.band_caps();
+    for run in net.stroke_path_runs() {
+        let t = Traced::of(&run.path, &run, net)?;
+        let (dashes, offset) = crate::width::subpath_dashes(&run.path, pattern);
+        let cap = |at_end: bool, real_end: bool| {
+            let (point, layer) = if at_end { (run.end, props.cap_end) } else { (run.start, props.cap_start) };
+            let dash = caps[usize::from(at_end)];
+            if !run.closed && real_end {
+                net.vertices.get(point).and_then(|v| v.cap).unwrap_or(if layer.is_arrow() { layer } else { dash })
+            } else if dash.is_arrow() {
+                StrokeCap::None
+            } else {
+                dash
+            }
+        };
+        for (a, b, ring) in t.intervals(&dashes, offset, 0) {
+            let first = out.vertices.len();
+            let mut last = None;
+            t.visit(a, b, |i, piece, end| {
+                let (Some(piece), Some(&source)) = (piece, run.segments.get(i)) else { return };
+                let from = last.unwrap_or_else(|| {
+                    let p = piece.start();
+                    let mut v = Vertex::new(p.x, p.y);
+                    if ring {
+                        v.join = net.vertices.get(run.start).and_then(|v| v.join);
+                    } else {
+                        v.cap = Some(cap(false, a <= t.eps));
+                    }
+                    out.vertices.push(v);
+                    first
+                });
+                let to = if ring && end >= b - t.eps {
+                    first
+                } else {
+                    let p = piece.end();
+                    let mut v = Vertex::new(p.x, p.y);
+                    if end < b - t.eps {
+                        v.join = run.points.get(i + 1).and_then(|v| net.vertices.get(*v)).and_then(|v| v.join);
+                    } else {
+                        v.cap = Some(cap(true, b >= t.total - t.eps));
+                    }
+                    out.vertices.push(v);
+                    out.vertices.len() - 1
+                };
+                let mut s = Segment::line(from, to);
+                if let PathSeg::Cubic(c) = piece {
+                    s.ta = (c.p1.x - c.p0.x, c.p1.y - c.p0.y);
+                    s.tb = (c.p2.x - c.p3.x, c.p2.y - c.p3.y);
+                }
+                s.stroke = net.segments.get(source).and_then(|s| s.stroke);
+                out.segments.push(s);
+                sources.push(source);
+                last = Some(to);
+            });
+        }
+    }
+    Some((out, sources))
+}
+
+/// Short stroked turn for a join at a break in the path. Keeping the two
+/// arms on their segments also keeps the join out of neighbouring dash gaps.
+pub(super) fn turn(net: &VectorNetwork, v: usize, [s1, s2]: [usize; 2], width: f64, reach: f64, join: StrokeJoin, miter: f64) -> Option<BezPath> {
+    let length = |s: usize| net.cubic(s).map_or(0.0, |c| c.arclen(ARCLEN_ACCURACY));
+    let reach = (width * 0.05).max(0.2).min(reach).min(length(s1)).min(length(s2));
+    if reach.is_nan() || reach <= 0.0 {
+        return None;
+    }
+    let direction = |i| net.tangent_out(i, net.segments.get(i)?.a == v);
+    let (d1, d2) = (direction(s1)?, direction(s2)?);
+    if (d1 + d2).hypot() < 1e-9 {
+        return None;
+    }
+    let p = net.vertices.get(v)?.point();
+    let mut corner = BezPath::new();
+    corner.move_to(p + d1 * reach);
+    corner.line_to(p);
+    corner.line_to(p + d2 * reach);
+    let style = kurbo::Stroke::new(width).with_join(kjoin(join)).with_miter_limit(miter).with_caps(Cap::Butt);
+    Some(kurbo::stroke(corner.iter(), &style, &kurbo::StrokeOpts::default(), 0.05))
 }
 
 impl Styled {
@@ -264,34 +373,21 @@ impl Styled {
         // Where the pieces start and end, along the line.
         let mut bounds = vec![a];
         let mut cut_at = Vec::new();
-        // From the segment the dash starts on (`a` is within the line), not the line's start.
-        let first = t.starts.partition_point(|s| *s <= a).saturating_sub(1);
-        let mut c = t.starts.get(first).copied().unwrap_or(0.0);
-        for k in first..if t.closed { 2 * n } else { n } {
-            let (Some(seg), Some(len)) = (t.segs.get(k % n), t.lens.get(k % n)) else { break };
-            let (s, e) = (a.max(c), b.min(c + len));
-            if e > s {
-                let at = |d: f64| if *len > 0.0 { seg.inv_arclen(d, ARCLEN_ACCURACY) } else { 0.0 };
-                let (t0, t1) = (if s <= c { 0.0 } else { at(s - c) }, if e >= c + len { 1.0 } else { at(e - c) });
-                if let Some(p) = pieces.last_mut() {
-                    p.push(if t0 == 0.0 && t1 == 1.0 { *seg } else { seg.subsegment(t0..t1) });
-                }
+        t.visit(a, b, |i, piece, c| {
+            if let (Some(p), Some(seg)) = (pieces.last_mut(), piece) {
+                p.push(seg);
             }
-            c += len;
             // The point this segment ends at, when the dash goes on past it.
             if c > a + t.eps
                 && c < b - t.eps
-                && let Some(&v) = t.verts.get(k % n + 1)
+                && let Some(&v) = t.verts.get(i + 1)
                 && self.breaks(v)
             {
                 bounds.push(c);
                 cut_at.push(v);
                 pieces.push(Vec::new());
             }
-            if c >= b {
-                break;
-            }
-        }
+        });
         bounds.push(b);
         let lens: Vec<f64> = bounds.windows(2).map(|w| w[1] - w[0]).collect();
         let mut cuts: Vec<(usize, f64)> = cut_at
@@ -313,38 +409,26 @@ impl Styled {
         let mut out = BezPath::new();
         let limit = |v: usize| drawn.get(v).copied().flatten().filter(|_| self.breaks(v));
         let draws = |v: usize| limit(v).is_some();
-        let base = (width * 0.05).max(0.2);
         // Segments per point, built once (a scan of every segment per point is quadratic); like `incident`, a loop segment counts at its `a` end only.
         // Only points that draw a join of their own get a list.
-        let mut incident: std::collections::HashMap<usize, Vec<(usize, bool)>> =
+        let mut incident: std::collections::HashMap<usize, Vec<usize>> =
             (0..self.net.vertices.len()).filter(|v| draws(*v)).map(|v| (v, Vec::new())).collect();
         for (i, s) in self.net.segments.iter().enumerate() {
             if let Some(list) = incident.get_mut(&s.a) {
-                list.push((i, true));
+                list.push(i);
             }
             if s.b != s.a
                 && let Some(list) = incident.get_mut(&s.b)
             {
-                list.push((i, false));
+                list.push(i);
             }
         }
         for (v, x) in self.net.vertices.iter().enumerate() {
             let Some((join, reach)) = x.join.zip(limit(v)) else { continue };
-            let Some([(s1, a1), (s2, a2)]) = incident.get(&v).map(Vec::as_slice) else { continue };
-            // Past a short segment the stroke turns at the next point: the corner stays on it.
-            let length = |s: usize| self.net.cubic(s).map_or(0.0, |c| c.arclen(ARCLEN_ACCURACY));
-            let reach = base.min(reach).min(length(*s1)).min(length(*s2));
-            if reach.is_nan() || reach <= 0.0 {
-                continue;
+            let Some(&[s1, s2]) = incident.get(&v).map(Vec::as_slice) else { continue };
+            if let Some(corner) = turn(&self.net, v, [s1, s2], width, reach, join, miter) {
+                out.extend(corner.elements().iter().copied());
             }
-            let (Some(d1), Some(d2)) = (self.net.tangent_out(*s1, *a1), self.net.tangent_out(*s2, *a2)) else { continue };
-            let p = x.point();
-            let mut corner = BezPath::new();
-            corner.move_to(p + d1 * reach);
-            corner.line_to(p);
-            corner.line_to(p + d2 * reach);
-            let style = kurbo::Stroke::new(width).with_join(kjoin(join)).with_miter_limit(miter).with_caps(Cap::Butt);
-            out.extend(kurbo::stroke(corner.iter(), &style, &kurbo::StrokeOpts::default(), 0.05).elements().iter().copied());
         }
         out
     }

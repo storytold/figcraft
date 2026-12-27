@@ -211,6 +211,12 @@ struct CornerCurve {
     end: Point,
 }
 
+impl From<CubicBez> for CornerCurve {
+    fn from(q: CubicBez) -> Self {
+        Self { ta: (q.p1.x - q.p0.x, q.p1.y - q.p0.y), tb: (q.p2.x - q.p3.x, q.p2.y - q.p3.y), end: q.p3 }
+    }
+}
+
 /// Accuracy of arc lengths along curved segments (local units).
 const ARCLEN_ACC: f64 = 1e-6;
 
@@ -226,6 +232,9 @@ pub struct StrokeRun {
     /// at the end): `points[i]` starts its `i`th segment. Points on top of each other stay apart
     /// here, as the path alone can't keep them.
     pub points: Vec<usize>,
+    /// Original edge between each consecutive pair in `points`, in traversal order.
+    /// Two curves with the same endpoints can carry different strokes.
+    pub segments: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -420,6 +429,18 @@ impl VectorNetwork {
         Some(figcraft_geom::kurbo::CubicBez::new(a, c1, c2, b))
     }
 
+    /// How often each edge occurs in a region loop. Only odd counts are fill boundaries
+    /// for the purpose of aligning a stroke. Shared and loose edges stay centred.
+    pub fn loop_uses(&self) -> Vec<usize> {
+        let mut uses = vec![0usize; self.segments.len()];
+        for &i in self.regions.iter().flat_map(|r| r.loops.iter().flatten()) {
+            if let Some(u) = uses.get_mut(i) {
+                *u += 1;
+            }
+        }
+        uses
+    }
+
     /// One closed loop of segments as a path.
     pub fn loop_path(&self, lp: &[usize]) -> BezPath {
         let mut path = BezPath::new();
@@ -522,12 +543,26 @@ impl VectorNetwork {
             if let Some(v) = out.vertices.get_mut(c.v) {
                 (v.x, v.y) = (c.a.x, c.a.y);
             }
+            let first = self.segments.get(c.s1).and_then(|s| s.stroke);
+            let last = self.segments.get(c.s2).and_then(|s| s.stroke);
+            // Each leg keeps its paint up to the middle of the corner. Reordering
+            // the two segments must not move a colour change or hide a whole arc.
+            let mut chain = c.chain;
+            if first != last && chain.len() % 2 == 1 {
+                let mid = chain.len() / 2;
+                let start = mid.checked_sub(1).and_then(|i| chain.get(i)).map_or(c.a, |q| q.end);
+                if let Some(&CornerCurve { ta, tb, end }) = chain.get(mid) {
+                    let q = CubicBez::new(start, start + Vec2::new(ta.0, ta.1), end + Vec2::new(tb.0, tb.1), end);
+                    chain.splice(mid..=mid, [CornerCurve::from(q.subsegment(0.0..0.5)), CornerCurve::from(q.subsegment(0.5..1.0))]);
+                }
+            }
             let mut from = c.v;
-            let mut arcs = Vec::with_capacity(c.chain.len());
-            for CornerCurve { ta, tb, end } in c.chain {
+            let mut arcs = Vec::with_capacity(chain.len());
+            let half = chain.len() / 2;
+            for (i, CornerCurve { ta, tb, end }) in chain.into_iter().enumerate() {
                 out.vertices.push(Vertex::new(end.x, end.y));
                 let to = out.vertices.len() - 1;
-                let stroke = self.segments.get(c.s1).and_then(|s| s.stroke);
+                let stroke = if i < half { first } else { last };
                 out.segments.push(Segment { a: from, b: to, ta, tb, stroke });
                 arcs.push(out.segments.len() - 1);
                 from = to;
@@ -670,10 +705,7 @@ impl VectorNetwork {
             && let (Some(first), Some(last)) = (curves.first(), curves.last())
         {
             let (a, b) = (first.p0, last.p3);
-            let chain = curves
-                .iter()
-                .map(|q| CornerCurve { ta: (q.p1.x - q.p0.x, q.p1.y - q.p0.y), tb: (q.p2.x - q.p3.x, q.p2.y - q.p3.y), end: q.p3 })
-                .collect();
+            let chain = curves.into_iter().map(CornerCurve::from).collect();
             let (cut1, cut2) = ((a - c1.p0).hypot() / l1, (b - c2.p0).hypot() / l2);
             return Some(Corner { v, s1, s1_at_a: a1, s2, s2_at_a: a2, a, chain, cut1: own(a1, cut1), cut2: own(a2, cut2) });
         }
@@ -841,6 +873,7 @@ impl VectorNetwork {
                 path.move_to(start.point());
                 let mut cur = v0;
                 let mut points = vec![v0];
+                let mut segments = Vec::new();
                 let mut closed = false;
                 let mut seg = Some((si, rev));
                 while let Some((i, r)) = seg {
@@ -854,6 +887,7 @@ impl VectorNetwork {
                     self.push_seg(&mut path, s, r);
                     cur = if r { s.a } else { s.b };
                     points.push(cur);
+                    segments.push(i);
                     if cur == v0 && !breaks(v0) {
                         path.close_path();
                         closed = true;
@@ -861,7 +895,7 @@ impl VectorNetwork {
                     }
                     seg = if stop(cur) { None } else { next_from(cur, &used) };
                 }
-                out.push(StrokeRun { path, start: v0, end: cur, closed, points });
+                out.push(StrokeRun { path, start: v0, end: cur, closed, points, segments });
             }
         }
         out
