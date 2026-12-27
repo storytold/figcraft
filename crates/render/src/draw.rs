@@ -1576,7 +1576,8 @@ fn letters_on_pixels(n: &Node, xf: Affine) -> Option<(BezPath, FillRule)> {
 }
 
 /// The page area text `n` counts for in an export under `world`, where its letters are drawn as the
-/// system draws them ([`has_letters_on_pixels`]); `None` elsewhere, and for text without letters.
+/// system draws them ([`has_letters_on_pixels`]); `None` elsewhere, for text that is turned or
+/// stretched, and for text without letters or with pictures among them.
 ///
 /// Exported by itself (`alone`), that is what its letters cover, less an edge too thin to show. In
 /// another layer it is the text's box from its first line down, wider where a letter leaves it at a
@@ -1586,7 +1587,13 @@ pub(crate) fn system_text_bounds(n: &Node, world: Affine, alone: bool) -> Option
     /// The part of a pixel that doesn't show.
     const FAINT: f64 = 0.01;
     let NodeKind::Text(t) = &n.kind else { return None };
-    if !has_letters_on_pixels(n, t) {
+    let [a, b, c, d, ..] = world.as_coeffs();
+    let upright = b == 0.0 && c == 0.0 && a > 0.0 && (a - d).abs() < 1e-9 * a;
+    if !upright || !has_letters_on_pixels(n, t) {
+        return None;
+    }
+    // Emoji and other pictures have no outline to go by.
+    if figcraft_text::layout_node(n)?.0.glyphs.iter().any(|g| g.color(1.0).is_some()) {
         return None;
     }
     if alone {

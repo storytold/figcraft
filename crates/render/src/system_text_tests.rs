@@ -211,3 +211,24 @@ fn a_text_counts_for_its_letters_in_an_export() {
     assert_eq!(b.y1, 20.0 + h);
     assert!((b.y0 - 50.0).abs() <= 1.0, "from the first line down: {b:?}");
 }
+
+/// Turned text, and text with an emoji, which has no outline, count with their boxes in an export.
+#[test]
+fn text_without_plain_letters_counts_with_its_box() {
+    let bounds = |system: bool, characters: &str, turn: f64| {
+        let (mut d, p, id) = scene(40.0, 20.0, |_, t| (t.system_text, t.characters) = (true, characters.into()));
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(p).unwrap().kind {
+            *system_drawing = system;
+        }
+        d.get_mut(id).unwrap().transform *= Affine::rotate(turn);
+        export_bounds(&d, id).unwrap()
+    };
+    for (characters, turn) in [("H\u{1F600}", 0.0), ("H", 0.3)] {
+        let (system, other) = (bounds(true, characters, turn), bounds(false, characters, turn));
+        // Whole pixels round the same box.
+        assert!(
+            (system.width() - other.width()).abs() < 2.0 && (system.height() - other.height()).abs() < 2.0,
+            "{characters}: {system:?}, {other:?}"
+        );
+    }
+}
