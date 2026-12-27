@@ -1212,6 +1212,9 @@ fn event(s: &mut Session, p: &Value) -> Result<Value> {
         return panel_callback(s, at, open, json!({"changes": changes}));
     }
     let control = string(p, "control").ok_or_else(|| bad(cmd, "`control` required (a control's name)"))?;
+    if open.panel.control(&control).is_some_and(|c| c.disabled) {
+        return Err(bad(cmd, format!("the button `{control}` is disabled")));
+    }
     let c = open
         .panel
         .control(&control)

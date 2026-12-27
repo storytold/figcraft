@@ -739,8 +739,14 @@ canvas) or `sidebar` (docked in the left sidebar's Plugins tab). Controls are th
 base64, at most 256 KB and 4,096 pixels on a side; `label` is what screen readers say, and what
 shows if the picture can't be; no `name` needed), in order, each `name` unique. A field shows its `value`; a
 field without one keeps what the user entered before the panel was updated, so a plugin can update
-a note without resetting the other fields. Buttons next to each other share a row; the first button
-is the primary one. FigCraft checks the whole spec (sizes, kinds, options, bounds) and drops values
+a note without resetting the other fields. Buttons next to each other share a row. The first
+button is primary by default. Give a button `"style": "primary"` to emphasise it or
+`"style": "secondary"` to outline it. When any button specifies primary, unstyled buttons are
+secondary. A button with `"disabled": true` stays visible but cannot be pressed by pointer,
+keyboard or `plugin.event`. Update the panel to enable it. Older builds ignore these optional
+properties, so check that an action is still available in the callback too.
+
+FigCraft checks the whole spec (sizes, kinds, options, bounds) and drops values
 that don't fit their field.
 
 With API 10 an image that has a `name` is pressed like a button: a click on it (on its label when
