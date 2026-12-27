@@ -184,3 +184,15 @@ fn a_shown_mask_past_the_budget_shows() {
     assert_eq!(red(u64::MAX), [0, 0, 0, 255]);
     assert_eq!(red(1), [255; 4]);
 }
+
+/// The copy that shows a mask blends with what lies under it where its fill does.
+#[test]
+fn a_shown_mask_blends_with_what_is_under_it() {
+    let (mut d, page, group) = group();
+    shape(&mut d, group, [0.0, 0.0, 40.0, 40.0], Color::new(1.0, 0.0, 0.0, 1.0));
+    let copy = shape(&mut d, group, SHOWN, Color::new(0.0, 0.0, 1.0, 1.0));
+    d.get_mut(copy).unwrap().fills[0].blend = BlendMode::Multiply;
+    let id = shape(&mut d, group, SHOWN, Color::WHITE);
+    mask(&mut d, id);
+    assert_eq!(at((&d, page), &[], (20, 20)), [0, 0, 0, 255]);
+}
