@@ -723,7 +723,29 @@ pub fn roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
 
 /// Ids sorted in document (z) order.
 pub fn z_sorted(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
-    let Some(page) = ids.first().and_then(|i| doc.page_of(*i)) else { return ids.to_vec() };
+    if ids.len() < 2 {
+        return ids.to_vec();
+    }
+    let Some(page) = doc.page_of(ids[0]) else { return ids.to_vec() };
+    // Siblings already have a stacking order. Copying them need not walk their
+    // subtrees or index unrelated layers elsewhere on the page.
+    if let Some(parent) = doc.node(ids[0]).and_then(|n| n.parent).and_then(|p| doc.node(p))
+        && ids.iter().all(|id| doc.node(*id).is_some_and(|n| n.parent == Some(parent.id)))
+    {
+        let mut pending = std::collections::HashMap::with_capacity(ids.len());
+        for id in ids {
+            *pending.entry(*id).or_insert(0) += 1;
+        }
+        let mut ordered = Vec::with_capacity(ids.len());
+        for id in &parent.children {
+            if let Some(count) = pending.remove(id) {
+                ordered.extend(std::iter::repeat_n(*id, count));
+                if pending.is_empty() {
+                    return ordered;
+                }
+            }
+        }
+    }
     let order: BTreeMap<NodeId, usize> = doc.subtree(page).into_iter().enumerate().map(|(i, id)| (id, i)).collect();
     let mut v = ids.to_vec();
     v.sort_by_key(|i| order.get(i).copied().unwrap_or(usize::MAX));

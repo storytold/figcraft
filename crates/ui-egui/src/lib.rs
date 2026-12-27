@@ -29,6 +29,7 @@ pub mod control;
 mod control_async;
 mod design_paste;
 pub mod dialogs;
+pub mod document_store;
 pub mod framework;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod generate_vector;

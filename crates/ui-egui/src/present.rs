@@ -19,6 +19,8 @@
 //! actual size; Z cycles them); a prototype bigger than the window pans. Scrolling keeps its
 //! momentum after a drag or the wheel lets go ([`fling_axis`]), and a drag past the end of a
 //! scroll range stretches ([`rubber_band`]) and springs back on release.
+//!
+//! A page's Motion timeline plays on the display copy from when a screen shows (`timeline`).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -52,6 +54,7 @@ mod media;
 mod navigate;
 mod player;
 mod scroll;
+mod timeline;
 mod transition;
 
 #[cfg(test)]
@@ -376,6 +379,16 @@ pub struct Presenter {
     bar_thumb: Option<(NodeId, usize, egui::TextureHandle)>,
     arrived: f64,
     delays_fired: HashSet<(NodeId, usize)>,
+    /// When the screen's Motion timeline started: when it showed, also when a temporary change put
+    /// it back.
+    timeline_since: f64,
+    /// The frame each Motion timeline shown is at (root, frame index): a new one is a new revision.
+    timeline_frames: Vec<(NodeId, u64)>,
+    /// The revision the timelines last moved to a new frame in: a detail drawn before it shows an
+    /// earlier frame of the animation.
+    timeline_rev: u64,
+    /// `doc` with the Motion timelines shown at their current frame (None: nothing shown animates).
+    animated: Option<Document>,
     /// Video layers whose playback an action changed (videos start over when a screen shows).
     media: HashMap<NodeId, media::Media>,
     /// How many times each video trigger (layer, interaction) had come round at the last look.
@@ -547,6 +560,10 @@ impl Presenter {
             bar_thumb: None,
             arrived: -1.0,
             delays_fired: HashSet::new(),
+            timeline_since: -1.0,
+            timeline_frames: Vec::new(),
+            timeline_rev: 0,
+            animated: None,
             media: HashMap::new(),
             media_seen: HashMap::new(),
             swapped: HashMap::new(),
@@ -667,6 +684,9 @@ mod flow_picker_tests;
 
 #[cfg(test)]
 mod touch_tests;
+
+#[cfg(test)]
+mod timeline_tests;
 
 #[cfg(test)]
 mod xd_links_tests;

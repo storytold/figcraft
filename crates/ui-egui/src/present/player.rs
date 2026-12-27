@@ -16,6 +16,8 @@ use super::{
 pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrome: Chrome) -> Option<BarAction> {
     let ctx = ui.ctx().clone();
     p.clock = now;
+    // Fit, panning and scrolling measure the timelines' frame of this clock.
+    p.step_timelines();
     // Hide UI (the full-window presenter only): no bar, the prototype takes the whole window.
     let hidden = p.view.hide_ui && !chrome.pane;
     let bar = Rect::from_min_size(rect.min, vec2(rect.width(), if hidden { 0.0 } else { chrome.bar_h }));
@@ -115,6 +117,10 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
         && let Some((_, due)) = next_delay(p, &l.disp, l.active(p.current).0, now)
     {
         crate::repaint_in(&ctx, due.min(60.0));
+    }
+    // And for the next frame of a Motion timeline playing.
+    if let Some(due) = p.next_timeline_frame() {
+        crate::repaint_in(&ctx, due);
     }
     // And for the soonest mouse trigger waiting out its delay.
     if let Some(due) = p.waiting.iter().map(|w| w.due - now).reduce(f64::min) {

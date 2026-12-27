@@ -680,7 +680,7 @@ pub enum TabClose {
 /// question ([`confirm_close_tab`]).
 pub(crate) fn ask_close_tab(app: &mut FigApp, i: usize) {
     let Some(d) = app.session.docs.get(i) else { return };
-    if d.is_dirty() && d.branch_of.is_none() {
+    if d.is_dirty() && d.branch_of.is_none() && !d.hosted {
         app.ui.find = None;
         app.ui.close_tab = Some(TabClose::Ask(d.uid));
     } else {

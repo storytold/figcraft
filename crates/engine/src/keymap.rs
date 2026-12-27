@@ -297,6 +297,7 @@ pub static KEYS: &[Binding] = &[
     k(Zoom, "view.zoom100", &["Shift+0", "Cmd+0"]),
     k(Zoom, "view.zoomFit", &["Shift+1"]),
     k(Zoom, "view.zoomSelection", &["Shift+2"]),
+    k(Zoom, "view.zoomSelectionOrFit", &["Shift+3"]),
     k(Zoom, "view.prevFrame", &["Shift+N", "Home"]),
     k(Zoom, "view.nextFrame", &["N", "End"]),
     // Text (on selected text layers, and on the selected characters while editing)
