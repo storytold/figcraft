@@ -17,6 +17,7 @@ use crate::live::{
 };
 use crate::{EngineError, Session};
 
+mod outside;
 mod private;
 
 /// What the link was asked to do, and the events it hands out next (as the session started last).
@@ -34,12 +35,16 @@ struct Script {
     invited: u32,
     /// Asked to open a private session to other networks, or to close it.
     outside: Vec<bool>,
+    /// Why the transport can't open it the next time it is asked to.
+    cant_open: Option<String>,
     answered: Vec<(u64, u32, bool)>,
     /// What the session says of the next answers: why whoever was to be let in didn't get in.
     not_let_in: Option<String>,
     /// What is told only once the link has finished with sessions that ended.
     at_the_end: Vec<Event>,
     events: Vec<Event>,
+    /// Events of a session that isn't the one started last.
+    events_of: Vec<(u64, Event)>,
     session: u64,
 }
 
@@ -126,6 +131,11 @@ impl LiveLink for Link {
     }
     fn outside(&mut self, _: u64, open: bool) -> Result<u32, String> {
         let mut s = self.0.lock().unwrap();
+        // As the transport does: what was open is closed before it tries again.
+        if let Some(why) = s.cant_open.take_if(|_| open) {
+            s.outside.push(false);
+            return Err(why);
+        }
         s.outside.push(open);
         // As the transport numbers them: each time it is asked to open.
         Ok(s.outside.iter().filter(|on| **on).count() as u32)
@@ -149,7 +159,8 @@ impl LiveLink for Link {
     fn poll(&mut self) -> Vec<(u64, Event)> {
         let mut s = self.0.lock().unwrap();
         let session = s.session;
-        std::mem::take(&mut s.events).into_iter().map(|e| (session, e)).collect()
+        let others = std::mem::take(&mut s.events_of);
+        std::mem::take(&mut s.events).into_iter().map(|e| (session, e)).chain(others).collect()
     }
     fn finish(&mut self) {
         let mut s = self.0.lock().unwrap();

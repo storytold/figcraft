@@ -68,6 +68,7 @@ mod events;
 mod high_five;
 mod host;
 mod join;
+mod kept;
 mod options;
 mod private;
 mod sync;
@@ -416,12 +417,8 @@ pub struct Lives {
     /// Team library fetches a server's notice asked for that waited for an earlier check to finish
     /// (sent from [`Session::live_poll`]).
     pub(crate) library_notices: Vec<(String, LibraryReq)>,
-    /// Ports a router kept of private sessions that ended before the person hosting was told
-    /// ([`private::Private::left`]): said at the next [`Session::live_poll`].
-    pub(crate) left: Vec<Kept>,
-    /// What to say about kept ports, gathered while a pass runs and said once at its end
-    /// ([`private::say_kept`]).
-    pub(crate) told: Vec<String>,
+    /// Ports routers kept open, of every private session ([`kept`]).
+    pub(crate) kept: kept::KeptPorts,
 }
 
 impl Lives {
@@ -513,11 +510,7 @@ impl Lives {
     /// End session `id` (stop hosting or leave) and forget it.
     pub(crate) fn end(&mut self, id: SessionId) -> Option<Live> {
         self.leave(id);
-        let ended = self.sessions.remove(&id);
-        // A port the router kept is the router's to keep, session or not: it is still told.
-        let left = ended.as_ref().and_then(|l| l.private.as_ref()).map(|p| p.left.iter().cloned());
-        self.left.extend(left.into_iter().flatten());
-        ended
+        self.sessions.remove(&id)
     }
 
     /// The app is quitting: end every session and wait, for a limited time, until nothing they
@@ -528,7 +521,7 @@ impl Lives {
         for id in self.sessions.keys().copied().collect::<Vec<_>>() {
             self.end(id);
         }
-        let mut kept = std::mem::take(&mut self.left);
+        let mut kept = self.kept.unsaid();
         if let Some(l) = self.link.unchecked() {
             l.finish();
             kept.extend(l.poll().into_iter().filter_map(|(_, e)| if let Event::OutsideKept { kept, .. } = e { Some(kept) } else { None }));

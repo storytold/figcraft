@@ -246,7 +246,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.outside",
             "Let people on other networks join",
-            "{on?: true (default) | false} → the open file's session as `collab.peers` gives it: ask the home router (UPnP) to let people on other networks reach the open file's private session, or stop. Off until asked for. The answer comes in a moment, under `private.outside`: {status: off|asking|open|failed|kept, address? (open: where they reach it), reason? (failed; kept: turned off, and the router didn't remove the port)}. While open, the router accepts connections from the internet on that port, the invites nobody has used name that address (copy them again), and people still wait to be let in. `collab.stop` closes it too. Refused while automation roots confine the app",
+            "{on?: true (default) | false} → the open file's session as `collab.peers` gives it: ask the home router (UPnP) to let people on other networks reach the open file's private session, or stop. Off until asked for. The answer comes in a moment, under `private.outside`: {status: off|asking|open|failed|kept, address? (open: where they reach it), reason? (failed; kept: turned off, and the router didn't remove the port)}. While open, the router accepts connections from the internet on that port, the invites nobody has used name that address (copy them again), and people still wait to be let in. Turned off, or closed by the router, it turns away whoever came that way and still waits; people already let in stay. When this command fails, it is closed (`failed`), also if it was open before. `collab.stop` closes it too. Refused while automation roots confine the app",
             false,
             super::private::outside
         ),
