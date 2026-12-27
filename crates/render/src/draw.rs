@@ -1976,7 +1976,7 @@ fn is_drawn_mask(ctx: &Ctx, n: &Node, m: &Node) -> bool {
         && !n.is_mask
         && !ctx.skip.contains(&n.id)
         && !(ctx.outline_mode || ctx.outlined.contains(&n.id))
-        && !paints_blend(n)
+        && !n.fills.iter().any(|f| f.visible && f.opacity > 0.0 && !matches!(f.blend, BlendMode::Normal | BlendMode::PassThrough))
         && n.children.is_empty()
         // What a mask holds past its box masks too.
         && m.children.is_empty()
