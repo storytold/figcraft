@@ -30,6 +30,11 @@ fn drag_id() -> Id {
     Id::unique("proto_canvas_drag")
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn drag_active(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Drag>(drag_id())).is_some()
+}
+
 /// A flow's starting point being dragged by its tag.
 #[derive(Clone, Copy)]
 struct StartDrag {

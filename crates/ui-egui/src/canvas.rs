@@ -159,6 +159,9 @@ pub struct CanvasState {
     pen_force: Option<f32>,
     /// The latest scroll came from a mouse wheel rather than a trackpad (Scroll wheel zoom).
     wheel_is_mouse: bool,
+    /// Separate egui smoothing for mouse and touchpad motion on Linux (#3218).
+    #[cfg(target_os = "linux")]
+    wheel_input: input::WheelInput,
     /// Release time of a click waiting for a double-click ([`figcraft_engine::Session::click_pending`]).
     pub(crate) click_pending_since: Option<f64>,
 }
@@ -266,6 +269,8 @@ impl Default for CanvasState {
             pressure: None,
             pen_force: None,
             wheel_is_mouse: false,
+            #[cfg(target_os = "linux")]
+            wheel_input: Default::default(),
             click_pending_since: None,
         }
     }

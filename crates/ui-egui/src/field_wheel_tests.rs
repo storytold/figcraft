@@ -51,3 +51,46 @@ fn the_wheel_steps_a_focused_field_only_when_preferences_ask() {
     wheel(&mut u, h, MouseWheelUnit::Line, 1.0, Modifiers::NONE);
     assert_eq!(geom(&u, a).3, height);
 }
+
+/// #3218 review: a trackpad scroll arriving in the same frame as the pointer moves from the
+/// canvas onto a focused field steps the field once, not four times.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_touchpad_scroll_arriving_with_a_move_to_a_field_steps_once() {
+    // The step 24 points of trackpad scrolling give when the pointer is already on the field.
+    let (mut u, a, _) = setup();
+    u.app.run("pref.wheelStepsFields", json!({})).unwrap();
+    let (p, _) = field(&mut u, "Width");
+    click(&mut u, p);
+    let before = geom(&u, a).2;
+    wheel(&mut u, p, MouseWheelUnit::Point, 24.0, Modifiers::NONE);
+    let normal = geom(&u, a).2 - before;
+    assert!(normal > 0.0, "24 points step the field once");
+
+    // The same scroll, but the pointer crosses from the canvas onto the field in that frame.
+    let (mut u, a, _) = setup();
+    u.app.run("pref.wheelStepsFields", json!({})).unwrap();
+    let (p, _) = field(&mut u, "Width");
+    click(&mut u, p);
+    let canvas = {
+        let r = u.app.canvas.rect;
+        if r.is_positive() { r.center() } else { Pos2::new(720.0, 450.0) }
+    };
+    u.frame_with(vec![Event::PointerMoved(canvas)], Modifiers::NONE);
+    let before = geom(&u, a).2;
+    u.frame_with(
+        vec![
+            Event::PointerMoved(p),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                source: MouseWheelSource::Trackpad,
+                delta: vec2(0.0, 24.0),
+                phase: TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    let stepped = geom(&u, a).2 - before;
+    assert_eq!(stepped, normal, "a move onto the field must not change the step: {stepped} vs {normal}");
+}
