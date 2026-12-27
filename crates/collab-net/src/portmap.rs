@@ -26,6 +26,12 @@
 //!   from this session or a later one, starts only once the one before it has finished there
 //!   ([`queue`]), so a late removal never takes the new mapping away. One that is still not done
 //!   after [`SETTLE`] makes the next fail: it asks the router for nothing.
+//! - The router did what it was asked only when it says so in a whole answer to that request
+//!   ([`text::response`]), whatever its HTTP status. An opening without that word is undone and
+//!   never advertised; a removal without it is reported, unless the router then says the mapping
+//!   is gone or another device's ([`remove`]).
+//! - A port is asked for only once the router says nobody has it, or that it leads to this very
+//!   port already (left by a crash): a router may let a device's new mapping replace one it had.
 //! - A mapping is removed only while the router says it leads to this machine ([`owner`]): a
 //!   port that went to another device since is left alone, and so is one the router gives no
 //!   readable word on (it is reported instead).
@@ -34,6 +40,9 @@
 //!
 //! No child process ever runs here (a hidden one to read the routing table looks like malware).
 //!
+//! shortcut: UPnP removes a mapping by its outside port alone, so one that something else puts there
+//! between the answer on whose it is and the removal right after goes instead. The protocol has no
+//! removal that names the owner; PCP does.
 //! shortcut: UPnP only. PCP and NAT-PMP need the default gateway's address, which the standard
 //! library can't read; add them when a shared crate reads it natively.
 //! shortcut: a router that allows permanent mappings only (error 725) gets one, removed when
@@ -58,12 +67,12 @@ use text::RouterUrl;
 const LIFETIME: Duration = Duration::from_secs(20 * 60);
 /// How long to wait after a renewal that failed, while the lease still runs.
 const RETRY: Duration = Duration::from_secs(60);
-/// The longest quitting waits for the router. A dropped forward has at most four requests left,
-/// each within [`HTTP_TIMEOUT`]: a renewal's two, whose the port is, and its removal. Only a
-/// router that has stopped answering takes that long.
-const EXIT_LIMIT: Duration = Duration::from_millis(4 * HTTP_TIMEOUT.as_millis() as u64 + 500);
+/// The longest quitting waits for the router. A dropped forward has at most five requests left,
+/// each within [`HTTP_TIMEOUT`]: a renewal's two, whose the port is, its removal, and whether that
+/// worked. Only a router that has stopped answering takes that long.
+const EXIT_LIMIT: Duration = Duration::from_millis(5 * HTTP_TIMEOUT.as_millis() as u64 + 500);
 /// The longest a new [`Forward`] waits for those before it to finish with the router (each of their
-/// requests ends within [`HTTP_TIMEOUT`], so they do end). Past it the new one fails ([`turn`]).
+/// requests ends within [`HTTP_TIMEOUT`], so they do end). Past it the new one fails ([`Leaving::turn`]).
 const SETTLE: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_BODY: u64 = 64 * 1024;
@@ -73,6 +82,8 @@ const CONFLICT: u16 = 718;
 /// The router has no mapping for the port asked about.
 const NO_ENTRY: u16 = 714;
 const ONLY_PERMANENT: u16 = 725;
+
+const TAKEN: &str = "the port is already open for another device";
 
 /// A router's WAN connection service.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,12 +97,8 @@ struct Router {
 struct Failed {
     code: Option<u16>,
     text: String,
-}
-
-impl Failed {
-    fn new(text: impl Into<String>) -> Self {
-        Self { code: None, text: text.into() }
-    }
+    /// It never answered, so it may still do what it was asked.
+    silent: bool,
 }
 
 /// What a [`Forward`] tells whoever started it.
@@ -153,15 +160,13 @@ impl Forward {
         let (at, line) = (address.clone(), leaving.clone());
         let place = leaving.enter();
         std::thread::Builder::new().name("port-forward".into()).spawn(move || {
-            let busy = || report(Report::Failed("the router is still busy with the last request: try again in a moment".into()));
-            // Taken on this thread: when it can't be started, nothing is taken and the next one
-            // still waits for them. Only those ahead of it: stopped before it first runs, its own
-            // end is in that list too.
-            if line.turn(place, local.port(), SETTLE, busy) {
+            if line.turn(place, local.port(), SETTLE) {
                 hold(local, find, &stopped, &|router, port| line.may_have(place, router, port), |r| {
                     *at.lock().unwrap_or_else(PoisonError::into_inner) = if let Report::Open { at, .. } = &r { Some(*at) } else { None };
                     report(r);
                 });
+            } else {
+                report(Report::Failed("the router is still busy with the last request: try again in a moment".into()));
             }
             // After its last report, so a quit that stops waiting now has one word of the port or
             // the other.
@@ -196,14 +201,18 @@ pub(crate) fn finish() -> Vec<Kept> {
     unfinished(&Leaving::shared(), EXIT_LIMIT)
 }
 
-/// Wait for the forwards in `leaving`, at most `limit`: the ports of those that haven't finished.
+/// Wait for the forwards in `leaving`, at most `limit`: the ports of those that haven't finished, or
+/// whose thread ended before it had closed its port.
 fn unfinished(leaving: &Leaving, limit: Duration) -> Vec<Kept> {
-    if leaving.settle(limit) {
-        return Vec::new();
+    let why = match leaving.settle(limit) {
+        true => "FigCraft failed before it closed the port",
+        false => "it didn't answer before FigCraft quit",
+    };
+    let open = leaving.may_be_open();
+    if !open.is_empty() {
+        log::warn!("private session: a port may still be open on the router: {why}");
     }
-    let why = "it didn't answer before FigCraft quit";
-    log::warn!("private session: the router didn't answer before the app quit; a port may still be open");
-    leaving.may_be_open().into_iter().map(|(router, port)| Kept { router: router.to_string(), port, why: why.into() }).collect()
+    open.into_iter().map(|(router, port)| Kept { router: router.to_string(), port, why: why.into() }).collect()
 }
 
 /// The thread of a [`Forward`]: open, renew until `stopped`, remove. `asking` hears of each port
@@ -254,7 +263,7 @@ fn hold(
         match lease.renew() {
             Ok(()) => {
                 wait = LIFETIME / 2;
-                if lease.outside != before {
+                if lease.outside != before && !over() {
                     report(Report::Open { at: lease.outside, router: home });
                 }
             }
@@ -307,6 +316,8 @@ struct Lease {
     /// When the router last confirmed both the mapping and a public address. A renewal that gets
     /// the mapping and no public address doesn't count: the address given out may be dead.
     good: Instant,
+    /// The last renewal got no answer, so the router may still act on it.
+    silent: bool,
 }
 
 impl Lease {
@@ -321,6 +332,19 @@ impl Lease {
             if over() {
                 return Err(stopped());
             }
+            // Asked first: some routers let a device's new mapping replace one it already had, for
+            // another program. One that can't say whose the port is couldn't be asked to close it.
+            match owner(&router, port, local) {
+                Ok(Owner::Nobody | Owner::Us) => {}
+                Ok(Owner::Other) => {
+                    last = TAKEN.into();
+                    continue;
+                }
+                Err(why) => return Err(format!("the router doesn't say whether port {port} is free ({why})").into()),
+            }
+            if over() {
+                return Err(stopped());
+            }
             asking(port);
             let mut made = add(&router, port, local, LIFETIME);
             let permanent = made.as_ref().is_err_and(|e| e.code == Some(ONLY_PERMANENT));
@@ -331,11 +355,13 @@ impl Lease {
                 made = add(&router, port, local, Duration::ZERO);
             }
             match made {
-                Ok(()) => return Ok(Self { router, local, outside: SocketAddrV4::new(ip, port), permanent, good: Instant::now() }),
+                Ok(()) => return Ok(Self { router, local, outside: SocketAddrV4::new(ip, port), permanent, good: Instant::now(), silent: false }),
                 Err(e) if e.code == Some(CONFLICT) => last = e.text,
                 // No word from the router (no answer, or one that can't be read): it may have
                 // made the mapping all the same, and nothing would ever remove it.
-                Err(e) if e.code.is_none() => return Err(Unopened { kept: undo(&router, port, local).map(|why| (port, why)), why: e.text }),
+                Err(e) if e.code.is_none() => {
+                    return Err(Unopened { kept: undo(&router, port, local, e.silent).map(|why| (port, why)), why: e.text });
+                }
                 Err(e) => return Err(e.text.into()),
             }
         }
@@ -345,7 +371,9 @@ impl Lease {
     /// Ask for the mapping again, and where it is now (a provider may change the address).
     fn renew(&mut self) -> Result<(), String> {
         let lease = if self.permanent { Duration::ZERO } else { LIFETIME };
-        add(&self.router, self.outside.port(), self.local, lease).map_err(|e| e.text)?;
+        let made = add(&self.router, self.outside.port(), self.local, lease);
+        self.silent = made.as_ref().is_err_and(|e| e.silent);
+        made.map_err(|e| e.text)?;
         self.outside.set_ip(public_ip(&self.router)?);
         self.good = Instant::now();
         Ok(())
@@ -355,14 +383,16 @@ impl Lease {
     fn close(self) -> Result<(), String> {
         let port = self.outside.port();
         match owner(&self.router, port, self.local) {
-            Ok(Owner::Us) => remove(&self.router, port),
-            // Gone already, or another device's since (the lease ran out, the router started
-            // again): not ours to remove.
-            Ok(Owner::Nobody | Owner::Other) => Ok(()),
+            Ok(Owner::Us) => remove(&self.router, port, self.local)?,
+            // Gone already (the lease ran out, the router started again).
+            Ok(Owner::Nobody) => {}
+            // Another device's since: not ours to remove.
+            Ok(Owner::Other) => return Ok(()),
             // No word on whose it is now. An earlier answer doesn't settle it (the router may
             // have started again since), so nothing is removed on a guess: it is told.
-            Err(why) => Err(format!("it didn't say whose port {port} is now ({why})")),
+            Err(why) => return Err(format!("it didn't say whose port {port} is now ({why})")),
         }
+        if self.silent { Err(may_yet_open(port)) } else { Ok(()) }
     }
 }
 
@@ -397,21 +427,33 @@ fn owner(router: &Router, port: u16, local: SocketAddrV4) -> Result<Owner, Strin
     }
 }
 
-/// Remove the mapping of TCP `port`; why the router kept it, when it did.
-fn remove(router: &Router, port: u16) -> Result<(), String> {
-    let port = port.to_string();
-    let args = [("NewRemoteHost", ""), ("NewExternalPort", port.as_str()), ("NewProtocol", "TCP")];
-    call(router, "DeletePortMapping", &args).map(drop).map_err(|e| e.text)
+/// Remove the mapping of TCP `port` to `local`; why it may still be there. Unless the router says
+/// that it did, it is asked whose the port is now: gone, or another device's, is as good.
+fn remove(router: &Router, port: u16, local: SocketAddrV4) -> Result<(), String> {
+    let outside = port.to_string();
+    let args = [("NewRemoteHost", ""), ("NewExternalPort", outside.as_str()), ("NewProtocol", "TCP")];
+    let Err(e) = call(router, "DeletePortMapping", &args) else { return Ok(()) };
+    match owner(router, port, local) {
+        Ok(Owner::Nobody | Owner::Other) => Ok(()),
+        Ok(Owner::Us) | Err(_) => Err(e.text),
+    }
+}
+
+/// Why `port` may open though the router has no mapping there: it never answered a request for one.
+fn may_yet_open(port: u16) -> String {
+    format!("it didn't answer the last request to open port {port}, and may still open it")
 }
 
 /// After a request for `port` the router gave no word on: remove the mapping when the router has
 /// it and it leads to `local` (another device's is left alone). Why it may still be there: the
-/// router keeps it, or it didn't say whether it has it or where it leads. Nothing only when the
-/// router says there is none, or names another device.
-fn undo(router: &Router, port: u16, local: SocketAddrV4) -> Option<String> {
+/// router keeps it, or it didn't say whether it has it or where it leads, or it has none yet and was
+/// `silent` when asked for it. Nothing only when the router answered and says there is none, or
+/// names another device.
+fn undo(router: &Router, port: u16, local: SocketAddrV4, silent: bool) -> Option<String> {
     match owner(router, port, local) {
-        Ok(Owner::Us) => remove(router, port).err(),
-        Ok(Owner::Nobody | Owner::Other) => None,
+        Ok(Owner::Us) => remove(router, port, local).err(),
+        Ok(Owner::Nobody) => silent.then(|| may_yet_open(port)),
+        Ok(Owner::Other) => None,
         Err(why) => Some(format!("it may have opened port {port} and didn't say ({why})")),
     }
 }
@@ -444,40 +486,49 @@ fn public_ip(router: &Router) -> Result<Ipv4Addr, String> {
     }
 }
 
+/// Ask the router for `action`: what it says in its answer. An answer that doesn't say it did what it
+/// was asked (a web page, half a reply) is a failure without a code, whatever its HTTP status.
 fn call(router: &Router, action: &str, args: &[(&str, &str)]) -> Result<String, Failed> {
     let sent = agent()
         .post(router.control.to_string())
         .header("SOAPAction", format!("\"{}#{action}\"", router.service))
         .content_type("text/xml; charset=\"utf-8\"")
         .send(text::soap(&router.service, action, args));
-    let mut response = sent.map_err(|e| Failed::new(format!("can't reach the router: {e}")))?;
+    let mut response = sent.map_err(|e| Failed { code: None, text: format!("can't reach the router: {e}"), silent: true })?;
     let status = response.status().as_u16();
-    let body = read(&mut response).map_err(Failed::new)?;
+    let body = read(&mut response).map_err(|text| Failed { code: None, text, silent: false })?;
     if status == 200 {
-        return Ok(body);
+        let said = text::response(&body, action).map(str::to_string);
+        return said.ok_or_else(|| Failed { code: None, text: "the router's answer can't be read".into(), silent: false });
     }
     let code = text::error_code(&body);
     let text = match code {
-        Some(CONFLICT) => "the port is already open for another device".into(),
+        Some(CONFLICT) => TAKEN.into(),
         Some(606) => "the router doesn't let apps open ports (it is turned off in its settings)".into(),
         Some(c) => format!("the router refused ({c})"),
         None => format!("the router answered {status}"),
     };
-    Err(Failed { code, text })
+    Err(Failed { code, text, silent: false })
 }
 
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(HTTP_TIMEOUT)).http_status_as_error(false).max_redirects(0).proxy(None).build().new_agent()
 }
 
+/// The body of an answer, without what isn't data in it ([`text::plain`]).
 fn read(response: &mut ureq::http::Response<ureq::Body>) -> Result<String, String> {
-    response.body_mut().with_config().limit(MAX_BODY).read_to_string().map_err(|e| format!("can't read the router's answer: {e}"))
+    let body = response.body_mut().with_config().limit(MAX_BODY).read_to_string();
+    body.map(|b| text::plain(&b)).map_err(|e| format!("can't read the router's answer: {e}"))
 }
 
-/// An address anyone on the internet can send to.
+/// An address anyone on the internet can send to. Two that aren't, whatever they look like: those
+/// kept for protocols (`192.0.0.0/24`, which some providers give a router that shares an address;
+/// two of them are reachable) and for benchmarks (`198.18.0.0/15`).
 fn is_public(ip: Ipv4Addr) -> bool {
-    let [a, ..] = ip.octets();
-    !(a == 0 || a >= 224 || ip.is_loopback() || is_local(ip) || ip.is_documentation())
+    let [a, b, c, d] = ip.octets();
+    let protocols = [a, b, c] == [192, 0, 0] && !matches!(d, 9 | 10);
+    let benchmarks = a == 198 && matches!(b, 18 | 19);
+    !(a == 0 || a >= 224 || ip.is_loopback() || is_local(ip) || ip.is_documentation() || protocols || benchmarks)
 }
 
 /// An address on a local network: private, link-local, or shared by a provider (RFC 6598).
@@ -497,5 +548,7 @@ fn spare_port() -> u16 {
 mod door_tests;
 #[cfg(test)]
 mod link_tests;
+#[cfg(test)]
+mod reply_tests;
 #[cfg(test)]
 mod tests;

@@ -110,8 +110,9 @@ fn describe(url: &RouterUrl) -> Result<Router, String> {
     if response.status().as_u16() != 200 {
         return Err(format!("the router answered {}", response.status().as_u16()));
     }
-    let (service, control) = text::wan_service(&read(&mut response)?).ok_or("the router offers no port mapping")?;
-    let control = url.join(&control).ok_or("the router's control address isn't on the router")?;
+    let description = read(&mut response)?;
+    let (service, control) = text::wan_service(&description).ok_or("the router offers no port mapping")?;
+    let control = url.join(text::url_base(&description).as_deref(), &control).ok_or("the router's control address isn't on the router")?;
     Ok(Router { control, service })
 }
 
