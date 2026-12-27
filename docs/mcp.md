@@ -574,6 +574,11 @@ whatever FigCraft's settings say, as above.
   `spacing * 2` with variables read in the layer's modes, `"Total: " + 3 * 5`) with its value, one
   undo step; it returns `{calculated: [{id, text}], skipped: [{id, reason}]}` and is refused when
   none of the text is an expression.
+  `text.convertEquation {id?}` converts one text layer, or the highlighted text while editing,
+  from LaTeX math to editable linear Unicode math. For example, `$\frac{\alpha}{2}$` becomes
+  `α/2`. Select one equation, with or without math delimiters. The result is `{id, text}`.
+  Linear math uses `^` and `_` for scripts. It does not typeset stacked fractions or carry
+  LaTeX styling. Unsupported commands reported by the parser leave the text unchanged.
   `text.missingFonts` lists the families the document names that aren't installed
   (`{families: [{family, layers, source, shownIn}]}`); their text draws in a fallback font, the
   families `shownIn` names in the styles the text is set in (a close stand-in such as Inter for

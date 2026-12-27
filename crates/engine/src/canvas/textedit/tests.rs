@@ -228,8 +228,8 @@ fn text_commands_apply_to_edited_range() {
     assert_eq!(data(&s, id).list, ListStyle::Numbered);
     // Every Text-menu command runs while editing.
     for item in crate::catalog::MENU.iter().filter(|i| i.id.starts_with("text.")) {
-        // Replace math with result refuses text that isn't math, and editing goes on.
-        if item.id == "text.calculate" {
+        // Both math commands refuse ordinary prose and leave the selection intact.
+        if matches!(item.id, "text.calculate" | "text.convertEquation") {
             assert!(s.execute(item.id, &json!({})).is_err());
             assert!(crate::textedit::selected_range(&s).is_some());
             continue;

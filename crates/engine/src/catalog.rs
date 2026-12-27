@@ -252,6 +252,7 @@ pub static MENU: &[MenuItem] = &[
     m!("Text", SEP, ""),
     // FigCraft's own (in `OWN`): math typed into text layers becomes its result.
     m!("Text", "Replace math with result", "text.calculate"),
+    m!("Text", "Convert LaTeX to linear math", "text.convertEquation"),
     m!("Text", "Missing fonts…", "text.missingFonts"),
     // Arrange
     m!("Arrange", "Align left", "align.left"),
@@ -334,7 +335,7 @@ pub fn items() -> impl Iterator<Item = &'static MenuItem> {
 /// Items the parity count leaves out (as it does the `collab.` ones): FigCraft's own, and the
 /// navigation bar's auto-hide and the document tool and export, whose places in the reference menu
 /// aren't recorded here.
-const OWN: [&str; 20] = [
+const OWN: &[&str] = &[
     "edit.duplicateAsInstances",
     "bool.subtractEach",
     "bool.intersectEach",
@@ -346,6 +347,7 @@ const OWN: [&str; 20] = [
     "help.gettingStarted",
     "text.missingFonts",
     "text.calculate",
+    "text.convertEquation",
     "image.crop",
     "image.editInPhotoCraft",
     "text.directionAuto",
