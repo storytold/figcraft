@@ -105,7 +105,7 @@ pub const NO_PUBLIC_LIBRARY: &str = "on this public server only files published 
 /// components one file's report keeps.
 pub(crate) const MAX_USERS: usize = 200;
 const MAX_REPORTED: usize = 1_000;
-/// Largest `usage.json` (and `actions.json`) read.
+/// Read budget for kept statistics, before the additional allowance for variant detail.
 const MAX_USAGE_FILE: u64 = 16 << 20;
 /// Weeks of a library's insertions and detachments kept (a year and the current week), and most
 /// rows (a component in a week) kept in all.
@@ -351,6 +351,8 @@ struct UsageCache {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct UsageEntry {
     usage: Usage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    variants: figcraft_collab::message::VariantCounts,
     #[serde(default)]
     updated: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

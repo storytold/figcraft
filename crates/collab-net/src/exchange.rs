@@ -176,8 +176,14 @@ impl Exchange {
                 self.answers.hosting = Some(*info);
             }
             ServerMsg::Library(r) if self.asked => self.answers.library = Some(*r),
-            ServerMsg::Library(r) if !self.ready => match *r {
-                LibraryReply::Ready { .. } => self.ready = true,
+            ServerMsg::Library(r) if !self.ready && matches!(self.open, ClientMsg::OpenLibrary(_)) => match *r {
+                LibraryReply::Ready { .. } => {
+                    if let Some(ClientMsg::Library(req)) = self.requests.pop_front() {
+                        self.requests.push_front(ClientMsg::Library(req.without_variants()));
+                    }
+                    self.ready = true;
+                }
+                LibraryReply::ReadyWithVariants { .. } => self.ready = true,
                 other => return Err(format!("the server answered {other:?} instead of opening the library")),
             },
             ServerMsg::Resolved { file, token } if !self.ready && matches!(self.open, ClientMsg::ResolveTeam(_)) => {
@@ -364,7 +370,7 @@ pub(crate) fn libraries(mut jobs: VecDeque<(String, LibraryReq)>, fetching: Arc<
         fetching.store(false, Ordering::SeqCst);
         return Next::Done(Vec::new(), None);
     };
-    let fetch = matches!(req, LibraryReq::Fetch { .. });
+    let fetch = matches!(req, LibraryReq::Fetch { .. } | LibraryReq::FetchWithVariants { .. });
     ask_library(
         &link.clone(),
         req,

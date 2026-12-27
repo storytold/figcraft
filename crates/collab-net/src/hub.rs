@@ -608,7 +608,9 @@ impl<B: Backend> Hub<B> {
             Ok(a) => (a.access.for_reader(message::reads_comments(&o.client_version)), a.link),
             Err(why) => return refuse(&c.out, &why),
         };
-        self.take_in(conn, c, Kind::Library { file: o.file, access, link }, &ServerMsg::Library(Box::new(LibraryReply::Ready { access })));
+        let reply =
+            if message::reads_variant_usage(&o.client_version) { LibraryReply::ReadyWithVariants { access } } else { LibraryReply::Ready { access } };
+        self.take_in(conn, c, Kind::Library { file: o.file, access, link }, &ServerMsg::Library(Box::new(reply)));
     }
 
     /// A plugin directory connection: anyone may browse; a key, when given, must be the server's.

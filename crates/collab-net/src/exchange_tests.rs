@@ -460,9 +460,14 @@ fn link() -> String {
 fn background_requests_ask_a_team_library() {
     let ready = library(LibraryReply::Ready { access: Access::View });
     let req = |req| NetRequest::Library { link: link(), req };
-    let (reply, sent) = background(req(LibraryReq::Usage), &[ready.clone(), library(LibraryReply::Usage(Vec::new()))]);
+    let (reply, sent) = background(req(LibraryReq::UsageWithVariants), &[ready.clone(), library(LibraryReply::Usage(Vec::new()))]);
     assert!(matches!(reply, NetReply::Library(Ok(LibraryReply::Usage(u))) if u.is_empty()));
     assert!(matches!(sent.as_slice(), [ClientMsg::OpenLibrary(o), ClientMsg::Library(LibraryReq::Usage)] if o.file == FILE && o.token == TOKEN));
+    // A plain ready reply accepts the aggregate counts of a detailed fetch.
+    let usage = message::Usage { file: "Shop".into(), components: vec![(NodeId(7), 3)] };
+    let detailed = LibraryReq::FetchWithVariants { have: Some(1), usage: usage.clone(), variants: vec![((NodeId(7), NodeId(8)), 3)] };
+    let (_, sent) = background(req(detailed), &[ready.clone(), library(LibraryReply::Unchanged { version: 1 })]);
+    assert_eq!(sent.last(), Some(&ClientMsg::Library(LibraryReq::Fetch { have: Some(1), usage: Some(usage) })));
     // A refusal, and a link that isn't one.
     let (reply, _) = background(req(LibraryReq::Usage), &[ServerMsg::Refused { reason: "that link was revoked".into() }]);
     assert!(matches!(reply, NetReply::Library(Err(e)) if e.contains("revoked")));

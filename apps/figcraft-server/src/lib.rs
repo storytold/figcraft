@@ -121,6 +121,8 @@ mod library_notice_tests;
 #[cfg(test)]
 mod library_tests;
 #[cfg(test)]
+mod library_variant_tests;
+#[cfg(test)]
 mod owned_tests;
 #[cfg(test)]
 mod plugin_team_library_tests;

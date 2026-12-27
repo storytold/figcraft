@@ -1,4 +1,4 @@
-use figcraft_collab::message::MAX_ASSET_USAGE;
+use figcraft_collab::message::{MAX_ASSET_USAGE, VariantCounts};
 
 use super::{
     ACTIONS, ASSET_ACTIONS, Action, AssetActions, AssetUsage, BUSY_DOWNLOADS, Cursor, Detached, FILES, FileDetached, FileUsage, IpAddr, LIBRARY,
@@ -39,12 +39,12 @@ fn known_assets(counts: Vec<(String, u32)>) -> Vec<(String, u32)> {
 }
 
 /// A kept list of statistics, or an empty one when it is missing or damaged (it starts over).
-fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
+fn read_kept<T: serde::de::DeserializeOwned>(path: &Path, max_bytes: u64) -> Vec<T> {
     // Missing: empty. A stat error falls through so read_capped reports it below.
     if !path.try_exists().unwrap_or(true) {
         return Vec::new();
     }
-    let bytes = match disk::read_capped(path, MAX_USAGE_FILE) {
+    let bytes = match disk::read_capped(path, max_bytes) {
         Ok(b) => b,
         Err(e) => {
             log::warn!("{}: starting its statistics over ({e})", path.display());
@@ -82,6 +82,10 @@ fn grow<K: PartialEq + Clone>(peaks: &mut Vec<(K, u32, u32)>, counts: &[(K, u32)
 }
 
 impl UsageEntry {
+    fn file_usage(&self) -> FileUsage {
+        FileUsage { usage: self.usage.clone(), updated: self.updated }
+    }
+
     /// Raise this file's highest `kind` totals to `counts`; what grew past them, by how much.
     /// A detach total reported before peaks were kept starts from that report.
     fn grow_peaks(&mut self, counts: &[(NodeId, u32)], kind: Count) -> Vec<(NodeId, u32)> {
@@ -200,9 +204,13 @@ impl Store {
             return Ok(None);
         }
         if !self.usage.contains_key(file) {
-            let path = self.dir(file).join(USAGE);
             let dir = self.dir(file);
-            let (list, weeks, asset_weeks) = (read_kept(&path), read_kept(&dir.join(ACTIONS)), read_kept(&dir.join(ASSET_ACTIONS)));
+            // Keep detail and totals in one atomic snapshot. Allow 160 bytes per variant for
+            // two decimal u64 IDs, a u32 count, and pretty-printed JSON including indentation.
+            const DETAIL_BYTES: u64 = (MAX_USERS * MAX_REPORTED * 160) as u64;
+            let list = read_kept(&dir.join(USAGE), MAX_USAGE_FILE + DETAIL_BYTES);
+            let weeks = read_kept(&dir.join(ACTIONS), MAX_USAGE_FILE);
+            let asset_weeks = read_kept(&dir.join(ASSET_ACTIONS), MAX_USAGE_FILE);
             self.usage.insert(file.to_string(), UsageCache { list, weeks, asset_weeks, dirty: false, written: now() });
         }
         Ok(self.usage.get_mut(file))
@@ -211,7 +219,12 @@ impl Store {
     /// The usage reports kept for a file's library (none when it has no library).
     pub fn library_usage(&mut self, file: &str) -> Result<Vec<FileUsage>, String> {
         let list = self.usage_of(file)?.map(|u| u.list.as_slice()).unwrap_or_default();
-        Ok(list.iter().filter(|e| e.updated > 0).map(|e| FileUsage { usage: e.usage.clone(), updated: e.updated }).collect())
+        Ok(list.iter().filter(|e| e.updated > 0).map(UsageEntry::file_usage).collect())
+    }
+
+    pub fn library_usage_with_variants(&mut self, file: &str) -> Result<Vec<(FileUsage, VariantCounts)>, String> {
+        let list = self.usage_of(file)?.map(|u| u.list.as_slice()).unwrap_or_default();
+        Ok(list.iter().filter(|e| e.updated > 0).map(|e| (e.file_usage(), e.variants.clone())).collect())
     }
 
     /// The detach reports kept for a file's library (none when it has no library).
@@ -242,11 +255,27 @@ impl Store {
     /// Keep how one file uses a file's library (in memory; written when it changed, at most every
     /// [`USAGE_WRITE_EVERY`] seconds).
     pub fn report_usage(&mut self, file: &str, usage: Usage) -> Result<(), String> {
+        self.report_usage_with_variants(file, usage, Vec::new())
+    }
+
+    pub fn report_usage_with_variants(&mut self, file: &str, usage: Usage, variants: VariantCounts) -> Result<(), String> {
         self.report(file, &usage.file, usage.components, |e, components| {
-            if e.updated > 0 && e.usage.components == components {
+            let mut variants = cleaned(variants);
+            // Detail can spend only the retained total of its own set.
+            if !variants.is_empty() {
+                let mut remaining: std::collections::BTreeMap<_, _> = components.iter().copied().collect();
+                variants.retain_mut(|((set, _), count)| {
+                    let Some(left) = remaining.get_mut(set) else { return false };
+                    *count = (*count).min(*left);
+                    *left -= *count;
+                    *count > 0
+                });
+            }
+            if e.updated > 0 && e.usage.components == components && e.variants == variants {
                 return false;
             }
             e.usage.components = components;
+            e.variants = variants;
             e.updated = now();
             true
         })

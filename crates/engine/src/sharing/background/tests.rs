@@ -91,12 +91,13 @@ fn directory(req: PluginReq) -> PluginReply {
 
 fn library(w: &mut Wire, req: LibraryReq) -> LibraryReply {
     match (req, &w.library) {
-        (LibraryReq::Fetch { .. }, Some(a)) => LibraryReply::Library { version: 1, archive: a.clone() },
-        (LibraryReq::Fetch { .. }, None) => LibraryReply::Empty,
+        (LibraryReq::Fetch { .. } | LibraryReq::FetchWithVariants { .. }, Some(a)) => LibraryReply::Library { version: 1, archive: a.clone() },
+        (LibraryReq::Fetch { .. } | LibraryReq::FetchWithVariants { .. }, None) => LibraryReply::Empty,
         (LibraryReq::Publish { archive }, _) => {
             w.library = Some(archive);
             LibraryReply::Published { version: 1 }
         }
+        (LibraryReq::UsageWithVariants, _) => LibraryReply::UsageWithVariants(Vec::new()),
         (LibraryReq::Usage, _) => LibraryReply::Usage(Vec::new()),
         (LibraryReq::ReportDetached(_) | LibraryReq::ReportInserted(_) | LibraryReq::ReportAssets(_) | LibraryReq::ReportAssetActions(_), _) => {
             LibraryReply::Noted
@@ -283,6 +284,48 @@ fn a_link_without_background_requests_is_waited_on() {
     // Without any link, the usual error.
     let mut bare = Session::new();
     assert!(bare.start_background("plugin.directory.list", json!({"server": SERVER})).unwrap_err().to_string().contains("desktop app"));
+}
+
+/// A usage query waiting in the background still completes when a newer publication reaches the
+/// cache between its fetch and its later requests, and the cache keeps that newer publication:
+/// whether the replayed fetch said "unchanged" or carried the older archive.
+#[test]
+fn a_usage_query_keeps_a_newer_library_cached_while_it_waited() {
+    let mut p = Session::new();
+    let f = p.execute("frame.create", &json!({"x": 0, "y": 0, "width": 10, "height": 10, "name": "Chip"})).unwrap();
+    p.execute("component.create", &json!({"ids": [f["id"]]})).unwrap();
+    p.execute("library.publish", &json!({})).unwrap();
+    let older = archive(p.doc().unwrap().published.as_ref().unwrap()).unwrap();
+    let f = p.execute("frame.create", &json!({"x": 20, "y": 0, "width": 10, "height": 10, "name": "Tag"})).unwrap();
+    p.execute("component.create", &json!({"ids": [f["id"]]})).unwrap();
+    p.execute("library.publish", &json!({})).unwrap();
+    let newer = Arc::new(read_archive(&archive(p.doc().unwrap().published.as_ref().unwrap()).unwrap()).unwrap());
+    let old_version = read_archive(&older).unwrap().manifest.version;
+    assert!(newer.manifest.version > old_version);
+
+    let replies = [LibraryReply::Unchanged { version: old_version }, LibraryReply::Library { version: old_version, archive: older.clone() }];
+    for reply in replies {
+        let (mut s, wire) = session(true);
+        wire.lock().unwrap().library = Some(older.clone());
+        s.execute("library.add", &json!({"path": LINK})).unwrap();
+        assert_eq!(s.start_background("library.usage", json!({"library": LINK})).unwrap(), None);
+        // The usage reports come first; the inventory fetch follows them.
+        while !matches!(wire.lock().unwrap().out.last(), Some((_, NetRequest::Library { req: LibraryReq::Fetch { .. }, .. }))) {
+            assert!(answer(&mut s, &wire) > 0);
+        }
+        let (job, _) = wire.lock().unwrap().out.pop().unwrap();
+        // Another operation caches the newer publication before the fetch's reply arrives.
+        s.libraries.insert(LINK, Ok(newer.clone()));
+        wire.lock().unwrap().answers.push(Event::Net { job, reply: Box::new(NetReply::Library(Ok(reply.clone()))) });
+        s.live_poll();
+        while s.waiting_for("library.usage") {
+            assert!(answer(&mut s, &wire) > 0);
+        }
+        let (_, r) = s.take_background_done().unwrap();
+        assert!(r.is_ok(), "{reply:?}: {r:?}");
+        let cached = s.libraries.cached(LINK).unwrap().unwrap();
+        assert_eq!(cached.manifest.version, newer.manifest.version, "{reply:?}: the newer publication stays cached");
+    }
 }
 
 /// Confined to automation roots, commands reach no server (#1095): browsing a plugin directory,

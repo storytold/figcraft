@@ -303,6 +303,13 @@ impl Backend for Store {
                 }
                 self.fetch_library(ip, file, have).unwrap_or_else(failed)
             }
+            LibraryReq::FetchWithVariants { have, usage, variants } => {
+                if let Err(e) = self.report_usage_with_variants(file, usage, variants) {
+                    log::warn!("file {file}: a library usage report couldn't be kept: {e}");
+                }
+                self.fetch_library(ip, file, have).unwrap_or_else(failed)
+            }
+            LibraryReq::UsageWithVariants => self.library_usage_with_variants(file).map_or_else(failed, LibraryReply::UsageWithVariants),
             LibraryReq::Publish { .. } if access != Access::Edit => {
                 failed("you can only view this file: publishing its library needs an edit link".into())
             }

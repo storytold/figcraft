@@ -384,6 +384,12 @@ which other files use without anyone copying the library file around.
   per component, and insertions and detachments over the past 30 days, 90 days or year. Use
   **Type** to see how many layers and files use each style or variable, or set each variable
   mode. Styles and variables show insertions and detachments, and modes show insertions.
+  Each published component set lists the current instance count for every variant, including
+  zero. **Unknown variant** counts instances for which the report has no variant detail; while
+  there are any, each variant's count reads **At least**, since those instances could be of any
+  variant. Older
+  apps report only set totals, and each file can report counts for up to 1,000 variants
+  separately from its 1,000 component totals.
   Applying a style or variable, or setting
   a mode, or copying or duplicating content that uses it, inserts it, and the Detach button
   detaches it. Under each component, style and variable (not variable modes) a small chart shows
