@@ -348,6 +348,9 @@ fn effect(cx: &mut Ctx, e: &Value) -> Option<Effect> {
                     dispersion: num(e, "dispersion").unwrap_or(d.dispersion),
                     frost: len(e, "radius").unwrap_or(d.frost),
                     splay: num(e, "splay").unwrap_or(d.splay),
+                    saturation: num(e, "saturation").unwrap_or(d.saturation),
+                    brightness: num(e, "brightness").unwrap_or(d.brightness),
+                    pull: flag(e, "pull").unwrap_or(false),
                 }
                 .sanitized(),
             )
@@ -371,6 +374,7 @@ fn blur(e: &Value, radius: f64) -> Blur {
         start_radius: len(e, "startRadius").unwrap_or(d.start_radius),
         start: e.get("startOffset").and_then(vec2).unwrap_or(d.start),
         end: e.get("endOffset").and_then(vec2).unwrap_or(d.end),
+        saturation: num(e, "saturation").unwrap_or(d.saturation),
     }
     .sanitized()
 }

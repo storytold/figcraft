@@ -35,7 +35,8 @@ pub fn nested<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
 }
 
 /// Pattern `pt` on a `w`×`h` box drawn into one cell at about `scale` device pixels per unit and
-/// `time` seconds into animated GIFs, with code shaders reading `shader_time` ([`crate::Live`]):
+/// `time` seconds into animated GIFs, with code shaders reading `shader_time` ([`crate::Live`]),
+/// for the canvas (`preview`) or an export:
 /// the pixmap, the cell and the pixmap's pixels per unit on each axis (whole pixels per cell, so
 /// the repeat lines up exactly).
 pub fn cell_pixmap(
@@ -46,6 +47,7 @@ pub fn cell_pixmap(
     scale: f64,
     time: f64,
     shader_time: f64,
+    preview: bool,
 ) -> Option<(Pixmap, PatternCell, (f64, f64))> {
     // Past the nesting limit nothing is drawn, so don't allocate a cell first.
     if DEPTH.with(Cell::get) >= MAX_DEPTH {
@@ -70,6 +72,7 @@ pub fn cell_pixmap(
         skip: &[],
         lod: false,
         preview: false,
+        canvas: preview,
         magnified_image_pixels: false,
         under: None,
         time,
@@ -79,8 +82,11 @@ pub fn cell_pixmap(
         casting: false,
         masking: false,
         dark_sections: false,
+        system_drawing: false,
+        system_edges: false,
         bounds: &bounds,
-    };
+    }
+    .on_page_of(src.id);
     let unrotated = src.transform.inverse();
     // The source is one level below the layer it fills, not a fresh render (#1082).
     let depth = crate::draw::layer_depth() + 1;
@@ -95,8 +101,17 @@ pub fn cell_pixmap(
 }
 
 /// The shader for pattern `pt` on a `w`×`h` box shown at `scale` device pixels per unit.
-pub fn prepare(doc: &Document, pt: &PatternPaint, w: f64, h: f64, scale: f64, time: f64, shader_time: f64, opacity: f32) -> Option<Prepared> {
-    let (pix, cell, (kx, ky)) = cell_pixmap(doc, pt, w, h, scale, time, shader_time)?;
+pub fn prepare(
+    doc: &Document,
+    pt: &PatternPaint,
+    w: f64,
+    h: f64,
+    scale: f64,
+    (time, shader_time): (f64, f64),
+    preview: bool,
+    opacity: f32,
+) -> Option<Prepared> {
+    let (pix, cell, (kx, ky)) = cell_pixmap(doc, pt, w, h, scale, time, shader_time, preview)?;
     let transform = Transform::from_row((1.0 / kx) as f32, 0.0, 0.0, (1.0 / ky) as f32, cell.origin.0 as f32, cell.origin.1 as f32);
     Some(Prepared::Pattern { pixmap: Arc::new(pix), mode: SpreadMode::Repeat, quality: FilterQuality::Bilinear, opacity, transform })
 }

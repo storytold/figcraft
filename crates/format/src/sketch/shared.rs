@@ -93,7 +93,7 @@ impl Shared {
             if !strokes.is_empty() {
                 out.push(json!({"id": format!("{id}:stroke"), "name": format!("{name} border"), "styleType": "FILL", "node": {"fills": strokes}}));
             }
-            let effects = super::style::effects(cx, style);
+            let effects = super::style::effects(cx, style, 100.0, 100.0);
             if !effects.is_empty() {
                 out.push(json!({"id": format!("{id}:effect"), "name": name, "styleType": "EFFECT", "node": {"effects": effects}}));
             }

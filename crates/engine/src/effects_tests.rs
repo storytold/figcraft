@@ -212,6 +212,11 @@ fn inspect_and_css_show_the_new_effects() {
     assert!(fx.rows[3].value.starts_with("Waves "), "{}", fx.rows[3].value);
     let css = code_for(doc, r, CodeLang::Css);
     assert!(css.contains("backdrop-filter: blur(2px);"), "{css}");
+    // Glass past the range draws at its most: that is what shows.
+    s.execute("effect.set", &json!({"ids": [r], "index": 2, "effect": {"type": "glass", "saturation": 8}})).unwrap();
+    let sections = crate::devinspect::properties(s.doc().unwrap(), r);
+    let fx = sections.iter().find(|s| s.title == "Effects").unwrap();
+    assert!(fx.rows[2].value.ends_with(" saturation 400%"), "{}", fx.rows[2].value);
 }
 
 #[test]
@@ -232,5 +237,21 @@ fn negative_or_fractional_index_is_refused_not_item_zero() {
         let n = s.doc().unwrap().node(r).unwrap();
         assert_eq!(n.effects, before.effects, "index {index}");
         assert_eq!(n.exports, before.exports, "index {index}");
+    }
+}
+
+/// Dev mode and CSS show how colourful a background blur makes what it blurs, where it changes it.
+#[test]
+fn inspect_and_css_show_a_background_blurs_saturation() {
+    let mut s = Session::new();
+    let r = rect(&mut s);
+    s.execute("effect.add", &json!({"ids": [r], "type": "backgroundBlur"})).unwrap();
+    for (saturation, row, css) in [(1.0, "10", "blur(5px);"), (1.8, "10 saturation 180%", "blur(5px) saturate(1.8);")] {
+        s.execute("effect.set", &json!({"ids": [r], "index": 0, "effect": {"type": "backgroundBlur", "radius": 10, "saturation": saturation}}))
+            .unwrap();
+        let sections = crate::devinspect::properties(s.doc().unwrap(), r);
+        assert_eq!(sections.iter().find(|s| s.title == "Effects").unwrap().rows[0].value, row);
+        let code = code_for(s.doc().unwrap(), r, CodeLang::Css);
+        assert!(code.contains(&format!("backdrop-filter: {css}")), "{code}");
     }
 }

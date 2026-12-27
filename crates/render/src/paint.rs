@@ -53,6 +53,16 @@ pub fn composite(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, b
     }
 }
 
+/// [`composite`] on a page that the system's own graphics draw or not
+/// ([`figcraft_doc::Document::system_drawing`]): there plus lighter adds the alphas up too.
+pub(crate) fn composite_on(system: bool, dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, blend: BlendMode) {
+    if system && blend == BlendMode::PlusLighter {
+        crate::fx::plus_lighter_adding_alpha(dst, at, src, opacity);
+    } else {
+        composite(dst, at, src, opacity, blend);
+    }
+}
+
 fn stops(g: &Gradient, opacity: f32) -> Vec<GradientStop> {
     g.sorted_stops().into_iter().map(|s| GradientStop::new(s.position, ts_color(s.color.with_alpha(s.color.a * opacity)))).collect()
 }
@@ -140,7 +150,8 @@ pub fn prepare(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document) -> Opt
 
 /// [`prepare`] `times.0` seconds into animated GIFs (0: their first frame), with a pattern
 /// source's code shaders `times.1` seconds into theirs; on the canvas (`preview`) a large image
-/// shown smaller than its pixels draws from a smaller copy (see [`still`]).
+/// shown smaller than its pixels draws from a smaller copy (see [`still`]), and a pattern as the canvas
+/// has it ([`crate::pattern::cell_pixmap`]).
 pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, times: (f64, f64), preview: bool) -> Option<Prepared> {
     let (time, shader_time) = times;
     if !paint.visible || paint.opacity <= 0.0 {
@@ -211,7 +222,7 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
             let transform = Transform::from_translate(-1.0, -1.0).post_concat(transform);
             Some(Prepared::Pattern { pixmap: padded, mode: SpreadMode::Pad, quality: FilterQuality::Bicubic, opacity: op, transform })
         }
-        PaintKind::Pattern(pt) => crate::pattern::prepare(doc, pt, w, h, scale, time, shader_time, op),
+        PaintKind::Pattern(pt) => crate::pattern::prepare(doc, pt, w, h, scale, (time, shader_time), preview, op),
     }
 }
 

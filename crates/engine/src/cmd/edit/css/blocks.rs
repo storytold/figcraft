@@ -210,7 +210,7 @@ pub(super) fn read(text: &str) -> Option<Vec<Block<'_>>> {
         "padding" => super::sides(v).is_some(),
         "padding-left" | "padding-right" | "padding-top" | "padding-bottom" | "column-gap" | "row-gap" => super::px(v).is_some_and(|n| n >= 0.0),
         "visibility" => matches!(v, "visible" | "hidden"),
-        "filter" | "backdrop-filter" => v == "none" || super::paint::function(v, "blur").and_then(super::px).is_some(),
+        "filter" | "backdrop-filter" => v == "none" || super::paint::blur(v).is_some(),
         "line-height" => v == "normal" || super::px(v).or_else(|| super::number(v.trim_end_matches('%'))).is_some_and(|n| n >= 0.0),
         "opacity" => super::number(v.trim_end_matches('%')).is_some(),
         _ => false,

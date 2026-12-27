@@ -906,12 +906,181 @@ impl Geometry {
     }
 }
 
+/// Adds `by` of full strength to each colour channel, however transparent the pixel. Alpha stays,
+/// and no channel leaves its range.
+fn brighten(p: &mut Pixmap, by: f32) {
+    if by.abs() < 1e-3 {
+        return;
+    }
+    let w = p.width() as usize;
+    fx::rows_mut(p.data_mut(), w, |_, rows| {
+        for px in rows.as_chunks_mut::<4>().0 {
+            let a = f32::from(px[3]);
+            let add = |c: u8| (f32::from(c) + by * 255.0).round().clamp(0.0, a) as u8;
+            *px = [add(px[0]), add(px[1]), add(px[2]), px[3]];
+        }
+    });
+}
+
+/// `back`, the backdrop, as seen through glass `g` before its lens moves it: frosted, brightened and
+/// made more or less colourful. `seen`: what the frost takes in, see [`EffectFrame::seen`].
+fn through(g: &Glass, back: &Pixmap, pad: u32, scale: f64, seen: Option<figcraft_geom::kurbo::Rect>, corner: (f64, f64)) -> Pixmap {
+    let mut frosted = back.clone();
+    let sigma = g.frost / 2.0 * scale;
+    if let Some(r) = seen {
+        crate::backdrop::extend_from(&mut frosted, r + figcraft_geom::kurbo::Vec2::new(f64::from(pad), f64::from(pad)));
+        fx::system_blur(&mut frosted, sigma, corner, pad);
+    } else {
+        fx::blur(&mut frosted, sigma);
+    }
+    brighten(&mut frosted, g.brightness as f32);
+    fx::saturate(&mut frosted, g.saturation as f32, fx::REC_601);
+    frosted
+}
+
+/// How far in from the edge the lens of a glass that pulls starts (document units).
+const PULL_INSET: f64 = 0.5;
+
+/// How steep the lens of a glass that pulls is at its edge.
+const PULL_SLOPE: f32 = 1.194;
+
+/// How much further dispersion 1 moves the red of a glass that pulls, as a share of its pull.
+const PULL_RED: f32 = 0.14;
+
+/// How much less it moves the blue.
+const PULL_BLUE: f32 = 0.055;
+
+/// How far a glass that pulls moves the backdrop at coverage `m` of its blurred outline, as a share
+/// of the furthest: `slope × (1 − m)` over the length of that slope, as a lens' normal leans.
+fn pull_at(m: f32) -> f32 {
+    let of = |s: f32| s / (1.0 + s * s).sqrt();
+    of(PULL_SLOPE * (1.0 - m)) / of(PULL_SLOPE * 0.5)
+}
+
+/// The coverage `cov` blurred by a Gaussian of `sigma` pixels, in a `w` × `h` window `m` in from its
+/// edges.
+fn soft_coverage(cov: &Pixmap, sigma: f64, m: usize, w: usize, h: usize) -> Vec<f32> {
+    let (cw, reach) = (cov.width() as usize, m as i64);
+    let kernel: Vec<f32> = (-reach..=reach).map(|i| (-0.5 * (i as f64 / sigma).powi(2)).exp() as f32).collect();
+    let sum: f32 = kernel.iter().sum();
+    let kernel: Vec<f32> = kernel.iter().map(|k| k / (sum * 255.0)).collect();
+    // Down the columns of the window first, then along its rows.
+    let mut rows = vec![0f32; cw * h];
+    for (y, out) in rows.chunks_exact_mut(cw).enumerate() {
+        for (k, src) in kernel.iter().zip(cov.data().chunks_exact(cw * 4).skip(y)) {
+            for (o, p) in out.iter_mut().zip(src.as_chunks::<4>().0) {
+                *o += k * f32::from(p[3]);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(w * h);
+    for row in rows.chunks_exact(cw) {
+        out.extend(row.windows(kernel.len()).take(w).map(|win| win.iter().zip(&kernel).map(|(v, k)| v * k * 255.0).sum::<f32>()));
+    }
+    out
+}
+
+/// The light on a glass that pulls, measured on what the source app exports for glass of several sizes: a line
+/// half a unit wide just inside the edge, and past it a shade that fades.
+struct Light {
+    /// How much of each pixel lies inside the outline drawn in by [`Self::RINGS`].
+    rings: [Pixmap; 4],
+}
+
+impl Light {
+    const RINGS: [f64; 4] = [0.0, 0.5, 1.0, 2.0];
+    /// Of the line, where the layer is dimmest and what it gains towards its brightest corners; and of the
+    /// shade there, near the line and further in. In levels of 255.
+    const LINE: (f32, f32) = (22.0, 25.0);
+    const SHADE: (f32, f32) = (4.0, 2.0);
+
+    fn new(shape: &Outline, xf: Affine, scale: f64, (w, h): (u32, u32)) -> Option<Self> {
+        let _held = crate::layer_budget::Held::take(w, h, 4)?;
+        let local = scale / xf.determinant().abs().sqrt().max(1e-12);
+        let [a, b, c, d] = Self::RINGS.map(|r| spread_alpha(std::slice::from_ref(shape), -r * local, xf, w, h));
+        Some(Self { rings: [a?, b?, c?, d?] })
+    }
+
+    /// What it adds to pixel `i`, `out` from the layer's middle in halves of its size: the most towards the top
+    /// left and the bottom right.
+    fn at(&self, i: usize, (x, y): (f64, f64)) -> f32 {
+        let [a, b, c, d] = self.rings.each_ref().map(|r| f32::from(r.data().get(i * 4 + 3).copied().unwrap_or(0)) / 255.0);
+        let far = (x * x + y * y).max(1e-12);
+        let near = ((x + y) * (x + y) / (2.0 * far)) as f32;
+        let line = (a - b).max(0.0) * (Self::LINE.0 + Self::LINE.1 * near);
+        let shade = ((b - c).max(0.0) * Self::SHADE.0 + (c - d).max(0.0) * Self::SHADE.1) * near;
+        (line - shade) / a.max(1e-3)
+    }
+}
+
+/// [`glass`] whose lens pulls the backdrop towards the centre of the layer's bounds ([`Glass::pull`]):
+/// each way by how far out it is of the half size, and by how much of the outline's blur
+/// (`depth`) is missing there.
+fn pulled(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen } = frame;
+    let sigma = (g.depth * scale).clamp(0.05, 200.0);
+    let m = (3.5 * sigma).ceil() as u32 + 1;
+    let shapes = std::slice::from_ref(shape);
+    let cut = spread_alpha(shapes, 0.0, xf, w, h)?;
+    let lens = spread_alpha(shapes, -PULL_INSET, Affine::translate((f64::from(m), f64::from(m))) * xf, w + 2 * m, h + 2 * m)?;
+    let soft = soft_coverage(&lens, sigma, m as usize, w as usize, h as usize);
+    let frosted = through(g, back, pad, scale, seen, crate::backdrop::corner(shape, xf));
+    let bounds = shape.0.bounding_box();
+    let (centre, half) = (bounds.center(), (bounds.width() / 2.0, bounds.height() / 2.0));
+    if !(xf.determinant().abs() > 1e-12 && half.0 > 0.0 && half.1 > 0.0) {
+        return None;
+    }
+    let (inv, [a, b, c, d, _, _]) = (xf.inverse(), xf.as_coeffs());
+    let most = g.refraction * Glass::PULL;
+    let k = g.dispersion as f32;
+    // An imported light has the usual intensity, which is as bright as measured.
+    let bright = (g.light_intensity / Glass::default().light_intensity) as f32;
+    let light = (bright > 0.0).then(|| Light::new(shape, xf, scale, (w, h))).flatten();
+    let mut out = Pixmap::new(w, h)?;
+    fx::rows_mut(out.data_mut(), w as usize, |y0, dst| {
+        for (dy, row) in dst.chunks_exact_mut(w as usize * 4).enumerate() {
+            let y = y0 + dy;
+            for (x, dst_px) in row.chunks_exact_mut(4).enumerate() {
+                let i = y * w as usize + x;
+                let coverage = if uncut { 1.0 } else { f32::from(cut.data().get(i * 4 + 3).copied().unwrap_or(0)) / 255.0 };
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let at = inv * Point::new(x as f64 + 0.5, y as f64 + 0.5);
+                let by = most * f64::from(pull_at(soft.get(i).copied().unwrap_or(1.0)));
+                let out = ((at.x - centre.x) / half.0, (at.y - centre.y) / half.1);
+                let (lx, ly) = (-out.0 * by, -out.1 * by);
+                let (bx, by) = (x as f32 + pad as f32 + 0.5, y as f32 + pad as f32 + 0.5);
+                // A stretched layer is moved further than what was read round it: no further than the middle of its
+                // last pixels.
+                let within = |v: f64, at: f32, side: u32| (v as f32).clamp(0.5 - at, (side + 2 * pad) as f32 - 0.5 - at);
+                let (mx, my) = (within(a * lx + c * ly, bx, w), within(b * lx + d * ly, by, h));
+                let mut seen = sample(&frosted, bx + mx, by + my);
+                if k > 0.001 && mx.abs().max(my.abs()) * k * PULL_RED > ONE_SAMPLE_SPLIT_PX {
+                    let (r, b) = (1.0 + PULL_RED * k, 1.0 - PULL_BLUE * k);
+                    let moved =
+                        |by_much: f32| sample(&frosted, bx + within(f64::from(mx * by_much), bx, w), by + within(f64::from(my * by_much), by, h));
+                    let (red, blue) = (moved(r), moved(b));
+                    seen = [red[0], seen[1], blue[2], seen[3].max(red[3]).max(blue[3])];
+                }
+                let shine = light.as_ref().map_or(0.0, |l| l.at(i, out)) * bright;
+                // Nothing behind the glass, nothing lit.
+                dst_px.copy_from_slice(&lit(seen, shine * seen[3] / 255.0, coverage));
+            }
+        }
+    });
+    Some(out)
+}
+
 /// The glass of a `w` × `h` layer whose `shape` maps through `xf` (local → layer pixels), from
 /// `back`, its backdrop padded by `pad` pixels each way, at `scale` device pixels per unit. `rect`:
 /// the rounded rectangle the shape is, when it is one, so its fields are worked out in closed form.
 pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, scale } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen } = frame;
     let g = g.sanitized();
+    if g.pull {
+        return pulled(&g, frame);
+    }
     let depth = (g.depth * scale).clamp(1.0, 1024.0);
     let bevel = (BEVEL * scale).min(1024.0);
     let r = (depth * 0.1).clamp(1.0, 8.0) as usize;
@@ -936,8 +1105,7 @@ pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Op
             Geometry::Fields(fields, shift)
         }
     };
-    let mut frosted = back.clone();
-    fx::blur(&mut frosted, g.frost / 2.0 * scale);
+    let frosted = through(&g, back, pad, scale, seen, crate::backdrop::corner(shape, xf));
     let ang = g.light_angle.to_radians();
     let light = (ang.sin() as f32, -ang.cos() as f32);
     // The centre of the layer's bounds in its own frame (see `own_frame`), which `splay` bends away
@@ -957,6 +1125,7 @@ pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Op
             let y = y0 + dy;
             for (x, dst_px) in row.chunks_exact_mut(4).enumerate() {
                 let Some((c, d, inward, toward)) = geometry.at(x as i64, y as i64) else { continue };
+                let c = if uncut { 1.0 } else { c };
                 if c <= 0.0 {
                     continue;
                 }

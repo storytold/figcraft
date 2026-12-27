@@ -471,7 +471,7 @@ fn tints_keep_opacity() {
 
 #[test]
 fn glass_and_progressive_blurs() {
-    let glass = json!({"_class": "blur", "isEnabled": true, "type": 4, "radius": 10, "distortion": 0.6, "depth": 0.7, "center": "{0.5, 0.5}"});
+    let glass = json!({"_class": "blur", "isEnabled": true, "type": 4, "radius": 10, "distortion": 0.6, "depth": 0.7, "saturation": 1.8, "center": "{0.5, 0.5}"});
     let prog = json!({"_class": "blur", "isEnabled": true, "type": 3, "radius": 24, "isProgressive": true, "center": "{0.5, 0.5}",
         "gradient": {"_class": "gradient", "gradientType": 0, "from": "{0.5, 0}", "to": "{0.5, 1}", "stops": [
             {"_class": "gradientStop", "position": 0, "color": color(0.0, 0.0, 0.0, 1.0)}, {"_class": "gradientStop", "position": 1, "color": color(0.0, 0.0, 0.0, 0.0)}]}});
@@ -479,11 +479,67 @@ fn glass_and_progressive_blurs() {
         styled(rect("Glass", 0.0, 0.0, 40.0, 40.0), "blurs", json!([glass])),
         styled(rect("Prog", 50.0, 0.0, 40.0, 40.0), "blurs", json!([prog])),
     ]);
-    assert!(matches!(node(&doc, "Glass").effects[0].kind, figcraft_doc::EffectKind::Glass(_)), "{warnings:?}");
+    let figcraft_doc::EffectKind::Glass(g) = &node(&doc, "Glass").effects[0].kind else { panic!("not glass: {warnings:?}") };
+    assert_eq!(g.saturation, 1.8);
     let figcraft_doc::EffectKind::BackgroundBlur(b) = &node(&doc, "Prog").effects[0].kind else { panic!("not a background blur") };
     assert_eq!(b.blur_type, figcraft_doc::BlurType::Progressive);
     // Sketch's radius is the blur's standard deviation; FigCraft's twice it.
     assert_eq!((b.start_radius, b.radius), (48.0, 0.0));
+}
+
+/// A glass frosts like a background blur of the same Sketch radius, has no light rim and splits
+/// colours only as far as its chromatic aberration.
+#[test]
+fn glass_adds_no_rim_and_frosts_like_a_blur() {
+    let blur = |ty: i64, aberration: f64| json!({"_class": "blur", "isEnabled": true, "type": ty, "radius": 12, "chromaticAberrationMultiplier": aberration});
+    let (doc, _) = open(vec![
+        styled(rect("Plain", 0.0, 0.0, 40.0, 40.0), "blurs", json!([blur(4, 0.0)])),
+        styled(rect("Fringed", 50.0, 0.0, 40.0, 40.0), "blurs", json!([blur(4, 0.5)])),
+        styled(rect("Blur", 100.0, 0.0, 40.0, 40.0), "blurs", json!([blur(3, 0.0)])),
+    ]);
+    let glass = |name: &str| match &node(&doc, name).effects[0].kind {
+        figcraft_doc::EffectKind::Glass(g) => g.clone(),
+        other => panic!("{name}: {other:?}"),
+    };
+    let figcraft_doc::EffectKind::BackgroundBlur(b) = &node(&doc, "Blur").effects[0].kind else { panic!("not a background blur") };
+    let (plain, fringed) = (glass("Plain"), glass("Fringed"));
+    assert_eq!(plain.frost, b.radius);
+    assert_eq!(plain.light_intensity, 0.0);
+    assert_eq!(plain.dispersion, 0.0);
+    assert!(fringed.dispersion > plain.dispersion, "{fringed:?}");
+}
+
+/// A glass pulls the backdrop by its distortion, whatever the layer's size, and the edge of its lens is
+/// as soft as its depth and the layer's shorter side say, never quite sharp.
+#[test]
+fn glass_pulls_by_its_distortion_and_is_soft_by_its_depth() {
+    let glass = |distortion: f64, depth: f64| json!([{"_class": "blur", "isEnabled": true, "type": 4, "radius": 0, "distortion": distortion, "depth": depth, "brightness": 1.2}]);
+    let (doc, _) = open(vec![
+        styled(rect("Thin", 0.0, 0.0, 200.0, 40.0), "blurs", glass(0.2, 0.9)),
+        styled(rect("Large", 0.0, 60.0, 200.0, 160.0), "blurs", glass(0.2, 0.9)),
+        styled(rect("Weak", 0.0, 230.0, 200.0, 160.0), "blurs", glass(0.1, 0.5)),
+        styled(rect("Flat", 0.0, 400.0, 200.0, 160.0), "blurs", glass(0.2, 0.0)),
+    ]);
+    for (name, refraction, depth) in [("Thin", 0.2, 4.5), ("Large", 0.2, 9.0), ("Weak", 0.1, 5.0), ("Flat", 0.2, 1.0)] {
+        let figcraft_doc::EffectKind::Glass(g) = &node(&doc, name).effects[0].kind else { panic!("{name} is not glass") };
+        assert!(g.pull && (g.brightness - 0.1).abs() < 1e-9, "{name}: {g:?}");
+        assert!((g.refraction - refraction).abs() < 1e-9 && (g.depth - depth).abs() < 1e-9, "{name}: {g:?}");
+    }
+}
+
+/// A glass keeps its lighting where the file turns it on, and only there.
+#[test]
+fn glass_is_lit_where_the_file_says_so() {
+    let usual = figcraft_doc::Glass::default().light_intensity;
+    for (skip, light) in [(json!(false), usual), (json!(true), 0.0), (Value::Null, 0.0)] {
+        let mut blur = json!({"_class": "blur", "isEnabled": true, "type": 4, "radius": 12});
+        if !skip.is_null() {
+            blur["skipLightingEffects"] = skip.clone();
+        }
+        let (doc, _) = open(vec![styled(rect("Glass", 0.0, 0.0, 40.0, 40.0), "blurs", json!([blur]))]);
+        let figcraft_doc::EffectKind::Glass(g) = &node(&doc, "Glass").effects[0].kind else { panic!("no glass") };
+        assert_eq!(g.light_intensity, light, "skipLightingEffects: {skip}");
+    }
 }
 
 /// Angled (2), inside-square (3) and inside-arc (4) corners stay a rectangle with that corner
@@ -597,6 +653,26 @@ fn stretching_stacks_fill_items_across() {
     assert_eq!(sizing("Start", "Fixed"), LayoutSizing::Fixed);
     assert_eq!(sizing("Stretch", "Fixed"), LayoutSizing::Fill);
     assert_eq!(sizing("Stretch", "Hug"), LayoutSizing::Fill);
+}
+
+/// A background blur keeps how colourful it makes what it blurs, a progressive one too.
+#[test]
+fn background_blurs_keep_their_saturation() {
+    let blur = |extra: serde_json::Value| {
+        let mut b = json!({"_class": "blur", "isEnabled": true, "type": 3, "radius": 10, "center": "{0.5, 0.5}", "motionAngle": 0});
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!([b])
+    };
+    let gradient = json!({"_class": "gradient", "from": "{0.5, 0}", "to": "{0.5, 1}", "stops": []});
+    let (doc, _) = open(vec![
+        styled(rect("Plain", 0.0, 0.0, 40.0, 40.0), "blurs", blur(json!({}))),
+        styled(rect("Vivid", 50.0, 0.0, 40.0, 40.0), "blurs", blur(json!({"saturation": 1.8}))),
+        styled(rect("Fading", 100.0, 0.0, 40.0, 40.0), "blurs", blur(json!({"saturation": 0.5, "isProgressive": true, "gradient": gradient}))),
+    ]);
+    for (name, want) in [("Plain", 1.0), ("Vivid", 1.8), ("Fading", 0.5)] {
+        let figcraft_doc::EffectKind::BackgroundBlur(b) = &node(&doc, name).effects[0].kind else { panic!("not a background blur") };
+        assert_eq!(b.saturation, want, "{name}");
+    }
 }
 
 /// Sketch 2025+: fills with `layeringType` 2 and 3 are in the file but aren't drawn, on a frame or in

@@ -3,8 +3,8 @@
 //! (clipping frames, rounded clips, group opacity, masks). The expected composite is built here
 //! from first principles: the scene rendered without the layer, blurred, through the shape.
 
-use figcraft_color::{Color, Paint};
-use figcraft_doc::{Document, Effect, EffectKind, Glass, NodeId, NodeKind};
+use figcraft_color::{BlendMode, Color, Paint};
+use figcraft_doc::{Blur, Document, Effect, EffectKind, Glass, NodeId, NodeKind};
 use tiny_skia::{PixmapPaint, Transform};
 
 use super::*;
@@ -350,4 +350,179 @@ fn hostile_backdrop_values_do_not_crash() {
     assert!(render_node(&d, f, 1.0).is_some());
     d.get_mut(pane).unwrap().effects = vec![Effect { kind: EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(1e12)), visible: true }];
     assert!(render_node(&d, f, 0.5).is_some());
+}
+
+/// A pane inside a plus lighter group reads what the group makes of what is under it. On a page
+/// drawn as the system draws, that adds the alphas up: half of a half on a half is 75%, not 62.5%.
+/// The pane puts that in the place of the group's half, and half of it adds to the half below.
+#[test]
+fn background_blur_in_a_plus_lighter_group_reads_the_groups_own_sum() {
+    for (system, want) in [(false, 180), (true, 224)] {
+        let mut d = Document::new("pane");
+        let p = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(p).unwrap().kind {
+            *system_drawing = system;
+        }
+        let half = |d: &mut Document, parent: NodeId| {
+            let id = d.create(parent, NodeKind::Rectangle, "", 0.0, 0.0, 80.0, 80.0).unwrap();
+            solid(d, id, "666666");
+            d.get_mut(id).unwrap().fills[0].opacity = 0.5;
+        };
+        let frame = d.create(p, NodeKind::Frame, "", 0.0, 0.0, 80.0, 80.0).unwrap();
+        d.get_mut(frame).unwrap().fills.clear();
+        half(&mut d, frame);
+        let group = d.create(frame, NodeKind::Group, "", 0.0, 0.0, 80.0, 80.0).unwrap();
+        let g = d.get_mut(group).unwrap();
+        (g.opacity, g.blend) = (0.5, BlendMode::PlusLighter);
+        half(&mut d, group);
+        let pane = d.create(group, NodeKind::Rectangle, "", 0.0, 0.0, 80.0, 80.0).unwrap();
+        solid(&mut d, pane, "666666");
+        let n = d.get_mut(pane).unwrap();
+        n.fills[0].opacity = 0.01;
+        n.effects = vec![Effect { visible: true, kind: EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(4.0)) }];
+        let got = render_node(&d, frame, 1.0).unwrap().pixel(40, 40).unwrap().alpha();
+        assert!(got.abs_diff(want) <= 2, "{system}: {got}, not {want}");
+    }
+}
+
+/// A glass's saturation moves the backdrop's colours away from (or to) their grey and leaves greys
+/// and alpha alone; 1 changes nothing.
+#[test]
+fn glass_saturation_moves_colours_from_their_grey() {
+    let centre = |hex: &str, saturation: f64| {
+        let mut d = Document::new("t");
+        let p = d.first_page().unwrap();
+        let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 200.0, 200.0).unwrap();
+        d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::from_hex(hex).unwrap())];
+        let r = d.create(f, NodeKind::Rectangle, "R", 40.0, 40.0, 120.0, 120.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.fills = vec![];
+        n.effects = vec![Effect { kind: EffectKind::Glass(Glass { saturation, ..Glass::default() }), visible: true }];
+        px(&render_node(&d, f, 1.0).unwrap(), 100, 100)
+    };
+    // Its grey: .299 × 180 + .587 × 90 + .114 × 90 = 117.
+    assert_eq!(centre("B45A5A", 1.0), [180, 90, 90, 255]);
+    assert_eq!(centre("B45A5A", 2.0), [243, 63, 63, 255]);
+    assert_eq!(centre("B45A5A", 0.0), [117, 117, 117, 255]);
+    assert_eq!(centre("B45A5A", 4.0), [255, 9, 9, 255], "red stops at full");
+    assert_eq!(centre("808080", 3.0), [128, 128, 128, 255]);
+}
+
+/// A background blur's saturation moves the backdrop's colours away from (or to) their grey, as it
+/// does behind glass; 1 changes nothing. Its grey counts green more, as CSS does.
+#[test]
+fn background_blur_saturation_moves_colours_from_their_grey() {
+    let through = |hex: &str, saturation: f64, radius: f64| {
+        let mut d = Document::new("t");
+        let p = d.first_page().unwrap();
+        let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 200.0, 200.0).unwrap();
+        d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::from_hex(hex).unwrap())];
+        let r = d.create(f, NodeKind::Rectangle, "R", 40.0, 40.0, 120.0, 120.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.fills = vec![];
+        n.effects = vec![Effect { kind: EffectKind::BackgroundBlur(Blur { saturation, ..Blur::uniform(radius) }), visible: true }];
+        px(&render_node(&d, f, 1.0).unwrap(), 100, 100)
+    };
+    let centre = |hex: &str, saturation: f64| through(hex, saturation, 8.0);
+    let unblurred = |hex: &str, saturation: f64| through(hex, saturation, 0.0);
+    // Its grey: .2126 × 180 + .7152 × 90 + .0722 × 90 = 109.
+    assert_eq!(centre("B45A5A", 1.0), [180, 90, 90, 255]);
+    assert_eq!(centre("B45A5A", 0.0), [109, 109, 109, 255]);
+    assert_eq!(centre("B45A5A", 2.0), [251, 71, 71, 255]);
+    assert_eq!(centre("808080", 3.0), [128, 128, 128, 255]);
+    assert_eq!(unblurred("B45A5A", 0.0), [109, 109, 109, 255], "without a blur too");
+}
+
+/// A glass that pulls draws what is behind it towards the middle of its layer: at the middle of an
+/// edge by its share of [`Glass::PULL`], in the middle not at all. Brightness adds to every channel.
+#[test]
+fn a_pulling_glass_draws_its_backdrop_in_from_the_edges() {
+    let shown = |glass: Glass| {
+        let mut d = Document::new("lens");
+        let p = d.first_page().unwrap();
+        let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 255.0, 200.0).unwrap();
+        // A level brighter each pixel to the right.
+        let mut ramp = figcraft_color::Gradient::default_for(figcraft_color::GradientKind::Linear, Color::BLACK);
+        ramp.stops = [(0.0, Color::BLACK), (1.0, Color::WHITE)].map(|(position, color)| figcraft_color::ColorStop { position, color }).into();
+        (ramp.from, ramp.to, ramp.width) = ((0.0, 0.5), (1.0, 0.5), (0.0, 1.0));
+        d.get_mut(f).unwrap().fills = vec![Paint { kind: figcraft_color::PaintKind::Gradient(ramp), ..Paint::solid(Color::BLACK) }];
+        let r = d.create(f, NodeKind::Rectangle, "R", 47.0, 20.0, 160.0, 160.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.fills = vec![];
+        n.effects = vec![Effect { kind: EffectKind::Glass(glass), visible: true }];
+        let pix = render_node(&d, f, 1.0).unwrap();
+        move |x: u32, y: u32| f64::from(px(&pix, x, y)[0])
+    };
+    let lens = Glass { pull: true, refraction: 0.5, depth: 4.0, frost: 0.0, dispersion: 0.0, light_intensity: 0.0, ..Glass::default() };
+    let at = shown(lens.clone());
+    let far = Glass::PULL * 0.5;
+    assert!((at(47, 100) - 47.0 - far).abs() < 2.5, "the left edge: {}", at(47, 100));
+    assert!((at(206, 100) - 206.0 + far).abs() < 2.5, "the right edge: {}", at(206, 100));
+    assert!((at(127, 100) - 127.0).abs() < 1.5 && (at(127, 21) - 127.0).abs() < 1.5, "across the middle: {}", at(127, 100));
+    let bright = shown(Glass { brightness: 0.1, ..lens });
+    assert!((bright(127, 100) - at(127, 100) - 25.5).abs() < 1.5, "{}", bright(127, 100));
+}
+
+/// A pane of `glass` over a grey frame, with `more` effects: its pixels.
+fn lit_pane(glass: Glass, more: Vec<Effect>, grey: Option<Color>) -> Pixmap {
+    let mut d = Document::new("lit");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 96.0, 72.0).unwrap();
+    d.get_mut(f).unwrap().fills = grey.map(Paint::solid).into_iter().collect();
+    let r = d.create(f, NodeKind::Rectangle, "R", 16.0, 16.0, 64.0, 40.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills = vec![];
+    n.effects = [vec![Effect { kind: EffectKind::Glass(glass), visible: true }], more].concat();
+    render_node(&d, f, 1.0).unwrap()
+}
+
+fn lit_glass() -> Glass {
+    Glass { pull: true, refraction: 0.0, depth: 4.0, frost: 0.0, dispersion: 0.0, ..Glass::default() }
+}
+
+/// The light on a glass that pulls is a line half a pixel wide along its edge, brightest at the top left and
+/// the bottom right, as measured (16 levels at the middle of a side). Nothing behind the glass, nothing lit.
+#[test]
+fn a_pulling_glass_is_lit_along_its_edge() {
+    let grey = Color::new(0.5, 0.5, 0.5, 1.0);
+    let pix = lit_pane(lit_glass(), vec![], Some(grey));
+    let at = |x: u32, y: u32| i32::from(px(&pix, x, y)[0]) - 128;
+    for (x, y) in [(48, 16), (48, 55), (16, 36), (79, 36)] {
+        assert!((at(x, y) - 16).abs() <= 1, "({x}, {y}): {}", at(x, y));
+    }
+    assert!(at(22, 16) >= 21 && at(73, 55) >= 21 && at(73, 16) <= 13 && at(22, 55) <= 13, "{} {}", at(22, 16), at(73, 16));
+    assert_eq!((at(48, 15), at(48, 36)), (0, 0), "outside and in the middle");
+    let off = lit_pane(Glass { light_intensity: 0.0, ..lit_glass() }, vec![], Some(grey));
+    assert_eq!(px(&off, 48, 16)[0], 128);
+    assert_eq!(px(&lit_pane(lit_glass(), vec![], None), 48, 16), [0; 4]);
+}
+
+/// The inner shadows on a glass with light blend among themselves only: a black one that lightens darkens.
+#[test]
+fn inner_shadows_on_a_lit_glass_are_apart_from_what_it_shows() {
+    let black = figcraft_doc::Shadow { color: Color::BLACK, offset: (0.0, 0.0), radius: 4.0, blend: BlendMode::Screen, ..Default::default() };
+    let shadow = || vec![Effect { kind: EffectKind::InnerShadow(black.clone()), visible: true }];
+    let white = Some(Color::new(1.0, 1.0, 1.0, 1.0));
+    let edge = |light_intensity: f64| px(&lit_pane(Glass { light_intensity, ..lit_glass() }, shadow(), white), 48, 17)[0];
+    assert_eq!(edge(0.0), 255);
+    assert!(edge(0.8) < 230, "{}", edge(0.8));
+}
+
+/// A stretched glass that pulls and splits its colours reads none of them past the backdrop it took: over one
+/// colour it shows that colour.
+#[test]
+fn a_stretched_pulling_glass_splits_nothing_from_past_its_backdrop() {
+    let mut d = Document::new("stretched");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 2000.0, 80.0).unwrap();
+    d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::new(0.5, 0.5, 0.5, 1.0))];
+    let r = d.create(f, NodeKind::Rectangle, "R", 0.0, 0.0, 20.0, 60.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.transform = Affine::translate((600.0, 10.0)) * Affine::scale_non_uniform(40.0, 1.0);
+    n.fills = vec![];
+    let glass = Glass { refraction: 1.0, dispersion: 1.0, light_intensity: 0.0, ..lit_glass() };
+    n.effects = vec![Effect { kind: EffectKind::Glass(glass), visible: true }];
+    let pix = render_node(&d, f, 1.0).unwrap();
+    let off = (600..1400).find(|x| px(&pix, *x, 40) != [128, 128, 128, 255]);
+    assert!(off.is_none(), "{off:?}: {:?}", off.map(|x| px(&pix, x, 40)));
 }
