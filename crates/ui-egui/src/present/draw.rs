@@ -25,6 +25,7 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
         let raw = ((now - a.start) / a.dur.max(1e-3)).clamp(0.0, 1.0);
         if raw >= 1.0 {
             p.anim = None;
+            p.anim_patch = None;
         } else {
             ctx.request_repaint();
             let e = a.easing.eval(raw);
@@ -164,8 +165,7 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
 fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, l: &Layout, e: f64, now: f64) -> bool {
     let Some(a) = &p.anim else { return false };
     let px = l.scale * f64::from(ctx.pixels_per_point());
-    #[cfg(not(target_arch = "wasm32"))]
-    let t0 = std::time::Instant::now();
+    let t0 = web_time::Instant::now();
     let tmp = smart_interpolate(&a.from_doc, a.from_frame, &l.disp, p.current, e);
     let bounds = figcraft_render::export_bounds(&tmp, p.current);
     // Both screens' layers are rendered every frame: at the full device resolution a heavy pair
@@ -222,22 +222,17 @@ fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, 
         }
         drawn = true;
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
-    #[cfg(target_arch = "wasm32")]
-    let ms: Option<f64> = None;
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
     #[cfg(test)]
-    let ms = p.anim_cost.map(|cost| cost(detail)).or(ms);
-    if let Some(ms) = ms {
-        p.render_ms = ms;
-        if patched.is_none() {
-            p.anim_detail = next_anim_detail(detail, ms);
-        }
+    let ms = p.anim_cost.map_or(ms, |cost| cost(detail));
+    p.render_ms = ms;
+    if patched.is_none() {
+        p.anim_detail = next_anim_detail(detail, ms);
     }
     // Too much of the screen changes, or drawing it holds the motion up: the rest of the
     // transition is rendered whole. Its first frame may be a whole render, whose time says nothing.
     if let Some(a) = p.anim.as_mut() {
-        a.whole = patched.is_none() || (a.shown && ms.is_some_and(|ms| ms > patched_frame_ms(a.dur)));
+        a.whole = patched.is_none() || (a.shown && ms > patched_frame_ms(a.dur));
     }
     // The transition starts once its first frame is ready: the time that frame took (with the work
     // of the click that started it) would otherwise be cut from the start of the motion, where a
@@ -246,9 +241,7 @@ fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, 
         && !a.shown
     {
         a.shown = true;
-        if a.follow.is_none()
-            && let Some(ms) = ms
-        {
+        if a.follow.is_none() {
             a.start = now + ms / 1000.0;
         }
     }
@@ -289,7 +282,9 @@ fn patched_frame(
     n.transform = above.inverse() * Affine::translate((dx, dy)) * above * n.transform;
     let (w, h) = figcraft_render::area_pixels(bounds, scale);
     let view = figcraft_render::View { origin: (bounds.x0 + dx, bounds.y0 + dy), scale, width: w as u32, height: h as u32 };
-    let opts = figcraft_render::Options { solo: Some(id), ..Default::default() };
+    // Transparent, as the screen's own texture is: the prototype's background shows through a
+    // screen, not the design page's.
+    let opts = figcraft_render::Options { solo: Some(id), background: Some(figcraft_color::Color::TRANSPARENT), ..Default::default() };
     let profile = doc.color_profile;
     let doc = std::sync::Arc::new(doc);
     let (mut kept, tex) = last.take().map_or_else(Default::default, |k| (k.kept, Some(k.tex)));
