@@ -625,6 +625,152 @@ fn option_2_in_palette_switches_to_assets_without_typing_tm() {
     assert_eq!(u.app.ui.palette.as_deref(), Some("btn"), "query preserved without '™'");
 }
 
+/// On the default All tab (Variation 1), published library components, colour styles and text
+/// styles are found directly without switching tabs, arbitrary unstyled coloured layers are
+/// excluded, drawing the rows emits preview shapes for each asset kind without panicking, and
+/// confirming with Enter places the component or applies the style.
+#[test]
+fn all_tab_finds_draws_previews_and_applies_published_library_assets_and_styles() {
+    use figcraft_doc::NodeKind;
+    let mut lib = Session::new();
+    lib.execute("file.rename", &json!({"name": "Brand Kit"})).unwrap();
+    let card = lib.execute("frame.create", &json!({"x": 0, "y": 0, "width": 60, "height": 60, "name": "Brand Card"})).unwrap();
+    lib.execute("component.create", &json!({"ids": [card["id"]]})).unwrap();
+    lib.execute("style.create", &json!({"type": "paint", "name": "Brand/Sunset", "description": "Warm hero accent", "value": "#FF6B35"})).unwrap();
+    lib.execute(
+        "style.create",
+        &json!({"type": "text", "name": "Brand/Hero", "description": "Landing headline", "value": {"fontFamily": "Inter", "fontSize": 32}}),
+    )
+    .unwrap();
+    lib.execute(
+        "shape.rectangle",
+        &json!({"x": 0, "y": 100, "width": 40, "height": 40, "props": {"name": "UnstyledMagenta", "fills": [{"type": "solid", "color": "#FF00FF"}]}}),
+    )
+    .unwrap();
+    lib.execute("library.publish", &json!({})).unwrap();
+    let path = std::env::temp_dir().join(format!("figcraft-ui-palette-v1-all-{}-{:?}.figcraft", std::process::id(), std::thread::current().id()));
+    lib.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+
+    let mut u = Ui::new(Session::new());
+    u.app.session.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
+    let rect = u
+        .app
+        .session
+        .execute(
+            "shape.rectangle",
+            &json!({"x": 0, "y": 0, "width": 60, "height": 60, "props": {"name": "UnstyledCyan", "fills": [{"type": "solid", "color": "#00FFFF"}]}}),
+        )
+        .unwrap();
+    let rect_id = figcraft_doc::NodeId(rect["id"].as_u64().unwrap());
+    let text = u.app.session.execute("text.create", &json!({"x": 0, "y": 80, "text": "Hello"})).unwrap();
+    let text_id = figcraft_doc::NodeId(text["id"].as_u64().unwrap());
+
+    let hits = |u: &Ui, q: &str| -> Vec<(String, String)> {
+        crate::menus::palette_sections(&u.app, q, crate::menus::PaletteTab::All)
+            .into_iter()
+            .flat_map(|(sec, rows)| rows.into_iter().map(move |r| (sec.clone(), r.key)))
+            .collect()
+    };
+    let brand = hits(&u, "brand");
+    assert!(brand.iter().any(|(sec, k)| sec == "Brand Kit" && k.starts_with("library:")), "component found on All: {brand:?}");
+    let style_keys: Vec<_> = brand.iter().filter(|(sec, k)| sec == "Brand Kit" && k.starts_with("libstyle:")).collect();
+    assert_eq!(style_keys.len(), 2, "colour and text styles found on All: {brand:?}");
+    for q in ["unstyledmagenta", "unstyledcyan", "#ff00ff", "#00ffff"] {
+        let found = hits(&u, q);
+        assert!(
+            found.iter().all(|(_, k)| !k.starts_with("style:") && !k.starts_with("libstyle:")),
+            "{q:?} must not return arbitrary unstyled colours on All: {found:?}"
+        );
+    }
+
+    // Draw the All tab with component, paint style and text style rows visible and check previews.
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.frame(vec![]);
+    u.frame(vec![Event::Text("brand".into())]);
+    assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::All);
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    let label_pos = |label: &str| {
+        shapes.iter().find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos),
+            _ => None,
+        })
+    };
+    let comp_pos = label_pos("Brand Card").expect("component row label is painted");
+    let paint_pos = label_pos("Brand/Sunset").expect("paint style row label is painted");
+    let text_pos = label_pos("Brand/Hero").expect("text style row label is painted");
+    let has_shape_left_of = |pos: Pos2, pred: &dyn Fn(&egui::Shape) -> bool| {
+        shapes.iter().any(|s| {
+            let b = s.visual_bounding_rect();
+            b.min.x > pos.x - 80.0 && b.max.x <= pos.x && b.height() <= 40.0 && b.min.y < pos.y + 16.0 && b.max.y > pos.y - 4.0 && pred(s)
+        })
+    };
+    let swatch = figcraft_color::Color::from_hex("#FF6B35").unwrap();
+    // Compare normalized RGB because egui may fade the palette area in on its first few frames.
+    let matches_swatch = |c: egui::Color32| {
+        let a = c.a() as f32;
+        if a < 32.0 {
+            return false;
+        }
+        let tol = 1.5 / a;
+        (c.r() as f32 / a - swatch.r).abs() <= tol && (c.g() as f32 / a - swatch.g).abs() <= tol && (c.b() as f32 / a - swatch.b).abs() <= tol
+    };
+    assert!(
+        has_shape_left_of(paint_pos, &|s| matches!(s, egui::Shape::Rect(r) if matches_swatch(r.fill))),
+        "paint style row draws a swatch in the style's colour"
+    );
+    for (name, pos) in [("component", comp_pos), ("text style", text_pos)] {
+        assert!(
+            has_shape_left_of(pos, &|s| matches!(s, egui::Shape::Rect(r) if r.fill != egui::Color32::TRANSPARENT)),
+            "{name} row draws a preview slot"
+        );
+        assert!(
+            has_shape_left_of(pos, &|s| match s {
+                egui::Shape::Mesh(_) | egui::Shape::Path(_) | egui::Shape::LineSegment { .. } => true,
+                egui::Shape::Rect(r) => r.brush.is_some(),
+                _ => false,
+            }),
+            "{name} row draws a preview texture or fallback icon"
+        );
+    }
+
+    // Confirming with Enter on All places the component.
+    u.app.ui.palette = Some("brand card".into());
+    u.app.ui.palette_hi = 0;
+    key(&mut u, Key::Enter);
+    assert!(u.app.ui.palette.is_none());
+    let placed_remote = {
+        let doc = u.app.session.doc().unwrap();
+        doc.subtree(u.app.session.page().unwrap())
+            .into_iter()
+            .filter_map(|id| match doc.node(id)?.kind {
+                NodeKind::Instance { component, .. } => Some(component),
+                _ => None,
+            })
+            .any(|c| doc.is_remote(c))
+    };
+    assert!(placed_remote, "Enter on All places a linked library instance");
+
+    // Confirming with Enter on All applies the library colour style to the selection.
+    u.app.session.execute("select.set", &json!({"ids": [rect_id.0]})).unwrap();
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.frame(vec![]);
+    u.frame(vec![Event::Text("brand/sunset".into())]);
+    key(&mut u, Key::Enter);
+    assert!(u.app.ui.palette.is_none());
+    assert!(u.app.session.doc().unwrap().node(rect_id).unwrap().styles.fill.is_some(), "Enter on All applies the library colour style");
+
+    // Confirming with Enter on All applies the library text style to the selection.
+    u.app.session.execute("select.set", &json!({"ids": [text_id.0]})).unwrap();
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.frame(vec![]);
+    u.frame(vec![Event::Text("brand/hero".into())]);
+    key(&mut u, Key::Enter);
+    assert!(u.app.ui.palette.is_none());
+    assert!(u.app.session.doc().unwrap().node(text_id).unwrap().styles.text.is_some(), "Enter on All applies the library text style");
+
+    let _ = std::fs::remove_file(path);
+}
+
 #[test]
 fn compact_labels_match_the_nested_layer_font() {
     fn painted_font(u: &mut Ui, label: &str) -> egui::FontId {
