@@ -11,6 +11,18 @@
 name = "Türkçe"
 
 [ui]
+"General" = "Genel"
+"Collaboration" = "İş birliği"
+"Files" = "Dosyalar"
+"Integrations" = "Entegrasyonlar"
+"A design paste is still loading images." = "Yapıştırılan tasarımın görselleri hâlâ yükleniyor."
+"A GIF is already being exported" = "Bir GIF zaten dışa aktarılıyor"
+"A GIF plays at most {max} frames a second, so it can't keep every frame of this {fps} fps timeline. Export it at a lower rate; the frames in between are left out." = "GIF saniyede en fazla {max} kare oynatabildiğinden {fps} fps hızındaki bu zaman çizelgesinin her karesini içeremez. Daha düşük bir kare hızında dışa aktarın; aradaki kareler atlanır."
+"Accent color" = "Vurgu rengi"
+"Accent color (hex)" = "Vurgu rengi (hex)"
+"Access token instructions" = "Erişim belirteci talimatları"
+"Clipboard images" = "Pano görselleri"
+"Exporting GIF: frame {drawn} of {all}" = "GIF dışa aktarılıyor: kare {drawn} / {all}"
 "% of all commits" = "Tüm commit'lerin %'si"
 "(no longer published)" = "(artık yayımlanmıyor)"
 "({n} warnings: some entries were skipped)" = { other = "({n} uyarı: bazı girdiler atlandı)" }
