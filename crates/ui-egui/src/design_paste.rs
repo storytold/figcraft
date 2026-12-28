@@ -36,6 +36,10 @@ pub fn paste(app: &mut FigApp, bytes: Vec<u8>, source: Option<figcraft_engine::c
 
 fn finish(app: &mut FigApp, params: Value, issue: Option<&str>) {
     let Some(r) = app.run_user("edit.pasteDesignLayers", params) else { return };
+    let count = r["ids"].as_array().map_or(0, Vec::len);
+    app.ui.last_copy = Some(format!("figcraft://clipboard/{count}"));
+    app.ui.last_copy_generation = app.session.clipboard.layers_generation;
+    app.ui.last_design_copy = None;
     let missing: Vec<_> = r["missingImages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !missing.is_empty() {
         let mut note = trf("Pasted design layers; the clipboard didn't carry the images of: {layers}", &[("layers", &missing.join(", "))]);

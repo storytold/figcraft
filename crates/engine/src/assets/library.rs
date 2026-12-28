@@ -1179,6 +1179,7 @@ pub(crate) fn localize(
     map: &BTreeMap<NodeId, NodeId>,
     styles: Option<&BTreeMap<String, String>>,
     vars: Option<(&VariableMap, &Variables)>,
+    filter_library_actions: bool,
 ) {
     n.source = n.source.and_then(|s| map.get(&s).copied());
     let swaps = match &n.kind {
@@ -1231,10 +1232,9 @@ pub(crate) fn localize(
     }
     n.plugin_data.remove("figcraft.thumbnail");
     for it in &mut n.interactions {
-        // Variable actions stay with the library's file.
         figcraft_doc::proto::retain_deep(&mut it.actions, &mut |a| {
-            !matches!(a, Action::SetVariable { .. } | Action::SetVariableMode { .. } | Action::Conditional { .. })
-                && a.dest().is_none_or(|d| map.contains_key(&d))
+            a.dest().is_none_or(|d| map.contains_key(&d))
+                && (!filter_library_actions || !matches!(a, Action::SetVariable { .. } | Action::SetVariableMode { .. } | Action::Conditional { .. }))
         });
     }
     n.interactions.retain(|it| !it.actions.is_empty());
@@ -1311,7 +1311,7 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
         let mut nodes = Vec::with_capacity(sub.len());
         for id in sub {
             let Some(mut n) = src.node(*id).cloned() else { continue };
-            localize(&mut n, src, &map, Some(&styles), Some((&vars, &doc.variables)));
+            localize(&mut n, src, &map, Some(&styles), Some((&vars, &doc.variables)), true);
             node_images(&n, &mut hashes);
             nodes.push(n);
         }
@@ -1563,7 +1563,7 @@ fn merge_components(
         for r in &fresh {
             let mut nodes: Vec<Node> = other.subtree(r.root).into_iter().filter_map(|i| other.node(i).cloned()).collect();
             for n in &mut nodes {
-                localize(n, other, &remote, None, None);
+                localize(n, other, &remote, None, None, true);
             }
             let Some(root) = remote.get(&r.root).copied() else { continue };
             doc.paste_nodes(&nodes, &remote, r.root, store, None)?;

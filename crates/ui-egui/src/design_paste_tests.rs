@@ -18,6 +18,20 @@ impl Services for Clip {
     }
 }
 
+struct UnreadableClip(String);
+
+impl Services for UnreadableClip {
+    fn clipboard_get_html(&mut self) -> Option<String> {
+        Some(self.0.clone())
+    }
+    fn clipboard_get_text(&mut self) -> Option<String> {
+        Some("clipboard test".into())
+    }
+    fn clipboard_read_text(&mut self) -> crate::services::TextFuture {
+        Box::pin(std::future::ready(Err(())))
+    }
+}
+
 /// The HTML another design app puts on the clipboard for copied layers (a `.fig` canvas inside).
 fn copied_html() -> String {
     let mut s = Session::new();
@@ -43,6 +57,20 @@ fn paste_takes_layers_copied_in_another_design_app() {
     let mut app = FigApp::new(Session::new(), Box::new(Clip { html, text: Some(String::new()) }));
     crate::menus::paste(&mut app, None, None);
     assert_eq!(selected_names(&app), ["Copied layer"]);
+}
+
+#[test]
+fn menu_paste_recovers_foreign_design_layers_when_clipboard_read_fails() {
+    let mut app = FigApp::new(Session::new(), Box::new(UnreadableClip(copied_html())));
+    crate::menus::paste(&mut app, None, None);
+    assert_eq!(selected_names(&app), ["Copied layer"]);
+    assert_eq!(app.ui.last_copy.as_deref(), Some("figcraft://clipboard/1"));
+    assert_eq!(app.ui.last_copy_generation, app.session.clipboard.layers_generation);
+    app.services = Box::new(UnreadableClip(String::new()));
+    app.control_synthetic = true;
+    crate::menus::paste(&mut app, None, None);
+    app.control_synthetic = false;
+    assert_eq!(app.session.doc().unwrap().nodes().filter(|n| n.name == "Copied layer").count(), 2);
 }
 
 struct HtmlAndImage(String);

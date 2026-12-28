@@ -22,6 +22,11 @@ fn ids(v: &Value) -> Vec<NodeId> {
     v["ids"].as_array().unwrap().iter().map(|x| id_of(x).unwrap()).collect()
 }
 
+fn clipboard_html(s: &Session) -> Option<String> {
+    let (doc, ids) = clipboard_design_document(s)?;
+    design_clipboard_html(&doc, &ids, "clipboard test")
+}
+
 #[test]
 fn copy_builds_native_figma_html_that_pastes_back_its_layers() {
     let mut s = Session::new();
@@ -71,7 +76,7 @@ fn clipboard_component_copies_do_not_reuse_a_different_main() {
         let main = id(&mut s, "component.create", json!({"ids": [frame]}));
         let instance = id(&mut s, "instance.create", json!({"component": main}));
         run(&mut s, "edit.copy", json!({"ids": [instance]}));
-        let html = clipboard_design_html(&s).unwrap();
+        let html = clipboard_html(&s).unwrap();
         let pasted = ids(&run(&mut target, "edit.pasteDesignLayers", json!({"html": html, "parent": page})));
         let doc = target.doc().unwrap();
         let NodeKind::Instance { component, .. } = doc.node(pasted[0]).unwrap().kind else { panic!("expected an instance") };
@@ -88,7 +93,7 @@ fn clipboard_component_copy_handles_main_and_instance_selected_together() {
     let main = id(&mut s, "component.create", json!({"ids": [frame]}));
     let instance = id(&mut s, "instance.create", json!({"component": main}));
     run(&mut s, "edit.copy", json!({"ids": [main, instance]}));
-    let html = clipboard_design_html(&s).unwrap();
+    let html = clipboard_html(&s).unwrap();
     let canvas = design_clipboard_buffer(&html).unwrap();
     let (doc, _) = figcraft_format::fig::try_import_pasted(&canvas, "Clipboard").unwrap().unwrap();
     let tops = &doc.node(doc.first_page().unwrap()).unwrap().children;
@@ -114,7 +119,7 @@ fn clipboard_component_graph_keeps_nested_mains_and_instance_overrides() {
 
     for selection in [vec![inst], vec![outer, inst]] {
         run(&mut s, "edit.copy", json!({"ids": selection}));
-        let canvas = design_clipboard_buffer(&clipboard_design_html(&s).unwrap()).unwrap();
+        let canvas = design_clipboard_buffer(&clipboard_html(&s).unwrap()).unwrap();
         let (back, _) = figcraft_format::fig::try_import_pasted(&canvas, "Clipboard").unwrap().unwrap();
         let tops = &back.node(back.first_page().unwrap()).unwrap().children;
         assert_eq!(tops.len(), selection.len());
@@ -163,7 +168,7 @@ fn clipboard_carries_style_bindings_aliases_and_source_colour_profile() {
 
     assert_eq!(clipboard_design_document(&s).unwrap().0.color_profile, ColorProfile::DisplayP3);
 
-    let canvas = design_clipboard_buffer(&clipboard_design_html(&s).unwrap()).unwrap();
+    let canvas = design_clipboard_buffer(&clipboard_html(&s).unwrap()).unwrap();
     let (back, _) = figcraft_format::fig::try_import_pasted(&canvas, "Clipboard").unwrap().unwrap();
     let base = back.variables.variables.iter().find(|v| v.name == "Base").unwrap();
     let alias = back.variables.variables.iter().find(|v| v.name == "Alias").unwrap();
@@ -182,7 +187,36 @@ fn clipboard_carries_style_bindings_aliases_and_source_colour_profile() {
 }
 
 #[test]
-fn clipboard_html_puts_instance_mains_on_a_hidden_helper_page() {
+fn clipboard_keeps_supported_prototype_variable_actions() {
+    let mut s = Session::new();
+    let rect = id(&mut s, "shape.rectangle", json!({"name": "Action target"}));
+    run(&mut s, "variable.createCollection", json!({"name": "State"}));
+    let variable = run(&mut s, "variable.create", json!({"collection": "State", "name": "Count", "type": "number", "value": 0}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    run(&mut s, "variable.bind", json!({"ids": [rect], "field": "width", "variable": "Count"}));
+    run(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": rect, "trigger": {"type": "onClick"}, "action": {"type": "setVariable", "variable": variable, "value": 5}}),
+    );
+    run(&mut s, "edit.copy", json!({"ids": [rect]}));
+    let html = clipboard_html(&s).unwrap();
+    let canvas = design_clipboard_buffer(&html).unwrap();
+    let (doc, _) = figcraft_format::fig::try_import_pasted(&canvas, "Clipboard").unwrap().unwrap();
+    let copied = doc.nodes().find(|n| n.name == "Action target").unwrap();
+    assert_eq!(copied.interactions.len(), 1, "interaction: {:?}", copied.interactions);
+    assert_eq!(copied.interactions[0].actions.len(), 1, "actions: {:?}", copied.interactions[0].actions);
+    let figcraft_doc::proto::Action::SetVariable { variable, value, .. } = &copied.interactions[0].actions[0] else {
+        panic!("unexpected action: {:?}", copied.interactions[0].actions[0]);
+    };
+    assert_eq!(value.as_f64(), Some(5.0));
+    assert!(doc.variables.get_by_id(variable).is_some(), "localized variable exists");
+}
+
+#[test]
+fn clipboard_html_refuses_to_expose_unselected_instance_mains() {
     let mut s = Session::new();
     let tile = id(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 120, "height": 60, "name": "Tile"}));
     let _dot = id(&mut s, "shape.rectangle", json!({"x": 12, "y": 12, "width": 20, "height": 20, "parent": tile, "name": "Dot"}));
@@ -190,32 +224,7 @@ fn clipboard_html_puts_instance_mains_on_a_hidden_helper_page() {
     let inst = id(&mut s, "instance.create", json!({"component": main, "x": 300, "y": 120}));
     run(&mut s, "edit.copy", json!({"ids": [inst]}));
 
-    let html = clipboard_design_html(&s).expect("design HTML for an instance copy");
-    let canvas = design_clipboard_buffer(&html).expect("the canvas is readable");
-    let (doc, _) = figcraft_format::fig::try_import_pasted(&canvas, "Clipboard").expect("a canvas").expect("imports");
-    // The helper main is not a pasted layer: the first page holds only the copied instance, whose
-    // main sits in the library store (the hidden internal-only page resolved it).
-    let page = doc.first_page().unwrap();
-    let tops = doc.node(page).unwrap().children.clone();
-    assert_eq!(tops.len(), 1, "only the copied instance is pasted");
-    let copy = doc.node(tops[0]).unwrap();
-    let NodeKind::Instance { component, .. } = &copy.kind else { panic!("the pasted layer is not an instance: {:?}", copy.kind) };
-    let main_node = doc.node(*component).expect("its main came along");
-    assert_eq!(main_node.name, "Tile");
-    assert!(matches!(main_node.kind, NodeKind::Component { .. }));
-    assert!(doc.is_remote(*component), "the internal-only main lands in the library store");
-    assert_ne!(main_node.parent, Some(page));
-    let inner: Vec<&str> = main_node.children.iter().map(|c| doc.node(*c).unwrap().name.as_str()).collect();
-    assert_eq!(inner, ["Dot"]);
-
-    // And FigCraft's own design paste keeps it an instance rather than pasting the main as a layer.
-    let mut p = Session::new();
-    let out = run(&mut p, "edit.pasteDesignLayers", json!({"html": html}));
-    let pasted = ids(&out);
-    assert_eq!(pasted.len(), 1);
-    let pd = p.doc().unwrap();
-    assert!(matches!(pd.node(pasted[0]).unwrap().kind, NodeKind::Instance { .. }), "{:?}", pd.node(pasted[0]).unwrap().kind);
-    assert_eq!(pd.node(pd.first_page().unwrap()).unwrap().children.len(), 1);
+    assert!(clipboard_design_html(&s).is_none(), "ordinary copy must not expose unselected component definitions");
 }
 
 #[test]

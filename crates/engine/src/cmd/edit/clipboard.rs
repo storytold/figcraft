@@ -202,6 +202,10 @@ pub fn design_clipboard_html(doc: &Document, layers: &[NodeId], text: &str) -> O
 /// paste keeps its components and bindings. `None` when nothing was copied.
 pub fn clipboard_design_html(s: &Session) -> Option<String> {
     let (scratch, top) = clipboard_design_document(s)?;
+    // A helper main belongs only in the local engine clipboard, not the system clipboard payload.
+    if scratch.pages.len() > 1 {
+        return None;
+    }
     let text = clipboard_plain_text(&scratch, &top);
     design_clipboard_html(&scratch, &top, &text)
 }
@@ -238,7 +242,7 @@ pub(super) fn clipboard_design_document(s: &Session) -> Option<(Document, Vec<No
     for ((root, sub), parent) in nodes.iter().map(|tree| (tree, page)).chain(helpers.iter().map(|tree| (tree, helper))) {
         let mut sub = sub.clone();
         for n in &mut sub {
-            crate::library::localize(n, source, &map, None, None);
+            crate::library::localize(n, source, &map, None, None, false);
         }
         let placed = scratch.paste_nodes(&sub, &map, *root, parent, None).ok()?;
         if parent == page {
