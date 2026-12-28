@@ -30,10 +30,45 @@ pub fn nested<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
     if d >= MAX_DEPTH {
         return None;
     }
+    struct RestoreDepth(u32);
+    impl Drop for RestoreDepth {
+        fn drop(&mut self) {
+            DEPTH.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = RestoreDepth(d);
     DEPTH.with(|c| c.set(d + 1));
-    let out = f();
-    DEPTH.with(|c| c.set(d));
-    out
+    f()
+}
+
+/// Draw one pattern source. Raster and vector exports share the active stack.
+pub fn nested_source<T>(source: u64, f: impl FnOnce() -> Option<T>) -> Option<T> {
+    struct PopSource;
+    impl Drop for PopSource {
+        fn drop(&mut self) {
+            ACTIVE.with(|a| a.borrow_mut().pop());
+        }
+    }
+    if ACTIVE.with(|a| a.borrow().contains(&source)) {
+        return None;
+    }
+    ACTIVE.with(|a| a.borrow_mut().push(source));
+    let _pop = PopSource;
+    nested(f)
+}
+
+#[cfg(test)]
+#[test]
+fn source_and_depth_are_restored_after_an_unwind() {
+    let failed: std::thread::Result<Option<()>> = std::panic::catch_unwind(|| {
+        nested_source(1, || {
+            assert!(nested_source(1, || Some(())).is_none());
+            std::panic::resume_unwind(Box::new(()))
+        })
+    });
+    assert!(failed.is_err());
+    assert_eq!(DEPTH.with(Cell::get), 0);
+    assert_eq!(nested_source(1, || Some(2)), Some(2));
 }
 
 /// Pattern `pt` on a `w`×`h` box drawn into one cell at about `scale` device pixels per unit and
@@ -91,16 +126,13 @@ pub fn cell_pixmap(
     let unrotated = src.transform.inverse();
     // The source is one level below the layer it fills, not a fresh render (#1082).
     let depth = crate::draw::layer_depth() + 1;
-    ACTIVE.with(|a| a.borrow_mut().push(pt.source));
-    let drawn = nested(|| {
+    nested_source(pt.source, || {
         for (tx, ty) in &cell.tiles {
             let xf = Affine::scale_non_uniform(kx, ky) * Affine::translate((*tx, *ty)) * Affine::scale(cell.scale) * unrotated;
             draw_node(&ctx, &mut pix, src.id, xf, depth);
         }
         Some(())
-    });
-    ACTIVE.with(|a| a.borrow_mut().pop());
-    drawn?;
+    })?;
     Some((pix, cell, (kx, ky)))
 }
 

@@ -380,7 +380,7 @@ impl W<'_> {
         let mask = self.mask.take();
         // The source is one level below the layer it fills.
         let depth = figcraft_render::layer_depth() + 1;
-        let _ = figcraft_render::pattern::nested(|| {
+        let _ = figcraft_render::pattern::nested_source(pt.source, || {
             for (tx, ty) in &cell.tiles {
                 self.node(src.id, Affine::translate((*tx, *ty)) * Affine::scale(cell.scale) * unrotated, depth);
             }
