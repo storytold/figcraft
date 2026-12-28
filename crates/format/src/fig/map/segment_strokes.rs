@@ -16,10 +16,14 @@ const MISSING: &str = "some vector segments refer to style settings missing from
 /// An absent paint inherits the layer. An explicitly empty one turns off the edge.
 /// A stack, gradient, linked paint or blend cannot be represented by one solid colour.
 fn stroke(row: &Kv) -> Option<SegmentStroke> {
-    if ["styleIdForStrokeFill", "inheritFillStyleIDForStroke", "styleIdForStroke", "strokeAlign", "dashPattern", "strokeWeightVar"]
-        .iter()
-        .any(|key| row.get(key).is_some())
+    // The layer writer uses an all-ones GUID to clear a paint link. An
+    // accompanying asset or an unrecognized link still needs the fallback.
+    if let Some(link) = row.get("styleIdForStrokeFill")
+        && !matches!(link, Kv::Object(fields) if fields.len() == 1 && link.get("guid").and_then(origin).as_deref() == Some("4294967295:4294967295"))
     {
+        return None;
+    }
+    if ["inheritFillStyleIDForStroke", "styleIdForStroke", "strokeAlign", "dashPattern", "strokeWeightVar"].iter().any(|key| row.get(key).is_some()) {
         return None;
     }
     let weight = match row.get("strokeWeight") {
@@ -95,17 +99,18 @@ fn each_record<'s>(msg: &mut Kv<'s>, mut f: impl FnMut(&mut Vec<(&'s str, Kv<'s>
 pub(super) fn sources(msg: &mut Kv, name: &str, options: &craft_fig::rest::Options) -> Sources {
     const KEPT: &str = "\0segmentDashes";
     let mut result = Sources::default();
-    let mut instances = false;
+    let mut scaled = false;
+    let mut override_data = false;
     let mut strokes = false;
     each_record(msg, |fields| {
         let field = |key| fields.iter().find(|(k, _)| *k == key).map(|(_, v)| v);
-        instances |= field("uniformScaleFactor").and_then(Kv::f64).is_some_and(|k| k != 1.0);
+        scaled |= field("uniformScaleFactor").and_then(Kv::f64).is_some_and(|k| k != 1.0);
         let Some(vd) = field("vectorData") else { return };
         let index = result.tables.len();
         if let Some(id) = field("guid").and_then(origin).filter(|_| field("guidPath").is_none()) {
             result.layers.insert(id, (index, 1.0));
         } else {
-            instances = true;
+            override_data = true;
         }
         let blob = vd.get("vectorNetworkBlob").and_then(Kv::f64).map_or(usize::MAX, |v| v as usize);
         let styles = vd
@@ -121,12 +126,13 @@ pub(super) fn sources(msg: &mut Kv, name: &str, options: &craft_fig::rest::Optio
             .collect();
         result.tables.push(Table { blob, styles });
     });
-    if !instances || !strokes {
+    // An override can point at a missing style or a link with no cached
+    // paint. The blob still belongs to the instance for a named warning.
+    if !(override_data || scaled && strokes) {
         return result;
     }
 
-    // Visit the same records in the same order. Only files with styled
-    // instances need carrier fields or a second mapping.
+    // Visit the same records in the same order for the temporary mapping.
     let mut index = 0;
     each_record(msg, |fields| {
         super::rename(fields, "dashPattern", KEPT);

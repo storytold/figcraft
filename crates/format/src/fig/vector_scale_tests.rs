@@ -2,9 +2,9 @@
 
 use figcraft_doc::{Document, Node, NodeKind, VectorNetwork};
 
-use super::kiwi::Kv;
+use super::kiwi::{Kv, Schema};
 use super::network::{self, Network, Region, Segment, Vertex};
-use super::tests::{arr, at, canvas, e, f, g, node, o, schema, solid, u, xy};
+use super::tests::{SCHEMA, arr, at, canvas, e, f, g, node, o, solid, u, xy};
 
 fn vector_data(radius: f64) -> Kv<'static> {
     o(vec![
@@ -70,7 +70,8 @@ fn import_with_warnings(nodes: Vec<Kv<'static>>) -> (Document, Vec<String>) {
     let plain = blob(&network);
     network.segments[0].style = 3;
     let message = o(vec![("nodeChanges", arr(nodes)), ("blobs", arr(vec![plain, blob(&network)]))]);
-    super::import(&canvas(&schema(), &message), "Scaled vectors").unwrap()
+    let schema = Schema::parse(&SCHEMA.replace("StyleId styleIdForFill", "StyleId styleIdForFill, StyleId styleIdForStrokeFill")).unwrap();
+    super::import(&canvas(&schema, &message), "Scaled vectors").unwrap()
 }
 
 fn child<'a>(doc: &'a Document, name: &str) -> &'a Node {
@@ -169,6 +170,25 @@ fn edge_data(weight: f64, green: bool) -> Kv<'static> {
             ]),
         ),
     ])
+}
+
+#[test]
+fn segment_stroke_names_the_instance_vector_when_the_main_has_no_styled_edges() {
+    for linked in [false, true] {
+        let mut nodes = source();
+        let mut styles = vec![o(vec![("styleID", u(1))]), o(vec![("styleID", u(2))])];
+        if linked {
+            styles.push(o(vec![("styleID", u(3)), ("styleIdForStrokeFill", o(vec![("guid", g(52))]))]));
+        }
+        let data = o(vec![("vectorNetworkBlob", u(1)), ("normalizedSize", xy(100.0, 100.0)), ("styleOverrideTable", arr(styles))]);
+        nodes.push(instance(9, 1, 5, "Copy", 100.0, None, vec![row(vec![("vectorData", data)])]));
+        let (doc, warnings) = import_with_warnings(nodes);
+        assert!(network(child(&doc, "Copy")).segments[0].stroke.is_none());
+        let messages: Vec<_> = warnings.iter().filter(|w| w.contains("vector segments")).collect();
+        let [message] = messages.as_slice() else { panic!("expected one warning, got {warnings:?}") };
+        assert!(message.contains("Triangle") && message.contains("(layer "), "{message}");
+        assert_eq!(message.contains("missing"), !linked, "{message}");
+    }
 }
 
 #[test]

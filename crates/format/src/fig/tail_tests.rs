@@ -810,6 +810,17 @@ fn segment_canvas(override_fields: Vec<(&'static str, Kv<'static>)>, inline: boo
 }
 
 #[test]
+fn segment_stroke_with_an_explicitly_detached_paint_keeps_the_solid() {
+    // The no-style GUID emitted by the layer writer for a detached link.
+    let clear = o(vec![("sessionID", u(u32::MAX.into())), ("localID", u(u32::MAX.into()))]);
+    let fields = vec![("styleIdForStrokeFill", o(vec![("guid", clear)])), ("strokePaints", arr(vec![solid(1.0, 0.0, 0.0)]))];
+    let (doc, warnings) = import(&segment_canvas(fields, false), "Detached").unwrap();
+    let ink = network_of(&doc, "Wave").segments[0].stroke.unwrap().color.unwrap();
+    assert_eq!(ink.to_hex(), "FF0000");
+    assert!(!warnings.iter().any(|w| w.contains("vector segments") && w.contains("Wave")), "{warnings:?}");
+}
+
+#[test]
 fn segment_stroke_with_a_linked_paint_and_cached_solid_inherits_and_warns() {
     let fields = vec![("styleIdForStrokeFill", o(vec![("guid", g(52))])), ("strokePaints", arr(vec![solid(1.0, 0.0, 0.0)]))];
     let (doc, warnings) = import(&segment_canvas(fields, false), "Linked").unwrap();
