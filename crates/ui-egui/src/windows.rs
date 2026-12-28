@@ -138,11 +138,7 @@ impl Windows {
     /// A→B→A command sequence even before the next presentation observation.
     pub(crate) fn selection_revision(&self, session: &Session, id: u64) -> u64 {
         let revision = self.selection_revisions.get(&id).copied().unwrap_or(0);
-        if id == self.current {
-            revision.wrapping_add(session.document_selection_revision().wrapping_sub(self.selection_baseline))
-        } else {
-            revision
-        }
+        if id == self.current { revision.wrapping_add(session.document_selection_revision().wrapping_sub(self.selection_baseline)) } else { revision }
     }
 
     /// What window `id` last presented: its file and generation (see [`Self::presentation`]).

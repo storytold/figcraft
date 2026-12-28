@@ -570,7 +570,8 @@ fn ready_export_keeps_origin_while_other_window_really_switches_tabs() {
         other.run("doc.switch", serde_json::json!({"index": second})).unwrap();
         assert_eq!(other.session.active, second);
         poll(other);
-    }).unwrap();
+    })
+    .unwrap();
     assert_ne!(app.session.document_selection_revision(), global);
     poll(&mut app);
     assert!(queue_save(&mut app), "unrelated window must not discard origin ZIP");
@@ -609,7 +610,8 @@ fn picker_keeps_origin_bytes_after_unrelated_window_navigation() {
         other.run("doc.switch", serde_json::json!({"index": second})).unwrap();
         assert_eq!(other.session.active, second);
         poll(other);
-    }).unwrap();
+    })
+    .unwrap();
     assert!(app.pending_dialog.is_some());
     app.poll_dialog(&egui::Context::default());
     assert_eq!(std::fs::read(path).unwrap(), bytes);
@@ -628,7 +630,8 @@ fn inactive_origin_explicitly_switched_away_and_back_invalidates_export() {
     crate::windows::take_tabs(&mut app, window, &[origin, other_tab], Some(origin));
     crate::windows::as_window(&mut app, window, |other| {
         ready(other, a);
-    }).unwrap();
+    })
+    .unwrap();
     let ctx = egui::Context::default();
     crate::windows::focus_doc(&mut app, &ctx, other_tab);
     crate::windows::focus_doc(&mut app, &ctx, origin);

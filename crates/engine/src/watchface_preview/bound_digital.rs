@@ -240,8 +240,8 @@ pub fn resolve_centered_bound_digital_snapshot(
     if r.children.as_slice() != [text.id] || t.parent != Some(root.id) || !t.children.is_empty() {
         return Err(unsupported(r, "children"));
     }
-    let Some(root_fill_key) = first_fill_binding(r)
-        .filter(|_| r.bound.len() == 4 && ["width", "height", "cornerRadius"].iter().all(|k| r.bound.contains_key(*k)))
+    let Some(root_fill_key) =
+        first_fill_binding(r).filter(|_| r.bound.len() == 4 && ["width", "height", "cornerRadius"].iter().all(|k| r.bound.contains_key(*k)))
     else {
         return Err(unsupported(r, "bindings"));
     };
