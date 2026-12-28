@@ -94,12 +94,18 @@ Splitting an edge keeps its settings on both halves. Saving a `.fig` copy writes
 overrides to the network's style table. Missing entries and unsupported strokes,
 including gradients, multiple paints and linked paints, fall back to the layer stroke.
 The import report identifies the affected layer. Dash spacing, width profiles and
-dynamic strokes follow the whole line across colour changes. Brushes ignore dashes.
+dynamic strokes follow the whole line across colour changes. A brush ignores dashes
+and keeps its shape and pressure through a colour change. All colours share the
+stroke's sampling and scatter-copy limits.
+An instance takes its edge settings from the same vector data as its points. Scale
+changes explicit weights along with the layer weight. Resizing the box alone keeps them.
 Each side keeps its paint halfway around a rounded corner.
 At a sharp corner between a layer stroke and an override, the layer paints the join.
 Inside and outside alignment apply to the fill boundary. If clipping the visible
 styles would process more than four million fill path elements in total, the edges
-stay centred at their individual weights. Outline Stroke keeps the colours as fills.
+stay centred at their individual weights. A stroke-only boolean operand uses just the
+painted edges. Outline Stroke keeps the colours as fills and applies opacity once
+to the group when the original fill stays.
 As with other strokes, a shadow with spread uses the silhouette. A translucent edge
 contributes its full area to that shadow. A fully transparent edge contributes none.
 Older versions can open the document but drop the edge settings when saving it again.

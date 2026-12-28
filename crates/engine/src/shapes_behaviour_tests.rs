@@ -553,14 +553,23 @@ fn segment_stroke_outline_leaves_no_second_stroke_on_the_original_fill() {
     let n = doc.get_mut(id).unwrap();
     n.fills = vec![Paint::solid(Color::WHITE)];
     n.strokes.clear();
+    n.opacity = 0.5;
+    n.blend = figcraft_doc::color::BlendMode::Multiply;
     assert!(n.has_visible_stroke());
     let out = ex(&mut s, "vector.outlineStroke", json!({"ids":[id]}));
     let group = id_of(&out["ids"][0]).unwrap();
     assert_eq!(node(&s, group).children.len(), 2);
+    let g = node(&s, group);
+    assert_eq!((g.opacity, g.blend), (0.5, figcraft_doc::color::BlendMode::Multiply));
+    for &child in &g.children {
+        let n = node(&s, child);
+        assert_eq!((n.opacity, n.blend), (1.0, figcraft_doc::color::BlendMode::PassThrough));
+    }
     let fill = node(&s, id);
     assert!(!fill.has_visible_stroke() && !fill.fills.is_empty());
     s.undo().unwrap();
     assert!(node(&s, id).has_visible_stroke());
+    assert_eq!(node(&s, id).opacity, 0.5);
 }
 
 #[test]

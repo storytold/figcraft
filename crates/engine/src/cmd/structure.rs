@@ -853,6 +853,42 @@ fn stroke_network(doc: &Document, n: &Node) -> Option<(VectorNetwork, Rect)> {
     Some((net, bb))
 }
 
+/// The new outline owns the painted edges. Only an outline made from
+/// segment strokes needs the group's compositing step below. In particular
+/// an instance keeps its inherited opacity on the original node.
+fn clear_outlined_strokes(fill: &mut Node) -> bool {
+    fill.strokes.clear();
+    let NodeKind::Vector { network } = &mut fill.kind else { return false };
+    if !network.has_segment_strokes() {
+        return false;
+    }
+    fill.styles.stroke = None;
+    for edge in &mut network.segments {
+        edge.stroke = None;
+    }
+    true
+}
+
+/// Composite a retained fill and its outline once, including where they overlap.
+fn composite_outline(doc: &mut Document, group: NodeId, fill: NodeId) -> Result<()> {
+    let f = doc.get_mut(fill)?;
+    let opacity = std::mem::replace(&mut f.opacity, 1.0);
+    let blend = std::mem::replace(&mut f.blend, figcraft_color::BlendMode::PassThrough);
+    let effects = std::mem::take(&mut f.effects);
+    let style = f.styles.effect.take();
+    let visible = std::mem::replace(&mut f.visible, true);
+    let locked = std::mem::take(&mut f.locked);
+    let bindings = ["opacity", "visible"].map(|k| (k, f.bound.remove(k)));
+    let g = doc.get_mut(group)?;
+    (g.opacity, g.blend, g.effects, g.styles.effect, g.visible, g.locked) = (opacity, blend, effects, style, visible, locked);
+    for (field, value) in bindings {
+        if let Some(id) = value {
+            g.bound.insert(field.into(), id);
+        }
+    }
+    Ok(())
+}
+
 fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets("vector.outlineStroke", s, p)?;
     let mut out = Vec::new();
@@ -893,19 +929,12 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
             // Keep the fill as its own layer under the outline, grouped.
             doc.insert(v, parent, idx.map(|x| x + 1))?;
             let fill_id = i;
-            {
-                let f = doc.get_mut(fill_id)?;
-                f.strokes.clear();
-                if let NodeKind::Vector { network } = &mut f.kind
-                    && network.has_segment_strokes()
-                {
-                    for edge in &mut network.segments {
-                        edge.stroke = None;
-                    }
-                }
-            }
+            let segmented = clear_outlined_strokes(doc.get_mut(fill_id)?);
             let r = wrap(s, &json!({"ids": [fill_id, vid], "name": n.name}), "vector.outlineStroke", Wrap::Group)?;
             if let Some(g) = id_of(&r["id"]) {
+                if segmented {
+                    composite_outline(s.doc_mut()?, g, fill_id)?;
+                }
                 out.push(g);
             }
             continue;

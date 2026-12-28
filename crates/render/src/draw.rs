@@ -565,17 +565,22 @@ pub fn segment_strokes(n: &Node) -> Option<impl Iterator<Item = (BezPath, std::b
     }))
 }
 
+/// The same visible edges for export bounds and stroke-only boolean operands.
+fn segment_ink(n: &Node) -> Option<BezPath> {
+    let mut area = BezPath::new();
+    for (part, _) in segment_areas(n)? {
+        area.extend(part.elements().iter().copied());
+    }
+    Some(area)
+}
+
 /// A node's painted stroke area in local coordinates with the rule to fill it by (`None` without a
 /// visible stroke or geometry). Text strokes follow its glyphs and aren't covered.
 pub fn stroke_fill(doc: &Document, n: &Node) -> Option<(Arc<BezPath>, FillRule)> {
     if !n.has_visible_stroke() {
         return None;
     }
-    if let Some(parts) = segment_areas(n) {
-        let mut area = BezPath::new();
-        for (part, _) in parts {
-            area.extend(part.elements().iter().copied());
-        }
+    if let Some(area) = segment_ink(n) {
         return (!area.elements().is_empty()).then(|| (Arc::new(area), FillRule::Winding));
     }
     let closed = figcraft_doc::geometry::is_closed(n) || matches!(n.kind, NodeKind::BooleanOp { .. });
@@ -713,6 +718,14 @@ fn subtree_outline_at(doc: &Document, n: &Node, depth: usize, stroke_only: bool)
             });
             done?;
             Some((out, FillRule::Winding))
+        }
+        NodeKind::Vector { network }
+            if stroke_only
+                && !n.fills.iter().any(|p| p.visible)
+                && !network.regions.iter().any(|r| r.fills.iter().flatten().any(|p| p.visible))
+                && network.has_segment_strokes() =>
+        {
+            segment_ink(n).map(|p| (p, FillRule::Winding))
         }
         _ if stroke_only && !n.fills.iter().any(|p| p.visible) && n.has_visible_stroke() => {
             let Some((path, _)) = operand_outline_at(doc, n, depth)? else { return Ok(None) };

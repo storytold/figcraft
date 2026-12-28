@@ -155,6 +155,29 @@ fn deep_boolean_nesting_stops_at_the_outline_depth_limit() {
 }
 
 #[test]
+fn segment_stroke_only_boolean_operand_uses_just_the_visible_edge_at_its_own_weight() {
+    use figcraft_doc::{SegmentStroke, VectorNetwork};
+    use figcraft_geom::Point;
+
+    let mut doc = Document::new("one visible edge");
+    let page = doc.first_page().unwrap();
+    let b = doc.create(page, NodeKind::BooleanOp { op: BoolOp::Union }, "B", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(80.0, 0.0), Point::new(80.0, 80.0)], false);
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(Color::BLACK), weight: Some(12.0) });
+    let v = doc.create(b, NodeKind::Vector { network: net.into() }, "stroke", 10.0, 10.0, 80.0, 80.0).unwrap();
+    let n = doc.get_mut(v).unwrap();
+    n.fills.clear();
+    n.strokes.clear();
+    n.stroke.weight = 2.0;
+    let path = outline(&doc, b);
+    assert_ne!(path.winding(Point::new(50.0, 15.0)), 0, "six pixels on either side of the visible edge");
+    assert_eq!(path.winding(Point::new(90.0, 50.0)), 0, "no layer paint on the vertical edge");
+    let NodeKind::Vector { network } = &mut doc.get_mut(v).unwrap().kind else { panic!("expected a vector operand") };
+    network.segments[0].stroke.as_mut().unwrap().weight = Some(2.0);
+    assert_eq!(outline(&doc, b).winding(Point::new(50.0, 15.0)), 0, "an edge edit invalidates the result");
+}
+
+#[test]
 fn stroke_only_boolean_operands_keep_their_holes() {
     use figcraft_doc::StrokeAlign;
     use figcraft_geom::Point;
