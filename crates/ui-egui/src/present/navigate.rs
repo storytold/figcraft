@@ -45,6 +45,10 @@ impl Presenter {
             return;
         }
         let first = self.source.is_none();
+        // Use the starting page until it's deleted, then keep the surviving screen's page.
+        if self.settings_page.is_none_or(|page| !doc.pages.contains(&page)) {
+            self.settings_page = doc.page_of(self.current).or_else(|| doc.page_of(self.start));
+        }
         self.source = Some(doc.clone());
         let copy = Document::clone(doc);
         self.original = Some(copy.clone());
@@ -264,6 +268,9 @@ impl Presenter {
 
     /// Start over at `start` with the document as the editor has it.
     pub fn restart(&mut self, start: NodeId, now: f64) {
+        if start != self.start {
+            self.settings_page = self.original.as_ref().and_then(|doc| doc.page_of(start));
+        }
         self.start = start;
         self.current = start;
         self.sections.clear();

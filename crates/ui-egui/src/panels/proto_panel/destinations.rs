@@ -26,7 +26,12 @@ fn reveal(app: &mut FigApp, ctx: &egui::Context, dest: NodeId) {
     let Ok(ds) = app.session.ds() else { return };
     let Some(page) = ds.doc.page_of(dest).filter(|p| ds.doc.pages.contains(p)) else { return };
     let name = destination_name(&ds.doc, dest);
-    if page != ds.page && app.run("page.select", json!({"id": page})).is_none() {
+    let hidden = page == ds.page && ds.focused().is_some_and(|f| !ds.doc.is_ancestor(f, dest));
+    if hidden && app.run("dev.unfocus", json!({})).is_none() {
+        return;
+    }
+    // Leaving Focus view can restore the page on which it started.
+    if app.session.page().ok() != Some(page) && app.run("page.select", json!({"id": page})).is_none() {
         return;
     }
     if app.run("select.set", json!({"ids": [dest]})).is_some() {
@@ -307,6 +312,24 @@ mod tests {
                 .find(|n| n.role() == role && (n.label() == Some(name) || n.value() == Some(name)))
                 .unwrap_or_else(|| panic!("missing {role:?} {name}: {:?}", nodes.iter().filter_map(|n| n.label().or(n.value())).collect::<Vec<_>>())),
         )
+    }
+
+    #[test]
+    fn reveal_shows_a_same_page_destination_outside_the_focus_view() {
+        let mut s = Session::new();
+        let source = id(&s.execute("frame.create", &json!({"name":"Source"})).unwrap());
+        let dest = id(&s.execute("frame.create", &json!({"name":"Target","x":800})).unwrap());
+        s.execute("proto.interaction.add", &json!({"id":source,"dest":dest})).unwrap();
+        s.execute("dev.focus", &json!({"id":source})).unwrap();
+        let mut u = Ui::new(s);
+        u.ctx.enable_accesskit();
+        u.app.ui.right_tab = RightTab::Prototype;
+        crate::proto_panel::open_editor(&u.ctx, Some((source, 0)));
+        let reveal = control(&mut u, Role::Button, "Show destination on canvas");
+        click(&mut u, reveal);
+        let ds = u.app.session.ds().unwrap();
+        assert_eq!(ds.selection, [dest]);
+        assert!(ds.focused().is_none_or(|f| f == dest), "Focus view still hides the destination");
     }
 
     #[test]

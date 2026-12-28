@@ -399,7 +399,7 @@ fn choose_device_in(app: &mut FigApp, owner: Option<u64>, p: &mut Presenter, dev
 /// Whether it was saved; a refusal shows as a toast.
 fn settings_for(app: &mut FigApp, owner: Option<u64>, p: &Presenter, mut params: serde_json::Value) -> bool {
     // Tabs and windows both edit the page that owns the flow, independently of the editor.
-    let Some(page) = p.doc.as_ref().and_then(|d| p.settings_page(d)) else { return false };
+    let Some(page) = p.settings_page else { return false };
     params["page"] = json!(page);
     let Some(uid) = owner else { return app.run("proto.settings", params).is_some() };
     let Ok(forward) = app.session.bring_forward(&json!(uid)) else { return false };

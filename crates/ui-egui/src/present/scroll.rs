@@ -73,14 +73,8 @@ impl Presenter {
         true
     }
 
-    /// One device and background throughout a flow, including screens on other pages.
-    /// If an edit deleted the start, the surviving screen supplies the settings.
-    pub(super) fn settings_page(&self, doc: &Document) -> Option<NodeId> {
-        doc.page_of(self.start).or_else(|| doc.page_of(self.current))
-    }
-
     pub(super) fn settings(&self, doc: &Document) -> PrototypeSettings {
-        self.settings_page(doc).map(|page| page_settings(doc, page)).unwrap_or_default()
+        self.settings_page.map(|page| page_settings(doc, page)).unwrap_or_default()
     }
 
     pub(super) fn device_viewport(&self, doc: &Document) -> Option<(f64, f64)> {
