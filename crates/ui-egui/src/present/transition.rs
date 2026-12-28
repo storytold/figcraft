@@ -81,6 +81,9 @@ pub fn smart_interpolate(from: &Document, from_root: NodeId, to: &Document, to_r
     let mut interp: HashMap<NodeId, Affine> = HashMap::new();
     interp.insert(to_root, Affine::IDENTITY);
     let mut faded: HashSet<NodeId> = HashSet::new();
+    // Layers that stay where they are keep their node as it is in `to` (tweened, their transform
+    // would come back off by a rounding error): what didn't change can be told from what moves.
+    let mut still: HashSet<NodeId> = HashSet::from([to_root]);
     for id in to.subtree(to_root).into_iter().skip(1) {
         let Some(n) = to.node(id) else { continue };
         let parent = n.parent.unwrap_or(to_root);
@@ -89,6 +92,13 @@ pub fn smart_interpolate(from: &Document, from_root: NodeId, to: &Document, to_r
             Some((s, sn)) => {
                 let rel_s = fw_inv * from.world_transform(s);
                 let rel_d = tw_inv * to.world_transform(id);
+                if still.contains(&parent) && rel_s == rel_d && (sn.width, sn.height) == (n.width, n.height) {
+                    still.insert(id);
+                    if sn.opacity == n.opacity && sn.corners.radii == n.corners.radii && sn.fills == n.fills && sn.strokes == n.strokes {
+                        interp.insert(id, rel_d);
+                        continue;
+                    }
+                }
                 let (w, h) = (lerp(sn.width, n.width, t).max(0.0), lerp(sn.height, n.height, t).max(0.0));
                 let xf = lerp_transform(rel_s, (sn.width, sn.height), rel_d, (n.width, n.height), (w, h), t);
                 interp.insert(id, xf);

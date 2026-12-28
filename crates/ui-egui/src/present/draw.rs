@@ -1,7 +1,10 @@
 use super::actions::texture_scale;
 use super::layout::{Layout, Place, hotspots};
 use super::transition::{smart_interpolate, transition_frames};
-use super::{Color32, CornerRadius, FLASH_SECS, NodeId, OverlayState, Pos2, Presenter, Rect, Stroke, StrokeKind, Transition, Vec2, pos2, vec2};
+use super::{
+    Affine, Color32, CornerRadius, Document, FLASH_SECS, NodeId, OverlayState, Pos2, Presenter, Rect, Stroke, StrokeKind, Transition, Vec2, pos2,
+    vec2,
+};
 
 pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, l: &Layout, now: f64) {
     let ppp = f64::from(ctx.pixels_per_point());
@@ -171,9 +174,29 @@ fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, 
     // that renders in time; the screen it lands on is drawn sharp.
     let detail = p.anim_detail;
     // Its code shaders play on through the transition, as on the screen it lands on.
-    let (live, _) = p.frame_clock(ctx, &tmp, p.current, now);
+    let (live, clock) = p.frame_clock(ctx, &tmp, p.current, now);
+    // Inside one screen (a component changing to another variant, say) most of it stands still.
+    let patched = (a.from_frame == p.current && !a.whole && clock.is_none()).then_some(bounds).flatten().and_then(|b| {
+        let first = !a.shown;
+        patched_frame(&mut p.anim_patch, ctx, &tmp, p.current, b, texture_scale(ctx, b, px), first)
+    });
     let mut drawn = false;
-    if let Some(b) = bounds
+    if let Some((tex, area)) = &patched {
+        #[cfg(test)]
+        if let Some(pix) = p.anim_patch.as_ref().and_then(|k| k.kept.image()) {
+            p.uploaded.push((None, crate::render_worker::screen_image(pix, tmp.color_profile)));
+        }
+        // Placed as the screen it lands on is, so nothing shifts when it does.
+        let ppp = f64::from(ctx.pixels_per_point());
+        let r = l.place.rect(*area);
+        let r = sized(r.translate(to_pixel(r.min, ppp)), tex, ppp);
+        let clip = painter.with_clip_rect(l.clip);
+        clip.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        if e > 0.0 && clip.clip_rect().intersect(r).is_positive() {
+            p.visible_frame = Some(p.current);
+        }
+        drawn = true;
+    } else if let Some(b) = bounds
         && let Some(pix) = figcraft_render::render_node_at(&tmp, p.current, texture_scale(ctx, b, px) * detail, live)
     {
         let img = crate::render_worker::screen_image(&pix, tmp.color_profile);
@@ -207,7 +230,14 @@ fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, 
     let ms = p.anim_cost.map(|cost| cost(detail)).or(ms);
     if let Some(ms) = ms {
         p.render_ms = ms;
-        p.anim_detail = next_anim_detail(detail, ms);
+        if patched.is_none() {
+            p.anim_detail = next_anim_detail(detail, ms);
+        }
+    }
+    // Too much of the screen changes, or drawing it holds the motion up: the rest of the
+    // transition is rendered whole. Its first frame may be a whole render, whose time says nothing.
+    if let Some(a) = p.anim.as_mut() {
+        a.whole = patched.is_none() || (a.shown && ms.is_some_and(|ms| ms > patched_frame_ms(a.dur)));
     }
     // The transition starts once its first frame is ready: the time that frame took (with the work
     // of the click that started it) would otherwise be cut from the start of the motion, where a
@@ -223,6 +253,77 @@ fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, 
         }
     }
     drawn
+}
+
+/// What [`patched_frame`] keeps from one frame to the next.
+pub(super) struct Patched {
+    pub(super) kept: figcraft_render::Retained,
+    tex: egui::TextureHandle,
+}
+
+/// One frame of a Smart Animate inside the screen `id` at the full pixel scale: the last one with
+/// only the layers that moved drawn again, so the rest of the screen stays as sharp as it was.
+/// Returns its texture and the page area that covers. `None` when most of the screen changed,
+/// unless it is the transition's `first` frame, which the next ones start from.
+fn patched_frame(
+    last: &mut Option<Patched>,
+    ctx: &egui::Context,
+    doc: &Document,
+    id: NodeId,
+    bounds: figcraft_geom::Rect,
+    scale: f64,
+    first: bool,
+) -> Option<(egui::TextureHandle, figcraft_geom::Rect)> {
+    let page = doc.page_of(id)?;
+    // The kept image starts on a whole device pixel of the page, the screen's own texture at the
+    // screen's corner: moved onto one, the screen is drawn with the same pixels in both.
+    let onto = |v: f64| ((v * scale).ceil() + 1e-4) / scale - v;
+    let (dx, dy) = (onto(bounds.x0), onto(bounds.y0));
+    let mut doc = doc.clone();
+    let above = doc.node(id)?.parent.map_or(Affine::IDENTITY, |up| doc.world_transform(up));
+    let n = doc.node_mut(id)?;
+    n.transform = above.inverse() * Affine::translate((dx, dy)) * above * n.transform;
+    let (w, h) = figcraft_render::area_pixels(bounds, scale);
+    let view = figcraft_render::View { origin: (bounds.x0 + dx, bounds.y0 + dy), scale, width: w as u32, height: h as u32 };
+    let opts = figcraft_render::Options { solo: Some(id), ..Default::default() };
+    let profile = doc.color_profile;
+    let doc = std::sync::Arc::new(doc);
+    let (mut kept, tex) = last.take().map_or_else(Default::default, |k| (k.kept, Some(k.tex)));
+    let view = if first {
+        kept.render(&doc, page, &view, &opts)?.0
+    } else {
+        match kept.begin(&doc, page, &view, &opts, view.height)? {
+            figcraft_render::Begun::Done(view, ..) => view,
+            figcraft_render::Begun::Steps(_) => return None,
+        }
+    };
+    let pix = kept.image()?;
+    let parts = kept.patched().and_then(|areas| crate::render_worker::screen_patches(pix, areas, profile));
+    let tex = match (tex, parts) {
+        (Some(mut t), Some(parts)) => {
+            for (at, part) in parts {
+                t.set_partial(at, part, egui::TextureOptions::LINEAR);
+            }
+            t
+        }
+        (Some(mut t), None) => {
+            t.set(crate::render_worker::screen_image(pix, profile), egui::TextureOptions::LINEAR);
+            t
+        }
+        (None, _) => ctx.load_texture("present-anim-patched", crate::render_worker::screen_image(pix, profile), egui::TextureOptions::LINEAR),
+    };
+    let area = view.page_rect();
+    let area = figcraft_geom::Rect::new(area.x0 - dx, area.y0 - dy, area.x1 - dx, area.y1 - dy);
+    *last = Some(Patched { kept, tex: tex.clone() });
+    Some((tex, area))
+}
+
+/// The most milliseconds a [`patched_frame`] of a transition of `dur` seconds may take: a twelfth
+/// of it, so a quick motion keeps its in-between frames (longer, and it plays smoother rendered
+/// whole at a lower resolution) while a slow one, whose steps are small, stays sharp. Never more
+/// than a tenth of a second, as input waits for the frame.
+pub(super) fn patched_frame_ms(dur: f64) -> f64 {
+    (dur * 1000.0 / 12.0).clamp(30.0, 100.0)
 }
 
 /// Milliseconds a smart-animate frame may take to build and render, so the transition plays at

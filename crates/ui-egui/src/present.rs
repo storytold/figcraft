@@ -177,6 +177,9 @@ struct Anim {
     follow: Option<(Pos2, Vec2, f32)>,
     /// A frame of it has been drawn (a Smart Animate's clock starts once its first frame is ready).
     shown: bool,
+    /// A Smart Animate whose frames are rendered whole: too much of the screen changes to redraw
+    /// only that (see [`draw::patched_frame`]).
+    whole: bool,
 }
 
 /// What a wheel or drag scrolls: a frame with overflow (offsets in page units), or the whole view
@@ -346,6 +349,8 @@ pub struct Presenter {
     scroll_anim: Option<ScrollAnim>,
     anim: Option<Anim>,
     anim_tex: Option<egui::TextureHandle>,
+    /// The last frame of a Smart Animate inside one screen (see [`draw::patched_frame`]).
+    anim_patch: Option<draw::Patched>,
     /// The fraction of the device resolution smart-animate frames are rendered at, so a heavy
     /// frame still renders within [`draw::ANIM_FRAME_MS`] and the motion keeps its in-between
     /// frames (see [`draw::next_anim_detail`]). Kept from one transition to the next.
@@ -544,6 +549,7 @@ impl Presenter {
             scroll_anim: None,
             anim: None,
             anim_tex: None,
+            anim_patch: None,
             anim_detail: 1.0,
             #[cfg(test)]
             anim_cost: None,

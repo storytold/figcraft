@@ -208,7 +208,7 @@ impl Presenter {
         self.anim = if matches!(transition, Transition::Instant) || dur <= 0.0 {
             None
         } else {
-            Some(Anim { from_doc, from_frame: self.current, from_tex, transition, start: now, dur, easing, follow: None, shown: false })
+            Some(Anim { from_doc, from_frame: self.current, from_tex, transition, start: now, dur, easing, follow: None, shown: false, whole: false })
         };
     }
 
@@ -224,6 +224,7 @@ impl Presenter {
         self.swapped.clear();
         self.waiting.clear();
         self.hovered.clear();
+        self.anim_patch = None;
         self.rev += 1;
     }
 

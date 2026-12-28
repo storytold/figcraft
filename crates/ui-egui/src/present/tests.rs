@@ -339,6 +339,100 @@ fn a_bouncy_smart_animate_with_fixed_overhead_bottoms_out_and_still_shows_its_tr
     assert!((played.landed.0 - 1.0).abs() < 0.03, "it lands where the box ends: {:?}", played.landed);
 }
 
+/// The images of a Smart Animate of `ms` milliseconds between two variants of a component, one per frame, and of
+/// the screen it lands on: the variants are `w` × `h` boxes of two colours with a red knob at the
+/// left and at the right end, at the top of a 400 × 300 screen of small ellipses. A frame takes
+/// `cost` at a resolution (a fraction of the device's).
+fn play_change_to(w: f64, h: f64, ms: u32, cost: fn(f64) -> f64) -> (Vec<egui::ColorImage>, egui::ColorImage) {
+    let mut s = figcraft_engine::Session::new();
+    let mut ex = |cmd: &str, p: serde_json::Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
+    let fill = |c: &str| json!([{"type": "solid", "color": c}]);
+    let variants: Vec<NodeId> = [("Left", 0.0, "#DDDDDD"), ("Right", w - 20.0, "#BBBBFF")]
+        .into_iter()
+        .map(|(state, x, c)| {
+            let f = id(&ex("frame.create", json!({"x": 500.0 + x, "y": 600, "width": w, "height": h, "name": format!("State={state}")})));
+            ex("node.set", json!({"ids": [f], "props": {"fills": fill(c)}}));
+            let knob = json!({"name": "Knob", "fills": fill("#FF0000")});
+            ex("shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20, "parent": f, "props": knob}));
+            id(&ex("component.create", json!({"ids": [f]})))
+        })
+        .collect();
+    ex("component.combineVariants", json!({"ids": variants.clone()}));
+    ex(
+        "proto.interaction.add",
+        json!({"id": variants[0], "trigger": {"type": "onClick"}, "action": {"type": "changeTo", "dest": variants[1]}, "transition": {"type": "smartAnimate"}, "easing": "linear", "durationMs": ms}),
+    );
+    // Off the pixel grid, as a screen anywhere on a page can be.
+    let screen = id(&ex("frame.create", json!({"x": 0.3, "y": 0.7, "width": 400, "height": 300, "name": "Screen"})));
+    for k in 0..40 {
+        let dot = json!({"name": format!("Dot {k}"), "fills": fill("#112233")});
+        ex(
+            "shape.ellipse",
+            json!({"x": 10.4 + f64::from(k % 10) * 38.0, "y": 60.6 + f64::from(k / 10) * 50.0, "width": 7, "height": 5, "parent": screen, "props": dot}),
+        );
+    }
+    let inst = id(&ex("instance.create", json!({"component": variants[0], "x": 0, "y": 0, "parent": screen})));
+    let mut ui = Ui::new(s);
+    ui.run("proto.present", json!({"start": screen}));
+    ui.frames(2, Vec::new);
+    let now = ui.time + 1.0 / 60.0;
+    let p = ui.app.ui.present.as_mut().unwrap();
+    p.anim_cost = Some(cost);
+    p.uploaded.clear();
+    assert!(p.fire(inst, 0, None, now), "the click changes the variant");
+    for _ in 0..200 {
+        ui.frame(vec![]);
+        if ui.app.ui.present.as_ref().unwrap().anim.is_none() {
+            break;
+        }
+    }
+    let p = ui.app.ui.present.as_mut().unwrap();
+    assert!(p.anim.is_none(), "it lands");
+    let landed = p.uploaded.iter().find(|(id, _)| *id == Some(screen)).expect("the screen it lands on is drawn").1.clone();
+    (p.uploaded.drain(..).filter(|(id, _)| id.is_none()).map(|(_, img)| img).collect(), landed)
+}
+
+/// A component that changes in place moves its own layers only: the rest of the screen keeps the
+/// pixels it has once the motion is over, though rendering all of it takes too long for a frame.
+#[test]
+fn a_smart_animate_inside_a_screen_keeps_the_rest_of_it_sharp() {
+    let (frames, landed) = play_change_to(200.0, 20.0, 300, |detail| 2.0 * draw::ANIM_FRAME_MS * detail * detail);
+    let [w, h] = landed.size;
+    let from = h / 6;
+    for (k, f) in frames.iter().enumerate() {
+        assert!(f.size[0] >= w && f.size[1] >= h, "frame {k} is at the full resolution: {:?} for {:?}", f.size, landed.size);
+        for y in from..h {
+            let (a, b) = (&f.pixels[y * f.size[0]..][..w], &landed.pixels[y * w..][..w]);
+            let off = a.iter().zip(b).map(|(a, b)| a.r().abs_diff(b.r())).max().unwrap();
+            assert!(off <= 2, "frame {k}, row {y}: {off} off");
+        }
+    }
+    let knobs: Vec<usize> =
+        frames.iter().filter_map(|f| f.pixels[..f.size[0]].iter().position(|p| p.r() > 200 && p.g() < 60 && p.b() < 60)).collect();
+    assert_eq!(knobs.len(), frames.len(), "the knob shows in each frame");
+    assert!(knobs.windows(2).all(|k| k[1] >= k[0]) && knobs.last() > knobs.first(), "and moves: {knobs:?}");
+}
+
+/// A frame that takes too long for a quick motion is short in a slow one: that one stays sharp,
+/// and the quick one gives up resolution to keep its in-between frames.
+#[test]
+fn a_slow_smart_animate_inside_a_screen_is_sharp_where_a_quick_one_keeps_up() {
+    let smallest = |ms| {
+        let (frames, landed) = play_change_to(200.0, 20.0, ms, |detail| 5.0 * draw::ANIM_FRAME_MS * detail * detail);
+        frames.iter().map(|f| f.size[0]).min().unwrap() as f64 / landed.size[0] as f64
+    };
+    assert!(smallest(2000) >= 1.0, "the slow one is never drawn smaller");
+    assert!(smallest(300) < 1.0, "the quick one is");
+}
+
+/// A change that fills the screen can't be redrawn in part: a heavy one still plays at a lower
+/// resolution.
+#[test]
+fn a_smart_animate_of_a_whole_screen_in_place_still_keeps_up() {
+    let (frames, landed) = play_change_to(400.0, 300.0, 300, |detail| 8.0 * draw::ANIM_FRAME_MS * detail * detail);
+    assert!((frames.last().unwrap().size[0] as f64) < landed.size[0] as f64 * 0.75, "{:?} for {:?}", frames.last().unwrap().size, landed.size);
+}
+
 #[test]
 fn scroll_offsets_fixed_and_sticky() {
     let (mut d, a, _) = doc_with_two_frames();

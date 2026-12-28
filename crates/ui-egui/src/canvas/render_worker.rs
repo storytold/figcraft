@@ -150,7 +150,7 @@ fn screen_pixels(size: [usize; 2], rgba: &[u8], profile: ColorProfile) -> egui::
 
 /// The areas `[x, y, width, height]` of `pix` as texture images at their positions; `None` when
 /// one doesn't lie in it.
-fn screen_patches(pix: &Pixmap, areas: &[[u32; 4]], profile: ColorProfile) -> Option<Vec<([usize; 2], egui::ColorImage)>> {
+pub(crate) fn screen_patches(pix: &Pixmap, areas: &[[u32; 4]], profile: ColorProfile) -> Option<Vec<([usize; 2], egui::ColorImage)>> {
     let row = pix.width() as usize * 4;
     areas
         .iter()
