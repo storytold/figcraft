@@ -25,9 +25,10 @@ pub trait Backend {
     /// access: true when it runs in this process (the roots confine the calling thread), false
     /// when another process does the work under its own policy (an attached app). A server given
     /// roots over a backend that can't apply them refuses every request instead of promising a
-    /// confinement it doesn't have.
+    /// confinement it doesn't have. A backend must opt in after establishing that
+    /// the calling thread's roots actually govern its file operations.
     fn applies_roots(&self) -> bool {
-        true
+        false
     }
 
     /// PNG bytes of the document: `ids` (in page coordinates, their union) or, when empty, the
