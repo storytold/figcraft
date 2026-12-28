@@ -3,7 +3,7 @@
 //! page's Export button, and the export actions and print options the Export dialog shares. Every
 //! change runs an `export.*` or `file.export*` command.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -147,7 +147,7 @@ pub struct ExportReplace {
     /// The `file.exportLayers` params, `dir` included.
     pub(crate) params: Value,
     /// The files it would remove, relative to `dir`.
-    pub(crate) files: Vec<String>,
+    pub(crate) files: BTreeMap<String, String>,
     /// The uid of the file it exports from: answered while another file is open, it is cancelled.
     pub(crate) doc: u64,
     /// The files it writes, relative to `dir`, as they were when it was asked: when a layer was
@@ -171,11 +171,17 @@ fn moved_on(app: &mut FigApp, doc: u64) -> bool {
 }
 
 /// The files `params` (an Android layout export into `dir`) would replace: none for other exports.
-fn replaced_files(app: &FigApp, params: &Value) -> Vec<String> {
-    let (Some("android"), Some(dir)) = (params["layout"].as_str(), params["dir"].as_str()) else { return Vec::new() };
+fn replaced_files(app: &mut FigApp, params: &Value) -> Option<BTreeMap<String, String>> {
+    let (Some("android"), Some(dir)) = (params["layout"].as_str(), params["dir"].as_str()) else { return Some(BTreeMap::new()) };
     let ids: Vec<NodeId> = serde_json::from_value(params["ids"].clone()).unwrap_or_default();
     let drawables = params["vectorDrawables"].as_bool().unwrap_or(true);
-    app.session.doc().map(|doc| figcraft_engine::cmd::file::android_conflicts(doc, &ids, drawables, dir)).unwrap_or_default()
+    match app.session.doc().and_then(|doc| figcraft_engine::cmd::file::android_conflicts(doc, &ids, drawables, dir)) {
+        Ok(files) => Some(files),
+        Err(e) => {
+            app.toast(e.to_string());
+            None
+        }
+    }
 }
 
 /// The files an Android layout export with `params` writes, relative to its folder.
@@ -199,7 +205,7 @@ pub(crate) fn answer_replace(app: &mut FigApp, replace: bool) {
         app.toast(tr("Export cancelled: the layers changed while it was asked"));
         return;
     }
-    let now = replaced_files(app, &params);
+    let Some(now) = replaced_files(app, &params) else { return };
     if now != files {
         if now.is_empty() {
             // Nothing to replace any more: the export needs no answer.
@@ -211,7 +217,8 @@ pub(crate) fn answer_replace(app: &mut FigApp, replace: bool) {
         }
         return;
     }
-    params["replace"] = json!(files);
+    params["replace"] = json!(files.keys().collect::<Vec<_>>());
+    params["replaceStamps"] = json!(files);
     if let Some(r) = app.run("file.exportLayers", params) {
         exported_toast(app, &r, true);
     }
@@ -239,7 +246,7 @@ pub(crate) fn replace_dialog(app: &mut FigApp, ctx: &egui::Context) {
         widgets::label(ui, &text, t.text);
         ui.add_space(8.0);
         egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-            for f in &files {
+            for f in files.keys() {
                 widgets::label(ui, f, t.text_secondary);
             }
         });
@@ -252,9 +259,6 @@ pub(crate) fn replace_dialog(app: &mut FigApp, ctx: &egui::Context) {
                 answer = Some(true);
             }
         });
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            answer = Some(false);
-        }
     });
     if !open {
         answer = Some(false);
@@ -782,7 +786,7 @@ pub(crate) fn export_files_if(app: &mut FigApp, mut params: Value, still: impl F
         }
         params["dir"] = json!(dir.to_string_lossy());
         // Files of the same resources in their other form are only removed once the person agrees.
-        let files = replaced_files(app, &params);
+        let Some(files) = replaced_files(app, &params) else { return };
         if !files.is_empty() {
             let plan = planned_files(app, &params);
             app.ui.export_replace = Some(ExportReplace { params, files, doc, plan });

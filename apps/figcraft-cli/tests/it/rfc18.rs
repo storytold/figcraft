@@ -345,7 +345,7 @@ fn an_android_layout_reports_its_drawables_and_takes_strict() {
     std::fs::write(
         &script,
         r##"[{"command": "frame.create", "params": {"x": 0, "y": 0, "width": 24, "height": 24, "name": "Icon"}},
-            {"command": "shape.star", "params": {"x": 2, "y": 2, "width": 20, "height": 20, "parent": 2, "props": {"effects": [{"type": "dropShadow"}]}}}]"##,
+            {"command": "shape.star", "params": {"x": 2, "y": 2, "width": 20, "height": 20, "name": "Star\n\u001b[2J", "parent": 2, "props": {"effects": [{"type": "dropShadow"}]}}}]"##,
     )
     .unwrap();
     let doc = path("icon.figcraft");
@@ -356,6 +356,7 @@ fn an_android_layout_reports_its_drawables_and_takes_strict() {
     let got = invoke(["export", doc.as_str(), "-o", res.as_str(), "--layout", "android"]);
     assert_eq!(got.code, 0, "{}", got.err);
     assert!(got.err.contains("note: drop shadows were left out"), "{}", got.err);
+    assert!(got.err.contains(r"Star\n\u{1b}[2J") && !got.err.contains('\x1b'), "{}", got.err);
     assert!(dir.join("res/drawable/icon.xml").is_file() && got.out.lines().count() == 1, "{}", got.out);
     // --vd-compat reaches the drawable: ignore drops without notes.
     let got = invoke(["export", doc.as_str(), "-o", res.as_str(), "--layout", "android", "--vd-compat", "ignore"]);

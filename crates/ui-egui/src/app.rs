@@ -318,6 +318,7 @@ impl FigApp {
         // Before anything reads the keys: the window's Escape, which the runtime routes to no
         // component while nothing has the keyboard, reaches FigCraft's handlers through egui.
         crate::framework::return_window_escape(&ctx);
+        let replacing = dialogs::replace_keys(self, &ctx);
         // Bind this input batch before controls or pointer input can replace its composing
         // target/caret. Outgoing IME receipts run after mutation and cannot authorize it.
         let ime_input = shortcuts::ImeInputBaseline::capture(self);
@@ -609,7 +610,7 @@ impl FigApp {
         // Before the shortcuts: keys the hovered pane's prototype uses don't reach the editor, and
         // the arrows step through comment threads with the Comment tool.
         // An embed's canvas has no shortcuts, menus or editing windows: it is only looked at.
-        if embed_canvas {
+        if embed_canvas || replacing || self.ui.export_replace.is_some() {
             shortcuts::clear_field_save_marker(&ctx);
         } else {
             present::show_pane(self, &ctx);

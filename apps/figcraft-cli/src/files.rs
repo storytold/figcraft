@@ -138,7 +138,7 @@ fn notes(out: &str, warnings: Vec<String>, strict: bool, io: &mut Io) -> CliResu
         return Err(CliError::Failed(format!("{out} wasn't written (--strict): the export would leave out or change: {}", warnings.join("; "))));
     }
     for w in warnings {
-        errln!(io, "note: {w}");
+        errln!(io, "note: {}", plain(&w));
     }
     Ok(())
 }

@@ -202,7 +202,7 @@ fn strict_writes_nothing_when_a_drawable_would_change_something() {
     assert!(err.contains("drawable/faded.xml"), "names the file: {err}");
     assert!(!dir.exists(), "not even the PNGs before it are written");
     // A malformed `strict` is refused, not read as false (which would write the lossy drawable).
-    for junk in [json!("treu"), json!("maybe"), json!([]), json!({})] {
+    for junk in [json!(0), json!(1), json!("false"), json!("true"), json!("treu"), json!("maybe"), json!([]), json!({})] {
         let p = json!({"ids": [photo, icon], "layout": "android", "dir": dir.to_string_lossy(), "strict": junk});
         assert!(s.execute("file.exportLayers", &p).is_err(), "{junk}");
         assert!(!dir.exists(), "{junk}: nothing written");
@@ -220,6 +220,29 @@ fn strict_writes_nothing_when_a_drawable_would_change_something() {
     assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "strict": true, "dir": dir.to_string_lossy()})).is_err());
     assert!(!dir.exists(), "nothing written");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_strict_android_export_refuses_the_whole_batch_past_the_limit() {
+    let mut s = Session::new();
+    let last = vector_icon(&mut s, "Lossy");
+    let child = s.doc().unwrap().get(last).unwrap().children[0];
+    ex(&mut s, "node.set", json!({"id": child, "props": {"effects": [{"type": "dropShadow"}]}}));
+    let page = s.page().unwrap();
+    let doc = s.doc_mut().unwrap();
+    let kind = doc.get(child).unwrap().kind.clone();
+    let mut ids: Vec<_> = (0..1000).map(|i| doc.create(page, kind.clone(), &format!("Icon{i}"), 0., 0., 16., 16.).unwrap()).collect();
+    ids.push(last);
+    let dir = std::env::temp_dir().join(format!("figcraft-strict-limit-{}", std::process::id()));
+    let png = dir.join("drawable-mdpi/icon0.png");
+    std::fs::create_dir_all(png.parent().unwrap()).unwrap();
+    std::fs::write(&png, b"keep").unwrap();
+    let p = json!({"ids": ids, "layout": "android", "dir": dir, "replace": true, "strict": true});
+    let err = s.execute("file.exportLayers", &p).unwrap_err().to_string();
+    assert!(err.contains("file limit"), "{err}");
+    assert_eq!(std::fs::read(&png).unwrap(), b"keep");
+    assert!(!dir.join("drawable").exists());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -253,6 +276,15 @@ fn switching_an_android_resource_between_drawable_and_pngs_leaves_no_stale_form_
     assert!(err.contains("drawable-xxxhdpi/star.png") && !err.contains("drawable-mdpi/star.png"), "{err}");
     assert!(!xml.exists() && pngs_exist(), "nothing written or removed");
     assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "layout": "android", "dir": d, "replace": [1]})).is_err());
+    for value in [json!(2), json!(0), json!("true"), json!("1"), json!("false")] {
+        p["replace"] = value;
+        assert!(s.execute("file.exportLayers", &p).is_err());
+        assert!(pngs_exist() && !xml.exists());
+    }
+    p["replace"] = json!(true);
+    p["replaceStamps"] = json!({});
+    let err = s.execute("file.exportLayers", &p).unwrap_err().to_string();
+    assert!(err.contains("changed since replacement was approved") && pngs_exist() && !xml.exists(), "{err}");
     // With `replace`, the drawable is written and the PNGs it supersedes are removed.
     let mut p = to_xml.clone();
     p["replace"] = json!(true);
@@ -318,6 +350,61 @@ fn replacing_never_removes_a_link_or_the_file_it_leads_to() {
         assert!(dir.join("drawable-hdpi/star.png").is_file() && !dir.join("drawable/star.xml").exists(), "confined {confined}: nothing written");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_resource_folder_that_cannot_be_inspected_stops_export_before_writing() {
+    let mut s = Session::new();
+    let icon = vector_icon(&mut s, "Star");
+    let dir = std::env::temp_dir().join(format!("figcraft-resource-folder-{}", std::process::id()));
+    let folder = dir.join("drawable-mdpi");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&folder, b"keep").unwrap();
+    let p = json!({"ids": [icon], "layout": "android", "dir": dir, "replace": true});
+    let err = s.execute("file.exportLayers", &p).unwrap_err().to_string();
+    assert!(err.contains("drawable-mdpi") && !dir.join("drawable").exists(), "{err}");
+    assert_eq!(std::fs::read(&folder).unwrap(), b"keep");
+
+    // Only the XML destination is accessible. A refusal to inspect its counterpart must
+    // not be mistaken for a missing PNG even though the XML itself could be written.
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    let png = folder.join("star.png");
+    std::fs::write(&png, b"keep").unwrap();
+    let output = dir.join("drawable");
+    std::fs::create_dir(&output).unwrap();
+    let roots = std::sync::Arc::new(crate::file_access::Roots::new(&[], &[output.to_string_lossy().into_owned()]).unwrap());
+    let r = crate::file_access::confined(Some(&roots), || s.execute("file.exportLayers", &p));
+    assert!(r.is_err() && !output.join("star.xml").exists());
+    assert_eq!(std::fs::read(png).unwrap(), b"keep");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_linked_density_directory_keeps_the_target_resource() {
+    let mut s = Session::new();
+    let icon = vector_icon(&mut s, "Star");
+    let dir = std::env::temp_dir().join(format!("figcraft-linked-density-{}", std::process::id()));
+    let other = dir.join("other");
+    let folder = dir.join("drawable-mdpi");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("star.png"), b"keep").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other, &folder).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&folder).arg(&other).output().unwrap();
+        assert!(made.status.success(), "could not create the directory junction");
+    }
+    let p = json!({"ids": [icon], "layout": "android", "dir": dir, "replace": true});
+    let roots = std::sync::Arc::new(crate::file_access::Roots::new(&[], &[dir.to_string_lossy().into_owned()]).unwrap());
+    for confined in [false, true] {
+        let r = crate::file_access::confined(confined.then_some(&roots), || s.execute("file.exportLayers", &p));
+        assert!(r.is_err() && !dir.join("drawable").exists());
+        assert_eq!(std::fs::read(other.join("star.png")).unwrap(), b"keep");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

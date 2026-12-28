@@ -718,6 +718,15 @@ pub fn link_metadata(path: impl AsRef<Path>) -> Result<std::fs::Metadata> {
     std::fs::symlink_metadata(unfollowed(path, Access::Read)?).map_err(io(path))
 }
 
+/// Inspect the entry itself. Only a missing name is treated as absent.
+pub fn optional_link_metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(unfollowed(path, Access::Read)?) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io(path)(e)),
+    }
+}
+
 /// What the file system says about `path` (links followed).
 pub fn metadata(path: impl AsRef<Path>) -> Result<std::fs::Metadata> {
     let path = path.as_ref();

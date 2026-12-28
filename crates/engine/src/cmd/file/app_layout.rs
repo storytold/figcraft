@@ -14,7 +14,8 @@
 //! Names are lower snake case (`Home Icon` → `home_icon`): Android resource names allow only
 //! `a-z`, `0-9` and `_` and start with a letter, and Flutter's style asks for the same.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use figcraft_doc::{Document, ExportFormat, ExportSetting, ExportSize, NodeId};
 use serde_json::{Value, json};
@@ -84,11 +85,9 @@ pub(super) fn replace_param(cmd: &str, p: &Value, layout: Option<AppLayout>) -> 
             .collect::<Option<BTreeSet<String>>>()
             .map(Replace::Only)
             .ok_or_else(|| bad(cmd, "replace: true, false or a list of file paths")),
-        Some(v) => match bool_of(v) {
-            Some(true) => Ok(Replace::All),
-            Some(false) => Ok(Replace::No),
-            None => Err(bad(cmd, "replace: true, false or a list of file paths")),
-        },
+        Some(Value::Bool(true)) => Ok(Replace::All),
+        Some(Value::Bool(false)) => Ok(Replace::No),
+        Some(_) => Err(bad(cmd, "replace: true, false or a list of file paths")),
     }
 }
 
@@ -160,24 +159,39 @@ pub(super) fn android_other_forms(jobs: &[ExportJob]) -> Vec<String> {
     other.into_iter().collect()
 }
 
-/// The files of [`android_other_forms`] that are in folder `dir`, each with whether it is a regular
-/// file: a link there is looked at itself, never where it leads, and isn't one.
-pub(super) fn other_forms_in(jobs: &[ExportJob], dir: &str) -> Vec<(String, bool)> {
-    android_other_forms(jobs)
-        .into_iter()
-        .filter_map(|f| {
-            let meta = crate::file_access::link_metadata(std::path::Path::new(dir).join(&f)).ok()?;
-            Some((f, meta.is_file()))
-        })
-        .collect()
+/// Inspect both the resource directory and its entry without following a redirect.
+pub(super) fn resource_stamp(dir: &str, file: &str) -> Result<Option<String>> {
+    let path = Path::new(dir).join(file);
+    let folder = path.parent().ok_or_else(|| bad("file.exportLayers", "missing resource folder"))?;
+    let Some(meta) = crate::file_access::optional_link_metadata(folder)? else { return Ok(None) };
+    #[cfg(windows)]
+    let redirected = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
+    #[cfg(not(windows))]
+    let redirected = meta.is_symlink();
+    if redirected || !meta.is_dir() {
+        return Err(bad("file.exportLayers", format!("{} is not a regular resource directory", folder.display())));
+    }
+    let Some(meta) = crate::file_access::optional_link_metadata(&path)? else { return Ok(None) };
+    if !meta.is_file() {
+        return Err(bad("file.exportLayers", format!("{file} is not a regular resource file")));
+    }
+    Ok(Some(crate::file_access::stamp(&path)?.to_text()))
 }
 
-/// The files in `dir` that `file.exportLayers {ids, layout: "android", vectorDrawables, dir}`
-/// would refuse to leave behind: the other form of a resource it writes. Empty, it goes ahead
-/// without `replace`; else the app asks before passing it.
-pub fn android_conflicts(doc: &Document, ids: &[NodeId], vector_drawables: bool, dir: &str) -> Vec<String> {
+pub(super) fn other_forms_in(jobs: &[ExportJob], dir: &str) -> Result<BTreeMap<String, String>> {
+    let mut found = BTreeMap::new();
+    for file in android_other_forms(jobs) {
+        if let Some(stamp) = resource_stamp(dir, &file)? {
+            found.insert(file, stamp);
+        }
+    }
+    Ok(found)
+}
+
+/// Current generations of the files the Android export would replace, keyed by relative name.
+pub fn android_conflicts(doc: &Document, ids: &[NodeId], vector_drawables: bool, dir: &str) -> Result<BTreeMap<String, String>> {
     let (jobs, _) = layout_jobs(doc, ids, AppLayout::Android, vector_drawables, super::export::MAX_EXPORT_FILES);
-    other_forms_in(&jobs, dir).into_iter().map(|(f, _)| f).collect()
+    other_forms_in(&jobs, dir)
 }
 
 /// The files `file.exportLayers {ids, layout: "android", vectorDrawables}` writes, relative to its

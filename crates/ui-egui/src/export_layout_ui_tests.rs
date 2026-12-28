@@ -103,7 +103,7 @@ fn replacing_the_other_form_of_a_resource_asks_first() {
     assert!(pngs.iter().all(|p| p.is_file()));
     // The drawable would leave the PNGs behind: the export waits for an answer, writing nothing.
     export_android(&mut app, icon, true);
-    let asked = app.ui.export_replace.as_ref().map(|q| q.files.clone()).unwrap_or_default();
+    let asked = app.ui.export_replace.as_ref().map(|q| q.files.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
     assert_eq!(asked.len(), 5, "{asked:?}");
     assert!(asked.iter().all(|f| f.ends_with("/icon.png") && f.starts_with("drawable-")), "{asked:?}");
     assert!(!xml.exists() && pngs.iter().all(|p| p.is_file()));
@@ -118,7 +118,7 @@ fn replacing_the_other_form_of_a_resource_asks_first() {
     assert_eq!(toast(&app), "Exported 1 file; removed 5 outdated files of the same resources");
     // And back: the drawable is the one asked about.
     export_android(&mut app, icon, false);
-    let asked = app.ui.export_replace.as_ref().map(|q| q.files.clone()).unwrap_or_default();
+    let asked = app.ui.export_replace.as_ref().map(|q| q.files.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
     assert_eq!(asked, ["drawable/icon.xml"]);
     crate::export_panel::answer_replace(&mut app, true);
     assert!(!xml.exists() && pngs.iter().all(|p| p.is_file()) && kept());
@@ -141,8 +141,16 @@ fn a_file_that_appears_while_replace_is_asked_is_asked_about_before_anything_is_
     };
     write(png("mdpi"));
     export_android(&mut app, icon, true);
-    let asked = |app: &FigApp| app.ui.export_replace.as_ref().map(|q| q.files.clone()).unwrap_or_default();
+    let asked = |app: &FigApp| app.ui.export_replace.as_ref().map(|q| q.files.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
     assert_eq!(asked(&app), ["drawable-mdpi/icon.png"]);
+    // An atomic save under the same name also requires a new answer.
+    let saved = dir.join("saved.png");
+    std::fs::write(&saved, b"new generation").unwrap();
+    std::fs::rename(saved, png("mdpi")).unwrap();
+    crate::export_panel::answer_replace(&mut app, true);
+    assert_eq!(asked(&app), ["drawable-mdpi/icon.png"]);
+    assert_eq!(std::fs::read(png("mdpi")).unwrap(), b"new generation");
+    assert!(!xml.exists());
     // While the question is open, another file of the resource lands in the folder.
     write(png("xxhdpi"));
     crate::export_panel::answer_replace(&mut app, true);
@@ -217,17 +225,21 @@ fn the_replace_question_lists_the_files_and_escape_cancels_it() {
     std::fs::write(&png, b"keep").unwrap();
     let mut params = crate::export_panel::layout_params(&u.app, &[icon], "android");
     params["dir"] = json!(dir.to_string_lossy());
+    u.app.run("select.set", json!({"ids": [icon]}));
     u.app.ui.export_replace = Some(crate::export_panel::ExportReplace {
         params,
-        files: vec!["drawable-mdpi/icon.png".into()],
+        files: [("drawable-mdpi/icon.png".into(), figcraft_engine::file_access::stamp(&png).unwrap().to_text())].into(),
         doc: u.app.session.ds().unwrap().uid,
         plan: vec!["drawable/icon.xml".into()],
     });
     let shown = controls(&mut u);
     assert!(shown.iter().any(|(role, name, _)| *role == Role::Button && name == "Replace"), "{shown:?}");
     assert!(shown.iter().any(|(_, name, value)| name == "drawable-mdpi/icon.png" || value == "drawable-mdpi/icon.png"), "{shown:?}");
+    u.frame(vec![egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    assert!(u.app.session.doc().unwrap().node(icon).is_some());
     u.frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
     assert!(u.app.ui.export_replace.is_none(), "Escape answers Cancel");
+    assert_eq!(u.app.session.selection(), [icon]);
     assert!(std::fs::read(&png).is_ok_and(|b| b == b"keep") && !dir.join("drawable/icon.xml").exists());
     let _ = std::fs::remove_dir_all(dir);
 }

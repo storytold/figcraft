@@ -219,7 +219,8 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
         return;
     }
     let u = &mut app.ui;
-    if u.menu_input.take().is_some()
+    if u.export_replace.take().is_some()
+        || u.menu_input.take().is_some()
         || u.color_profile.take().is_some()
         || u.find.take().is_some()
         || u.batch_rename.take().is_some()
@@ -239,9 +240,20 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
     }
 }
 
+/// Give the replacement question first use of Escape. The editor skips shortcuts for this
+/// input batch even if Escape closes the question.
+pub(crate) fn replace_keys(app: &mut FigApp, ctx: &Context) -> bool {
+    let replacing = app.ui.export_replace.is_some();
+    if replacing {
+        keys(app, ctx);
+    }
+    replacing
+}
+
 /// Whether one of the dialogs Escape closes ([`keys`]) is open.
 pub(crate) fn open(u: &crate::UiState) -> bool {
-    u.color_profile.is_some()
+    u.export_replace.is_some()
+        || u.color_profile.is_some()
         || u.menu_input.is_some()
         || u.find.is_some()
         || u.batch_rename.is_some()

@@ -498,9 +498,13 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     // A value that isn't a boolean is refused: read as false, it would turn the check off.
     let strict = match get(p, "strict") {
         None | Some(Value::Null) => false,
-        Some(v) => bool_of(v).ok_or_else(|| bad(cmd, "strict: true or false"))?,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "strict: true or false"))?,
     };
+    let with_settings: std::collections::BTreeSet<NodeId> = jobs.iter().map(|j| j.id).collect();
     if strict {
+        if layout.is_some() && ids.iter().any(|id| !with_settings.contains(id)) {
+            return Err(bad(cmd, format!("nothing was written (strict): the layout exceeds the {MAX_EXPORT_FILES} file limit")));
+        }
         let mut lost = Vec::new();
         for job in jobs.iter().filter(|j| j.setting.format == ExportFormat::VectorDrawable) {
             let setting = setting_of(job);
@@ -519,21 +523,15 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     // in the folder, where Android can keep picking it: refused, or with `replace`, removed after
     // the new files are written. Only those exact files are looked at.
     let found = match (dir.as_deref(), layout) {
-        (Some(d), Some(super::app_layout::AppLayout::Android)) => super::app_layout::other_forms_in(&jobs, d),
-        _ => Vec::new(),
+        (Some(d), Some(super::app_layout::AppLayout::Android)) => super::app_layout::other_forms_in(&jobs, d)?,
+        _ => Default::default(),
     };
-    // A link (or a folder) there is never removed, nor the file a link leads to.
-    let linked: Vec<&str> = found.iter().filter(|(_, file)| !file).map(|(f, _)| f.as_str()).collect();
-    if !linked.is_empty() {
-        return Err(bad(
-            cmd,
-            format!(
-                "nothing was written: {} in the folder hold the other form of a resource this export writes, but aren't regular files (links or folders), which an export doesn't remove; move them away first",
-                linked.join(", ")
-            ),
-        ));
+    if let Some(approved) = get(p, "replaceStamps")
+        && approved != &json!(found)
+    {
+        return Err(bad(cmd, "the resources changed since replacement was approved"));
     }
-    let stale: Vec<String> = found.into_iter().map(|(f, _)| f).collect();
+    let stale: Vec<String> = found.keys().cloned().collect();
     let unapproved: Vec<&str> = stale.iter().map(String::as_str).filter(|f| !replace.allows(f)).collect();
     if !unapproved.is_empty() {
         return Err(bad(
@@ -564,11 +562,13 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Removed only once the new form of every resource is in place.
     if let Some(d) = dir.as_deref() {
-        for f in &stale {
+        for (f, stamp) in &found {
+            if super::app_layout::resource_stamp(d, f)?.as_ref() != Some(stamp) {
+                return Err(bad(cmd, format!("{f} changed during export and was kept")));
+            }
             crate::file_access::remove_file(std::path::Path::new(d).join(f))?;
         }
     }
-    let with_settings: std::collections::BTreeSet<NodeId> = jobs.iter().map(|j| j.id).collect();
     let mut r = json!({"files": files, "skipped": ids.len().saturating_sub(with_settings.len())});
     if !stale.is_empty() {
         r["removed"] = json!(stale);
