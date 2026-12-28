@@ -491,6 +491,41 @@ fn a_narrow_window_keeps_its_panel_buttons_while_minimized() {
     assert!(wide > 600.0 && wide < 1100.0, "expanded, both panels are beside the canvas again ({wide})");
 }
 
+#[test]
+fn web_sidebars_leave_room_for_the_design_when_the_pane_resizes() {
+    use egui::accesskit::Role;
+    let mut u = Ui::new(Session::new());
+    u.app.ui.reserve_canvas = true;
+    u.screen = vec2(880.0, 900.0);
+    u.frame(vec![]);
+    assert!(u.app.run("frame.create", json!({"width": 360, "height": 800})).is_some());
+    u.frame(vec![]);
+    assert!(u.app.ui.narrow && u.app.canvas.rect.width() >= 360.0);
+    assert!(control(&mut u, Role::Button, "Layers").is_some());
+    assert!(control(&mut u, Role::Button, "Design").is_some());
+    u.app.run("view.set", json!({"zoom": 1.5}));
+    u.screen.x = 1100.0;
+    u.app.run("view.panelWidths", json!({"left": 410, "right": 430}));
+    u.frame(vec![]);
+    assert!(u.app.canvas.rect.width() >= 360.0);
+    assert_eq!(widths(&u), (410.0, 430.0));
+    assert!(!u.app.ui.narrow && edges(&u).0 > 0.0 && edges(&u).1 < u.screen.x);
+    assert_eq!(u.app.session.ds().unwrap().view.zoom, 1.5);
+
+    // One closed sidebar already leaves enough room. Expanding it should reconsider the layout.
+    u.app.ui.left_collapsed = true;
+    u.screen.x = 880.0;
+    u.frame(vec![]);
+    assert!(!u.app.ui.narrow && u.app.canvas.rect.width() >= 360.0);
+    u.app.ui.left_collapsed = false;
+    u.frame(vec![]);
+    assert!(u.app.ui.narrow);
+    u.app.run("view.minimize", json!({"on": true}));
+    u.frame(vec![]);
+    assert!(control(&mut u, Role::Button, "Expand the interface").is_some());
+    assert_eq!(u.app.session.ds().unwrap().view.zoom, 1.5);
+}
+
 /// A phone-sized window: the canvas has the whole width, and each side panel opens alone over it,
 /// leaving the strip with the panel buttons. A wide window ignores the choice.
 #[test]
@@ -698,4 +733,19 @@ fn a_held_press_keeps_its_page_point_when_the_canvas_moves() {
     assert_eq!(frame_x(&u, ids[4]), 1880.0, "the frame did not move");
     assert_eq!(frame_x(&u, ids[3]), 1410.0);
     assert_eq!(u.app.session.ds().unwrap().history.undo.len(), steps, "no history step");
+}
+
+#[test]
+fn the_web_timeline_uses_window_width_even_when_the_sidebars_share_space() {
+    for (width, visible) in [(740.0, false), (880.0, true)] {
+        let mut u = Ui::new(Session::new());
+        u.app.ui.reserve_canvas = true;
+        u.screen = vec2(width, 900.0);
+        u.frame(vec![]);
+        assert!(u.app.ui.narrow);
+        let full = u.app.canvas.rect.height();
+        u.app.ui.motion_open = true;
+        u.frame(vec![]);
+        assert_eq!(u.app.canvas.rect.height() < full, visible, "timeline at {width} points");
+    }
 }
