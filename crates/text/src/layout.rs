@@ -2271,15 +2271,28 @@ impl TextLayout {
         // Combining marks can all share one large cluster. Visit each position only
         // for the first glyph covering it, including when clusters partially overlap.
         let mut pending: std::collections::BTreeSet<usize> = (from..from + at.len()).collect();
-        for g in gl.iter().filter(|g| g.char_end > g.char_start) {
-            let stop = g.char_end.min(line.char_end);
-            while let Some(i) = pending.range(g.char_start..).next().copied().filter(|i| *i < stop) {
-                pending.remove(&i);
-                if let Some(slot) = at.get_mut(i - from) {
-                    let frac = (i - g.char_start) as f64 / (g.char_end - g.char_start) as f64;
-                    let frac = if g.rtl { 1.0 - frac } else { frac };
-                    *slot = Some(g.x + g.advance * frac);
+        // A break can split a cluster. As in caret(), the earliest line that
+        // contains a character owns it, even if the next line repeats its glyph.
+        for owner in self.lines.iter().take(li + 1) {
+            if owner.char_end <= from || owner.char_start > end {
+                continue;
+            }
+            let glyphs = self.glyphs.get(owner.glyph_start..owner.glyph_end).unwrap_or(&[]);
+            for g in glyphs.iter().filter(|g| g.char_end > g.char_start) {
+                let stop = g.char_end.min(owner.char_end);
+                while let Some(i) = pending.range(g.char_start.max(owner.char_start)..).next().copied().filter(|i| *i < stop) {
+                    pending.remove(&i);
+                    if let Some(slot) = at.get_mut(i - from) {
+                        let frac = (i - g.char_start) as f64 / (g.char_end - g.char_start) as f64;
+                        let frac = if g.rtl { 1.0 - frac } else { frac };
+                        *slot = Some(g.x + g.advance * frac);
+                    }
                 }
+            }
+            // Positions past the last glyph use that same line's trailing edge.
+            while let Some(i) = pending.range(owner.char_start..).next().copied().filter(|i| *i < owner.char_end) {
+                pending.remove(&i);
+                at[i - from] = Some(self.line_end_x(owner));
             }
         }
         let line_end = self.line_end_x(line);
