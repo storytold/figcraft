@@ -1,4 +1,4 @@
-use super::scroll::{apply_scroll, clamp_scroll, fit_viewport, page_settings, raise_fixed, viewport};
+use super::scroll::{apply_scroll, clamp_scroll, fit_viewport, raise_fixed};
 use super::{
     Action, Anim, Arc, Document, Easing, HashMap, HashSet, NodeId, Presenter, Scroller, Snapshot, Transition, Trigger, Value, VecDeque, Visit, json,
 };
@@ -45,6 +45,10 @@ impl Presenter {
             return;
         }
         let first = self.source.is_none();
+        // Use the starting page until it's deleted, then keep the surviving screen's page.
+        if self.settings_page.is_none_or(|page| !doc.pages.contains(&page)) {
+            self.settings_page = doc.page_of(self.current).or_else(|| doc.page_of(self.start));
+        }
         self.source = Some(doc.clone());
         let copy = Document::clone(doc);
         self.original = Some(copy.clone());
@@ -153,6 +157,7 @@ impl Presenter {
     pub fn inspect(&self) -> Value {
         let doc = self.base();
         let pan = self.offset(Scroller::View);
+        let settings = doc.map(|d| self.settings(d)).unwrap_or_default();
         json!({
             "current": self.current,
             "name": doc.and_then(|d| d.node(self.current)).map(|n| n.name.as_str()),
@@ -161,9 +166,9 @@ impl Presenter {
             "overlays": self.overlays.iter().map(|o| o.id).collect::<Vec<_>>(),
             "scroll": self.scroll.get(&self.current).map_or([0.0, 0.0], |s| [s.0, s.1]),
             "scrollRange": doc.map(|d| { let r = self.range(d, self.current); [r.0, r.1] }),
-            "device": doc.and_then(|d| page_settings(d, self.current).device()).map(|d| d.name),
-            "landscape": doc.is_some_and(|d| page_settings(d, self.current).landscape()),
-            "viewport": doc.and_then(|d| viewport(d, self.current)).map(|v| [v.0, v.1]),
+            "device": settings.device().map(|d| d.name),
+            "landscape": settings.landscape(),
+            "viewport": doc.and_then(|d| self.device_viewport(d)).map(|v| [v.0, v.1]),
             "scale": self.view.scale.id(),
             "deviceFrame": self.view.device_frame,
             "comments": self.view.comments,
@@ -177,7 +182,7 @@ impl Presenter {
             "inspect": self.view.inspect,
             "inspected": self.inspected,
             "hideUi": self.view.hide_ui,
-            "deviceColor": doc.and_then(|d| page_settings(d, self.current).device_color()).map(|c| c.name),
+            "deviceColor": settings.device_color().map(|c| c.name),
             "responsive": self.fit.map(|f| [f.0, f.1]),
             "frameSize": doc.and_then(|d| d.node(self.current)).map(|n| [n.width, n.height]),
             "pan": [pan.0, pan.1],
@@ -255,7 +260,7 @@ impl Presenter {
         {
             // Without a device the screen is the window, which the next layout measures for this
             // frame; `display()` clamps the offset then.
-            let to = if viewport(doc, frame).is_some() { clamp_scroll(s, self.range(doc, frame)) } else { s };
+            let to = if self.device_viewport(doc).is_some() { clamp_scroll(s, self.range(doc, frame)) } else { s };
             self.scroll.insert(frame, to);
         }
         self.arrive(now);
@@ -263,6 +268,9 @@ impl Presenter {
 
     /// Start over at `start` with the document as the editor has it.
     pub fn restart(&mut self, start: NodeId, now: f64) {
+        if start != self.start {
+            self.settings_page = self.original.as_ref().and_then(|doc| doc.page_of(start));
+        }
         self.start = start;
         self.current = start;
         self.sections.clear();

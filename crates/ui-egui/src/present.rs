@@ -333,6 +333,8 @@ pub struct Presenter {
     /// Milliseconds the last smart-animate frame took to build and render.
     pub render_ms: f64,
     start: NodeId,
+    /// The page that owns this run's settings, even if the editor moves its starting frame.
+    settings_page: Option<NodeId>,
     original: Option<Document>,
     /// The player's document as designed, with what the prototype changed (variables set,
     /// variants changed); `doc` is it laid out for the screen.
@@ -535,6 +537,7 @@ impl Presenter {
             scroll: HashMap::new(),
             render_ms: 0.0,
             start,
+            settings_page: None,
             original: None,
             design: None,
             doc: None,

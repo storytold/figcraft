@@ -1164,11 +1164,14 @@ mod tests {
         let before = navs(&u);
         u.ctx.enable_accesskit();
         use egui::accesskit::Role;
-        // The Layers list also shows both frame names. Match the control's role as well.
-        for (role, name) in [(Role::ComboBox, "Old destination"), (Role::MenuItem, "New destination")] {
+        // The Layers list also shows both frame names. The destination is a child of its page in the picker.
+        let qualified = format!("{} / Old destination", doc.node(page).unwrap().name);
+        for (role, name) in [(Role::ComboBox, qualified.as_str()), (Role::TreeItem, "New destination")] {
             u.frame(vec![]);
             let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
-            let control = update.nodes.iter().map(|(_, n)| n).find(|n| n.role() == role && (n.value() == Some(name) || n.label() == Some(name)));
+            let control = update.nodes.iter().map(|(_, n)| n).find(|n| {
+                n.role() == role && (role != Role::TreeItem || n.level() == Some(2)) && (n.value() == Some(name) || n.label() == Some(name))
+            });
             let r = control.and_then(|n| n.bounds()).unwrap_or_else(|| panic!("no {role:?} for {name}"));
             click(&mut u, pos2((r.x0 + r.x1) as f32 * 0.5, (r.y0 + r.y1) as f32 * 0.5), Modifiers::NONE);
         }
