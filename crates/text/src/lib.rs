@@ -39,13 +39,66 @@ struct Cached {
     bytes: usize,
 }
 
-/// About the bytes a cached text and its layout hold.
+fn storage<T>(items: &Vec<T>) -> usize {
+    items.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+fn map_storage<T>(items: &std::collections::BTreeMap<String, T>) -> usize {
+    // Include room for the tree node links and unused slots.
+    items.keys().fold(0usize, |n, key| n.saturating_add(96).saturating_add(key.capacity()))
+}
+
+fn paint_storage(paints: &Vec<figcraft_doc::color::Paint>) -> usize {
+    use figcraft_doc::color::PaintKind;
+    paints.iter().fold(storage(paints), |n, paint| {
+        n.saturating_add(match &paint.kind {
+            PaintKind::Gradient(g) => storage(&g.stops),
+            PaintKind::Image(i) => {
+                let rendition = i.rendition.as_deref().map_or(0, |r| std::mem::size_of_val(r) + r.image.capacity() + r.original.capacity());
+                i.image.capacity() + i.alt.capacity() + rendition
+            }
+            _ => 0,
+        })
+    })
+}
+
+fn style_storage(s: &figcraft_doc::TextStyle) -> usize {
+    let mention = s.mention.as_deref().map_or(0, |m| {
+        std::mem::size_of_val(m)
+            + m.name.capacity()
+            + m.font_style.capacity()
+            + map_storage(&m.variations)
+            + m.fills.as_ref().map_or(0, paint_storage)
+    });
+    mention
+        .saturating_add(s.font_family.capacity())
+        .saturating_add(s.font_style.capacity())
+        .saturating_add(s.link.as_ref().map_or(0, String::capacity))
+        .saturating_add(s.style_id.as_ref().map_or(0, String::capacity))
+        .saturating_add(s.decoration_look.as_deref().map_or(0, std::mem::size_of_val))
+        .saturating_add(map_storage(&s.variations))
+        .saturating_add(s.fills.as_ref().map_or(0, paint_storage))
+}
+
+/// Estimate owned storage on both sides of the cache entry. Font faces are shared.
 fn cost(t: &figcraft_doc::TextData, l: &TextLayout) -> usize {
-    t.characters.len()
-        + t.runs.len() * std::mem::size_of::<figcraft_doc::StyleRun>()
-        + l.glyphs.len() * std::mem::size_of::<Glyph>()
-        + l.lines.len() * std::mem::size_of::<Line>()
-        + l.decorations.len() * std::mem::size_of::<Decoration>()
+    let base = [
+        std::mem::size_of::<Cached>(),
+        std::mem::size_of_val(l),
+        t.characters.capacity(),
+        storage(&t.runs),
+        storage(&t.paragraphs),
+        map_storage(&t.features),
+        t.path.as_deref().map_or(0, |p| std::mem::size_of_val(p) + p.d.capacity()),
+        t.saved_breaks.as_deref().map_or(0, |b| std::mem::size_of_val(b) + storage(&b.starts)),
+        t.saved_size.as_deref().map_or(0, std::mem::size_of_val),
+        storage(&l.glyphs),
+        storage(&l.lines),
+        storage(&l.decorations),
+        storage(&l.styles),
+    ];
+    let styles = std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)).chain(&l.styles);
+    base.into_iter().chain(styles.map(style_storage)).fold(0, usize::saturating_add)
 }
 
 /// Bytes the cached layouts may hold together, and the most one may take (a layout past it isn't
@@ -220,3 +273,13 @@ mod tail_tests;
 mod tests;
 #[cfg(test)]
 mod vietnamese_tests;
+
+#[cfg(test)]
+#[test]
+fn cached_style_cost_includes_links_and_variation_names() {
+    let mut style = figcraft_doc::TextStyle::default();
+    let base = style_storage(&style);
+    style.link = Some("a".repeat(4096));
+    style.variations.insert("b".repeat(2048), 1.0);
+    assert!(style_storage(&style) >= base + 6144);
+}

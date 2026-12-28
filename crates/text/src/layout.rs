@@ -2062,8 +2062,15 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
         TextPosition::Superscript => Some(b"sups"),
         TextPosition::Subscript => Some(b"subs"),
     };
-    if let Some(tag) = run_script {
+    if run_script.is_some() {
         feats.retain(|f| f.tag != Tag::new(b"sups") && f.tag != Tag::new(b"subs"));
+    }
+    if native_smcp {
+        feats.retain(|f| f.tag != Tag::new(b"smcp"));
+    }
+    // Reserve room for segment-specific overrides before adding them.
+    feats.truncate(MAX_FEATURES - usize::from(run_script.is_some()) - usize::from(native_smcp));
+    if let Some(tag) = run_script {
         feats.push(Feature::new(Tag::new(tag), 1, ..));
     }
     if native_smcp {
