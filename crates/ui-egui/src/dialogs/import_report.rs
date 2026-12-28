@@ -183,6 +183,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let mut open = true;
     let mut close_clicked = false;
+    let mut find_missing = false;
     let title = if report.exported { tr("Export report") } else { tr("Import report") };
     crate::dialogs::window(title, ctx).open(&mut open).show(ctx, |ui| {
         ui.set_width(420.0);
@@ -233,9 +234,25 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             ui.label(trn("{n} more notes omitted from this report", omitted, &[]));
         }
         ui.add_space(12.0);
+        if !report.exported && !report.placed && app.session.ds().is_ok_and(|d| d.uid == report.uid)
+            && report.notes.iter().any(|note| note.starts_with("instances of components that aren't in the file show no layers"))
+        {
+            find_missing = crate::widgets::button(ui, tr("Find missing components"), false, true).clicked();
+        }
         close_clicked = crate::widgets::button(ui, tr("Close"), true, true).clicked();
     });
-    if !open || close_clicked {
+    if find_missing {
+        let mut find = crate::dialogs::FindUi {
+            find: figcraft_format::rest::MISSING_COMPONENT_PREFIX.into(),
+            all_pages: true,
+            kind: "frame",
+            ..Default::default()
+        };
+        super::find::search(app, &mut find, false);
+        super::find::step_to(app, &mut find, 0);
+        app.ui.find = Some(find);
+    }
+    if !open || close_clicked || find_missing {
         app.ui.import_report = None;
     }
 }

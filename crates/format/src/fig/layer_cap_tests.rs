@@ -155,3 +155,23 @@ fn a_library_main_larger_than_the_cap_leaves_the_pages_room() {
     let top = page.children.len();
     assert!(top >= 1, "the page kept {top} layers: {warnings:?}");
 }
+
+#[test]
+fn missing_main_marks_only_empty_frames_and_keeps_their_bounds() {
+    let nodes = vec![
+        node(1, None, "DOCUMENT", "Document", vec![]),
+        node(2, Some(1), "CANVAS", "Screens", vec![]),
+        node(10, Some(2), "INSTANCE", "Badge", vec![("symbolData", o(vec![("symbolID", g(21))])), ("size", xy(84.0, 32.0))]),
+        instance(11, 2, 20),
+        // A main outside the document tree cannot link, but still supplies the instance’s children.
+        node(20, None, "SYMBOL", "Detached main", vec![]),
+        node(12, Some(20), "RECTANGLE", "Face", vec![("size", xy(8.0, 4.0))]),
+    ];
+    let (doc, warnings) = import_at(&o(vec![("nodeChanges", Kv::Array(nodes))]), 100);
+    let badge = doc.nodes().find(|n| n.name.contains("Badge")).unwrap();
+    assert!(badge.name.starts_with("[Missing component]"), "{:?} {warnings:?}", badge.name);
+    assert!(matches!(badge.kind, NodeKind::Frame));
+    assert_eq!(badge.size(), (84.0, 32.0));
+    let instance = doc.nodes().find(|n| n.name == "Instance").unwrap();
+    assert!(instance.children.iter().any(|id| doc.node(*id).unwrap().name == "Face"));
+}

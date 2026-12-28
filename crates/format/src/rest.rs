@@ -69,6 +69,9 @@ use crate::FormatError;
 use props::{MAX_COORD, MAX_SIZE, clip_str, flag, list, num, text};
 pub use variables::export as export_variables;
 
+/// Searchable prefix for empty placeholders in documents opened from design archives.
+pub const MISSING_COMPONENT_PREFIX: &str = "[Missing component]";
+
 /// Most layers imported from one file. The `.fig` import sets its own, from the file's size.
 pub const MAX_NODES: usize = 200_000;
 /// Deepest layer nesting followed.
@@ -1592,6 +1595,14 @@ impl<'a> Ctx<'a> {
                 }
                 None => {
                     self.warn("instances of components that aren't in the file were imported as frames");
+                    if self.fig_sources.is_some()
+                        && !self.keep_identity
+                        && let Some(n) = self.doc.node_mut(inst)
+                        && n.children.is_empty()
+                        && !n.name.starts_with(MISSING_COMPONENT_PREFIX)
+                    {
+                        n.name = format!("{MISSING_COMPONENT_PREFIX} {}", n.name);
+                    }
                     if self.keep_main_key(inst, main, j) {
                         self.warn(
                             "instances of library components imported as frames keep their component's key, so Link instances to library links them once the library is added",
