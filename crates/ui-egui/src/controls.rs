@@ -211,10 +211,11 @@ impl Widget for Action {
         }
         // Plain labels use the theme's normal face. A rich label already has
         // a layout, so let Craft handle the button and paint that layout once.
-        let formatted = ui.is_enabled() && !matches!(&self.label, WidgetText::Text(_));
+        let formatted = !matches!(&self.label, WidgetText::Text(_));
         let label = self.label.text().to_owned();
         let face = if self.small { TextStyle::Small } else { TextStyle::Button };
-        let text = self.label.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, face);
+        let styled = if formatted && !ui.is_enabled() { self.label.color(ui.visuals().weak_text_color()) } else { self.label };
+        let text = styled.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, face);
         let mut size = text.size() + 2. * pad;
         if !self.small {
             size.y = size.y.max(ui.spacing().interact_size.y);
