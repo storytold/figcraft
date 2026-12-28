@@ -265,29 +265,51 @@ pub(crate) fn submenu_check(ui: &mut Ui, on: bool, label: &str, trail: &str, con
         false,
     );
     let id = egui::containers::menu::SubMenu::id_from_widget_id(resp.id);
+    let pass_nr = ui.ctx().cumulative_pass_nr();
+    let suppress_key = id.with("escape_suppress_hover");
+    let button_rect = resp.rect.expand2(ui.style().spacing.item_spacing / 2.0);
+    let pointer_on_row = ui.ctx().pointer_hover_pos().is_some_and(|pos| button_rect.contains(pos));
+    let open_key = if rtl { egui::Key::ArrowLeft } else { egui::Key::ArrowRight };
+    let arrow_open = resp.enabled() && resp.has_focus() && ui.input(|i| !i.modifiers.any() && i.key_pressed(open_key));
+    let explicit_open = resp.clicked() || arrow_open;
+    let prev_suppress = ui.data(|d| d.get_temp::<u64>(suppress_key));
+    let was_suppressed = prev_suppress.is_some_and(|last| last.saturating_add(1) >= pass_nr);
+    let suppress_hover = was_suppressed && pointer_on_row && !explicit_open;
+    if suppress_hover {
+        ui.data_mut(|d| d.insert_temp(suppress_key, pass_nr));
+    } else if prev_suppress.is_some() {
+        ui.data_mut(|d| d.remove::<u64>(suppress_key));
+    }
     // A click on the scroll bar of a tall submenu leaves it open; its items close it.
     let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).style(menu_style);
     let mut escape_closed = false;
-    let shown = egui::containers::menu::SubMenu::new().config(config).show(ui, &resp, |ui| {
-        if ui.is_sizing_pass() {
-            ui.set_max_width(MENU_MIN_W);
-        }
-        fitted(ui, id.with("menu_rows"), id.with("scroll_bar"), content);
-        // egui's Popup closes the whole menu stack on Escape; consume it here so the first Escape
-        // closes only this submenu and returns focus to the parent row.
-        if !ui.is_sizing_pass()
-            && egui::containers::menu::MenuState::is_deepest_open_sub_menu(ui.ctx(), id)
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            escape_closed = true;
-        }
-    });
+    let shown = if suppress_hover {
+        None
+    } else {
+        egui::containers::menu::SubMenu::new().config(config).show(ui, &resp, |ui| {
+            if ui.is_sizing_pass() {
+                ui.set_max_width(MENU_MIN_W);
+            }
+            fitted(ui, id.with("menu_rows"), id.with("scroll_bar"), content);
+            // egui's Popup closes the whole menu stack on Escape; consume it here so the first Escape
+            // closes only this submenu and returns focus to the parent row.
+            if !ui.is_sizing_pass()
+                && egui::containers::menu::MenuState::is_deepest_open_sub_menu(ui.ctx(), id)
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                escape_closed = true;
+            }
+        })
+    };
     if escape_closed {
         egui::containers::menu::MenuState::from_ui(ui, |state, _| {
             if state.open_item == Some(id) {
                 state.open_item = None;
             }
         });
+        if pointer_on_row {
+            ui.data_mut(|d| d.insert_temp(suppress_key, pass_nr));
+        }
         ui.ctx().memory_mut(|m| m.request_focus(resp.id));
         ui.ctx().request_repaint();
     }

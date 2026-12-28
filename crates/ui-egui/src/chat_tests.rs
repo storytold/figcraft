@@ -1563,3 +1563,173 @@ fn anthropic_model_chip_omits_effort_and_submenus() {
         assert_ne!(row.has_popup(), Some(HasPopup::Menu), "{m} should not open a submenu");
     }
 }
+
+fn collect_text_in(shape: &egui::Shape, rect: egui::Rect, out: &mut Vec<String>) {
+    match shape {
+        egui::Shape::Text(t) if rect.contains(t.visual_bounding_rect().center()) => {
+            out.push(t.galley.text().to_string());
+        }
+        egui::Shape::Vec(v) => {
+            for s in v {
+                collect_text_in(s, rect, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn visible_model_chip_text(u: &mut crate::layers_drag_tests::Ui) -> String {
+    let chip = model_chip_node(u).expect("model chip button");
+    let b = chip.bounds().expect("model chip bounds");
+    let rect = egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
+    let out = u.frame_output(vec![]);
+    let mut texts = Vec::new();
+    for clipped in &out.shapes {
+        collect_text_in(&clipped.shape, rect, &mut texts);
+    }
+    texts.join("")
+}
+
+#[test]
+fn long_model_name_keeps_effort_suffix_visible_on_chip() {
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning};
+
+    let long_id = "very-long-provider-namespace/extremely-long-reasoning-model-identifier-2026-preview";
+    let mut openai = Provider::new("OpenAI", ApiKind::OpenAiCompletions, "https://example.test/v1");
+    openai.models = vec![long_id.into()];
+    openai.model = long_id.into();
+    openai.reasoning = Reasoning::Auto;
+    let mut u = model_chip_ui(openai);
+
+    let auto_visible = visible_model_chip_text(&mut u);
+    assert!(auto_visible.contains('…') && auto_visible.ends_with(" ▾"), "long Auto chip should elide model name: {auto_visible:?}");
+    assert!(!auto_visible.contains("High"), "Auto chip should not show High: {auto_visible:?}");
+
+    u.app.chat.agents.active_mut().expect("active provider").reasoning = Reasoning::High;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let high_visible = visible_model_chip_text(&mut u);
+    assert!(high_visible.contains('…'), "long High chip should still elide the model name: {high_visible:?}");
+    assert!(
+        high_visible.contains(" · High") && high_visible.ends_with(" ▾"),
+        "long High chip must keep the effort suffix and chevron visible: {high_visible:?}"
+    );
+    assert_ne!(auto_visible, high_visible, "Auto and High chips must look distinct when elided");
+}
+
+#[test]
+fn active_model_missing_from_list_still_exposes_row_and_effort_submenu() {
+    use egui::Key;
+    use egui::accesskit::{HasPopup, Role};
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning, SUBSCRIPTIONS};
+
+    let mut openai = Provider::new("OpenAI", ApiKind::OpenAiCompletions, "https://example.test/v1");
+    openai.models = vec![String::new(), "gpt-5.5".into()];
+    openai.model = "o3-custom".into();
+    openai.reasoning = Reasoning::Low;
+    let mut u = model_chip_ui(openai);
+
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "open menu for custom active model");
+    let nodes = model_chip_nodes(&mut u);
+    let custom_row = find_menu_item(&nodes, "o3-custom").expect("active model absent from list should have a menu row");
+    assert_eq!((custom_row.role(), custom_row.has_popup()), (Role::MenuItem, Some(HasPopup::Menu)));
+    let desc = custom_row.description().unwrap_or_default();
+    assert!(desc.contains("Low") && desc.contains("In use"), "custom row should show effort and active state: {desc:?}");
+    assert!(
+        !nodes.iter().any(|n| matches!(n.role(), Role::MenuItem | Role::MenuItemCheckBox) && n.label().unwrap_or_default().trim().is_empty()),
+        "blank model ids must not render empty menu rows"
+    );
+
+    assert!(model_chip_step_to(&mut u, "o3-custom"), "ArrowDown should reach custom active model");
+    model_chip_press(&mut u, Key::ArrowRight);
+    assert!(model_chip_step_to(&mut u, "High"), "submenu for custom model should offer High");
+    model_chip_press(&mut u, Key::Enter);
+    let active = u.app.chat.agents.active().expect("active provider");
+    assert_eq!((active.model.as_str(), active.reasoning), ("o3-custom", Reasoning::High));
+
+    // CLI provider with empty active model keeps a single Default model row and no blank row.
+    let codex = Provider::from_cli(&SUBSCRIPTIONS[1]);
+    let mut cli_ui = model_chip_ui(codex);
+    assert_eq!(open_model_chip_menu(&mut cli_ui), Ok(()), "open menu for CLI default model");
+    let cli_nodes = model_chip_nodes(&mut cli_ui);
+    let default_rows = cli_nodes
+        .iter()
+        .filter(|n| matches!(n.role(), Role::MenuItem | Role::MenuItemCheckBox) && n.label().is_some_and(|l| l.contains("Default model")))
+        .count();
+    assert_eq!(default_rows, 1, "CLI menu should show Default model exactly once");
+    assert!(
+        !cli_nodes.iter().any(|n| matches!(n.role(), Role::MenuItem | Role::MenuItemCheckBox) && n.label().unwrap_or_default().trim().is_empty()),
+        "CLI empty model must not add a blank menu row"
+    );
+}
+
+#[test]
+fn escape_on_hovered_effort_submenu_stays_closed_until_explicit_open_or_leave() {
+    use egui::Key;
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning};
+
+    let mut openai = Provider::new("OpenAI", ApiKind::OpenAiCompletions, "https://example.test/v1");
+    openai.models = vec!["gpt-5.5".into(), "gpt-5-mini".into()];
+    openai.model = "gpt-5.5".into();
+    openai.reasoning = Reasoning::Medium;
+    let mut u = model_chip_ui(openai);
+
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "open model menu");
+    let open_nodes = model_chip_nodes(&mut u);
+    let mini_row = find_menu_item(&open_nodes, "gpt-5-mini").expect("gpt-5-mini row");
+    let mini_pos = crate::plugins_browse_tests::centre(mini_row);
+
+    // Hover the parent model row so its submenu opens via pointer hover.
+    u.frame(vec![egui::Event::PointerMoved(mini_pos)]);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert!(model_chip_nodes(&mut u).iter().any(|n| n.label() == Some("Thinking effort")), "hovering model row should open submenu");
+
+    // Press Escape while the pointer remains stationary over the parent model row.
+    model_chip_press(&mut u, Key::Escape);
+    for _ in 0..5 {
+        u.frame(vec![]);
+    }
+    assert!(egui::Popup::is_any_open(&u.ctx), "first Escape should keep the parent model menu open");
+    assert!(
+        !model_chip_nodes(&mut u).iter().any(|n| n.label() == Some("Thinking effort")),
+        "hover over parent row must not reopen submenu on subsequent frames after Escape"
+    );
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-5-mini", "Escape should return focus to the hovered parent row");
+
+    // Explicit keyboard activation still reopens the submenu even while pointer stays on the row.
+    model_chip_press(&mut u, Key::ArrowRight);
+    assert!(
+        model_chip_nodes(&mut u).iter().any(|n| n.label() == Some("Thinking effort")),
+        "ArrowRight should explicitly reopen the submenu while pointer stays on the row"
+    );
+
+    // Escape closes the submenu again, and a second Escape closes the parent menu.
+    model_chip_press(&mut u, Key::Escape);
+    assert!(egui::Popup::is_any_open(&u.ctx), "Escape should close only the reopened submenu");
+    assert!(!model_chip_nodes(&mut u).iter().any(|n| n.label() == Some("Thinking effort")), "submenu should stay closed after Escape");
+    model_chip_press(&mut u, Key::Escape);
+    assert!(!egui::Popup::is_any_open(&u.ctx), "second Escape must close the parent menu even with pointer over the row");
+
+    // Reopen menu, close via Escape on hover, then leave and re-enter the row to verify hover resumes.
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "reopen model menu");
+    u.frame(vec![egui::Event::PointerMoved(mini_pos)]);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert!(model_chip_nodes(&mut u).iter().any(|n| n.label() == Some("Thinking effort")), "hover should open submenu in fresh menu");
+    model_chip_press(&mut u, Key::Escape);
+    assert!(!model_chip_nodes(&mut u).iter().any(|n| n.label() == Some("Thinking effort")), "Escape should close submenu");
+    u.frame(vec![egui::Event::PointerMoved(egui::pos2(0.0, 0.0))]);
+    u.frame(vec![]);
+    u.frame(vec![egui::Event::PointerMoved(mini_pos)]);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert!(
+        model_chip_nodes(&mut u).iter().any(|n| n.label() == Some("Thinking effort")),
+        "leaving and re-entering the row should allow hover to reopen the submenu"
+    );
+}

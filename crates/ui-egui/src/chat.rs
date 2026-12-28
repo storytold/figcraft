@@ -2000,15 +2000,26 @@ impl Chat {
         let active_eff = p.effective_reasoning(&p.model).filter(|r| *r != Reasoning::Auto);
         let text = if let Some(r) = active_eff { format!("{base_text} · {}", reasoning_label(r)) } else { base_text.clone() };
         let full = if p.model.is_empty() { format!("{} · {}", p.name, tr(p.model_label())) } else { format!("{} · {text}", p.name) };
-        let max = (ui.available_width() - 140.0).max(80.0);
-        let shown = widgets::elide_font(ui, &text, max - 18.0, regular(10.5));
-        let resp = pill(ui, t, &format!("{shown} ▾"), false);
+        let max = (ui.available_width() - 108.0).max(74.0);
+        let font = regular(10.5);
+        // Reserve width for the pill padding (14 px), effort suffix, and chevron before eliding
+        // the model name so a long model id never hides the active effort level or overlaps Ask.
+        let tail = match active_eff {
+            Some(r) => format!(" · {} ▾", reasoning_label(r)),
+            None => " ▾".to_string(),
+        };
+        let tail_w = ui.painter().layout_no_wrap(tail.clone(), font.clone(), egui::Color32::PLACEHOLDER).size().x;
+        let shown_base = widgets::elide_font(ui, &base_text, (max - 14.0 - tail_w).max(0.0), font);
+        let resp = pill(ui, t, &format!("{shown_base}{tail}"), false);
         a11y::menu_button(&resp, &trf("Model: {model}", &[("model", &full)]), a11y::menu_open(&resp));
         let resp = resp.on_hover_text(&full);
-        let models: Vec<(String, &'static [Reasoning], Option<Reasoning>)> =
-            p.models.iter().map(|m| (m.clone(), p.model_thinking_choices(m), p.effective_reasoning(m))).collect();
         let current = p.model.clone();
         let cli = p.kind.is_cli();
+        let mut models: Vec<(String, &'static [Reasoning], Option<Reasoning>)> =
+            p.models.iter().filter(|m| !m.trim().is_empty()).map(|m| (m.clone(), p.model_thinking_choices(m), p.effective_reasoning(m))).collect();
+        if !current.trim().is_empty() && !models.iter().any(|(id, _, _)| id == &current) {
+            models.insert(0, (current.clone(), p.model_thinking_choices(&current), p.effective_reasoning(&current)));
+        }
         let has_submenus = models.iter().any(|(_, choices, _)| !choices.is_empty());
         let others: Vec<(usize, String)> = self
             .agents

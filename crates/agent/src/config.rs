@@ -233,10 +233,14 @@ impl Provider {
         if self.model.trim().is_empty() { "Default model" } else { self.model.as_str() }
     }
 
-    /// Thinking / reasoning effort levels supported for `model_id` on this provider.
+    /// Configurable thinking / reasoning effort preferences for `model_id` on this provider's
+    /// wire dialect.
     ///
-    /// Returns an empty slice when effort cannot be configured for this provider or model.
-    /// CLI subscriptions opt in once upstream CLI reasoning forwarding lands.
+    /// OpenAI-compatible `/models` endpoints do not advertise a standard per-model reasoning
+    /// capability schema, so every non-blank OpenAI Completions model exposes [`Reasoning::CHOICES`]
+    /// with [`Reasoning::Auto`] (omit `reasoning_effort`) as the default. Returns an empty slice
+    /// when the provider's adapter does not forward effort (Anthropic Messages, and CLI
+    /// subscriptions until upstream CLI reasoning forwarding lands).
     pub fn model_thinking_choices(&self, model_id: &str) -> &'static [Reasoning] {
         if self.kind == ApiKind::OpenAiCompletions && !model_id.trim().is_empty() { Reasoning::CHOICES } else { &[] }
     }
