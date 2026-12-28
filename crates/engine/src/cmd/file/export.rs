@@ -495,7 +495,7 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     if jobs.is_empty() {
         return Err(EngineError::Disabled(cmd.into(), "no export settings (add one with export.add)".into()));
     }
-    let dir = string(p, "dir");
+    let dir = string(p, "dir").map(|d| if d.is_empty() { ".".into() } else { d });
     // Reject a linked destination anywhere in the batch before replacing the first file.
     // Delivery checks again in case the directory changed while rendering.
     if let Some(d) = dir.as_deref() {

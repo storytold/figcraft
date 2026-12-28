@@ -570,12 +570,14 @@ fn bundle_from_disk(cmd: &str, path: &str) -> Result<Bundle> {
         // comes off it before the first file is read, and each file's size after it, so many
         // names for one large file can't each be read at the full allowance and kept together.
         let mut left = MAX_BUNDLE.saturating_sub(text.len() + wasm.len() + bundle::MAGIC.len() + 12);
+        for (name, _) in &names {
+            check_asset_name(name).map_err(|e| bad(cmd, e))?;
+            left = left.checked_sub(8 + name.len()).ok_or_else(|| bad(cmd, "asset headers exceed the bundle size limit"))?;
+        }
         for (name, path) in names {
-            check_asset_name(&name).map_err(|e| bad(cmd, e))?;
-            let allowed = left.saturating_sub(8 + name.len());
-            let data = read_file(&path, allowed)
+            let data = read_file(&path, left)
                 .map_err(|e| bad(cmd, format!("{ASSETS}/{name}: {e} (a plugin is at most {} MiB in all)", MAX_BUNDLE >> 20)))?;
-            left = allowed.saturating_sub(data.len());
+            left = left.saturating_sub(data.len());
             assets.push(Asset { name, data });
         }
     }
