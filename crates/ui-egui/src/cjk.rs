@@ -130,9 +130,10 @@ fn shows(code: &str, web: bool) -> bool {
     if code.split('-').next() == Some("ka") {
         return figcraft_text::face_with_char('ა', &["Noto Sans Georgian"]).is_some();
     }
-    if code.split('-').next() == Some("ar") {
+    if code.split('-').next().is_some_and(|b| b == "ar" || b == "fa") {
         // Web cannot borrow the desktop's Arabic faces. Its current font budget excludes
-        // Arabic; keep the catalog out until an embedded Arabic fallback is supplied.
+        // Arabic; keep the catalog out until an embedded Arabic fallback is supplied. Persian
+        // (فارسی) is written in the same script and uses the same face.
         return figcraft_text::face_with_char('ع', &["Noto Sans Arabic"]).is_some();
     }
     if code.split(['-', '_']).next().is_some_and(|b| b.eq_ignore_ascii_case("he") || b.eq_ignore_ascii_case("iw")) {
@@ -260,6 +261,14 @@ mod tests {
         let face = figcraft_text::face_with_char('ع', &["Noto Sans Arabic"]).is_some();
         assert_eq!(shows("ar", true), face);
         assert_eq!(shows("ar-SA", true), face);
+    }
+
+    #[test]
+    fn the_web_offers_persian_only_with_its_face() {
+        assert!(shows("fa", false), "desktop always lists Persian");
+        let face = figcraft_text::face_with_char('ع', &["Noto Sans Arabic"]).is_some();
+        assert_eq!(shows("fa", true), face);
+        assert_eq!(shows("fa-IR", true), face);
     }
 
     #[test]

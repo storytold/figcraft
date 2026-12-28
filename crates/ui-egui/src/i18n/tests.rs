@@ -981,10 +981,26 @@ fn decimal_rule(code: &str) -> Option<[Plural; 5]> {
         "bs" => [Other, One, Other, Few, Other],
         "fr" | "pt-BR" => [One, One, One, Other, One],
         "hi" | "bn" | "he" => [One, Other, Other, Other, Other],
+        "fa" => [One, Other, Other, Other, Other],
         "en" | "de" | "es" | "es-419" | "it" | "nl" | "sv" | "fi" | "tr" | "ka" | "ta" | "ar" | "id" | "ru" | "pl" | "ja" | "ko" | "th" | "vi"
         | "zh-Hans" | "zh-Hant" => [Other, Other, Other, Other, Other],
         _ => return None,
     })
+}
+
+#[test]
+fn persian_tags_and_plurals() {
+    let fa = LANGS.iter().position(|l| l.code == "fa").expect("locales/fa.toml is baked in");
+    assert_eq!(LANGS[fa].name, "فارسی");
+    for tag in ["fa", "fa-IR", "fa_IR.UTF-8"] {
+        assert_eq!(resolve("system", Some(tag)), fa, "{tag}");
+        assert_eq!(resolve(tag, None), fa, "{tag}");
+    }
+    // Persian counts 0 and 1 as singular (CLDR `one` = i = 0 or n = 1); 0.5 is `one` too.
+    assert!(plural_one(fa, 0) && plural_one(fa, 1) && !plural_one(fa, 2) && !plural_one(fa, 5));
+    assert_eq!(Decimal::new(0.5, 1).plural("fa"), Plural::One);
+    assert_eq!(Decimal::new(1.1, 1).plural("fa"), Plural::Other);
+    assert!(writes_right_to_left(LANGS[fa].code), "Persian mirrors the window");
 }
 
 #[test]
