@@ -220,6 +220,14 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   `plugin.import {path}`, a development plugin's module read again from disk,
   `plugin.directory.publish {path}` and its assets, `collab.recoverFile {path}`, and the headless
   `ui.render` / `ui.screenshot` with a `path`.
+- **Documents already open in the window.** An agent can edit the open document in memory.
+  That does not grant access to its file. Even without a path, `save_file` needs the original
+  in a write root. If only the agent's request is restricted, the user can choose
+  **File ▸ Save** in that tab. When the window itself was launched with automation
+  roots, manual saves must also stay inside its write roots. Use **Save As** to
+  choose a `.figcraft` file in a permitted folder. The tab then edits that file.
+  Choosing `.fig` exports a copy and leaves the tab’s path and unsaved changes intact.
+  Reloading or reverting requires read access, and **Revert to saved** discards unsaved changes.
 - **How paths are resolved:** a relative path is made absolute against the working directory of
   the process that runs the command (the attached app's, not the server's, when attached; a
   refusal says what the path was taken as), then its links are followed: the real path is what is compared and what is opened. For
