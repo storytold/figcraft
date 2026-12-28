@@ -92,7 +92,8 @@ pub fn smart_interpolate(from: &Document, from_root: NodeId, to: &Document, to_r
             Some((s, sn)) => {
                 let rel_s = fw_inv * from.world_transform(s);
                 let rel_d = tw_inv * to.world_transform(id);
-                if still.contains(&parent) && rel_s == rel_d && (sn.width, sn.height) == (n.width, n.height) {
+                let stays = still.contains(&parent) && rel_s == rel_d && (sn.width, sn.height) == (n.width, n.height);
+                if stays {
                     still.insert(id);
                     if sn.opacity == n.opacity && sn.corners.radii == n.corners.radii && sn.fills == n.fills && sn.strokes == n.strokes {
                         interp.insert(id, rel_d);
@@ -100,12 +101,14 @@ pub fn smart_interpolate(from: &Document, from_root: NodeId, to: &Document, to_r
                     }
                 }
                 let (w, h) = (lerp(sn.width, n.width, t).max(0.0), lerp(sn.height, n.height, t).max(0.0));
-                let xf = lerp_transform(rel_s, (sn.width, sn.height), rel_d, (n.width, n.height), (w, h), t);
+                let xf = if stays { rel_d } else { lerp_transform(rel_s, (sn.width, sn.height), rel_d, (n.width, n.height), (w, h), t) };
                 interp.insert(id, xf);
                 if let Some(m) = out.node_mut(id) {
-                    m.width = w;
-                    m.height = h;
-                    m.transform = p_interp.inverse() * xf;
+                    if !stays {
+                        m.width = w;
+                        m.height = h;
+                        m.transform = p_interp.inverse() * xf;
+                    }
                     m.opacity = lerp(f64::from(sn.opacity), f64::from(n.opacity), fade) as f32;
                     for (r, (a, b)) in m.corners.radii.iter_mut().zip(sn.corners.radii.iter().zip(n.corners.radii.iter())) {
                         *r = lerp(*a, *b, t).max(0.0);

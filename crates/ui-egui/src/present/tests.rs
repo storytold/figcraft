@@ -232,6 +232,27 @@ fn smart_interpolate_tweens_matched_and_fades_the_rest() {
     assert!((s.x0 - f.x0).abs() < 1e-6 && (s.y0 - f.y0).abs() < 1e-6 && (s.width() - 20.0).abs() < 1e-6);
 }
 
+/// A layer that only fades keeps its place and shape, a skew included, and so does what is in it.
+#[test]
+fn smart_interpolate_keeps_the_geometry_of_a_layer_that_only_fades() {
+    let (mut d, a, b) = doc_with_two_frames();
+    let mut card = |root, opacity| {
+        let f = d.create(root, NodeKind::Frame, "Card", 0.0, 0.0, 100.0, 100.0).unwrap();
+        let c = d.create(f, NodeKind::Rectangle, "Box", 0.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(c).unwrap().transform = Affine::new([1.0, 0.0, -0.5, 1.0, 5.0, 10.0]);
+        let n = d.get_mut(f).unwrap();
+        n.transform = Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]);
+        n.opacity = opacity;
+        (f, c)
+    };
+    card(a, 1.0);
+    let (f, c) = card(b, 0.5);
+    let mid = smart_interpolate(&d, a, &d, b, 0.5);
+    assert!((mid.node(f).unwrap().opacity - 0.75).abs() < 1e-6);
+    assert_eq!(mid.node(f).unwrap().transform, d.node(f).unwrap().transform);
+    assert_eq!(mid.node(c), d.node(c));
+}
+
 #[test]
 fn smart_animate_renders_heavy_frames_at_a_resolution_that_keeps_up() {
     use draw::{ANIM_DETAIL_MIN, ANIM_FRAME_MS, next_anim_detail};
@@ -403,7 +424,7 @@ fn a_smart_animate_inside_a_screen_keeps_the_rest_of_it_sharp() {
         assert!(f.size[0] >= w && f.size[1] >= h, "frame {k} is at the full resolution: {:?} for {:?}", f.size, landed.size);
         for y in from..h {
             let (a, b) = (&f.pixels[y * f.size[0]..][..w], &landed.pixels[y * w..][..w]);
-            let off = a.iter().zip(b).map(|(a, b)| a.r().abs_diff(b.r())).max().unwrap();
+            let off = a.iter().zip(b).flat_map(|(a, b)| (0..3).map(|c| a[c].abs_diff(b[c]))).max().unwrap();
             assert!(off <= 2, "frame {k}, row {y}: {off} off");
         }
     }

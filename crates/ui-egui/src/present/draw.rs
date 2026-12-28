@@ -274,6 +274,10 @@ fn patched_frame(
     scale: f64,
     first: bool,
 ) -> Option<(egui::TextureHandle, figcraft_geom::Rect)> {
+    // Past this scale the pixel size of an area is capped, and the image wouldn't reach its edges.
+    if scale > 64.0 {
+        return None;
+    }
     let page = doc.page_of(id)?;
     // The kept image starts on a whole device pixel of the page, the screen's own texture at the
     // screen's corner: moved onto one, the screen is drawn with the same pixels in both.
