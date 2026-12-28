@@ -92,7 +92,8 @@ An editable segment can have its own solid stroke colour, opacity and weight (#3
 Each omitted field follows the layer. An empty paint list clears just that segment.
 Splitting an edge keeps its settings on both halves. Saving a `.fig` copy writes the
 overrides to the network's style table. Missing entries and unsupported strokes,
-including gradients, multiple paints and linked paints, fall back to the layer stroke.
+including gradients, multiple paints, linked paints and variable-bound weights,
+fall back to the layer stroke. A cached weight cannot replace its variable binding.
 The import report identifies the affected layer, including an instance whose
 override refers to a missing style. A cleared style link with no asset leaves
 the edge's own solid paint in effect.
@@ -101,8 +102,9 @@ Dash spacing, width profiles and dynamic strokes follow the whole line across
 colour changes. A brush ignores dashes and keeps its shape and pressure through a
 colour change. All colours share the stroke's sampling and scatter-copy limits.
 Caps and arrowheads stay on the original endpoints even when the file stores
-an edge in the opposite direction. A layer arrow uses the full pen width.
-An arrow set on the point itself follows the width profile at that point.
+an edge in the opposite direction. A layer arrow uses the full pen width even
+on a dashed line. An arrow set on the point itself follows the width and
+side offset of the original profile there.
 An instance takes its edge settings from the same vector data as its points. Scale
 changes explicit weights along with the layer weight. Resizing the box alone keeps them.
 Each side keeps its paint halfway around a rounded corner.
@@ -111,9 +113,9 @@ Inside and outside alignment apply to the fill boundary. If clipping the visible
 styles would process more than four million fill path elements in total, the edges
 stay centred at their individual weights. A stroke-only boolean operand uses just the
 painted edges, including overlaps between colours. Outline Stroke keeps the colours
-as fills. When the original fill stays, the group carries the opacity, effects,
-their bindings and the local variable modes. A progressive blur keeps its position
-and direction on the canvas.
+as fills. The outline retains opacity, effects, their bindings and local variable
+modes. When the original fill stays, the group carries those settings for both
+layers. A progressive blur keeps its position and direction on the canvas.
 As with other strokes, a shadow with spread uses the silhouette. Negative spread
 shrinks it at the outside edges, including around holes, without opening gaps
 at colour changes. A translucent edge contributes its full area to the shadow.

@@ -869,6 +869,10 @@ fn clear_outlined_strokes(fill: &mut Node) -> bool {
     true
 }
 
+fn composite_binding(key: &str) -> bool {
+    matches!(key, "opacity" | "visible") || key.starts_with("effects/")
+}
+
 /// Composite a retained fill and its outline once, including where they overlap.
 fn composite_outline(doc: &mut Document, group: NodeId, fill: NodeId) -> Result<()> {
     let f = doc.get_mut(fill)?;
@@ -879,9 +883,7 @@ fn composite_outline(doc: &mut Document, group: NodeId, fill: NodeId) -> Result<
     let visible = std::mem::replace(&mut f.visible, true);
     let locked = std::mem::take(&mut f.locked);
     let modes = f.var_modes.clone();
-    let (bindings, keep) = std::mem::take(&mut f.bound)
-        .into_iter()
-        .partition::<std::collections::BTreeMap<_, _>, _>(|(k, _)| matches!(k.as_str(), "opacity" | "visible") || k.starts_with("effects/"));
+    let (bindings, keep) = std::mem::take(&mut f.bound).into_iter().partition::<std::collections::BTreeMap<_, _>, _>(|(k, _)| composite_binding(k));
     f.bound = keep;
     // The fill is already in group coordinates. Its box can be rotated
     // and is usually smaller than the box fitted around the outline.
@@ -890,20 +892,26 @@ fn composite_outline(doc: &mut Document, group: NodeId, fill: NodeId) -> Result<
     (g.opacity, g.blend, g.effects, g.styles.effect, g.visible, g.locked) = (opacity, blend, effects, style, visible, locked);
     g.var_modes = modes;
     g.bound.extend(bindings);
-    let into_group = |(x, y): (f64, f64)| {
+    remap_outline_blur(g, xf, width, height);
+    Ok(())
+}
+
+/// Blur endpoints are fractions of the old box. Map them through the
+/// old layer's transform relative to the new outline or its group.
+fn remap_outline_blur(target: &mut Node, xf: Affine, width: f64, height: f64) {
+    let into_target = |(x, y): (f64, f64)| {
         let p = xf * figcraft_geom::Point::new(x * width, y * height);
-        (p.x / g.width.max(1e-12), p.y / g.height.max(1e-12))
+        (p.x / target.width.max(1e-12), p.y / target.height.max(1e-12))
     };
-    for effect in &mut g.effects {
+    for effect in &mut target.effects {
         use figcraft_doc::EffectKind;
         if let EffectKind::LayerBlur(b) | EffectKind::BackgroundBlur(b) = &mut effect.kind
             && b.is_progressive()
         {
-            b.start = into_group(b.start);
-            b.end = into_group(b.end);
+            b.start = into_target(b.start);
+            b.end = into_target(b.end);
         }
     }
-    Ok(())
 }
 
 fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
@@ -957,8 +965,16 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         // Standing in for the layer, the outline keeps how it is drawn and placed.
-        (v.opacity, v.blend, v.effects, v.styles.effect) = (n.opacity, n.blend, n.effects.clone(), n.styles.effect);
-        (v.constraints, v.child_layout, v.visible, v.locked) = (n.constraints, n.child_layout.clone(), n.visible, n.locked);
+        (v.opacity, v.blend, v.effects, v.styles.effect) = (n.opacity, n.blend, n.effects, n.styles.effect);
+        (v.constraints, v.child_layout, v.visible, v.locked) = (n.constraints, n.child_layout, n.visible, n.locked);
+        if matches!(&n.kind, NodeKind::Vector { network } if network.has_segment_strokes()) {
+            v.var_modes = n.var_modes;
+            v.bound = n.bound;
+            v.bound.retain(|key, _| composite_binding(key));
+            // Both layers have the same parent and rotation. Only their
+            // local origins differ, even for a singular parent transform.
+            remap_outline_blur(&mut v, Affine::translate((-bb.x0, -bb.y0)), n.width, n.height);
+        }
         doc.insert(v, parent, idx.map(|x| x + 1))?;
         doc.remove(i)?;
         out.push(vid);
