@@ -169,8 +169,11 @@ fn a_snapshot_holding_an_image_the_checks_refuse_still_opens_without_it() {
     let mut snapshot = crate::Replica::new(crate::sim_tests::base()).snapshot().unwrap();
     let (key, bytes) = forged();
     snapshot.push(put(&key, 2, 1, bytes));
+    let good = b"an honest image";
+    snapshot.push(put(&sha256_hex(good), 2, 1, good));
     let r = crate::Replica::from_snapshot(snapshot).expect("the snapshot opens");
     assert!(!r.document().images.contains_key(&key));
+    assert!(r.document().images.contains_key(&sha256_hex(good)));
 }
 
 /// A server's log written before these checks may hold an image they refuse: a restart replays

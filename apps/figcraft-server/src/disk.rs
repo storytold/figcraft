@@ -208,6 +208,27 @@ struct SessionStateV2 {
     branches: Vec<figcraft_collab::SharedBranch>,
 }
 
+/// Snapshot state with repeat tombstones but without client resume digests.
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+struct SessionStateV7 {
+    session: u64,
+    snapshot: Vec<figcraft_collab::Change>,
+    seq: u64,
+    next_client: u32,
+    issued: std::collections::BTreeMap<u32, figcraft_collab::Processed>,
+    deleted: std::collections::BTreeSet<figcraft_collab::NodeId>,
+    removed: std::collections::BTreeSet<figcraft_collab::Entry>,
+    log: Vec<figcraft_collab::Accepted>,
+    branches: Vec<figcraft_collab::SharedBranch>,
+    branch_versions: Vec<figcraft_collab::BranchHistory>,
+    deleted_guids: std::collections::BTreeMap<figcraft_collab::NodeId, figcraft_collab::NodeGuid>,
+    branch_deleted_guids: std::collections::BTreeMap<String, std::collections::BTreeMap<figcraft_collab::NodeId, figcraft_collab::NodeGuid>>,
+    branch_base_deleted_guids: std::collections::BTreeMap<String, std::collections::BTreeMap<figcraft_collab::NodeId, figcraft_collab::NodeGuid>>,
+    deleted_repeats: std::collections::BTreeMap<figcraft_collab::NodeId, Box<figcraft_doc::Repeat>>,
+    branch_deleted_repeats: std::collections::BTreeMap<String, std::collections::BTreeMap<figcraft_collab::NodeId, Box<figcraft_doc::Repeat>>>,
+}
+
 /// Snapshot state before deleted groups' repeats were tracked (the layout before
 /// `deleted_repeats` joined `SessionState`): decodes with no repeat tombstones.
 #[derive(serde::Deserialize)]
@@ -320,6 +341,24 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
     let state = match message::decode::<SessionState>(body, body.len()) {
         Ok(state) => state,
         Err(err) => {
+            let v7 = message::decode::<SessionStateV7>(body, body.len()).map(|v7| SessionState {
+                session: v7.session,
+                snapshot: v7.snapshot,
+                seq: v7.seq,
+                next_client: v7.next_client,
+                issued: v7.issued,
+                deleted: v7.deleted,
+                removed: v7.removed,
+                log: v7.log,
+                branches: v7.branches,
+                branch_versions: v7.branch_versions,
+                deleted_guids: v7.deleted_guids,
+                branch_deleted_guids: v7.branch_deleted_guids,
+                branch_base_deleted_guids: v7.branch_base_deleted_guids,
+                deleted_repeats: v7.deleted_repeats,
+                branch_deleted_repeats: v7.branch_deleted_repeats,
+                resume_digests: Default::default(),
+            });
             let v6 = message::decode::<SessionStateV6>(body, body.len()).map(|v6| SessionState {
                 session: v6.session,
                 snapshot: v6.snapshot,
@@ -336,6 +375,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: v6.branch_base_deleted_guids,
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                resume_digests: Default::default(),
             });
             let v5 = message::decode::<SessionStateV5>(body, body.len()).map(|v5| SessionState {
                 session: v5.session,
@@ -353,6 +393,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                resume_digests: Default::default(),
             });
             let v4 = message::decode::<SessionStateV4>(body, body.len()).map(|v4| SessionState {
                 session: v4.session,
@@ -370,6 +411,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                resume_digests: Default::default(),
             });
             let v3 = message::decode::<SessionStateV3>(body, body.len()).map(|v3| SessionState {
                 session: v3.session,
@@ -387,6 +429,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                resume_digests: Default::default(),
             });
             let v2 = message::decode::<SessionStateV2>(body, body.len()).map(|v2| SessionState {
                 session: v2.session,
@@ -404,6 +447,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                resume_digests: Default::default(),
             });
             let v1 = message::decode::<SessionStateV1>(body, body.len()).map(|v1| SessionState {
                 session: v1.session,
@@ -421,8 +465,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                resume_digests: Default::default(),
             });
-            v6.or(v5).or(v4).or(v3).or(v2).or(v1).map_err(|_| format!("the snapshot can't be read: {err}"))?
+            v7.or(v6).or(v5).or(v4).or(v3).or(v2).or(v1).map_err(|_| format!("the snapshot can't be read: {err}"))?
         }
     };
     Ok((generation, state))
@@ -785,6 +830,30 @@ mod tests {
         deleted_guids: BTreeMap<figcraft_collab::NodeId, figcraft_doc::NodeGuid>,
         branch_deleted_guids: BTreeMap<String, BTreeMap<figcraft_collab::NodeId, figcraft_doc::NodeGuid>>,
         branch_base_deleted_guids: BTreeMap<String, BTreeMap<figcraft_collab::NodeId, figcraft_doc::NodeGuid>>,
+    }
+
+    #[test]
+    fn decode_snapshot_keeps_repeat_history_from_before_resume_digests() {
+        let old = super::SessionStateV7 {
+            session: 42,
+            snapshot: Vec::new(),
+            seq: 7,
+            next_client: 3,
+            issued: BTreeMap::new(),
+            deleted: BTreeSet::new(),
+            removed: BTreeSet::new(),
+            log: Vec::new(),
+            branches: Vec::new(),
+            branch_versions: Vec::new(),
+            deleted_guids: BTreeMap::new(),
+            branch_deleted_guids: BTreeMap::new(),
+            branch_base_deleted_guids: BTreeMap::new(),
+            deleted_repeats: BTreeMap::new(),
+            branch_deleted_repeats: BTreeMap::from([("b1".into(), BTreeMap::new())]),
+        };
+        let (_, state) = decode_snapshot(&legacy_snapshot(&old)).unwrap();
+        assert!(state.branch_deleted_repeats.contains_key("b1"));
+        assert!(state.resume_digests.is_empty());
     }
 
     #[test]

@@ -112,25 +112,30 @@ impl Replica {
             return Ok(0);
         }
         let given = changes.len();
-        // The usual failure is a few changes that may be left out (an image entry that is refused):
-        // find those against the state before any change, then apply the rest as one batch, so the
-        // document isn't cloned once per change (quadratic over a large snapshot). When that
-        // doesn't apply either, the changes go one by one below.
-        let refused: Vec<bool> =
-            changes.iter().map(|c| may_leave_out(c) && self.clone().apply(std::slice::from_ref(c), Mode::Strict).is_err()).collect();
-        if refused.iter().any(|r| *r) {
-            let rest: Vec<Change> = changes.iter().zip(&refused).filter(|(_, r)| !**r).map(|(c, _)| c.clone()).collect();
-            let mut all = self.clone();
-            // A change that fails alone may only need what comes before it: it is refused for good
-            // only when it fails after the rest too.
-            let truly_refused = |all: &Replica| {
-                changes.iter().zip(&refused).filter(|(_, r)| **r).all(|(c, _)| all.clone().apply(std::slice::from_ref(c), Mode::Strict).is_err())
-            };
-            if all.apply(&rest, Mode::Strict).is_ok() && truly_refused(&all) {
-                *self = all;
-                *changes = rest;
-                return Ok(given - changes.len());
-            }
+        // Image puts and removals validate before mutating the document. Check each one
+        // at its original position, but validate the document only once the batch has pages.
+        let mut candidate = self.clone();
+        let mut omitted = Vec::new();
+        if candidate
+            .apply_batch(changes, Mode::Strict, |i, c| {
+                if c.is_image() && may_leave_out(c) {
+                    omitted.push(i);
+                    true
+                } else {
+                    false
+                }
+            })
+            .is_ok()
+        {
+            let mut i = 0;
+            let mut skips = omitted.iter().copied().peekable();
+            changes.retain(|_| {
+                let keep = skips.next_if_eq(&i).is_none();
+                i += 1;
+                keep
+            });
+            *self = candidate;
+            return Ok(omitted.len());
         }
         let mut kept = Vec::with_capacity(given);
         for c in changes.drain(..) {
@@ -227,11 +232,15 @@ impl Replica {
     /// Apply `changes` in order. Node changes come first in a batch made by [`diff`](crate::diff);
     /// any order is accepted. Pages are re-listed by their keys at the end.
     pub fn apply(&mut self, changes: &[Change], mode: Mode) -> Result<Applied, Error> {
+        self.apply_batch(changes, mode, |_, _| false)
+    }
+
+    fn apply_batch(&mut self, changes: &[Change], mode: Mode, mut omit: impl FnMut(usize, &Change) -> bool) -> Result<Applied, Error> {
         self.doc.take_dirty();
         let mut out = Applied::default();
         let (mut relist, mut relist_all) = (BTreeSet::new(), false);
         let mut index = docprops::Index::default();
-        for c in changes {
+        for (i, c) in changes.iter().enumerate() {
             // While a snapshot is applied, on the web the heap grows in large steps instead of
             // page by page ([`crate::heap`]); a live batch doesn't reserve anything.
             crate::heap::keep_ahead();
@@ -241,7 +250,7 @@ impl Replica {
                     relist.insert(p);
                 }
                 Ok(Relist::All) => relist_all = true,
-                Err(e) if mode == Mode::Strict => return Err(e),
+                Err(e) if mode == Mode::Strict && !omit(i, c) => return Err(e),
                 Err(_) => out.skipped += 1,
             }
         }

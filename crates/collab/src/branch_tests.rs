@@ -768,6 +768,7 @@ fn a_snapshot_does_not_invent_base_tombstones_from_later_main_layers() {
     s.receive(a, ClientMsg::Changes { base_seq: s.seq(), batch_id: 9001, changes: vec![create] });
     assert_eq!(s.document().node(x).unwrap().guid, NodeGuid::ZERO);
     let saved = s.state().unwrap();
+    let original = saved.resume_digests.clone();
     let mut restored = Server::restore(saved, "tok", Limits::default()).unwrap();
     assert!(!restored.state().unwrap().branch_base_deleted_guids["b1"].contains_key(&x), "the wire diff's Delete did not become a base tombstone");
     assert!(!restored.state().unwrap().branch_deleted_guids["b1"].contains_key(&x));
@@ -790,10 +791,11 @@ fn a_snapshot_does_not_invent_base_tombstones_from_later_main_layers() {
             "legacy update accepted: {out:?}"
         );
     }
-    // (A client that joined the restarted session holds a secret of its own: digests aren't compared.)
+    // Only the new legacy joins chose fresh secrets on each server.
     let (mut after, mut before) = (restored.state().unwrap(), s.state().unwrap());
-    after.resume_digests.clear();
-    before.resume_digests.clear();
+    after.resume_digests.retain(|id, _| original.contains_key(id));
+    before.resume_digests.retain(|id, _| original.contains_key(id));
+    assert_eq!(after.resume_digests, original);
     assert_eq!(after, before, "restart changed no identities (both sides derived the same token)");
     let st = restored.state().unwrap();
     assert!(
