@@ -32,13 +32,28 @@ const MANAGE: &str = "collab.manageFile";
 /// A row's height.
 const ROW: f32 = 36.0;
 
+/// The selected file and its listing at the time Remove was pressed. The listing
+/// can close or refresh while this question is still open.
+pub(super) struct Removal {
+    server: String,
+    file: String,
+    name: String,
+    details: Vec<String>,
+    focus_cancel: bool,
+}
+
+impl Removal {
+    pub(super) fn new(server: String, file: String, name: String, details: Vec<String>) -> Self {
+        Self { server, file, name, details, focus_cancel: true }
+    }
+}
+
 /// UI-only state of the Online section.
 #[derive(Default)]
 pub struct OnlineUi {
     /// The frame the section last drew in: it asks the servers when it shows again after a gap.
     drawn: Option<u64>,
-    /// Remove from server… was chosen for this file (server, id, name): its confirmation shows.
-    pub remove: Option<(String, String, String)>,
+    pub(super) remove: Option<Removal>,
     /// Rename… was chosen for this file (server, id) and the name being typed.
     pub rename: Option<(String, String, String)>,
     focus_rename: bool,
@@ -249,7 +264,7 @@ fn row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, f: &OnlineFile, busy: bool) {
             ui.close();
         }
         if item(ui, tr("Remove from server…"), !busy) {
-            app.ui.online.remove = Some((f.server.clone(), f.file.clone(), f.name.clone()));
+            app.ui.online.remove = Some(Removal::new(f.server.clone(), f.file.clone(), f.name.clone(), Vec::new()));
             ui.close();
         }
         if item(ui, tr("Forget on this computer"), true) {
@@ -377,7 +392,7 @@ pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
     dialog_keys(app, ctx);
     server_files::dialog(app, ctx);
     let t = Tokens::get(ctx);
-    if let Some((server, file, name)) = app.ui.online.remove.take() {
+    if let Some(Removal { server, file, name, details, focus_cancel }) = app.ui.online.remove.take() {
         let (mut open, mut cancel, mut go) = (true, false, false);
         crate::dialogs::window(tr("Remove from server"), ctx).id(egui::Id::unique("Remove online file")).open(&mut open).show(ctx, |ui| {
             ui.set_width(380.0);
@@ -388,10 +403,17 @@ pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
                 tr("The file is deleted from the server: nobody can open or join it from there again, and this can't be undone. Copies that are open stay with whoever has them."),
                 t.danger,
             );
+            for line in &details {
+                widgets::label(ui, line, t.text);
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 go = widgets::button(ui, tr("Remove"), true, true).clicked();
-                cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
+                let button = widgets::button(ui, tr("Cancel"), false, true);
+                if focus_cancel {
+                    button.request_focus();
+                }
+                cancel = button.clicked();
             });
         });
         if go {
@@ -403,7 +425,7 @@ pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
             });
             manage(app, ctx, (&server, &file), "remove", json!({}), done);
         } else if open && !cancel {
-            app.ui.online.remove = Some((server, file, name));
+            app.ui.online.remove = Some(Removal { server, file, name, details, focus_cancel: false });
         }
     }
     if let Some((server, file, mut name)) = app.ui.online.rename.take() {
@@ -456,7 +478,8 @@ pub fn inspect(app: &FigApp) -> Value {
         "team": team,
         "checking": app.session.waiting_for(FILES),
         "problems": app.session.live.servers.len(),
-        "confirmRemove": app.ui.online.remove.as_ref().map(|r| &r.2),
+        "confirmRemove": app.ui.online.remove.as_ref().map(|r| &r.name),
+        "confirmRemoveDetails": app.ui.online.remove.as_ref().map(|r| &r.details),
         "rename": app.ui.online.rename.as_ref().map(|r| &r.2),
         "serverFiles": server_files::inspect(app),
     })
