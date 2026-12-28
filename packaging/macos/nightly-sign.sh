@@ -80,17 +80,27 @@ sign() {
 }
 
 notarize() {
-  local file="$1" out id status
-  local attempt
-  # A dropped connection returns no verdict: submit again (up to 3 times). A verdict is never retried.
+  local file="$1" out id='' status='' attempt remaining
+  local deadline=$((SECONDS + 3600))
+  local auth=(--apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID")
+  # All attempts share one hour. Once Apple has assigned an ID, never upload the file again.
   for attempt in 1 2 3; do
-    echo "==> notarizing $(basename "$file") (this can take a few minutes; attempt $attempt)"
-    out="$(xcrun notarytool submit "$file" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
-      --team-id "$APPLE_TEAM_ID" --wait --timeout 1h --output-format json)" || true
+    remaining=$((deadline - SECONDS))
+    (( remaining >= 120 )) || break
+    echo "==> notarizing $(basename "$file") (attempt $attempt, ${remaining}s left)"
+    if [[ -n "$id" ]]; then
+      out="$(xcrun notarytool wait "$id" "${auth[@]}" --timeout "${remaining}s" --output-format json)" || true
+    else
+      out="$(xcrun notarytool submit "$file" "${auth[@]}" --wait --timeout "${remaining}s" --output-format json)" || true
+      id="$(printf '%s' "$out" | plutil -extract id raw -o - - 2>/dev/null || true)"
+    fi
     echo "$out"
-    id="$(printf '%s' "$out" | plutil -extract id raw -o - - 2>/dev/null || true)"
     status="$(printf '%s' "$out" | plutil -extract status raw -o - - 2>/dev/null || true)"
-    [[ -n "$status" || "$attempt" = 3 ]] && break
+    case "$status" in
+      'In Progress'|'') ;;
+      *) break ;;
+    esac
+    (( attempt < 3 && deadline - SECONDS >= 180 )) || break
     echo "notarytool returned no verdict (attempt $attempt); retrying in 60s" >&2
     sleep 60
   done
