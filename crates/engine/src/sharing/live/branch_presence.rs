@@ -63,10 +63,14 @@ impl Session {
         self.docs.iter().find(|d| d.uid == uid)?.branches.iter().find(|b| b.id == id).map(|b| b.name.as_str())
     }
 
-    pub(super) fn branch_pointer(&mut self, at: Option<(f64, f64)>) -> bool {
+    pub(super) fn branch_pointer(&mut self, at: Option<(f64, f64)>, immediate: bool) -> bool {
         let Some((uid, _)) = self.presence_branch() else { return false };
         let tab = self.docs[self.active].uid;
         if let Some(live) = self.live.doc_mut(uid) {
+            // Explicit collab.cursor calls may have no later frame to flush a pending update.
+            if immediate {
+                live.branch_presence.resend();
+            }
             live.branch_presence.pointer = at.filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| (tab, x, y));
         }
         true

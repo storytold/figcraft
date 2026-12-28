@@ -436,6 +436,12 @@ impl Session {
     /// `mine` picks: a window calls it every frame it draws, after input, for the documents it
     /// holds.
     pub fn live_sync_in(&mut self, mine: impl Fn(Option<u64>) -> bool) {
+        self.live_sync_window(mine, true);
+    }
+
+    /// A detached branch may belong to a different window than its parent.
+    /// Only the focused window publishes branch changes, including the return to Main.
+    pub fn live_sync_window(&mut self, mine: impl Fn(Option<u64>) -> bool, focused: bool) {
         // A recovery copy whose session was left has its outcome too.
         if !self.live.recovering.is_empty() {
             self.online_recoveries();
@@ -444,15 +450,20 @@ impl Session {
             return;
         }
         self.live_closed();
-        let ids: Vec<SessionId> = self.live.sessions.values().filter(|l| l.status == Status::Live && mine(l.doc_uid)).map(|l| l.id).collect();
+        let ids: Vec<SessionId> = self.live.sessions.values().filter(|l| l.status == Status::Live).map(|l| l.id).collect();
         for id in ids {
+            if focused {
+                self.present_branch(id);
+            }
+            if !self.live.get(id).is_some_and(|l| mine(l.doc_uid)) {
+                continue;
+            }
             self.live_deferred(id);
             if let Some(uid) = self.live.get(id).and_then(|l| l.doc_uid) {
                 self.live_edit(uid, None);
                 self.live_branches_sync(uid);
             }
             self.live_present(id);
-            self.present_branch(id);
             self.live_kept(id);
         }
     }

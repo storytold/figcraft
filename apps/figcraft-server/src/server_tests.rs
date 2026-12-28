@@ -433,6 +433,21 @@ fn branch_cursors_follow_the_shared_branch_not_the_page_id() {
     pump(&mut [&mut a, &mut b], "both see each other's cursor", |s| {
         s.iter().all(|s| s.live_summary()["peers"][0]["presence"]["cursor"][1].as_f64() == Some(42.0))
     });
+    // A headless client may not run another frame after clearing its cursor.
+    a.execute("collab.cursor", &point).unwrap();
+    a.execute("collab.cursor", &json!({})).unwrap();
+    pump(&mut [&mut b], "explicit hide", |s| s[0].live_summary()["peers"][0]["presence"]["cursor"].is_null());
+
+    // Only the detached window has focus. The parent still syncs edits in the background.
+    let review = a.active;
+    let tab = a.docs[review].uid;
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    a.live_pointer(Some((93.0, 17.0)), None);
+    a.live_sync_window(|uid| uid == Some(tab), true);
+    a.active = main;
+    a.live_sync_window(|uid| uid != Some(tab), false);
+    a.active = review;
+    pump(&mut [&mut b], "detached branch pointer", |s| s[0].live_summary()["peers"][0]["presence"]["cursor"][1].as_f64() == Some(93.0));
     a.execute("doc.switch", &json!({"index":main})).unwrap();
     pump(&mut [&mut a, &mut b], "Ada left Review", |s| s[1].live_summary()["peers"][0]["branch"].is_null());
     assert!(b.live_summary()["peers"][0]["presence"]["cursor"].is_null());

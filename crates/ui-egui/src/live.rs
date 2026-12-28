@@ -693,7 +693,7 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
     let peers: Vec<(u32, String, Color32)> = live.peers.values().map(|p| (p.client_id, p.name.clone(), color(&p.color))).collect();
     let follow = live.follow.filter(|_| !on_branch);
     let (in_session, spotlighting) = (live.status == Status::Live, live.spotlighting);
-    let can_remove = figcraft_engine::live::can_remove_people(&app.session);
+    let can_remove = !on_branch && figcraft_engine::live::can_remove_people(&app.session);
     let mut remove = None;
     let agent = agent::shown(app, ui.ctx()).map(|p| p.name.clone());
     // Room for the avatars after yours (and the agent's) and the chevron.
@@ -723,7 +723,7 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
         x += STEP;
         let c = pos2(x, cy);
         let following = follow == Some(*id);
-        let can_follow = !on_branch && live.peer_branch(*id).is_none();
+        let can_follow = !on_branch && (following || live.peer_branch(*id).is_none());
         let tip = if !can_follow {
             people_label(app, name, live.peer_branch(*id))
         } else if following {
@@ -818,7 +818,7 @@ fn people_menu(
         row(ui, &people_label(app, &me, here), me_fill, false);
         for (id, name, fill) in peers {
             let branch = app.session.people_live().peer_branch(*id);
-            if row(ui, &people_label(app, name, branch), *fill, follow == Some(*id)) && here.is_none() && branch.is_none() {
+            if row(ui, &people_label(app, name, branch), *fill, follow == Some(*id)) && here.is_none() && (branch.is_none() || follow == Some(*id)) {
                 clicked = Some(*id);
                 ui.close();
             }
@@ -826,7 +826,7 @@ fn people_menu(
         if peers.is_empty() {
             widgets::label(
                 ui,
-                if app.session.live().status.active() { tr("Nobody else is here yet") } else { tr("Not in a live session") },
+                if app.session.people_live().status.active() { tr("Nobody else is here yet") } else { tr("Not in a live session") },
                 t.text_secondary,
             );
         }
