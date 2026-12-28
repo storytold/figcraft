@@ -89,11 +89,16 @@ pub fn clipboard_selection_name<'a>(doc: &'a Document, ids: &[NodeId]) -> &'a st
 
 /// The selected layers as clipboard SVG, with their exact names and hidden state.
 pub fn copy_svg(doc: &Document, ids: &[NodeId]) -> Option<String> {
+    try_copy_svg(doc, ids).ok()
+}
+
+/// The clipboard SVG, retaining the reason an export was refused.
+pub fn try_copy_svg(doc: &Document, ids: &[NodeId]) -> std::result::Result<String, figcraft_svg::SvgError> {
     let setting = ExportSetting::default();
-    let area = export_area(doc, ids, &setting)?;
+    let area = export_area(doc, ids, &setting).ok_or(figcraft_svg::SvgError::Empty)?;
     let name = clipboard_selection_name(doc, ids);
     let opts = figcraft_svg::SvgOptions { bounds: Some(area), clipboard_name: Some(name.to_owned()), ..Default::default() };
-    figcraft_svg::export_svg(&doc.in_srgb(), &drawn_layers(doc, ids, &setting), &opts)
+    figcraft_svg::try_export_svg(&doc.in_srgb(), &drawn_layers(doc, ids, &setting), &opts)
 }
 
 /// What Copy as PNG puts on the clipboard: the layers together, at 2x (in the document's colour
