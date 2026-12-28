@@ -262,8 +262,9 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     app.ui.motion.scroll_y = app.ui.motion.scroll_y.clamp(0.0, max_scroll);
     // Rows first, then the header and ruler, so scrolled rows never bleed into them.
     let mut acts = body_rows(app, ui, body, header.top(), &t, page, &settings);
-    acts.extend(header_row(app, ui, header, &t, &settings));
+    // Register the ruler first so the Close button above it wins the click (#3722).
     acts.extend(ruler(app, ui, header, &t, &settings));
+    acts.extend(header_row(app, ui, header, &t, &settings));
     apply(app, ui, page, full, acts);
     if !ui.input(|i| i.pointer.any_down()) {
         end_lost_audio_drag(app);
@@ -300,6 +301,10 @@ fn advance(app: &mut FigApp, ui: &Ui, settings: &TimelineSettings) {
     }
     app.ui.motion.playhead_ms = ph;
     ui.ctx().request_repaint();
+}
+
+fn close_rect(header: Rect) -> Rect {
+    Rect::from_center_size(pos2(header.right() - 18.0, header.center().y), vec2(24.0, 24.0))
 }
 
 fn header_row(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings: &TimelineSettings) -> Vec<Act> {
@@ -355,8 +360,7 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings:
         a11y::label(&resp, &text);
     }
     // Collapse the whole panel.
-    let cb = Rect::from_center_size(pos2(header.right() - 18.0, cy), vec2(24.0, 24.0));
-    if icon_button(ui, cb, Icon::Close, "collapse", tr("Close"), false, t).clicked() {
+    if icon_button(ui, close_rect(header), Icon::Close, "collapse", tr("Close"), false, t).clicked() {
         crate::motion::set_open(app, false);
         app.ui.motion.playing = false;
     }
@@ -438,13 +442,12 @@ fn ruler(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings: &Tim
             let h = if major { 6.0 } else { 3.0 };
             ui.painter().line_segment([pos2(x, base - h), pos2(x, base)], Stroke::new(1.0, if major { t.text_tertiary } else { t.border }));
             if major {
-                ui.painter().text(
-                    pos2(x + 3.0, ruler.top() + 17.0),
-                    Align2::LEFT_CENTER,
-                    format!("{:.2}s", tick as f64 / 1000.0),
-                    regular(10.0),
-                    t.text_secondary,
-                );
+                // Keep the full time scale, but omit a label that would run under Close.
+                let label = ui.painter().layout_no_wrap(format!("{:.2}s", tick as f64 / 1000.0), regular(10.0), t.text_secondary);
+                let at = pos2(x + 3.0, ruler.top() + 17.0 - label.size().y / 2.0);
+                if at.x + label.size().x <= close_rect(header).left() {
+                    ui.painter().galley(at, label, t.text_secondary);
+                }
             }
         }
         tick = tick.saturating_add(minor.max(1));
@@ -1701,6 +1704,30 @@ pub type State = MotionUi;
 #[cfg(test)]
 mod tests {
     use super::{clip_dragged, fps_text, layer_dragged, settings_of, tick_step};
+
+    #[test]
+    fn close_leaves_motion_without_seeking_the_ruler_underneath() {
+        let mut u = crate::layers_drag_tests::Ui::new(figcraft_engine::Session::new());
+        let width = u.app.ui.right_width;
+        crate::motion::set_open(&mut u.app, true);
+        u.frame(vec![]);
+        u.frame(vec![]);
+        let area = u.app.ui.motion.area.unwrap();
+        let click = |u: &mut crate::layers_drag_tests::Ui, at| {
+            u.frame(vec![egui::Event::PointerMoved(at)]);
+            u.button(at, true);
+            u.button(at, false);
+            u.frame(vec![]);
+        };
+        let y = area.top() + super::HEADER_H / 2.0;
+        click(&mut u, egui::pos2(area.center().x, y));
+        let time = u.app.ui.motion.playhead_ms;
+        assert!(time > 0.0 && u.app.ui.motion_open, "the ruler still seeks");
+        click(&mut u, egui::pos2(area.right() - 18.0, y));
+        assert!(!u.app.ui.motion_open, "Close should leave Motion");
+        assert_eq!(u.app.ui.motion.playhead_ms, time, "closing must not seek");
+        assert_eq!(u.app.ui.right_width, width);
+    }
 
     #[test]
     fn a_frame_rate_under_one_keeps_its_fraction() {
