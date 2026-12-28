@@ -50,16 +50,18 @@ fn graph_without(doc: &Document, excluded: &BTreeSet<NodeId>) -> Graph {
 fn find_cycle(g: &Graph) -> Option<Vec<NodeId>> {
     let next = |u: &NodeId| -> Vec<NodeId> { g.get(u).map(|s| s.iter().rev().copied().collect()).unwrap_or_default() };
     let mut done: BTreeSet<NodeId> = BTreeSet::new();
+    let mut active = BTreeSet::new();
     for start in g.keys() {
         if done.contains(start) {
             continue;
         }
         // Depth first: the path so far, and the components each step on it has left to visit.
         let mut path = vec![*start];
+        active.insert(*start);
         let mut todo = vec![next(start)];
         while let Some(left) = todo.last_mut() {
             match left.pop() {
-                Some(u) if path.contains(&u) => {
+                Some(u) if active.contains(&u) => {
                     let at = path.iter().position(|p| *p == u)?;
                     let mut cycle = path.split_off(at);
                     cycle.push(u);
@@ -68,11 +70,15 @@ fn find_cycle(g: &Graph) -> Option<Vec<NodeId>> {
                 Some(u) if done.contains(&u) => {}
                 Some(u) => {
                     todo.push(next(&u));
+                    active.insert(u);
                     path.push(u);
                 }
                 None => {
                     todo.pop();
-                    done.extend(path.pop());
+                    if let Some(id) = path.pop() {
+                        active.remove(&id);
+                        done.insert(id);
+                    }
                 }
             }
         }
@@ -184,13 +190,66 @@ pub fn contains_itself_error(doc: &Document, component: NodeId) -> String {
     format!("an instance of \"{name}\" can't go inside \"{name}\" or a component it contains: a component can't contain itself")
 }
 
+/// Find a newly added edge whose ends are in one strongly connected component.
+/// An existing loop elsewhere must not mask it. Both searches use explicit stacks.
+fn added_loop(before: &Graph, after: &Graph) -> Option<(NodeId, NodeId)> {
+    let mut reverse = Graph::new();
+    for (&from, targets) in after {
+        for &to in targets {
+            reverse.entry(to).or_default().insert(from);
+        }
+    }
+    let mut visited = BTreeSet::new();
+    let mut order = Vec::new();
+    for &start in after.keys() {
+        let mut stack = vec![(start, false)];
+        while let Some((id, done)) = stack.pop() {
+            if done {
+                order.push(id);
+            } else if visited.insert(id) {
+                stack.push((id, true));
+                stack.extend(after.get(&id).into_iter().flatten().map(|&to| (to, false)));
+            }
+        }
+    }
+    visited.clear();
+    while let Some(root) = order.pop() {
+        if visited.contains(&root) {
+            continue;
+        }
+        let mut group = BTreeSet::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if visited.insert(id) {
+                group.insert(id);
+                stack.extend(reverse.get(&id).into_iter().flatten().copied());
+            }
+        }
+        for &from in &group {
+            for &to in after.get(&from).into_iter().flatten() {
+                if group.contains(&to) && !before.get(&from).is_some_and(|old| old.contains(&to)) {
+                    return Some((from, to));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The loop `after` has and `before` didn't, if layers `touched` (edited, added or removed) closed
 /// one: only layers in main components can.
 pub fn new_cycle<'a>(before: &Document, after: &Document, mut touched: impl Iterator<Item = &'a NodeId>) -> Option<String> {
     if !touched.any(|d| !hosts(after, *d).is_empty()) {
         return None;
     }
-    cycle_text(after).filter(|_| component_cycle(before).is_none())
+    let current = graph(after);
+    let cycle = find_cycle(&current)?;
+    let previous = graph(before);
+    if find_cycle(&previous).is_none() {
+        return Some(cycle_names(after, &cycle));
+    }
+    let (from, to) = added_loop(&previous, &current)?;
+    Some(cycle_names(after, &[from, to]))
 }
 
 /// The document's loop of components containing each other's instances ([`component_cycle`]),
@@ -244,7 +303,7 @@ fn detach_all(doc: &mut Document, top: NodeId) {
     crate::cmd::styles::bake_stale_scales(doc, top);
 }
 
-/// The most layer reads [`break_component_cycles`] spends over all its passes.
+/// Work allowance for layer scans, graph traversal and growth during repairs.
 const REPAIR_WORK: usize = 400_000_000;
 
 /// The passes [`break_component_cycles`] may make in a document of `layers` layers.
@@ -255,18 +314,41 @@ fn repair_passes(layers: usize) -> usize {
     layers.min(scans.saturating_sub(2) / 3)
 }
 
+/// Reserve the current full scans, then charge the actual ancestry and edge
+/// visits as the graph grows. Recompute from the live document after each rebuild.
+fn repair_graph(doc: &Document, left: &mut usize) -> Option<Graph> {
+    *left = left.checked_sub(doc.node_count().saturating_mul(3))?;
+    let mut g = Graph::new();
+    for n in doc.nodes().filter(|n| matches!(n.kind, NodeKind::Instance { .. })) {
+        let parents = doc.ancestors(n.id);
+        let targets = shown(doc, &n.kind);
+        // The cut search can revisit the same ancestors and swap targets.
+        let visits = parents.len().saturating_add(targets.len()).saturating_add(1);
+        *left = left.checked_sub(visits.saturating_mul(2))?;
+        for host in std::iter::once(n.id).chain(parents).filter(|&id| is_component(doc, id)) {
+            *left = left.checked_sub(targets.len().saturating_mul(2))?;
+            g.entry(host).or_default().extend(targets.iter().copied());
+        }
+    }
+    Some(g)
+}
+
 /// Break every loop of components containing each other's instances (a file from elsewhere, or
 /// written before they were refused): an instance closing each loop is detached, and the instances
 /// of its main rebuild without it. Returns a note for each.
 pub fn break_component_cycles(doc: &mut Document) -> Vec<String> {
     let mut notes = Vec::new();
-    // Each pass detaches an instance: never more passes than there are layers. Each pass also
-    // reads every layer, so the passes together stay within `REPAIR_WORK` layer reads: a file
-    // made of thousands of separate loops can't hold the opening of it for minutes.
-    let layers = doc.nodes().count();
-    let passes = repair_passes(layers);
+    // Limit passes by the starting size, then charge graph work against the live size.
+    // An individual rebuild can still do additional work inside rebuild_instances.
+    let passes = repair_passes(doc.node_count());
+    let mut left = REPAIR_WORK;
     for pass in 0..=passes {
-        let Some(cycle) = component_cycle(doc) else { break };
+        let Some(graph) = repair_graph(doc, &mut left) else {
+            notes.push(format!("component loop check stopped after {pass} repairs because the file is too complex"));
+            break;
+        };
+        let Some(cycle) = find_cycle(&graph) else { break };
+        drop(graph);
         if pass == passes {
             notes.push(format!("component loops remain: only the first {passes} were broken, as the file has too many to repair at once"));
             break;
@@ -275,7 +357,9 @@ pub fn break_component_cycles(doc: &mut Document) -> Vec<String> {
         let Some(cut) = cut_point(doc, from, to) else { break };
         let name = doc.node(cut).map(|n| n.name.clone()).unwrap_or_default();
         detach_all(doc, cut);
+        let before = doc.node_count();
         rebuild_instances(doc, &BTreeSet::from([from]), None);
+        left = left.saturating_sub(doc.node_count().saturating_sub(before));
         notes.push(format!("\"{name}\" was detached: components can't contain their own instances ({})", cycle_names(doc, &cycle)));
     }
     notes
@@ -308,6 +392,18 @@ pub(super) fn expansion_layers(doc: &Document, inst: NodeId, component: NodeId) 
 #[cfg(test)]
 mod repair_budget_tests {
     use super::*;
+
+    #[test]
+    fn a_preexisting_loop_does_not_hide_another_one() {
+        let [a, b, c, d] = [NodeId(1), NodeId(2), NodeId(3), NodeId(4)];
+        let before = Graph::from([(a, BTreeSet::from([a])), (b, BTreeSet::from([c]))]);
+        let mut after = before.clone();
+        after.insert(c, BTreeSet::from([d]));
+        assert_eq!(added_loop(&before, &after), None);
+        after.insert(d, BTreeSet::from([b]));
+        assert!(added_loop(&before, &after).is_some());
+        assert_eq!(added_loop(&after, &after), None);
+    }
 
     #[test]
     fn the_repair_passes_over_a_huge_file_are_bounded_by_the_work_they_read() {
