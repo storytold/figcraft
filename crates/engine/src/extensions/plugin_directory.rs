@@ -569,7 +569,7 @@ fn bundle_from_disk(cmd: &str, path: &str) -> Result<Bundle> {
         // One allowance for the whole bundle: what the manifest, module, names and headers hold
         // comes off it before the first file is read, and each file's size after it, so many
         // names for one large file can't each be read at the full allowance and kept together.
-        let mut left = MAX_BUNDLE.saturating_sub(text.len() + wasm.len() + 64);
+        let mut left = MAX_BUNDLE.saturating_sub(text.len() + wasm.len() + bundle::MAGIC.len() + 12);
         for (name, path) in names {
             check_asset_name(&name).map_err(|e| bad(cmd, e))?;
             let allowed = left.saturating_sub(8 + name.len());

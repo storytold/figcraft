@@ -700,6 +700,32 @@ pub fn open(path: impl AsRef<Path>) -> Result<std::fs::File> {
     std::fs::File::open(allow(path, Access::Read)?).map_err(io(path))
 }
 
+/// Inspect a single export folder without resolving its last component. Authorize
+/// the containing directory first, so confinement still applies to the lookup.
+pub(crate) fn export_folder(path: &Path) -> Result<bool> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(EngineError::Other(format!("Invalid export folder {}", path.display())));
+    };
+    let entry = allow(parent, Access::Write)?.join(name);
+    match std::fs::symlink_metadata(&entry) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            let linked = {
+                use std::os::windows::fs::MetadataExt;
+                meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+            };
+            #[cfg(not(windows))]
+            let linked = meta.is_symlink();
+            if linked || !meta.is_dir() {
+                return Err(EngineError::Other(format!("{} is a link or not a folder", path.display())));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io(path)(e)),
+    }
+}
+
 /// What the file system says about `path` itself (a link is not followed).
 pub fn link_metadata(path: impl AsRef<Path>) -> Result<std::fs::Metadata> {
     let path = path.as_ref();

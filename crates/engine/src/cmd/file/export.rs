@@ -446,16 +446,9 @@ fn refuse_linked_folders(dir: &std::path::Path, name: &str) -> Result<()> {
     parts.pop();
     for part in parts {
         at.push(part);
-        match crate::file_access::link_metadata(&at) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(bad(
-                    "file.exportLayers",
-                    format!("{} is a link, not a folder: nothing is written through it (export to a folder without links)", at.display()),
-                ));
-            }
-            Ok(_) => {}
-            // Not there yet: made as a real folder next.
-            Err(_) => break,
+        if !crate::file_access::export_folder(&at)? {
+            // No further component can exist below a missing directory.
+            break;
         }
     }
     Ok(())
@@ -470,7 +463,7 @@ fn deliver<'a>(dir: Option<&str>, zip: bool, members: &mut Vec<(&'a str, Vec<u8>
             // of the one chosen: a link standing where one would go leads somewhere else.
             refuse_linked_folders(std::path::Path::new(d), name)?;
             if let Some(parent) = path.parent() {
-                let _ = crate::file_access::create_dir_all(parent);
+                crate::file_access::create_dir_all(parent)?;
             }
             let path = path.to_string_lossy().to_string();
             write(&path, &bytes)?;
@@ -503,6 +496,13 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Disabled(cmd.into(), "no export settings (add one with export.add)".into()));
     }
     let dir = string(p, "dir");
+    // Reject a linked destination anywhere in the batch before replacing the first file.
+    // Delivery checks again in case the directory changed while rendering.
+    if let Some(d) = dir.as_deref() {
+        for name in jobs.iter().map(|job| job.file.as_str()).chain(extra.iter().map(|(name, _)| name.as_str())) {
+            refuse_linked_folders(std::path::Path::new(d), name)?;
+        }
+    }
     // The browser saves one download at a time: several files go as one zip (#969).
     let zip = dir.is_none() && boolean(p, "zip").unwrap_or(false);
     let mut members = Vec::new();
