@@ -640,6 +640,7 @@ fn joins_a_real_host_and_edits_with_it() {
             limits: fast_limits(),
             core: Limits::default(),
             tls: false,
+            private: false,
         },
         host_probe.clone(),
     )

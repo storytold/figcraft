@@ -120,6 +120,12 @@ pub(crate) const RULES: &[Rule] = &[
         description: "A text layer runs past the edge of the frame it is in, so it is cut off or spills over",
     },
     Rule { id: "layout.text-overlap", severity: Severity::High, fixable: false, description: "Two visible text layers overlap, so neither reads" },
+    Rule {
+        id: "layout.broken-word",
+        severity: Severity::Medium,
+        fixable: false,
+        description: "A word is wider than its text box, so a line breaks in the middle of it without a hyphen",
+    },
 ];
 
 pub(crate) fn rule(id: &str) -> Option<&'static Rule> {

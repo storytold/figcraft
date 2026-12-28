@@ -481,6 +481,8 @@ pub(crate) struct ResizeStart {
     frame: (Affine, f64, f64),
     /// One layer (resized in place) rather than several (mapped from the old box to the new).
     single: bool,
+    /// The press hit an older render, so the committed handle can be elsewhere.
+    from_displayed_box: bool,
     handle: Handle,
 }
 
@@ -787,6 +789,11 @@ impl ToolState {
 
     pub fn busy(&self) -> bool {
         !matches!(self.gesture, Gesture::None)
+    }
+
+    /// The selection is being rotated from a corner of its transform box.
+    pub fn rotating(&self) -> bool {
+        matches!(self.gesture, Gesture::Rotate { .. })
     }
 
     /// Whether layers are being moved (pressed on, dragged or not yet): Space then keeps them in
