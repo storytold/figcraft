@@ -183,11 +183,11 @@ fn ctrl_space_tap_opens_select_area_while_drag_zooms_without_opening_it() {
     u.frame(vec![space(false, win_ctrl)], Modifiers::NONE);
     assert!(u.app.ui.key_box.is_none(), "focusing a panel field cancels the pending Ctrl+Space tap");
 
-    // 4. Blur-induced modifier clear before WindowFocused(false) cancels without opening key_box.
+    // 4. Synthetic Space release (and modifier clear) emitted before WindowFocused(false) when
+    // switching windows on Windows/X11 must cancel without opening key_box.
     u.frame(vec![space(true, win_ctrl)], win_ctrl);
-    u.frame(vec![Event::ModifiersChanged(Modifiers::NONE), Event::WindowFocused(false)], Modifiers::NONE);
-    u.frame(vec![space(false, Modifiers::NONE)], Modifiers::NONE);
-    assert!(u.app.ui.key_box.is_none(), "blur-induced modifier release must not open select.area");
+    u.frame(vec![Event::ModifiersChanged(Modifiers::NONE), space(false, Modifiers::NONE), Event::WindowFocused(false)], Modifiers::NONE);
+    assert!(u.app.ui.key_box.is_none(), "synthetic Space release before WindowFocused(false) must not open select.area");
 
     // 5. Tap Ctrl+Space (even if Ctrl releases before Space): still opens `select.area`.
     u.frame(vec![space(true, win_ctrl)], win_ctrl);

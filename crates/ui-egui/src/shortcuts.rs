@@ -239,6 +239,13 @@ pub(crate) fn handle_input(
         app.ui.pending_select_area = false;
         crate::menus::paste(app, None, None);
     }
+    // Windows and X11 can emit a synthetic Space release (and modifier clear) before
+    // `WindowFocused(false)` in the same batch; cancel any deferred `select.area` before the loop
+    // so switching windows while holding Ctrl+Space never opens the selection box.
+    let lost_focus = events.iter().any(|e| matches!(e, Event::WindowFocused(false)));
+    if lost_focus {
+        app.ui.pending_select_area = false;
+    }
     let now = ctx.input(|i| i.time);
     // The modifiers held at each event, and the command the last Cmd/Ctrl+C press ran (a repeat
     // runs none) and its copy event hasn't claimed yet.
@@ -266,7 +273,7 @@ pub(crate) fn handle_input(
                     if *key != Key::Space {
                         app.ui.pending_select_area = false;
                     }
-                } else if *key == Key::Space && std::mem::take(&mut app.ui.pending_select_area) {
+                } else if *key == Key::Space && !lost_focus && std::mem::take(&mut app.ui.pending_select_area) {
                     run_binding(app, "select.area");
                 }
                 if *key == Key::C && *pressed && !*repeat && modifiers.command {
