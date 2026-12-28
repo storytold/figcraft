@@ -367,6 +367,7 @@ fn unique_id_is_linear_for_repeated_names() {
         next_suffix: Default::default(),
         images: Default::default(),
         backdrop_px: Default::default(),
+        backdrop_refused: Default::default(),
         pattern_layers: 0,
     };
     assert_eq!(w.unique_id("a"), "a");
@@ -741,13 +742,15 @@ fn backdrop_renders_stop_once_the_export_budget_is_spent() {
         next_suffix: Default::default(),
         images: Default::default(),
         backdrop_px: Default::default(),
+        backdrop_refused: Default::default(),
         pattern_layers: 0,
     };
     let view = figcraft_render::View { origin: (0.0, 0.0), scale: 1.0, width: 16_384, height: 16_384 };
     let mut taken = 0;
-    while w.charge_backdrop(&view) {
+    while w.charge_backdrop(d.first_page().unwrap(), &view) {
         taken += 1;
         assert!(taken < 1000, "the budget never runs out");
     }
     assert!(taken >= 1, "one large view fits");
+    assert!(w.backdrop_refused.get());
 }

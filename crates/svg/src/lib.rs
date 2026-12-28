@@ -40,6 +40,8 @@ pub enum SvgError {
     /// The file's repeats would make too many layers to write.
     #[error("{0}")]
     Repeats(String),
+    #[error("SVG backdrop effects exceed the rendering limit. Reduce the blur radius or export fewer layers.")]
+    BackdropLimit,
 }
 
 /// Device pixels per page unit of embedded renders (blurs, glass, texture).
@@ -104,6 +106,7 @@ struct W<'a> {
     images: std::collections::HashMap<(String, [u32; 8]), String>,
     /// Pixels of backdrop renders so far: each redraws everything beneath its layer.
     backdrop_px: std::cell::Cell<u64>,
+    backdrop_refused: std::cell::Cell<bool>,
     /// Layers pattern fills have written so far (every tile and nested pattern counts).
     pattern_layers: u64,
 }
@@ -366,10 +369,12 @@ impl W<'_> {
     fn pattern_tiles(&mut self, pt: &figcraft_color::PatternPaint, w: f64, h: f64) -> Option<(String, figcraft_color::PatternCell)> {
         let doc = self.doc;
         let src = doc.node(NodeId(pt.source)).filter(|n| !n.is_page())?;
-        let tiles = pt.cell(src.width, src.height, w, h).map_or(0, |c| c.tiles.len() as u64);
-        self.pattern_layers = self.pattern_layers.saturating_add((doc.subtree(src.id).len() as u64).saturating_mul(tiles));
-        if self.pattern_layers > MAX_PATTERN_LAYERS
-            || doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| {
+        let cell = pt.cell(src.width, src.height, w, h)?;
+        let subtree = doc.subtree(src.id);
+        let work = (subtree.len() as u64).saturating_mul(cell.tiles.len() as u64);
+        let next = self.pattern_layers.saturating_add(work);
+        if next > MAX_PATTERN_LAYERS
+            || subtree.iter().filter_map(|i| doc.node(*i)).any(|n| {
                 n.effects.iter().any(|e| e.shows())
                     || (self.opts.clipboard_name.is_some()
                         && n.children.is_empty()
@@ -387,7 +392,7 @@ impl W<'_> {
                 .empty();
             return Some((img.finish(), cell));
         }
-        let cell = pt.cell(src.width, src.height, w, h)?;
+        self.pattern_layers = next;
         let unrotated = src.transform.inverse();
         let page_body = std::mem::take(&mut self.body);
         // A scene of its own: its shown masks draw even when the pattern fills a mask.
@@ -1067,9 +1072,13 @@ impl W<'_> {
     }
 
     /// Count `view`'s pixels against the export's backdrop budget; false when it is spent.
-    fn charge_backdrop(&self, view: &View) -> bool {
-        let used = self.backdrop_px.get().saturating_add(u64::from(view.width) * u64::from(view.height));
+    fn charge_backdrop(&self, id: NodeId, view: &View) -> bool {
+        let Some(node) = self.doc.node(id) else { return false };
+        let padding = u64::from(backdrop::pad(node, view.scale)) * 2;
+        let pixels = (u64::from(view.width) + padding).saturating_mul(u64::from(view.height) + padding);
+        let used = self.backdrop_px.get().saturating_add(pixels);
         if used > MAX_BACKDROP_PIXELS {
+            self.backdrop_refused.set(true);
             return false;
         }
         self.backdrop_px.set(used);
@@ -1081,7 +1090,7 @@ impl W<'_> {
     /// isn't inside its group).
     fn backdrop_image(&self, id: NodeId, opacity: Option<f32>) -> Option<String> {
         let view = raster_view(backdrop::shape_bounds(self.doc, id)?, RASTER_SCALE)?;
-        if !self.charge_backdrop(&view) {
+        if !self.charge_backdrop(id, &view) {
             return None;
         }
         let pix = backdrop::effects_beneath(self.doc, self.roots, id, &view, None)?;
@@ -1117,7 +1126,7 @@ impl W<'_> {
         let backdrop_in_layer = backdrop::has_effects(n) && has(&|k| matches!(k, EffectKind::Shader(_)));
         // The renderer applies the layer's opacity; its blend mode applies to the SVG beneath.
         let in_mask = self.mask.is_some();
-        let pix = if backdrop_in_layer && self.charge_backdrop(&view) {
+        let pix = if backdrop_in_layer && self.charge_backdrop(id, &view) {
             backdrop::render_with_backdrop(&doc, self.roots, id, &view, None, in_mask)
         } else {
             figcraft_render::render_alone(&doc, id, &view, Alone::WithEffects, in_mask)
@@ -1414,7 +1423,7 @@ fn sniff_mime(b: &[u8]) -> &'static str {
 }
 
 /// Export `ids` (in z-order) as one SVG document covering their export bounds.
-/// Returns `None` for an empty or over-depth export. Use [`try_export_svg`] for the reason.
+/// Returns `None` for an empty export or one beyond the export limits. Use [`try_export_svg`] for the reason.
 pub fn export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Option<String> {
     try_export_svg(doc, ids, opts).ok()
 }
@@ -1447,6 +1456,7 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
         next_suffix: Default::default(),
         images: Default::default(),
         backdrop_px: Default::default(),
+        backdrop_refused: Default::default(),
         pattern_layers: 0,
     };
     // Editors read the outer frame's name from the SVG id. Spaces commonly occur in layer names,
@@ -1460,6 +1470,9 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
     for id in ids {
         let parent_xf = doc.node(*id).and_then(|n| n.parent).map(|p| doc.world_transform(p)).unwrap_or(Affine::IDENTITY);
         w.node(*id, origin * parent_xf, 0);
+        if w.backdrop_refused.get() {
+            return Err(SvgError::BackdropLimit);
+        }
     }
     let (bw, bh) = (bounds.width().max(0.0), bounds.height().max(0.0));
     let mut out = SvgWriter::fragment();
