@@ -144,7 +144,7 @@ impl Decoration {
             DecorationStyle::Dotted => {
                 let mut p = BezPath::new();
                 let mut x = r.x0 + th / 2.0;
-                for _ in 0..MAX_DECO_STEPS {
+                for _ in 0..self.steps() {
                     if x > r.x1 - th / 2.0 + 1e-9 && !p.elements().is_empty() {
                         break;
                     }
