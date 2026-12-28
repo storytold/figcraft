@@ -431,7 +431,7 @@ fn matches(name: &str, q: &str) -> bool {
 }
 
 /// A fingerprint of what the session read for the listed libraries.
-fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
+pub(crate) fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for l in library::listed_links(doc) {
         l.id.hash(&mut h);

@@ -1,3 +1,6 @@
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use figcraft_doc::NodeId;
 
 use crate::theme::compact_label_font;
@@ -19,6 +22,71 @@ pub enum PaletteTab {
 
 /// The Actions palette's content height (the frame adds its own 8 px margins).
 const PALETTE_H: f32 = 450.0;
+/// Maximum asset rows shown per section in the unified All tab.
+const ALL_ASSET_LIMIT: usize = 8;
+/// Maximum asset rows shown per section in the Assets tab.
+const ASSETS_TAB_LIMIT: usize = 60;
+/// Maximum new component thumbnails rasterized per frame in the palette.
+const PALETTE_THUMBS_PER_FRAME: usize = 2;
+/// Maximum new text-style previews rasterized per frame in the palette.
+const PALETTE_FONTS_PER_FRAME: usize = 4;
+
+#[derive(Clone, PartialEq, Eq)]
+struct PaletteCacheKey {
+    uid: Option<u64>,
+    revision: u64,
+    tab: PaletteTab,
+    q: String,
+    libraries: u64,
+    recents: u64,
+    plugins_installs: u64,
+    shortcuts: u64,
+    lang: &'static str,
+    hosted: (bool, bool),
+}
+
+struct PaletteCache {
+    key: PaletteCacheKey,
+    sections: Vec<(String, Vec<ActionRow>)>,
+}
+
+fn palette_cache_key(app: &FigApp, q: &str, tab: PaletteTab) -> PaletteCacheKey {
+    let (uid, revision, libraries, doc_hosted) = match app.session.ds() {
+        Ok(ds) => (Some(ds.uid), ds.revision, crate::assets_panel::libraries_key(app, &ds.doc), ds.hosted),
+        Err(_) => (None, 0, 0, false),
+    };
+    let mut recents_h = std::collections::hash_map::DefaultHasher::new();
+    app.session.prefs.recent_actions.hash(&mut recents_h);
+    let mut shortcuts_h = std::collections::hash_map::DefaultHasher::new();
+    for b in figcraft_engine::keymap::custom() {
+        std::ptr::from_ref(b).hash(&mut shortcuts_h);
+    }
+    PaletteCacheKey {
+        uid,
+        revision,
+        tab,
+        q: q.to_string(),
+        libraries,
+        recents: recents_h.finish(),
+        plugins_installs: app.session.plugins.installs,
+        shortcuts: shortcuts_h.finish(),
+        lang: i18n::current_code(),
+        hosted: (doc_hosted, app.session.front_is_hosted()),
+    }
+}
+
+fn cached_palette_sections(ctx: &egui::Context, app: &FigApp, q: &str, tab: PaletteTab) -> Arc<PaletteCache> {
+    let key = palette_cache_key(app, q, tab);
+    let id = Id::unique("palette_sections_cache");
+    if let Some(hit) = ctx.data(|d| d.get_temp::<Arc<PaletteCache>>(id))
+        && hit.key == key
+    {
+        return hit;
+    }
+    let built = Arc::new(PaletteCache { key, sections: palette_sections(app, q, tab) });
+    ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&built)));
+    built
+}
 
 /// Open the Actions palette afresh (empty search, All tab, first row highlighted), or close it.
 pub fn set_palette(ui: &mut crate::UiState, open: bool) {
@@ -161,18 +229,19 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                     }
                 });
                 ui.add_space(4.0);
-                let sections = palette_sections(app, &q, app.ui.palette_tab);
+                let cached = cached_palette_sections(ui.ctx(), app, &q, app.ui.palette_tab);
+                let sections = &cached.sections;
                 let count = sections.iter().map(|(_, rows)| rows.len()).sum::<usize>();
                 // At either end it stays where it was.
                 let hi = (app.ui.palette_hi as i64 + step).clamp(0, count.saturating_sub(1) as i64) as usize;
                 app.ui.palette_hi = hi;
                 // The pointer moving over a row moves the highlight there.
                 let pointer_moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
-                let mut thumb_budget = 8;
-                let mut font_budget = 8;
+                let mut thumb_budget = PALETTE_THUMBS_PER_FRAME;
+                let mut font_budget = PALETTE_FONTS_PER_FRAME;
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                     let mut i = 0;
-                    for (name, rows) in &sections {
+                    for (name, rows) in sections {
                         section(ui, &t, name, |ui| {
                             for row in rows {
                                 let resp = draw_row(ui, &t, app, row, i == hi, &mut thumb_budget, &mut font_budget);
@@ -248,10 +317,10 @@ pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(S
             let mut out = vec![(tr("Layers").to_string(), layer_row(app, q).into_iter().collect())];
             out.push((tr("Recents").to_string(), recents));
             out.extend(command_sections(q));
-            out.extend(asset_sections(app, q));
+            out.extend(asset_sections(app, q, ALL_ASSET_LIMIT));
             out
         }
-        PaletteTab::Assets => asset_sections(app, q),
+        PaletteTab::Assets => asset_sections(app, q, ASSETS_TAB_LIMIT),
         PaletteTab::Plugins => Vec::new(),
     };
     if tab != PaletteTab::Assets && super::PLUGINS_RUN {
@@ -764,14 +833,16 @@ fn style_search_extra(kind: &figcraft_doc::StyleKind, desc: &str, lib_name: Opti
     format!("{} {desc} {kind_words} {font}", lib_name.unwrap_or(""))
 }
 
-/// This file's components, its libraries' components and styles, and its own styles, filtered by the query.
-fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
+/// This file's components, its libraries' components and styles, and its own styles, filtered by
+/// the query and capped at `limit` rows per section.
+fn asset_sections(app: &FigApp, q: &str, limit: usize) -> Vec<(String, Vec<ActionRow>)> {
     let ql = q.trim().to_lowercase();
     let Ok(doc) = app.session.doc() else { return Vec::new() };
-    let rank = |rows: &mut Vec<ActionRow>| {
+    let rank_and_cap = |rows: &mut Vec<ActionRow>| {
         if !ql.is_empty() {
             rows.sort_by_cached_key(|row| (!row.label.to_lowercase().starts_with(&ql), row.label.chars().count()));
         }
+        rows.truncate(limit);
     };
     let mut components: Vec<ActionRow> = figcraft_engine::library::local_components(doc)
         .iter()
@@ -784,12 +855,12 @@ fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
             visual: RowVisual::Component { library: None, id: n.id, set: matches!(n.kind, figcraft_doc::NodeKind::ComponentSet { .. }) },
         })
         .collect();
-    rank(&mut components);
+    rank_and_cap(&mut components);
     let mut styles: Vec<ActionRow> = figcraft_engine::library::local_styles(doc)
         .filter(|s| matches(&ql, &s.name, &style_search_extra(&s.kind, &s.description, None)))
         .map(|s| ActionRow { key: format!("style:{}", s.id), label: s.name.clone(), hint: style_hint(&s.kind), visual: style_visual(&s.kind) })
         .collect();
-    rank(&mut styles);
+    rank_and_cap(&mut styles);
     let mut out = Vec::new();
     if !components.is_empty() {
         out.push((tr("Components").to_string(), components));
@@ -820,7 +891,6 @@ fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
                 visual: RowVisual::Component { library: Some(l.id.clone()), id: a.id, set: a.set },
             })
             .collect();
-        rank(&mut comp_rows);
         let mut style_rows: Vec<ActionRow> = lib
             .doc
             .styles
@@ -834,10 +904,24 @@ fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
                 visual: style_visual(&s.kind),
             })
             .collect();
-        rank(&mut style_rows);
-        comp_rows.extend(style_rows);
-        if !comp_rows.is_empty() {
-            out.push((lib.manifest.name.clone(), comp_rows));
+        let rows = if !ql.is_empty() {
+            comp_rows.extend(style_rows);
+            rank_and_cap(&mut comp_rows);
+            comp_rows
+        } else if comp_rows.len() + style_rows.len() > limit {
+            let style_take = style_rows.len().min(limit / 2);
+            let comp_take = comp_rows.len().min(limit - style_take);
+            let extra_styles = style_rows.len().min(limit - comp_take);
+            comp_rows.truncate(comp_take);
+            style_rows.truncate(extra_styles);
+            comp_rows.extend(style_rows);
+            comp_rows
+        } else {
+            comp_rows.extend(style_rows);
+            comp_rows
+        };
+        if !rows.is_empty() {
+            out.push((lib.manifest.name.clone(), rows));
         }
     }
     if !styles.is_empty() {

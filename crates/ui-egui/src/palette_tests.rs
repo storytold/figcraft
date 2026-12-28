@@ -801,3 +801,53 @@ fn compact_labels_match_the_nested_layer_font() {
     u.app.ui.shortcuts_tab = figcraft_engine::keymap::Group::Selection;
     assert_eq!(painted_font(&mut u, "Selection"), font);
 }
+
+/// Large libraries are capped per section (tighter in All, broader in Assets) while still
+/// ranking exact/prefix matches first so any named component or style remains findable.
+#[test]
+fn large_library_asset_sections_are_capped_and_exact_matches_still_surface() {
+    let mut lib = Session::new();
+    lib.execute("file.rename", &json!({"name": "Huge Kit"})).unwrap();
+    for i in 0..70 {
+        let name = if i == 65 { "Target Button".to_string() } else { format!("Button Item {i:03}") };
+        let f = lib.execute("frame.create", &json!({"x": (i % 10) * 50, "y": (i / 10) * 50, "width": 40, "height": 40, "name": name})).unwrap();
+        lib.execute("component.create", &json!({"ids": [f["id"]]})).unwrap();
+    }
+    for i in 0..20 {
+        let name = if i == 17 { "Target Accent".to_string() } else { format!("Color Token {i:02}") };
+        lib.execute("style.create", &json!({"type": "paint", "name": name, "value": "#3366FF"})).unwrap();
+    }
+    lib.execute("library.publish", &json!({})).unwrap();
+    let path = std::env::temp_dir().join(format!("figcraft-ui-palette-cap-{}-{:?}.figcraft", std::process::id(), std::thread::current().id()));
+    lib.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+
+    let mut u = Ui::new(Session::new());
+    u.app.session.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
+
+    let kit_rows = |tab, q| -> Vec<String> {
+        crate::menus::palette_sections(&u.app, q, tab)
+            .into_iter()
+            .find(|(sec, _)| sec == "Huge Kit")
+            .map(|(_, rows)| rows.into_iter().map(|r| r.label).collect())
+            .unwrap_or_default()
+    };
+
+    // Empty query and broad query are capped in All and Assets.
+    assert!(kit_rows(crate::menus::PaletteTab::All, "").len() <= 8, "empty All caps library section");
+    assert!(kit_rows(crate::menus::PaletteTab::All, "button").len() <= 8, "broad All search caps library section");
+    assert!(kit_rows(crate::menus::PaletteTab::Assets, "").len() <= 60, "empty Assets caps library section");
+    assert!(kit_rows(crate::menus::PaletteTab::Assets, "button").len() <= 60, "broad Assets search caps library section");
+
+    // Specific queries still surface both components and styles past the cap boundary.
+    assert_eq!(kit_rows(crate::menus::PaletteTab::All, "target button").first().map(String::as_str), Some("Target Button"));
+    assert_eq!(kit_rows(crate::menus::PaletteTab::All, "target accent").first().map(String::as_str), Some("Target Accent"));
+
+    // Drawing several frames with the palette open reuses the cached sections cleanly.
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.frame(vec![]);
+    u.frame(vec![Event::Text("button".into())]);
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.palette.as_deref(), Some("button"));
+
+    let _ = std::fs::remove_file(path);
+}
