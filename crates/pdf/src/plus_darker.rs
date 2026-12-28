@@ -179,6 +179,14 @@ impl Exporter<'_> {
             width: view.width.saturating_add(left + room(pr.x1 - vr.x1)),
             height: view.height.saturating_add(top + room(pr.y1 - vr.y1)),
         };
+        // Both passes redraw the padded surface. Refuse before either render
+        // when the remaining allowance cannot cover the pair.
+        let pixels = u64::from(around.width).saturating_mul(u64::from(around.height)).saturating_mul(2);
+        let used = self.backdrop_px.get().saturating_add(pixels);
+        if used > crate::draw::MAX_BACKDROP_PIXELS {
+            return None;
+        }
+        self.backdrop_px.set(used);
         let area = tiny_skia::IntRect::from_xywh(i32::try_from(left).ok()?, i32::try_from(top).ok()?, view.width, view.height)?;
         reads_outside = reads_outside && chain_fits(&self.scopes, &around);
         let mut scene = doc.clone();

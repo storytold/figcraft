@@ -191,7 +191,12 @@ fn rect_finite(r: Rect) -> bool {
 }
 
 fn write(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
-    craft_pdf::write::guard(|| write_inner(doc, pages, opts))
+    craft_pdf::write::guard(|| {
+        // Keep raster work separate so a rejected vector fill cannot consume the
+        // vector allowance for a later small fill. Never publish missing paint.
+        figcraft_render::pattern::with_raster_budget(draw::MAX_PATTERN_LAYERS, || write_inner(doc, pages, opts))
+            .ok_or_else(|| PdfError::Write("raster pattern work limit exceeded".into()))?
+    })
 }
 
 fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {

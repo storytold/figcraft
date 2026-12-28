@@ -20,6 +20,36 @@ pub const MAX_DEPTH: u32 = figcraft_doc::MAX_PATTERN_DEPTH;
 
 thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    static RASTER_WORK: Cell<Option<u64>> = const { Cell::new(None) };
+    static REFUSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Bound every raster pattern tile drawn synchronously by one export, including
+/// nested source paints. None indicates that the complete result must be discarded.
+pub fn with_raster_budget<T>(limit: u64, draw: impl FnOnce() -> T) -> Option<T> {
+    struct Restore(Option<u64>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RASTER_WORK.with(|w| w.set(self.0));
+            REFUSED.with(|r| r.set(self.1));
+        }
+    }
+    let _restore = Restore(RASTER_WORK.with(|w| w.replace(Some(limit))), REFUSED.with(|r| r.replace(false)));
+    let value = draw();
+    (!REFUSED.with(Cell::get)).then_some(value)
+}
+
+fn allow_tile_work(cost: impl FnOnce() -> u64) -> bool {
+    let Some(left) = RASTER_WORK.with(Cell::get) else { return true };
+    if REFUSED.with(Cell::get) {
+        return false;
+    }
+    if let Some(next) = left.checked_sub(cost()) {
+        RASTER_WORK.with(|w| w.set(Some(next)));
+        return true;
+    }
+    REFUSED.with(|r| r.set(true));
+    false
 }
 
 /// Run `f` one pattern level deeper; `None` past [`MAX_DEPTH`].
@@ -53,6 +83,9 @@ pub fn cell_pixmap(
     }
     let src = doc.node(NodeId(pt.source)).filter(|n| !n.is_page())?;
     let cell = pt.cell(src.width, src.height, w, h)?;
+    if !allow_tile_work(|| (doc.subtree(src.id).len() as u64).saturating_mul(cell.tiles.len() as u64)) {
+        return None;
+    }
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let k = scale.min(MAX_CELL_PX / cell.size.0.max(cell.size.1));
     // Whole pixels, not counting rounding noise in the size (a box refitted to turned layers).
@@ -99,4 +132,18 @@ pub fn prepare(doc: &Document, pt: &PatternPaint, w: f64, h: f64, scale: f64, ti
     let (pix, cell, (kx, ky)) = cell_pixmap(doc, pt, w, h, scale, time, shader_time)?;
     let transform = Transform::from_row((1.0 / kx) as f32, 0.0, 0.0, (1.0 / ky) as f32, cell.origin.0 as f32, cell.origin.1 as f32);
     Some(Prepared::Pattern { pixmap: Arc::new(pix), mode: SpreadMode::Repeat, quality: FilterQuality::Bilinear, opacity, transform })
+}
+
+#[cfg(test)]
+#[test]
+fn nested_raster_patterns_share_the_export_budget() {
+    let result = with_raster_budget(5, || {
+        assert!(allow_tile_work(|| 3));
+        assert_eq!(nested(|| Some(allow_tile_work(|| 2))), Some(true));
+        assert!(!allow_tile_work(|| 1));
+        assert!(!allow_tile_work(|| panic!("do not rescan after refusal")));
+    });
+    assert_eq!(result, None);
+    assert_eq!(with_raster_budget(5, || allow_tile_work(|| 5)), Some(true));
+    assert!(allow_tile_work(|| panic!("ordinary drawing needs no export scan")));
 }

@@ -71,7 +71,7 @@ pub(crate) struct Exporter<'a> {
 pub(crate) const MAX_BACKDROP_PIXELS: u64 = 1 << 32;
 /// Most layers (counting every tile and repeat) pattern fills may draw in one export; a pattern
 /// past it is drawn as an image of the paint instead.
-const MAX_PATTERN_LAYERS: u64 = 4_000_000;
+pub(crate) const MAX_PATTERN_LAYERS: u64 = 4_000_000;
 
 pub(crate) fn to_xf(a: Affine) -> Transform {
     let c = a.as_coeffs();
@@ -688,13 +688,17 @@ impl<'a> Exporter<'a> {
         let PaintSize { width: w, height: h } = size;
         let doc = self.doc;
         let Some(src) = doc.node(NodeId(pt.source)).filter(|n| !n.is_page()) else { return true };
-        if doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| n.effects.iter().any(|e| e.shows()) || uses_plus_darker(n)) {
+        if self.pattern_layers >= MAX_PATTERN_LAYERS {
+            return false;
+        }
+        let source = doc.subtree(src.id);
+        if source.iter().filter_map(|i| doc.node(*i)).any(|n| n.effects.iter().any(|e| e.shows()) || uses_plus_darker(n)) {
             return false;
         }
         let Some(cell) = pt.cell(src.width, src.height, w, h) else { return true };
         // Every tile draws the source again, and a source's own patterns draw theirs inside: the
         // total over the export is bounded, and the paint falls back to an image past it.
-        let work = (doc.subtree(src.id).len() as u64).saturating_mul(cell.tiles.len() as u64);
+        let work = (source.len() as u64).saturating_mul(cell.tiles.len() as u64);
         let next = self.pattern_layers.saturating_add(work);
         if next > MAX_PATTERN_LAYERS {
             return false;
