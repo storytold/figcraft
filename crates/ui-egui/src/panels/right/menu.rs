@@ -230,6 +230,80 @@ pub(crate) fn submenu(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
     a11y::submenu(&resp, label, shown.is_some());
 }
 
+/// A checkable popup menu item lined up with [`menu_check`] that opens a submenu of `content`
+/// beside it, with an optional muted trailing label `trail` before the chevron.
+pub(crate) fn submenu_check(ui: &mut Ui, on: bool, label: &str, trail: &str, content: impl FnOnce(&mut Ui)) {
+    const CHEVRON: f32 = 12.0;
+    const TRAIL_GAP: f32 = 6.0;
+    let rtl = crate::widgets::rtl(ui);
+    let t = Tokens::get(ui.ctx());
+    let trail_galley = (!trail.is_empty()).then(|| ui.painter().layout_no_wrap(trail.to_owned(), regular(11.0), Color32::PLACEHOLDER));
+    let trail_w = trail_galley.as_ref().map_or(0.0, |g| g.size().x + TRAIL_GAP);
+    let art_w = CHEVRON + trail_w;
+    let shown_label = format!("{}{label}", if on { "✓ " } else { "    " });
+    let resp = lit_row(
+        ui,
+        &shown_label,
+        "",
+        art_w,
+        0.0,
+        |p, r, col, hovered| {
+            let (cx, tx) = if rtl {
+                (r.min.x + MENU_PAD, r.min.x + MENU_PAD + CHEVRON + TRAIL_GAP)
+            } else {
+                let cx = r.max.x - MENU_PAD - CHEVRON;
+                let tx = trail_galley.as_ref().map_or(cx, |g| cx - TRAIL_GAP - g.size().x);
+                (cx, tx)
+            };
+            if let Some(g) = trail_galley {
+                let tc = if hovered { t.menu_text } else { t.text_secondary };
+                p.galley(pos2(tx, r.center().y - g.size().y / 2.0), g, tc);
+            }
+            let at = Rect::from_min_size(pos2(cx, r.center().y - CHEVRON / 2.0), vec2(CHEVRON, CHEVRON));
+            crate::icons::paint(p, at, if rtl { crate::icons::Icon::ChevronLeft } else { crate::icons::Icon::ChevronRight }, col);
+        },
+        false,
+    );
+    let id = egui::containers::menu::SubMenu::id_from_widget_id(resp.id);
+    // A click on the scroll bar of a tall submenu leaves it open; its items close it.
+    let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).style(menu_style);
+    let mut escape_closed = false;
+    let shown = egui::containers::menu::SubMenu::new().config(config).show(ui, &resp, |ui| {
+        if ui.is_sizing_pass() {
+            ui.set_max_width(MENU_MIN_W);
+        }
+        fitted(ui, id.with("menu_rows"), id.with("scroll_bar"), content);
+        // egui's Popup closes the whole menu stack on Escape; consume it here so the first Escape
+        // closes only this submenu and returns focus to the parent row.
+        if !ui.is_sizing_pass()
+            && egui::containers::menu::MenuState::is_deepest_open_sub_menu(ui.ctx(), id)
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            escape_closed = true;
+        }
+    });
+    if escape_closed {
+        egui::containers::menu::MenuState::from_ui(ui, |state, _| {
+            if state.open_item == Some(id) {
+                state.open_item = None;
+            }
+        });
+        ui.ctx().memory_mut(|m| m.request_focus(resp.id));
+        ui.ctx().request_repaint();
+    }
+    if shown.as_ref().is_some_and(|s| ui.input(|i| i.pointer.any_click()) && !s.response.clicked_elsewhere()) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.data_mut(|d| d.insert_temp(submenu_clicked(), pass));
+    }
+    a11y::submenu(&resp, label, shown.is_some() && !escape_closed);
+    if !trail.is_empty() {
+        a11y::describe(&resp, trail);
+    }
+    if on {
+        a11y::describe(&resp, tr("In use"));
+    }
+}
+
 /// Where [`submenu`] keeps the pass in which a click last landed in one, for [`row_menu`].
 fn submenu_clicked() -> Id {
     Id::unique("figcraft_submenu_clicked")
@@ -254,13 +328,13 @@ pub(crate) fn menu_row_width(label_w: f32, trail: f32) -> f32 {
 /// A menu row (see [`menu_item_with`]); its response tells hovering too. It spans the menu and
 /// is at least as wide as its label, shortcut and art.
 pub fn menu_row(ui: &mut Ui, label: &str, shortcut: &str, art_w: f32, art: impl FnOnce(&egui::Painter, Rect, Color32)) -> egui::Response {
-    lit_row(ui, label, shortcut, art_w, 0.0, art, false)
+    lit_row(ui, label, shortcut, art_w, 0.0, |p, r, col, _| art(p, r, col), false)
 }
 
 /// A plain menu row highlighted when `lit`, as if hovered: the row Up and Down are on in a menu
 /// whose search field keeps the keyboard.
 pub(crate) fn menu_row_lit(ui: &mut Ui, label: &str, lit: bool) -> egui::Response {
-    lit_row(ui, label, "", 0.0, 0.0, |_, _, _| {}, lit)
+    lit_row(ui, label, "", 0.0, 0.0, |_, _, _, _| {}, lit)
 }
 
 fn lit_row(
@@ -269,7 +343,7 @@ fn lit_row(
     shortcut: &str,
     art_w: f32,
     lead: f32,
-    art: impl FnOnce(&egui::Painter, Rect, Color32),
+    art: impl FnOnce(&egui::Painter, Rect, Color32, bool),
     lit: bool,
 ) -> egui::Response {
     let t = Tokens::get(ui.ctx());
@@ -309,7 +383,7 @@ fn lit_row(
     }
     // In RTL, anchor right-aligned trailing artwork near the reading end (left) so it stays opposite the label.
     let art_r = if rtl && art_w > 0.0 { Rect::from_min_max(r.min, pos2((r.min.x + art_w + MENU_PAD).min(r.max.x), r.max.y)) } else { r };
-    art(ui.painter(), art_r, col);
+    art(ui.painter(), art_r, col, hovered);
     resp
 }
 
@@ -385,7 +459,7 @@ const CHECK_COL: f32 = 14.0;
 /// not move against the unchecked ones.
 pub fn menu_icon_item(ui: &mut Ui, icon: Option<crate::icons::Icon>, on: Option<bool>, label: &str, shortcut: &str) -> bool {
     let rtl = crate::widgets::rtl(ui);
-    let paint = |p: &egui::Painter, r: Rect, col: Color32| {
+    let paint = |p: &egui::Painter, r: Rect, col: Color32, _| {
         if on == Some(true) {
             let mark = p.layout_no_wrap("✓".to_owned(), regular(11.5), col);
             let x = if rtl { r.max.x - MENU_PAD - mark.size().x } else { r.min.x + MENU_PAD };
@@ -419,7 +493,7 @@ mod tests {
                     "",
                     64.0,
                     0.0,
-                    |_pt, r, _| {
+                    |_pt, r, _, _| {
                         art_rect = Some(r);
                     },
                     false,

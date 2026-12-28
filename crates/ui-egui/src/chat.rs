@@ -196,6 +196,8 @@ pub enum Action {
     Use(usize),
     /// Choose this model on the active provider.
     UseModel(String),
+    /// Choose this model and thinking / reasoning level on the active provider.
+    UseModelReasoning(String, Reasoning),
     Remove(usize),
     /// Select this layer on the canvas (a chip was clicked).
     SelectLayer(u64),
@@ -1992,17 +1994,22 @@ impl Chat {
             }
             return;
         };
-        // The chip names the model; a subscription on its default model names the program.
-        let text = if p.model.is_empty() { p.name.clone() } else { p.model.clone() };
-        let full = if p.model.is_empty() { format!("{} · {}", p.name, tr(p.model_label())) } else { format!("{} · {}", p.name, p.model) };
-        let max = (ui.available_width() - 100.0).max(60.0);
+        // The chip names the model (and active thinking effort when non-Auto); a subscription on
+        // its default model names the program.
+        let base_text = if p.model.is_empty() { p.name.clone() } else { p.model.clone() };
+        let active_eff = p.effective_reasoning(&p.model).filter(|r| *r != Reasoning::Auto);
+        let text = if let Some(r) = active_eff { format!("{base_text} · {}", reasoning_label(r)) } else { base_text.clone() };
+        let full = if p.model.is_empty() { format!("{} · {}", p.name, tr(p.model_label())) } else { format!("{} · {text}", p.name) };
+        let max = (ui.available_width() - 140.0).max(80.0);
         let shown = widgets::elide_font(ui, &text, max - 18.0, regular(10.5));
         let resp = pill(ui, t, &format!("{shown} ▾"), false);
         a11y::menu_button(&resp, &trf("Model: {model}", &[("model", &full)]), a11y::menu_open(&resp));
         let resp = resp.on_hover_text(&full);
-        let models = p.models.clone();
+        let models: Vec<(String, &'static [Reasoning], Option<Reasoning>)> =
+            p.models.iter().map(|m| (m.clone(), p.model_thinking_choices(m), p.effective_reasoning(m))).collect();
         let current = p.model.clone();
         let cli = p.kind.is_cli();
+        let has_submenus = models.iter().any(|(_, choices, _)| !choices.is_empty());
         let others: Vec<(usize, String)> = self
             .agents
             .providers
@@ -2011,33 +2018,72 @@ impl Chat {
             .filter(|(i, _)| *i != self.agents.active)
             .map(|(i, p)| (i, format!("{} · {}", p.name, if p.model.is_empty() { tr(p.model_label()) } else { p.model.as_str() })))
             .collect();
-        crate::right::menu_popup(&resp).show(|ui| {
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                if cli && crate::right::menu_item(ui, &check_mark(current.is_empty(), tr("Default model")), "") {
+        let effort_submenu = |ui: &mut Ui, id: &str, is_current: bool, choices: &[Reasoning], eff: Option<Reasoning>, action: &mut Option<Action>| {
+            egui::Frame::NONE.inner_margin(Margin::symmetric(8, 2)).show(ui, |ui| {
+                let heading = ui.label(RichText::new(tr("Thinking effort")).font(regular(10.0)).color(t.text_secondary));
+                a11y::label(&heading, tr("Thinking effort"));
+            });
+            for &r in choices {
+                if crate::right::menu_check(ui, is_current && eff == Some(r), reasoning_label(r), "") {
+                    *action = Some(Action::UseModelReasoning(id.to_string(), r));
+                    ui.close();
+                }
+            }
+        };
+        let mut rows = |ui: &mut Ui| {
+            if cli {
+                let is_current = current.is_empty();
+                let picked = if has_submenus {
+                    crate::right::menu_check(ui, is_current, tr("Default model"), "")
+                } else {
+                    crate::right::menu_item(ui, &check_mark(is_current, tr("Default model")), "")
+                };
+                if picked {
                     *action = Some(Action::UseModel(String::new()));
                     ui.close();
                 }
-                for m in &models {
-                    if crate::right::menu_item(ui, &check_mark(*m == current, m), "") {
-                        *action = Some(Action::UseModel(m.clone()));
+            }
+            for (id, choices, eff) in &models {
+                let is_current = *id == current;
+                if choices.is_empty() {
+                    let picked = if has_submenus {
+                        crate::right::menu_check(ui, is_current, id, "")
+                    } else {
+                        crate::right::menu_item(ui, &check_mark(is_current, id), "")
+                    };
+                    if picked {
+                        *action = Some(Action::UseModel(id.clone()));
+                        ui.close();
+                    }
+                } else {
+                    let trail = if is_current { eff.filter(|r| *r != Reasoning::Auto).map(reasoning_label).unwrap_or("") } else { "" };
+                    crate::right::submenu_check(ui, is_current, id, trail, |ui| {
+                        effort_submenu(ui, id, is_current, choices, *eff, action);
+                    });
+                }
+            }
+            if !others.is_empty() {
+                ui.separator();
+                for (i, label) in &others {
+                    if crate::right::menu_item(ui, label, "") {
+                        *action = Some(Action::Use(*i));
                         ui.close();
                     }
                 }
-                if !others.is_empty() {
-                    ui.separator();
-                    for (i, label) in &others {
-                        if crate::right::menu_item(ui, label, "") {
-                            *action = Some(Action::Use(*i));
-                            ui.close();
-                        }
-                    }
-                }
-                ui.separator();
-                if crate::right::menu_item(ui, tr("Manage connections…"), "") {
-                    *action = Some(Action::OpenSettings);
-                    ui.close();
-                }
-            });
+            }
+            ui.separator();
+            if crate::right::menu_item(ui, tr("Manage connections…"), "") {
+                *action = Some(Action::OpenSettings);
+                ui.close();
+            }
+        };
+        crate::right::menu_popup(&resp).show(|ui| {
+            // `menu_popup` already scrolls when tall; an inner ScrollArea interferes with `SubMenu`.
+            if has_submenus {
+                rows(ui);
+            } else {
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, rows);
+            }
         });
     }
 
@@ -2312,6 +2358,17 @@ impl Chat {
 }
 
 // ---- Pieces --------------------------------------------------------------------------------
+
+/// Translated label for a thinking / reasoning effort level.
+fn reasoning_label(r: Reasoning) -> &'static str {
+    match r {
+        Reasoning::Auto => tr("Auto"),
+        Reasoning::Off => tr("None"),
+        Reasoning::Low => tr("Low"),
+        Reasoning::Medium => tr("Medium"),
+        Reasoning::High => tr("High"),
+    }
+}
 
 /// Lay `add` out between the panel's side margins.
 fn inset<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -3309,6 +3366,13 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
         Some(Action::UseModel(m)) => {
             if let Some(p) = app.chat.agents.active_mut() {
                 p.model = m;
+            }
+            app.chat.push_provider();
+        }
+        Some(Action::UseModelReasoning(m, r)) => {
+            if let Some(p) = app.chat.agents.active_mut() {
+                p.model = m;
+                p.reasoning = r;
             }
             app.chat.push_provider();
         }

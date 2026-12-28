@@ -233,6 +233,25 @@ impl Provider {
         if self.model.trim().is_empty() { "Default model" } else { self.model.as_str() }
     }
 
+    /// Thinking / reasoning effort levels supported for `model_id` on this provider.
+    ///
+    /// Returns an empty slice when effort cannot be configured for this provider or model.
+    /// CLI subscriptions opt in once upstream CLI reasoning forwarding lands.
+    pub fn model_thinking_choices(&self, model_id: &str) -> &'static [Reasoning] {
+        if self.kind == ApiKind::OpenAiCompletions && !model_id.trim().is_empty() { Reasoning::CHOICES } else { &[] }
+    }
+
+    /// The active reasoning effort for `model_id`, or `None` when `model_id` has no configurable
+    /// thinking effort choices. Falls back to [`Reasoning::Auto`] when the stored value is not
+    /// in [`Self::model_thinking_choices`].
+    pub fn effective_reasoning(&self, model_id: &str) -> Option<Reasoning> {
+        let choices = self.model_thinking_choices(model_id);
+        if choices.is_empty() {
+            return None;
+        }
+        if choices.contains(&self.reasoning) { Some(self.reasoning) } else { Some(Reasoning::Auto) }
+    }
+
     /// A connection to the preset, with its model filled in later by [`pick_model`].
     pub fn from_preset(preset: &Preset) -> Self {
         Self::new(preset.name, preset.kind, preset.base_url)
@@ -533,6 +552,29 @@ mod tests {
         let local = ids(&["nomic-embed", "llama4"]);
         assert_eq!(pick_model(&[], &local).as_deref(), Some("llama4"), "not an embedding model");
         assert_eq!(pick_model(&["x"], &[]), None);
+    }
+
+    #[test]
+    fn thinking_effort_choices_follow_provider_kind_and_model_id() {
+        let mut p = Provider::new("OpenAI", ApiKind::OpenAiCompletions, "https://example.test/v1");
+        assert_eq!(p.model_thinking_choices("gpt-5.5"), Reasoning::CHOICES);
+        assert_eq!(p.effective_reasoning("gpt-5.5"), Some(Reasoning::Auto));
+        p.reasoning = Reasoning::High;
+        assert_eq!(p.effective_reasoning("gpt-5.5"), Some(Reasoning::High));
+
+        assert!(p.model_thinking_choices("").is_empty());
+        assert!(p.model_thinking_choices("   ").is_empty());
+        assert_eq!(p.effective_reasoning("   "), None);
+
+        p.kind = ApiKind::AnthropicMessages;
+        assert!(p.model_thinking_choices("claude-sonnet-4-5").is_empty());
+        assert_eq!(p.effective_reasoning("claude-sonnet-4-5"), None);
+
+        for cli in SUBSCRIPTIONS {
+            let cli_p = Provider::from_cli(cli);
+            assert!(cli_p.model_thinking_choices("default").is_empty(), "{:?}", cli.kind);
+            assert_eq!(cli_p.effective_reasoning("default"), None, "{:?}", cli.kind);
+        }
     }
 
     #[test]
