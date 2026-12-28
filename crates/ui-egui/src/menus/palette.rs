@@ -12,7 +12,7 @@ use super::{
 };
 
 /// The Actions palette's tab.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum PaletteTab {
     #[default]
     All,
@@ -196,6 +196,7 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                     app.ui.palette_hi = 0;
                 }
                 ui.add_space(4.0);
+                let prev_tab = app.ui.palette_tab;
                 // Tabs: All, Assets, Plugins & widgets.
                 let tabs = [(PaletteTab::All, tr("All")), (PaletteTab::Assets, tr("Assets")), (PaletteTab::Plugins, tr("Plugins & widgets"))];
                 if tab_step != 0 {
@@ -239,7 +240,14 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                 let pointer_moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
                 let mut thumb_budget = PALETTE_THUMBS_PER_FRAME;
                 let mut font_budget = PALETTE_FONTS_PER_FRAME;
-                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                let to_top = r.changed()
+                    || app.ui.palette_tab != prev_tab
+                    || ui.data_mut(|d| d.remove_temp::<bool>(Id::unique("palette_scroll_top"))).unwrap_or(false);
+                let mut scroll = egui::ScrollArea::vertical().id_salt(("palette_scroll", app.ui.palette_tab)).max_height(360.0);
+                if to_top {
+                    scroll = scroll.vertical_scroll_offset(0.0);
+                }
+                scroll.show(ui, |ui| {
                     let mut i = 0;
                     for (name, rows) in sections {
                         section(ui, &t, name, |ui| {
@@ -293,6 +301,18 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
         return;
     }
     if let Some(key) = run {
+        ctx.data_mut(|d| d.insert_temp(Id::unique("palette_scroll_top"), true));
+        if let Some(target) = key.strip_prefix("tab:") {
+            app.ui.palette = Some(q);
+            app.ui.palette_tab = match target {
+                "assets" => PaletteTab::Assets,
+                "plugins" => PaletteTab::Plugins,
+                _ => app.ui.palette_tab,
+            };
+            app.ui.palette_hi = 0;
+            ctx.request_repaint();
+            return;
+        }
         app.ui.palette = None;
         // Option (macOS) or Ctrl held while confirming a component swaps the selected instance.
         let m = run_mods.unwrap_or_else(|| ctx.input(|i| i.modifiers));
@@ -301,6 +321,9 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
             run_action(app, &key);
         }
         return;
+    }
+    if close {
+        ctx.data_mut(|d| d.insert_temp(Id::unique("palette_scroll_top"), true));
     }
     app.ui.palette = if close { None } else { Some(q) };
 }
@@ -317,10 +340,10 @@ pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(S
             let mut out = vec![(tr("Layers").to_string(), layer_row(app, q).into_iter().collect())];
             out.push((tr("Recents").to_string(), recents));
             out.extend(command_sections(q));
-            out.extend(asset_sections(app, q, ALL_ASSET_LIMIT));
+            out.extend(asset_sections(app, q, ALL_ASSET_LIMIT, true));
             out
         }
-        PaletteTab::Assets => asset_sections(app, q, ASSETS_TAB_LIMIT),
+        PaletteTab::Assets => asset_sections(app, q, ASSETS_TAB_LIMIT, false),
         PaletteTab::Plugins => Vec::new(),
     };
     if tab != PaletteTab::Assets && super::PLUGINS_RUN {
@@ -363,7 +386,7 @@ fn layer_row(app: &FigApp, q: &str) -> Option<ActionRow> {
 
 /// Run a palette row: `command:<id>`, `plugin:<plugin>/<command>`, `widget:<plugin>`,
 /// `component:<node>`, `library:<node>/<library>`, `style:<id>`, `libstyle:<id>/<library>` or
-/// `layer:<node>`.
+/// `layer:<node>`. (`tab:*` pivots are handled in [`palette`] so the panel stays open.)
 pub(crate) fn run_action(app: &mut FigApp, key: &str) {
     if let Some(node) = key.strip_prefix("layer:") {
         // A page opens; a layer's page opens (as Go to page does, so the page left keeps its
@@ -495,6 +518,7 @@ pub(crate) fn shortcut_action(app: &mut FigApp, id: &str, action: ShortcutAction
 /// Leading visual shown on a palette row.
 pub(crate) enum RowVisual {
     None,
+    SlotIcon(crate::icons::Icon),
     /// The plugin whose tile (its icon, else its first letter) leads the row.
     Plugin(String),
     Component {
@@ -549,6 +573,10 @@ fn draw_row(
     let slot = Rect::from_center_size(pos2(r.min.x + 28.0, r.center().y), vec2(36.0, 24.0));
     let label_x = match &row.visual {
         RowVisual::None => r.min.x + 10.0,
+        RowVisual::SlotIcon(icon) => {
+            crate::icons::paint(ui.painter(), Rect::from_center_size(slot.center(), vec2(14.0, 14.0)), *icon, t.icon_secondary);
+            r.min.x + 54.0
+        }
         RowVisual::Plugin(id) => {
             if let Some(p) = s.prefs.plugins.iter().find(|p| &p.manifest.id == id) {
                 let tile = Rect::from_center_size(pos2(r.min.x + 20.0, r.center().y), vec2(TILE, TILE));
@@ -833,17 +861,32 @@ fn style_search_extra(kind: &figcraft_doc::StyleKind, desc: &str, lib_name: Opti
     format!("{} {desc} {kind_words} {font}", lib_name.unwrap_or(""))
 }
 
+fn show_all_in_assets_row(overflow: usize) -> ActionRow {
+    ActionRow {
+        key: "tab:assets".to_string(),
+        label: tr("Show all in Assets").to_string(),
+        hint: i18n::trf("+{count} more", &[("count", &overflow)]),
+        visual: RowVisual::SlotIcon(crate::icons::Icon::Search),
+    }
+}
+
+fn rank_and_cap_assets(rows: &mut Vec<ActionRow>, ql: &str, limit: usize, show_all_row: bool) {
+    if !ql.is_empty() {
+        rows.sort_by_cached_key(|row| (!row.label.to_lowercase().starts_with(ql), row.label.chars().count()));
+    }
+    let overflow = rows.len().saturating_sub(limit);
+    rows.truncate(limit);
+    if show_all_row && overflow > 0 {
+        rows.push(show_all_in_assets_row(overflow));
+    }
+}
+
 /// This file's components, its libraries' components and styles, and its own styles, filtered by
-/// the query and capped at `limit` rows per section.
-fn asset_sections(app: &FigApp, q: &str, limit: usize) -> Vec<(String, Vec<ActionRow>)> {
+/// the query and capped at `limit` rows per section (optionally appending a `Show all in Assets`
+/// row when more matches exist).
+fn asset_sections(app: &FigApp, q: &str, limit: usize, show_all_row: bool) -> Vec<(String, Vec<ActionRow>)> {
     let ql = q.trim().to_lowercase();
     let Ok(doc) = app.session.doc() else { return Vec::new() };
-    let rank_and_cap = |rows: &mut Vec<ActionRow>| {
-        if !ql.is_empty() {
-            rows.sort_by_cached_key(|row| (!row.label.to_lowercase().starts_with(&ql), row.label.chars().count()));
-        }
-        rows.truncate(limit);
-    };
     let mut components: Vec<ActionRow> = figcraft_engine::library::local_components(doc)
         .iter()
         .filter_map(|id| doc.node(*id))
@@ -855,12 +898,12 @@ fn asset_sections(app: &FigApp, q: &str, limit: usize) -> Vec<(String, Vec<Actio
             visual: RowVisual::Component { library: None, id: n.id, set: matches!(n.kind, figcraft_doc::NodeKind::ComponentSet { .. }) },
         })
         .collect();
-    rank_and_cap(&mut components);
+    rank_and_cap_assets(&mut components, &ql, limit, show_all_row);
     let mut styles: Vec<ActionRow> = figcraft_engine::library::local_styles(doc)
         .filter(|s| matches(&ql, &s.name, &style_search_extra(&s.kind, &s.description, None)))
         .map(|s| ActionRow { key: format!("style:{}", s.id), label: s.name.clone(), hint: style_hint(&s.kind), visual: style_visual(&s.kind) })
         .collect();
-    rank_and_cap(&mut styles);
+    rank_and_cap_assets(&mut styles, &ql, limit, show_all_row);
     let mut out = Vec::new();
     if !components.is_empty() {
         out.push((tr("Components").to_string(), components));
@@ -906,15 +949,20 @@ fn asset_sections(app: &FigApp, q: &str, limit: usize) -> Vec<(String, Vec<Actio
             .collect();
         let rows = if !ql.is_empty() {
             comp_rows.extend(style_rows);
-            rank_and_cap(&mut comp_rows);
+            rank_and_cap_assets(&mut comp_rows, &ql, limit, show_all_row);
             comp_rows
         } else if comp_rows.len() + style_rows.len() > limit {
+            let total = comp_rows.len() + style_rows.len();
             let style_take = style_rows.len().min(limit / 2);
             let comp_take = comp_rows.len().min(limit - style_take);
             let extra_styles = style_rows.len().min(limit - comp_take);
             comp_rows.truncate(comp_take);
             style_rows.truncate(extra_styles);
             comp_rows.extend(style_rows);
+            let overflow = total.saturating_sub(comp_rows.len());
+            if show_all_row && overflow > 0 {
+                comp_rows.push(show_all_in_assets_row(overflow));
+            }
             comp_rows
         } else {
             comp_rows.extend(style_rows);

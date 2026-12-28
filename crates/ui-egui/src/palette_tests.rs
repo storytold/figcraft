@@ -824,30 +824,68 @@ fn large_library_asset_sections_are_capped_and_exact_matches_still_surface() {
     let mut u = Ui::new(Session::new());
     u.app.session.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
 
-    let kit_rows = |tab, q| -> Vec<String> {
+    let section_rows = |u: &Ui, tab, section: &str, q: &str| -> Vec<(String, String)> {
         crate::menus::palette_sections(&u.app, q, tab)
             .into_iter()
-            .find(|(sec, _)| sec == "Huge Kit")
-            .map(|(_, rows)| rows.into_iter().map(|r| r.label).collect())
+            .find(|(sec, _)| sec == section)
+            .map(|(_, rows)| rows.into_iter().map(|r| (r.key, r.label)).collect())
             .unwrap_or_default()
     };
 
-    // Empty query and broad query are capped in All and Assets.
-    assert!(kit_rows(crate::menus::PaletteTab::All, "").len() <= 8, "empty All caps library section");
-    assert!(kit_rows(crate::menus::PaletteTab::All, "button").len() <= 8, "broad All search caps library section");
-    assert!(kit_rows(crate::menus::PaletteTab::Assets, "").len() <= 60, "empty Assets caps library section");
-    assert!(kit_rows(crate::menus::PaletteTab::Assets, "button").len() <= 60, "broad Assets search caps library section");
+    // Empty query and broad query are capped in All with a trailing "Show all in Assets" row,
+    // and capped without that row in Assets.
+    for q in ["", "button"] {
+        let all_rows = section_rows(&u, crate::menus::PaletteTab::All, "Huge Kit", q);
+        assert_eq!(all_rows.iter().filter(|(k, _)| k != "tab:assets").count(), 8, "{q:?} All caps library section at 8 assets");
+        assert_eq!(all_rows.last().map(|(k, l)| (k.as_str(), l.as_str())), Some(("tab:assets", "Show all in Assets")));
+        let assets_rows = section_rows(&u, crate::menus::PaletteTab::Assets, "Huge Kit", q);
+        assert!(assets_rows.len() <= 60, "{q:?} Assets caps library section");
+        assert!(assets_rows.iter().all(|(k, _)| k != "tab:assets"), "{q:?} Assets omits Show all in Assets row");
+    }
 
-    // Specific queries still surface both components and styles past the cap boundary.
-    assert_eq!(kit_rows(crate::menus::PaletteTab::All, "target button").first().map(String::as_str), Some("Target Button"));
-    assert_eq!(kit_rows(crate::menus::PaletteTab::All, "target accent").first().map(String::as_str), Some("Target Accent"));
+    // Specific queries still surface both components and styles past the cap boundary with no overflow row.
+    let target_btn = section_rows(&u, crate::menus::PaletteTab::All, "Huge Kit", "target button");
+    assert_eq!(target_btn.first().map(|(_, l)| l.as_str()), Some("Target Button"));
+    assert!(target_btn.iter().all(|(k, _)| k != "tab:assets"));
+    let target_accent = section_rows(&u, crate::menus::PaletteTab::All, "Huge Kit", "target accent");
+    assert_eq!(target_accent.first().map(|(_, l)| l.as_str()), Some("Target Accent"));
+    assert!(target_accent.iter().all(|(k, _)| k != "tab:assets"));
 
-    // Drawing several frames with the palette open reuses the cached sections cleanly.
+    // Exact cap boundary (8 vs 9) on local components.
+    for i in 0..8 {
+        let f =
+            u.app.session.execute("frame.create", &json!({"x": i * 50, "y": 0, "width": 40, "height": 40, "name": format!("Local {i}")})).unwrap();
+        u.app.session.execute("component.create", &json!({"ids": [f["id"]]})).unwrap();
+    }
+    let eight = section_rows(&u, crate::menus::PaletteTab::All, "Components", "local");
+    assert_eq!(eight.len(), 8, "8 matches fit without overflow row");
+    assert!(eight.iter().all(|(k, _)| k != "tab:assets"));
+    let f9 = u.app.session.execute("frame.create", &json!({"x": 450, "y": 0, "width": 40, "height": 40, "name": "Local 8"})).unwrap();
+    u.app.session.execute("component.create", &json!({"ids": [f9["id"]]})).unwrap();
+    let nine = section_rows(&u, crate::menus::PaletteTab::All, "Components", "local");
+    assert_eq!(nine.iter().filter(|(k, _)| k != "tab:assets").count(), 8, "9 matches cap at 8 asset rows");
+    assert_eq!(nine.last().map(|(k, l)| (k.as_str(), l.as_str())), Some(("tab:assets", "Show all in Assets")));
+
+    // Drawing several frames and activating "Show all in Assets" with the keyboard switches tabs
+    // in place, keeps the query, and resets the highlight to row 0.
     crate::menus::set_palette(&mut u.app.ui, true);
     u.frame(vec![]);
     u.frame(vec![Event::Text("button".into())]);
     u.frame(vec![]);
     assert_eq!(u.app.ui.palette.as_deref(), Some("button"));
+    let pivot_idx = crate::menus::palette_sections(&u.app, "button", crate::menus::PaletteTab::All)
+        .into_iter()
+        .flat_map(|(sec, rows)| rows.into_iter().map(move |r| (sec.clone(), r.key)))
+        .position(|(sec, k)| sec == "Huge Kit" && k == "tab:assets")
+        .expect("Huge Kit overflow row is present on All");
+    for _ in 0..pivot_idx {
+        key(&mut u, Key::ArrowDown);
+    }
+    key(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.palette.as_deref(), Some("button"), "palette stays open with query preserved");
+    assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::Assets, "switches to Assets tab");
+    assert_eq!(u.app.ui.palette_hi, 0, "highlight resets to row 0");
 
     let _ = std::fs::remove_file(path);
 }
