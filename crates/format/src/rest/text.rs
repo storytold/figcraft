@@ -303,7 +303,11 @@ fn runs(cx: &mut Ctx, v: &Value, td: &TextData) -> Vec<StyleRun> {
                 None => match table.get(&id.to_string()) {
                     Some(o) => {
                         let s = type_style(cx, o, &td.style);
-                        let weight = std::mem::size_of::<TextStyle>() + serde_json::to_vec(&s).map_or(0, |v| v.len());
+                        // Even a small solid fill takes a full Paint slot in each cloned vector.
+                        let paint_bytes = s.fills.as_deref().map_or(0, std::mem::size_of_val);
+                        let weight = std::mem::size_of::<TextStyle>()
+                            .saturating_add(paint_bytes)
+                            .saturating_add(serde_json::to_vec(&s).map_or(MAX_RUN_STYLE_BYTES, |v| v.len()));
                         styles.insert(id, (s.clone(), weight));
                         Some((s, weight))
                     }

@@ -122,7 +122,18 @@ pub(crate) fn read(
     let text = String::from_utf8(unpacked.read(z, native::DOCUMENT, MAX_MEMBER)?).map_err(corrupt)?;
     let (mut doc, _) = from_json(&text)?;
     let available: BTreeSet<String> = own.keys().cloned().collect();
-    let images = native::read_image_resources(z, used_images(&doc), &available, unpacked);
+    let requested = used_images(&doc);
+    let images = native::read_image_resources(z, requested.iter().cloned(), &available, unpacked);
+    // The native reader skips both absent members and failed reads. Keep placeholders for
+    // missing files, but never silently publish an incomplete snapshot after a read limit.
+    for hash in requested.difference(&available) {
+        if images.contains_key(hash) {
+            continue;
+        }
+        if z.contains(&format!("{}{hash}", native::IMAGES_PREFIX)) || z.contains(&format!("images/{hash}")) {
+            return Err(corrupt(format!("library image {hash} is damaged or exceeds the read limit")));
+        }
+    }
     for (hash, data) in images {
         doc.images.insert(hash, image_data(data));
     }
@@ -149,7 +160,7 @@ pub fn read_library<R: Read + Seek>(r: R) -> Result<Option<PublishedLibrary>, Fo
 }
 
 /// [`read_library`] unpacking at most `max_bytes` in all (manifest, snapshot and images: an
-/// archive that would unpack to more is refused, or loses the images past it), for libraries from
+/// archive that would unpack to more is refused), for libraries from
 /// people the reader doesn't trust (a server).
 pub fn read_library_within<R: Read + Seek>(r: R, max_bytes: u64) -> Result<Option<PublishedLibrary>, FormatError> {
     let mut z = craft_figcraft_format::SeekArchive::open(r, u64::MAX).map_err(corrupt)?;

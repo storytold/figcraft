@@ -3054,7 +3054,7 @@ fn layer_kind(
                 NodeKind::Frame
             }
         },
-        "text" => NodeKind::Text(text_node(v).into()),
+        "text" => NodeKind::Text(text_node(v, warnings).into()),
         other => {
             warn(warnings, format!("Unsupported Penpot layer type '{other}': imported as frame"));
             NodeKind::Frame
@@ -3711,7 +3711,7 @@ fn style_key(style: &TextStyle) -> String {
 
 /// Penpot nests paragraphs, lines and character runs. Keep runs at Unicode character offsets;
 /// bytes would truncate multibyte characters when the user edits the resulting FigCraft text.
-fn text_node(v: &Value) -> TextData {
+fn text_node(v: &Value, warnings: &mut Vec<String>) -> TextData {
     let mut fragments: Vec<(String, Value)> = Vec::new();
     fn own_style(v: &Value, inherited: &serde_json::Map<String, Value>, paragraph_sets_align: bool) -> serde_json::Map<String, Value> {
         // Text formatting can be declared on root, paragraph, span, or leaf.
@@ -3748,15 +3748,20 @@ fn text_node(v: &Value) -> TextData {
         }
         style
     }
-    /// Roughly the bytes `v` holds (counted, not allocated).
+    /// Count the formatting payload without allocating. Reject containers we cannot measure
+    /// within the traversal bound, since cloning one would also copy every descendant.
     fn weigh(v: &Value, depth: usize) -> usize {
-        let inner = |items: &mut dyn Iterator<Item = &Value>| items.map(|c| if depth < 32 { weigh(c, depth + 1) } else { 16 }).sum::<usize>();
-        16 + match v {
+        let payload = match v {
             Value::String(s) => s.len(),
-            Value::Array(a) => inner(&mut a.iter()),
-            Value::Object(o) => o.iter().map(|(k, c)| k.len() + if depth < 32 { weigh(c, depth + 1) } else { 16 }).sum(),
+            Value::Array(_) | Value::Object(_) if depth >= 32 => return MAX_FRAGMENT_STYLE_BYTES + 1,
+            Value::Array(a) => a.iter().map(|c| weigh(c, depth + 1)).fold(0, usize::saturating_add),
+            Value::Object(o) => o.iter().map(|(k, c)| k.len().saturating_add(weigh(c, depth + 1))).fold(0, usize::saturating_add),
             _ => 0,
-        }
+        };
+        payload.saturating_add(16)
+    }
+    fn style_cost(style: &serde_json::Map<String, Value>) -> usize {
+        style.iter().map(|(k, c)| k.len().saturating_add(weigh(c, 0))).fold(0, usize::saturating_add)
     }
     /// The formatting copies the fragments of one text keep, together (inherited formatting is
     /// copied into each fragment: a large value shared by many leaves would be many large copies).
@@ -3776,25 +3781,26 @@ fn text_node(v: &Value) -> TextData {
         let style = own_style(v, inherited, paragraph_sets_align);
         let child_paragraph_sets_align = paragraph_sets_align || (is_para && v.get("textAlign").is_some());
         if let Some(t) = string(v, "text") {
-            let cost = style.iter().map(|(k, c)| k.len() + weigh(c, 0)).sum::<usize>();
-            if *spent + cost > MAX_FRAGMENT_STYLE_BYTES {
-                *spent = MAX_FRAGMENT_STYLE_BYTES + 1;
+            *spent = spent.saturating_add(style_cost(&style));
+            if *spent > MAX_FRAGMENT_STYLE_BYTES {
                 return;
             }
-            *spent += cost;
             result.push((t.chars().take(100_000).collect(), Value::Object(style.clone())));
         }
         if string(v, "type") == Some("paragraph-set") {
             let mut previous: Option<serde_json::Map<String, Value>> = None;
             for child in list(v, "children") {
                 if let Some(ended) = previous.take() {
-                    *spent += ended.iter().map(|(k, c)| k.len() + weigh(c, 0)).sum::<usize>();
+                    *spent = spent.saturating_add(style_cost(&ended));
                     if *spent > MAX_FRAGMENT_STYLE_BYTES {
                         return;
                     }
                     result.push(("\n".into(), Value::Object(ended)));
                 }
                 walk(child, result, spent, depth + 1, &style, child_paragraph_sets_align);
+                if *spent > MAX_FRAGMENT_STYLE_BYTES {
+                    return;
+                }
                 previous = Some(own_style(child, &style, paragraph_sets_align));
             }
         } else {
@@ -3843,6 +3849,9 @@ fn text_node(v: &Value) -> TextData {
         }
         let mut spent = 0usize;
         walk(root, &mut fragments, &mut spent, 0, &initial, false);
+        if spent > MAX_FRAGMENT_STYLE_BYTES {
+            warn(warnings, "Penpot text was truncated because its formatting exceeded the import limits".into());
+        }
     }
     let mut result = TextData::new(String::new());
     let initial_style = text_style(&Value::Object(initial), &result.style);
@@ -4415,7 +4424,7 @@ mod google_font_ref_tests {
         let source = serde_json::json!({"content":{"type":"root", "children":[
             {"text":"Example", "fontId":"gfont-open-sans", "fontFamily":"Open Sans", "fontVariantId":"700italic"}
         ]}});
-        let text = text_node(&source);
+        let text = text_node(&source, &mut Vec::new());
         assert_eq!(text.style_at(0).font_family, "Open Sans");
         assert_eq!(text.style_at(0).font_style, "Bold Italic");
     }
@@ -4745,6 +4754,19 @@ mod tests {
     }
 
     #[test]
+    fn unmeasured_formatting_is_reported_and_truncates_the_text() {
+        let mut fills = Value::String("nested".into());
+        for _ in 0..33 {
+            fills = Value::Array(vec![fills]);
+        }
+        let node = serde_json::json!({"content": {"children": [{"text": "kept"}, {"text": "omitted", "fills": fills}]}});
+        let mut warnings = Vec::new();
+        let text = text_node(&node, &mut warnings);
+        assert_eq!(text.characters, "kept");
+        assert!(warnings.iter().any(|w| w.contains("truncated")));
+    }
+
+    #[test]
     fn a_large_formatting_value_shared_by_many_leaves_is_not_copied_without_bound() {
         // One 1 MiB value inherited by 80 leaves would be 80 MiB of copies.
         let big = "x".repeat(1 << 20);
@@ -4755,7 +4777,9 @@ mod tests {
                 {"type": "paragraph", "children": leaves}
             ]}]}
         });
-        let t = text_node(&node);
+        let mut warnings = Vec::new();
+        let t = text_node(&node, &mut warnings);
+        assert!(warnings.iter().any(|w| w.contains("truncated")));
         assert!(!t.characters.is_empty(), "the text before the limit is kept");
         assert!(t.characters.chars().filter(|c| *c == 't').count() < 80, "the fragments past the allowance are left out");
     }

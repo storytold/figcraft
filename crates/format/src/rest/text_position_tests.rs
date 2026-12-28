@@ -72,3 +72,20 @@ fn a_long_link_is_not_copied_into_every_one_of_many_runs_without_bound() {
     let Some(NodeKind::Text(td)) = doc.nodes().find(|n| n.name == "T").map(|n| &n.kind) else { panic!() };
     assert!(!td.runs.is_empty() && td.runs.len() < 100, "{} runs", td.runs.len());
 }
+
+#[test]
+fn repeated_solid_paints_count_toward_the_run_limit() {
+    let fills = vec![json!({"type": "SOLID", "color": {"r": 0, "g": 0, "b": 0, "a": 1}}); 256];
+    let overrides: Vec<u8> = (0..4096).map(|i| if i % 2 == 0 { 1 } else { 0 }).collect();
+    let file = json!({"name": "Fixture", "schemaVersion": 0, "document": {"id": "0:0", "name": "Document", "type": "DOCUMENT", "children": [
+        {"id": "0:1", "name": "Page", "type": "CANVAS", "children": [
+            {"id": "1", "name": "T", "type": "TEXT", "relativeTransform": [[1, 0, 0], [0, 1, 0]], "size": {"x": 200, "y": 20},
+             "characters": "x".repeat(4096), "style": {}, "characterStyleOverrides": overrides,
+             "styleOverrideTable": {"1": {"fills": fills}}}
+        ]}
+    ]}});
+    let (doc, warnings) = import(&file, &no_images).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("left out")), "{warnings:?}");
+    let Some(NodeKind::Text(td)) = doc.nodes().find(|n| n.name == "T").map(|n| &n.kind) else { panic!() };
+    assert!(!td.runs.is_empty() && td.runs.len() < 2048, "{} runs", td.runs.len());
+}
