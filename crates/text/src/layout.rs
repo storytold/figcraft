@@ -130,8 +130,14 @@ impl Decoration {
         match self.kind {
             DecorationStyle::Solid => 0,
             DecorationStyle::Dotted => (((self.rect.width() - th) / (th * 2.0)).max(0.0).ceil() as usize).saturating_add(1).min(MAX_DECO_STEPS),
-            DecorationStyle::Wavy => (((self.rect.width() / wave(th).1) * 8.0).ceil() as usize).clamp(2, MAX_DECO_STEPS),
+            // Both edges include their first and last sample.
+            DecorationStyle::Wavy => 2 * (self.wave_segments() + 1),
         }
+    }
+
+    fn wave_segments(&self) -> usize {
+        let period = wave(self.thickness.max(0.01)).1;
+        (((self.rect.width() / period) * 8.0).ceil() as usize).clamp(2, MAX_DECO_STEPS)
     }
 
     /// The line's outline: a bar, a row of dots or a wave, `thickness` thick.
@@ -155,7 +161,7 @@ impl Decoration {
             }
             DecorationStyle::Wavy => {
                 let (amp, period) = wave(th);
-                let n = (((r.width() / period) * 8.0).ceil() as usize).clamp(2, MAX_DECO_STEPS);
+                let n = self.wave_segments();
                 let at = |i: usize, side: f64| {
                     let x = r.x0 + r.width() * i as f64 / n as f64;
                     figcraft_geom::Point::new(x, cy + amp * (std::f64::consts::TAU * (x - r.x0) / period).sin() + side * th / 2.0)
