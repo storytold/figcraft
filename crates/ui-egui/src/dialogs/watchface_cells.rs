@@ -27,7 +27,7 @@ impl Draft {
 // A replacement drops the old owner and its receiver together, even for identical inputs.
 pub(super) struct Suggestion {
     scope: SuggestionScope,
-    source_revision: u64,
+    input_revision: (u64, u64),
     generation: u64,
     requests: Requests,
     result: mpsc::Receiver<Result<Pending, WatchfaceKitError>>,
@@ -112,13 +112,14 @@ impl WatchfaceSetup {
             })
             .map_err(|_| tr("Could not start cell suggestions."))?;
         self.edit_epoch = self.edit_epoch.wrapping_add(1);
-        self.suggestion = Some(Box::new(Suggestion { scope, source_revision: ds.source_revision(), generation, requests, result, draft: None }));
+        let input_revision = ds.source_and_selection_revision();
+        self.suggestion = Some(Box::new(Suggestion { scope, input_revision, generation, requests, result, draft: None }));
         Ok(())
     }
 
     pub(in crate::dialogs) fn poll_suggestion(&mut self, ds: Option<&DocState>, scope: Option<SuggestionScope>) {
         let Some(task) = self.suggestion.take() else { return };
-        let Some(ds) = ds.filter(|ds| Some(task.scope) == scope && task.source_revision == ds.source_revision()) else { return };
+        let Some(ds) = ds.filter(|ds| Some(task.scope) == scope && task.input_revision == ds.source_and_selection_revision()) else { return };
         if task.generation != figcraft_text::layout_generation() {
             self.notice = Some(refusal(WatchfaceKitError::Font));
             return;

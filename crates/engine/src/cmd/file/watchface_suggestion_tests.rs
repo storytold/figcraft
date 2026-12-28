@@ -73,6 +73,45 @@ fn capture_rejects_ambiguous_assignments_and_existing_manual_cells_before_fonts(
 }
 
 #[test]
+fn selection_round_trip_retires_only_selection_bound_work() {
+    let (ds, _) = pair("FigCraft Missing Face 419");
+    let (a, b) = (ds.selection[0], ds.selection[1]);
+    let source = ds.source_revision();
+    let initial = ds.source_and_selection_revision();
+    let mut session = crate::Session::new();
+    session.docs[session.active] = ds;
+    session.set_selection(vec![a, b, a]); // Cleaned back to the same selection.
+    session.execute("doc.list", &serde_json::json!({})).unwrap();
+    assert_eq!(session.ds().unwrap().source_and_selection_revision(), initial);
+
+    session.set_selection(vec![b]);
+    session.set_selection(vec![a, b]);
+    let restored = session.ds().unwrap().source_and_selection_revision();
+    assert_ne!(restored, initial);
+
+    // Selection-only rollbacks can restore the very same source Arc.
+    session.begin_interaction("Select").unwrap();
+    session.ds_mut().unwrap().selection = vec![b];
+    session.cancel_interaction().unwrap();
+    assert_eq!(session.selection(), [a, b]);
+    let cancelled = session.ds().unwrap().source_and_selection_revision();
+    assert_ne!(cancelled, restored);
+    let failed = session.grouped("Select", |s| {
+        s.ds_mut()?.selection = vec![b];
+        Err::<(), _>(crate::EngineError::Other("roll back".into()))
+    });
+    assert!(failed.is_err());
+    assert_eq!(session.selection(), [a, b]);
+    let rolled_back = session.ds().unwrap().source_and_selection_revision();
+    assert_ne!(rolled_back, cancelled);
+
+    // This command assigns the selection directly, without going through set_selection.
+    session.execute("view.nextFrame", &serde_json::json!({})).unwrap();
+    assert_ne!(session.ds().unwrap().source_and_selection_revision(), rolled_back);
+    assert_eq!(session.ds().unwrap().source_revision(), source);
+}
+
+#[test]
 #[ignore = "Requires installed exact Liberation Mono Regular and an isolated font generation"]
 fn native_both_modes_cover_each_minute_with_and_without_padding() {
     figcraft_text::scan_system_fonts();
@@ -140,6 +179,11 @@ fn native_current_request_rejects_replaced_source_revision_page_selection_keys_a
     other = ds.clone();
     other.selection.clear();
     stale(&other, &specs, Padding::None);
+    let mut session = crate::Session::new();
+    session.docs[session.active] = ds.clone();
+    session.set_selection(vec![ds.selection[0]]);
+    session.set_selection(ds.selection.clone());
+    stale(session.ds().unwrap(), &specs, Padding::None);
     stale(&ds, &specs, Padding::One);
     let text = specs[0].text;
     specs[0].text.guid = specs[1].text.guid;
