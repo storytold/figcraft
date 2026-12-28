@@ -368,7 +368,9 @@ fn arrange(closed_paths: &[BezPath], eps: f64) -> Result<Vec<ArrangementFace>, P
     // Each coverage walks the whole topology once more: together they stay within
     // `MAX_EXTRACTION_WORK` segment visits, so many coverages over a large topology are refused
     // rather than multiplied.
-    let segments = topo.segment_indices().count().max(1);
+    // contours visits every stored output slot, including merged segments
+    // filtered out by segment_indices().
+    let segments = topo.orig_seg.len().max(1);
     if extraction_too_large(covers.len(), segments) {
         return Err(PathOpsError::TooComplex);
     }
