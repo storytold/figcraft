@@ -93,10 +93,15 @@ Each omitted field follows the layer. An empty paint list clears just that segme
 Splitting an edge keeps its settings on both halves. Saving a `.fig` copy writes the
 overrides to the network's style table. Missing entries and unsupported strokes,
 including gradients, multiple paints and linked paints, fall back to the layer stroke.
-The import report identifies the affected layer. Dash spacing, width profiles and
-dynamic strokes follow the whole line across colour changes. A brush ignores dashes
-and keeps its shape and pressure through a colour change. All colours share the
-stroke's sampling and scatter-copy limits.
+The import report identifies the affected layer, including an instance whose
+override refers to a missing style. A cleared style link with no asset leaves
+the edge's own solid paint in effect.
+
+Dash spacing, width profiles and dynamic strokes follow the whole line across
+colour changes. A brush ignores dashes and keeps its shape and pressure through a
+colour change. All colours share the stroke's sampling and scatter-copy limits.
+Caps and arrowheads stay on the original endpoints even when the file stores
+an edge in the opposite direction.
 An instance takes its edge settings from the same vector data as its points. Scale
 changes explicit weights along with the layer weight. Resizing the box alone keeps them.
 Each side keeps its paint halfway around a rounded corner.
@@ -104,10 +109,14 @@ At a sharp corner between a layer stroke and an override, the layer paints the j
 Inside and outside alignment apply to the fill boundary. If clipping the visible
 styles would process more than four million fill path elements in total, the edges
 stay centred at their individual weights. A stroke-only boolean operand uses just the
-painted edges. Outline Stroke keeps the colours as fills and applies opacity once
-to the group when the original fill stays.
-As with other strokes, a shadow with spread uses the silhouette. A translucent edge
-contributes its full area to that shadow. A fully transparent edge contributes none.
+painted edges, including overlaps between colours. Outline Stroke keeps the colours
+as fills. When the original fill stays, the group carries the opacity, effects,
+their bindings and the local variable modes. A progressive blur keeps its position
+and direction on the canvas.
+As with other strokes, a shadow with spread uses the silhouette. Negative spread
+shrinks it at the outside edges, including around holes, without opening gaps
+at colour changes. A translucent edge contributes its full area to the shadow.
+A fully transparent edge contributes none.
 Older versions can open the document but drop the edge settings when saving it again.
 
 Scaled instances retain an explicit override when a length is reset to the unscaled main's value,

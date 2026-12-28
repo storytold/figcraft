@@ -155,6 +155,35 @@ fn deep_boolean_nesting_stops_at_the_outline_depth_limit() {
 }
 
 #[test]
+fn segment_stroke_overlapping_opposite_ribbons_still_contribute_to_a_boolean() {
+    use figcraft_doc::{Brush, Segment, SegmentStroke, StrokeAlign, VectorNetwork, Vertex};
+    use figcraft_geom::Point;
+    let mut d = Document::new("ribbons");
+    let page = d.first_page().unwrap();
+    let b = d.create(page, NodeKind::BooleanOp { op: BoolOp::Union }, "B", 0.0, 0.0, 150.0, 20.0).unwrap();
+    let mut net = VectorNetwork {
+        // The twist at 3/4 of one ribbon winds against the twist at 1/4 of the other.
+        vertices: [0.0, 100.0, 50.0, 150.0].map(|x| Vertex::new(x, 10.0)).to_vec(),
+        segments: vec![Segment::line(0, 1), Segment::line(2, 3)],
+        regions: Vec::new(),
+    };
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(Color::BLACK), weight: None });
+    let v = d.create(b, NodeKind::Vector { network: net.into() }, "opposite", 0.0, 0.0, 150.0, 20.0).unwrap();
+    let n = d.get_mut(v).unwrap();
+    n.fills.clear();
+    n.strokes = vec![Paint::solid(Color::WHITE)];
+    n.stroke.align = StrokeAlign::Center;
+    n.stroke.weight = 10.0;
+    n.stroke.brush = Some(Brush::new("ribbon"));
+    let p = Point::new(75.0, 11.0);
+    let n = d.node(v).unwrap();
+    let on_canvas = crate::draw::segment_areas(n).unwrap().filter(|(area, _)| area.winding(p) != 0).count();
+    assert_eq!(on_canvas, 2, "both visible ribbons cover this point");
+    assert_ne!(outline(&d, b).winding(p), 0);
+    assert_ne!(crate::stroke_fill(&d, n).unwrap().0.winding(p), 0);
+}
+
+#[test]
 fn segment_stroke_only_boolean_operand_uses_just_the_visible_edge_at_its_own_weight() {
     use figcraft_doc::{SegmentStroke, VectorNetwork};
     use figcraft_geom::Point;

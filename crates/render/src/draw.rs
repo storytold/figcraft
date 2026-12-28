@@ -565,10 +565,18 @@ pub fn segment_strokes(n: &Node) -> Option<impl Iterator<Item = (BezPath, std::b
     }))
 }
 
-/// The same visible edges for export bounds and stroke-only boolean operands.
-fn segment_ink(n: &Node) -> Option<BezPath> {
+/// The same visible edges for shadows, export bounds and stroke-only boolean operands.
+pub(crate) fn segment_ink(n: &Node) -> Option<BezPath> {
+    let mut parts = segment_areas(n)?.map(|(p, _)| p).peekable();
+    let first = parts.next().unwrap_or_default();
+    if parts.peek().is_none() {
+        return Some(first);
+    }
+    // The canvas fills these independently. Normalize each group before
+    // combining so opposite windings cannot cancel a painted overlap.
     let mut area = BezPath::new();
-    for (part, _) in segment_areas(n)? {
+    for part in std::iter::once(first).chain(parts) {
+        let part = figcraft_pathops::normalize_with_rule(&part, false).unwrap_or(part);
         area.extend(part.elements().iter().copied());
     }
     Some(area)
