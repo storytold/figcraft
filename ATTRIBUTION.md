@@ -17,6 +17,12 @@ MIT OR Apache-2.0. The optional libraries below are for use in documents.
 | `assets/libraries/` (`ui-kit.json`, `ui-kit.figcraft`) | FigCraft contributors | Original work: the built-in UI kit library, made in FigCraft by running the command script `ui-kit.json` with `figcraft-cli run` (see [`assets/libraries/README.md`](assets/libraries/README.md)); invented copy, shapes and colours, no images, no embedded fonts, no third-party kit | MIT OR Apache-2.0 | Text names Inter (OFL, from craft-fonts or the system); the font itself is not embedded |
 | `examples/*.figcraft` | FigCraft contributors | Synthetic demo documents built through FigCraft's command API; invented copy, shapes and vectors drawn from scratch, no images or embedded fonts | MIT OR Apache-2.0 | Text uses Inter (OFL, from craft-fonts or the system); no third-party artwork |
 
+## Translations
+
+| Language | Catalog | Notes |
+|---|---|---|
+| Japanese (`ja`) | `crates/ui-egui/locales/ja.toml` | Machine-drafted, then completed with AI assistance; native-speaker review still pending; stays a draft until a maintainer approves it. Written clean-room from the English catalog's meaning. |
+
 ## Icon libraries downloaded on request
 
 | Path | Author | Source | Licence | Notes |
