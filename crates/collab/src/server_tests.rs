@@ -76,7 +76,7 @@ fn segment_stroke_returns_on_legacy_undo_after_restarting_a_session_or_branch() 
     use crate::message::{BranchEvent, BranchReq};
     use figcraft_doc::{SegmentStroke, VectorNetwork};
     use figcraft_geom::Point;
-    // A branch logs its net diff. If a current editor changes or clears the
+    // A branch broadcasts its net diff. If a current editor changes or clears the
     // stroke and deletes the vector together, that diff contains just a delete.
     let basic = [(true, false), (false, false), (true, true), (false, true)].map(|(branch, replay)| (branch, replay, None));
     for (branch, replay, change) in basic.into_iter().chain([(true, true, Some(true)), (true, true, Some(false))]) {
@@ -146,6 +146,44 @@ fn segment_stroke_returns_on_legacy_undo_after_restarting_a_session_or_branch() 
         } else {
             assert_eq!(s.document().node(id).unwrap().kind, expected);
         }
+    }
+}
+
+#[test]
+fn segment_stroke_branch_recovery_keeps_the_deletion_and_paint_in_one_record() {
+    use crate::message::{BranchReq, decode, encode};
+    use figcraft_doc::{SegmentStroke, VectorNetwork};
+    use figcraft_geom::Point;
+    for action in ["create", "edit", "update"] {
+        let (mut d, page, _) = doc();
+        let mut net = VectorNetwork::from_points(&[Point::ZERO, Point::new(8.0, 0.0)], false);
+        let id = d.create(page, NodeKind::Vector { network: net.clone().into() }, "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+        net.segments[0].stroke = Some(SegmentStroke { color: None, weight: Some(6.0) });
+        let value = Json::of(&NodeKind::Vector { network: net.into() }).unwrap();
+        let changes = vec![Change::Set { id, prop: Prop::Kind, value }, Change::Delete { id }];
+        let mut s = Server::new(d, "tok", Limits::default());
+        let editor = join(&mut s).id();
+        let create =
+            |head_diff| BranchReq::Create { id: "b1".into(), name: "Work".into(), time: 1_700_000_000, base_seq: 0, base_diff: vec![], head_diff };
+        if action != "create" {
+            s.receive(editor, ClientMsg::Branch(Box::new(create(vec![]))));
+        }
+        let initial = s.state().unwrap();
+        s.journaling(true);
+        let request = match action {
+            "create" => create(changes),
+            "edit" => BranchReq::Edit { id: "b1".into(), changes },
+            _ => BranchReq::UpdateFromMain { id: "b1".into(), base_changes: changes.clone(), head_changes: changes },
+        };
+        s.receive(editor, ClientMsg::Branch(Box::new(request)));
+        let expected = s.state().unwrap();
+        let (base, head) = expected.branch_deleted_strokes.get("b1").unwrap();
+        assert!(!head.is_empty() && (action != "update" || !base.is_empty()));
+        // A crash leaves just the first complete record on disk.
+        let bytes = encode(&s.take_journal().into_iter().next().unwrap()).unwrap();
+        let mut recovered = Server::restore(initial, "tok", Limits::default()).unwrap();
+        recovered.replay(decode(&bytes, bytes.len()).unwrap()).unwrap();
+        assert_eq!(recovered.state().unwrap(), expected, "interrupted branch {action}");
     }
 }
 

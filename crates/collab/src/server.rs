@@ -53,7 +53,10 @@ pub enum Journal {
     Accepted(Accepted),
     /// A client's batch was refused.
     Refused { client: u32, batch_id: u64 },
-    /// A shared branch was created.
+    /// A shared branch was created. Branch operations that include deletions
+    /// keep the accepted changes in order. The net diff on the wire omits
+    /// edits to a layer deleted in the same operation. Replaying the original
+    /// changes recovers its final strokes atomically with the deletion.
     BranchCreate(SharedBranch),
     /// A shared branch was edited. `deleted_guids` is the tombstone delta the edit's own apply
     /// captured: the canonical diff can't represent every deletion the edit made (a layer
@@ -69,7 +72,7 @@ pub enum Journal {
         deleted_guids: BTreeMap<NodeId, NodeGuid>,
     },
     /// A shared branch was updated from main, with each side's tombstone delta alongside its
-    /// canonical diff for the same reason as [`BranchEdit`](Journal::BranchEdit).
+    /// changes for the same reason as [`BranchEdit`](Journal::BranchEdit).
     BranchUpdateFromMain {
         id: String,
         rev: u64,
@@ -89,7 +92,7 @@ pub enum Journal {
     /// A version was deleted from a shared branch's history.
     BranchVersionDelete { branch: String, id: String },
     /// The tombstones a shared branch's creation diffs captured, journaled right after its
-    /// [`BranchCreate`](Journal::BranchCreate): the wire diffs in that entry are the canonical
+    /// [`BranchCreate`](Journal::BranchCreate): older entries carry only the canonical
     /// net diffs, which cannot represent a layer the initial diffs created and deleted again,
     /// so replaying them alone would lose the tombstone (and with it, another editor's right
     /// to restore that id). Persisting the capture as metadata keeps the broadcast and
@@ -101,9 +104,6 @@ pub enum Journal {
         #[serde(default)]
         head_deleted_guids: BTreeMap<NodeId, NodeGuid>,
     },
-    /// A net diff can lose the last edge settings of a layer edited and
-    /// deleted in one batch. Keep these alongside the branch revision.
-    BranchDeletedStrokes { id: String, rev: u64, base: DeletedStrokes, head: DeletedStrokes },
 }
 
 /// A shared branch's version history as saved with the session's state: each version's `diff`
@@ -434,6 +434,7 @@ impl Server {
             branch_deleted_strokes: self
                 .branches
                 .iter()
+                .filter(|b| !b.base_deleted_strokes.is_empty() || !b.head_deleted_strokes.is_empty())
                 .map(|b| (b.id.clone(), (b.base_deleted_strokes.clone(), b.head_deleted_strokes.clone())))
                 .collect(),
             branch_deleted_repeats: self.branches.iter().map(|b| (b.id.clone(), b.head_deleted_repeats.clone())).collect(),
@@ -611,10 +612,8 @@ impl Server {
             Journal::BranchEdit { id, rev, changes, deleted_guids } => {
                 if let Some(b) = self.branches.iter_mut().find(|b| b.id == id && rev > b.rev) {
                     let applied = b.head.apply(&changes, Mode::Lenient)?;
-                    // The net diff can delete the old styled layer even if
-                    // its strokes were cleared first. Only the separate
-                    // stroke record describes what was actually deleted.
                     b.head_deleted_strokes.forget(&deleted_guids);
+                    b.head_deleted_strokes.extend(applied.deleted_strokes);
                     b.deleted.extend(applied.deleted.iter().copied());
                     b.head_deleted_guids.extend(applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
                     b.head_deleted_repeats.extend(applied.deleted_repeats.iter().map(|(id, r)| (*id, r.clone())));
@@ -633,6 +632,8 @@ impl Server {
                     let applied = b.head.apply(&head_changes, Mode::Lenient)?;
                     b.base_deleted_strokes.forget(&base_deleted_guids);
                     b.head_deleted_strokes.forget(&head_deleted_guids);
+                    b.base_deleted_strokes.extend(base_applied.deleted_strokes);
+                    b.head_deleted_strokes.extend(applied.deleted_strokes);
                     b.deleted.extend(base_applied.deleted.iter().copied());
                     b.deleted.extend(applied.deleted.iter().copied());
                     b.base_deleted_guids.extend(base_applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
@@ -645,14 +646,6 @@ impl Server {
                     b.prune_deleted();
                     b.rev = rev;
                     b.base_rev = rev;
-                }
-                Ok(())
-            }
-            Journal::BranchDeletedStrokes { id, rev, base, head } => {
-                if let Some(b) = self.branches.iter_mut().find(|b| b.id == id && b.rev == rev) {
-                    b.base_deleted_strokes.extend(base);
-                    b.head_deleted_strokes.extend(head);
-                    b.prune_deleted();
                 }
                 Ok(())
             }
@@ -1579,12 +1572,6 @@ impl Server {
         (next.document().node_count() <= self.limits.max_nodes).then_some((next, applied))
     }
 
-    fn note_deleted_strokes(&mut self, id: &str, rev: u64, base: DeletedStrokes, head: DeletedStrokes) {
-        if !base.is_empty() || !head.is_empty() {
-            self.note(Journal::BranchDeletedStrokes { id: id.into(), rev, base, head });
-        }
-    }
-
     fn branch_create(&mut self, from: u32, req: NewBranch) -> Vec<Outgoing> {
         let NewBranch { id, name, time, base_diff, head_diff } = req;
         if !valid_branch_id(&id) {
@@ -1638,8 +1625,8 @@ impl Server {
             deleted: base_applied.deleted.into_iter().chain(head_applied.deleted).collect(),
             head_deleted_guids: head_applied.deleted_guids,
             base_deleted_guids: base_applied.deleted_guids,
-            base_deleted_strokes: base_applied.deleted_strokes.clone(),
-            head_deleted_strokes: head_applied.deleted_strokes.clone(),
+            base_deleted_strokes: base_applied.deleted_strokes,
+            head_deleted_strokes: head_applied.deleted_strokes,
             removed: BTreeSet::new(),
             versions: Vec::new(),
         };
@@ -1653,7 +1640,12 @@ impl Server {
         let journal_base_guids = candidate.base_deleted_guids.clone();
         let journal_head_guids = candidate.head_deleted_guids.clone();
         self.branches.push(candidate);
-        self.note(Journal::BranchCreate(wb.clone()));
+        let mut creation = wb.clone();
+        if !journal_base_guids.is_empty() || !journal_head_guids.is_empty() {
+            creation.base_diff = base_diff;
+            creation.head_diff = head_diff;
+        }
+        self.note(Journal::BranchCreate(creation));
         if !journal_base_guids.is_empty() || !journal_head_guids.is_empty() {
             self.note(Journal::BranchCreateDeletedGuids {
                 id: id.clone(),
@@ -1661,7 +1653,6 @@ impl Server {
                 head_deleted_guids: journal_head_guids,
             });
         }
-        self.note_deleted_strokes(&id, 0, base_applied.deleted_strokes, head_applied.deleted_strokes);
         self.broadcast_branch(None, BranchEvent::Created { author: from, branch: wb })
     }
 
@@ -1700,7 +1691,7 @@ impl Server {
         let Some(entries) = self.branch_entries_ok(from, branch.head.document(), &changes, next.document(), &existing, Some(&branch.removed)) else {
             return self.branch_reject(from, id, "branch edit uses an entry id outside your id space");
         };
-        // The committed edit's diff is what broadcasts and journals: serialize it restoring-style
+        // The committed edit's diff is what broadcasts: serialize it restoring-style
         // (explicit tokens, zero included) like snapshots, so a tokenless layer in the head keeps
         // its identity on every peer and on replay instead of deriving a fresh one there.
         let Ok(applied) = diff_restoring(&branch.head, next.document()) else {
@@ -1709,7 +1700,7 @@ impl Server {
         let mut candidate = branch.clone();
         let Applied { deleted, deleted_guids, deleted_strokes, .. } = captured;
         candidate.head_deleted_strokes.forget(&deleted_guids);
-        candidate.head_deleted_strokes.extend(deleted_strokes.clone());
+        candidate.head_deleted_strokes.extend(deleted_strokes);
         candidate.head_deleted_repeats.extend(repeats_of(branch.head.document(), &deleted));
         candidate.head = next;
         candidate.deleted.extend(deleted);
@@ -1749,8 +1740,8 @@ impl Server {
         if let Some(b) = self.branches.get_mut(bi) {
             *b = candidate;
         }
-        self.note(Journal::BranchEdit { id: id.to_string(), rev, changes: applied.changes.clone(), deleted_guids: journal_guids });
-        self.note_deleted_strokes(id, rev, DeletedStrokes::default(), deleted_strokes);
+        let changes = if journal_guids.is_empty() { applied.changes.clone() } else { changes };
+        self.note(Journal::BranchEdit { id: id.to_string(), rev, changes, deleted_guids: journal_guids });
         self.broadcast_branch(None, BranchEvent::Edited { id: id.to_string(), author: from, rev, changes: applied.changes })
     }
 
@@ -1834,8 +1825,8 @@ impl Server {
         let Applied { deleted, deleted_guids: head_guids, deleted_strokes: head_strokes, .. } = head_applied;
         candidate.base_deleted_strokes.forget(&base_guids);
         candidate.head_deleted_strokes.forget(&head_guids);
-        candidate.base_deleted_strokes.extend(base_strokes.clone());
-        candidate.head_deleted_strokes.extend(head_strokes.clone());
+        candidate.base_deleted_strokes.extend(base_strokes);
+        candidate.head_deleted_strokes.extend(head_strokes);
         candidate.head_deleted_repeats.extend(repeats_of(branch.head.document(), &deleted));
         candidate.deleted.extend(base_deleted.iter().copied());
         candidate.deleted.extend(deleted);
@@ -1861,12 +1852,11 @@ impl Server {
         self.note(Journal::BranchUpdateFromMain {
             id: id.to_string(),
             rev,
-            base_changes: bd.changes.clone(),
-            head_changes: hd.changes.clone(),
+            base_changes: if journal_base_guids.is_empty() { bd.changes.clone() } else { base_changes },
+            head_changes: if journal_head_guids.is_empty() { hd.changes.clone() } else { head_changes },
             base_deleted_guids: journal_base_guids,
             head_deleted_guids: journal_head_guids,
         });
-        self.note_deleted_strokes(id, rev, base_strokes, head_strokes);
         self.broadcast_branch(
             None,
             BranchEvent::UpdatedFromMain { id: id.to_string(), author: from, rev, base_changes: bd.changes, head_changes: hd.changes },
@@ -2162,9 +2152,8 @@ fn branch_from_wire(main: &Replica, wb: SharedBranch, infer_tombstones: bool) ->
         head_deleted_guids,
         base_deleted_guids,
         head_deleted_repeats,
-        // Edge settings have always had separate snapshot and journal records.
-        base_deleted_strokes: DeletedStrokes::default(),
-        head_deleted_strokes: DeletedStrokes::default(),
+        base_deleted_strokes: if infer_tombstones { base_applied.deleted_strokes } else { DeletedStrokes::default() },
+        head_deleted_strokes: if infer_tombstones { head_applied.deleted_strokes } else { DeletedStrokes::default() },
         removed: BTreeSet::new(),
         versions: Vec::new(),
     };
