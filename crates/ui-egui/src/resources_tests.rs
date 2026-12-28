@@ -91,7 +91,8 @@ fn option_2_opens_assets_panel_and_focuses_search_without_tm() {
     let filter: String = u.ctx.data(|d| d.get_temp(egui::Id::unique("asset_filter"))).unwrap_or_default();
     assert_eq!(filter, "btn");
 
-    // Pressing Option+2 again while already focused in Assets search does not insert '™'.
+    // Pressing Option+2 again while already focused in Assets search does not insert '™',
+    // and preserves unrelated text batched in the same frame.
     u.frame_with(
         vec![
             Event::Key { key: Key::Num2, physical_key: Some(Key::Num2), pressed: true, repeat: false, modifiers: Modifiers::ALT },
@@ -102,4 +103,25 @@ fn option_2_opens_assets_panel_and_focuses_search_without_tm() {
     );
     let filter: String = u.ctx.data(|d| d.get_temp(egui::Id::unique("asset_filter"))).unwrap_or_default();
     assert_eq!(filter, "btn", "repeated Option+2 does not insert '™'");
+
+    // When the interface is hidden or minimized, Option+2 restores it and focuses Assets search immediately.
+    for cmd in ["view.toggleUi", "view.minimize"] {
+        let mut u = Ui::new(Session::new());
+        u.frame(vec![]);
+        u.app.run(cmd, serde_json::json!({"on": true}));
+        u.frame(vec![]);
+        u.frame_with(
+            vec![
+                Event::Key { key: Key::Num2, physical_key: Some(Key::Num2), pressed: true, repeat: false, modifiers: Modifiers::ALT },
+                Event::Text("™".into()),
+                Event::Key { key: Key::Num2, physical_key: Some(Key::Num2), pressed: false, repeat: false, modifiers: Modifiers::ALT },
+            ],
+            Modifiers::ALT,
+        );
+        u.frame(vec![]);
+        let view = &u.app.session.ds().unwrap().view;
+        assert!(!view.ui_hidden && !view.ui_minimized, "{cmd}: Option+2 restores the interface");
+        assert!(assets_shown(&u), "{cmd}: Option+2 shows the Assets panel");
+        assert!(u.ctx.memory(|m| m.has_focus(field_id)), "{cmd}: Assets search bar receives focus immediately");
+    }
 }

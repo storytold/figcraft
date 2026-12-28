@@ -623,6 +623,20 @@ fn option_2_in_palette_switches_to_assets_without_typing_tm() {
     assert!(u.app.ui.palette.is_some(), "palette stays open");
     assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::Assets, "switches to Assets tab");
     assert_eq!(u.app.ui.palette.as_deref(), Some("btn"), "query preserved without '™'");
+
+    // Unrelated text batched in the same frame as Option+2 is preserved while '™' is dropped.
+    u.app.ui.palette_tab = crate::menus::PaletteTab::All;
+    u.frame_with(
+        vec![
+            Event::Text(" card".into()),
+            Event::Key { key: Key::Num2, physical_key: Some(Key::Num2), pressed: true, repeat: false, modifiers: Modifiers::ALT },
+            Event::Text("™".into()),
+            Event::Key { key: Key::Num2, physical_key: Some(Key::Num2), pressed: false, repeat: false, modifiers: Modifiers::ALT },
+        ],
+        Modifiers::ALT,
+    );
+    assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::Assets, "batched Option+2 still switches to Assets");
+    assert_eq!(u.app.ui.palette.as_deref(), Some("btn card"), "unrelated text in same frame is preserved");
 }
 
 /// On the default All tab (Variation 1), published library components, colour styles and text
@@ -833,13 +847,13 @@ fn large_library_asset_sections_are_capped_and_exact_matches_still_surface() {
     };
 
     // Empty query and broad query are capped in All with a trailing "Show all in Assets" row,
-    // and capped without that row in Assets.
-    for q in ["", "button"] {
+    // while Assets shows every matching item without silently truncating.
+    for (q, expected_assets) in [("", 90), ("button", 70)] {
         let all_rows = section_rows(&u, crate::menus::PaletteTab::All, "Huge Kit", q);
         assert_eq!(all_rows.iter().filter(|(k, _)| k != "tab:assets").count(), 8, "{q:?} All caps library section at 8 assets");
         assert_eq!(all_rows.last().map(|(k, l)| (k.as_str(), l.as_str())), Some(("tab:assets", "Show all in Assets")));
         let assets_rows = section_rows(&u, crate::menus::PaletteTab::Assets, "Huge Kit", q);
-        assert!(assets_rows.len() <= 60, "{q:?} Assets caps library section");
+        assert_eq!(assets_rows.len(), expected_assets, "{q:?} Assets shows every match");
         assert!(assets_rows.iter().all(|(k, _)| k != "tab:assets"), "{q:?} Assets omits Show all in Assets row");
     }
 

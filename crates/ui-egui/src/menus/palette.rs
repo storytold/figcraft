@@ -24,8 +24,6 @@ pub enum PaletteTab {
 const PALETTE_H: f32 = 450.0;
 /// Maximum asset rows shown per section in the unified All tab.
 const ALL_ASSET_LIMIT: usize = 8;
-/// Maximum asset rows shown per section in the Assets tab.
-const ASSETS_TAB_LIMIT: usize = 60;
 /// Maximum new component thumbnails rasterized per frame in the palette.
 const PALETTE_THUMBS_PER_FRAME: usize = 2;
 /// Maximum new text-style previews rasterized per frame in the palette.
@@ -48,42 +46,56 @@ struct PaletteCacheKey {
 struct PaletteCache {
     key: PaletteCacheKey,
     sections: Vec<(String, Vec<ActionRow>)>,
+    /// Keep hashed library `Arc`s alive while this cache entry lives so their pointer addresses
+    /// cannot be reused by a later library reload.
+    _libraries: Vec<Arc<figcraft_doc::PublishedLibrary>>,
 }
 
-fn palette_cache_key(app: &FigApp, q: &str, tab: PaletteTab) -> PaletteCacheKey {
-    let (uid, revision, libraries, doc_hosted) = match app.session.ds() {
-        Ok(ds) => (Some(ds.uid), ds.revision, crate::assets_panel::libraries_key(app, &ds.doc), ds.hosted),
-        Err(_) => (None, 0, 0, false),
+fn palette_cache_key(app: &FigApp, q: &str, tab: PaletteTab) -> (PaletteCacheKey, Vec<Arc<figcraft_doc::PublishedLibrary>>) {
+    let (uid, revision, libraries, library_arcs, doc_hosted) = match app.session.ds() {
+        Ok(ds) => {
+            let (lib_key, lib_arcs) = crate::assets_panel::libraries_snapshot(app, &ds.doc);
+            (Some(ds.uid), ds.revision, lib_key, lib_arcs, ds.hosted)
+        }
+        Err(_) => (None, 0, 0, Vec::new(), false),
     };
     let mut recents_h = std::collections::hash_map::DefaultHasher::new();
     app.session.prefs.recent_actions.hash(&mut recents_h);
+    let mut plugins_h = std::collections::hash_map::DefaultHasher::new();
+    app.session.plugins.installs.hash(&mut plugins_h);
+    for p in &app.session.prefs.plugins {
+        p.manifest.id.hash(&mut plugins_h);
+    }
     let mut shortcuts_h = std::collections::hash_map::DefaultHasher::new();
     for b in figcraft_engine::keymap::custom() {
         std::ptr::from_ref(b).hash(&mut shortcuts_h);
     }
-    PaletteCacheKey {
-        uid,
-        revision,
-        tab,
-        q: q.to_string(),
-        libraries,
-        recents: recents_h.finish(),
-        plugins_installs: app.session.plugins.installs,
-        shortcuts: shortcuts_h.finish(),
-        lang: i18n::current_code(),
-        hosted: (doc_hosted, app.session.front_is_hosted()),
-    }
+    (
+        PaletteCacheKey {
+            uid,
+            revision,
+            tab,
+            q: q.to_string(),
+            libraries,
+            recents: recents_h.finish(),
+            plugins_installs: plugins_h.finish(),
+            shortcuts: shortcuts_h.finish(),
+            lang: i18n::current_code(),
+            hosted: (doc_hosted, app.session.front_is_hosted()),
+        },
+        library_arcs,
+    )
 }
 
 fn cached_palette_sections(ctx: &egui::Context, app: &FigApp, q: &str, tab: PaletteTab) -> Arc<PaletteCache> {
-    let key = palette_cache_key(app, q, tab);
+    let (key, library_arcs) = palette_cache_key(app, q, tab);
     let id = Id::unique("palette_sections_cache");
     if let Some(hit) = ctx.data(|d| d.get_temp::<Arc<PaletteCache>>(id))
         && hit.key == key
     {
         return hit;
     }
-    let built = Arc::new(PaletteCache { key, sections: palette_sections(app, q, tab) });
+    let built = Arc::new(PaletteCache { key, sections: palette_sections(app, q, tab), _libraries: library_arcs });
     ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&built)));
     built
 }
@@ -139,23 +151,7 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
         (0, false, 0, false)
     } else {
         ctx.input_mut(|i| {
-            let mut to_assets = false;
-            i.events.retain(|e| {
-                if let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = e
-                    && modifiers.alt
-                    && !modifiers.command
-                    && !modifiers.ctrl
-                    && !modifiers.shift
-                    && (*key == egui::Key::Num2 || *physical_key == Some(egui::Key::Num2))
-                {
-                    to_assets = true;
-                    return false;
-                }
-                true
-            });
-            if to_assets {
-                i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
-            }
+            let to_assets = crate::assets_panel::consume_alt_2(i);
             let step = i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i64
                 - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i64;
             // Shift+Tab first: the plain pattern would also take it.
@@ -343,7 +339,7 @@ pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(S
             out.extend(asset_sections(app, q, ALL_ASSET_LIMIT, true));
             out
         }
-        PaletteTab::Assets => asset_sections(app, q, ASSETS_TAB_LIMIT, false),
+        PaletteTab::Assets => asset_sections(app, q, usize::MAX, false),
         PaletteTab::Plugins => Vec::new(),
     };
     if tab != PaletteTab::Assets && super::PLUGINS_RUN {
@@ -564,6 +560,9 @@ fn draw_row(
     // highlighted row, which Enter runs, is the selected option.
     let name = if row.hint.is_empty() { row.label.clone() } else { format!("{}, {}", row.label, row.hint) };
     crate::a11y::list_item(&resp, &name, highlighted);
+    if !ui.is_rect_visible(r) {
+        return resp;
+    }
     // The highlight pill stays inside the row: it never touches the panel's edges.
     let pill = r.shrink2(vec2(4.0, 1.0));
     if highlighted {

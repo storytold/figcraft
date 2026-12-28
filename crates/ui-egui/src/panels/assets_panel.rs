@@ -368,7 +368,7 @@ pub(crate) fn palette_component_thumb(
     };
     let mut repaint_later = false;
     let cached = ctx.data_mut(|d| {
-        let thumbs = d.get_temp_mut_or_default::<Thumbs>(Id::unique("asset_thumbs"));
+        let thumbs = d.get_temp_mut_or_default::<Thumbs>(Id::unique("palette_asset_thumbs"));
         if thumbs.local_uid != uid {
             thumbs.local_uid = uid;
             thumbs.map.retain(|(s, _), _| *s != Source::Local);
@@ -413,7 +413,7 @@ pub(crate) fn palette_component_thumb(
     };
     let tex = thumbnail(ctx, &doc, shown, 72.0 * ppp);
     ctx.data_mut(|d| {
-        let thumbs = d.get_temp_mut_or_default::<Thumbs>(Id::unique("asset_thumbs"));
+        let thumbs = d.get_temp_mut_or_default::<Thumbs>(Id::unique("palette_asset_thumbs"));
         thumbs.map.insert((src.clone(), id), tex.clone());
         if thumbs.map.len() > MAX_THUMBS {
             let keep = (src, id);
@@ -430,18 +430,73 @@ fn matches(name: &str, q: &str) -> bool {
     q.is_empty() || name.to_lowercase().contains(q)
 }
 
-/// A fingerprint of what the session read for the listed libraries.
-pub(crate) fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
+/// A fingerprint of what the session read for the listed libraries, together with the `Arc`s whose
+/// addresses were hashed so callers caching the fingerprint can keep those addresses from being
+/// reused while the cache entry lives.
+pub(crate) fn libraries_snapshot(app: &FigApp, doc: &Document) -> (u64, Vec<Arc<figcraft_doc::PublishedLibrary>>) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut libs = Vec::new();
     for l in library::listed_links(doc) {
         l.id.hash(&mut h);
         match app.session.libraries.cached(&l.path) {
-            Some(Ok(lib)) => (Arc::as_ptr(lib) as usize).hash(&mut h),
+            Some(Ok(lib)) => {
+                (Arc::as_ptr(lib) as usize).hash(&mut h);
+                libs.push(Arc::clone(lib));
+            }
             Some(Err(e)) => e.hash(&mut h),
             None => 0u8.hash(&mut h),
         }
     }
-    h.finish()
+    (h.finish(), libs)
+}
+
+/// A fingerprint of what the session read for the listed libraries.
+fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
+    libraries_snapshot(app, doc).0
+}
+
+/// Consume `Alt+2` (`Option+2` on macOS) and its own generated text (`™` or a trailing `2`) while
+/// preserving unrelated `Event::Text` events in the same frame.
+pub(crate) fn consume_alt_2(i: &mut egui::InputState) -> bool {
+    let mut alt_2 = false;
+    let mut expect_text = false;
+    let mut consumed_text = false;
+    i.events.retain(|e| {
+        if let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = e
+            && modifiers.alt
+            && !modifiers.command
+            && !modifiers.ctrl
+            && !modifiers.shift
+            && (*key == egui::Key::Num2 || *physical_key == Some(egui::Key::Num2))
+        {
+            alt_2 = true;
+            expect_text = true;
+            return false;
+        }
+        if expect_text
+            && let egui::Event::Text(s) = e
+            && (s == "™" || s == "2")
+        {
+            expect_text = false;
+            consumed_text = true;
+            return false;
+        }
+        if !matches!(e, egui::Event::Key { pressed: false, .. }) {
+            expect_text = false;
+        }
+        true
+    });
+    if alt_2 && !consumed_text {
+        let mut dropped = false;
+        i.events.retain(|e| {
+            if !dropped && matches!(e, egui::Event::Text(s) if s == "™") {
+                dropped = true;
+                return false;
+            }
+            true
+        });
+    }
+    alt_2
 }
 
 /// What the panel lists for search `q`, from every source or, with `only`, from that one alone
@@ -586,25 +641,7 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     let field = flip_rect(rtl, fr, Rect::from_min_max(pos2(fr.min.x + 12.0, fr.min.y + 8.0), pos2(fr.max.x - 72.0, fr.max.y - 4.0)));
     let field_id = Id::unique("asset_filter_field");
     if ui.memory(|m| m.has_focus(field_id)) {
-        let mut alt_2 = false;
-        ui.ctx().input_mut(|i| {
-            i.events.retain(|e| {
-                if let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = e
-                    && modifiers.alt
-                    && !modifiers.command
-                    && !modifiers.ctrl
-                    && !modifiers.shift
-                    && (*key == egui::Key::Num2 || *physical_key == Some(egui::Key::Num2))
-                {
-                    alt_2 = true;
-                    return false;
-                }
-                true
-            });
-            if alt_2 {
-                i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
-            }
-        });
+        let alt_2 = ui.ctx().input_mut(consume_alt_2);
         if alt_2 && !filter.is_empty() {
             crate::widgets::select_all_next(ui, field_id, &filter);
         }
