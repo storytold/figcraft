@@ -73,7 +73,10 @@ impl std::fmt::Display for PathOpsError {
         match self {
             Self::BadInput => write!(f, "path contains invalid coordinates"),
             Self::TooComplex => {
-                write!(f, "the shapes are too complex to combine (over {MAX_SEGMENTS} segments or {MAX_CROSSINGS} possible crossings)")
+                write!(
+                    f,
+                    "the shapes are too complex to combine (over {MAX_SEGMENTS} segments, {MAX_CROSSINGS} possible crossings or {MAX_EXTRACTION_WORK} extraction steps)"
+                )
             }
         }
     }
