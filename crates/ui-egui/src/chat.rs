@@ -36,7 +36,13 @@ pub enum Entry {
     Assistant(String),
     Tool {
         title: String,
+        /// Human-readable label captured with tool arguments (e.g. `Created frame "Card"`).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        label: String,
         summary: String,
+        /// Raw command and output kept for the expandable Details view.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        raw: String,
         state: ToolState,
         /// The layers this step added or changed (its own changes, not the layers around them).
         #[serde(default)]
@@ -331,7 +337,7 @@ pub struct Chat {
     /// can come back to the same number after the person undid a step and made one of their own.
     answer_doc: Option<(usize, Arc<figcraft_doc::Document>)>,
     /// When the turn started and the tokens used before it, for the line under the answer.
-    turn_started: Option<std::time::Instant>,
+    pub(crate) turn_started: Option<std::time::Instant>,
     usage_before: Usage,
     /// Layers named with @ in the composer, going with the next request beside the selection.
     pub(crate) mentioned: Vec<(LayerRef, icons::Icon)>,
@@ -539,28 +545,44 @@ impl Chat {
                 let title = if name == "run_command" || name == figcraft_agent::readonly::READ_TOOL {
                     args.get("command").and_then(Value::as_str).unwrap_or(name.as_str()).to_string()
                 } else {
-                    name
+                    name.clone()
                 };
+                let label = figcraft_agent::human_step_title(&name, Some(&args));
                 // An empty answer placeholder before the first tool is not a message.
                 if matches!(self.entries.last(), Some(Entry::Assistant(t)) if t.trim().is_empty()) {
                     self.entries.pop();
                 }
-                self.entries.push(Entry::Tool { title, summary: String::new(), state: ToolState::Running, layers: Vec::new() });
+                self.entries.push(Entry::Tool {
+                    title,
+                    label,
+                    summary: String::new(),
+                    raw: String::new(),
+                    state: ToolState::Running,
+                    layers: Vec::new(),
+                });
             }
-            ChatEvent::ToolEnd { ok, title, text, .. } => {
+            ChatEvent::ToolEnd { ok, name, title, text, .. } => {
                 let state = if ok { ToolState::Ok } else { ToolState::Failed };
+                let cmd = if title.is_empty() { name.as_str() } else { title.as_str() };
+                let summary_text = figcraft_agent::human_step_summary(cmd, &text, ok);
+                let raw_text = if text.trim().is_empty() { cmd.to_string() } else { format!("{cmd}\n{}", text.trim()) };
                 let running = self.entries.iter().rposition(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }));
                 if let Some(i) = running
-                    && let Some(Entry::Tool { state: s, summary, title: t, .. }) = self.entries.get_mut(i)
+                    && let Some(Entry::Tool { state: s, summary, raw, title: t, label, .. }) = self.entries.get_mut(i)
                 {
                     *s = state;
-                    *summary = text;
+                    *summary = summary_text;
+                    *raw = raw_text;
                     if !title.is_empty() {
-                        *t = title;
+                        *t = title.clone();
+                        if label.is_empty() || title.starts_with("Skill:") || title.starts_with("Design system:") {
+                            *label = figcraft_agent::human_step_title(&title, None);
+                        }
                     }
                     self.last_ended = Some(i);
                 } else {
-                    self.entries.push(Entry::Tool { title, summary: text, state, layers: Vec::new() });
+                    let label = figcraft_agent::human_step_title(cmd, None);
+                    self.entries.push(Entry::Tool { title, label, summary: summary_text, raw: raw_text, state, layers: Vec::new() });
                     self.last_ended = Some(self.entries.len() - 1);
                 }
             }
@@ -1698,11 +1720,15 @@ impl Chat {
             approval_ui(ui, t, i, a, action);
         }
         if self.running {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            let base = tr("Working…");
+            let secs = self.turn_started.map_or(0, |t0| t0.elapsed().as_secs());
+            let label = if secs >= 2 { format!("{base} · {secs}s") } else { base.to_string() };
             inset(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    let resp = ui.label(RichText::new(tr("Working…")).font(regular(11.0)).color(t.text_secondary));
-                    a11y::status(&resp, tr("Working…"), tr("The agent is working on the canvas"));
+                    let resp = ui.label(RichText::new(&label).font(regular(11.0)).color(t.text_secondary));
+                    a11y::status(&resp, &label, tr("The agent is working on the canvas"));
                 });
             });
         }
@@ -2559,7 +2585,9 @@ fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) -> Option<
     inset(ui, |ui| {
         let summary = if running {
             match tools.iter().rev().find_map(|e| match e {
-                Entry::Tool { title, state: ToolState::Running, .. } => Some(title.as_str()),
+                Entry::Tool { title, label, state: ToolState::Running, .. } => {
+                    Some(if label.is_empty() { figcraft_agent::human_step_title(title, None) } else { label.clone() })
+                }
                 _ => None,
             }) {
                 Some(title) => trf("Running {tool}", &[("tool", &title)]),
@@ -2602,8 +2630,15 @@ fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) -> Option<
             ui.data_mut(|d| d.insert_temp(id, open));
         }
         if open {
-            for e in tools {
-                let Entry::Tool { title, summary, state, layers } = e else { continue };
+            for (idx, e) in tools.iter().enumerate() {
+                let Entry::Tool { title, label, summary, raw, state, layers } = e else { continue };
+                let shown_title = if label.is_empty() { figcraft_agent::human_step_title(title, None) } else { label.clone() };
+                let shown_summary = if raw.is_empty() && (summary.trim_start().starts_with('{') || summary.trim_start().starts_with('[')) {
+                    figcraft_agent::human_step_summary(title, summary, *state != ToolState::Failed)
+                } else {
+                    summary.clone()
+                };
+                let shown_raw = if raw.is_empty() && shown_summary != *summary { format!("{title}\n{summary}") } else { raw.clone() };
                 let (c, m) = match state {
                     ToolState::Running => (t.text_secondary, "…"),
                     ToolState::Ok => (t.success, "✓"),
@@ -2613,10 +2648,45 @@ fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) -> Option<
                     ui.add_space(8.0);
                     ui.label(RichText::new(m).font(semibold(10.0)).color(c));
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(title.as_str()).font(egui::FontId::monospace(10.0)).color(t.text));
-                        if !summary.is_empty() {
-                            let shown: String = summary.chars().take(160).collect();
-                            ui.add(egui::Label::new(RichText::new(shown).font(regular(10.0)).color(t.text_tertiary)).wrap());
+                        ui.label(RichText::new(&shown_title).font(semibold(10.5)).color(t.text));
+                        if !shown_summary.is_empty() {
+                            let shown: String = shown_summary.chars().take(160).collect();
+                            let sum_color = if *state == ToolState::Failed { t.danger } else { t.text_tertiary };
+                            ui.add(egui::Label::new(RichText::new(shown).font(regular(10.0)).color(sum_color)).wrap());
+                        }
+                        if !shown_raw.is_empty() && shown_raw != shown_summary {
+                            let raw_id = ui.scope_id().with(("agent-tool-raw", start, idx));
+                            let mut show_raw = ui.data(|d| d.get_temp::<bool>(raw_id)).unwrap_or(false);
+                            let toggle_label = format!("{} {}", if show_raw { "▾" } else { "▸" }, tr("Details"));
+                            let hint = if show_raw { tr("Hide raw tool details") } else { tr("Show raw tool details") };
+                            let btn = ui.add(egui::Button::new(RichText::new(toggle_label).font(regular(9.5)).color(t.text_secondary)).frame(false));
+                            a11y::disclosure(&btn, hint, show_raw);
+                            if btn.on_hover_text(hint).clicked() {
+                                show_raw = !show_raw;
+                                ui.data_mut(|d| d.insert_temp(raw_id, show_raw));
+                            }
+                            if show_raw {
+                                egui::Frame::NONE
+                                    .fill(t.field)
+                                    .stroke(Stroke::new(1.0, t.border))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::same(6))
+                                    .show(ui, |ui| {
+                                        egui::ScrollArea::both()
+                                            .id_salt(("agent-tool-raw-scroll", start, idx))
+                                            .max_height(160.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(shown_raw.as_str()).font(egui::FontId::monospace(9.5)).color(t.text_secondary),
+                                                    )
+                                                    .extend()
+                                                    .selectable(true),
+                                                );
+                                            });
+                                    });
+                            }
                         }
                         if !layers.is_empty()
                             && quiet_button(ui, t, &layer_count(layers.len()), tr("Select the layers this step changed and zoom to them"))

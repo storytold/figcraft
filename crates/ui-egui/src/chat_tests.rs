@@ -1404,3 +1404,173 @@ fn inspect_code_is_kept_whole_in_the_conversation() {
     chat.apply(figcraft_agent::ChatEvent::Code { language: "react".into(), code: code.clone() });
     assert!(matches!(chat.entries.last(), Some(Entry::Code { code: c, .. }) if *c == code), "the block holds the code as Inspect made it");
 }
+
+#[test]
+fn tool_entries_store_human_label_and_raw_while_keeping_canonical_title_and_loading_older_chats() {
+    let mut chat = Chat::default();
+    chat.apply(ChatEvent::ToolStart { id: "t1".into(), name: "create_node".into(), args: json!({"type": "frame", "name": "Card"}) });
+    let payload = r#"{"id":12,"name":"Card","absoluteBounds":{"width":320,"height":180}}"#;
+    chat.apply(ChatEvent::ToolEnd { id: "t1".into(), name: "create_node".into(), ok: true, title: "create_node".into(), text: payload.into() });
+    match &chat.entries[0] {
+        Entry::Tool { title, label, summary, raw, state, .. } => {
+            assert_eq!(title, "create_node");
+            assert_eq!(label, "Created frame \"Card\"");
+            assert_eq!(summary, "\"Card\" (320×180)");
+            assert_eq!(raw, &format!("create_node\n{payload}"));
+            assert_eq!(*state, ToolState::Ok);
+        }
+        _ => panic!("expected a tool entry"),
+    }
+
+    // Skill titles arrive on ToolEnd and refresh the human label.
+    chat.apply(ChatEvent::ToolStart { id: "t2".into(), name: "load_skill".into(), args: json!({"name": "Design review"}) });
+    chat.apply(ChatEvent::ToolEnd {
+        id: "t2".into(),
+        name: "load_skill".into(),
+        ok: true,
+        title: "Skill: Design review".into(),
+        text: "loaded".into(),
+    });
+    match &chat.entries[1] {
+        Entry::Tool { title, label, .. } => {
+            assert_eq!(title, "Skill: Design review");
+            assert_eq!(label, "Skill: Design review");
+        }
+        _ => panic!("expected a tool entry"),
+    }
+
+    // Older saved chats without `label` or `raw` deserialize cleanly.
+    let legacy = r#"[{"Tool":{"title":"comment.list","summary":"{\"comments\":[{\"id\":1}]}","state":"Ok"}}]"#;
+    let decoded: Vec<Entry> = serde_json::from_str(legacy).expect("legacy tool entry loads");
+    match &decoded[0] {
+        Entry::Tool { title, label, summary, raw, layers, .. } => {
+            assert_eq!(title, "comment.list");
+            assert!(label.is_empty());
+            assert_eq!(summary, r#"{"comments":[{"id":1}]}"#);
+            assert!(raw.is_empty());
+            assert!(layers.is_empty());
+        }
+        _ => panic!("expected a tool entry"),
+    }
+    let reencoded = serde_json::to_string(&decoded).expect("serializes");
+    assert!(!reencoded.contains("\"label\"") && !reencoded.contains("\"raw\""), "{reencoded}");
+}
+
+#[test]
+fn tool_step_disclosure_shows_human_title_and_toggles_raw_details_via_click_and_enter() {
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, accesskit::Role, vec2};
+
+    let ctx = crate::framework::headless_context();
+    ctx.enable_accesskit();
+    let run_panel = |app: &mut crate::FigApp, events: Vec<Event>| {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(280.0, 600.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| crate::chat::panel(app, ui));
+        out.textures_delta.clear();
+        out.platform_output.accesskit_update.expect("AccessKit update")
+    };
+    let find_button = |update: &egui::accesskit::TreeUpdate, label: &str| {
+        update.nodes.iter().find_map(|(id, n)| {
+            (n.role() == Role::Button && n.label() == Some(label)).then(|| {
+                let b = n.bounds().expect("button bounds");
+                (*id, Pos2::new(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32), n.is_expanded())
+            })
+        })
+    };
+    let click = |app: &mut crate::FigApp, at: Pos2| {
+        for pressed in [true, false] {
+            let _ = run_panel(
+                app,
+                vec![Event::PointerMoved(at), Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }],
+            );
+        }
+        run_panel(app, vec![])
+    };
+    let press_key = |app: &mut crate::FigApp, key: Key| {
+        let mut last = None;
+        for pressed in [true, false] {
+            last = Some(run_panel(app, vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]));
+        }
+        last.expect("key update")
+    };
+    fn node_text(n: &egui::accesskit::Node) -> Option<&str> {
+        n.label().or_else(|| n.value())
+    }
+    let dump = |update: &egui::accesskit::TreeUpdate| -> Vec<String> {
+        update.nodes.iter().filter_map(|(_, n)| node_text(n).map(|s| format!("{:?}:{s}", n.role()))).collect()
+    };
+
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    app.chat.ensure_loaded(None);
+    // Let the panel sync to the document before adding entries so `sync_document` does not clear them.
+    let _ = run_panel(&mut app, vec![]);
+    let payload = r#"{"comments":[{"id":1},{"id":2}]}"#;
+    app.chat.apply(ChatEvent::ToolStart { id: "t1".into(), name: "run_command".into(), args: json!({"command": "comment.list"}) });
+    app.chat.apply(ChatEvent::ToolEnd { id: "t1".into(), name: "run_command".into(), ok: true, title: "comment.list".into(), text: payload.into() });
+
+    // Open the collapsed "1 step" group.
+    let update = run_panel(&mut app, vec![]);
+    let (_, group_at, group_open) = find_button(&update, "1 step").unwrap_or_else(|| panic!("step group disclosure: {:?}", dump(&update)));
+    assert_eq!(group_open, Some(false));
+    let update = click(&mut app, group_at);
+
+    assert!(update.nodes.iter().any(|(_, n)| node_text(n) == Some("Read comments")), "shows human step title: {:?}", dump(&update));
+    assert!(update.nodes.iter().any(|(_, n)| node_text(n) == Some("2 comments")), "shows human step summary: {:?}", dump(&update));
+    let (_, details_at, details_open) =
+        find_button(&update, "Show raw tool details").unwrap_or_else(|| panic!("raw details disclosure: {:?}", dump(&update)));
+    assert_eq!(details_open, Some(false));
+    assert!(!update.nodes.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains(payload))), "raw payload starts hidden");
+
+    // Expand via click.
+    let update = click(&mut app, details_at);
+    let (_, hide_at, hide_open) =
+        find_button(&update, "Hide raw tool details").unwrap_or_else(|| panic!("expanded raw details disclosure: {:?}", dump(&update)));
+    assert_eq!(hide_open, Some(true));
+    assert!(
+        update.nodes.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains(payload))),
+        "raw payload is visible when expanded: {:?}",
+        dump(&update)
+    );
+
+    // Collapse via click, then focus via Tab and expand via Enter.
+    let mut update = click(&mut app, hide_at);
+    let (details_id, _, details_open) =
+        find_button(&update, "Show raw tool details").unwrap_or_else(|| panic!("collapsed raw details disclosure: {:?}", dump(&update)));
+    assert_eq!(details_open, Some(false));
+    let mut focused = update.focus == details_id;
+    for _ in 0..20 {
+        if focused {
+            break;
+        }
+        update = press_key(&mut app, Key::Tab);
+        focused = update.focus == details_id;
+    }
+    assert!(focused, "Tab reaches the raw details disclosure (focus={:?}, want={details_id:?}): {:?}", update.focus, dump(&update));
+    let _ = press_key(&mut app, Key::Enter);
+    let update = run_panel(&mut app, vec![]);
+    assert_eq!(find_button(&update, "Hide raw tool details").and_then(|(_, _, e)| e), Some(true));
+    assert!(
+        update.nodes.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains(payload))),
+        "Enter toggles raw payload open: {:?}",
+        dump(&update)
+    );
+}
+
+#[test]
+fn running_status_reports_elapsed_seconds_after_two_seconds() {
+    let ctx = crate::framework::headless_context();
+    ctx.enable_accesskit();
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    app.chat.ensure_loaded(None);
+    app.chat.running = true;
+    app.chat.turn_started = Some(Instant::now() - Duration::from_secs(5));
+    let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 600.0))), ..Default::default() };
+    let mut out = ctx.run_ui(input, |ui| crate::chat::panel(&mut app, ui));
+    out.textures_delta.clear();
+    let update = out.platform_output.accesskit_update.expect("AccessKit update");
+    let status = update
+        .nodes
+        .iter()
+        .find_map(|(_, n)| (n.role() == egui::accesskit::Role::Status).then(|| n.label().map(str::to_string)).flatten())
+        .expect("live status node");
+    assert!(status.starts_with("Working… · ") && status.ends_with('s'), "{status}");
+}

@@ -482,7 +482,7 @@ impl Agent {
                 name: call.name.clone(),
                 ok: !result.is_error,
                 title: tool_title(&call.name, &call.args),
-                text: summarize(&text),
+                text: crate::neutral::clip(&text, 8_192),
             });
             if !offer.assets.is_empty() {
                 out(ChatEvent::ExportOffer(offer));
@@ -499,7 +499,7 @@ impl Agent {
                 name: call.name.clone(),
                 ok,
                 title: tool_title(&call.name, &call.args),
-                text: summarize(&text),
+                text: crate::neutral::clip(&text, 8_192),
             });
             return Block::ToolResult { id: call.id, name: call.name, ok, text, images: vec![] };
         }
@@ -510,7 +510,7 @@ impl Agent {
                 name: call.name.clone(),
                 ok,
                 title: tool_title(&call.name, &call.args),
-                text: summarize(&text),
+                text: crate::neutral::clip(&text, 8_192),
             });
             return Block::ToolResult { id: call.id, name: call.name, ok, text, images: vec![] };
         }
@@ -558,7 +558,7 @@ impl Agent {
             name: call.name.clone(),
             ok: !result.is_error,
             title: tool_title(&call.name, &call.args),
-            text: summarize(&text),
+            text: crate::neutral::clip(&text, 8_192),
         });
         // The person gets the code whole; the model only what fits.
         if let Some((language, code)) = crate::readonly::shown_code(&call.name, &call.args, &result) {
@@ -1023,6 +1023,179 @@ pub(crate) fn tool_title(name: &str, args: &Value) -> String {
         return cmd.to_string();
     }
     name.to_string()
+}
+
+/// Human-readable label for a tool step in the Agent tab, while keeping the canonical command id
+/// for expandable details.
+pub fn human_step_title(tool_or_cmd: &str, args: Option<&Value>) -> String {
+    let cmd = match tool_or_cmd {
+        "run_command" | "read_command" => args.and_then(|a| a.get("command").and_then(Value::as_str)).unwrap_or(tool_or_cmd),
+        other => other,
+    };
+    if cmd.starts_with("Skill:") || cmd.starts_with("Design system:") {
+        return cmd.to_string();
+    }
+    let str_arg = |k: &str| args.and_then(|a| a.get(k).and_then(Value::as_str)).filter(|s| !s.trim().is_empty());
+    let param_str = |k: &str| {
+        str_arg(k).or_else(|| args.and_then(|a| a.get("params").and_then(|p| p.get(k)).and_then(Value::as_str)).filter(|s| !s.trim().is_empty()))
+    };
+    match cmd {
+        "comment.list" => "Read comments".into(),
+        "comment.add" => "Added comment".into(),
+        "comment.reply" => "Replied to comment".into(),
+        "comment.resolve" => "Resolved comment".into(),
+        "comment.delete" => "Deleted comment".into(),
+        "list_commands" => match str_arg("filter").or_else(|| str_arg("prefix")).or_else(|| str_arg("query")) {
+            Some(q) => format!("Checked {q} commands"),
+            None => "Checked available commands".into(),
+        },
+        "get_node" => match args.and_then(|a| a.get("id").and_then(Value::as_u64)) {
+            Some(id) => format!("Inspected layer #{id}"),
+            None => "Inspected layer".into(),
+        },
+        "inspect_document" => "Inspected document".into(),
+        "design_context" => "Read design context".into(),
+        "design_documents" => "Read design documents".into(),
+        "screenshot" => "Took screenshot".into(),
+        "create_node" | "node.create" => {
+            let kind = param_str("type").unwrap_or("layer");
+            match param_str("name") {
+                Some(n) => format!("Created {kind} \"{n}\""),
+                None => format!("Created {kind}"),
+            }
+        }
+        "set_properties" | "node.set" => "Updated layer properties".into(),
+        "node.delete" => "Deleted layer".into(),
+        "node.move" | "object.moveToPage" => "Moved layer".into(),
+        "batch" | "command.batch" => {
+            let count = args.and_then(|a| a.get("commands").or_else(|| a.pointer("/params/commands")).and_then(Value::as_array)).map(Vec::len);
+            match count {
+                Some(1) => "Applied 1 canvas edit".into(),
+                Some(n) if n > 1 => format!("Applied {n} canvas edits"),
+                _ => "Applied canvas edits".into(),
+            }
+        }
+        "text.fonts" => "Listed available fonts".into(),
+        "style.list" => "Read styles".into(),
+        "variable.list" => "Read variables".into(),
+        "page.select" => "Switched page".into(),
+        "page.add" => "Added page".into(),
+        "design.audit" => "Ran design audit".into(),
+        "design.fix" => "Applied design fixes".into(),
+        "design.configure" => "Updated design review settings".into(),
+        "undo" => "Undid change".into(),
+        "redo" => "Redid change".into(),
+        "export" => "Exported selection".into(),
+        "export_assets" => "Exported assets".into(),
+        "load_skill" => match str_arg("name") {
+            Some(n) => format!("Loaded skill \"{n}\""),
+            None => "Loaded skill".into(),
+        },
+        other => {
+            let words: Vec<String> = other.split(['.', '_', '-']).filter(|w| !w.is_empty()).map(|w| w.to_ascii_lowercase()).collect();
+            if words.is_empty() {
+                other.to_string()
+            } else {
+                let mut joined = words.join(" ");
+                if let Some(first) = joined.get_mut(..1) {
+                    first.make_ascii_uppercase();
+                }
+                joined
+            }
+        }
+    }
+}
+
+/// Short human-readable summary of a tool result (parsing structured JSON instead of dumping raw
+/// braces/keys). The caller keeps `raw` separately for the expandable Details view.
+pub fn human_step_summary(tool_or_cmd: &str, raw: &str, ok: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if !ok {
+        return summarize(trimmed);
+    }
+    if tool_or_cmd == "list_commands"
+        && let Some(first) = trimmed.lines().next()
+        && let Some((head, _)) = first.split_once(" (")
+    {
+        return head.trim().to_string();
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(arr) = v.as_array() {
+            if tool_or_cmd == "text.fonts" {
+                return plural(arr.len(), "font", "fonts");
+            }
+            return plural(arr.len(), "item", "items");
+        }
+        if let Some(obj) = v.as_object() {
+            if let Some(comments) = obj.get("comments").and_then(Value::as_array) {
+                return plural(comments.len(), "comment", "comments");
+            }
+            if let (Some(w), Some(h)) = (obj.get("width").and_then(Value::as_u64), obj.get("height").and_then(Value::as_u64))
+                && (tool_or_cmd == "screenshot" || obj.contains_key("source"))
+            {
+                return format!("{w}×{h} screenshot");
+            }
+            if let Some(name) = obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let dims = obj.get("absoluteBounds").and_then(|b| {
+                    let w = b.get("width")?.as_f64()?.round();
+                    let h = b.get("height")?.as_f64()?.round();
+                    (w.is_finite() && h.is_finite()).then_some((w as i64, h as i64))
+                });
+                let kids = obj.get("children").and_then(Value::as_array).map(Vec::len);
+                return match (dims, kids) {
+                    (Some((w, h)), Some(c)) if c > 0 => format!("\"{name}\" ({w}×{h}, {})", plural(c, "child", "children")),
+                    (Some((w, h)), _) => format!("\"{name}\" ({w}×{h})"),
+                    (None, Some(c)) if c > 0 => format!("\"{name}\" ({})", plural(c, "child", "children")),
+                    _ => format!("\"{name}\""),
+                };
+            }
+            if let Some(results) = obj.get("results").and_then(Value::as_array) {
+                return format!("{} completed", plural(results.len(), "step", "steps"));
+            }
+            if let Some(styles) = obj.get("styles").and_then(Value::as_array) {
+                return plural(styles.len(), "style", "styles");
+            }
+            if let Some(vars) = obj.get("variables").and_then(Value::as_array) {
+                return plural(vars.len(), "variable", "variables");
+            }
+            if let Some(score) = obj.get("score").and_then(Value::as_f64) {
+                return format!("Score {score:.0}");
+            }
+            if let Some(id) = obj.get("id").and_then(Value::as_u64) {
+                return format!("Layer #{id}");
+            }
+            if let Some(msg) = obj.get("message").or_else(|| obj.get("status")).and_then(Value::as_str) {
+                return summarize(msg);
+            }
+            return "Completed".into();
+        }
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if trimmed.contains("\"comments\"") {
+            return "Loaded comments".into();
+        }
+        if trimmed.contains("\"absoluteBounds\"") {
+            return "Loaded layer details".into();
+        }
+        if tool_or_cmd == "text.fonts" {
+            return "Loaded font list".into();
+        }
+        return "Completed".into();
+    }
+    summarize(trimmed)
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 0 {
+        format!("No {many}")
+    } else if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
 }
 
 /// Why a tool needs the person's Allow, or `None` when it only changes the canvas.
@@ -1760,6 +1933,75 @@ mod tests {
     fn a_card_title_names_the_command() {
         assert_eq!(tool_title("run_command", &json!({"command": "frame.create"})), "frame.create");
         assert_eq!(tool_title("screenshot", &json!({})), "screenshot");
+    }
+
+    #[test]
+    fn human_step_titles_cover_tools_args_and_fallback_ids() {
+        assert_eq!(human_step_title("comment.list", None), "Read comments");
+        assert_eq!(human_step_title("create_node", Some(&json!({"type": "frame", "name": "Card"}))), "Created frame \"Card\"");
+        assert_eq!(
+            human_step_title("run_command", Some(&json!({"command": "node.create", "params": {"type": "text", "name": "Title"}}))),
+            "Created text \"Title\""
+        );
+        assert_eq!(human_step_title("batch", Some(&json!({"commands": [{}]}))), "Applied 1 canvas edit");
+        assert_eq!(human_step_title("batch", Some(&json!({"commands": [{}, {}]}))), "Applied 2 canvas edits");
+        assert_eq!(human_step_title("get_node", Some(&json!({"id": 42}))), "Inspected layer #42");
+        assert_eq!(human_step_title("list_commands", Some(&json!({"filter": "export"}))), "Checked export commands");
+        assert_eq!(human_step_title("Skill: Design review", None), "Skill: Design review");
+        assert_eq!(human_step_title("frame.create", None), "Frame create");
+        assert_eq!(human_step_title("é.step", None), "é step");
+    }
+
+    #[test]
+    fn human_step_summaries_parse_json_errors_and_truncated_payloads() {
+        assert_eq!(human_step_summary("comment.list", "", true), "");
+        assert_eq!(human_step_summary("comment.list", r#"{"comments":[{"id":1},{"id":2}]}"#, true), "2 comments");
+        assert_eq!(human_step_summary("comment.list", r#"{"comments":[]}"#, true), "No comments");
+        assert_eq!(human_step_summary("screenshot", r#"{"width":1440,"height":810,"source":"layers"}"#, true), "1440×810 screenshot");
+        assert_eq!(human_step_summary("text.fonts", r#"["Inter","Roboto","SF Pro"]"#, true), "3 fonts");
+        assert_eq!(human_step_summary("list_commands", "27 commands (id — label [menu]):\n...", true), "27 commands");
+        assert_eq!(
+            human_step_summary("get_node", r#"{"name":"Concept D","absoluteBounds":{"width":1440.0,"height":810.0},"children":[{},{}]}"#, true),
+            "\"Concept D\" (1440×810, 2 children)"
+        );
+        assert_eq!(human_step_summary("get_node", r#"{"comments": [{"id": 1"#, true), "Loaded comments");
+        assert_eq!(human_step_summary("save_file", "permission denied", false), "permission denied");
+    }
+
+    #[test]
+    fn api_key_tool_end_keeps_raw_payload_up_to_8kib() {
+        let mut s = figcraft_engine::Session::new();
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        let server = std::thread::spawn(move || {
+            let call = bridge.calls.recv_timeout(std::time::Duration::from_secs(5)).expect("tool call");
+            let command = call.params["command"].as_str().unwrap_or_default().to_string();
+            let result = if command == "long.output" {
+                Ok(json!({"items": vec!["x".repeat(64); 200]}))
+            } else {
+                s.execute(&command, &call.params["params"]).map_err(|e| e.to_string())
+            };
+            let _ = call.reply.send(result);
+        });
+        let mut agent = agent_for("https://example.test/v1", "m");
+        agent.backend = remote;
+        let ended_text = std::sync::Mutex::new(String::new());
+        let call = Invocation { id: "c1".into(), name: "run_command".into(), args: json!({"command": "long.output"}), args_raw: String::new() };
+        agent.run_tool(
+            call,
+            &|e| {
+                if let ChatEvent::ToolEnd { text, .. } = e
+                    && let Ok(mut out) = ended_text.lock()
+                {
+                    *out = text;
+                }
+            },
+            &Arc::new(AtomicBool::new(false)),
+        );
+        server.join().expect("server thread");
+        let ended_text = ended_text.into_inner().expect("ended text");
+        assert!(ended_text.len() > 4_000, "keeps far more than the 160-char summary: {}", ended_text.len());
+        assert!(ended_text.contains("bytes left out"), "clips oversized payloads around 8 KiB");
+        assert!(ended_text.len() < 8_300, "bounded near 8 KiB: {}", ended_text.len());
     }
 
     /// The names of the tools a chat request `body` offers the model.

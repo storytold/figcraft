@@ -32,7 +32,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use serde_json::Value;
 
 pub use config::{AgentsFile, ApiKind, CliPreset, PRESETS, Permission, Preset, Provider, SUBSCRIPTIONS, pick_model};
-pub use session::{AGENT_NAME, Agent, ChatEvent, approval, system_prompt};
+pub use session::{AGENT_NAME, Agent, ChatEvent, approval, human_step_summary, human_step_title, system_prompt};
 
 /// Token counts one request used.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
