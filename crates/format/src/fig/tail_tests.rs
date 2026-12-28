@@ -805,7 +805,16 @@ fn segment_canvas(override_fields: Vec<(&'static str, Kv<'static>)>, inline: boo
     }
     let Kv::Array(blobs) = field_mut(&mut message, "blobs").unwrap() else { panic!() };
     *field_mut(&mut blobs[1], "bytes").unwrap() = Kv::Bytes(network::encode(&network));
-    canvas(&schema(), &message)
+    let schema = Schema::parse(&SCHEMA.replace("StyleId styleIdForFill", "StyleId styleIdForFill, StyleId styleIdForStrokeFill")).unwrap();
+    canvas(&schema, &message)
+}
+
+#[test]
+fn segment_stroke_with_a_linked_paint_and_cached_solid_inherits_and_warns() {
+    let fields = vec![("styleIdForStrokeFill", o(vec![("guid", g(52))])), ("strokePaints", arr(vec![solid(1.0, 0.0, 0.0)]))];
+    let (doc, warnings) = import(&segment_canvas(fields, false), "Linked").unwrap();
+    assert!(network_of(&doc, "Wave").segments[0].stroke.is_none());
+    assert!(warnings.iter().any(|w| w.contains("vector segments") && w.contains("Wave")), "{warnings:?}");
 }
 
 #[test]

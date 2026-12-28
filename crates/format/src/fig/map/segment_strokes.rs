@@ -16,7 +16,10 @@ const MISSING: &str = "some vector segments refer to style settings missing from
 /// An absent paint inherits the layer. An explicitly empty one turns off the edge.
 /// A stack, gradient, linked paint or blend cannot be represented by one solid colour.
 fn stroke(row: &Kv) -> Option<SegmentStroke> {
-    if ["styleIdForStroke", "strokeAlign", "dashPattern", "strokeWeightVar"].iter().any(|key| row.get(key).is_some()) {
+    if ["styleIdForStrokeFill", "inheritFillStyleIDForStroke", "styleIdForStroke", "strokeAlign", "dashPattern", "strokeWeightVar"]
+        .iter()
+        .any(|key| row.get(key).is_some())
+    {
         return None;
     }
     let weight = match row.get("strokeWeight") {
@@ -52,38 +55,121 @@ fn solid(p: &Kv) -> Option<Color> {
     opacity.is_finite().then_some(Color { r: channel("r")?, g: channel("g")?, b: channel("b")?, a: alpha * opacity.clamp(0.0, 1.0) as f32 })
 }
 
-pub(super) fn restore(msg: &Kv, json: &mut Value, networks: &mut [Option<VectorNetwork>], warnings: &mut Vec<String>) {
-    if !warnings.iter().any(|w| w.starts_with(UNSUPPORTED) || w.starts_with(MISSING)) {
-        return;
-    }
-    let blobs = msg.get("blobs").map(Kv::list).unwrap_or_default();
-    let data: HashMap<_, _> = msg
-        .get("nodeChanges")
-        .map(Kv::list)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|n| Some((origin(n.get("guid")?)?, n.get("vectorData")?)))
-        .collect();
-    let mut handled = [0; 2];
-    let mut named = Vec::new();
-    each_mapped_layer(json, &mut |layer| {
-        let Some(vd) = layer_origin(layer).and_then(|id| data.get(id)) else { return };
-        let Some(blob) =
-            vd.get("vectorNetworkBlob").and_then(Kv::f64).and_then(|i| blobs.get(i as usize)).and_then(|b| b.get("bytes")).and_then(Kv::bytes)
-        else {
-            return;
-        };
-        let Some(src) = craft_fig::network::decode(blob) else { return };
-        if !src.segments.iter().any(|s| s.style != 0) {
-            return;
+/// One vectorData row. Two rows can use the same blob with different paints.
+struct Table {
+    blob: usize,
+    styles: HashMap<u64, Option<SegmentStroke>>,
+}
+
+#[derive(Default)]
+pub(super) struct Sources {
+    tables: Vec<Table>,
+    expanded: bool,
+    // Mapped id -> table and scale of the row that supplied it.
+    layers: HashMap<String, (usize, f64)>,
+}
+
+fn each_record<'s>(msg: &mut Kv<'s>, mut f: impl FnMut(&mut Vec<(&'s str, Kv<'s>)>)) {
+    let mut pending = vec![msg];
+    while let Some(v) = pending.pop() {
+        match v {
+            Kv::Object(fields) => {
+                f(fields);
+                pending.extend(
+                    fields
+                        .iter_mut()
+                        .filter(|(k, _)| matches!(*k, "nodeChanges" | "symbolData" | "symbolOverrides" | "derivedSymbolData"))
+                        .map(|(_, v)| v),
+                );
+            }
+            Kv::Array(items) => pending.extend(items),
+            _ => {}
         }
-        let styles: HashMap<_, _> = vd
+    }
+}
+
+/// Like text_positions, ask the shared mapper which row wins, including swaps
+/// and nested overrides. Dash lengths use the same lookup and scale as point
+/// radii. A unit length and a table index recover both without guessing from
+/// the layer size. The temporary mapping is dropped before the real one.
+pub(super) fn sources(msg: &mut Kv, name: &str, options: &craft_fig::rest::Options) -> Sources {
+    const KEPT: &str = "\0segmentDashes";
+    let mut result = Sources::default();
+    let mut instances = false;
+    let mut strokes = false;
+    each_record(msg, |fields| {
+        let field = |key| fields.iter().find(|(k, _)| *k == key).map(|(_, v)| v);
+        instances |= field("uniformScaleFactor").and_then(Kv::f64).is_some_and(|k| k != 1.0);
+        let Some(vd) = field("vectorData") else { return };
+        let index = result.tables.len();
+        if let Some(id) = field("guid").and_then(origin).filter(|_| field("guidPath").is_none()) {
+            result.layers.insert(id, (index, 1.0));
+        } else {
+            instances = true;
+        }
+        let blob = vd.get("vectorNetworkBlob").and_then(Kv::f64).map_or(usize::MAX, |v| v as usize);
+        let styles = vd
             .get("styleOverrideTable")
             .map(Kv::list)
             .unwrap_or_default()
             .iter()
-            .filter_map(|row| Some((row.get("styleID")?.f64()? as u32, stroke(row))))
+            .filter_map(|row| {
+                let id = row.get("styleID")?.f64()? as u64;
+                strokes |= row.get("strokePaints").is_some() || row.get("strokeWeight").is_some();
+                Some((id, stroke(row)))
+            })
             .collect();
+        result.tables.push(Table { blob, styles });
+    });
+    if !instances || !strokes {
+        return result;
+    }
+
+    // Visit the same records in the same order. Only files with styled
+    // instances need carrier fields or a second mapping.
+    let mut index = 0;
+    each_record(msg, |fields| {
+        super::rename(fields, "dashPattern", KEPT);
+        if fields.iter().any(|(key, _)| *key == "vectorData") {
+            fields.push(("dashPattern", Kv::Array(vec![Kv::Uint(1), Kv::Uint(index)])));
+            index += 1;
+        }
+    });
+    let mut probe = craft_fig::rest::to_rest(msg, name, options).json;
+    each_record(msg, |fields| {
+        fields.retain(|(key, _)| *key != "dashPattern");
+        super::rename(fields, KEPT, "dashPattern");
+    });
+    result.expanded = true;
+    each_mapped_layer(&mut probe, &mut |layer| {
+        let Some(id) = layer.get("id").and_then(Value::as_str) else { return };
+        let Some(values) = layer.get("strokeDashes").and_then(Value::as_array) else { return };
+        let [scale, tag] = values.as_slice() else { return };
+        if let (Some(k), Some(t)) = (scale.as_f64(), tag.as_f64())
+            && k > 0.0
+        {
+            result.layers.insert(id.to_owned(), ((t / k).round() as usize, k));
+        }
+    });
+    result
+}
+
+pub(super) fn restore(sources: Sources, msg: &Kv, json: &mut Value, networks: &mut [Option<VectorNetwork>], warnings: &mut Vec<String>) {
+    if !warnings.iter().any(|w| w.starts_with(UNSUPPORTED) || w.starts_with(MISSING)) {
+        return;
+    }
+    let blobs = msg.get("blobs").map(Kv::list).unwrap_or_default();
+    let mut handled = [0; 2];
+    let mut named = Vec::new();
+    each_mapped_layer(json, &mut |layer| {
+        let id = if sources.expanded { layer.get("id").and_then(Value::as_str) } else { layer_origin(layer) };
+        let Some(&(index, scale)) = id.and_then(|id| sources.layers.get(id)) else { return };
+        let Some(table) = sources.tables.get(index) else { return };
+        let Some(blob) = blobs.get(table.blob).and_then(|b| b.get("bytes")).and_then(Kv::bytes) else { return };
+        let Some(src) = craft_fig::network::decode(blob) else { return };
+        if !src.segments.iter().any(|s| s.style != 0) {
+            return;
+        }
         let mut known = false;
         let mut missing = false;
         let mut unsupported = false;
@@ -93,19 +179,26 @@ pub(super) fn restore(msg: &Kv, json: &mut Value, networks: &mut [Option<VectorN
         let mut shared = shared.filter(|net| net.segments.len() == src.segments.len());
         let mut inline = inline.filter(|segs| segs.len() == src.segments.len());
         for (i, s) in src.segments.iter().enumerate().filter(|(_, s)| s.style != 0) {
-            let Some(style) = styles.get(&s.style) else {
+            let Some(style) = table.styles.get(&u64::from(s.style)) else {
                 missing = true;
                 continue;
             };
             known = true;
-            let Some(style) = style else {
+            let Some(mut style) = *style else {
                 unsupported = true;
                 continue;
             };
+            if let Some(weight) = &mut style.weight {
+                *weight *= scale;
+                if !(0.0..=MAX_SIZE).contains(weight) {
+                    unsupported = true;
+                    continue;
+                }
+            }
             if let Some(edge) = shared.as_mut().and_then(|net| net.segments.get_mut(i))
                 && (edge.a, edge.b) == (s.a, s.b)
             {
-                edge.stroke = Some(*style);
+                edge.stroke = Some(style);
             } else if let Some(edge) = inline.as_mut().and_then(|segments| segments.get_mut(i))
                 && edge["a"] == s.a
                 && edge["b"] == s.b

@@ -612,10 +612,7 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
             }
         }
         if let NodeKind::Vector { network } = &mut n.kind {
-            network.scale(k, k);
-            for v in &mut network.vertices {
-                v.radius *= k;
-            }
+            scale_vector(network, k);
         }
         n.width *= k;
         n.height *= k;
@@ -633,6 +630,20 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Scale changes point radii and explicit edge weights too. Resizing the
+/// vector's box alone uses only `network.scale` and keeps these lengths.
+fn scale_vector(network: &mut figcraft_doc::VectorNetwork, k: f64) {
+    network.scale(k, k);
+    for v in &mut network.vertices {
+        v.radius *= k;
+    }
+    for edge in &mut network.segments {
+        if let Some(weight) = edge.stroke.as_mut().and_then(|s| s.weight.as_mut()) {
+            *weight *= k;
+        }
+    }
 }
 
 fn scale_range_error() -> crate::EngineError {
