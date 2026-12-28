@@ -243,6 +243,10 @@ if has deb || has rpm; then
   sed -e "${DROP_LIB_TREE}s|\${STAGE}|$NFPM_STAGE|g;s|\${NFPM_BIN}|$NFPM_BIN|g;s|\${NFPM_CLI}|$NFPM_CLI|g" -e "$cli_filter" -e "$stable_filter" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
   # RPM gives a scriptlet a count, not a package name. Stamp only the staged install
   # hook. The removal hook and direct, unstamped RPM builds refresh desktop caches only.
+  if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$VERSION" =~ (^|\.)0[0-9] ]]; then
+    echo "error: stable package version components must not have leading zeros: $VERSION" >&2
+    exit 2
+  fi
   package_id=skip
   if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$NFPM_NAME" != *-nightly ]]; then
     package_id="${NFPM_NAME}-$VERSION-1.$ARCH"
