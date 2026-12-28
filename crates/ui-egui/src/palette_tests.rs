@@ -471,6 +471,160 @@ fn the_assets_search_offers_the_built_in_kit_only_while_enabled() {
     assert!(!kit(&u), "the disabled kit's Button isn't");
 }
 
+/// Searching from Command K on the default All tab finds published components of enabled
+/// libraries (by name, library name or description) and Enter places a linked instance without
+/// switching to the Assets tab.
+#[test]
+fn command_k_all_tab_searches_and_places_published_library_components() {
+    use figcraft_doc::NodeKind;
+    let mut lib = Session::new();
+    lib.execute("file.rename", &json!({"name": "Design Kit"})).unwrap();
+    let card = lib.execute("frame.create", &json!({"x": 0, "y": 0, "width": 60, "height": 60, "name": "Pricing card"})).unwrap();
+    let comp = lib.execute("component.create", &json!({"ids": [card["id"]]})).unwrap();
+    lib.execute("node.set", &json!({"ids": [comp["id"]], "props": {"description": "Subscription tier summary"}})).unwrap();
+    let hidden = lib.execute("frame.create", &json!({"x": 100, "y": 0, "width": 40, "height": 40, "name": ".Internal badge"})).unwrap();
+    lib.execute("component.create", &json!({"ids": [hidden["id"]]})).unwrap();
+    lib.execute("library.publish", &json!({})).unwrap();
+    let path =
+        std::env::temp_dir().join(format!("figcraft-ui-palette-all-library-{}-{:?}.figcraft", std::process::id(), std::thread::current().id()));
+    lib.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+
+    let mut u = Ui::new(Session::new());
+    let added = u.app.session.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
+    let find_all = |u: &Ui, q: &str| -> Vec<(String, String)> {
+        crate::menus::palette_sections(&u.app, q, crate::menus::PaletteTab::All)
+            .into_iter()
+            .flat_map(|(section, rows)| rows.into_iter().filter(|r| r.key.starts_with("library:")).map(move |r| (section.clone(), r.key)))
+            .collect()
+    };
+    for q in ["pricing card", " pricing card ", "subscription tier", "design kit"] {
+        let hits = find_all(&u, q);
+        assert_eq!(hits.len(), 1, "{q:?} finds the published component on All: {hits:?}");
+        assert_eq!(hits[0].0, "Design Kit", "{q:?} groups under the library name");
+    }
+    assert!(find_all(&u, "internal badge").is_empty(), "unpublished components are not offered");
+
+    // Keyboard flow: Cmd+K opens on All, type query, Enter places the library component.
+    crate::shortcuts_tests::press(&mut u, Key::K, Modifiers::COMMAND);
+    u.frame(vec![]);
+    assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::All);
+    u.frame(vec![Event::Text("pricing card".into())]);
+    key(&mut u, Key::Enter);
+    assert!(u.app.ui.palette.is_none(), "Enter places the component and closes the palette");
+    let doc = u.app.session.doc().unwrap();
+    let placed: Vec<_> = doc
+        .subtree(u.app.session.page().unwrap())
+        .into_iter()
+        .filter_map(|i| match doc.node(i)?.kind {
+            NodeKind::Instance { component, .. } => Some(component),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(placed.len(), 1, "one instance placed");
+    assert!(doc.is_remote(placed[0]), "linked to the published library component");
+
+    u.app.session.execute("library.remove", &json!({"id": added["id"]})).unwrap();
+    assert!(find_all(&u, "pricing card").is_empty(), "removing the library hides its components");
+    let _ = std::fs::remove_file(path);
+}
+
+/// Published library colour styles and text styles are searchable on the Assets tab (by name,
+/// library name, description and kind keywords), unstyled coloured layers are excluded, and
+/// applying a library style links it to the selection.
+#[test]
+fn assets_search_finds_and_applies_published_library_styles() {
+    let mut lib = Session::new();
+    lib.execute("file.rename", &json!({"name": "Brand Tokens"})).unwrap();
+    lib.execute("style.create", &json!({"type": "paint", "name": "Brand/Sunset", "description": "Warm hero accent", "value": "#FF6B35"})).unwrap();
+    lib.execute(
+        "style.create",
+        &json!({"type": "text", "name": "Type/Hero", "description": "Landing headline", "value": {"fontFamily": "Inter", "fontSize": 32}}),
+    )
+    .unwrap();
+    // Unstyled coloured rectangle on the library canvas must never appear as a style.
+    lib.execute(
+        "shape.rectangle",
+        &json!({"x": 0, "y": 0, "width": 40, "height": 40, "props": {"name": "RandomMagenta", "fills": [{"type": "solid", "color": "#FF00FF"}]}}),
+    )
+    .unwrap();
+    lib.execute("library.publish", &json!({})).unwrap();
+    let path = std::env::temp_dir().join(format!("figcraft-ui-palette-styles-{}-{:?}.figcraft", std::process::id(), std::thread::current().id()));
+    lib.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+
+    let mut u = Ui::new(Session::new());
+    u.app.session.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
+    // Unstyled coloured layer in the active file must also never appear as a style.
+    let rect = u
+        .app
+        .session
+        .execute(
+            "shape.rectangle",
+            &json!({"x": 0, "y": 0, "width": 60, "height": 60, "props": {"name": "ArbitraryCyan", "fills": [{"type": "solid", "color": "#00FFFF"}]}}),
+        )
+        .unwrap();
+    let rect_id = figcraft_doc::NodeId(rect["id"].as_u64().unwrap());
+    let text = u.app.session.execute("text.create", &json!({"x": 0, "y": 80, "text": "Hello"})).unwrap();
+    let text_id = figcraft_doc::NodeId(text["id"].as_u64().unwrap());
+
+    let lib_styles = |u: &Ui, q: &str| -> Vec<(String, String)> {
+        crate::menus::palette_sections(&u.app, q, crate::menus::PaletteTab::Assets)
+            .into_iter()
+            .flat_map(|(sec, rows)| rows.into_iter().filter(|r| r.key.starts_with("libstyle:")).map(move |r| (sec.clone(), r.key)))
+            .collect()
+    };
+
+    for q in ["sunset", "warm hero", "colour", "color"] {
+        let hits = lib_styles(&u, q);
+        assert!(hits.iter().any(|(sec, _)| sec == "Brand Tokens"), "{q:?} finds the library colour style: {hits:?}");
+    }
+    for q in ["type/hero", "landing headline", "text", "inter"] {
+        let hits = lib_styles(&u, q);
+        assert!(hits.iter().any(|(sec, _)| sec == "Brand Tokens"), "{q:?} finds the library text style: {hits:?}");
+    }
+    for q in ["randommagenta", "arbitrarycyan", "#ff00ff", "#00ffff"] {
+        assert!(lib_styles(&u, q).is_empty(), "{q:?} must not list arbitrary unstyled colours");
+    }
+
+    // Apply the library colour style to the rectangle.
+    let color_key = lib_styles(&u, "sunset").into_iter().next().unwrap().1;
+    u.app.session.execute("select.set", &json!({"ids": [rect_id.0]})).unwrap();
+    crate::menus::run_action(&mut u.app, &color_key);
+    assert!(u.app.session.doc().unwrap().node(rect_id).unwrap().styles.fill.is_some(), "library colour style applied");
+
+    // Apply the library text style to the text layer.
+    let text_key = lib_styles(&u, "type/hero").into_iter().next().unwrap().1;
+    u.app.session.execute("select.set", &json!({"ids": [text_id.0]})).unwrap();
+    crate::menus::run_action(&mut u.app, &text_key);
+    assert!(u.app.session.doc().unwrap().node(text_id).unwrap().styles.text.is_some(), "library text style applied");
+
+    let _ = std::fs::remove_file(path);
+}
+
+/// Pressing Option+2 (Alt+2, which emits '™' on macOS) while Cmd+K is open switches to the Assets
+/// tab inside the palette, preserves the query and does not type '™'.
+#[test]
+fn option_2_in_palette_switches_to_assets_without_typing_tm() {
+    let mut u = Ui::new(Session::new());
+    crate::shortcuts_tests::press(&mut u, Key::K, Modifiers::COMMAND);
+    u.frame(vec![]);
+    u.frame(vec![Event::Text("btn".into())]);
+    assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::All);
+    assert_eq!(u.app.ui.palette.as_deref(), Some("btn"));
+
+    u.frame_with(
+        vec![
+            Event::Key { key: Key::Num2, physical_key: Some(Key::Num2), pressed: true, repeat: false, modifiers: Modifiers::ALT },
+            Event::Text("™".into()),
+            Event::Key { key: Key::Num2, physical_key: Some(Key::Num2), pressed: false, repeat: false, modifiers: Modifiers::ALT },
+        ],
+        Modifiers::ALT,
+    );
+    u.frame(vec![]);
+    assert!(u.app.ui.palette.is_some(), "palette stays open");
+    assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::Assets, "switches to Assets tab");
+    assert_eq!(u.app.ui.palette.as_deref(), Some("btn"), "query preserved without '™'");
+}
+
 #[test]
 fn compact_labels_match_the_nested_layer_font() {
     fn painted_font(u: &mut Ui, label: &str) -> egui::FontId {

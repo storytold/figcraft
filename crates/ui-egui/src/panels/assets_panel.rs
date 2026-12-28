@@ -341,6 +341,91 @@ pub(crate) fn thumbnail_pixmap_for_setting(
     Some(pix)
 }
 
+/// Cached component thumbnail for the Actions palette (local or from an enabled library), using
+/// the same cache and invalidation rules as the Assets panel while capping work to `budget` new
+/// renders per frame.
+pub(crate) fn palette_component_thumb(
+    ctx: &egui::Context,
+    app: &FigApp,
+    library_id: Option<&str>,
+    id: NodeId,
+    budget: &mut usize,
+) -> Option<egui::TextureHandle> {
+    let now = ctx.input(|i| i.time);
+    let ppp = ctx.pixels_per_point();
+    let ds = app.session.ds().ok()?;
+    let uid = ds.uid;
+    let (src, doc) = match library_id {
+        None => (Source::Local, ds.doc.clone()),
+        Some(lid) => {
+            let link = ds.doc.libraries.enabled.iter().find(|l| l.id == lid)?;
+            let Some(Ok(lib)) = app.session.libraries.cached(&link.path) else { return None };
+            if lib.manifest.id != lid {
+                return None;
+            }
+            (Source::Library(lid.to_string()), lib.doc.clone())
+        }
+    };
+    let mut repaint_later = false;
+    let cached = ctx.data_mut(|d| {
+        let thumbs = d.get_temp_mut_or_default::<Thumbs>(Id::unique("asset_thumbs"));
+        if thumbs.local_uid != uid {
+            thumbs.local_uid = uid;
+            thumbs.map.retain(|(s, _), _| *s != Source::Local);
+            thumbs.docs.remove(&Source::Local);
+        }
+        match thumbs.docs.get(&src).cloned() {
+            None => {
+                thumbs.docs.insert(src.clone(), doc.clone());
+            }
+            Some(old) if Arc::ptr_eq(&old, &doc) => {}
+            Some(old) => match &src {
+                Source::Local if now - thumbs.checked_at < THUMB_REFRESH => {
+                    repaint_later = true;
+                }
+                Source::Local => {
+                    thumbs.checked_at = now;
+                    thumbs.map.retain(|(s, cid), _| *s != Source::Local || same_layers(&old, &doc, *cid));
+                    thumbs.docs.insert(src.clone(), doc.clone());
+                }
+                Source::Library(_) => {
+                    thumbs.map.retain(|(s, _), _| s != &src);
+                    thumbs.docs.insert(src.clone(), doc.clone());
+                }
+            },
+        }
+        thumbs.map.get(&(src.clone(), id)).cloned()
+    });
+    if repaint_later {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(THUMB_REFRESH));
+    }
+    if let Some(hit) = cached {
+        return hit;
+    }
+    if *budget == 0 {
+        ctx.request_repaint();
+        return None;
+    }
+    *budget -= 1;
+    let shown = match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::ComponentSet { .. }) => figcraft_engine::components::default_variant(&doc, id).unwrap_or(id),
+        _ => id,
+    };
+    let tex = thumbnail(ctx, &doc, shown, 72.0 * ppp);
+    ctx.data_mut(|d| {
+        let thumbs = d.get_temp_mut_or_default::<Thumbs>(Id::unique("asset_thumbs"));
+        thumbs.map.insert((src.clone(), id), tex.clone());
+        if thumbs.map.len() > MAX_THUMBS {
+            let keep = (src, id);
+            let drop_keys: Vec<(Source, NodeId)> = thumbs.map.keys().filter(|k| **k != keep).take(thumbs.map.len() - MAX_THUMBS).cloned().collect();
+            for k in drop_keys {
+                thumbs.map.remove(&k);
+            }
+        }
+    });
+    tex
+}
+
 fn matches(name: &str, q: &str) -> bool {
     q.is_empty() || name.to_lowercase().contains(q)
 }
@@ -499,7 +584,38 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     // Mirrored, the field starts at the row's right end and the Libraries button ends it on the left.
     let rtl = rtl(ui);
     let field = flip_rect(rtl, fr, Rect::from_min_max(pos2(fr.min.x + 12.0, fr.min.y + 8.0), pos2(fr.max.x - 72.0, fr.max.y - 4.0)));
-    let r = crate::widgets::search_box(ui, field, Id::unique("asset_filter_field"), &mut filter, tr("Search assets"));
+    let field_id = Id::unique("asset_filter_field");
+    if ui.memory(|m| m.has_focus(field_id)) {
+        let mut alt_2 = false;
+        ui.ctx().input_mut(|i| {
+            i.events.retain(|e| {
+                if let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = e
+                    && modifiers.alt
+                    && !modifiers.command
+                    && !modifiers.ctrl
+                    && !modifiers.shift
+                    && (*key == egui::Key::Num2 || *physical_key == Some(egui::Key::Num2))
+                {
+                    alt_2 = true;
+                    return false;
+                }
+                true
+            });
+            if alt_2 {
+                i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+            }
+        });
+        if alt_2 && !filter.is_empty() {
+            crate::widgets::select_all_next(ui, field_id, &filter);
+        }
+    }
+    if std::mem::take(&mut app.ui.assets_search_focus) {
+        if !filter.is_empty() {
+            crate::widgets::select_all_next(ui, field_id, &filter);
+        }
+        ui.memory_mut(|m| m.request_focus(field_id));
+    }
+    let r = crate::widgets::search_box(ui, field, field_id, &mut filter, tr("Search assets"));
     if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         filter.clear();
     }

@@ -65,17 +65,35 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
         app.ui.palette_armed = false;
     }
     // Taken before the search field sees them (it would move its cursor). Shift+F10 opens the
-    // highlighted row's context menu; Tab and Shift+Tab move to the next or previous tab.
-    let (step, open_menu, tab_step) = if menu_open {
-        (0, false, 0)
+    // highlighted row's context menu; Tab and Shift+Tab move to the next or previous tab;
+    // Alt+2 (Option+2 on macOS) switches directly to the Assets tab without typing '™'.
+    let (step, open_menu, tab_step, to_assets) = if menu_open {
+        (0, false, 0, false)
     } else {
         ctx.input_mut(|i| {
+            let mut to_assets = false;
+            i.events.retain(|e| {
+                if let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = e
+                    && modifiers.alt
+                    && !modifiers.command
+                    && !modifiers.ctrl
+                    && !modifiers.shift
+                    && (*key == egui::Key::Num2 || *physical_key == Some(egui::Key::Num2))
+                {
+                    to_assets = true;
+                    return false;
+                }
+                true
+            });
+            if to_assets {
+                i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+            }
             let step = i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i64
                 - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i64;
             // Shift+Tab first: the plain pattern would also take it.
             let back = i.count_and_consume_key(egui::Modifiers::SHIFT, egui::Key::Tab) as i64;
             let tab_step = i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::Tab) as i64 - back;
-            (step, i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10), tab_step)
+            (step, i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10), tab_step, to_assets)
         })
     };
     egui::Area::new(Id::unique("palette")).fixed_pos(area.min).order(egui::Order::Foreground).show(ctx, |ui| {
@@ -117,6 +135,10 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                     app.ui.palette_tab = tabs[(at + tab_step).rem_euclid(tabs.len() as i64) as usize].0;
                     app.ui.palette_hi = 0;
                 }
+                if to_assets {
+                    app.ui.palette_tab = PaletteTab::Assets;
+                    app.ui.palette_hi = 0;
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
                     for (tab, label) in tabs {
@@ -146,12 +168,14 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                 app.ui.palette_hi = hi;
                 // The pointer moving over a row moves the highlight there.
                 let pointer_moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+                let mut thumb_budget = 8;
+                let mut font_budget = 8;
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                     let mut i = 0;
                     for (name, rows) in &sections {
                         section(ui, &t, name, |ui| {
                             for row in rows {
-                                let resp = draw_row(ui, &t, &app.session, row, i == hi);
+                                let resp = draw_row(ui, &t, app, row, i == hi, &mut thumb_budget, &mut font_budget);
                                 if resp.clicked() {
                                     run = Some(row.key.clone());
                                 }
@@ -210,13 +234,12 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
         return;
     }
     app.ui.palette = if close { None } else { Some(q) };
-    let _ = StrokeKind::Inside;
 }
 
 /// The rows a palette tab shows for the query, by section: All has the layer the query names by
-/// its id or link ([`layer_row`]), Recents, the commands by menu,
-/// then plugins and widgets; Assets this file's components, its libraries' and its styles; Plugins
-/// & widgets those.
+/// its id or link ([`layer_row`]), Recents, the commands by menu, this file's and its enabled
+/// libraries' assets, then plugins and widgets; Assets this file's components, its libraries' and
+/// its styles; Plugins & widgets those.
 pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(String, Vec<ActionRow>)> {
     let mut out = match tab {
         PaletteTab::All => {
@@ -225,6 +248,7 @@ pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(S
             let mut out = vec![(tr("Layers").to_string(), layer_row(app, q).into_iter().collect())];
             out.push((tr("Recents").to_string(), recents));
             out.extend(command_sections(q));
+            out.extend(asset_sections(app, q));
             out
         }
         PaletteTab::Assets => asset_sections(app, q),
@@ -265,11 +289,12 @@ fn layer_row(app: &FigApp, q: &str) -> Option<ActionRow> {
         return None;
     }
     let hint = if node.is_page() { tr("Page") } else { tr("Layer") };
-    Some(ActionRow { key: format!("layer:{}", id.0), label: node.name.clone(), hint: format!("{hint} {}", id.0), tile: None })
+    Some(ActionRow { key: format!("layer:{}", id.0), label: node.name.clone(), hint: format!("{hint} {}", id.0), visual: RowVisual::None })
 }
 
 /// Run a palette row: `command:<id>`, `plugin:<plugin>/<command>`, `widget:<plugin>`,
-/// `component:<node>`, `library:<node>/<library>`, `style:<id>` or `layer:<node>`.
+/// `component:<node>`, `library:<node>/<library>`, `style:<id>`, `libstyle:<id>/<library>` or
+/// `layer:<node>`.
 pub(crate) fn run_action(app: &mut FigApp, key: &str) {
     if let Some(node) = key.strip_prefix("layer:") {
         // A page opens; a layer's page opens (as Go to page does, so the page left keeps its
@@ -313,6 +338,12 @@ pub(crate) fn run_action(app: &mut FigApp, key: &str) {
             app.toast(tr("Select layers to apply the style to"));
         } else {
             app.run("style.apply", json!({ "style": style }));
+        }
+    } else if let Some((style, lib)) = key.strip_prefix("libstyle:").and_then(|rest| rest.rsplit_once('/')) {
+        if app.session.selection().is_empty() {
+            app.toast(tr("Select layers to apply the style to"));
+        } else {
+            app.run("library.applyStyle", json!({ "library": lib, "style": style }));
         }
     }
 }
@@ -392,13 +423,27 @@ pub(crate) fn shortcut_action(app: &mut FigApp, id: &str, action: ShortcutAction
     }
 }
 
+/// Leading visual shown on a palette row.
+pub(crate) enum RowVisual {
+    None,
+    /// The plugin whose tile (its icon, else its first letter) leads the row.
+    Plugin(String),
+    Component {
+        library: Option<String>,
+        id: NodeId,
+        set: bool,
+    },
+    PaintStyle(Option<Box<figcraft_color::Paint>>),
+    TextStyle(Box<figcraft_doc::TextStyle>),
+    StyleIcon(crate::icons::Icon),
+}
+
 /// One pickable palette row.
 pub(crate) struct ActionRow {
     pub(crate) key: String,
     pub(crate) label: String,
     hint: String,
-    /// The plugin whose tile (its icon, else its first letter) leads the row.
-    tile: Option<String>,
+    visual: RowVisual,
 }
 
 /// A section header with its rows.
@@ -409,9 +454,17 @@ fn section(ui: &mut Ui, t: &Tokens, name: &str, rows: impl FnOnce(&mut Ui)) {
     rows(ui);
 }
 
-/// Draw one row (a tile for plugins, else just the label) with its right-side hint,
-/// `highlighted` when Enter runs it.
-fn draw_row(ui: &mut Ui, t: &Tokens, s: &figcraft_engine::Session, row: &ActionRow, highlighted: bool) -> egui::Response {
+/// Draw one row (a tile for plugins, a preview chip for components/styles, else just the label)
+/// with its right-side hint, `highlighted` when Enter runs it.
+fn draw_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    app: &FigApp,
+    row: &ActionRow,
+    highlighted: bool,
+    thumb_budget: &mut usize,
+    font_budget: &mut usize,
+) -> egui::Response {
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
     // Read out as drawn: the label, then the hint (a shortcut, or which layer an id names); the
@@ -423,14 +476,96 @@ fn draw_row(ui: &mut Ui, t: &Tokens, s: &figcraft_engine::Session, row: &ActionR
     if highlighted {
         ui.painter().rect_filled(pill, CornerRadius::same(6), t.hover);
     }
-    let mut label_x = r.min.x + 10.0;
-    if let Some(p) = row.tile.as_ref().and_then(|id| s.prefs.plugins.iter().find(|p| &p.manifest.id == id)) {
-        let tile = Rect::from_center_size(pos2(r.min.x + 20.0, r.center().y), vec2(TILE, TILE));
-        plugin_tile(ui, t, s, &p.manifest, tile);
-        label_x = r.min.x + 38.0;
+    let s = &app.session;
+    let slot = Rect::from_center_size(pos2(r.min.x + 28.0, r.center().y), vec2(36.0, 24.0));
+    let label_x = match &row.visual {
+        RowVisual::None => r.min.x + 10.0,
+        RowVisual::Plugin(id) => {
+            if let Some(p) = s.prefs.plugins.iter().find(|p| &p.manifest.id == id) {
+                let tile = Rect::from_center_size(pos2(r.min.x + 20.0, r.center().y), vec2(TILE, TILE));
+                plugin_tile(ui, t, s, &p.manifest, tile);
+                r.min.x + 38.0
+            } else {
+                r.min.x + 10.0
+            }
+        }
+        RowVisual::Component { library, id, set } => {
+            ui.painter().rect_filled(slot, CornerRadius::same(4), t.field);
+            ui.painter().rect_stroke(slot, CornerRadius::same(4), Stroke::new(1.0, t.border), StrokeKind::Inside);
+            let tex = if ui.is_rect_visible(r) {
+                crate::assets_panel::palette_component_thumb(ui.ctx(), app, library.as_deref(), *id, thumb_budget)
+            } else {
+                None
+            };
+            match tex {
+                Some(tex) => {
+                    let inner = slot.shrink(2.0);
+                    let size = tex.size_vec2();
+                    let scale = (inner.width() / size.x.max(1.0)).min(inner.height() / size.y.max(1.0));
+                    let fit = Rect::from_center_size(inner.center(), size * scale);
+                    egui::Image::new(&tex).corner_radius(3).paint_at(ui, fit);
+                }
+                None => {
+                    let icon = if *set { crate::icons::Icon::ComponentSet } else { crate::icons::Icon::Component };
+                    crate::icons::paint(ui.painter(), Rect::from_center_size(slot.center(), vec2(14.0, 14.0)), icon, crate::theme::COMPONENT);
+                }
+            }
+            r.min.x + 54.0
+        }
+        RowVisual::PaintStyle(paint) => {
+            let sw = Rect::from_center_size(slot.center(), vec2(18.0, 18.0));
+            if let Some(p) = paint.as_deref() {
+                crate::widgets::paint_swatch(ui.painter(), sw, p);
+            }
+            ui.painter().rect_stroke(sw, CornerRadius::same(4), Stroke::new(1.0, t.border), StrokeKind::Outside);
+            r.min.x + 54.0
+        }
+        RowVisual::TextStyle(ts) => {
+            ui.painter().rect_filled(slot, CornerRadius::same(4), t.field);
+            ui.painter().rect_stroke(slot, CornerRadius::same(4), Stroke::new(1.0, t.border), StrokeKind::Inside);
+            let tex = if ui.is_rect_visible(r) {
+                let preview_ts = figcraft_doc::TextStyle { font_size: 12.0, line_height: figcraft_doc::LineHeight::Auto, ..(**ts).clone() };
+                crate::font_preview::texture(ui.ctx(), &preview_ts, "Aa", font_budget)
+            } else {
+                None
+            };
+            match tex {
+                Some(tex) => {
+                    let inner = slot.shrink(2.0);
+                    let ppp = ui.ctx().pixels_per_point().max(0.5);
+                    let size = tex.size_vec2() / ppp;
+                    let scale = (inner.width() / size.x.max(1.0)).min(inner.height() / size.y.max(1.0)).min(1.0);
+                    let fit = Rect::from_center_size(inner.center(), size * scale);
+                    ui.painter().image(tex.id(), fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), t.text);
+                }
+                None => {
+                    crate::icons::paint(
+                        ui.painter(),
+                        Rect::from_center_size(slot.center(), vec2(14.0, 14.0)),
+                        crate::icons::Icon::Text,
+                        t.icon_secondary,
+                    );
+                }
+            }
+            r.min.x + 54.0
+        }
+        RowVisual::StyleIcon(icon) => {
+            let box_r = Rect::from_center_size(slot.center(), vec2(24.0, 24.0));
+            ui.painter().rect_filled(box_r, CornerRadius::same(4), t.field);
+            ui.painter().rect_stroke(box_r, CornerRadius::same(4), Stroke::new(1.0, t.border), StrokeKind::Inside);
+            crate::icons::paint(ui.painter(), Rect::from_center_size(box_r.center(), vec2(14.0, 14.0)), *icon, t.icon_secondary);
+            r.min.x + 54.0
+        }
+    };
+    let font = compact_label_font();
+    let hint_w =
+        if row.hint.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(row.hint.clone(), font.clone(), t.text_secondary).size().x + 12.0 };
+    let max_label_w = (r.max.x - 10.0 - hint_w - label_x).max(0.0);
+    let label = crate::widgets::elide_font(ui, &row.label, max_label_w, font.clone());
+    ui.painter().text(pos2(label_x, r.center().y), Align2::LEFT_CENTER, &label, font.clone(), t.text);
+    if !row.hint.is_empty() {
+        ui.painter().text(pos2(r.max.x - 10.0, r.center().y), Align2::RIGHT_CENTER, &row.hint, font, t.text_secondary);
     }
-    ui.painter().text(pos2(label_x, r.center().y), Align2::LEFT_CENTER, &row.label, compact_label_font(), t.text);
-    ui.painter().text(pos2(r.max.x - 10.0, r.center().y), Align2::RIGHT_CENTER, &row.hint, compact_label_font(), t.text_secondary);
     resp
 }
 
@@ -454,7 +589,12 @@ fn matches(q: &str, label: &str, extra: &str) -> bool {
 
 /// A command's row: its label, and its shortcut as the hint.
 fn command_row(id: &str, label: String) -> ActionRow {
-    ActionRow { key: format!("command:{id}"), label, hint: crate::shortcuts::shortcut(id).map(pretty_shortcut).unwrap_or_default(), tile: None }
+    ActionRow {
+        key: format!("command:{id}"),
+        label,
+        hint: crate::shortcuts::shortcut(id).map(pretty_shortcut).unwrap_or_default(),
+        visual: RowVisual::None,
+    }
 }
 
 /// Most rows a search shows (the best matches).
@@ -548,7 +688,7 @@ fn plugin_rows(app: &FigApp, q: &str) -> Vec<ActionRow> {
                 key: format!("plugin:{}/{}", m.id, c.id),
                 label,
                 hint: if c.params.is_empty() { tr("Plugin").to_string() } else { c.label.clone() },
-                tile: Some(m.id.clone()),
+                visual: RowVisual::Plugin(m.id.clone()),
             });
         }
     }
@@ -575,46 +715,129 @@ fn widget_rows(app: &FigApp, q: &str) -> Vec<ActionRow> {
             key: format!("widget:{}", p.manifest.id),
             label: p.manifest.name.clone(),
             hint: tr("Widget").to_string(),
-            tile: Some(p.manifest.id.clone()),
+            visual: RowVisual::Plugin(p.manifest.id.clone()),
         })
         .collect()
 }
 
-/// This file's components, its libraries' components and its styles, filtered by the query.
+fn format_px(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-6 { format!("{}", v.round() as i64) } else { format!("{v:.1}") }
+}
+
+fn style_visual(kind: &figcraft_doc::StyleKind) -> RowVisual {
+    use figcraft_doc::StyleKind;
+    match kind {
+        StyleKind::Paint { paints } => {
+            RowVisual::PaintStyle(paints.iter().rev().find(|p| p.visible).or_else(|| paints.last()).cloned().map(Box::new))
+        }
+        StyleKind::Text { style, .. } => RowVisual::TextStyle(Box::new(style.clone())),
+        StyleKind::Effect { .. } => RowVisual::StyleIcon(crate::icons::Icon::Effects),
+        StyleKind::Grid { .. } => RowVisual::StyleIcon(crate::icons::Icon::Grid),
+        StyleKind::Animation { .. } => RowVisual::StyleIcon(crate::icons::Icon::Play),
+    }
+}
+
+fn style_hint(kind: &figcraft_doc::StyleKind) -> String {
+    use figcraft_doc::StyleKind;
+    match kind {
+        StyleKind::Paint { .. } => tr("Color style").to_string(),
+        StyleKind::Text { style, .. } => format!("{} {} · {}", style.font_family, format_px(style.font_size), tr("Text style")),
+        StyleKind::Effect { .. } => tr("Effect style").to_string(),
+        StyleKind::Grid { .. } => tr("Grid style").to_string(),
+        StyleKind::Animation { .. } => tr("Animation style").to_string(),
+    }
+}
+
+fn style_search_extra(kind: &figcraft_doc::StyleKind, desc: &str, lib_name: Option<&str>) -> String {
+    use figcraft_doc::StyleKind;
+    let kind_words = match kind {
+        StyleKind::Paint { .. } => "color colour paint style",
+        StyleKind::Text { .. } => "text typography font style",
+        StyleKind::Effect { .. } => "effect style",
+        StyleKind::Grid { .. } => "grid style",
+        StyleKind::Animation { .. } => "animation style",
+    };
+    let font = match kind {
+        StyleKind::Text { style, .. } => style.font_family.as_str(),
+        _ => "",
+    };
+    format!("{} {desc} {kind_words} {font}", lib_name.unwrap_or(""))
+}
+
+/// This file's components, its libraries' components and styles, and its own styles, filtered by the query.
 fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
-    let ql = q.to_lowercase();
+    let ql = q.trim().to_lowercase();
     let Ok(doc) = app.session.doc() else { return Vec::new() };
-    let components: Vec<ActionRow> = figcraft_engine::library::local_components(doc)
+    let rank = |rows: &mut Vec<ActionRow>| {
+        if !ql.is_empty() {
+            rows.sort_by_cached_key(|row| (!row.label.to_lowercase().starts_with(&ql), row.label.chars().count()));
+        }
+    };
+    let mut components: Vec<ActionRow> = figcraft_engine::library::local_components(doc)
         .iter()
         .filter_map(|id| doc.node(*id))
-        .filter(|n| matches(&ql, &n.name, ""))
-        .map(|n| ActionRow { key: format!("component:{}", n.id.0), label: n.name.clone(), hint: tr("Component").to_string(), tile: None })
+        .filter(|n| matches(&ql, &n.name, &figcraft_engine::components::component_docs(doc, n.id).0))
+        .map(|n| ActionRow {
+            key: format!("component:{}", n.id.0),
+            label: n.name.clone(),
+            hint: tr("Component").to_string(),
+            visual: RowVisual::Component { library: None, id: n.id, set: matches!(n.kind, figcraft_doc::NodeKind::ComponentSet { .. }) },
+        })
         .collect();
-    let styles: Vec<ActionRow> = figcraft_engine::library::local_styles(doc)
-        .filter(|s| matches(&ql, &s.name, ""))
-        .map(|s| ActionRow { key: format!("style:{}", s.id), label: s.name.clone(), hint: tr("Style").to_string(), tile: None })
+    rank(&mut components);
+    let mut styles: Vec<ActionRow> = figcraft_engine::library::local_styles(doc)
+        .filter(|s| matches(&ql, &s.name, &style_search_extra(&s.kind, &s.description, None)))
+        .map(|s| ActionRow { key: format!("style:{}", s.id), label: s.name.clone(), hint: style_hint(&s.kind), visual: style_visual(&s.kind) })
         .collect();
+    rank(&mut styles);
     let mut out = Vec::new();
     if !components.is_empty() {
         out.push((tr("Components").to_string(), components));
     }
-    // The published components of each library enabled for the file (a built-in one only once
-    // enabled), under the library's name; one not read yet, or that now holds another library,
-    // offers none.
+    // The published components and styles of each library enabled for the file (a built-in one
+    // only once enabled), under the library's name; one not read yet, or that now holds another
+    // library, offers none.
     for l in &doc.libraries.enabled {
         let Some(Ok(lib)) = app.session.libraries.cached(&l.path) else { continue };
         if lib.manifest.id != l.id {
             continue;
         }
-        let rows: Vec<ActionRow> = lib
+        let mut comp_rows: Vec<ActionRow> = lib
             .manifest
             .components
             .iter()
-            .filter(|a| a.published && matches(&ql, &a.name, ""))
-            .map(|a| ActionRow { key: format!("library:{}/{}", a.id.0, l.id), label: a.name.clone(), hint: tr("Component").to_string(), tile: None })
+            .filter(|a| {
+                if !a.published {
+                    return false;
+                }
+                let desc = figcraft_engine::components::component_docs(&lib.doc, a.id).0;
+                matches(&ql, &a.name, &format!("{} {desc}", lib.manifest.name))
+            })
+            .map(|a| ActionRow {
+                key: format!("library:{}/{}", a.id.0, l.id),
+                label: a.name.clone(),
+                hint: tr("Component").to_string(),
+                visual: RowVisual::Component { library: Some(l.id.clone()), id: a.id, set: a.set },
+            })
             .collect();
-        if !rows.is_empty() {
-            out.push((lib.manifest.name.clone(), rows));
+        rank(&mut comp_rows);
+        let mut style_rows: Vec<ActionRow> = lib
+            .doc
+            .styles
+            .iter()
+            .filter(|s| lib.manifest.style(&s.id).is_some_and(|x| x.published))
+            .filter(|s| matches(&ql, &s.name, &style_search_extra(&s.kind, &s.description, Some(&lib.manifest.name))))
+            .map(|s| ActionRow {
+                key: format!("libstyle:{}/{}", s.id, l.id),
+                label: s.name.clone(),
+                hint: style_hint(&s.kind),
+                visual: style_visual(&s.kind),
+            })
+            .collect();
+        rank(&mut style_rows);
+        comp_rows.extend(style_rows);
+        if !comp_rows.is_empty() {
+            out.push((lib.manifest.name.clone(), comp_rows));
         }
     }
     if !styles.is_empty() {
@@ -648,14 +871,19 @@ pub(crate) fn recent_row(app: &FigApp, key: &str, q: &str) -> Option<ActionRow> 
         if !matches(&ql, &label, pid) {
             return None;
         }
-        return Some(ActionRow { key: key.to_string(), label, hint: tr("Plugin").to_string(), tile: Some(pid.to_string()) });
+        return Some(ActionRow { key: key.to_string(), label, hint: tr("Plugin").to_string(), visual: RowVisual::Plugin(pid.to_string()) });
     }
     if let Some(pid) = key.strip_prefix("widget:") {
         let p = app.session.prefs.plugins.iter().find(|p| p.manifest.id == pid && p.manifest.widget)?;
         if !matches(&ql, &p.manifest.name, pid) {
             return None;
         }
-        return Some(ActionRow { key: key.to_string(), label: p.manifest.name.clone(), hint: tr("Widget").to_string(), tile: Some(pid.to_string()) });
+        return Some(ActionRow {
+            key: key.to_string(),
+            label: p.manifest.name.clone(),
+            hint: tr("Widget").to_string(),
+            visual: RowVisual::Plugin(pid.to_string()),
+        });
     }
     None
 }

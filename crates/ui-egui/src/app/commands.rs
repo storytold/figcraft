@@ -225,6 +225,18 @@ impl FigApp {
     }
 
     /// Act on UI requests queued by commands (dialogs, panels).
+    fn open_assets_panel(&mut self) {
+        self.ui.left_tab = LeftTab::Assets;
+        self.ui.open_left_panel();
+        self.ui.versions = Default::default();
+        self.ui.libraries = false;
+        self.ui.design_map = false;
+        self.ui.assets_search_focus = true;
+        if let Some(ctx) = &self.ui_context {
+            ctx.request_repaint();
+        }
+    }
+
     pub fn handle_ui_requests(&mut self) {
         let reqs = std::mem::take(&mut self.session.ui_requests);
         for r in reqs {
@@ -286,11 +298,7 @@ impl FigApp {
                 }
                 "focus.region" => self.ui.nav.step(r.data.get("step").and_then(Value::as_i64).unwrap_or(1).clamp(-4, 4) as i32),
                 "panel.layers" => self.ui.left_tab = LeftTab::File,
-                "panel.assets" => {
-                    self.ui.left_tab = LeftTab::Assets;
-                    self.ui.open_left_panel();
-                    self.ui.versions = Default::default();
-                }
+                "panel.assets" => self.open_assets_panel(),
                 "panel.moreShapes" => {
                     self.ui.left_tab = LeftTab::Shapes;
                     self.ui.open_left_panel();
