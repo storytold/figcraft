@@ -1093,6 +1093,9 @@ impl Server {
         // extra traversal cost even for a batch that ends up refused (it applies to a clone).
         let mut next = self.state.clone();
         let applied = next.apply(changes, Mode::Strict)?;
+        if self.loses_segment_strokes(from, &self.state, &next, changes) {
+            return Err(Error::Invalid("Update FigCraft to edit a vector with per-segment strokes.".into()));
+        }
         if next.document().node_count() > self.limits.max_nodes {
             return Err(Error::Invalid(format!("more than {} layers", self.limits.max_nodes)));
         }
@@ -1488,7 +1491,29 @@ impl Server {
         }
     }
 
-    fn apply_branch(&self, replica: &Replica, changes: &[Change]) -> Option<(Replica, Vec<NodeId>, BTreeMap<NodeId, NodeGuid>)> {
+    /// A legacy editor can view the file and edit unrelated properties, but its
+    /// whole-vector replacement cannot distinguish inheritance from a lost field.
+    /// Refuse that batch atomically instead of guessing after points are reordered.
+    fn loses_segment_strokes(&self, from: u32, before: &Replica, after: &Replica, changes: &[Change]) -> bool {
+        use figcraft_doc::NodeKind;
+        if self.reads(from).segment_strokes {
+            return false;
+        }
+        let changed: BTreeSet<_> = changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::Set { id, prop: Prop::Kind, .. } | Change::Create { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        changed.into_iter().any(|id| {
+            let Some(NodeKind::Vector { network: old }) = before.document().node(id).map(|n| &n.kind) else { return false };
+            let Some(NodeKind::Vector { network: new }) = after.document().node(id).map(|n| &n.kind) else { return false };
+            old.has_segment_strokes() && !new.has_segment_strokes()
+        })
+    }
+
+    fn apply_branch(&self, from: u32, replica: &Replica, changes: &[Change]) -> Option<(Replica, Vec<NodeId>, BTreeMap<NodeId, NodeGuid>)> {
         for c in changes {
             if matches!(c, Change::Put { entry: Entry::Image(_), .. }) {
                 let mut probe = replica.clone();
@@ -1497,6 +1522,9 @@ impl Server {
         }
         let mut next = replica.clone();
         let applied = next.apply(changes, Mode::Lenient).ok()?;
+        if self.loses_segment_strokes(from, replica, &next, changes) {
+            return None;
+        }
         next.check(&applied.touched).ok()?;
         (next.document().node_count() <= self.limits.max_nodes).then_some((next, applied.deleted.clone(), applied.deleted_guids.clone()))
     }
@@ -1522,7 +1550,7 @@ impl Server {
         if name.is_empty() {
             return self.branch_reject(from, &id, "branch name can't be empty");
         }
-        let Some((base, base_deleted, base_guids)) = self.apply_branch(&self.state, &base_diff) else {
+        let Some((base, base_deleted, base_guids)) = self.apply_branch(from, &self.state, &base_diff) else {
             return self.branch_reject(from, &id, "branch base couldn't be applied");
         };
         if self.branch_entries_ok(from, self.state.document(), &base_diff, base.document(), &[], None).is_none()
@@ -1530,7 +1558,7 @@ impl Server {
         {
             return self.branch_reject(from, &id, "branch uses an id outside your id space");
         }
-        let Some((head, head_deleted, head_guids)) = self.apply_branch(&base, &head_diff) else {
+        let Some((head, head_deleted, head_guids)) = self.apply_branch(from, &base, &head_diff) else {
             return self.branch_reject(from, &id, "branch edits couldn't be applied");
         };
         if self.branch_entries_ok(from, base.document(), &head_diff, head.document(), &[self.state.document()], None).is_none() {
@@ -1601,7 +1629,7 @@ impl Server {
         if !self.reads(from).repeat {
             Self::inject_tombstone_repeats(&mut changes, &branch.head_deleted_repeats);
         }
-        let Some((next, deleted, deleted_guids)) = self.apply_branch(&branch.head, &changes) else {
+        let Some((next, deleted, deleted_guids)) = self.apply_branch(from, &branch.head, &changes) else {
             return self.branch_reject(from, id, "branch edit couldn't be applied");
         };
         let existing: Vec<&Document> = [self.state.document(), branch.base.document()].into_iter().chain(versions).collect();
@@ -1682,10 +1710,10 @@ impl Server {
         if !self.reads(from).repeat {
             Self::inject_tombstone_repeats(&mut head_changes, &branch.head_deleted_repeats);
         }
-        let Some((next_base, base_deleted, base_guids)) = self.apply_branch(&branch.base, &base_changes) else {
+        let Some((next_base, base_deleted, base_guids)) = self.apply_branch(from, &branch.base, &base_changes) else {
             return self.branch_reject(from, id, "branch base update couldn't be applied");
         };
-        let Some((next_head, deleted, head_guids)) = self.apply_branch(&branch.head, &head_changes) else {
+        let Some((next_head, deleted, head_guids)) = self.apply_branch(from, &branch.head, &head_changes) else {
             return self.branch_reject(from, id, "branch head update couldn't be applied");
         };
         if self
@@ -1934,7 +1962,7 @@ impl Server {
         if !self.branch_node_ids_ok(from, &v.diff, &existing, Some(&b.deleted)) {
             return reject("the version uses a node id outside your id space");
         }
-        let Some((doc, _, _)) = self.apply_branch(&b.base, &v.diff) else {
+        let Some((doc, _, _)) = self.apply_branch(from, &b.base, &v.diff) else {
             return reject("the version couldn't be applied");
         };
         if self.branch_entries_ok(from, b.base.document(), &v.diff, doc.document(), &existing, Some(&b.removed)).is_none() {

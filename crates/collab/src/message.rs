@@ -62,6 +62,9 @@ pub const NODE_GUID: &str = "node-guid";
 /// couldn't decode the variant at all).
 pub const REPEAT: &str = "repeat";
 
+/// Clients that retain per-segment stroke overrides when replacing a vector's kind.
+pub(crate) const SEGMENT_STROKES: &str = "segment-strokes";
+
 /// The word a client puts in its [`Hello::client_version`] when it reads
 /// [`CatchUp::DeltaSnapshot`]: a server sends a direct value-checked mirror-delta + vector-dedup
 /// compressed snapshot instead of `Vec<Change>` (#1819, #2041).
@@ -139,7 +142,7 @@ pub const PLUGIN_INSTALLS: &str = "plugin-installs";
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES} {NODE_GUID} {REPEAT} {PLUGIN_INSTALLS}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES} {NODE_GUID} {REPEAT} {PLUGIN_INSTALLS} {SEGMENT_STROKES}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -202,6 +205,10 @@ pub fn reads_node_guid(client_version: &str) -> bool {
 /// A [`Hello::client_version`] that announces [`REPEAT`].
 pub fn reads_repeat(client_version: &str) -> bool {
     announces(client_version, REPEAT)
+}
+
+pub(crate) fn reads_segment_strokes(client_version: &str) -> bool {
+    announces(client_version, SEGMENT_STROKES)
 }
 
 /// What a server reads beyond the protocol, as it said when it let a connection in: a client

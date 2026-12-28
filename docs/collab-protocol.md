@@ -163,6 +163,12 @@ Every synced thing is an **object** with an id, a type and a set of **properties
   strokes, effects, auto layout, text content and runs, component data, bindings, prototype
   interactions…). Large or list-valued fields (fills, text runs, vector networks) are a single
   property each: replaced whole, last writer wins.
+  A client that preserves vector edge strokes announces `segment-strokes` in
+  `Hello::client_version`. An older editor can join and edit other properties.
+  If its whole-vector replacement would erase the existing edge strokes, this
+  server rejects the batch and returns the current property. The same guard
+  applies to shared branch edits. An editor that announces the capability can
+  deliberately clear the strokes. Older servers lack this guard.
 - **Tree structure** is two properties on the child: `parent` (an object id) and `position` (a
   **fractional index** string, e.g. between `"a0"` and `"a1"` sits `"a0V"`). A parent's children
   are its children sorted by `position`, so two clients inserting into the same frame never

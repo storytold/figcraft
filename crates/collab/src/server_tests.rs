@@ -72,6 +72,35 @@ fn edit(c: &mut Client, f: impl FnOnce(&mut Document)) -> ClientMsg {
 }
 
 #[test]
+fn legacy_vector_replacement_cannot_erase_a_segment_stroke() {
+    use figcraft_doc::{SegmentStroke, VectorNetwork};
+    use figcraft_geom::Point;
+    let (mut d, page, _) = doc();
+    let mut network = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(8.0, 0.0)], false);
+    network.segments[0].stroke = Some(SegmentStroke { color: None, weight: Some(6.0) });
+    let id = d.create(page, NodeKind::Vector { network: network.clone().into() }, "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let (old, _) = s.join(hello_of("0.18.1 signals hosting comments packed")).unwrap();
+    let rename = Change::Set { id, prop: Prop::Name, value: Json::of("Renamed").unwrap() };
+    s.receive(old, ClientMsg::Changes { base_seq: s.seq(), batch_id: 1, changes: vec![rename] });
+    assert_eq!(s.document().node(id).unwrap().name, "Renamed");
+    // The old editor moved a point. It has no field for the edge weight.
+    network.vertices[1].y = 1.0;
+    network.segments[0].stroke = None;
+    let value = Json::of(&NodeKind::Vector { network: network.into() }).unwrap();
+    let replace = Change::Set { id, prop: Prop::Kind, value };
+    let (reason, fixes) = rejected(&mut s, old, vec![replace.clone()]);
+    assert!(reason.contains("segment"), "{reason}");
+    assert!(!fixes.is_empty());
+    // A client that understands the field can intentionally clear it.
+    let current = join(&mut s);
+    s.receive(current.id(), ClientMsg::Changes { base_seq: s.seq(), batch_id: 1, changes: vec![replace] });
+    let NodeKind::Vector { network } = &s.document().node(id).unwrap().kind else { panic!("expected the original vector") };
+    assert!(network.segments[0].stroke.is_none());
+    assert_eq!(network.vertices[1].y, 1.0);
+}
+
+#[test]
 fn joining_checks_protocol_token_and_room() {
     let (d, _, _) = doc();
     let mut s = Server::new(d, "tok", Limits { max_peers: 2, ..Limits::default() });
