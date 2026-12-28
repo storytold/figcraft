@@ -2,6 +2,7 @@
 //! This is not a device renderer, a source editor, or an export implementation.
 use super::core::{Candidate, Capabilities, DigitalFormat, FaceMode, LayerId, Mode, PointMilli, Preview, Role, Time};
 use super::{NodeKey, PreviewError, geometry, lookup};
+use crate::cmd::lists::{BoundList, list_binding};
 use figcraft_doc::color::BlendMode;
 use figcraft_doc::{
     AutoLayout, ChildLayout, CollectionId, ContentAlign, CrossAlign, Document, LayoutMode, LetterSpacing, LineHeight, ListStyle, MainAlign, ModeId,
@@ -47,12 +48,13 @@ fn direct<'a>(
     doc: &'a Document,
     n: &Node,
     field: &'static str,
+    key: &str,
     kind: VariableType,
     context: &BTreeMap<CollectionId, ModeId>,
     used: &mut BTreeMap<CollectionId, ModeId>,
 ) -> Result<&'a VariableValue, BoundDigitalError> {
     let fail = || invalid(n, field);
-    let key = n.bound.get(field).ok_or_else(fail)?;
+    let key = n.bound.get(key).ok_or_else(fail)?;
     let mut vars = doc.variables.variables.iter().filter(|v| &v.id == key);
     let v = vars.next().ok_or_else(fail)?;
     if vars.next().is_some() || v.kind != kind || v.extends.is_some() || !v.overrides.is_empty() {
@@ -86,19 +88,28 @@ fn number(
     context: &BTreeMap<CollectionId, ModeId>,
     used: &mut BTreeMap<CollectionId, ModeId>,
 ) -> Result<(), BoundDigitalError> {
-    match direct(doc, n, field, VariableType::Number, context, used)? {
+    match direct(doc, n, field, field, VariableType::Number, context, used)? {
         VariableValue::Number(x) if x.is_finite() && *x > 0.0 && *x <= geometry::MAX_DIM && *x == cached => Ok(()),
         _ => Err(invalid(n, field)),
     }
 }
 
+// The editor's native spellings identify the same first solid fill. Refuse
+// ambiguous documents instead of picking a binding by map order.
+fn first_fill_binding(n: &Node) -> Option<&str> {
+    let mut keys = n.bound.keys().map(String::as_str).filter(|k| list_binding(k) == Some((BoundList::Fills, 0, "color")));
+    let key = keys.next()?;
+    keys.next().is_none().then_some(key)
+}
+
 fn fill(
     doc: &Document,
     n: &Node,
+    key: &str,
     context: &BTreeMap<CollectionId, ModeId>,
     used: &mut BTreeMap<CollectionId, ModeId>,
 ) -> Result<(), BoundDigitalError> {
-    let VariableValue::Color(c) = direct(doc, n, "fill", VariableType::Color, context, used)? else {
+    let VariableValue::Color(c) = direct(doc, n, "fill", key, VariableType::Color, context, used)? else {
         return Err(invalid(n, "fill"));
     };
     let [p] = n.fills.as_slice() else {
@@ -229,12 +240,14 @@ pub fn resolve_centered_bound_digital_snapshot(
     if r.children.as_slice() != [text.id] || t.parent != Some(root.id) || !t.children.is_empty() {
         return Err(unsupported(r, "children"));
     }
-    if r.bound.len() != 4 || !["width", "height", "cornerRadius", "fill"].iter().all(|k| r.bound.contains_key(*k)) {
+    let Some(root_fill_key) = first_fill_binding(r)
+        .filter(|_| r.bound.len() == 4 && ["width", "height", "cornerRadius"].iter().all(|k| r.bound.contains_key(*k)))
+    else {
         return Err(unsupported(r, "bindings"));
-    }
-    if t.bound.len() != 1 || !t.bound.contains_key("fill") {
+    };
+    let Some(text_fill_key) = first_fill_binding(t).filter(|_| t.bound.len() == 1) else {
         return Err(unsupported(t, "bindings"));
-    }
+    };
     if !simple(r)
         || !r.clip
         || !r.styles.is_empty()
@@ -308,8 +321,8 @@ pub fn resolve_centered_bound_digital_snapshot(
     number(source, r, "width", r.width, &root_context, &mut root_modes)?;
     number(source, r, "height", r.height, &root_context, &mut root_modes)?;
     number(source, r, "cornerRadius", r.width / 2.0, &root_context, &mut root_modes)?;
-    fill(source, r, &root_context, &mut root_modes)?;
-    fill(source, t, &text_context, &mut text_modes)?;
+    fill(source, r, root_fill_key, &root_context, &mut root_modes)?;
+    fill(source, t, text_fill_key, &text_context, &mut text_modes)?;
 
     let role = Role::Digital(DigitalFormat::HourMinute);
     let zero = PointMilli { x: 0, y: 0 };

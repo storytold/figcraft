@@ -179,3 +179,23 @@ fn raw_cell_values_require_every_field_explicit_and_valid() {
         }
     }
 }
+
+#[test]
+fn prepared_survives_real_readonly_and_automatic_checkpoint_commands() {
+    let (ds, a, _) = fixture();
+    let mut session = figcraft_engine::Session::new();
+    session.docs[session.active] = ds;
+    session.execute("node.set", &serde_json::json!({"id":a,"props":{"name":"Edited before capture"}})).unwrap();
+    let mut setup = WatchfaceSetup::capture(session.ds().unwrap()).unwrap();
+    complete(&mut setup, a);
+    let prepared = setup.prepare(session.ds().unwrap()).unwrap();
+    let revision = session.ds().unwrap().revision;
+    session.execute("doc.list", &serde_json::json!({})).unwrap();
+    assert_eq!(session.execute("version.autosave", &serde_json::json!({})).unwrap()["saved"], true);
+    assert_eq!(session.execute("version.autosave", &serde_json::json!({})).unwrap()["saved"], false);
+    let ds = session.ds().unwrap();
+    assert!(ds.revision > revision);
+    assert!(Arc::ptr_eq(&prepared.source, &ds.doc));
+    assert!(prepared.recheck(ds).is_ok(), "unchanged source must stay exportable");
+    assert!(prepared.same_request(&setup.prepare(ds).unwrap()));
+}

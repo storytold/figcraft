@@ -41,7 +41,7 @@ fn ready(app: &mut FigApp, a: NodeId) -> Vec<u8> {
     let prepared = Arc::new(setup.prepare(ds).unwrap());
     let origin = app.windows.current;
     let (uid, presentation) = app.windows.presentation(&app.session, origin);
-    let stamp = ExportStamp { token: 1, origin, uid, presentation, selection_revision: app.session.document_selection_revision() };
+    let stamp = ExportStamp { token: 1, origin, uid, presentation, selection_revision: app.windows.selection_revision(&app.session, origin) };
     let bytes = figcraft_format::zip_files([("manifest.json", b"synthetic test only".as_slice())]).unwrap();
     app.watchface_export = Some(WatchfaceExportState {
         stamp,
@@ -514,4 +514,126 @@ fn escape_tab_close_confirmation_preserves_ready_watchface() {
     watchface_escape(&mut u);
     assert_eq!(u.app.ui.close_tab, None, "Escape cancels foreground tab close");
     assert_ready_watchface_after_escape(&u, &bytes, uid);
+}
+
+#[test]
+fn running_and_ready_survive_readonly_and_checkpoint_then_save_exact_bytes() {
+    let f = Temp::new("readonly-autosave");
+    let path = f.0.join("kit.zip");
+    let (s, a, _) = session();
+    let mut app = FigApp::new(s, Box::new(Pick(Some(path.clone()))));
+    app.session.execute("node.set", &serde_json::json!({"id":a,"props":{"name":"Edited before capture"}})).unwrap();
+    assert!(begin(&mut app));
+    let prepared = Arc::new(prepared_pair(&mut app, a));
+    let bytes = figcraft_format::zip_files([("manifest.json", b"synthetic test only".as_slice())]).unwrap();
+    let (tx, result) = mpsc::channel();
+    app.watchface_export.as_mut().unwrap().phase = Phase::Running { prepared, roots: None, result };
+    app.session.execute("doc.list", &serde_json::json!({})).unwrap();
+    assert_eq!(app.session.execute("version.autosave", &serde_json::json!({})).unwrap()["saved"], true);
+    poll(&mut app);
+    assert!(matches!(app.watchface_export.as_ref().map(|s| &s.phase), Some(Phase::Running { .. })));
+    tx.send(Ok(WatchfaceKitArchive { bytes: bytes.clone(), source_sha256: "test-only".into() })).unwrap();
+    poll(&mut app);
+    assert!(matches!(app.watchface_export.as_ref().map(|s| &s.phase), Some(Phase::Ready { .. })));
+    assert_eq!(app.session.execute("version.autosave", &serde_json::json!({})).unwrap()["saved"], false);
+    poll(&mut app);
+    assert!(queue_save(&mut app));
+    app.session.execute("doc.list", &serde_json::json!({})).unwrap();
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+fn other_window_with_two_tabs(app: &mut FigApp) -> (u64, usize) {
+    let origin = app.session.ds().unwrap().uid;
+    for _ in 0..2 {
+        app.session.execute("file.new", &serde_json::json!({})).unwrap();
+    }
+    let uids: Vec<u64> = app.session.docs.iter().filter(|d| d.uid != origin).map(|d| d.uid).collect();
+    let second = app.session.docs.iter().position(|d| d.uid == uids[1]).unwrap();
+    let window = crate::windows::push(app, crate::UiState::default(), crate::restore::Geometry::default());
+    crate::windows::take_tabs(app, window, &uids, Some(uids[0]));
+    app.session.active = app.session.docs.iter().position(|d| d.uid == origin).unwrap();
+    app.observe_presentation();
+    (window, second)
+}
+
+#[test]
+fn ready_export_keeps_origin_while_other_window_really_switches_tabs() {
+    let f = Temp::new("unrelated-window-navigation");
+    let path = f.0.join("kit.zip");
+    let (s, a, _) = session();
+    let mut app = FigApp::new(s, Box::new(Pick(Some(path.clone()))));
+    let (window, second) = other_window_with_two_tabs(&mut app);
+    let bytes = ready(&mut app, a);
+    let global = app.session.document_selection_revision();
+    crate::windows::as_window(&mut app, window, |other| {
+        other.run("doc.switch", serde_json::json!({"index": second})).unwrap();
+        assert_eq!(other.session.active, second);
+        poll(other);
+    }).unwrap();
+    assert_ne!(app.session.document_selection_revision(), global);
+    poll(&mut app);
+    assert!(queue_save(&mut app), "unrelated window must not discard origin ZIP");
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn returning_to_origin_between_observations_still_refuses_old_picker() {
+    let f = Temp::new("same-window-return");
+    let path = f.0.join("kit.zip");
+    let (s, a, _) = session();
+    let mut app = FigApp::new(s, Box::new(Pick(Some(path.clone()))));
+    app.session.execute("file.new", &serde_json::json!({})).unwrap();
+    app.session.active = 0;
+    app.observe_presentation();
+    ready(&mut app, a);
+    assert!(queue_save(&mut app));
+    app.session.execute("doc.switch", &serde_json::json!({"index":1})).unwrap();
+    app.session.execute("doc.switch", &serde_json::json!({"index":0})).unwrap();
+    assert_eq!(app.session.active, 0);
+    app.poll_dialog(&egui::Context::default());
+    assert!(!path.exists());
+}
+
+#[test]
+fn picker_keeps_origin_bytes_after_unrelated_window_navigation() {
+    let f = Temp::new("picker-unrelated-window");
+    let path = f.0.join("kit.zip");
+    let (s, a, _) = session();
+    let mut app = FigApp::new(s, Box::new(Pick(Some(path.clone()))));
+    let (window, second) = other_window_with_two_tabs(&mut app);
+    let bytes = ready(&mut app, a);
+    assert!(queue_save(&mut app));
+    crate::windows::as_window(&mut app, window, |other| {
+        other.run("doc.switch", serde_json::json!({"index": second})).unwrap();
+        assert_eq!(other.session.active, second);
+        poll(other);
+    }).unwrap();
+    assert!(app.pending_dialog.is_some());
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn inactive_origin_explicitly_switched_away_and_back_invalidates_export() {
+    let (mut s, a, _) = session();
+    let origin = s.ds().unwrap().uid;
+    for _ in 0..2 {
+        s.execute("file.new", &serde_json::json!({})).unwrap();
+    }
+    let other_tab = s.docs.iter().find(|d| d.uid != origin).unwrap().uid;
+    let mut app = FigApp::new(s, Box::new(Pick(None)));
+    let window = crate::windows::push(&mut app, crate::UiState::default(), crate::restore::Geometry::default());
+    crate::windows::take_tabs(&mut app, window, &[origin, other_tab], Some(origin));
+    crate::windows::as_window(&mut app, window, |other| {
+        ready(other, a);
+    }).unwrap();
+    let ctx = egui::Context::default();
+    crate::windows::focus_doc(&mut app, &ctx, other_tab);
+    crate::windows::focus_doc(&mut app, &ctx, origin);
+    // The owner did not draw between the two explicit focus operations.
+    assert!(app.watchface_export.as_ref().is_some_and(|state| !state.stamp.live(&app)));
+    poll(&mut app);
+    assert!(app.watchface_export.is_none());
 }

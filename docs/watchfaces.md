@@ -218,11 +218,52 @@ For a narrow digital 24-hour reference workflow, the desktop editor can
 render a paired ACTIVE and AOD resource archive from native FigCraft layers.
 This is separate from the manual analog slicing workflow above.
 
-1. Select exactly two top-level 466×466 watchface frames on the same page.
-   Each needs a supported centred, variable-bound `HH:MM` text layer as its
-   only direct child in the native export subset. Use an installed font whose
-   exact glyphs can be resolved; unsupported layout, styling, bindings or
-   font substitution are refused.
+1. Prepare two separate top-level 466×466 frames on the same page of a
+   small Design file, without embedded images or published library data.
+   The analog starter is not an eligible pair. In **Local variables**, make
+   these local variables with literal values:
+
+   | Variable | Type | Example value(s) |
+   |---|---|---|
+   | Diameter | Number | 466 |
+   | Radius | Number | 233 |
+   | Background | Color | Day `#17233F`, Night `#08090B` |
+   | Digits | Color | Day `#C8A170`, Night `#5E665D` |
+
+   Use a single-mode collection for the two numbers, and a palette collection
+   with Day and Night modes for the colors. Set the palette mode explicitly
+   on each frame (Day for ACTIVE, Night for AOD); the child inherits the
+   mode. A single-mode collection needs no explicit mode. Aliases, extended
+   collections, overrides and missing mode values are not supported.
+
+   Use the Design panel variable picker for each bound property below.
+
+   - **Frame:** set both dimensions to Fixed size and bind `width` and
+     `height` to Diameter. Bind the uniform `cornerRadius` to Radius (round corners,
+     zero smoothing); enable Clip content. Add exactly one solid opaque
+     fill and bind it to Background. Enable horizontal auto layout with
+     no wrap, center alignment on both axes, zero gap and zero padding on
+     all sides; leave the other layout settings at their defaults.
+   - **Text:** make the frame's only direct child an ordinary text layer
+     with a literal valid 24-hour time such as `08:15`. Set both dimensions
+     to Hug contents and choose **Auto width** in the text settings
+     (width-and-height auto-resizing). Give it one solid opaque text fill bound
+     to Digits, with no other bindings (the time text itself is not bound).
+     Use an installed exact font face, for example Liberation Mono Regular
+     at 40 px, containing all digits and the colon. Font substitution and
+     font-axis variations are refused. Use plain, unstyled text without
+     mixed runs, lists or text paths.
+   - The first/only paint's color binding (`fills/0/color` or the legacy
+     `fill` spelling) must be the only paint binding on each node. The
+     frame has exactly four bindings: width, height, uniform corner radius
+     and first fill; the text has only its first fill binding. The cached
+     dimensions, radius and solid paint colors must equal the resolved
+     variable values. Keep both nodes visible and fully opaque with default
+     blend modes and no strokes, effects, masks, rotation, scale, motion or
+     interactions. The text box must stay centered entirely inside the
+     circular frame at every sampled time.
+
+   Select exactly the two finished frames.
 2. Choose **File ▸ Export… ▸ Watchface resource ZIP (HWHD09)**. Assign ACTIVE
    explicitly (the second frame becomes AOD); the frame names are only hints.
 3. For each mode, enter the local pixel X, Y, Width and Height of five
@@ -230,7 +271,11 @@ This is separate from the manual analog slicing workflow above.
    ones. All 40 fields need explicit whole-pixel values; positions can be
    zero, sizes must be positive, and the cells must fit and be ordered
    left to right without overlap. Each field has a mode, role and coordinate
-   accessibility name. No values are inferred.
+   accessibility name. No values are inferred. For the example Liberation
+   Mono Regular 40 px design, the synthetic integration fixture uses five
+   24×76 cells at y=195 and x=172, 196, 220, 244, 268 in each mode. These
+   are example coordinates, not a general preset; measure your own glyphs
+   if the font or layout differs, and let the exhaustive build verify them.
 4. Choose **Build resource ZIP**. The native renderer checks all 1,440
    minutes of a day in each mode (2,880 samples). It requires the same
    static backing and exact pixel reconstruction from the collected cell

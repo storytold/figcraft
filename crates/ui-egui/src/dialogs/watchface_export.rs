@@ -20,7 +20,7 @@ impl ExportStamp {
         app.windows.exists(self.origin)
             && app.windows.active_doc(&app.session, self.origin) == Some(self.uid)
             && app.windows.last_presented(self.origin) == Some((self.uid, self.presentation))
-            && app.session.document_selection_revision() == self.selection_revision
+            && app.windows.selection_revision(&app.session, self.origin) == self.selection_revision
     }
     fn prepared_live(&self, app: &FigApp, prepared: &PreparedWatchface) -> bool {
         self.live(app) && app.session.docs.iter().find(|d| d.uid == self.uid).is_some_and(|d| prepared.recheck(d).is_ok())
@@ -62,7 +62,7 @@ pub(super) fn begin(app: &mut FigApp) -> bool {
     };
     let origin = app.windows.current;
     let (uid, presentation) = app.windows.presentation(&app.session, origin);
-    let stamp = ExportStamp { token, origin, uid, presentation, selection_revision: app.session.document_selection_revision() };
+    let stamp = ExportStamp { token, origin, uid, presentation, selection_revision: app.windows.selection_revision(&app.session, origin) };
     app.watchface_export = Some(WatchfaceExportState { stamp, phase: Phase::Setup(Box::new(setup)) });
     app.ui.watchface_open = true;
     true
