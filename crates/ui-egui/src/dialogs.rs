@@ -215,6 +215,10 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
     if !app.ui.fig_import_retries.is_empty() || egui::Popup::is_any_open(ctx) {
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::app::psd_transfer::escape(app, ctx) {
+        return;
+    }
     if !open(&app.ui) || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         return;
     }
@@ -316,6 +320,8 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     if app.ui.export_preview {
         export_dialog(app, ctx);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::app::psd_transfer::show(app, ctx);
     color_profile_dialog(app, ctx);
     crate::plugins_ui::show(app, ctx);
     crate::live::join_dialog(app, ctx);

@@ -494,3 +494,16 @@ fn a_jpg_setting_has_a_quality_field() {
     assert!(has_field(&mut u), "JPG again");
     assert_eq!(field(&mut u, "Quality").1, "64", "the setting kept its quality");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn psd_export_offers_a_smaller_scale_for_wide_frames() {
+    let mut s = Session::new();
+    let r = crate::present_tests::id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5000, "height": 80})).unwrap());
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.frame(vec![]);
+    crate::menus::invoke(&mut u.app, "file.export");
+    let nodes = labelled(&mut u);
+    assert!(nodes.iter().any(|(label, _)| label == "PSD @1x"), "no usable PSD scale in {nodes:?}");
+}

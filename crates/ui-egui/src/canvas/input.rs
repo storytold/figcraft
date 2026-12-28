@@ -466,6 +466,8 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     // Dropped files import onto the canvas, behind a card while they do ([`crate::pending_open`]);
     // a dropped document opens as a file of its own, as on the home screen. Dev Mode imports
     // nothing into the design, and says so once for the whole drop.
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::app::psd_transfer::take_drop(app, &ctx, hover_pos, ui.layer_id());
     import_dropped(app, &ctx, hover_pos);
     let release_mods = release.map_or(mods, |(_, m)| m);
     let Some(pos) = hover_pos.filter(|p| app.canvas.rect.contains(*p)) else {

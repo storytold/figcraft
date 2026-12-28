@@ -419,6 +419,21 @@ echo '[{"command": "motion.export", "params": {"format": "json", "path": "motion
 figcraft-cli run export-motion.json --in app.figcraft
 ```
 
+For a layered RGB 8-bit PSD, import selects the new frame on the current page. The next
+step can export that selection at its original size. Export takes one selected layer and
+accepts scales 1, 2 (default) and 3.
+
+```json
+[
+  {"command": "file.importPsd", "params": {"path": "input.psd"}},
+  {"command": "file.exportPsd", "params": {"path": "output.psd", "scale": 1}}
+]
+```
+
+Check each result's `warnings` for substituted fonts, simplified effects, omitted layers
+and pixel fallbacks. Transfers are limited to 256 MiB, 500 layers, 8192 pixels per side
+and 24 million canvas pixels. A separate pixel budget applies across layers.
+
 ### Confining a run: `--automation-read-root DIR` / `--automation-write-root DIR`
 
 `info`, `diff`, `export`, `convert`, `render` and `run` take these two flags, with the same meaning they

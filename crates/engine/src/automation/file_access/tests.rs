@@ -824,3 +824,39 @@ fn stamps_detect_same_size_atomic_replacements_with_identical_timestamps() {
         assert!(super::stamp(f.p("outside/secret.txt")).unwrap_err().to_string().contains("automation path rejected"));
     });
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn psd_round_trip_preserves_separate_layers_and_undo() {
+    let mut s = Session::new();
+    let frame = s.execute("frame.create", &json!({"x":0,"y":0,"width":100,"height":60})).unwrap();
+    let id = frame["id"].as_u64().unwrap();
+    for x in [5, 50] {
+        s.execute("shape.rectangle", &json!({"x":x,"y":10,"width":20,"height":20,"parent":id})).unwrap();
+    }
+    s.set_selection(vec![figcraft_doc::NodeId(id)]);
+    let fixture = Fixture::new("psd");
+    let path = fixture.p("root/layers.psd");
+    let outside = fixture.p("outside/layers.psd");
+    let roots = Arc::new(fixture.rw());
+    confined(Some(&roots), || {
+        assert!(s.execute("file.exportPsd", &json!({"path":outside,"scale":1})).is_err());
+        assert!(!Path::new(&outside).exists());
+        s.execute("file.exportPsd", &json!({"path":path,"scale":1})).unwrap();
+        let mut target = Session::new();
+        let before = target.doc().unwrap().node_count();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&outside, &bytes).unwrap();
+        assert!(target.execute("file.importPsd", &json!({"path": outside})).is_err());
+        std::fs::write(&path, &bytes[..32]).unwrap();
+        assert!(target.execute("file.importPsd", &json!({"path": path})).is_err());
+        assert_eq!(target.doc().unwrap().node_count(), before);
+        std::fs::write(&path, bytes).unwrap();
+        target.execute("file.importPsd", &json!({"path":path})).unwrap();
+        let root = target.ds().unwrap().selection[0];
+        let doc = target.doc().unwrap();
+        assert!(doc.node(root).unwrap().children.len() >= 2);
+        target.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(target.doc().unwrap().node_count(), before);
+    });
+}

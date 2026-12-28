@@ -848,6 +848,12 @@ fn write_atomic(_: &Path, _: &[u8]) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no file system in the browser"))
 }
 
+/// Allow refusal after staging and hold the returned guard through the rename.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_checked<Held>(path: &Path, bytes: &[u8], before_replace: impl FnOnce() -> std::io::Result<Held>) -> Result<()> {
+    figcraft_format::write_file_atomic_checked(&allow(path, Access::Write)?, bytes, before_replace).map_err(io(path))
+}
+
 /// A file's saved generation. Identity distinguishes atomic replacements made within the same
 /// filesystem timestamp tick, even when the encoded files have the same length (#1388).
 #[derive(Clone, Debug, PartialEq, Eq)]

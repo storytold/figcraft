@@ -99,6 +99,8 @@ enum ExportChoice {
     Layers,
     /// The layers together as one file.
     Once(ExportSetting),
+    #[cfg(not(target_arch = "wasm32"))]
+    Psd(f64),
     /// The layers as PNGs in an app project's folders (`file.exportLayers {layout}`, #1689).
     App(&'static str),
     /// The whole file as `.fig` (experimental).
@@ -211,6 +213,19 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
             if let Some(next) = crate::export_panel::print_options(ui, egui::Id::unique("export_dialog_print"), &print) {
                 app.ui.pdf_print = next;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                divider(ui);
+                caption(ui, tr("Layered PSD"));
+                let scale = crate::app::psd_transfer::scale_selector(app, ui);
+                let reason = crate::app::psd_transfer::export_unavailable_reason(app, ctx, scale);
+                if crate::widgets::button(ui, &crate::app::psd_transfer::export_label(scale), false, reason.is_none()).clicked() {
+                    choice = Some(ExportChoice::Psd(scale));
+                }
+                if let Some(reason) = reason {
+                    ui.label(reason);
+                }
+            }
             divider(ui);
             caption(ui, &trn("{n} layers as PNGs in an app project's folders", ids.len(), &[]));
             ui.add_space(4.0);
@@ -276,6 +291,8 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
     });
     let close = choice.is_some() || !open;
     match choice {
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(ExportChoice::Psd(scale)) => crate::app::psd_transfer::choose_export(app, scale),
         Some(ExportChoice::Layers) => export_layers(app, &with_settings, false),
         Some(ExportChoice::Once(s)) if !ids.is_empty() => save_one(app, &ids, &s, &suggested_name(&doc, &ids, &s, "Export")),
         Some(ExportChoice::App(layout)) if !ids.is_empty() => export_files(app, json!({"ids": ids, "layout": layout})),

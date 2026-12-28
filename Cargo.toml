@@ -86,6 +86,7 @@ craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "d4d1ef
 
 # Penpot export container only; JSON values cross this boundary, not shared model types.
 craft-penpot = { git = "https://github.com/storytold/craft-libs", rev = "d4d1ef7687474a45a8201b3b75aaedfb707306f5" }
+craft-psd = { git = "https://github.com/storytold/craft-libs", rev = "d4d1ef7687474a45a8201b3b75aaedfb707306f5" }
 
 # The design-file formats (craft-libs): the .fig container and its kiwi encoding, the mapping of
 # a .fig message onto the REST file JSON, and that JSON's shared helpers.
