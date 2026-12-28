@@ -340,7 +340,20 @@ pub(crate) struct StyledRun<'a> {
 /// caps, and a point with a join of its own turns with it, scaled to the width there. The width
 /// follows `profile` along each run as along a subpath of [`variable_outline`].
 pub(crate) fn variable_outline_runs(runs: &[StyledRun], width: f64, props: &StrokeProps, profile: &WidthProfile) -> Option<BezPath> {
-    variable_outline_spans(runs, width, props, profile, &[])
+    variable_outline_spans(runs, width, props, profile, &[], &mut SampleBudget::default())
+}
+
+/// One flattening and resampling allowance for the stroke, even if its pieces
+/// are painted separately. Failure on any piece drops the whole profile.
+pub(super) struct SampleBudget {
+    flat: usize,
+    samples: usize,
+}
+
+impl Default for SampleBudget {
+    fn default() -> Self {
+        Self { flat: MAX_WIDTH_SAMPLES, samples: MAX_WIDTH_SAMPLES }
+    }
 }
 
 /// As above, measuring a split run over its part of the unsplit stroke.
@@ -350,30 +363,31 @@ pub(super) fn variable_outline_spans(
     props: &StrokeProps,
     profile: &WidthProfile,
     spans: &[[f64; 2]],
+    budget: &mut SampleBudget,
 ) -> Option<BezPath> {
     if !(width.is_finite() && width > 0.0) {
         return Some(BezPath::new());
     }
     let mut outliner = Outliner::new(width, props, profile);
     let mut out = BezPath::new();
-    // One flattening budget for the whole path, as `polylines` has for an unstyled one.
-    let mut flat = MAX_WIDTH_SAMPLES;
+    outliner.budget = budget.samples;
     for (i, run) in runs.iter().enumerate() {
         outliner.span = spans.get(i).copied().unwrap_or([0.0, 1.0]);
         let [cap_start, cap_end] = run.caps;
         let style = Style { cap_start, cap_end, ..outliner.style };
-        match run_line(run.path, &run.joins, &mut flat)? {
+        match run_line(run.path, &run.joins, &mut budget.flat)? {
             Some((line, joins)) => outliner.line(&mut out, &line, style, &joins)?,
             // Not one subpath: the layer's joins, its samples taken from the same budget.
             None => {
                 let lines = polylines(run.path)?;
-                flat = flat.checked_sub(lines.iter().map(|l| l.points.len()).sum())?;
+                budget.flat = budget.flat.checked_sub(lines.iter().map(|l| l.points.len()).sum())?;
                 for line in &lines {
                     outliner.line(&mut out, line, style, &[])?;
                 }
             }
         }
     }
+    budget.samples = outliner.budget;
     Some(out)
 }
 

@@ -15,7 +15,7 @@ impl VectorNetwork {
         let uses = self.loop_uses();
         let by_loops =
             self.regions.iter().any(|r| r.winding == WindingRule::EvenOdd) || self.regions.iter().map(|r| r.loops.len()).sum::<usize>() <= 1;
-        let rows = if by_loops { None } else { FillRows::new(fill, uses.len().saturating_mul(2)) };
+        let rows = if by_loops { None } else { FillRows::new(fill, uses.len().saturating_mul(2 * PROBES)) };
         let mut edges: Vec<bool> = uses
             .into_iter()
             .enumerate()
@@ -107,21 +107,26 @@ impl FillRows {
         let bounds = fill.bounding_box();
         let spans: Vec<(f64, f64)> = fill.segments().map(|s| s.bounding_box()).map(|b| (b.y0, b.y1)).collect();
         let mut count = (spans.len() as f64).sqrt().ceil().clamp(1.0, 4096.0) as usize;
-        let (height, held) = loop {
+        let height = loop {
             let height = bounds.height() / count as f64;
             let held: usize = spans.iter().map(|(a, z)| row(bounds.y0, height, count, *z) - row(bounds.y0, height, count, *a) + 1).sum();
             if held <= spans.len().saturating_mul(8) || count == 1 {
-                break (height, held);
+                break height;
             }
             count /= 2;
         };
-        if (held / count).saturating_mul(asks) > MAX_LOOKS {
-            return None;
-        }
+        // All the queries may land in one dense row even if the others are empty.
+        // The loop below already visits at most eight entries per segment on average.
+        let mut looks = vec![0usize; count];
         let mut rows = vec![BezPath::new(); count];
         for seg in fill.segments() {
             let b = seg.bounding_box();
             for r in row(bounds.y0, height, count, b.y0)..=row(bounds.y0, height, count, b.y1) {
+                let cost = looks.get_mut(r)?;
+                *cost = cost.saturating_add(asks);
+                if *cost > MAX_LOOKS {
+                    return None;
+                }
                 if let Some(r) = rows.get_mut(r) {
                     r.move_to(seg.start());
                     r.push(seg.as_path_el());
@@ -143,4 +148,16 @@ fn row(top: f64, height: f64, count: usize, y: f64) -> usize {
         return 0;
     }
     (((y - top) / height).floor().max(0.0) as usize).min(count.saturating_sub(1))
+}
+
+#[test]
+fn segment_stroke_winding_budget_covers_the_busiest_row() {
+    let mut fill = BezPath::new();
+    for y in [0.0, 1.0, 2.0, 3.0, 1_000_000.0] {
+        fill.move_to((0.0, y));
+        fill.line_to((1.0, y + 1.0));
+    }
+    // A distant edge lowers the average, but all probes can be in the first row.
+    assert!(FillRows::new(&fill, MAX_LOOKS / 3).is_none());
+    assert!(FillRows::new(&fill, MAX_LOOKS / 4).is_some());
 }

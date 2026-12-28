@@ -49,6 +49,50 @@ struct Junction {
     mixed: bool,
 }
 
+/// Keep only the vertices a paint uses. A colour boundary suppresses the
+/// cap on either side, but the original ends keep their own caps.
+fn split_parts(net: &VectorNetwork, assigned: &[usize], ends: &[Junction], groups: &mut [Group], span: &impl Fn(usize) -> Option<[f64; 2]>) {
+    let mut vertices = HashMap::new();
+    for (i, (s, &index)) in net.segments.iter().zip(assigned).enumerate() {
+        let Some(Group { part, spans, .. }) = groups.get_mut(index) else { continue };
+        // Copy only points used by the group, once per group. Do not copy the whole
+        // network for every colour in the file.
+        let mut point = |v: usize| {
+            let mut vertex = *net.vertices.get(v)?;
+            Some(*vertices.entry((index, v)).or_insert_with(|| {
+                vertex.radius = 0.0;
+                // Do not add a cap at a colour change. At a junction where all
+                // arms share a paint, keep the same end caps as the unsplit stroke.
+                if ends.get(v).is_some_and(|end| end.mixed) {
+                    vertex.cap = Some(StrokeCap::None);
+                }
+                part.vertices.push(vertex);
+                part.vertices.len() - 1
+            }))
+        };
+        if let (Some(a), Some(b)) = (point(s.a), point(s.b)) {
+            part.segments.push(Segment { a, b, stroke: None, ..*s });
+            if let Some(range) = span(i) {
+                spans.push(range);
+            }
+        }
+    }
+}
+
+fn variable_parts(groups: &[Group], pen: &mut StrokeProps) -> Option<Vec<BezPath>> {
+    let mut budget = crate::width::SampleBudget::default();
+    groups
+        .iter()
+        .map(|g| {
+            if g.width == 0.0 {
+                return Some(BezPath::new());
+            }
+            pen.weight = g.width;
+            crate::points::profiled_edges(&g.part, pen, &g.spans, &mut budget)
+        })
+        .collect()
+}
+
 /// Stroke areas grouped by the edge settings they use. `original` is the network with
 /// rounded corners already drawn in, so splitting it here cannot change a corner.
 pub fn segment_outlines(original: &VectorNetwork, props: &StrokeProps, layer_painted: bool) -> Vec<(Option<SegmentStroke>, BezPath)> {
@@ -69,9 +113,6 @@ fn outlines(original: &VectorNetwork, props: &StrokeProps, layer_painted: bool, 
         crate::stroke_dashes(&path.stroke_path(), props).and_then(|pattern| crate::points::dashed_edges(path, props, &pattern))
     };
     let net = dashed.as_ref().map_or(path, |(net, _)| net);
-    let profile = props.profile().filter(|_| props.brush.is_none()).map(|p| p.sanitized());
-    let solid = profile.as_ref().filter(|_| dashed.is_none()).and_then(|_| crate::points::profile_spans(net));
-    let span = |i: usize| dashed.as_ref().and_then(|(_, origins)| origins.get(i)).map(|o| o.span).or_else(|| solid.as_ref()?.get(i).copied());
     let mut groups = Vec::<Group>::new();
     let mut indices = HashMap::new();
     let mut assigned = Vec::with_capacity(net.segments.len());
@@ -109,49 +150,48 @@ fn outlines(original: &VectorNetwork, props: &StrokeProps, layer_painted: bool, 
     }
     pen.dashes.clear();
 
-    let mut vertices = HashMap::new();
-    for (i, (s, index)) in net.segments.iter().zip(assigned).enumerate() {
-        for v in [s.a, s.b] {
-            if let Some(Junction { degree: 2, mixed: true, first: Some(other) }) = ends.get(v)
-                && other.0 != i
-            {
-                let scale = profile.as_ref().zip(span(i)).map_or(1.0, |(p, t)| p.scale_at(if v == s.a { t[0] } else { t[1] }));
-                join_groups(net, &pen, &mut groups, v, [*other, (i, index)], scale);
-            }
-        }
-        let Some(Group { part, spans, .. }) = groups.get_mut(index) else { continue };
-        // Copy only points used by the group, once per group. Do not copy the whole
-        // network for every colour in the file.
-        let mut point = |v: usize| {
-            let mut vertex = *net.vertices.get(v)?;
-            Some(*vertices.entry((index, v)).or_insert_with(|| {
-                vertex.radius = 0.0;
-                // Do not add a cap at a colour change. At a junction where all
-                // arms share a paint, keep the same end caps as the unsplit stroke.
-                if ends.get(v).is_some_and(|end| end.mixed) {
-                    vertex.cap = Some(StrokeCap::None);
-                }
-                part.vertices.push(vertex);
-                part.vertices.len() - 1
-            }))
+    // Each brush sees the original runs. In particular a scatter brush spaces
+    // all its copies before assigning them to the edge under each centre.
+    let mut areas = props.brush.as_ref().and_then(|_| {
+        let widths: Vec<_> = groups.iter().map(|g| g.width).collect();
+        crate::brush::edge_outlines(net, &pen, &assigned, &widths)
+    });
+    if areas.is_none() {
+        let profile = pen.profile().filter(|_| pen.brush.is_none()).map(|p| p.sanitized());
+        let solid = profile.as_ref().filter(|_| dashed.is_none()).and_then(|_| crate::points::profile_spans(net));
+        let span = |i: usize| {
+            profile.as_ref()?;
+            dashed.as_ref().and_then(|(_, origins)| origins.get(i)).map(|o| o.span).or_else(|| solid.as_ref()?.get(i).copied())
         };
-        if let (Some(a), Some(b)) = (point(s.a), point(s.b)) {
-            part.segments.push(Segment { a, b, stroke: None, ..*s });
-            if profile.is_some()
-                && let Some(range) = span(i)
-            {
-                spans.push(range);
+        split_parts(net, &assigned, &ends, &mut groups, &span);
+        if profile.is_some() {
+            areas = variable_parts(&groups, &mut pen);
+        }
+        let active = profile.as_ref().filter(|_| areas.is_some());
+        for (i, (s, &index)) in net.segments.iter().zip(&assigned).enumerate() {
+            for v in [s.a, s.b] {
+                if let Some(Junction { degree: 2, mixed: true, first: Some(other) }) = ends.get(v)
+                    && other.0 != i
+                {
+                    let scale = active.zip(span(i)).map_or(1.0, |(p, t)| p.scale_at(if v == s.a { t[0] } else { t[1] }));
+                    join_groups(net, &pen, &mut groups, v, [*other, (i, index)], scale);
+                }
             }
         }
     }
+    // A measurement or sampling refusal falls back to bands for every group.
+    pen.brush = None;
+    pen.width_profile = None;
+    let mut areas = areas.unwrap_or_default();
     let even_odd = original.regions.iter().any(|r| r.winding == WindingRule::EvenOdd);
     groups
         .into_iter()
-        .filter(|g| g.width > 0.0)
-        .map(|Group { stroke, boundary, width, part, turns, spans }| {
+        .enumerate()
+        .filter(|(_, g)| g.width > 0.0)
+        .map(|(i, Group { stroke, boundary, width, part, turns, .. })| {
             pen.weight = width;
-            let mut area = crate::points::profiled_edges(&part, &pen, &spans)
-                .unwrap_or_else(|| crate::stroke_outline_of(&part.stroke_path(), &pen, false, Some(&part)));
+            let mut area =
+                areas.get_mut(i).map(std::mem::take).unwrap_or_else(|| crate::stroke_outline_of(&part.stroke_path(), &pen, false, Some(&part)));
             area.extend(turns.elements().iter().copied());
             if boundary && let Some(fill) = &fill {
                 let op = if props.align == StrokeAlign::Inside { linesweeper::BinaryOp::Intersection } else { linesweeper::BinaryOp::Difference };

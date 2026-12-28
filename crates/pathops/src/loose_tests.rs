@@ -122,6 +122,76 @@ fn segment_stroke_keeps_the_width_profile_across_dashes_and_colours() {
 }
 
 #[test]
+fn segment_stroke_colour_groups_share_the_width_sample_budget() {
+    let mut net = VectorNetwork::default();
+    // At 128 profile steps per run, either paint fits by itself. Together
+    // the runs exceed MAX_WIDTH_SAMPLES and the whole stroke falls back.
+    for i in 0..320 {
+        let y = i as f64 * 24.0;
+        net.vertices.extend([Vertex::new(0.0, y), Vertex::new(100.0, y)]);
+        let mut edge = Segment::line(2 * i, 2 * i + 1);
+        if i % 2 == 0 {
+            edge.stroke = Some(figcraft_doc::SegmentStroke { weight: None, color: Some(figcraft_doc::color::Color::BLACK) });
+        }
+        net.segments.push(edge);
+    }
+    let props = StrokeProps {
+        weight: 10.0,
+        align: StrokeAlign::Center,
+        width_profile: Some(figcraft_doc::WidthProfile::new([(0.0, 0.1), (1.0, 2.0)])),
+        ..Default::default()
+    };
+    let plain = crate::stroke_outline_of(&net.stroke_path(), &props, false, Some(&net));
+    let areas = crate::segment_outlines(&net, &props, true);
+    for y in [4.0, 28.0] {
+        let at = Point::new(5.0, y);
+        assert_ne!(plain.winding(at), 0);
+        assert!(areas.iter().any(|(_, path)| path.winding(at) != 0));
+    }
+}
+
+#[test]
+fn segment_stroke_keeps_the_brush_and_pressure_along_the_original_run() {
+    let mut net = two_inks();
+    net.segments[1] = Segment::line(2, 1);
+    for preset in ["taper", "ribbon", "dots"] {
+        for reversed in [false, true] {
+            let mut brush = figcraft_doc::Brush::new(preset);
+            brush.reversed = reversed;
+            let props = StrokeProps {
+                weight: 12.0,
+                brush: Some(brush),
+                align: StrokeAlign::Center,
+                width_profile: Some(figcraft_doc::WidthProfile::new([(0.0, 0.1), (1.0, 2.0)])),
+                ..Default::default()
+            };
+            let plain = crate::stroke_outline_of(&net.stroke_path(), &props, false, Some(&net));
+            let areas = crate::segment_outlines(&net, &props, true);
+            for x in [6.5, 23.5, 38.5, 49.5, 50.5, 61.5, 73.5, 92.5] {
+                for y in [0.2, 0.8, 1.8, 3.1, 4.7, 6.8, 8.7] {
+                    let at = Point::new(x, y);
+                    let ink = areas.iter().any(|(_, path)| path.winding(at) != 0);
+                    assert_eq!(ink, plain.winding(at) != 0, "{preset} at {at:?}, reversed={reversed}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn segment_stroke_scatter_shares_the_copy_budget_across_colours() {
+    use figcraft_geom::kurbo::PathEl;
+    let mut net = two_inks();
+    net.scale(10_000.0, 1.0);
+    let props = StrokeProps { weight: 1.0, brush: Some(figcraft_doc::Brush::new("dots")), align: StrokeAlign::Center, ..Default::default() };
+    let copies = |p: &BezPath| p.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
+    let plain = crate::stroke_outline_of(&net.stroke_path(), &props, false, Some(&net));
+    let areas = crate::segment_outlines(&net, &props, true);
+    assert_eq!(areas.iter().map(|(_, p)| copies(p)).sum::<usize>(), copies(&plain));
+    assert!(areas.iter().all(|(_, p)| copies(p) > 0));
+}
+
+#[test]
 fn segment_stroke_keeps_the_brush_continuous_when_dashes_are_set() {
     let mut props = StrokeProps { weight: 8.0, brush: Some(figcraft_doc::Brush::new("ribbon")), align: StrokeAlign::Center, ..Default::default() };
     let net = two_inks();

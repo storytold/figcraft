@@ -272,13 +272,18 @@ pub(super) fn turn(net: &VectorNetwork, v: usize, [s1, s2]: [usize; 2], width: f
 
 /// Keep profile distances from the original runs when outlining their pieces.
 /// The parts carry explicit caps at every cut, as in the other styled strokes.
-pub(super) fn profiled_edges(net: &VectorNetwork, props: &StrokeProps, spans: &[[f64; 2]]) -> Option<BezPath> {
+pub(super) fn profiled_edges(
+    net: &VectorNetwork,
+    props: &StrokeProps,
+    spans: &[[f64; 2]],
+    budget: &mut crate::width::SampleBudget,
+) -> Option<BezPath> {
     let profile = props.profile()?;
-    if spans.is_empty() {
+    if spans.is_empty() || spans.len() != net.segments.len() {
         return None;
     }
-    let st = Styled::new(net, props)?;
-    let area = st.variable(props.weight, props, profile, spans)?;
+    let st = Styled::of(net, props);
+    let area = st.variable(props.weight, props, profile, spans, budget)?;
     Some(crate::with_heads(area, st.arrowheads(props.weight, props, true), false))
 }
 
@@ -293,6 +298,10 @@ impl Styled {
         if !net.has_point_styles(props.join) || dashed_variable || props.brush.is_some() {
             return None;
         }
+        Some(Self::of(net, props))
+    }
+
+    fn of(net: &VectorNetwork, props: &StrokeProps) -> Self {
         let mut net = net.rounded().unwrap_or_else(|| net.clone());
         for vertex in &mut net.vertices {
             if vertex.join == Some(props.join) {
@@ -309,7 +318,7 @@ impl Styled {
             }
         }
         let plain = net.stroke_path_runs();
-        Some(Styled { net, runs, degrees, plain })
+        Styled { net, runs, degrees, plain }
     }
 
     /// Whether point `v` breaks a run to draw its own join.
@@ -325,7 +334,7 @@ impl Styled {
 
     /// The stroke of `path` (the network's stroke path) centred at `width`.
     pub(crate) fn outline(&self, path: &BezPath, width: f64, props: &StrokeProps) -> BezPath {
-        if let Some(out) = props.profile().and_then(|p| self.variable(width, props, p, &[])) {
+        if let Some(out) = props.profile().and_then(|p| self.variable(width, props, p, &[], &mut crate::width::SampleBudget::default())) {
             return out;
         }
         if !props.dashes.is_empty() {
@@ -479,8 +488,15 @@ impl Styled {
     /// The stroke with its width following `profile` along each subpath of the stroke path, as
     /// without point styles, each run capped with its end points' caps and each point with a join
     /// of its own turning with it. `None` when the path is too long (stroked uniformly instead).
-    fn variable(&self, width: f64, props: &StrokeProps, profile: &WidthProfile, spans: &[[f64; 2]]) -> Option<BezPath> {
-        let runs = self.net.stroke_path_runs();
+    fn variable(
+        &self,
+        width: f64,
+        props: &StrokeProps,
+        profile: &WidthProfile,
+        spans: &[[f64; 2]],
+        budget: &mut crate::width::SampleBudget,
+    ) -> Option<BezPath> {
+        let runs = &self.plain;
         let styled: Vec<StyledRun> = runs
             .iter()
             .map(|run| StyledRun {
@@ -493,7 +509,7 @@ impl Styled {
             return variable_outline_runs(&styled, width, props, profile);
         }
         let mut ranges = Vec::with_capacity(runs.len());
-        for run in &runs {
+        for run in runs {
             let oriented = |i: usize| {
                 let edge = *run.segments.get(i)?;
                 let mut span = *spans.get(edge)?;
@@ -511,7 +527,7 @@ impl Styled {
             }
             ranges.push([from, to]);
         }
-        crate::width::variable_outline_spans(&styled, width, props, profile, &ranges)
+        crate::width::variable_outline_spans(&styled, width, props, profile, &ranges, budget)
     }
 
     /// Arrowheads at run ends: a point's own arrow cap, and the layer's at the stroke's first start
