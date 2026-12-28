@@ -157,13 +157,20 @@ pub fn export_groups(doc: &Document, groups: &[Vec<NodeId>], opts: &PdfOptions) 
     if pages.is_empty() {
         return Err(PdfError::Empty);
     }
-    match write(doc, &pages, opts) {
-        Err(e) if !opts.outline_text => {
-            log::warn!("PDF export with embedded fonts failed ({e}); retrying with outlined text");
-            write(doc, &pages, &PdfOptions { outline_text: true, ..opts.clone() })
+    // Both writer attempts spend the same three allowances, even if a backend
+    // failure interrupts the first one. A missing raster cannot be fixed by fonts.
+    let work = ExportWork::default();
+    figcraft_render::pattern::with_raster_budget(draw::MAX_PATTERN_LAYERS, || {
+        let write = |options: &PdfOptions| craft_pdf::write::guard(|| write_inner(doc, &pages, options, &work));
+        match write(opts) {
+            Err(e) if !opts.outline_text && !figcraft_render::pattern::raster_refused() => {
+                log::warn!("PDF export with embedded fonts failed ({e}); retrying with outlined text");
+                write(&PdfOptions { outline_text: true, ..opts.clone() })
+            }
+            r => r,
         }
-        r => r,
-    }
+    })
+    .ok_or_else(|| PdfError::Write("raster pattern work limit exceeded".into()))?
 }
 
 /// Longest hyperlink kept (bytes).
@@ -190,16 +197,13 @@ fn rect_finite(r: Rect) -> bool {
     r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite()
 }
 
-fn write(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
-    craft_pdf::write::guard(|| {
-        // Keep raster work separate so a rejected vector fill cannot consume the
-        // vector allowance for a later small fill. Never publish missing paint.
-        figcraft_render::pattern::with_raster_budget(draw::MAX_PATTERN_LAYERS, || write_inner(doc, pages, opts))
-            .ok_or_else(|| PdfError::Write("raster pattern work limit exceeded".into()))?
-    })
+#[derive(Default)]
+struct ExportWork {
+    backdrop: std::rc::Rc<std::cell::Cell<u64>>,
+    patterns: std::rc::Rc<std::cell::Cell<u64>>,
 }
 
-fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
+fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions, work: &ExportWork) -> Result<Vec<u8>, PdfError> {
     let print = &opts.print;
     let mut pdf = if print.writes_output_intent() {
         let output_intent = Some(print::output_intent().ok_or_else(|| PdfError::Write("the CMYK output intent profile".into()))?);
@@ -213,6 +217,8 @@ fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions)
     }
     pdf.set_metadata(meta);
     let mut ex = draw::Exporter::new(doc, opts);
+    ex.backdrop_px = work.backdrop.clone();
+    ex.pattern_layers = work.patterns.clone();
     for (ids, b) in pages {
         // Zero-area nodes (a line, an empty group) still get a (tiny) page.
         let (w, h) = (b.width().max(1.0), b.height().max(1.0));

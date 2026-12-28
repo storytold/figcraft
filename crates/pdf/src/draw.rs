@@ -61,8 +61,8 @@ pub(crate) struct Exporter<'a> {
     images: HashMap<String, Option<(Image, u32, u32)>>,
     /// Pixels of backdrop renders so far (each redraws what lies under its layer), and layers
     /// pattern fills have walked: what keeps one export's repeated work within a budget.
-    pub(crate) backdrop_px: std::cell::Cell<u64>,
-    pub(crate) pattern_layers: u64,
+    pub(crate) backdrop_px: std::rc::Rc<std::cell::Cell<u64>>,
+    pub(crate) pattern_layers: std::rc::Rc<std::cell::Cell<u64>>,
 }
 
 /// Most pixels the backdrop renders of one export may total (a few hundred full-size glass or
@@ -311,8 +311,8 @@ impl<'a> Exporter<'a> {
             scopes: Vec::new(),
             fonts: HashMap::new(),
             images: HashMap::new(),
-            backdrop_px: std::cell::Cell::new(0),
-            pattern_layers: 0,
+            backdrop_px: Default::default(),
+            pattern_layers: Default::default(),
         }
     }
 
@@ -688,7 +688,7 @@ impl<'a> Exporter<'a> {
         let PaintSize { width: w, height: h } = size;
         let doc = self.doc;
         let Some(src) = doc.node(NodeId(pt.source)).filter(|n| !n.is_page()) else { return true };
-        if self.pattern_layers >= MAX_PATTERN_LAYERS {
+        if self.pattern_layers.get() >= MAX_PATTERN_LAYERS {
             return false;
         }
         let source = doc.subtree(src.id);
@@ -699,11 +699,11 @@ impl<'a> Exporter<'a> {
         // Every tile draws the source again, and a source's own patterns draw theirs inside: the
         // total over the export is bounded, and the paint falls back to an image past it.
         let work = (source.len() as u64).saturating_mul(cell.tiles.len() as u64);
-        let next = self.pattern_layers.saturating_add(work);
+        let next = self.pattern_layers.get().saturating_add(work);
         if next > MAX_PATTERN_LAYERS {
             return false;
         }
-        self.pattern_layers = next;
+        self.pattern_layers.set(next);
         let unrotated = src.transform.inverse();
         let stream = {
             let mut sb = s.stream_builder();
