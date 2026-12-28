@@ -203,3 +203,225 @@ fn versions_persist_in_the_file() {
     assert_eq!(list(&mut t).iter().map(|v| v["auto"] == true).collect::<Vec<_>>(), vec![true]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn restore_preview_and_undo_preserve_snapshot_across_style_and_variable_revisions() {
+    let dir = std::env::temp_dir().join(format!("figcraft-version-restore-lossless-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("revisions.figcraft").to_string_lossy().to_string();
+
+    let mut s = Session::new();
+    let screen2 =
+        id_of(&s.execute("frame.create", &json!({"x": 600, "y": 0, "width": 200, "height": 200, "name": "Screen 2"})).unwrap()["id"]).unwrap();
+
+    // Paint style and color variable that will change between Version A and Version B.
+    let swatch =
+        id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 300, "width": 20, "height": 20, "props": {"fill": "#e03131"}})).unwrap()["id"])
+            .unwrap();
+    let style_id = s.execute("style.create", &json!({"type": "paint", "name": "Brand", "from": swatch})).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("edit.delete", &json!({"ids": [swatch]})).unwrap();
+
+    let col_id = s.execute("variable.createCollection", &json!({"name": "Theme", "modes": ["Default"]})).unwrap()["id"].as_str().unwrap().to_string();
+    let var_id = s.execute("variable.create", &json!({"collection": col_id, "name": "Accent", "type": "color", "value": "#2f9e44"})).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Inner component Badge + outer component Card containing a styled layer, a variable-bound layer,
+    // and a nested Badge instance.
+    let badge_frame = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 60, "height": 24, "name": "Badge"})).unwrap()["id"]).unwrap();
+    let badge_bg = id_of(
+        &s.execute("shape.rectangle", &json!({"parent": badge_frame, "x": 0, "y": 0, "width": 60, "height": 24, "name": "BadgeBg"})).unwrap()["id"],
+    )
+    .unwrap();
+    s.execute("style.apply", &json!({"ids": [badge_bg], "style": style_id})).unwrap();
+    let badge_comp = id_of(&s.execute("component.create", &json!({"ids": [badge_frame]})).unwrap()["id"]).unwrap();
+
+    let card_frame =
+        id_of(&s.execute("frame.create", &json!({"x": 120, "y": 0, "width": 200, "height": 120, "name": "Card"})).unwrap()["id"]).unwrap();
+    let card_bg = id_of(
+        &s.execute("shape.rectangle", &json!({"parent": card_frame, "x": 0, "y": 0, "width": 200, "height": 120, "name": "CardBg"})).unwrap()["id"],
+    )
+    .unwrap();
+    s.execute("style.apply", &json!({"ids": [card_bg], "style": style_id})).unwrap();
+    let card_accent =
+        id_of(
+            &s.execute("shape.rectangle", &json!({"parent": card_frame, "x": 10, "y": 10, "width": 40, "height": 20, "name": "AccentBar"})).unwrap()
+                ["id"],
+        )
+        .unwrap();
+    s.execute("variable.bind", &json!({"ids": [card_accent], "field": "fill", "variable": var_id})).unwrap();
+    let nested_badge_in_main =
+        id_of(&s.execute("instance.create", &json!({"component": badge_comp, "parent": card_frame, "x": 10, "y": 40})).unwrap()["id"]).unwrap();
+    let card_comp = id_of(&s.execute("component.create", &json!({"ids": [card_frame]})).unwrap()["id"]).unwrap();
+
+    // Top-level instance of Card with prototype interactions and custom properties.
+    let card_inst = id_of(&s.execute("instance.create", &json!({"component": card_comp, "x": 360, "y": 0})).unwrap()["id"]).unwrap();
+    let copy_of = |s: &Session, src: figcraft_doc::NodeId| -> figcraft_doc::NodeId {
+        s.doc()
+            .unwrap()
+            .subtree(card_inst)
+            .into_iter()
+            .find(|id| *id != card_inst && s.doc().unwrap().node(*id).and_then(|n| n.source) == Some(src))
+            .unwrap()
+    };
+    let inst_bg = copy_of(&s, card_bg);
+    let inst_badge = copy_of(&s, nested_badge_in_main);
+
+    s.execute("node.set", &json!({"id": card_inst, "props": {"name": "Hero Card A"}})).unwrap();
+    s.execute("transform.resize", &json!({"ids": [card_inst], "width": 240, "height": 120})).unwrap();
+    s.execute("node.set", &json!({"id": inst_bg, "props": {"name": "CardBg A"}})).unwrap();
+    s.execute("proto.interaction.add", &json!({"id": inst_bg, "dest": screen2})).unwrap();
+    s.execute("proto.interaction.add", &json!({"id": inst_badge, "dest": screen2})).unwrap();
+    // Mirror an imported nested instance rebased from empty overrides (rebase_instance omits
+    // `"interactions"` on nested roots, so an unintended rebuild during restore drops them).
+    s.doc_mut().unwrap().node_mut(inst_badge).unwrap().overrides.clear();
+    crate::components::rebase_instance(s.doc_mut().unwrap(), inst_badge);
+    s.doc_mut().unwrap().take_dirty();
+
+    // Save Version A.
+    let v_a = s.execute("file.saveVersion", &json!({"name": "A"})).unwrap()["id"].as_str().unwrap().to_string();
+
+    // Revise styles, variables, main components and instance overrides for Version B.
+    s.execute("style.update", &json!({"style": style_id, "value": ["#1971c2"]})).unwrap();
+    s.execute("variable.set", &json!({"variable": var_id, "value": "#f08c00"})).unwrap();
+    s.execute("transform.resize", &json!({"ids": [badge_comp], "width": 84, "height": 24})).unwrap();
+    s.execute("node.set", &json!({"id": card_bg, "props": {"name": "CardBg Main B"}})).unwrap();
+    s.execute("transform.resize", &json!({"ids": [card_comp], "width": 220, "height": 120})).unwrap();
+    s.execute("node.set", &json!({"id": card_inst, "props": {"name": "Hero Card B"}})).unwrap();
+    s.execute("node.set", &json!({"id": inst_bg, "props": {"name": "CardBg B", "fill": "#862e9c"}})).unwrap();
+    s.execute("proto.interaction.clear", &json!({"ids": [inst_bg]})).unwrap();
+
+    // Save Version B, persist to disk, and reopen (as stored snapshots).
+    let v_b = s.execute("file.saveVersion", &json!({"name": "B"})).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+
+    let mut t = Session::empty();
+    t.execute("file.open", &json!({"path": path})).unwrap();
+
+    // Capture lossless baseline copies via version.duplicate (the issue's reference workaround).
+    let dup_a_idx = t.execute("version.duplicate", &json!({"id": v_a})).unwrap()["index"].as_u64().unwrap() as usize;
+    let expected_a = t.docs[dup_a_idx].doc.clone();
+    t.execute("doc.switch", &json!({"index": 0})).unwrap();
+    let dup_b_idx = t.execute("version.duplicate", &json!({"id": v_b})).unwrap()["index"].as_u64().unwrap() as usize;
+    let expected_b = t.docs[dup_b_idx].doc.clone();
+    t.execute("doc.switch", &json!({"index": 0})).unwrap();
+
+    let assert_matches = |label: &str, actual: &figcraft_doc::Document, expected: &figcraft_doc::Document| {
+        let actual_interactions: usize = actual.nodes().map(|n| n.interactions.len()).sum();
+        let expected_interactions: usize = expected.nodes().map(|n| n.interactions.len()).sum();
+        assert_eq!(actual_interactions, expected_interactions, "{label}: interaction count changed");
+        for id in [card_inst, inst_bg, inst_badge, card_bg, nested_badge_in_main] {
+            let a = actual.node(id).unwrap();
+            let e = expected.node(id).unwrap();
+            assert_eq!(a.name, e.name, "{label}: layer {id:?} name changed");
+            assert_eq!(a.interactions, e.interactions, "{label}: layer {id:?} interactions changed");
+            assert_eq!(a.overrides, e.overrides, "{label}: layer {id:?} overrides changed");
+            assert_eq!(a.width, e.width, "{label}: layer {id:?} width changed");
+            assert_eq!(a.fills, e.fills, "{label}: layer {id:?} fills changed");
+        }
+    };
+
+    // Preview A must show A without mutating it against B, and must remain read-only.
+    t.execute("version.preview", &json!({"id": v_a})).unwrap();
+    assert_matches("version.preview A", t.doc().unwrap(), &expected_a);
+    assert!(t.execute("style.update", &json!({"style": style_id, "value": ["#000000"]})).is_err());
+    t.execute("version.exitPreview", &json!({})).unwrap();
+    assert_matches("version.exitPreview back to B", t.doc().unwrap(), &expected_b);
+
+    // Restore A, save, and reopen: must match A losslessly.
+    t.execute("version.restore", &json!({"id": v_a})).unwrap();
+    assert_matches("version.restore A", t.doc().unwrap(), &expected_a);
+    t.execute("file.save", &json!({})).unwrap();
+    let mut reopened_a = Session::empty();
+    reopened_a.execute("file.open", &json!({"path": path})).unwrap();
+    assert_matches("reopened after restore A", reopened_a.doc().unwrap(), &expected_a);
+
+    // Restore B, save, and reopen: must match B losslessly.
+    t.execute("version.restore", &json!({"id": v_b})).unwrap();
+    assert_matches("version.restore B", t.doc().unwrap(), &expected_b);
+    t.execute("file.save", &json!({})).unwrap();
+    let mut reopened_b = Session::empty();
+    reopened_b.execute("file.open", &json!({"path": path})).unwrap();
+    assert_matches("reopened after restore B", reopened_b.doc().unwrap(), &expected_b);
+
+    // Undo and redo of version.restore across style/variable revisions must also stay lossless.
+    t.execute("edit.undo", &json!({})).unwrap();
+    assert_matches("edit.undo back to A", t.doc().unwrap(), &expected_a);
+    t.execute("edit.redo", &json!({})).unwrap();
+    assert_matches("edit.redo back to B", t.doc().unwrap(), &expected_b);
+
+    // Repeating version.restore via edit.repeat also skips re-normalising against the replaced doc.
+    t.execute("version.restore", &json!({"id": v_a})).unwrap();
+    t.execute("edit.undo", &json!({})).unwrap();
+    assert_matches("before edit.repeat version.restore", t.doc().unwrap(), &expected_b);
+    t.execute("edit.repeat", &json!({})).unwrap();
+    assert_matches("edit.repeat version.restore A", t.doc().unwrap(), &expected_a);
+
+    // Running version.restore inside command.batch also skips re-normalising against pre-batch state.
+    t.execute("version.restore", &json!({"id": v_b})).unwrap();
+    assert_matches("before command.batch version.restore A", t.doc().unwrap(), &expected_b);
+    t.execute("command.batch", &json!({"commands": [{"command": "version.restore", "params": {"id": v_a}}]})).unwrap();
+    assert_matches("command.batch version.restore A", t.doc().unwrap(), &expected_a);
+
+    // Subsequent ordinary style edits still normalize and propagate normally.
+    t.execute("style.update", &json!({"style": style_id, "value": ["#0ca678"]})).unwrap();
+    assert_eq!(
+        t.doc().unwrap().node(card_bg).unwrap().fills[0].solid_color().unwrap().to_hex(),
+        "0CA678",
+        "ordinary style edits still propagate after restore"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pure_commands_restore_and_batch_do_not_flag_ready_frame_changed() {
+    let mut s = Session::new();
+    let swatch =
+        id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 300, "width": 20, "height": 20, "props": {"fill": "#e03131"}})).unwrap()["id"])
+            .unwrap();
+    let style_id = s.execute("style.create", &json!({"type": "paint", "name": "Brand", "from": swatch})).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("edit.delete", &json!({"ids": [swatch]})).unwrap();
+
+    let ready_frame =
+        id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 120, "name": "Handoff"})).unwrap()["id"]).unwrap();
+    let bg = id_of(
+        &s.execute("shape.rectangle", &json!({"parent": ready_frame, "x": 0, "y": 0, "width": 200, "height": 120, "name": "Bg"})).unwrap()["id"],
+    )
+    .unwrap();
+    s.execute("style.apply", &json!({"ids": [bg], "style": style_id})).unwrap();
+    s.execute("node.set", &json!({"id": ready_frame, "props": {"devStatus": "readyForDev"}})).unwrap();
+    assert!(!s.doc().unwrap().node(ready_frame).unwrap().dev_changed);
+    assert!(s.doc().unwrap().dev_snapshots.is_empty());
+
+    let v_a = s.execute("file.saveVersion", &json!({"name": "A"})).unwrap()["id"].as_str().unwrap().to_string();
+
+    s.execute("style.update", &json!({"style": style_id, "value": ["#1971c2"]})).unwrap();
+    assert!(s.doc().unwrap().node(ready_frame).unwrap().dev_changed, "an actual style edit marks the ready frame changed");
+    let v_b = s.execute("file.saveVersion", &json!({"name": "B"})).unwrap()["id"].as_str().unwrap().to_string();
+
+    // Previewing A must show A cleanly without flagging dev_changed against B.
+    s.execute("version.preview", &json!({"id": v_a})).unwrap();
+    assert!(!s.doc().unwrap().node(ready_frame).unwrap().dev_changed, "version.preview A must not flag dev_changed");
+    assert!(s.doc().unwrap().dev_snapshots.is_empty(), "version.preview A must not capture a snapshot from B");
+    s.execute("version.exitPreview", &json!({})).unwrap();
+
+    // Restoring A directly, via command.batch, and via edit.undo must keep A's clean dev status.
+    s.execute("version.restore", &json!({"id": v_a})).unwrap();
+    assert!(!s.doc().unwrap().node(ready_frame).unwrap().dev_changed, "version.restore A must not flag dev_changed");
+    assert!(s.doc().unwrap().dev_snapshots.is_empty(), "version.restore A must not capture a snapshot from B");
+
+    s.execute("version.restore", &json!({"id": v_b})).unwrap();
+    assert!(s.doc().unwrap().node(ready_frame).unwrap().dev_changed);
+    s.execute("command.batch", &json!({"commands": [{"command": "version.restore", "params": {"id": v_a}}]})).unwrap();
+    assert!(!s.doc().unwrap().node(ready_frame).unwrap().dev_changed, "command.batch version.restore A must not flag dev_changed");
+    assert!(s.doc().unwrap().dev_snapshots.is_empty(), "command.batch version.restore A must not capture a snapshot from B");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().node(ready_frame).unwrap().dev_changed);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(!s.doc().unwrap().node(ready_frame).unwrap().dev_changed, "edit.redo back to A must not flag dev_changed");
+    assert!(s.doc().unwrap().dev_snapshots.is_empty());
+}

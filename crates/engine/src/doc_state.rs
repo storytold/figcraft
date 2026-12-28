@@ -246,6 +246,9 @@ pub struct DocState {
     pub(crate) saved_doc: Arc<Document>,
     pub path: Option<String>,
     pub revision: u64,
+    // A source-specific generation: read-only commands and checkpoints also advance revision,
+    // but must not invalidate an immutable captured export.
+    source_revision: u64,
     pub view: ViewState,
     pub interaction: Option<Interaction>,
     pub text_edit: Option<TextEdit>,
@@ -284,6 +287,9 @@ pub struct DocState {
     pub(crate) rotation_origin: Option<rotation_origin::RotationOrigin>,
     /// The View toggles the preferences keep were applied ([`Session::apply_view_prefs`]).
     pub(crate) view_from_prefs: bool,
+    /// Opened from a file without page colours before the interface told its theme (a file the app
+    /// was started with): its pages take the theme's colour then ([`Session::set_ui_dark`]).
+    pub(crate) awaits_theme: bool,
     /// The last duplicate while its copies are the selection: Duplicate repeats its offset (see
     /// [`cmd::edit::Duplicated`]; not saved).
     pub(crate) last_duplicate: Option<cmd::edit::Duplicated>,
@@ -370,6 +376,7 @@ impl DocState {
             history: History { limit: 1000, ..Default::default() },
             path,
             revision: 1,
+            source_revision: 0,
             view: ViewState::default(),
             interaction: None,
             text_edit: None,
@@ -388,6 +395,7 @@ impl DocState {
             guide: None,
             rotation_origin: None,
             view_from_prefs: false,
+            awaits_theme: false,
             last_duplicate: None,
             images_left_in_file: None,
             on_disk: None,
@@ -573,6 +581,7 @@ impl DocState {
 
     /// Show `version` in place of the document (or switch to it from another preview).
     pub fn start_preview(&mut self, id: &str, name: &str, time: u64, doc: Arc<Document>) {
+        self.note_source_change();
         let previous_doc = std::mem::replace(&mut self.doc, doc);
         let previous_selection = std::mem::take(&mut self.selection);
         // A switch replaces the displayed snapshot while the original live state stays suspended.
@@ -596,6 +605,7 @@ impl DocState {
     /// a focus view comes back with them. False when none.
     pub fn end_preview(&mut self) -> bool {
         let Some(p) = self.preview.take() else { return false };
+        self.note_source_change();
         self.doc = p.doc;
         self.selection = p.selection;
         self.page = p.page;
@@ -621,7 +631,18 @@ impl DocState {
         self.versions_changed = false;
     }
 
+    /// Identity alone is insufficient: undo may restore the exact captured Arc.
+    /// Unlike revision this generation excludes successful reads and metadata-only checkpoints.
+    pub fn source_revision(&self) -> u64 {
+        self.source_revision
+    }
+
+    pub(crate) fn note_source_change(&mut self) {
+        self.source_revision = self.source_revision.wrapping_add(1);
+    }
+
     pub fn doc_mut(&mut self) -> &mut Document {
+        self.note_source_change();
         Arc::make_mut(&mut self.doc)
     }
 
@@ -633,6 +654,7 @@ impl DocState {
         if page == self.page {
             return;
         }
+        self.note_source_change();
         self.page_views.insert(self.page, (self.view.cx, self.view.cy, self.view.zoom));
         self.page = page;
         self.end_stale_focus();

@@ -1739,7 +1739,8 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
         return None;
     }
     let mut mask_px = Pixmap::new(w, h)?;
-    let ctx = &Ctx { masking: true, ..*ctx };
+    // It masks by what it looks like, selected or not: an outline drawn for the selection isn't part of that.
+    let ctx = &Ctx { masking: true, outlined: &[], ..*ctx };
     let mut m2 = m.clone();
     m2.is_mask = false;
     let mxf = xf * m2.transform;
@@ -1752,8 +1753,15 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
             paint.anti_alias = true;
             mask_px.fill_path(&path, &paint, rule, ts_transform(mxf), None);
         }
+    } else if m2.effects.iter().any(Effect::shows) {
+        // What the layer looks like masks, its blur and shadows too, however it would blend with what lies under it.
+        m2.blend = BlendMode::Normal;
+        // It masks while an editor draws it as well.
+        let skip: Vec<_> = ctx.skip.iter().copied().filter(|id| *id != m.id).collect();
+        draw_layer(&Ctx { under: None, skip: &skip, ..*ctx }, &mut mask_px, &m2, xf, depth + 1);
     } else if needs_layer(&m2) {
         let paint = PixmapPaint { opacity: m2.opacity, ..Default::default() };
+        let _held = crate::layer_budget::Held::take(w, h, 1)?;
         if let Some(mut tmp) = Pixmap::new(w, h) {
             draw_content(ctx, &mut tmp, &m2, mxf, depth + 1, None);
             mask_px.draw_pixmap(0, 0, tmp.as_ref(), &paint, Transform::identity(), None);
@@ -1769,8 +1777,8 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId],
     // Only over the pixels the group can paint, not the whole pixmap.
     let Some(area) = masked_area(ctx, pix, mask_id, content, xf) else { return };
     let (ax, ay, w, h) = (area.x(), area.y(), area.width(), area.height());
-    // The mask (and its own layer), the content, and the pixels it goes onto.
-    let Some(_held) = crate::layer_budget::Held::take(w, h, 4) else { return };
+    // The mask's pixels. A layer of its own to draw it in is counted where that is made, and is gone again before the rest.
+    let Some(_mask) = crate::layer_budget::Held::take(w, h, 1) else { return };
     let axf = Affine::translate((-f64::from(ax), -f64::from(ay))) * xf;
     let m = ctx.doc.node(mask_id);
     let mask_px = match m {
@@ -1782,6 +1790,8 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId],
         None => Pixmap::new(w, h),
     };
     let Some(mask_px) = mask_px else { return };
+    // Its coverage, the content, and the pixels that goes onto.
+    let Some(_held) = crate::layer_budget::Held::take(w, h, 3) else { return };
     let Some(mut layer) = Pixmap::new(w, h) else { return };
     let kind = if m.is_some_and(|m| m.mask_type == figcraft_doc::MaskType::Luminance) { MaskType::Luminance } else { MaskType::Alpha };
     let mask = Mask::from_pixmap(mask_px.as_ref(), kind);
