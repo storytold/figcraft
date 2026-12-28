@@ -3756,18 +3756,27 @@ fn text_node(v: &Value, warnings: &mut Vec<String>) -> TextData {
     }
     /// Count the formatting payload without allocating. Reject containers we cannot measure
     /// within the traversal bound, since cloning one would also copy every descendant.
+    fn map_storage(entries: usize) -> usize {
+        if entries == 0 {
+            return 0;
+        }
+        // Account for owned keys, spare tree slots and child pointers, including a
+        // sparse root. The value slots and string contents are charged separately.
+        let slot = std::mem::size_of::<(String, Value, usize)>();
+        entries.saturating_mul(4 * slot).saturating_add(12 * slot)
+    }
     fn weigh(v: &Value, depth: usize) -> usize {
         let payload = match v {
             Value::String(s) => s.len(),
             Value::Array(_) | Value::Object(_) if depth >= 32 => return MAX_FRAGMENT_STYLE_BYTES + 1,
             Value::Array(a) => a.iter().map(|c| weigh(c, depth + 1)).fold(0, usize::saturating_add),
-            Value::Object(o) => o.iter().map(|(k, c)| k.len().saturating_add(weigh(c, depth + 1))).fold(0, usize::saturating_add),
+            Value::Object(o) => o.iter().map(|(k, c)| k.len().saturating_add(weigh(c, depth + 1))).fold(map_storage(o.len()), usize::saturating_add),
             _ => 0,
         };
-        payload.saturating_add(16)
+        payload.saturating_add(std::mem::size_of::<Value>())
     }
     fn style_cost(style: &Style) -> usize {
-        style.iter().map(|(k, c)| k.len().saturating_add(weigh(c, 0))).fold(0, usize::saturating_add)
+        style.iter().map(|(k, c)| k.len().saturating_add(weigh(c, 0))).fold(map_storage(style.len()), usize::saturating_add)
     }
     /// The formatting copies the fragments of one text keep, together (inherited formatting is
     /// copied into each fragment: a large value shared by many leaves would be many large copies).
@@ -4776,6 +4785,17 @@ mod tests {
         let text = text_node(&node, &mut warnings);
         assert_eq!(text.characters, "kept");
         assert!(warnings.iter().any(|w| w.contains("truncated")));
+    }
+
+    #[test]
+    fn numeric_array_slots_count_toward_the_fragment_budget() {
+        let leaves: Vec<_> = (0..80).map(|_| serde_json::json!({"text": "t"})).collect();
+        let node = serde_json::json!({"content": {"fills": vec![0; 65_536], "children": leaves}});
+        let mut warnings = Vec::new();
+        let t = text_node(&node, &mut warnings);
+        assert!(warnings.iter().any(|w| w.contains("truncated")));
+        assert!(!t.characters.is_empty());
+        assert!(t.characters.len() <= (64 << 20) / (65_536 * std::mem::size_of::<Value>()));
     }
 
     #[test]

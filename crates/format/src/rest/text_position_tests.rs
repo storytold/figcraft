@@ -27,6 +27,13 @@ fn positions(td: &TextData) -> Vec<TextPosition> {
 }
 
 #[test]
+fn base_equal_overrides_do_not_mask_a_repeated_distinct_style() {
+    let td = imported("abcde", json!({"fontSize": 16}), json!([1, 2, 1, 2, 3]), json!({"1": {}, "2": {"opentypeFlags": {"SUPS": 1}}, "3": {}}));
+    let (none, sup) = (TextPosition::None, TextPosition::Superscript);
+    assert_eq!(positions(&td), [none, sup, none, sup, none]);
+}
+
+#[test]
 fn an_override_raises_or_lowers_only_its_characters() {
     // "$9(1) H2O": the "(1)" is superscript, the "2" subscript, the rest on the line.
     let td = imported(
