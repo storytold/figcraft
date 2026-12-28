@@ -82,6 +82,17 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Charge the final geometry only. A path that does not fit leaves room for later layers.
+    fn reserve_path(&mut self, path: &BezPath, n: &Node) -> bool {
+        let count = path.elements().len();
+        if count > MAX_ELEMENTS - self.elements {
+            self.note(Warn::ElementLimit, n);
+            return false;
+        }
+        self.elements += count;
+        true
+    }
+
     /// `name` as an `android:name` not used yet in this file (repeats get `_2`, `_3`…).
     fn unique(&mut self, name: &str) -> String {
         let base: String = name.chars().take(200).collect();
@@ -125,6 +136,7 @@ impl<'a> Walker<'a> {
         if !normal(n.blend) {
             self.note(Warn::Blend, n);
         }
+        let before_layer = self.elements;
         let mut items = Vec::new();
         if matches!(n.kind, NodeKind::Text(_)) {
             self.text(n, xf, &mut items);
@@ -139,6 +151,7 @@ impl<'a> Walker<'a> {
                         Item::scale_alpha(&mut items, op);
                     }
                     Compat::Exact => {
+                        self.elements = before_layer;
                         self.note(Warn::OpacityOmitted, n);
                         return Vec::new();
                     }
@@ -221,12 +234,15 @@ impl<'a> Walker<'a> {
             self.strokes(n, outline.as_ref().map(|(p, _)| p), closed, xf, items);
         }
         if !boolean && !n.children.is_empty() && !n.hides_contents() {
+            let before_children = self.elements;
             let kids = self.children(n, xf, depth);
             let clips = n.clip && n.kind.is_frame_like();
             match &outline {
                 Some((path, rule)) if clips => {
                     if let Some(g) = self.clipped(n, &baked(path, xf), *rule == FillRule::EvenOdd, kids) {
                         items.push(g);
+                    } else {
+                        self.elements = before_children;
                     }
                 }
                 _ => items.extend(kids),
@@ -262,14 +278,17 @@ impl<'a> Walker<'a> {
                     Compat::Ignore => {}
                 }
             }
+            // A mask without an outline shows nothing of what it masks.
+            let Some((outline, rule)) = figcraft_render::subtree_outline(doc, m, depth + 1) else { continue };
+            let before_run = self.elements;
             let mut kids = Vec::new();
             for k in n.children.get(run.start + 1..run.end).unwrap_or(&[]) {
                 kids.extend(self.node(*k, xf, depth + 1));
             }
-            // A mask without an outline shows nothing of what it masks.
-            let Some((outline, rule)) = figcraft_render::subtree_outline(doc, m, depth + 1) else { continue };
             if let Some(g) = self.clipped(m, &baked(&outline, xf * m.transform), rule == FillRule::EvenOdd, kids) {
                 out.push(g);
+            } else {
+                self.elements = before_run;
             }
         }
         out
@@ -306,7 +325,7 @@ impl<'a> Walker<'a> {
         } else {
             clip.clone()
         };
-        if clip.elements().is_empty() {
+        if clip.elements().is_empty() || !self.reserve_path(&clip, n) {
             return None;
         }
         let bbox = union(&kids)?.intersect(clip.bounding_box());
@@ -331,6 +350,9 @@ impl<'a> Walker<'a> {
                 }
                 if !writable(&data) {
                     self.note(Warn::TooLarge, n);
+                    continue;
+                }
+                if !self.reserve_path(&data, n) {
                     continue;
                 }
                 // Room for caps and mitred corners around the line.
@@ -398,8 +420,7 @@ impl<'a> Walker<'a> {
             self.note(Warn::Blend, n);
         }
         let data = baked(path, xf);
-        self.elements = self.elements.saturating_add(data.elements().len());
-        if !writable(&data) || self.elements > MAX_ELEMENTS {
+        if !writable(&data) {
             self.note(Warn::TooLarge, n);
             return;
         }
@@ -417,7 +438,7 @@ impl<'a> Walker<'a> {
         } else {
             (data, even)
         };
-        if data.elements().is_empty() {
+        if data.elements().is_empty() || matches!((&fill, &grad), (None, None | Some(GradOut::Nothing))) || !self.reserve_path(&data, n) {
             return;
         }
         let bbox = data.bounding_box();
@@ -437,8 +458,48 @@ impl<'a> Walker<'a> {
 }
 
 #[cfg(test)]
-mod unique_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn a_rejected_frame_clip_refunds_its_native_stroke() {
+        let (mut doc, page) = crate::tests::doc();
+        let frame = doc.create(page, NodeKind::Frame, "Clip", 0.0, 0.0, 50.0, 50.0).unwrap();
+        let f = doc.get_mut(frame).unwrap();
+        f.fills.clear();
+        f.clip = true;
+        let r = doc.create(frame, NodeKind::Rectangle, "Stroke", 5.0, 5.0, 20.0, 20.0).unwrap();
+        let n = doc.get_mut(r).unwrap();
+        n.fills.clear();
+        n.strokes = vec![Paint::solid(crate::tests::hex("112233"))];
+        n.stroke.weight = 2.0;
+        n.stroke.align = figcraft_doc::StrokeAlign::Center;
+        let opts = VdOptions::default();
+        let mut w = Walker::new(&doc, &opts);
+        assert!(!w.node(r, Affine::IDENTITY, 0).is_empty());
+        let stroke = w.elements;
+        assert!(stroke > 0);
+        w.elements = MAX_ELEMENTS - stroke;
+        assert!(w.node(frame, Affine::IDENTITY, 0).is_empty());
+        assert!(!w.node(r, Affine::IDENTITY, 0).is_empty());
+        assert!(w.node(r, Affine::IDENTITY, 0).is_empty());
+        assert!(w.finish().iter().any(|s| s.contains("path elements")));
+    }
+
+    #[test]
+    fn discarded_opacity_group_leaves_room_for_later_shapes() {
+        let (mut doc, page) = crate::tests::doc();
+        let group = doc.create(page, NodeKind::Group, "Group", 0.0, 0.0, 40.0, 40.0).unwrap();
+        doc.get_mut(group).unwrap().opacity = 0.5;
+        let a = crate::tests::rect(&mut doc, group, "A", 0.0, 0.0, 20.0, 20.0, "FF0000");
+        crate::tests::rect(&mut doc, group, "B", 5.0, 5.0, 20.0, 20.0, "00FF00");
+        let opts = VdOptions { compat: Compat::Exact, ..Default::default() };
+        let mut w = Walker::new(&doc, &opts);
+        assert!(!w.node(a, Affine::IDENTITY, 0).is_empty());
+        w.elements = MAX_ELEMENTS - 2 * w.elements;
+        assert!(w.node(group, Affine::IDENTITY, 0).is_empty());
+        assert!(!w.node(a, Affine::IDENTITY, 0).is_empty());
+    }
 
     #[test]
     fn an_exhausted_suffix_counter_still_finds_a_free_name() {
