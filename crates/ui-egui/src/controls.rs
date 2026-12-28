@@ -62,7 +62,10 @@ impl EditorUi for Ui {
         response
     }
     fn link_action(&mut self, text: impl Into<WidgetText>) -> Response {
-        craft_ui::buttons::Link::new(text.into().text().to_owned()).show(self).response
+        match text.into() {
+            WidgetText::Text(text) => craft_ui::buttons::Link::new(text.to_string()).show(self).response,
+            formatted => self.add(egui::Link::new(formatted)),
+        }
     }
 
     fn caption(&mut self, text: impl Into<WidgetText>) -> Response {
@@ -206,6 +209,9 @@ impl Widget for Action {
         if self.small {
             pad.y = 0.;
         }
+        // Plain labels use the theme's normal face. A rich label already has
+        // a layout, so let Craft handle the button and paint that layout once.
+        let formatted = ui.is_enabled() && !matches!(&self.label, WidgetText::Text(_));
         let label = self.label.text().to_owned();
         let face = if self.small { TextStyle::Small } else { TextStyle::Button };
         let text = self.label.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, face);
@@ -225,6 +231,14 @@ impl Widget for Action {
             if let Some(selected) = self.selected {
                 item = item.entry_checked(selected);
             }
+            if formatted {
+                let ink = ui.visuals().text_color();
+                let face = craft_ui::primitives::FacePaint::new(id.value(), move |cx, area| {
+                    let start = egui::pos2(area.left(), rect.center().y - text.size().y * 0.5);
+                    cx.painter.with_clip_rect(rect).galley(start, text.clone(), ink);
+                });
+                item = item.sample(craft_ui::list::ThumbAspect::SQUARE, face).sample_only();
+            }
             let output = item.show_at(ui, rect);
             let mut response = output.response;
             response.rect = rect;
@@ -240,7 +254,15 @@ impl Widget for Action {
                 let fill = crate::theme::over(ui.visuals().selection.bg_fill, ui.visuals().panel_fill);
                 button = button.tint(craft_theme::Rgba(fill.to_srgba_unmultiplied()));
             }
-            button.show_at(ui, rect).response
+            if formatted {
+                button = button.painted("");
+            }
+            let response = button.show_at(ui, rect).response;
+            if formatted {
+                let start = rect.center() - text.size() * 0.5;
+                ui.painter().with_clip_rect(rect).galley(start, text, ui.style().interact(&response).text_color());
+            }
+            response
         } else {
             let mut button = Button::new(label).tight().id(id);
             if !self.frame {
@@ -249,7 +271,15 @@ impl Widget for Action {
             if self.small {
                 button = button.size(craft_theme::ControlSize::Sm);
             }
-            button.show_at(ui, rect).response
+            if formatted {
+                button = button.painted("");
+            }
+            let response = button.show_at(ui, rect).response;
+            if formatted {
+                let start = rect.center() - text.size() * 0.5;
+                ui.painter().with_clip_rect(rect).galley(start, text, ui.style().interact(&response).text_color());
+            }
+            response
         }
     }
 }

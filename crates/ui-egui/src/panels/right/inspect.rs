@@ -444,7 +444,7 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
         .inner_margin(egui::Margin::same(10))
         .outer_margin(egui::Margin::symmetric(16, 0))
         .show(ui, |ui| {
-            ui.caption(egui::RichText::new(preview.as_ref()).monospace().color(t.text));
+            ui.add(egui::Label::new(egui::RichText::new(preview.as_ref()).monospace().color(t.text)).selectable(true));
         });
     ui.add_space(8.0);
     let mut copy_clicked = copy;
