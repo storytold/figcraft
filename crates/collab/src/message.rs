@@ -142,9 +142,10 @@ pub const PLUGIN_INSTALLS: &str = "plugin-installs";
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES} {NODE_GUID} {REPEAT} {PLUGIN_INSTALLS} {SEGMENT_STROKES}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES} {NODE_GUID} {REPEAT} {PLUGIN_INSTALLS}",
         env!("CARGO_PKG_VERSION")
-    )
+    ) + " "
+        + SEGMENT_STROKES
 }
 
 /// `client_version` announcing [`IMAGE_CACHE`] too.
