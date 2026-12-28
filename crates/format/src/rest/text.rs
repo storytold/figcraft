@@ -305,7 +305,16 @@ fn runs(cx: &mut Ctx, v: &Value, td: &TextData) -> Vec<StyleRun> {
                         let s = type_style(cx, o, &td.style);
                         // Even a small solid fill takes a full Paint slot in each cloned vector.
                         let paint_bytes = s.fills.as_deref().map_or(0, std::mem::size_of_val);
+                        // A four-byte axis tag owns its allocation and a B-tree entry.
+                        // Reserve spare slots and child pointers too, including a sparse root.
+                        let axes = if s.variations.is_empty() {
+                            0
+                        } else {
+                            let slot = std::mem::size_of::<(String, f64, usize)>();
+                            s.variations.len().saturating_mul(4 * slot + 16).saturating_add(12 * slot)
+                        };
                         let weight = std::mem::size_of::<TextStyle>()
+                            .saturating_add(axes)
                             .saturating_add(paint_bytes)
                             .saturating_add(serde_json::to_vec(&s).map_or(MAX_RUN_STYLE_BYTES, |v| v.len()));
                         styles.insert(id, (s.clone(), weight));

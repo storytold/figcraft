@@ -89,3 +89,20 @@ fn repeated_solid_paints_count_toward_the_run_limit() {
     let Some(NodeKind::Text(td)) = doc.nodes().find(|n| n.name == "T").map(|n| &n.kind) else { panic!() };
     assert!(!td.runs.is_empty() && td.runs.len() < 2048, "{} runs", td.runs.len());
 }
+
+#[test]
+fn repeated_variation_maps_count_toward_the_run_limit() {
+    let axes: serde_json::Map<String, Value> = (0..64).map(|i| (format!("a{i:03}"), json!(0.0))).collect();
+    let overrides: Vec<u8> = (0..65536).map(|i| if i % 2 == 0 { 1 } else { 0 }).collect();
+    let file = json!({"name": "Fixture", "schemaVersion": 0, "document": {"id": "0:0", "name": "Document", "type": "DOCUMENT", "children": [
+        {"id": "0:1", "name": "Page", "type": "CANVAS", "children": [
+            {"id": "1", "name": "T", "type": "TEXT", "relativeTransform": [[1, 0, 0], [0, 1, 0]], "size": {"x": 200, "y": 20},
+             "characters": "x".repeat(65536), "style": {}, "characterStyleOverrides": overrides,
+             "styleOverrideTable": {"1": {"fontVariations": axes}}}
+        ]}
+    ]}});
+    let (doc, warnings) = import(&file, &no_images).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("left out")), "{warnings:?}");
+    let Some(NodeKind::Text(td)) = doc.nodes().find(|n| n.name == "T").map(|n| &n.kind) else { panic!() };
+    assert!(!td.runs.is_empty() && td.runs.len() * 64 * std::mem::size_of::<(String, f64)>() <= 64 << 20, "{} runs", td.runs.len());
+}
