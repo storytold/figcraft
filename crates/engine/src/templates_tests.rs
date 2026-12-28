@@ -237,8 +237,9 @@ fn junk_never_panics_or_opens_anything() {
     }
 }
 
-/// Building is fast enough to do on a click: each template well under a second even in an
-/// unoptimised build on a busy machine (a release build takes a few milliseconds).
+/// Building is fast enough to do on a click: a release build takes a few milliseconds per
+/// template. The budget (10 s, or 30 s under coverage) is loose on purpose, since an unoptimised
+/// build on a busy shared machine can take several seconds; it only guards against a runaway build.
 #[test]
 fn building_stays_within_its_time_budget() {
     // Coverage instrumentation (cargo llvm-cov sets this) on shared runners slows the build
