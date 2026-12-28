@@ -105,6 +105,7 @@ pub struct LiveUi {
     /// (cursors, chats, the pointer handed over, your chat box, a report) goes when another shows.
     session: SessionId,
     canvas_tab: Option<u64>,
+    pointer_pending: bool,
     /// Where each remote cursor is drawn (page coordinates), gliding to where it was reported.
     shown: BTreeMap<u32, (f64, f64)>,
     /// The UI clock at the last cursor frame.
@@ -286,11 +287,17 @@ pub fn track_pointer(app: &mut FigApp, ctx: &egui::Context) {
         ui.chat = None;
         ui.report = None;
     }
-    // A background window leaving its canvas must not clear the focused branch's point.
-    if !live || (app.windows.current != app.windows.focused && app.session.presence_branch().is_some()) {
+    if !live {
         ui.seen = None;
         return;
     }
+    // A background window leaving its canvas must not clear the focused branch's point.
+    if app.windows.current != app.windows.focused && app.session.presence_branch().is_some() {
+        ui.pointer_pending = true;
+        return;
+    }
+    // Refocusing by keyboard may leave the pointer outside the canvas. Forward that None too.
+    let pending = std::mem::take(&mut ui.pointer_pending);
     // A button pressed and let go within one frame (a quick click) counts as well as one held.
     let (hover, pressed) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()));
     let hover = hover.filter(|p| app.canvas.rect.contains(*p));
@@ -300,7 +307,7 @@ pub fn track_pointer(app: &mut FigApp, ctx: &egui::Context) {
     let busy = pressed || app.session.tool.busy();
     // Handed over when the pointer moved, and also when it became busy or idle without moving: a
     // click between two halves of a wave starts the wave over.
-    if changed || at != app.ui.live.seen || busy != app.ui.live.busy {
+    if changed || pending || at != app.ui.live.seen || busy != app.ui.live.busy {
         app.ui.live.seen = at;
         app.ui.live.busy = busy;
         let screen = hover.filter(|_| !busy).map(|p| (f64::from(p.x), f64::from(p.y)));
