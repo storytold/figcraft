@@ -281,25 +281,26 @@ fn a_prototypes_timers_end_with_the_plugin_install_that_asked_for_them() {
     let wait = || std::thread::sleep(std::time::Duration::from_secs_f64(MIN_TIMER_MS / 1000.0 * 1.5));
     let mut t = CopyTimers::default();
     // Removed and installed again under the same id before it is due: it never calls back.
-    let (copy, _) = click_on(&s, s.doc().unwrap().clone(), w, "soon", &mut t).unwrap();
+    let shown = s.doc().unwrap().clone();
+    let (copy, _) = click_on(&mut s, shown, w, "soon", &mut t).unwrap();
     assert_eq!(t.len(), 1);
     ex(&mut s, "plugin.remove", json!({"id": ID}));
     install(&mut s, manifest(13), &ticker());
     wait();
-    let (copy, fired) = fire_on(&s, copy, &mut t).unwrap();
+    let (copy, fired) = fire_on(&mut s, copy, &mut t).unwrap();
     assert!(fired.is_empty() && t.is_empty(), "{fired:?}");
     assert_eq!(ticks(&copy).as_deref(), Some(r#"{"ticks":0}"#));
     // Replaced in place: the same.
-    let (copy, _) = click_on(&s, copy, w, "soon", &mut t).unwrap();
+    let (copy, _) = click_on(&mut s, copy, w, "soon", &mut t).unwrap();
     assert_eq!(t.len(), 1);
     install(&mut s, manifest(13), &ticker());
     wait();
-    let (copy, fired) = fire_on(&s, copy, &mut t).unwrap();
+    let (copy, fired) = fire_on(&mut s, copy, &mut t).unwrap();
     assert!(fired.is_empty() && t.is_empty(), "{fired:?}");
     // One asked for by the install now in place fires.
-    let (copy, _) = click_on(&s, copy, w, "soon", &mut t).unwrap();
+    let (copy, _) = click_on(&mut s, copy, w, "soon", &mut t).unwrap();
     wait();
-    let (copy, fired) = fire_on(&s, copy, &mut t).unwrap();
+    let (copy, fired) = fire_on(&mut s, copy, &mut t).unwrap();
     assert_eq!(fired.len(), 1);
     assert_eq!(ticks(&copy).as_deref(), Some(r#"{"shown":true}"#));
 }
@@ -312,9 +313,10 @@ fn a_prototypes_copy_keeps_its_own_timers_that_fire_while_presenting() {
     let mut t = CopyTimers::default();
     // A click on the copy asking for a timer that doesn't fire while presenting keeps none; one
     // that does is kept for the copy, not the file.
-    let (copy, _) = click_on(&s, s.doc().unwrap().clone(), w, "slow", &mut t).unwrap();
+    let shown = s.doc().unwrap().clone();
+    let (copy, _) = click_on(&mut s, shown, w, "slow", &mut t).unwrap();
     assert!(t.is_empty());
-    let (copy, _) = click_on(&s, copy, w, "soon", &mut t).unwrap();
+    let (copy, _) = click_on(&mut s, copy, w, "soon", &mut t).unwrap();
     assert_eq!(t.len(), 1);
     assert!(t.next().is_some_and(|d| d.as_secs_f64() * 1000.0 <= MIN_TIMER_MS));
     assert_eq!(timers(&mut s, w), ["tick"], "the file's timers are its own");
@@ -322,7 +324,7 @@ fn a_prototypes_copy_keeps_its_own_timers_that_fire_while_presenting() {
     std::thread::sleep(std::time::Duration::from_secs_f64(MIN_TIMER_MS / 1000.0 * 1.5));
     assert!(t.due());
     let steps = undo_len(&s);
-    let (copy, fired) = fire_on(&s, copy, &mut t).unwrap();
+    let (copy, fired) = fire_on(&mut s, copy, &mut t).unwrap();
     assert_eq!(fired.iter().map(|f| f["timer"].clone()).collect::<Vec<_>>(), [json!("show")]);
     let copy_state = copy.node(w).and_then(|n| n.plugin_data.get("figcraft.widget.state").cloned());
     assert_eq!(copy_state.as_deref(), Some(r#"{"shown":true}"#));

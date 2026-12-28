@@ -143,6 +143,9 @@ fn fields_and_menus_need_api_4_and_forged_menus_are_ignored() {
     install(&mut s, manifest("org.test.old", 3), &note(""));
     assert!(err(&mut s, "widget.insert", json!({"plugin": "org.test.old"})).contains("need plugin API 4"));
     assert!(ex(&mut s, "widget.list", json!({}))["widgets"].as_array().unwrap().is_empty(), "rolled back");
+    let console = ex(&mut s, "plugin.console", json!({}));
+    let last = console["lines"].as_array().unwrap().last().cloned().unwrap();
+    assert!(last["error"] == json!(true) && last["message"].as_str().unwrap().contains("need plugin API 4"), "{last}");
     // A file (or a peer) can carry anything in a widget's menu data: junk reads as no menu.
     let (mut s, w) = session();
     let deep = "[".repeat(100_000);

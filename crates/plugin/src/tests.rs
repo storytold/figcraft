@@ -9,6 +9,7 @@ use crate::{Access, Host, Limits, Manifest, PluginError, check_module, run};
 struct Mock {
     calls: Vec<(String, String)>,
     notes: Vec<String>,
+    errors: Vec<String>,
     logs: Vec<String>,
     refuse: bool,
 }
@@ -23,6 +24,9 @@ impl Host for Mock {
     }
     fn notify(&mut self, message: &str) {
         self.notes.push(message.into());
+    }
+    fn error(&mut self, message: &str) {
+        self.errors.push(message.into());
     }
     fn log(&mut self, line: &str) {
         self.logs.push(line.into());
@@ -57,6 +61,21 @@ fn go(bytes: &[u8], input: &str) -> (Result<crate::RunOutput, PluginError>, Mock
     let mut host = Mock::default();
     let r = run(bytes, input, &small(), &mut host);
     (r, host)
+}
+
+#[test]
+fn a_refused_root_tail_call_returns_the_guest_status() {
+    let wasm = wat::parse_str(
+        r#"(module
+        (import "figcraft" "ui_show" (func $show (param i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "figcraft_run") (param i32) (result i32)
+            (return_call $show (i32.const 0) (i32.const 0))))"#,
+    )
+    .unwrap();
+    let (result, host) = go(&wasm, "");
+    assert!(matches!(result, Err(PluginError::Failed(_))));
+    assert_eq!(host.errors.len(), 1);
 }
 
 #[test]
