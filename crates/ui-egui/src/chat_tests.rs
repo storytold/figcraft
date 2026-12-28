@@ -48,6 +48,7 @@ fn streamed_text_and_tool_cards_fold_into_the_conversation() {
         ok: true,
         title: "frame.create".into(),
         text: "created frame 12".into(),
+        summary: None,
     });
     assert_eq!(chat.entries.len(), 2, "one message, one card");
     match &chat.entries[0] {
@@ -69,7 +70,14 @@ fn a_failed_tool_turns_its_card_red_and_the_turn_ends_on_done() {
     let mut chat = Chat::default();
     chat.running = true;
     chat.apply(ChatEvent::ToolStart { id: "t1".into(), name: "save_file".into(), args: json!({}) });
-    chat.apply(ChatEvent::ToolEnd { id: "t1".into(), name: "save_file".into(), ok: false, title: "save_file".into(), text: "denied".into() });
+    chat.apply(ChatEvent::ToolEnd {
+        id: "t1".into(),
+        name: "save_file".into(),
+        ok: false,
+        title: "save_file".into(),
+        text: "denied".into(),
+        summary: None,
+    });
     chat.apply(ChatEvent::Done { stopped: true });
     assert!(!chat.running, "Done ends the turn");
     match &chat.entries[0] {
@@ -1409,8 +1417,16 @@ fn inspect_code_is_kept_whole_in_the_conversation() {
 fn tool_entries_store_human_label_and_raw_while_keeping_canonical_title_and_loading_older_chats() {
     let mut chat = Chat::default();
     chat.apply(ChatEvent::ToolStart { id: "t1".into(), name: "create_node".into(), args: json!({"type": "frame", "name": "Card"}) });
-    let payload = r#"{"id":12,"name":"Card","absoluteBounds":{"width":320,"height":180}}"#;
-    chat.apply(ChatEvent::ToolEnd { id: "t1".into(), name: "create_node".into(), ok: true, title: "create_node".into(), text: payload.into() });
+    // Real `create_node` response shape: `{"id": N, "node": {...}}`.
+    let payload = r#"{"id":12,"node":{"id":12,"name":"Card","absoluteBounds":{"width":320,"height":180}}}"#;
+    chat.apply(ChatEvent::ToolEnd {
+        id: "t1".into(),
+        name: "create_node".into(),
+        ok: true,
+        title: "create_node".into(),
+        text: payload.into(),
+        summary: None,
+    });
     match &chat.entries[0] {
         Entry::Tool { title, label, summary, raw, state, .. } => {
             assert_eq!(title, "create_node");
@@ -1430,11 +1446,51 @@ fn tool_entries_store_human_label_and_raw_while_keeping_canonical_title_and_load
         ok: true,
         title: "Skill: Design review".into(),
         text: "loaded".into(),
+        summary: None,
     });
     match &chat.entries[1] {
         Entry::Tool { title, label, .. } => {
             assert_eq!(title, "Skill: Design review");
             assert_eq!(label, "Skill: Design review");
+        }
+        _ => panic!("expected a tool entry"),
+    }
+
+    // Batch with `onError: "continue"` where both steps fail uses a neutral label and reports failed commands.
+    chat.apply(ChatEvent::ToolStart { id: "t3".into(), name: "batch".into(), args: json!({"onError": "continue", "commands": [{}, {}]}) });
+    let batch_payload =
+        r#"[{"step":0,"command":"node.set","ok":false,"error":"no such layer"},{"step":1,"command":"node.set","ok":false,"error":"no such layer"}]"#;
+    chat.apply(ChatEvent::ToolEnd {
+        id: "t3".into(),
+        name: "batch".into(),
+        ok: true,
+        title: "batch".into(),
+        text: batch_payload.into(),
+        summary: None,
+    });
+    match &chat.entries[2] {
+        Entry::Tool { title, label, summary, .. } => {
+            assert_eq!(title, "batch");
+            assert_eq!(label, "Batch (2 commands)");
+            assert_eq!(summary, "2 commands failed");
+        }
+        _ => panic!("expected a tool entry"),
+    }
+
+    // A precomputed structured summary survives clipping of the Details payload.
+    chat.apply(ChatEvent::ToolStart { id: "t4".into(), name: "get_node".into(), args: json!({"id": 7}) });
+    chat.apply(ChatEvent::ToolEnd {
+        id: "t4".into(),
+        name: "get_node".into(),
+        ok: true,
+        title: "get_node".into(),
+        text: "{\"id\":7\n…[9000 bytes left out]…\n}".into(),
+        summary: Some(figcraft_agent::StepSummary::Layer { name: "Hero".into(), dims: Some((1440, 810)), children: 12 }),
+    });
+    match &chat.entries[3] {
+        Entry::Tool { summary, raw, .. } => {
+            assert_eq!(summary, "\"Hero\" (1440×810, 12 children)");
+            assert!(raw.contains("bytes left out"), "Details keeps clipped raw payload");
         }
         _ => panic!("expected a tool entry"),
     }
@@ -1472,7 +1528,7 @@ fn tool_step_disclosure_shows_human_title_and_toggles_raw_details_via_click_and_
         update.nodes.iter().find_map(|(id, n)| {
             (n.role() == Role::Button && n.label() == Some(label)).then(|| {
                 let b = n.bounds().expect("button bounds");
-                (*id, Pos2::new(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32), n.is_expanded())
+                (*id, Pos2::new(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32), n.is_expanded(), n.description().map(str::to_string))
             })
         })
     };
@@ -1505,26 +1561,35 @@ fn tool_step_disclosure_shows_human_title_and_toggles_raw_details_via_click_and_
     let _ = run_panel(&mut app, vec![]);
     let payload = r#"{"comments":[{"id":1},{"id":2}]}"#;
     app.chat.apply(ChatEvent::ToolStart { id: "t1".into(), name: "run_command".into(), args: json!({"command": "comment.list"}) });
-    app.chat.apply(ChatEvent::ToolEnd { id: "t1".into(), name: "run_command".into(), ok: true, title: "comment.list".into(), text: payload.into() });
+    app.chat.apply(ChatEvent::ToolEnd {
+        id: "t1".into(),
+        name: "run_command".into(),
+        ok: true,
+        title: "comment.list".into(),
+        text: payload.into(),
+        summary: None,
+    });
 
     // Open the collapsed "1 step" group.
     let update = run_panel(&mut app, vec![]);
-    let (_, group_at, group_open) = find_button(&update, "1 step").unwrap_or_else(|| panic!("step group disclosure: {:?}", dump(&update)));
+    let (_, group_at, group_open, _) = find_button(&update, "1 step").unwrap_or_else(|| panic!("step group disclosure: {:?}", dump(&update)));
     assert_eq!(group_open, Some(false));
     let update = click(&mut app, group_at);
 
     assert!(update.nodes.iter().any(|(_, n)| node_text(n) == Some("Read comments")), "shows human step title: {:?}", dump(&update));
     assert!(update.nodes.iter().any(|(_, n)| node_text(n) == Some("2 comments")), "shows human step summary: {:?}", dump(&update));
-    let (_, details_at, details_open) =
-        find_button(&update, "Show raw tool details").unwrap_or_else(|| panic!("raw details disclosure: {:?}", dump(&update)));
+    let (_, details_at, details_open, details_desc) =
+        find_button(&update, "Details").unwrap_or_else(|| panic!("raw details disclosure: {:?}", dump(&update)));
     assert_eq!(details_open, Some(false));
+    assert_eq!(details_desc.as_deref(), Some("Show raw tool details"));
     assert!(!update.nodes.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains(payload))), "raw payload starts hidden");
 
     // Expand via click.
     let update = click(&mut app, details_at);
-    let (_, hide_at, hide_open) =
-        find_button(&update, "Hide raw tool details").unwrap_or_else(|| panic!("expanded raw details disclosure: {:?}", dump(&update)));
+    let (_, hide_at, hide_open, hide_desc) =
+        find_button(&update, "Details").unwrap_or_else(|| panic!("expanded raw details disclosure: {:?}", dump(&update)));
     assert_eq!(hide_open, Some(true));
+    assert_eq!(hide_desc.as_deref(), Some("Hide raw tool details"));
     assert!(
         update.nodes.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains(payload))),
         "raw payload is visible when expanded: {:?}",
@@ -1533,9 +1598,10 @@ fn tool_step_disclosure_shows_human_title_and_toggles_raw_details_via_click_and_
 
     // Collapse via click, then focus via Tab and expand via Enter.
     let mut update = click(&mut app, hide_at);
-    let (details_id, _, details_open) =
-        find_button(&update, "Show raw tool details").unwrap_or_else(|| panic!("collapsed raw details disclosure: {:?}", dump(&update)));
+    let (details_id, _, details_open, details_desc) =
+        find_button(&update, "Details").unwrap_or_else(|| panic!("collapsed raw details disclosure: {:?}", dump(&update)));
     assert_eq!(details_open, Some(false));
+    assert_eq!(details_desc.as_deref(), Some("Show raw tool details"));
     let mut focused = update.focus == details_id;
     for _ in 0..20 {
         if focused {
@@ -1547,11 +1613,38 @@ fn tool_step_disclosure_shows_human_title_and_toggles_raw_details_via_click_and_
     assert!(focused, "Tab reaches the raw details disclosure (focus={:?}, want={details_id:?}): {:?}", update.focus, dump(&update));
     let _ = press_key(&mut app, Key::Enter);
     let update = run_panel(&mut app, vec![]);
-    assert_eq!(find_button(&update, "Hide raw tool details").and_then(|(_, _, e)| e), Some(true));
+    let (_, _, expanded_open, expanded_desc) = find_button(&update, "Details").expect("expanded Details button");
+    assert_eq!(expanded_open, Some(true));
+    assert_eq!(expanded_desc.as_deref(), Some("Hide raw tool details"));
     assert!(
         update.nodes.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains(payload))),
         "Enter toggles raw payload open: {:?}",
         dump(&update)
+    );
+
+    // Switching conversations must not carry open disclosure state into another conversation's matching row.
+    app.chat.switch_conversation("other-conversation".into());
+    let other_payload = r#"{"comments":[{"id":99}]}"#;
+    app.chat.apply(ChatEvent::ToolStart { id: "t2".into(), name: "run_command".into(), args: json!({"command": "comment.list"}) });
+    app.chat.apply(ChatEvent::ToolEnd {
+        id: "t2".into(),
+        name: "run_command".into(),
+        ok: true,
+        title: "comment.list".into(),
+        text: other_payload.into(),
+        summary: None,
+    });
+    let update = run_panel(&mut app, vec![]);
+    let (_, other_group_at, other_group_open, _) =
+        find_button(&update, "1 step").unwrap_or_else(|| panic!("other conversation step group: {:?}", dump(&update)));
+    assert_eq!(other_group_open, Some(false), "tool group starts collapsed in the new conversation");
+    let update = click(&mut app, other_group_at);
+    let (_, _, other_details_open, _) =
+        find_button(&update, "Details").unwrap_or_else(|| panic!("other conversation details disclosure: {:?}", dump(&update)));
+    assert_eq!(other_details_open, Some(false), "raw Details starts collapsed in the new conversation");
+    assert!(
+        !update.nodes.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains(other_payload))),
+        "raw payload does not auto-open across conversations"
     );
 }
 

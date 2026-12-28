@@ -16,12 +16,12 @@ use craft_agent::Status as CliStatus;
 use egui::{Align, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_agent::bridge::{self, Bridge};
 use figcraft_agent::config::Reasoning;
-use figcraft_agent::{AGENT_NAME, AgentsFile, ApiKind, ChatEvent, PRESETS, Provider, SUBSCRIPTIONS, Usage, Worker};
+use figcraft_agent::{AGENT_NAME, AgentsFile, ApiKind, ChatEvent, PRESETS, Provider, SUBSCRIPTIONS, StepSummary, StepTitle, Usage, Worker};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::control::{ControlReply, ControlRequest, RequestGate, RequestState};
-use crate::i18n::{tr, trf};
+use crate::i18n::{tr, trf, trn};
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{self, PAD};
 use crate::{FigApp, a11y, icons};
@@ -447,6 +447,9 @@ pub struct Chat {
     mixed: bool,
     /// The conversation on screen, when it is not the document's first one (`<slug>-<time>`).
     conv_key: Option<String>,
+    /// Incremented whenever the active conversation is replaced or cleared, so per-row UI state
+    /// (collapsed tool groups and raw Details disclosures) cannot bleed across conversations.
+    conv_generation: u64,
     /// The document's conversations, listed when the history menu opens.
     pub(crate) past: Vec<PastChat>,
     /// The window drawing the panel is in Developer Mode: the agent reads the design and never
@@ -547,7 +550,7 @@ impl Chat {
                 } else {
                     name.clone()
                 };
-                let label = figcraft_agent::human_step_title(&name, Some(&args));
+                let label = format_step_title(&figcraft_agent::step_title(&name, Some(&args)));
                 // An empty answer placeholder before the first tool is not a message.
                 if matches!(self.entries.last(), Some(Entry::Assistant(t)) if t.trim().is_empty()) {
                     self.entries.pop();
@@ -561,10 +564,11 @@ impl Chat {
                     layers: Vec::new(),
                 });
             }
-            ChatEvent::ToolEnd { ok, name, title, text, .. } => {
+            ChatEvent::ToolEnd { ok, name, title, text, summary, .. } => {
                 let state = if ok { ToolState::Ok } else { ToolState::Failed };
                 let cmd = if title.is_empty() { name.as_str() } else { title.as_str() };
-                let summary_text = figcraft_agent::human_step_summary(cmd, &text, ok);
+                let parsed = summary.unwrap_or_else(|| figcraft_agent::step_summary(cmd, &text, ok));
+                let summary_text = format_step_summary(&parsed);
                 let raw_text = if text.trim().is_empty() { cmd.to_string() } else { format!("{cmd}\n{}", text.trim()) };
                 let running = self.entries.iter().rposition(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }));
                 if let Some(i) = running
@@ -576,12 +580,12 @@ impl Chat {
                     if !title.is_empty() {
                         *t = title.clone();
                         if label.is_empty() || title.starts_with("Skill:") || title.starts_with("Design system:") {
-                            *label = figcraft_agent::human_step_title(&title, None);
+                            *label = format_step_title(&figcraft_agent::step_title(&title, None));
                         }
                     }
                     self.last_ended = Some(i);
                 } else {
-                    let label = figcraft_agent::human_step_title(cmd, None);
+                    let label = format_step_title(&figcraft_agent::step_title(cmd, None));
                     self.entries.push(Entry::Tool { title, label, summary: summary_text, raw: raw_text, state, layers: Vec::new() });
                     self.last_ended = Some(self.entries.len() - 1);
                 }
@@ -669,6 +673,7 @@ impl Chat {
     }
 
     fn clear_conversation(&mut self) {
+        self.conv_generation = self.conv_generation.wrapping_add(1);
         self.entries.clear();
         self.approvals.clear();
         self.reset_turn();
@@ -833,6 +838,7 @@ impl Chat {
     pub(crate) fn switch_conversation(&mut self, key: String) {
         self.save_entries();
         self.park_queue();
+        self.conv_generation = self.conv_generation.wrapping_add(1);
         self.conv_key = (Some(&key) != self.doc_key.as_ref()).then_some(key.clone());
         if let Some(path) = self.current_path() {
             let _ = figcraft_agent::config::write_private(&path, key.as_bytes());
@@ -921,6 +927,7 @@ impl Chat {
         }
         self.save_entries();
         self.park_queue();
+        self.conv_generation = self.conv_generation.wrapping_add(1);
         self.doc_key = key;
         // The document may have moved on to a newer conversation.
         self.conv_key = self
@@ -1643,7 +1650,7 @@ impl Chat {
                 Entry::Tool { .. } => {
                     // Consecutive tool calls read as one line of work, opened on demand.
                     let end = self.entries[i..].iter().position(|e| !matches!(e, Entry::Tool { .. })).map_or(self.entries.len(), |n| i + n);
-                    if let Some(layers) = tool_group(ui, t, i, &self.entries[i..end]) {
+                    if let Some(layers) = tool_group(ui, t, self.conv_generation, i, &self.entries[i..end]) {
                         *action = Some(Action::ShowLayers(layers));
                     }
                     i = end;
@@ -2575,18 +2582,100 @@ fn code_block(ui: &mut Ui, t: &Tokens, lang: &str, code: &str, n: usize) -> Opti
     copy
 }
 
+/// Translate a structured tool-step title through the UI string catalog.
+fn format_step_title(title: &StepTitle) -> String {
+    match title {
+        StepTitle::ReadComments => tr("Read comments").to_string(),
+        StepTitle::AddedComment => tr("Added comment").to_string(),
+        StepTitle::RepliedToComment => tr("Replied to comment").to_string(),
+        StepTitle::ResolvedComment => tr("Resolved comment").to_string(),
+        StepTitle::DeletedComment => tr("Deleted comment").to_string(),
+        StepTitle::CheckedFilteredCommands(query) => trf("Checked {query} commands", &[("query", query)]),
+        StepTitle::CheckedAvailableCommands => tr("Checked available commands").to_string(),
+        StepTitle::InspectedLayerById(id) => trf("Inspected layer #{id}", &[("id", id)]),
+        StepTitle::InspectedLayer => tr("Inspected layer").to_string(),
+        StepTitle::InspectedDocument => tr("Inspected document").to_string(),
+        StepTitle::ReadDesignContext => tr("Read design context").to_string(),
+        StepTitle::ReadDesignDocuments => tr("Read design documents").to_string(),
+        StepTitle::TookScreenshot => tr("Took screenshot").to_string(),
+        StepTitle::CreatedLayerNamed { kind, name } => trf("Created {kind} \"{name}\"", &[("kind", kind), ("name", name)]),
+        StepTitle::CreatedLayer { kind } => trf("Created {kind}", &[("kind", kind)]),
+        StepTitle::UpdatedLayerProperties => tr("Updated layer properties").to_string(),
+        StepTitle::DeletedLayer => tr("Deleted layer").to_string(),
+        StepTitle::MovedLayer => tr("Moved layer").to_string(),
+        StepTitle::BatchCommands(n) => trn("Batch ({n} commands)", *n, &[]),
+        StepTitle::Batch => tr("Batch commands").to_string(),
+        StepTitle::ListedAvailableFonts => tr("Listed available fonts").to_string(),
+        StepTitle::ReadStyles => tr("Read styles").to_string(),
+        StepTitle::ReadVariables => tr("Read variables").to_string(),
+        StepTitle::SwitchedPage => tr("Switched page").to_string(),
+        StepTitle::AddedPage => tr("Added page").to_string(),
+        StepTitle::RanDesignAudit => tr("Ran design audit").to_string(),
+        StepTitle::AppliedDesignFixes => tr("Applied design fixes").to_string(),
+        StepTitle::UpdatedDesignReviewSettings => tr("Updated design review settings").to_string(),
+        StepTitle::UndidChange => tr("Undid change").to_string(),
+        StepTitle::RedidChange => tr("Redid change").to_string(),
+        StepTitle::ExportedSelection => tr("Exported selection").to_string(),
+        StepTitle::ExportedAssets => tr("Exported assets").to_string(),
+        StepTitle::LoadedSkillNamed(name) => trf("Loaded skill \"{name}\"", &[("name", name)]),
+        StepTitle::LoadedSkill => tr("Loaded skill").to_string(),
+        StepTitle::Raw(s) => s.clone(),
+    }
+}
+
+/// Translate a structured tool-result summary through the UI string catalog.
+fn format_step_summary(summary: &StepSummary) -> String {
+    match summary {
+        StepSummary::Empty => String::new(),
+        StepSummary::BatchOutcomes { succeeded: 0, failed: 0 } => tr("No commands").to_string(),
+        StepSummary::BatchOutcomes { succeeded, failed: 0 } => trn("{n} commands succeeded", *succeeded, &[]),
+        StepSummary::BatchOutcomes { succeeded: 0, failed } => trn("{n} commands failed", *failed, &[]),
+        StepSummary::BatchOutcomes { succeeded, failed } => {
+            trf("{succeeded} succeeded, {failed} failed", &[("succeeded", succeeded), ("failed", failed)])
+        }
+        StepSummary::Fonts(0) => tr("No fonts").to_string(),
+        StepSummary::Fonts(n) => trn("{n} fonts", *n, &[]),
+        StepSummary::Items(0) => tr("No items").to_string(),
+        StepSummary::Items(n) => trn("{n} items", *n, &[]),
+        StepSummary::Comments(0) => tr("No comments").to_string(),
+        StepSummary::Comments(n) => trn("{n} comments", *n, &[]),
+        StepSummary::Screenshot { width, height } => trf("{width}×{height} screenshot", &[("width", width), ("height", height)]),
+        StepSummary::Layer { name, dims, children } => match (dims, *children) {
+            (Some((width, height)), c) if c > 0 => {
+                trn("\"{name}\" ({width}×{height}, {n} children)", c, &[("name", name), ("width", width), ("height", height)])
+            }
+            (Some((width, height)), _) => trf("\"{name}\" ({width}×{height})", &[("name", name), ("width", width), ("height", height)]),
+            (None, c) if c > 0 => trn("\"{name}\" ({n} children)", c, &[("name", name)]),
+            _ => format!("\"{name}\""),
+        },
+        StepSummary::StepsCompleted(0) => tr("No steps completed").to_string(),
+        StepSummary::StepsCompleted(n) => trn("{n} steps completed", *n, &[]),
+        StepSummary::Styles(0) => tr("No styles").to_string(),
+        StepSummary::Styles(n) => trn("{n} styles", *n, &[]),
+        StepSummary::Variables(0) => tr("No variables").to_string(),
+        StepSummary::Variables(n) => trn("{n} variables", *n, &[]),
+        StepSummary::Score(score) => trf("Score {score}", &[("score", score)]),
+        StepSummary::LayerId(id) => trf("Layer #{id}", &[("id", id)]),
+        StepSummary::LoadedComments => tr("Loaded comments").to_string(),
+        StepSummary::LoadedLayerDetails => tr("Loaded layer details").to_string(),
+        StepSummary::LoadedFontList => tr("Loaded font list").to_string(),
+        StepSummary::Completed => tr("Completed").to_string(),
+        StepSummary::Text(t) => t.clone(),
+    }
+}
+
 /// A run of tool calls as one line ("5 steps"), opened to show each.
-fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) -> Option<Vec<u64>> {
+fn tool_group(ui: &mut Ui, t: &Tokens, conv_gen: u64, start: usize, tools: &[Entry]) -> Option<Vec<u64>> {
     let mut show = None;
     let running = tools.iter().any(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }));
     let failed = tools.iter().filter(|e| matches!(e, Entry::Tool { state: ToolState::Failed, .. })).count();
-    let id = ui.scope_id().with(("agent-tools", start));
+    let id = ui.scope_id().with(("agent-tools", conv_gen, start));
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     inset(ui, |ui| {
         let summary = if running {
             match tools.iter().rev().find_map(|e| match e {
                 Entry::Tool { title, label, state: ToolState::Running, .. } => {
-                    Some(if label.is_empty() { figcraft_agent::human_step_title(title, None) } else { label.clone() })
+                    Some(if label.is_empty() { format_step_title(&figcraft_agent::step_title(title, None)) } else { label.clone() })
                 }
                 _ => None,
             }) {
@@ -2632,9 +2721,9 @@ fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) -> Option<
         if open {
             for (idx, e) in tools.iter().enumerate() {
                 let Entry::Tool { title, label, summary, raw, state, layers } = e else { continue };
-                let shown_title = if label.is_empty() { figcraft_agent::human_step_title(title, None) } else { label.clone() };
+                let shown_title = if label.is_empty() { format_step_title(&figcraft_agent::step_title(title, None)) } else { label.clone() };
                 let shown_summary = if raw.is_empty() && (summary.trim_start().starts_with('{') || summary.trim_start().starts_with('[')) {
-                    figcraft_agent::human_step_summary(title, summary, *state != ToolState::Failed)
+                    format_step_summary(&figcraft_agent::step_summary(title, summary, *state != ToolState::Failed))
                 } else {
                     summary.clone()
                 };
@@ -2655,12 +2744,14 @@ fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) -> Option<
                             ui.add(egui::Label::new(RichText::new(shown).font(regular(10.0)).color(sum_color)).wrap());
                         }
                         if !shown_raw.is_empty() && shown_raw != shown_summary {
-                            let raw_id = ui.scope_id().with(("agent-tool-raw", start, idx));
+                            let raw_id = ui.scope_id().with(("agent-tool-raw", conv_gen, start, idx));
                             let mut show_raw = ui.data(|d| d.get_temp::<bool>(raw_id)).unwrap_or(false);
-                            let toggle_label = format!("{} {}", if show_raw { "▾" } else { "▸" }, tr("Details"));
+                            let details = tr("Details");
+                            let toggle_label = format!("{} {details}", if show_raw { "▾" } else { "▸" });
                             let hint = if show_raw { tr("Hide raw tool details") } else { tr("Show raw tool details") };
                             let btn = ui.add(egui::Button::new(RichText::new(toggle_label).font(regular(9.5)).color(t.text_secondary)).frame(false));
-                            a11y::disclosure(&btn, hint, show_raw);
+                            a11y::disclosure(&btn, details, show_raw);
+                            a11y::describe(&btn, hint);
                             if btn.on_hover_text(hint).clicked() {
                                 show_raw = !show_raw;
                                 ui.data_mut(|d| d.insert_temp(raw_id, show_raw));
@@ -2673,7 +2764,7 @@ fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) -> Option<
                                     .inner_margin(Margin::same(6))
                                     .show(ui, |ui| {
                                         egui::ScrollArea::both()
-                                            .id_salt(("agent-tool-raw-scroll", start, idx))
+                                            .id_salt(("agent-tool-raw-scroll", conv_gen, start, idx))
                                             .max_height(160.0)
                                             .auto_shrink([false, true])
                                             .show(ui, |ui| {

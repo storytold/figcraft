@@ -51,8 +51,9 @@ pub enum ChatEvent {
     Text(String),
     /// A tool call started.
     ToolStart { id: String, name: String, args: Value },
-    /// A tool call finished (`text` is a short summary for the card).
-    ToolEnd { id: String, name: String, ok: bool, title: String, text: String },
+    /// A tool call finished (`text` is the clipped output for Details; `summary` is the structured
+    /// summary computed from the full output before clipping, when available).
+    ToolEnd { id: String, name: String, ok: bool, title: String, text: String, summary: Option<StepSummary> },
     /// The agent wants to do something outside the canvas; `reply` takes the person's answer.
     Permission { id: String, name: String, args: Value, reason: String, reply: Sender<bool> },
     /// The call `id` stopped waiting for its Allow (its run ended, or no answer in time): its card goes.
@@ -471,47 +472,37 @@ impl Agent {
                 ok: false,
                 title: tool_title(&call.name, &call.args),
                 text: summarize(&reason),
+                summary: None,
             });
             return denied(reason);
         }
         if call.name == crate::readonly::OFFER_TOOL {
             let (result, offer) = crate::readonly::offer(&mut self.backend, &call.args);
             let text = crate::neutral::tool_output(&result).0;
-            out(ChatEvent::ToolEnd {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                ok: !result.is_error,
-                title: tool_title(&call.name, &call.args),
-                text: crate::neutral::clip(&text, 8_192),
-            });
+            let title = tool_title(&call.name, &call.args);
+            let ok = !result.is_error;
+            let summary = Some(step_summary(&title, &text, ok));
+            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: crate::neutral::clip(&text, 8_192), summary });
             if !offer.assets.is_empty() {
                 out(ChatEvent::ExportOffer(offer));
             }
-            return Block::ToolResult { id: call.id, name: call.name, ok: !result.is_error, text, images: vec![] };
+            return Block::ToolResult { id: call.id, name: call.name, ok, text, images: vec![] };
         }
         if call.name == crate::brief::TOOL_NAME {
             let (text, ok) = crate::brief::call(&mut self.backend, &call.args);
             if ok && (call.args.get("spec").is_some() || call.args.get("brief").is_some()) {
                 self.did_edit = true;
             }
-            out(ChatEvent::ToolEnd {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                ok,
-                title: tool_title(&call.name, &call.args),
-                text: crate::neutral::clip(&text, 8_192),
-            });
+            let title = tool_title(&call.name, &call.args);
+            let summary = Some(step_summary(&title, &text, ok));
+            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: crate::neutral::clip(&text, 8_192), summary });
             return Block::ToolResult { id: call.id, name: call.name, ok, text, images: vec![] };
         }
         if call.name == crate::skills::TOOL_NAME {
             let (text, ok) = crate::skills::call(&self.skills, &call.args);
-            out(ChatEvent::ToolEnd {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                ok,
-                title: tool_title(&call.name, &call.args),
-                text: crate::neutral::clip(&text, 8_192),
-            });
+            let title = tool_title(&call.name, &call.args);
+            let summary = Some(step_summary(&title, &text, ok));
+            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: crate::neutral::clip(&text, 8_192), summary });
             return Block::ToolResult { id: call.id, name: call.name, ok, text, images: vec![] };
         }
         if let Some(reason) = approval(&call.name, &call.args)
@@ -531,6 +522,7 @@ impl Agent {
                     ok: false,
                     title: call.name.clone(),
                     text: "Denied by the user".into(),
+                    summary: None,
                 });
                 return result;
             }
@@ -552,14 +544,12 @@ impl Agent {
         if !self.provider.vision {
             images.clear();
         }
+        let title = tool_title(&call.name, &call.args);
+        let ok = !result.is_error;
+        // Compute the structured summary from the full result before clipping for the model or Details.
+        let summary = Some(step_summary(&title, &text, ok));
         let text = crate::neutral::clip(&text, TOOL_TEXT_MAX);
-        out(ChatEvent::ToolEnd {
-            id: call.id.clone(),
-            name: call.name.clone(),
-            ok: !result.is_error,
-            title: tool_title(&call.name, &call.args),
-            text: crate::neutral::clip(&text, 8_192),
-        });
+        out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: crate::neutral::clip(&text, 8_192), summary });
         // The person gets the code whole; the model only what fits.
         if let Some((language, code)) = crate::readonly::shown_code(&call.name, &call.args, &result) {
             out(ChatEvent::Code { language, code });
@@ -595,6 +585,7 @@ impl Agent {
             ok: image.is_some(),
             title: "Checking the result".into(),
             text: if image.is_some() { "Looking at the canvas".into() } else { crate::neutral::clip(&text, 200) },
+            summary: None,
         });
         image
     }
@@ -927,7 +918,7 @@ pub(crate) fn from_cli(event: craft_agent::ChatEvent) -> Option<ChatEvent> {
     Some(match event {
         Cli::Text(t) => ChatEvent::Text(t),
         Cli::ToolStart { id, name, args } => ChatEvent::ToolStart { id, name, args },
-        Cli::ToolEnd { id, name, ok, title, text } => ChatEvent::ToolEnd { id, name, ok, title, text },
+        Cli::ToolEnd { id, name, ok, title, text } => ChatEvent::ToolEnd { id, name, ok, title, text, summary: None },
         Cli::Permission { id, name, args, reason, reply } => ChatEvent::Permission { id, name, args, reason, reply },
         Cli::PermissionExpired { id } => ChatEvent::PermissionExpired { id },
         Cli::Shown(craft_agent::Shown::Code { language, code }) => ChatEvent::Code { language, code },
@@ -1025,167 +1016,361 @@ pub(crate) fn tool_title(name: &str, args: &Value) -> String {
     name.to_string()
 }
 
-/// Human-readable label for a tool step in the Agent tab, while keeping the canonical command id
-/// for expandable details.
-pub fn human_step_title(tool_or_cmd: &str, args: Option<&Value>) -> String {
+/// Structured human-readable title for a tool step, keeping template arguments separate so the UI
+/// can translate every variant through its string catalog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepTitle {
+    ReadComments,
+    AddedComment,
+    RepliedToComment,
+    ResolvedComment,
+    DeletedComment,
+    CheckedFilteredCommands(String),
+    CheckedAvailableCommands,
+    InspectedLayerById(u64),
+    InspectedLayer,
+    InspectedDocument,
+    ReadDesignContext,
+    ReadDesignDocuments,
+    TookScreenshot,
+    CreatedLayerNamed { kind: String, name: String },
+    CreatedLayer { kind: String },
+    UpdatedLayerProperties,
+    DeletedLayer,
+    MovedLayer,
+    BatchCommands(usize),
+    Batch,
+    ListedAvailableFonts,
+    ReadStyles,
+    ReadVariables,
+    SwitchedPage,
+    AddedPage,
+    RanDesignAudit,
+    AppliedDesignFixes,
+    UpdatedDesignReviewSettings,
+    UndidChange,
+    RedidChange,
+    ExportedSelection,
+    ExportedAssets,
+    LoadedSkillNamed(String),
+    LoadedSkill,
+    Raw(String),
+}
+
+impl StepTitle {
+    /// English rendering of the step title (used by headless callers and unit tests).
+    pub fn to_english(&self) -> String {
+        match self {
+            Self::ReadComments => "Read comments".into(),
+            Self::AddedComment => "Added comment".into(),
+            Self::RepliedToComment => "Replied to comment".into(),
+            Self::ResolvedComment => "Resolved comment".into(),
+            Self::DeletedComment => "Deleted comment".into(),
+            Self::CheckedFilteredCommands(q) => format!("Checked {q} commands"),
+            Self::CheckedAvailableCommands => "Checked available commands".into(),
+            Self::InspectedLayerById(id) => format!("Inspected layer #{id}"),
+            Self::InspectedLayer => "Inspected layer".into(),
+            Self::InspectedDocument => "Inspected document".into(),
+            Self::ReadDesignContext => "Read design context".into(),
+            Self::ReadDesignDocuments => "Read design documents".into(),
+            Self::TookScreenshot => "Took screenshot".into(),
+            Self::CreatedLayerNamed { kind, name } => format!("Created {kind} \"{name}\""),
+            Self::CreatedLayer { kind } => format!("Created {kind}"),
+            Self::UpdatedLayerProperties => "Updated layer properties".into(),
+            Self::DeletedLayer => "Deleted layer".into(),
+            Self::MovedLayer => "Moved layer".into(),
+            Self::BatchCommands(1) => "Batch (1 command)".into(),
+            Self::BatchCommands(n) => format!("Batch ({n} commands)"),
+            Self::Batch => "Batch commands".into(),
+            Self::ListedAvailableFonts => "Listed available fonts".into(),
+            Self::ReadStyles => "Read styles".into(),
+            Self::ReadVariables => "Read variables".into(),
+            Self::SwitchedPage => "Switched page".into(),
+            Self::AddedPage => "Added page".into(),
+            Self::RanDesignAudit => "Ran design audit".into(),
+            Self::AppliedDesignFixes => "Applied design fixes".into(),
+            Self::UpdatedDesignReviewSettings => "Updated design review settings".into(),
+            Self::UndidChange => "Undid change".into(),
+            Self::RedidChange => "Redid change".into(),
+            Self::ExportedSelection => "Exported selection".into(),
+            Self::ExportedAssets => "Exported assets".into(),
+            Self::LoadedSkillNamed(n) => format!("Loaded skill \"{n}\""),
+            Self::LoadedSkill => "Loaded skill".into(),
+            Self::Raw(s) => s.clone(),
+        }
+    }
+}
+
+/// Structured summary of a tool result, keeping counts and names separate from templates so the UI
+/// can translate every variant and compute summaries before clipping oversized raw payloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepSummary {
+    Empty,
+    BatchOutcomes { succeeded: usize, failed: usize },
+    Fonts(usize),
+    Items(usize),
+    Comments(usize),
+    Screenshot { width: u64, height: u64 },
+    Layer { name: String, dims: Option<(i64, i64)>, children: usize },
+    StepsCompleted(usize),
+    Styles(usize),
+    Variables(usize),
+    Score(i64),
+    LayerId(u64),
+    LoadedComments,
+    LoadedLayerDetails,
+    LoadedFontList,
+    Completed,
+    Text(String),
+}
+
+impl StepSummary {
+    /// English rendering of the step summary (used by headless callers and unit tests).
+    pub fn to_english(&self) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::BatchOutcomes { succeeded: 0, failed: 0 } => "No commands".into(),
+            Self::BatchOutcomes { succeeded, failed: 0 } => plural_nonzero(*succeeded, "command succeeded", "commands succeeded"),
+            Self::BatchOutcomes { succeeded: 0, failed } => plural_nonzero(*failed, "command failed", "commands failed"),
+            Self::BatchOutcomes { succeeded, failed } => format!("{succeeded} succeeded, {failed} failed"),
+            Self::Fonts(n) => plural(*n, "font", "fonts"),
+            Self::Items(n) => plural(*n, "item", "items"),
+            Self::Comments(n) => plural(*n, "comment", "comments"),
+            Self::Screenshot { width, height } => format!("{width}×{height} screenshot"),
+            Self::Layer { name, dims, children } => match (dims, *children) {
+                (Some((w, h)), c) if c > 0 => format!("\"{name}\" ({w}×{h}, {})", plural(c, "child", "children")),
+                (Some((w, h)), _) => format!("\"{name}\" ({w}×{h})"),
+                (None, c) if c > 0 => format!("\"{name}\" ({})", plural(c, "child", "children")),
+                _ => format!("\"{name}\""),
+            },
+            Self::StepsCompleted(0) => "No steps completed".into(),
+            Self::StepsCompleted(n) => plural_nonzero(*n, "step completed", "steps completed"),
+            Self::Styles(n) => plural(*n, "style", "styles"),
+            Self::Variables(n) => plural(*n, "variable", "variables"),
+            Self::Score(s) => format!("Score {s}"),
+            Self::LayerId(id) => format!("Layer #{id}"),
+            Self::LoadedComments => "Loaded comments".into(),
+            Self::LoadedLayerDetails => "Loaded layer details".into(),
+            Self::LoadedFontList => "Loaded font list".into(),
+            Self::Completed => "Completed".into(),
+            Self::Text(t) => t.clone(),
+        }
+    }
+}
+
+/// Structured label for a tool step in the Agent tab, while keeping the canonical command id for
+/// expandable details.
+pub fn step_title(tool_or_cmd: &str, args: Option<&Value>) -> StepTitle {
     let cmd = match tool_or_cmd {
         "run_command" | "read_command" => args.and_then(|a| a.get("command").and_then(Value::as_str)).unwrap_or(tool_or_cmd),
         other => other,
     };
     if cmd.starts_with("Skill:") || cmd.starts_with("Design system:") {
-        return cmd.to_string();
+        return StepTitle::Raw(cmd.to_string());
     }
     let str_arg = |k: &str| args.and_then(|a| a.get(k).and_then(Value::as_str)).filter(|s| !s.trim().is_empty());
     let param_str = |k: &str| {
         str_arg(k).or_else(|| args.and_then(|a| a.get("params").and_then(|p| p.get(k)).and_then(Value::as_str)).filter(|s| !s.trim().is_empty()))
     };
     match cmd {
-        "comment.list" => "Read comments".into(),
-        "comment.add" => "Added comment".into(),
-        "comment.reply" => "Replied to comment".into(),
-        "comment.resolve" => "Resolved comment".into(),
-        "comment.delete" => "Deleted comment".into(),
+        "comment.list" => StepTitle::ReadComments,
+        "comment.add" => StepTitle::AddedComment,
+        "comment.reply" => StepTitle::RepliedToComment,
+        "comment.resolve" => StepTitle::ResolvedComment,
+        "comment.delete" => StepTitle::DeletedComment,
         "list_commands" => match str_arg("filter").or_else(|| str_arg("prefix")).or_else(|| str_arg("query")) {
-            Some(q) => format!("Checked {q} commands"),
-            None => "Checked available commands".into(),
+            Some(q) => StepTitle::CheckedFilteredCommands(q.to_string()),
+            None => StepTitle::CheckedAvailableCommands,
         },
         "get_node" => match args.and_then(|a| a.get("id").and_then(Value::as_u64)) {
-            Some(id) => format!("Inspected layer #{id}"),
-            None => "Inspected layer".into(),
+            Some(id) => StepTitle::InspectedLayerById(id),
+            None => StepTitle::InspectedLayer,
         },
-        "inspect_document" => "Inspected document".into(),
-        "design_context" => "Read design context".into(),
-        "design_documents" => "Read design documents".into(),
-        "screenshot" => "Took screenshot".into(),
+        "inspect_document" => StepTitle::InspectedDocument,
+        "design_context" => StepTitle::ReadDesignContext,
+        "design_documents" => StepTitle::ReadDesignDocuments,
+        "screenshot" => StepTitle::TookScreenshot,
         "create_node" | "node.create" => {
-            let kind = param_str("type").unwrap_or("layer");
+            let kind = param_str("type").unwrap_or("layer").to_string();
             match param_str("name") {
-                Some(n) => format!("Created {kind} \"{n}\""),
-                None => format!("Created {kind}"),
+                Some(n) => StepTitle::CreatedLayerNamed { kind, name: n.to_string() },
+                None => StepTitle::CreatedLayer { kind },
             }
         }
-        "set_properties" | "node.set" => "Updated layer properties".into(),
-        "node.delete" => "Deleted layer".into(),
-        "node.move" | "object.moveToPage" => "Moved layer".into(),
+        "set_properties" | "node.set" => StepTitle::UpdatedLayerProperties,
+        "node.delete" => StepTitle::DeletedLayer,
+        "node.move" | "object.moveToPage" => StepTitle::MovedLayer,
         "batch" | "command.batch" => {
             let count = args.and_then(|a| a.get("commands").or_else(|| a.pointer("/params/commands")).and_then(Value::as_array)).map(Vec::len);
             match count {
-                Some(1) => "Applied 1 canvas edit".into(),
-                Some(n) if n > 1 => format!("Applied {n} canvas edits"),
-                _ => "Applied canvas edits".into(),
+                Some(n) if n > 0 => StepTitle::BatchCommands(n),
+                _ => StepTitle::Batch,
             }
         }
-        "text.fonts" => "Listed available fonts".into(),
-        "style.list" => "Read styles".into(),
-        "variable.list" => "Read variables".into(),
-        "page.select" => "Switched page".into(),
-        "page.add" => "Added page".into(),
-        "design.audit" => "Ran design audit".into(),
-        "design.fix" => "Applied design fixes".into(),
-        "design.configure" => "Updated design review settings".into(),
-        "undo" => "Undid change".into(),
-        "redo" => "Redid change".into(),
-        "export" => "Exported selection".into(),
-        "export_assets" => "Exported assets".into(),
+        "text.fonts" => StepTitle::ListedAvailableFonts,
+        "style.list" => StepTitle::ReadStyles,
+        "variable.list" => StepTitle::ReadVariables,
+        "page.select" => StepTitle::SwitchedPage,
+        "page.add" => StepTitle::AddedPage,
+        "design.audit" => StepTitle::RanDesignAudit,
+        "design.fix" => StepTitle::AppliedDesignFixes,
+        "design.configure" => StepTitle::UpdatedDesignReviewSettings,
+        "undo" => StepTitle::UndidChange,
+        "redo" => StepTitle::RedidChange,
+        "export" => StepTitle::ExportedSelection,
+        "export_assets" => StepTitle::ExportedAssets,
         "load_skill" => match str_arg("name") {
-            Some(n) => format!("Loaded skill \"{n}\""),
-            None => "Loaded skill".into(),
+            Some(n) => StepTitle::LoadedSkillNamed(n.to_string()),
+            None => StepTitle::LoadedSkill,
         },
         other => {
             let words: Vec<String> = other.split(['.', '_', '-']).filter(|w| !w.is_empty()).map(|w| w.to_ascii_lowercase()).collect();
             if words.is_empty() {
-                other.to_string()
+                StepTitle::Raw(other.to_string())
             } else {
                 let mut joined = words.join(" ");
                 if let Some(first) = joined.get_mut(..1) {
                     first.make_ascii_uppercase();
                 }
-                joined
+                StepTitle::Raw(joined)
             }
         }
     }
 }
 
-/// Short human-readable summary of a tool result (parsing structured JSON instead of dumping raw
-/// braces/keys). The caller keeps `raw` separately for the expandable Details view.
-pub fn human_step_summary(tool_or_cmd: &str, raw: &str, ok: bool) -> String {
+/// Human-readable English label for a tool step in the Agent tab.
+pub fn human_step_title(tool_or_cmd: &str, args: Option<&Value>) -> String {
+    step_title(tool_or_cmd, args).to_english()
+}
+
+/// Count `(succeeded, failed)` when every element of `items` is a batch outcome object carrying a
+/// boolean `"ok"` field (as `command.batch` with `onError: "continue"` returns).
+fn batch_outcomes(items: &[Value]) -> Option<(usize, usize)> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    for item in items {
+        match item.as_object().and_then(|o| o.get("ok")).and_then(Value::as_bool) {
+            Some(true) => succeeded += 1,
+            Some(false) => failed += 1,
+            None => return None,
+        }
+    }
+    Some((succeeded, failed))
+}
+
+/// Structured summary of a tool result (parsing structured JSON instead of dumping raw braces/keys).
+/// The caller keeps `raw` separately for the expandable Details view.
+pub fn step_summary(tool_or_cmd: &str, raw: &str, ok: bool) -> StepSummary {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return StepSummary::Empty;
     }
     if !ok {
-        return summarize(trimmed);
+        return StepSummary::Text(summarize(trimmed));
     }
     if tool_or_cmd == "list_commands"
         && let Some(first) = trimmed.lines().next()
         && let Some((head, _)) = first.split_once(" (")
     {
-        return head.trim().to_string();
+        return StepSummary::Text(head.trim().to_string());
     }
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
         if let Some(arr) = v.as_array() {
-            if tool_or_cmd == "text.fonts" {
-                return plural(arr.len(), "font", "fonts");
+            if tool_or_cmd == "batch" || tool_or_cmd == "command.batch" {
+                if let Some((succeeded, failed)) = batch_outcomes(arr) {
+                    return StepSummary::BatchOutcomes { succeeded, failed };
+                }
+                return StepSummary::BatchOutcomes { succeeded: arr.len(), failed: 0 };
             }
-            return plural(arr.len(), "item", "items");
+            if arr.iter().all(|item| item.as_object().is_some_and(|o| o.get("step").and_then(Value::as_u64).is_some()))
+                && let Some((succeeded, failed)) = batch_outcomes(arr)
+            {
+                return StepSummary::BatchOutcomes { succeeded, failed };
+            }
+            if tool_or_cmd == "text.fonts" {
+                return StepSummary::Fonts(arr.len());
+            }
+            return StepSummary::Items(arr.len());
         }
         if let Some(obj) = v.as_object() {
             if let Some(comments) = obj.get("comments").and_then(Value::as_array) {
-                return plural(comments.len(), "comment", "comments");
+                return StepSummary::Comments(comments.len());
             }
             if let (Some(w), Some(h)) = (obj.get("width").and_then(Value::as_u64), obj.get("height").and_then(Value::as_u64))
                 && (tool_or_cmd == "screenshot" || obj.contains_key("source"))
             {
-                return format!("{w}×{h} screenshot");
+                return StepSummary::Screenshot { width: w, height: h };
             }
-            if let Some(name) = obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                let dims = obj.get("absoluteBounds").and_then(|b| {
-                    let w = b.get("width")?.as_f64()?.round();
-                    let h = b.get("height")?.as_f64()?.round();
-                    (w.is_finite() && h.is_finite()).then_some((w as i64, h as i64))
-                });
-                let kids = obj.get("children").and_then(Value::as_array).map(Vec::len);
-                return match (dims, kids) {
-                    (Some((w, h)), Some(c)) if c > 0 => format!("\"{name}\" ({w}×{h}, {})", plural(c, "child", "children")),
-                    (Some((w, h)), _) => format!("\"{name}\" ({w}×{h})"),
-                    (None, Some(c)) if c > 0 => format!("\"{name}\" ({})", plural(c, "child", "children")),
-                    _ => format!("\"{name}\""),
-                };
+            // `create_node` wraps the created layer under `node` (`{"id": N, "node": {...}}`),
+            // while `get_node` returns the layer object directly.
+            let node_obj = obj.get("node").and_then(Value::as_object).unwrap_or(obj);
+            if let Some(name) = node_obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let dims = node_obj
+                    .get("absoluteBounds")
+                    .and_then(|b| {
+                        let w = b.get("width")?.as_f64()?.round();
+                        let h = b.get("height")?.as_f64()?.round();
+                        (w.is_finite() && h.is_finite()).then_some((w as i64, h as i64))
+                    })
+                    .or_else(|| {
+                        let w = node_obj.get("width")?.as_f64()?.round();
+                        let h = node_obj.get("height")?.as_f64()?.round();
+                        (w.is_finite() && h.is_finite()).then_some((w as i64, h as i64))
+                    });
+                let children = node_obj
+                    .get("children")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .or_else(|| obj.get("children").and_then(Value::as_array).map(Vec::len))
+                    .or_else(|| node_obj.get("childCount").and_then(Value::as_u64).and_then(|c| usize::try_from(c).ok()))
+                    .unwrap_or(0);
+                return StepSummary::Layer { name: name.to_string(), dims, children };
             }
             if let Some(results) = obj.get("results").and_then(Value::as_array) {
-                return format!("{} completed", plural(results.len(), "step", "steps"));
+                if let Some((succeeded, failed)) = batch_outcomes(results) {
+                    return StepSummary::BatchOutcomes { succeeded, failed };
+                }
+                return StepSummary::StepsCompleted(results.len());
             }
             if let Some(styles) = obj.get("styles").and_then(Value::as_array) {
-                return plural(styles.len(), "style", "styles");
+                return StepSummary::Styles(styles.len());
             }
             if let Some(vars) = obj.get("variables").and_then(Value::as_array) {
-                return plural(vars.len(), "variable", "variables");
+                return StepSummary::Variables(vars.len());
             }
-            if let Some(score) = obj.get("score").and_then(Value::as_f64) {
-                return format!("Score {score:.0}");
+            if let Some(score) = obj.get("score").and_then(Value::as_f64).filter(|s| s.is_finite()) {
+                return StepSummary::Score(score.round() as i64);
             }
             if let Some(id) = obj.get("id").and_then(Value::as_u64) {
-                return format!("Layer #{id}");
+                return StepSummary::LayerId(id);
             }
             if let Some(msg) = obj.get("message").or_else(|| obj.get("status")).and_then(Value::as_str) {
-                return summarize(msg);
+                return StepSummary::Text(summarize(msg));
             }
-            return "Completed".into();
+            return StepSummary::Completed;
         }
     }
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         if trimmed.contains("\"comments\"") {
-            return "Loaded comments".into();
+            return StepSummary::LoadedComments;
         }
         if trimmed.contains("\"absoluteBounds\"") {
-            return "Loaded layer details".into();
+            return StepSummary::LoadedLayerDetails;
         }
         if tool_or_cmd == "text.fonts" {
-            return "Loaded font list".into();
+            return StepSummary::LoadedFontList;
         }
-        return "Completed".into();
+        return StepSummary::Completed;
     }
-    summarize(trimmed)
+    StepSummary::Text(summarize(trimmed))
+}
+
+/// Short human-readable English summary of a tool result.
+pub fn human_step_summary(tool_or_cmd: &str, raw: &str, ok: bool) -> String {
+    step_summary(tool_or_cmd, raw, ok).to_english()
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -1196,6 +1381,10 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     } else {
         format!("{n} {many}")
     }
+}
+
+fn plural_nonzero(n: usize, one: &str, many: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }
 
 /// Why a tool needs the person's Allow, or `None` when it only changes the canvas.
@@ -1943,8 +2132,9 @@ mod tests {
             human_step_title("run_command", Some(&json!({"command": "node.create", "params": {"type": "text", "name": "Title"}}))),
             "Created text \"Title\""
         );
-        assert_eq!(human_step_title("batch", Some(&json!({"commands": [{}]}))), "Applied 1 canvas edit");
-        assert_eq!(human_step_title("batch", Some(&json!({"commands": [{}, {}]}))), "Applied 2 canvas edits");
+        assert_eq!(human_step_title("batch", Some(&json!({"commands": [{}]}))), "Batch (1 command)");
+        assert_eq!(human_step_title("batch", Some(&json!({"commands": [{}, {}]}))), "Batch (2 commands)");
+        assert_eq!(human_step_title("batch", None), "Batch commands");
         assert_eq!(human_step_title("get_node", Some(&json!({"id": 42}))), "Inspected layer #42");
         assert_eq!(human_step_title("list_commands", Some(&json!({"filter": "export"}))), "Checked export commands");
         assert_eq!(human_step_title("Skill: Design review", None), "Skill: Design review");
@@ -1964,19 +2154,69 @@ mod tests {
             human_step_summary("get_node", r#"{"name":"Concept D","absoluteBounds":{"width":1440.0,"height":810.0},"children":[{},{}]}"#, true),
             "\"Concept D\" (1440×810, 2 children)"
         );
+        // `create_node` returns `{"id": N, "node": {...}}`, not a bare node.
+        assert_eq!(
+            human_step_summary("create_node", r#"{"id":12,"node":{"id":12,"name":"Card","absoluteBounds":{"width":320.0,"height":180.0}}}"#, true),
+            "\"Card\" (320×180)"
+        );
+        assert_eq!(
+            human_step_summary(
+                "create_node",
+                r#"{"id":12,"node":{"id":12,"name":"Card","absoluteBounds":{"width":320.0,"height":180.0}},"children":[{"id":13},{"id":14}]}"#,
+                true
+            ),
+            "\"Card\" (320×180, 2 children)"
+        );
+        assert_eq!(human_step_summary("create_node", r#"{"id":12,"node":{"id":12}}"#, true), "Layer #12");
+        // Batch outcomes distinguish succeeded vs failed steps (never reporting rolled-back failures as applied).
+        assert_eq!(
+            human_step_summary(
+                "batch",
+                r#"[{"step":0,"command":"node.set","ok":false,"error":"no such layer"},{"step":1,"command":"node.set","ok":false,"error":"no such layer"}]"#,
+                true
+            ),
+            "2 commands failed"
+        );
+        assert_eq!(
+            human_step_summary(
+                "batch",
+                r#"[{"step":0,"command":"node.set","ok":true,"result":{}},{"step":1,"command":"node.set","ok":false,"error":"bad"}]"#,
+                true
+            ),
+            "1 succeeded, 1 failed"
+        );
+        assert_eq!(
+            human_step_summary(
+                "command.batch",
+                r#"[{"step":0,"command":"node.set","ok":true,"result":{}},{"step":1,"command":"node.set","ok":true,"result":{}}]"#,
+                true
+            ),
+            "2 commands succeeded"
+        );
+        assert_eq!(human_step_summary("batch", r#"[{"id":1},{"id":2}]"#, true), "2 commands succeeded");
+        assert_eq!(human_step_summary("batch", "step 1 (node.set): no such layer", false), "step 1 (node.set): no such layer");
         assert_eq!(human_step_summary("get_node", r#"{"comments": [{"id": 1"#, true), "Loaded comments");
         assert_eq!(human_step_summary("save_file", "permission denied", false), "permission denied");
     }
 
     #[test]
-    fn api_key_tool_end_keeps_raw_payload_up_to_8kib() {
+    fn api_key_tool_end_keeps_raw_payload_up_to_8kib_and_summarizes_before_clipping() {
         let mut s = figcraft_engine::Session::new();
         let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
         let server = std::thread::spawn(move || {
             let call = bridge.calls.recv_timeout(std::time::Duration::from_secs(5)).expect("tool call");
             let command = call.params["command"].as_str().unwrap_or_default().to_string();
             let result = if command == "long.output" {
-                Ok(json!({"items": vec!["x".repeat(64); 200]}))
+                let children: Vec<Value> = (0..180).map(|i| json!({"id": i + 2, "name": format!("Child {i:03} {}", "x".repeat(48))})).collect();
+                Ok(json!({
+                    "id": 1,
+                    "node": {
+                        "id": 1,
+                        "name": "Hero Card",
+                        "absoluteBounds": {"width": 640.0, "height": 360.0},
+                        "children": children,
+                    }
+                }))
             } else {
                 s.execute(&command, &call.params["params"]).map_err(|e| e.to_string())
             };
@@ -1984,24 +2224,29 @@ mod tests {
         });
         let mut agent = agent_for("https://example.test/v1", "m");
         agent.backend = remote;
-        let ended_text = std::sync::Mutex::new(String::new());
+        let ended = std::sync::Mutex::new(None::<(String, Option<StepSummary>)>);
         let call = Invocation { id: "c1".into(), name: "run_command".into(), args: json!({"command": "long.output"}), args_raw: String::new() };
         agent.run_tool(
             call,
             &|e| {
-                if let ChatEvent::ToolEnd { text, .. } = e
-                    && let Ok(mut out) = ended_text.lock()
+                if let ChatEvent::ToolEnd { text, summary, .. } = e
+                    && let Ok(mut out) = ended.lock()
                 {
-                    *out = text;
+                    *out = Some((text, summary));
                 }
             },
             &Arc::new(AtomicBool::new(false)),
         );
         server.join().expect("server thread");
-        let ended_text = ended_text.into_inner().expect("ended text");
+        let (ended_text, ended_summary) = ended.into_inner().expect("ended").expect("ToolEnd received");
         assert!(ended_text.len() > 4_000, "keeps far more than the 160-char summary: {}", ended_text.len());
         assert!(ended_text.contains("bytes left out"), "clips oversized payloads around 8 KiB");
         assert!(ended_text.len() < 8_300, "bounded near 8 KiB: {}", ended_text.len());
+        assert_eq!(
+            ended_summary,
+            Some(StepSummary::Layer { name: "Hero Card".into(), dims: Some((640, 360)), children: 180 }),
+            "structured summary is parsed from the full JSON before clipping"
+        );
     }
 
     /// The names of the tools a chat request `body` offers the model.
