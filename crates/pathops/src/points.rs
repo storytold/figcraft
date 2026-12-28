@@ -190,15 +190,12 @@ pub(super) fn dashed_edges(net: &VectorNetwork, props: &StrokeProps, pattern: &[
         let t = Traced::of(&run.path, &run, net)?;
         let (dashes, offset) = crate::width::subpath_dashes(&run.path, pattern);
         let cap = |at_end: bool, real_end: bool| {
-            let (point, layer) = if at_end { (run.end, props.cap_end) } else { (run.start, props.cap_start) };
-            let dash = caps[usize::from(at_end)];
-            if !run.closed && real_end {
-                net.vertices.get(point).and_then(|v| v.cap).unwrap_or(if layer.is_arrow() { layer } else { dash })
-            } else if dash.is_arrow() {
-                StrokeCap::None
-            } else {
-                dash
-            }
+            let point = if at_end { run.end } else { run.start };
+            let cap = caps[usize::from(at_end)];
+            // Layer arrows are drawn once on the original path, at full pen
+            // width. Only explicit vertex caps belong to the tapered band.
+            let dash = if cap.is_arrow() { StrokeCap::None } else { cap };
+            if !run.closed && real_end { net.vertices.get(point).and_then(|v| v.cap).unwrap_or(dash) } else { dash }
         };
         for (a, b, ring) in t.intervals(&dashes, offset, 0) {
             let first = out.vertices.len();
@@ -284,7 +281,22 @@ pub(super) fn profiled_edges(
     }
     let st = Styled::of(net, props);
     let area = st.variable(props.weight, props, profile, spans, budget)?;
-    Some(crate::with_heads(area, st.arrowheads(props.weight, props, true), false))
+    let heads = st.variable_arrowheads(props.weight, props, &profile.sanitized(), false, spans);
+    Some(crate::with_heads(area, heads, false))
+}
+
+// A colour change can reverse a stored edge in the new run. Both the band
+// and its point caps must sample the same end and the same side of the pen.
+fn oriented_span(net: &VectorNetwork, run: &StrokeRun, spans: &[[f64; 2]], i: usize) -> Option<[f64; 2]> {
+    if spans.is_empty() {
+        return Some([0.0, 1.0]);
+    }
+    let edge = *run.segments.get(i)?;
+    let mut span = *spans.get(edge)?;
+    if net.segments.get(edge)?.a != *run.points.get(i)? {
+        span.reverse();
+    }
+    Some(span)
 }
 
 impl Styled {
@@ -510,14 +522,7 @@ impl Styled {
         }
         let mut ranges = Vec::with_capacity(runs.len());
         for run in runs {
-            let oriented = |i: usize| {
-                let edge = *run.segments.get(i)?;
-                let mut span = *spans.get(edge)?;
-                if self.net.segments.get(edge)?.a != *run.points.get(i)? {
-                    span.reverse();
-                }
-                Some(span)
-            };
+            let oriented = |i| oriented_span(&self.net, run, spans, i);
             let [from, next] = oriented(0)?;
             let [_, mut to] = oriented(run.segments.len().checked_sub(1)?)?;
             // Remapping vertices can start a closed run halfway round its
@@ -540,7 +545,7 @@ impl Styled {
     /// (a closed shape, whose open runs still end at points) only the points' own are drawn.
     pub(crate) fn arrowheads(&self, weight: f64, props: &StrokeProps, layer_ends: bool) -> BezPath {
         if let Some(profile) = props.profile() {
-            return self.variable_arrowheads(weight, props, &profile.sanitized(), layer_ends);
+            return self.variable_arrowheads(weight, props, &profile.sanitized(), layer_ends, &[]);
         }
         let mut out = BezPath::new();
         // By the stroke path's own runs: a point's join breaks a run to draw it, which mustn't
@@ -564,16 +569,18 @@ impl Styled {
     /// [`Self::arrowheads`] of a stroke whose width follows `profile` along each subpath of the
     /// stroke path: the layer's at the first start and last end as without point styles, a point's
     /// own at the width of the stroke there.
-    fn variable_arrowheads(&self, weight: f64, props: &StrokeProps, profile: &WidthProfile, layer_ends: bool) -> BezPath {
+    fn variable_arrowheads(&self, weight: f64, props: &StrokeProps, profile: &WidthProfile, layer_ends: bool, spans: &[[f64; 2]]) -> BezPath {
         let mut out = BezPath::new();
-        let runs: Vec<StrokeRun> = self.net.stroke_path_runs().into_iter().filter(|r| !r.closed).collect();
-        let last = runs.len().saturating_sub(1);
-        for (k, run) in runs.iter().enumerate() {
+        let last = self.plain.iter().filter(|r| !r.closed).count().saturating_sub(1);
+        for (k, run) in self.plain.iter().filter(|r| !r.closed).enumerate() {
             let (first, final_) = (layer_ends && k == 0, layer_ends && k == last);
             for (at_end, v, layer) in [(false, run.start, first.then_some(props.cap_start)), (true, run.end, final_.then_some(props.cap_end))] {
                 let own = self.net.vertices.get(v).and_then(|x| x.cap).filter(|_| !self.breaks(v));
                 let head = match (own, layer) {
-                    (Some(cap), _) if cap.is_arrow() => scaled_arrowhead(&run.path, cap, weight, at_end, profile),
+                    (Some(cap), _) if cap.is_arrow() => {
+                        let i = if at_end { run.segments.len().saturating_sub(1) } else { 0 };
+                        oriented_span(&self.net, run, spans, i).and_then(|span| scaled_arrowhead(&run.path, cap, weight, at_end, profile, span))
+                    }
                     (None, Some(cap)) if cap.is_arrow() => crate::arrowhead(&run.path, cap, weight, at_end),
                     _ => None,
                 };
@@ -588,8 +595,9 @@ impl Styled {
 
 /// The arrowhead for `cap` at one end of `path` (one subpath), sized to the stroke's width there
 /// (`weight` scaled by `profile`) and centred on the middle of that end, as the band's own cap is.
-fn scaled_arrowhead(path: &BezPath, cap: StrokeCap, weight: f64, at_end: bool, profile: &WidthProfile) -> Option<BezPath> {
-    let (left, right) = profile.sides_at(if at_end { 1.0 } else { 0.0 });
+fn scaled_arrowhead(path: &BezPath, cap: StrokeCap, weight: f64, at_end: bool, profile: &WidthProfile, span: [f64; 2]) -> Option<BezPath> {
+    let (left, right) = profile.sides_at(span[usize::from(at_end)]);
+    let (left, right) = if span[1] < span[0] { (right, left) } else { (left, right) };
     let w = weight * (left + right) / 2.0;
     if !(w.is_finite() && w > 0.0) {
         return None;

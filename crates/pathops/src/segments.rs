@@ -53,7 +53,12 @@ struct Junction {
 /// A split run can be traversed backwards when its first stored segment
 /// points towards the cut. Pin asymmetric caps to the original endpoints.
 /// The layer's arrows belong only to the first start and the last end.
-fn layer_caps(net: &VectorNetwork, props: &StrokeProps, ends: &mut [Junction], groups: &[Group]) -> HashMap<usize, BezPath> {
+fn layer_caps(
+    net: &VectorNetwork,
+    props: &StrokeProps,
+    mut ends: Option<&mut [Junction]>,
+    mut pen_at: impl FnMut(usize) -> Option<(usize, f64)>,
+) -> HashMap<usize, BezPath> {
     let mut arrows = HashMap::<usize, BezPath>::new();
     if props.cap_start == props.cap_end && !props.cap_start.is_arrow() {
         return arrows;
@@ -62,19 +67,21 @@ fn layer_caps(net: &VectorNetwork, props: &StrokeProps, ends: &mut [Junction], g
     let mut first = true;
     while let Some(run) = runs.next() {
         for (v, cap, outer, at_end) in [(run.start, props.cap_start, first, false), (run.end, props.cap_end, runs.peek().is_none(), true)] {
-            let Some(end) = ends.get_mut(v).filter(|e| e.degree == 1) else { continue };
-            if !cap.is_arrow() {
-                end.layer_cap = Some(cap);
-                continue;
+            // Dash fragments already have explicit band caps. Their extra
+            // endpoints must not change which run owns the layer's arrows.
+            if let Some(ends) = ends.as_deref_mut() {
+                let Some(end) = ends.get_mut(v).filter(|e| e.degree == 1) else { continue };
+                end.layer_cap = Some(if cap.is_arrow() { StrokeCap::None } else { cap });
             }
             // Only a point-owned arrow follows the width profile. Draw
             // the layer arrow once with the endpoint's full pen width.
-            end.layer_cap = Some(StrokeCap::None);
             if outer
+                && cap.is_arrow()
                 && net.vertices.get(v).is_some_and(|p| p.cap.is_none())
-                && let Some((_, group)) = end.first
-                && let Some(g) = groups.get(group).filter(|g| g.width > 0.0)
-                && let Some(head) = crate::arrowhead(&run.path, cap, g.width, at_end)
+                && let Some(&edge) = (if at_end { run.segments.last() } else { run.segments.first() })
+                && let Some((group, width)) = pen_at(edge)
+                && width > 0.0
+                && let Some(head) = crate::arrowhead(&run.path, cap, width, at_end)
             {
                 arrows.entry(group).or_default().extend(head);
             }
@@ -119,7 +126,7 @@ fn variable_parts(groups: &[Group], pen: &mut StrokeProps) -> Option<Vec<BezPath
     groups
         .iter()
         .map(|g| {
-            if g.width == 0.0 {
+            if g.width == 0.0 || g.part.segments.is_empty() {
                 return Some(BezPath::new());
             }
             pen.weight = g.width;
@@ -152,19 +159,22 @@ fn outlines(original: &VectorNetwork, props: &StrokeProps, layer_painted: bool, 
     let mut indices = HashMap::new();
     let mut assigned = Vec::with_capacity(net.segments.len());
     let mut ends: Vec<Junction> = net.vertices.iter().map(|_| Junction::default()).collect();
-    for (i, s) in net.segments.iter().enumerate() {
-        // Trace each dash and wobble step back to the original fill boundary.
-        let edge = dashed.as_ref().and_then(|(_, origins)| origins.get(i)).map_or(i, |o| o.edge);
+    // A band and the arrow on its original end use the same paint and clipping.
+    let mut group_for = |edge: usize, s: &Segment, groups: &mut Vec<Group>| {
         let source = wobbled.as_ref().and_then(|(_, sources)| sources.get(edge)).copied().unwrap_or(edge);
         let boundary = boundaries.as_ref().and_then(|u| u.get(source)).copied().unwrap_or(false);
         let style = s.stroke.unwrap_or_default();
-        let index = *indices.entry((style.to_bits(), boundary)).or_insert_with(|| {
+        *indices.entry((style.to_bits(), boundary)).or_insert_with(|| {
             let w = style.weight.unwrap_or(props.weight);
             let visible = style.color.map_or(layer_painted, |c| c.a > 0.0);
             let width = if visible && w.is_finite() && w > 0.0 { (if boundary { 2.0 * w } else { w }).min(crate::MAX_STROKE_WIDTH) } else { 0.0 };
             groups.push(Group { stroke: s.stroke, boundary, width, part: VectorNetwork::default(), turns: BezPath::new(), spans: Vec::new() });
             groups.len() - 1
-        });
+        })
+    };
+    for (i, s) in net.segments.iter().enumerate() {
+        let edge = dashed.as_ref().and_then(|(_, origins)| origins.get(i)).map_or(i, |o| o.edge);
+        let index = group_for(edge, s, &mut groups);
         assigned.push(index);
         for v in [s.a, s.b] {
             if let Some(end) = ends.get_mut(v) {
@@ -199,9 +209,10 @@ fn outlines(original: &VectorNetwork, props: &StrokeProps, layer_painted: bool, 
             profile.as_ref()?;
             dashed.as_ref().and_then(|(_, origins)| origins.get(i)).map(|o| o.span).or_else(|| solid.as_ref()?.get(i).copied())
         };
-        if dashed.is_none() {
-            arrows = layer_caps(net, &pen, &mut ends, &groups);
-        }
+        arrows = layer_caps(path, props, dashed.is_none().then_some(ends.as_mut_slice()), |edge| {
+            let i = group_for(edge, path.segments.get(edge)?, &mut groups);
+            Some((i, groups.get(i)?.width))
+        });
         split_parts(net, &assigned, &ends, &mut groups, &span);
         if profile.is_some() {
             areas = variable_parts(&groups, &mut pen);
