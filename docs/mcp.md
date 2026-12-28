@@ -1961,6 +1961,21 @@ right, left) and `oneSided`.
 
 ### Prototypes
 
+A Navigate destination is a node ID anywhere in the open document. Use `page.list` and
+`get_node` to distinguish equally named frames. In a CLI script or through MCP's
+`run_command`, use the same IDs even if the editor is showing a different page.
+
+- Add a click from layer 12 to frame 37 with `proto.interaction.add {"id":12,"dest":37}`.
+  Keep the returned `index` (0 in this example).
+- Inspect `interactions[0].actions[0].dest` on the source with `get_node` or `node.get {"id":12}`.
+- Retarget just that action with `proto.action.set {"id":12,"index":0,"path":[0],"action":{"type":"navigate","dest":45}}`.
+- Remove the interaction with `proto.interaction.remove {"id":12,"index":0}`.
+
+The player keeps the starting page's device, background and responsive sizing across pages.
+Back follows the same history. Preview only moves the editor along with playback when Follow
+is enabled. To reveal a destination explicitly, run `page.select` with its page ID,
+`select.set` with the frame in `ids`, then `view.zoomSelection`.
+
 Interactions are `proto.interaction.add` / `set` / `remove` / `clear` (a navigate action can keep
 the scroll position with `preserveScroll: true`; `{type: "scrollTo", dest, offset?: [x, y]}` stops
 the layer that far from the top-left of the innermost frame scrolling it, e.g. below a fixed
