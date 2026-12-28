@@ -249,7 +249,10 @@ const REPAIR_WORK: usize = 400_000_000;
 
 /// The passes [`break_component_cycles`] may make in a document of `layers` layers.
 fn repair_passes(layers: usize) -> usize {
-    layers.min(REPAIR_WORK / layers.max(1))
+    // Reserve the initial count and the final cycle check. Each repair scans
+    // the graph, locates a cut point and rebuilds instances.
+    let scans = REPAIR_WORK / layers.max(1);
+    layers.min(scans.saturating_sub(2) / 3)
 }
 
 /// Break every loop of components containing each other's instances (a file from elsewhere, or
@@ -311,7 +314,9 @@ mod repair_budget_tests {
         for layers in [1usize, 1_000, 100_000, 5_000_000, usize::MAX / 2] {
             let passes = repair_passes(layers);
             assert!(passes <= layers);
-            assert!(passes.saturating_mul(layers) <= REPAIR_WORK, "{layers} layers");
+            if passes > 0 {
+                assert!((passes * 3 + 2).saturating_mul(layers) <= REPAIR_WORK, "{layers} layers");
+            }
         }
         assert_eq!(repair_passes(10_000), 10_000, "an ordinary file may break a loop through every layer");
     }

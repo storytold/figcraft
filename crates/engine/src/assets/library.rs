@@ -1424,6 +1424,28 @@ pub fn accept_updates(doc: &mut Document, lib: &PublishedLibrary) -> Result<Pend
     Ok(p)
 }
 
+/// Find the nearest imported copy even in a tree deeper than the limited ancestor list.
+/// Cache each path, marking unfinished nodes as absent so corrupt parent cycles terminate.
+fn holding_copy(doc: &Document, mut id: NodeId, roots: &BTreeSet<NodeId>, cache: &mut BTreeMap<NodeId, Option<NodeId>>) -> Option<NodeId> {
+    let mut path = Vec::new();
+    let holder = loop {
+        if roots.contains(&id) {
+            break Some(id);
+        }
+        if let Some(&known) = cache.get(&id) {
+            break known;
+        }
+        cache.insert(id, None);
+        path.push(id);
+        let Some(parent) = doc.node(id).and_then(|n| n.parent) else { break None };
+        id = parent;
+    };
+    for id in path {
+        cache.insert(id, holder);
+    }
+    holder
+}
+
 /// Drop copies of `library`'s components, styles, variables and collections that nothing in the
 /// document uses any more.
 pub fn prune(doc: &mut Document, library: &str) -> Result<()> {
@@ -1433,14 +1455,19 @@ pub fn prune(doc: &mut Document, library: &str) -> Result<()> {
     let roots: BTreeSet<NodeId> = doc.libraries.components.iter().filter(|r| r.library == library).map(|r| r.root).collect();
     let mut uses: BTreeMap<NodeId, usize> = BTreeMap::new();
     let mut holds: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    let mut holders = BTreeMap::new();
     for n in doc.nodes() {
         if let NodeKind::Instance { component, .. } = &n.kind
             && let Some(root) = asset_root(doc, *component)
-            && !doc.is_ancestor(root, n.id)
+            && roots.contains(&root)
         {
+            let holder = n.parent.and_then(|p| holding_copy(doc, p, &roots, &mut holders));
+            if holder == Some(root) || doc.is_ancestor(root, n.id) {
+                continue;
+            }
             *uses.entry(root).or_default() += 1;
             // The copy of this library the instance sits in goes when that copy does.
-            if let Some(holder) = doc.ancestors(n.id).into_iter().find(|a| roots.contains(a)) {
+            if let Some(holder) = holder {
                 holds.entry(holder).or_default().push(root);
             }
         }
