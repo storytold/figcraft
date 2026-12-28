@@ -4,12 +4,13 @@
 
 use super::{BrushKind, EDGE, LineMarks, MAX_COPIES, Marks, brush_shape, end_cap, section, stamp, stretch, stretch_bands, stretch_joins};
 use figcraft_doc::{Brush, StrokeCap, StrokeProps, StrokeRun, VectorNetwork};
-use figcraft_geom::kurbo::{BezPath, Point, Shape as _};
+use figcraft_geom::kurbo::{BezPath, Point, Shape as _, Vec2};
 use figcraft_geom::measure::{Polyline, SubpathEnds, polylines_with_ends};
 
 struct Span {
     start: f64,
     end: f64,
+    last: usize,
     ink: usize,
     width: f64,
     marks: LineMarks,
@@ -28,8 +29,9 @@ fn spans(line: &Polyline, ends: &SubpathEnds, run: &StrokeRun, owners: &[usize],
         }
         if let Some(tail) = spans.last_mut().filter(|s| s.ink == ink) {
             tail.end = end;
+            tail.last = last;
         } else {
-            spans.push(Span { start, end, ink, width: *widths.get(ink)?, marks: LineMarks::default() });
+            spans.push(Span { start, end, last, ink, width: *widths.get(ink)?, marks: LineMarks::default() });
         }
         start = end;
     }
@@ -54,7 +56,7 @@ fn split_band(band: &[Point], parts: &[Span]) -> Vec<Vec<Point>> {
             }
             for p in [a, b] {
                 let x = p.x.clamp(span.start, span.end);
-                let q = if p.x == x { p } else { a.lerp(b, (x - a.x) / (b.x - a.x)) };
+                let q = if p.x == x { p } else { Point::new(x, a.lerp(b, (x - a.x) / (b.x - a.x)).y) };
                 if piece.last() != Some(&q) {
                     piece.push(q);
                 }
@@ -62,6 +64,25 @@ fn split_band(band: &[Point], parts: &[Span]) -> Vec<Vec<Point>> {
         }
     }
     clipped
+}
+
+/// At a cut the normal must belong to the painted side. Sampling the
+/// outgoing leg at the end of a band bends that band into a hidden turn.
+fn at_ink(line: &Polyline, parts: &[Span], i: usize, t: f64) -> Option<(Point, Vec2)> {
+    let part = parts.get(i)?;
+    if t == part.end && parts.get(i + 1).is_some_and(|s| s.width == 0.0) {
+        let p = *line.points.get(part.last)?;
+        let a = *line.points.get(part.last.checked_sub(1)?)?;
+        return Some((p, (p - a).turn_90().normalize()));
+    }
+    if t == part.start
+        && let Some(prev) = i.checked_sub(1).and_then(|j| parts.get(j)).filter(|s| s.width == 0.0)
+    {
+        let p = *line.points.get(prev.last)?;
+        let b = *line.points.get(prev.last + 1)?;
+        return Some((p, (b - p).turn_90().normalize()));
+    }
+    line.at(t)
 }
 
 struct Trail<'a> {
@@ -111,6 +132,25 @@ fn scatter(out: &mut [BezPath], unit: &BezPath, mut trails: Vec<Trail<'_>>, brus
     }
 }
 
+/// A point joins two painted edges. A hidden neighbour leaves an open end,
+/// including at the seam shared by the first and last edges of a loop.
+fn distribute_joins(parts: &mut [Span], line: &Polyline, lm: LineMarks) -> Option<()> {
+    if parts.last().is_some_and(|s| s.width > 0.0)
+        && let Some(first) = parts.first_mut().filter(|s| s.width > 0.0)
+    {
+        first.marks.seam = lm.seam;
+    }
+    for (i, join) in lm.joins {
+        let x = line.lengths.get(i)? / line.length();
+        let at = parts.partition_point(|s| s.end < x);
+        let left = parts.get(at)?;
+        if left.width > 0.0 && (x < left.end || parts.get(at + 1).is_some_and(|s| s.width > 0.0)) {
+            parts.get_mut(at)?.marks.joins.push((i, join));
+        }
+    }
+    Some(())
+}
+
 pub(crate) fn edge_outlines(net: &VectorNetwork, props: &StrokeProps, owners: &[usize], widths: &[f64]) -> Option<Vec<BezPath>> {
     let brush = props.brush.as_ref()?;
     let (kind, unit) = brush_shape(brush)?;
@@ -125,6 +165,7 @@ pub(crate) fn edge_outlines(net: &VectorNetwork, props: &StrokeProps, owners: &[
     let pressure = |t| profile.as_ref().map_or(1.0, |p| p.scale_at(t));
     let bands = (kind == BrushKind::Stretch).then(|| stretch_bands(&unit, lines.len()));
     let mut out = vec![BezPath::new(); widths.len()];
+    let mut heads = vec![BezPath::new(); widths.len()];
     let mut trails = Vec::new();
     for (line, ends) in &lines {
         let run = runs.get(ends.subpath)?;
@@ -144,7 +185,7 @@ pub(crate) fn edge_outlines(net: &VectorNetwork, props: &StrokeProps, owners: &[
                 if arrow.is_arrow()
                     && let Some(head) = crate::arrowhead(&run.path, arrow, part.width, end)
                 {
-                    target.extend(head);
+                    heads.get_mut(part.ink)?.extend(head);
                 }
             }
         }
@@ -152,17 +193,10 @@ pub(crate) fn edge_outlines(net: &VectorNetwork, props: &StrokeProps, owners: &[
             trails.push(Trail { line, parts });
             continue;
         };
-        if let Some(first) = parts.first_mut() {
-            first.marks.seam = lm.seam;
-        }
-        for (i, join) in lm.joins {
-            let x = line.lengths.get(i)? / line.length();
-            let at = parts.partition_point(|s| s.end < x);
-            parts.get_mut(at)?.marks.joins.push((i, join));
-        }
+        distribute_joins(&mut parts, line, lm)?;
         for band in bands {
-            for (s, piece) in parts.iter().zip(split_band(band, &parts)) {
-                stretch(out.get_mut(s.ink)?, &piece, line, &|t| s.width * pressure(t));
+            for (i, (s, piece)) in parts.iter().zip(split_band(band, &parts)).enumerate() {
+                stretch(out.get_mut(s.ink)?, &piece, |t| at_ink(line, &parts, i, t), &|t| s.width * pressure(t));
             }
         }
         for s in parts.iter().filter(|s| s.width > 0.0 && (s.marks.seam.is_some() || !s.marks.joins.is_empty())) {
@@ -172,5 +206,6 @@ pub(crate) fn edge_outlines(net: &VectorNetwork, props: &StrokeProps, owners: &[
     if kind == BrushKind::Scatter {
         scatter(&mut out, &unit, trails, brush, props.weight, &pressure);
     }
-    Some(out)
+    // A ribbon and an arrow may wind in opposite directions.
+    Some(out.into_iter().zip(heads).map(|(area, arrows)| crate::with_heads(area, arrows, false)).collect())
 }

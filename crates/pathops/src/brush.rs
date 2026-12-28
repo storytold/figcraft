@@ -169,7 +169,7 @@ pub(crate) fn outline_marked(path: &BezPath, width: f64, props: &StrokeProps, br
             let bands = stretch_bands(&unit, lines.len());
             for (k, line) in lines.iter().enumerate() {
                 for band in &bands {
-                    stretch(&mut out, band, line, &scale);
+                    stretch(&mut out, band, |t| line.at(t), &scale);
                 }
                 if let Some(lm) = marked.get(k) {
                     stretch_joins(&mut out, &unit, line, lm, props.miter_limit.clamp(1.0, 100.0), &scale);
@@ -533,8 +533,8 @@ fn stretch_bands(unit: &BezPath, lines: usize) -> Vec<Vec<Point>> {
     bands
 }
 
-fn stretch(out: &mut BezPath, band: &[Point], line: &Polyline, scale: &dyn Fn(f64) -> f64) {
-    let mut mapped = band.iter().filter_map(|q| line.at(q.x).map(|(p, n)| p + n * (q.y * scale(q.x))));
+fn stretch(out: &mut BezPath, band: &[Point], at: impl Fn(f64) -> Option<(Point, Vec2)>, scale: &dyn Fn(f64) -> f64) {
+    let mut mapped = band.iter().filter_map(|q| at(q.x).map(|(p, n)| p + n * (q.y * scale(q.x))));
     if let Some(start) = mapped.next() {
         out.move_to(start);
         out.extend(mapped.map(PathEl::LineTo));

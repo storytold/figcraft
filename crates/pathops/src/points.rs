@@ -520,7 +520,11 @@ impl Styled {
             };
             let [from, next] = oriented(0)?;
             let [_, mut to] = oriented(run.segments.len().checked_sub(1)?)?;
-            if next > from && to < from {
+            // Remapping vertices can start a closed run halfway round its
+            // original path. Equal endpoints then mean one whole turn.
+            if run.closed && to == from {
+                to += if next < from { -1.0 } else { 1.0 };
+            } else if next > from && to < from {
                 to += 1.0;
             } else if next < from && to > from {
                 to -= 1.0;

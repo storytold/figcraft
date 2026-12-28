@@ -47,6 +47,26 @@ struct Junction {
     degree: usize,
     first: Option<(usize, usize)>,
     mixed: bool,
+    layer_cap: Option<StrokeCap>,
+}
+
+/// A split run can be traversed backwards when its first stored segment
+/// points towards the cut. Pin asymmetric caps to the original endpoints.
+/// The layer's arrows belong only to the first start and the last end.
+fn layer_caps(net: &VectorNetwork, props: &StrokeProps, ends: &mut [Junction]) {
+    if props.cap_start == props.cap_end && !props.cap_start.is_arrow() {
+        return;
+    }
+    let mut runs = net.stroke_path_runs().into_iter().filter(|r| !r.closed).peekable();
+    let mut first = true;
+    while let Some(run) = runs.next() {
+        for (v, cap, outer) in [(run.start, props.cap_start, first), (run.end, props.cap_end, runs.peek().is_none())] {
+            if let Some(end) = ends.get_mut(v).filter(|e| e.degree == 1) {
+                end.layer_cap = Some(if !outer && cap.is_arrow() { StrokeCap::None } else { cap });
+            }
+        }
+        first = false;
+    }
 }
 
 /// Keep only the vertices a paint uses. A colour boundary suppresses the
@@ -63,8 +83,8 @@ fn split_parts(net: &VectorNetwork, assigned: &[usize], ends: &[Junction], group
                 vertex.radius = 0.0;
                 // Do not add a cap at a colour change. At a junction where all
                 // arms share a paint, keep the same end caps as the unsplit stroke.
-                if ends.get(v).is_some_and(|end| end.mixed) {
-                    vertex.cap = Some(StrokeCap::None);
+                if let Some(end) = ends.get(v) {
+                    vertex.cap = if end.mixed { Some(StrokeCap::None) } else { vertex.cap.or(end.layer_cap) };
                 }
                 part.vertices.push(vertex);
                 part.vertices.len() - 1
@@ -163,6 +183,9 @@ fn outlines(original: &VectorNetwork, props: &StrokeProps, layer_painted: bool, 
             profile.as_ref()?;
             dashed.as_ref().and_then(|(_, origins)| origins.get(i)).map(|o| o.span).or_else(|| solid.as_ref()?.get(i).copied())
         };
+        if dashed.is_none() {
+            layer_caps(net, &pen, &mut ends);
+        }
         split_parts(net, &assigned, &ends, &mut groups, &span);
         if profile.is_some() {
             areas = variable_parts(&groups, &mut pen);
@@ -170,7 +193,7 @@ fn outlines(original: &VectorNetwork, props: &StrokeProps, layer_painted: bool, 
         let active = profile.as_ref().filter(|_| areas.is_some());
         for (i, (s, &index)) in net.segments.iter().zip(&assigned).enumerate() {
             for v in [s.a, s.b] {
-                if let Some(Junction { degree: 2, mixed: true, first: Some(other) }) = ends.get(v)
+                if let Some(Junction { degree: 2, mixed: true, first: Some(other), .. }) = ends.get(v)
                     && other.0 != i
                 {
                     let scale = active.zip(span(i)).map_or(1.0, |(p, t)| p.scale_at(if v == s.a { t[0] } else { t[1] }));
