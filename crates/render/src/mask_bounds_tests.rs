@@ -160,3 +160,23 @@ fn masks_nested_inside_masks_stop_at_the_nesting_limit() {
     let pix = render(&d, p, &v, false);
     assert_eq!(pix.width(), 50);
 }
+
+/// A mask masks by what the layer looks like, its blur with it: soft where that is, inside and past its box.
+#[test]
+fn a_blurred_mask_fades_what_it_masks() {
+    let shown = |radius: f64, whole: bool| {
+        let mut d = Document::new("blurred mask");
+        let page = d.first_page().unwrap();
+        let (g, m) = mask_group(&mut d, page, NodeKind::Rectangle, (40.0, 20.0, 80.0, 60.0), MaskType::Alpha);
+        d.get_mut(m).unwrap().effects = vec![Effect { kind: EffectKind::LayerBlur(figcraft_doc::Blur::uniform(radius)), visible: true }];
+        shape(&mut d, g, NodeKind::Rectangle, (0.0, 0.0, 200.0, 100.0), "FF0000");
+        let p = render(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 100 }, whole);
+        [30, 39, 42, 80].map(|x| p.pixel(x, 50).unwrap().green())
+    };
+    let sharp = shown(0.0, false);
+    assert!(sharp[0] == sharp[1] && sharp[1] > sharp[2] && sharp[2] == sharp[3], "{sharp:?}");
+    let soft = shown(12.0, false);
+    assert!(sharp[0] > soft[0] && soft[0] > soft[1] && soft[1] > soft[2] && soft[2] > soft[3], "{soft:?}");
+    assert_eq!(soft[3], sharp[3], "whole well inside");
+    assert_eq!(soft, shown(12.0, true));
+}

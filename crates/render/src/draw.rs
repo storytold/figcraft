@@ -1752,6 +1752,10 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
             paint.anti_alias = true;
             mask_px.fill_path(&path, &paint, rule, ts_transform(mxf), None);
         }
+    } else if m2.effects.iter().any(Effect::shows) {
+        // What the layer looks like masks, its blur and shadows too, however it would blend with what lies under it.
+        m2.blend = BlendMode::Normal;
+        draw_layer(&Ctx { under: None, ..*ctx }, &mut mask_px, &m2, xf, depth + 1);
     } else if needs_layer(&m2) {
         let paint = PixmapPaint { opacity: m2.opacity, ..Default::default() };
         if let Some(mut tmp) = Pixmap::new(w, h) {
