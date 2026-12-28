@@ -314,6 +314,7 @@ fn exchange(app: &mut FigApp, p: &mut Pane) {
     std::mem::swap(&mut app.ui, &mut p.ui);
     std::mem::swap(&mut app.ui.last_copy, &mut p.ui.last_copy);
     std::mem::swap(&mut app.ui.last_copy_generation, &mut p.ui.last_copy_generation);
+    std::mem::swap(&mut app.ui.last_design_copy, &mut p.ui.last_design_copy);
     // A paint or effect copied from its row is on the one clipboard every window pastes from.
     std::mem::swap(&mut app.ui.property_copy, &mut p.ui.property_copy);
     std::mem::swap(&mut app.ui.quit, &mut p.ui.quit);

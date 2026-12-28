@@ -302,11 +302,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             let plain = doc.filter(|_| !partial).and_then(|d| text_layers_text(d, &ids));
             let name = doc.map_or("Selection", |d| clipboard_selection_name(d, &ids)).to_owned();
             let svg = doc.filter(|_| !partial && plain.is_none()).and_then(|d| copy_svg(d, &ids));
-            let native_cut_only = id == "edit.cut" && !app.control_synthetic && !partial && !ids.is_empty() && plain.is_none() && svg.is_none();
             let ran = app.run(id, json!({}));
-            if native_cut_only && ran.is_some() {
-                app.toast(tr("Cut to FigCraft’s clipboard. This selection could not be exported as SVG."));
-            }
             // A partial copy put temporary layers on the engine clipboard; mirror their SVG.
             let refused = partial && ran.is_none();
             let svg = if partial { ran.as_ref().and_then(|_| figcraft_engine::cmd::edit::clipboard_svg(&app.session)) } else { svg };
@@ -315,20 +311,28 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             // gestures keep the engine's copy but never replace the user's clipboard; `run` then
             // invalidates the old mirror because it no longer describes the engine clipboard.
             if !app.control_synthetic && !refused {
-                let design_text = plain.clone().unwrap_or_else(|| format!("figcraft://clipboard/{}", ids.len()));
-                let design_html = (ran.is_some() && !partial).then(|| figcraft_engine::cmd::edit::clipboard_design_html(&app.session)).flatten();
-                let text = if design_html.is_some_and(|html| app.clipboard_set_design(&html, &design_text)) {
-                    design_text
-                } else if let Some(svg) = svg {
-                    app.clipboard_set_svg(&svg, &name);
-                    svg
-                } else {
-                    let text = plain.unwrap_or_else(|| format!("figcraft://clipboard/{}", ids.len()));
-                    app.clipboard_set_text(&text);
-                    text
-                };
-                app.ui.last_copy = Some(text);
+                let marker = || format!("figcraft://clipboard/{}", ids.len());
+                let design_html = (ran.is_some() && !partial && app.services.clipboard_supports_design())
+                    .then(|| figcraft_engine::cmd::edit::clipboard_design_html(&app.session))
+                    .flatten();
+                let marker_text = (plain.is_none() && svg.is_none()).then(marker);
+                let text = plain.as_deref().or(svg.as_deref()).or(marker_text.as_deref()).unwrap_or_default();
+                let wrote_design =
+                    design_html.as_deref().is_some_and(|html| app.clipboard_set_design(html, text, svg.as_deref().map(|svg| (svg, name.as_str()))));
+                if id == "edit.cut" && ran.is_some() && !partial && !ids.is_empty() && marker_text.is_some() && !wrote_design {
+                    app.toast(tr("Cut to FigCraft’s clipboard. This selection could not be exported as SVG."));
+                }
+                if !wrote_design {
+                    if let Some(svg) = &svg {
+                        app.clipboard_set_svg(svg, &name);
+                    } else {
+                        app.clipboard_set_text(text);
+                    }
+                }
+                app.ui.last_copy = Some(plain.or(svg).or(marker_text).unwrap_or_default());
                 app.ui.last_copy_generation = app.session.clipboard.layers_generation;
+                app.ui.last_design_copy =
+                    design_html.as_deref().filter(|_| wrote_design).and_then(figcraft_engine::cmd::edit::design_clipboard_fingerprint);
                 app.ui.text_copy = rich;
             }
         }

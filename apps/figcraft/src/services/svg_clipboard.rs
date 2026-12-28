@@ -1,5 +1,5 @@
 //! External editors can accept a file-backed drawing on paste even when the same large SVG
-//! exceeds their inline clipboard limit. Keep the exact text on the very same pasteboard item.
+//! exceeds their inline clipboard limit. Keep SVG, its file URL and optional HTML on one item.
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write as _};
@@ -115,11 +115,14 @@ fn store(dir: &Path, svg: &str, name: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn write_item(board: &NSPasteboard, path: &Path, svg: &str) -> bool {
+fn write_item(board: &NSPasteboard, path: &Path, svg: &str, html: Option<&str>) -> bool {
     let Some(url) = NSURL::from_file_path(path).and_then(|u| u.absoluteString()) else { return false };
     let item = NSPasteboardItem::new();
-    if !item.setData_forType(&NSData::with_bytes(svg.as_bytes()), &NSString::from_str("public.utf8-plain-text"))
+    let data = NSData::with_bytes(svg.as_bytes());
+    if !item.setData_forType(&data, &NSString::from_str("public.utf8-plain-text"))
+        || !item.setData_forType(&data, &NSString::from_str("public.svg-image"))
         || !item.setString_forType(&url, &NSString::from_str("public.file-url"))
+        || html.is_some_and(|html| !item.setString_forType(&NSString::from_str(html), &NSString::from_str("public.html")))
     {
         return false;
     }
@@ -128,9 +131,9 @@ fn write_item(board: &NSPasteboard, path: &Path, svg: &str) -> bool {
     board.writeObjects(&items)
 }
 
-pub(super) fn publish(svg: &str, name: &str) -> bool {
+pub(super) fn publish(svg: &str, name: &str, html: Option<&str>) -> bool {
     let Ok(file) = store(&cache(), svg, name) else { return false };
-    let written = write_item(&NSPasteboard::generalPasteboard(), &file, svg);
+    let written = write_item(&NSPasteboard::generalPasteboard(), &file, svg, html);
     prune_old_copies();
     written
 }
@@ -153,12 +156,15 @@ mod tests {
         assert_eq!(fs::metadata(&first).unwrap().permissions().mode() & 0o077, 0);
 
         let board = NSPasteboard::pasteboardWithUniqueName();
-        assert!(write_item(&board, &first, svg));
+        let html = "<p>Design</p>";
+        assert!(write_item(&board, &first, svg, Some(html)));
         let items = board.pasteboardItems().unwrap();
         assert_eq!(items.len(), 1);
         let item = items.firstObject().unwrap();
         let text = NSString::from_str("public.utf8-plain-text");
         assert_eq!(item.dataForType(&text).unwrap().to_vec(), svg.as_bytes());
+        assert_eq!(item.dataForType(&NSString::from_str("public.svg-image")).unwrap().to_vec(), svg.as_bytes());
+        assert_eq!(item.stringForType(&NSString::from_str("public.html")).unwrap(), NSString::from_str(html));
         let url = item.stringForType(&NSString::from_str("public.file-url")).unwrap();
         assert_eq!(url, NSURL::from_file_path(first).unwrap().absoluteString().unwrap());
         board.clearContents();

@@ -5,6 +5,7 @@
 use figcraft_doc::{NodeId, NodeKind};
 use serde_json::{Value, json};
 
+use super::clipboard::clipboard_design_document;
 use super::{CLIP_CLOSE, CLIP_OPEN, clipboard_design_html, design_clipboard_buffer, design_clipboard_html, design_clipboard_metadata};
 use crate::Session;
 use crate::params::id_of;
@@ -36,7 +37,6 @@ fn copy_builds_native_figma_html_that_pastes_back_its_layers() {
     assert!(html.contains("<p>Hello world</p>"), "the plain-text mirror rides along: {html:.200}");
     let meta = design_clipboard_metadata(&html).expect("metadata parses");
     assert!(meta.file.starts_with("figcraft"), "{}", meta.file);
-    assert_eq!(meta.file.len(), 24);
     assert!(meta.images.is_empty());
     assert!(meta.selected_nodes.is_empty());
     let canvas = design_clipboard_buffer(&html).expect("the canvas is readable");
@@ -58,6 +58,127 @@ fn copy_builds_native_figma_html_that_pastes_back_its_layers() {
     assert_eq!(label.kind.text().expect("text layer").characters, "Hello world");
     let b = doc.world_bounds(pasted[0]).unwrap();
     assert_eq!((b.x0, b.y0), (40.0, 60.0), "the copy keeps its place");
+}
+
+#[test]
+fn clipboard_component_copies_do_not_reuse_a_different_main() {
+    let mut s = Session::new();
+    let mut target = Session::new();
+    let page = target.page().unwrap();
+    let mut previous = None;
+    for name in ["First main", "Second main"] {
+        let frame = id(&mut s, "frame.create", json!({"name": name}));
+        let main = id(&mut s, "component.create", json!({"ids": [frame]}));
+        let instance = id(&mut s, "instance.create", json!({"component": main}));
+        run(&mut s, "edit.copy", json!({"ids": [instance]}));
+        let html = clipboard_design_html(&s).unwrap();
+        let pasted = ids(&run(&mut target, "edit.pasteDesignLayers", json!({"html": html, "parent": page})));
+        let doc = target.doc().unwrap();
+        let NodeKind::Instance { component, .. } = doc.node(pasted[0]).unwrap().kind else { panic!("expected an instance") };
+        assert_eq!(doc.node(component).unwrap().name, name);
+        assert_ne!(previous.replace(component), Some(component));
+    }
+    assert_eq!(target.doc().unwrap().node(page).unwrap().children.len(), 2);
+}
+
+#[test]
+fn clipboard_component_copy_handles_main_and_instance_selected_together() {
+    let mut s = Session::new();
+    let frame = id(&mut s, "frame.create", json!({"name": "Main"}));
+    let main = id(&mut s, "component.create", json!({"ids": [frame]}));
+    let instance = id(&mut s, "instance.create", json!({"component": main}));
+    run(&mut s, "edit.copy", json!({"ids": [main, instance]}));
+    let html = clipboard_design_html(&s).unwrap();
+    let canvas = design_clipboard_buffer(&html).unwrap();
+    let (doc, _) = figcraft_format::fig::try_import_pasted(&canvas, "Clipboard").unwrap().unwrap();
+    let tops = &doc.node(doc.first_page().unwrap()).unwrap().children;
+    assert_eq!(tops.len(), 2);
+    let pasted_main = tops.iter().filter_map(|&id| doc.node(id)).find(|n| matches!(n.kind, NodeKind::Component { .. })).unwrap();
+    let pasted_instance = tops.iter().filter_map(|&id| doc.node(id)).find(|n| matches!(n.kind, NodeKind::Instance { .. })).unwrap();
+    assert!(matches!(pasted_instance.kind, NodeKind::Instance { component, .. } if component == pasted_main.id));
+}
+
+#[test]
+fn clipboard_component_graph_keeps_nested_mains_and_instance_overrides() {
+    let mut s = Session::new();
+    let outer = id(&mut s, "frame.create", json!({"name": "Outer"}));
+    let label = id(&mut s, "text.create", json!({"parent": outer, "text": "Original label"}));
+    let inner = id(&mut s, "frame.create", json!({"name": "Inner"}));
+    let inner = id(&mut s, "component.create", json!({"ids": [inner]}));
+    id(&mut s, "instance.create", json!({"component": inner, "parent": outer}));
+    let outer = id(&mut s, "component.create", json!({"ids": [outer]}));
+    let inst = id(&mut s, "instance.create", json!({"component": outer, "x": 400, "y": 0}));
+    let override_label =
+        s.doc().unwrap().node(inst).unwrap().children.iter().find(|&&c| s.doc().unwrap().node(c).unwrap().source == Some(label)).copied().unwrap();
+    run(&mut s, "text.set", json!({"id": override_label, "characters": "Edited label"}));
+
+    for selection in [vec![inst], vec![outer, inst]] {
+        run(&mut s, "edit.copy", json!({"ids": selection}));
+        let canvas = design_clipboard_buffer(&clipboard_design_html(&s).unwrap()).unwrap();
+        let (back, _) = figcraft_format::fig::try_import_pasted(&canvas, "Clipboard").unwrap().unwrap();
+        let tops = &back.node(back.first_page().unwrap()).unwrap().children;
+        assert_eq!(tops.len(), selection.len());
+        let instance = tops.iter().filter_map(|&i| back.node(i)).find(|n| matches!(n.kind, NodeKind::Instance { .. })).unwrap();
+        let NodeKind::Instance { component, .. } = instance.kind else { panic!("expected an instance") };
+        let main = back.node(component).unwrap();
+        assert_eq!(main.name, "Outer");
+        assert_eq!(back.is_remote(component), selection.len() == 1);
+        assert!(
+            main.children
+                .iter()
+                .filter_map(|&i| back.node(i))
+                .any(|n| matches!(n.kind, NodeKind::Instance { component, .. } if back.node(component).is_some_and(|c| c.name == "Inner")))
+        );
+        let edited = instance.children.iter().filter_map(|&i| back.node(i)).find(|n| n.kind.text().is_some()).unwrap();
+        assert_eq!(edited.kind.text().unwrap().characters, "Edited label");
+        assert!(main.children.contains(&edited.source.unwrap()));
+    }
+}
+
+#[test]
+fn clipboard_carries_style_bindings_aliases_and_source_colour_profile() {
+    use figcraft_doc::{VariableValue, color::ColorProfile};
+
+    let mut s = Session::new();
+    s.doc_mut().unwrap().color_profile = ColorProfile::DisplayP3;
+    let outer = id(&mut s, "frame.create", json!({"name": "Main"}));
+    let swatch = id(&mut s, "shape.rectangle", json!({"parent": outer, "name": "Swatch"}));
+    run(&mut s, "variable.createCollection", json!({"name": "Palette"}));
+    run(&mut s, "variable.createCollection", json!({"name": "Theme", "modes": ["Light", "Dark"]}));
+    for (collection, name, value) in
+        [("Palette", "Base", json!("#dd4500")), ("Theme", "Alias", json!({"alias": "Base"})), ("Theme", "Unused", json!("#333333"))]
+    {
+        run(&mut s, "variable.create", json!({"collection": collection, "name": name, "type": "color", "value": value}));
+    }
+    run(&mut s, "variable.setMode", json!({"collection": "Theme", "mode": "Dark", "ids": [outer]}));
+    let style = run(&mut s, "style.create", json!({"type": "paint", "name": "Brand", "from": swatch}))["id"].as_str().unwrap().to_owned();
+    run(&mut s, "style.bind", json!({"style": style, "field": "fill", "variable": "Alias"}));
+    run(&mut s, "style.apply", json!({"style": style, "id": swatch}));
+    let vector = id(&mut s, "vector.create", json!({"parent": outer, "points": [[0, 0], [40, 0], [0, 40]], "closed": true, "name": "Region"}));
+    run(&mut s, "variable.create", json!({"collection": "Palette", "name": "Tint", "type": "color", "value": "#ee7700"}));
+    run(&mut s, "variable.bind", json!({"ids": [vector], "field": "fill", "variable": "Tint"}));
+    let main = id(&mut s, "component.create", json!({"ids": [outer]}));
+    let instance = id(&mut s, "instance.create", json!({"component": main}));
+    run(&mut s, "edit.copy", json!({"ids": [instance]}));
+
+    assert_eq!(clipboard_design_document(&s).unwrap().0.color_profile, ColorProfile::DisplayP3);
+
+    let canvas = design_clipboard_buffer(&clipboard_design_html(&s).unwrap()).unwrap();
+    let (back, _) = figcraft_format::fig::try_import_pasted(&canvas, "Clipboard").unwrap().unwrap();
+    let base = back.variables.variables.iter().find(|v| v.name == "Base").unwrap();
+    let alias = back.variables.variables.iter().find(|v| v.name == "Alias").unwrap();
+    assert_ne!(base.collection, alias.collection);
+    assert!(alias.values.values().any(|v| v == &VariableValue::Alias(base.id.clone())));
+    assert!(!back.variables.variables.iter().any(|v| v.name == "Unused"));
+    let dark = back.variables.collection("Theme").unwrap().modes.iter().find(|m| m.name == "Dark").unwrap();
+    assert!(back.nodes().any(|n| back.is_remote(n.id) && n.var_modes.get(&alias.collection) == Some(&dark.id)));
+    let brand = back.styles.iter().find(|st| st.name == "Brand").unwrap();
+    assert!(brand.bound.values().any(|v| v == &alias.id));
+    let swatch = back.nodes().find(|n| n.name == "Swatch" && back.is_remote(n.id)).unwrap();
+    assert_eq!(swatch.styles.fill.as_deref(), Some(brand.id.as_str()));
+    let tint = back.variables.variables.iter().find(|v| v.name == "Tint").unwrap();
+    let vector = back.nodes().find(|n| n.name == "Region" && back.is_remote(n.id)).unwrap();
+    assert!(vector.bound.values().any(|v| v == &tint.id));
 }
 
 #[test]

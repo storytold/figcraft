@@ -255,7 +255,7 @@ fn used_components(doc: &Document, root: NodeId) -> BTreeSet<NodeId> {
     out
 }
 
-fn component_refs(doc: &Document, n: &Node, out: &mut BTreeSet<NodeId>) {
+pub(crate) fn component_refs(doc: &Document, n: &Node, out: &mut BTreeSet<NodeId>) {
     match &n.kind {
         NodeKind::Instance { component, props } => {
             out.insert(*component);
@@ -1173,7 +1173,7 @@ fn remap_definition_props(props: &mut BTreeMap<String, PropDef>, map: &BTreeMap<
 /// parents, instance mains and prototype destinations; this maps the rest: mirrored layers,
 /// instance swap properties and (with `styles` and `vars`) style links, variable bindings and
 /// explicit modes; references the maps don't know are dropped (bindings with their values kept).
-fn localize(
+pub(crate) fn localize(
     n: &mut Node,
     src: &Document,
     map: &BTreeMap<NodeId, NodeId>,

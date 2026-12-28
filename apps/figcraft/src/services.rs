@@ -917,14 +917,19 @@ impl Services for Desktop {
             ctx.copy_text(s.to_string());
         }
     }
-    /// A design copy goes out as native HTML so design apps paste editable layers, with `alt_text`
-    /// as the plain-text flavour for apps that only read text (#1917).
-    fn clipboard_set_design(&mut self, html: &str, alt_text: &str) -> bool {
-        self.clipboard.as_mut().is_some_and(|c| c.set().html(html, Some(alt_text)).is_ok())
+    fn clipboard_supports_design(&self) -> bool {
+        self.clipboard.is_some()
+    }
+    fn clipboard_set_design(&mut self, html: &str, text: &str, _svg: Option<(&str, &str)>) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some((svg, name)) = _svg {
+            return svg_clipboard::publish(svg, name, Some(html));
+        }
+        self.clipboard.as_mut().is_some_and(|c| c.set().html(html, Some(text)).is_ok())
     }
     #[cfg(target_os = "macos")]
     fn clipboard_set_svg(&mut self, svg: &str, name: &str) {
-        if !svg_clipboard::publish(svg, name) {
+        if !svg_clipboard::publish(svg, name, None) {
             self.clipboard_set_text(svg);
         }
     }

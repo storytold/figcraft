@@ -63,15 +63,18 @@ fn clipboard_export_writes_the_paste_fields_figma_reads() {
     // The paste fields are on the message itself, not written as a layer.
     assert!(nodes.iter().all(|n| n.get("pasteID").is_none() && n.get("pasteFileKey").is_none()));
 
-    // A zero paste id is still refused by Figma's reader: it's clamped to a valid one.
-    let clamped = clip(&doc, "testFileKey", 0);
-    let (schema, body) = decode_canvas(&clamped).unwrap();
-    let msg = schema.decode_message(schema.find("Message").unwrap(), &body).unwrap();
-    assert!(msg.get("pasteID").and_then(Kv::f64).is_some_and(|id| id > 0.0));
+    for id in [0, 0x8000_0000] {
+        let clamped = clip(&doc, "testFileKey", id);
+        let (schema, body) = decode_canvas(&clamped).unwrap();
+        let msg = schema.decode_message(schema.find("Message").unwrap(), &body).unwrap();
+        assert!(msg.get("pasteID").and_then(Kv::f64).is_some_and(|id| id > 0.0));
+    }
+    assert_ne!(super::clipboard_paste_id(), super::clipboard_paste_id());
 }
 
 #[test]
 fn clipboard_export_writes_laid_out_glyphs_for_text_layers() {
+    figcraft_text::scan_system_fonts();
     let (doc, td) = titled_doc();
     let layout = figcraft_text::layout(&td, None, None);
     let canvas = clip(&doc, "testFileKey", 7);

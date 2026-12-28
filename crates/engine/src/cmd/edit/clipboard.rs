@@ -131,16 +131,35 @@ fn clip_base64(text: &str) -> Option<Vec<u8>> {
 /// base64 between [`CLIP_OPEN`] and [`CLIP_CLOSE`]. This gives those bytes, or `None` when the HTML
 /// holds no readable design data (it may just mention the marker).
 pub fn design_clipboard_buffer(html: &str) -> Option<Vec<u8>> {
-    let start = html.find(CLIP_OPEN)? + CLIP_OPEN.len();
-    let len = html.get(start..)?.find(CLIP_CLOSE)?;
-    let bytes = clip_base64(html.get(start..start + len)?)?;
+    let bytes = clip_base64(clipboard_canvas_span(html)?)?;
     figcraft_format::fig::is_fig(&bytes).then_some(bytes)
+}
+
+fn clipboard_canvas_span(html: &str) -> Option<&str> {
+    Some(html.split_once(CLIP_OPEN)?.1.split_once(CLIP_CLOSE)?.0)
+}
+
+/// Match the design payload without depending on clipboard bridges' HTML wrappers.
+pub fn design_clipboard_fingerprint(html: &str) -> Option<[u8; 32]> {
+    use sha2::{Digest as _, Sha256};
+    let canvas = clipboard_canvas_span(html)?;
+    let metadata = html.split_once(META_OPEN)?.1.split_once(META_CLOSE)?.0;
+    if canvas.len() > MAX_CLIP_BASE64 || metadata.len() > MAX_CLIP_METADATA {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(metadata);
+    hash.update([0]);
+    hash.update(canvas);
+    Some(hash.finalize().into())
 }
 
 /// The markers around the copy's metadata (base64 of a JSON object) in the clipboard's HTML.
 const META_OPEN: &str = "(figmeta)";
 
 const META_CLOSE: &str = "(/figmeta)";
+
+const MAX_CLIP_METADATA: usize = 8 * 1024 * 1024;
 
 /// The clipboard's HTML for a FigCraft copy, as Figma's own copy writes it (#1917): the metadata
 /// span (the file key the layer ids belong to) and the canvas span (a `.fig` message with the
@@ -153,19 +172,11 @@ const META_CLOSE: &str = "(/figmeta)";
 pub fn design_clipboard_html(doc: &Document, layers: &[NodeId], text: &str) -> Option<String> {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD;
-    // The file key: Figma accepts any value; a key of the copy's own keeps ids apart between
-    // copies. Figma only allows letters, digits, `-` and `_`.
-    let file_key = {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for id in layers {
-            h ^= id.0;
-            h = h.wrapping_mul(0x1000_0000_01b3);
-        }
-        format!("figcraft{h:016x}")
-    };
     if layers.is_empty() {
         return None;
     }
+    // ponytail: layer GUIDs are local to each export. Reuse source-file keys only with stable GUIDs.
+    let file_key = format!("figcraft{}", figcraft_doc::NodeGuid::fresh());
     let paste_id = figcraft_format::fig::clipboard_paste_id();
     let (canvas, _warnings) = figcraft_format::fig::export_clipboard(doc, &file_key, paste_id).ok()?;
     let meta = serde_json::json!({
@@ -190,88 +201,91 @@ pub fn design_clipboard_html(doc: &Document, layers: &[NodeId], text: &str) -> O
 /// them, the main components their instances use, and the styles and variables they bind, so the
 /// paste keeps its components and bindings. `None` when nothing was copied.
 pub fn clipboard_design_html(s: &Session) -> Option<String> {
+    let (scratch, top) = clipboard_design_document(s)?;
+    let text = clipboard_plain_text(&scratch, &top);
+    design_clipboard_html(&scratch, &top, &text)
+}
+
+pub(super) fn clipboard_design_document(s: &Session) -> Option<(Document, Vec<NodeId>)> {
     let (nodes, images) = (&s.clipboard.nodes, &s.clipboard.images);
     if nodes.is_empty() {
         return None;
     }
     let source = s.clipboard.source.as_deref().or_else(|| s.doc().ok())?;
     let mut scratch = Document::new("Clipboard");
+    scratch.color_profile = source.color_profile;
     let page = scratch.current_page?;
-    for (k, v) in images {
-        scratch.images.insert(k.clone(), v.clone());
+    let mut clip_images = images.clone();
+    let helpers = clipboard_components(source, nodes)?;
+    for (_, sub) in &helpers {
+        collect_images(source, sub, &mut clip_images);
     }
-    // The main components the copied instances use, if they are not part of the copy itself.
-    let mut mains: Vec<NodeId> = Vec::new();
-    for (_, sub) in nodes {
-        for n in sub {
-            if let NodeKind::Instance { component, .. } = &n.kind
-                && source.node(*component).is_some_and(|c| matches!(c.kind, NodeKind::Component { .. }))
-                && !mains.contains(component)
-                && !nodes.iter().any(|(r, _)| r == component)
-            {
-                mains.push(*component);
-            }
-        }
-    }
-    // Styles and variables the layers (and the mains) link to.
-    let linked: Vec<&Node> = nodes.iter().flat_map(|(_, sub)| sub.iter()).chain(mains.iter().filter_map(|m| source.node(*m))).collect();
-    let mut style_ids: Vec<String> = Vec::new();
-    for n in &linked {
-        for st in source_style_links(n) {
-            if !style_ids.contains(&st) {
-                style_ids.push(st);
-            }
-        }
-    }
-    scratch.styles = source.styles.iter().filter(|st| style_ids.iter().any(|id| id == &st.id)).cloned().collect();
-    let mut var_ids: Vec<String> = Vec::new();
-    for n in &linked {
-        for v in n.bound.values() {
-            if !var_ids.contains(v) {
-                var_ids.push(v.clone());
-            }
-        }
-    }
-    for v in &source.variables.variables {
-        if var_ids.iter().any(|id| id == &v.id) && !scratch.variables.variables.iter().any(|x| x.id == v.id) {
-            scratch.variables.variables.push(v.clone());
-        }
-    }
-    for c in &source.variables.collections {
-        if scratch.variables.variables.iter().any(|v| v.collection == c.id) && !scratch.variables.collections.iter().any(|x| x.id == c.id) {
-            scratch.variables.collections.push(c.clone());
-        }
-    }
-    // The copied layers on the first page; mains the copy needs on a helper page, which the
-    // clipboard export sends as a hidden internal-only canvas so they aren't pasted themselves.
+    scratch.images.extend(clip_images);
+    let linked = || nodes.iter().chain(&helpers).flat_map(|(_, sub)| sub);
+    // One map also covers references between selected roots and hidden component subtrees.
+    let map: BTreeMap<_, _> = linked().map(|n| (n.id, scratch.alloc_id())).collect();
+    let style_ids: BTreeSet<&String> = linked().flat_map(crate::library::style_links).collect();
+    scratch.styles = source.styles.iter().filter(|st| style_ids.contains(&st.id)).cloned().collect();
+    let bound = linked().flat_map(Node::bound_variables).cloned();
+    let var_ids = crate::library::alias_closure(&source.variables, bound.chain(scratch.styles.iter().flat_map(|st| st.bound.values().cloned())));
+    scratch.variables.variables = source.variables.variables.iter().filter(|v| var_ids.contains(&v.id)).cloned().collect();
+    let collections: BTreeSet<_> =
+        scratch.variables.variables.iter().map(|v| &v.collection).chain(linked().flat_map(|n| n.var_modes.keys())).collect();
+    scratch.variables.collections = source.variables.collections.iter().filter(|c| collections.contains(&c.id)).cloned().collect();
+
+    let helper = if helpers.is_empty() { page } else { scratch.add_page("Internal Only Canvas") };
     let mut top: Vec<NodeId> = Vec::new();
-    for (root, sub) in nodes {
-        let map: BTreeMap<NodeId, NodeId> = sub.iter().map(|n| (n.id, scratch.alloc_id())).collect();
-        top.push(scratch.paste_nodes(sub, &map, *root, page, None).ok()?);
-    }
-    if !mains.is_empty() {
-        let helper = scratch.add_page("Internal Only Canvas");
-        let mut remap: BTreeMap<NodeId, NodeId> = BTreeMap::new();
-        for main in mains {
-            let sub: Vec<Node> = source.subtree(main).into_iter().filter_map(|i| source.node(i).cloned()).collect();
-            let map: BTreeMap<NodeId, NodeId> = sub.iter().map(|n| (n.id, scratch.alloc_id())).collect();
-            let new_main = scratch.paste_nodes(&sub, &map, main, helper, None).ok()?;
-            remap.insert(main, new_main);
+    for ((root, sub), parent) in nodes.iter().map(|tree| (tree, page)).chain(helpers.iter().map(|tree| (tree, helper))) {
+        let mut sub = sub.clone();
+        for n in &mut sub {
+            crate::library::localize(n, source, &map, None, None);
         }
-        // Instances in the copied layers still name the source file's main; point them at the
-        // helper copy so the clipboard canvas keeps them as instances.
-        let placed: Vec<NodeId> = scratch.ids().collect();
-        for id in placed {
-            if let Ok(n) = scratch.get_mut(id)
-                && let NodeKind::Instance { component, .. } = &mut n.kind
-                && let Some(new_main) = remap.get(component)
-            {
-                *component = *new_main;
+        let placed = scratch.paste_nodes(&sub, &map, *root, parent, None).ok()?;
+        if parent == page {
+            top.push(placed);
+        }
+    }
+    Some((scratch, top))
+}
+
+/// Mains reachable from the copy, including nested instances and component swap targets.
+fn clipboard_components(source: &Document, nodes: &[(NodeId, Vec<Node>)]) -> Option<Vec<(NodeId, Vec<Node>)>> {
+    let selected: BTreeSet<_> = nodes.iter().flat_map(|(_, sub)| sub.iter().map(|n| n.id)).collect();
+    let selection_ancestors: BTreeSet<_> = nodes.iter().flat_map(|(root, _)| source.ancestors(*root)).collect();
+    let mut seen = selected.clone();
+    let mut pending = BTreeSet::new();
+    for n in nodes.iter().flat_map(|(_, sub)| sub) {
+        crate::library::component_refs(source, n, &mut pending);
+    }
+    let mut helpers = BTreeMap::new();
+    while let Some(main) = pending.pop_first() {
+        if seen.contains(&main) || !source.node(main).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. })) {
+            continue;
+        }
+        let root = crate::library::asset_root(source, main).unwrap_or(main);
+        let root = if selection_ancestors.contains(&root) { main } else { root };
+        let ids = source.subtree(root);
+        if ids.iter().any(|id| selected.contains(id)) {
+            // The main is already among selected roots; reuse that single editable copy.
+            if ids.iter().all(|id| selected.contains(id)) {
+                continue;
+            }
+            // ponytail: use the clipboard fallback for partial overlap; it needs two ID maps.
+            return None;
+        }
+        let sub: Vec<_> = ids.into_iter().filter_map(|id| source.node(id).cloned()).collect();
+        for n in &sub {
+            if seen.insert(n.id) {
+                crate::library::component_refs(source, n, &mut pending);
             }
         }
+        let nested: Vec<_> = helpers.keys().copied().filter(|id| source.is_ancestor(root, *id)).collect();
+        for id in nested {
+            helpers.remove(&id);
+        }
+        helpers.insert(root, sub);
     }
-    let text = clipboard_plain_text(&scratch, &top);
-    design_clipboard_html(&scratch, &top, &text)
+    Some(helpers.into_iter().collect())
 }
 
 /// The text mirror of a copy: the text layers' characters, else the layer names, else "figcraft".
@@ -288,28 +302,6 @@ fn clipboard_plain_text(doc: &Document, ids: &[NodeId]) -> String {
     }
     let names: Vec<&str> = ids.iter().filter_map(|i| doc.node(*i)).map(|n| n.name.as_str()).filter(|n| !n.is_empty()).collect();
     if names.is_empty() { "figcraft".into() } else { names.join("\n") }
-}
-
-/// The style ids a layer links to (fill, stroke, effect, grid, text, and the styles on its text
-/// runs), as [`crate::library::style_links`] gives them for a layer of the source file.
-fn source_style_links(n: &Node) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let own = [&n.styles.fill, &n.styles.stroke, &n.styles.effect, &n.styles.grid, &n.styles.text].into_iter().flatten();
-    for id in own {
-        if !out.contains(id) {
-            out.push(id.clone());
-        }
-    }
-    if let Some(t) = n.kind.text() {
-        for s in std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)) {
-            if let Some(id) = &s.style_id
-                && !out.contains(id)
-            {
-                out.push(id.clone());
-            }
-        }
-    }
-    out
 }
 
 /// The key of the file the layers were copied from, from the metadata span of the clipboard's
@@ -332,7 +324,7 @@ pub fn design_clipboard_metadata(html: &str) -> Option<DesignClipboardMetadata> 
     let len = html.get(start..)?.find(META_CLOSE)?;
     let span = html.get(start..start + len)?;
     // Checked before the span is copied: the HTML may be hundreds of megabytes.
-    if span.len() > 8 * 1024 * 1024 {
+    if span.len() > MAX_CLIP_METADATA {
         return None;
     }
     let b64: String = span.chars().filter(|c| !c.is_ascii_whitespace()).collect();

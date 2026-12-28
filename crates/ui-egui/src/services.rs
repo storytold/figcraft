@@ -83,10 +83,12 @@ pub trait Services {
     fn clipboard_set_svg(&mut self, svg: &str, _name: &str) {
         self.clipboard_set_text(svg);
     }
-    /// A native design copy: Figma's HTML payload plus a plain-text alternative. Returns whether
-    /// the HTML was written; `false` leaves the copy to the SVG or text mirror.
-    fn clipboard_set_design(&mut self, html: &str, alt_text: &str) -> bool {
-        let _ = (html, alt_text);
+    /// Whether Copy/Cut should build the native design payload at all.
+    fn clipboard_supports_design(&self) -> bool {
+        false
+    }
+    /// Write the design HTML and its text/SVG fallback as one clipboard item.
+    fn clipboard_set_design(&mut self, _html: &str, _text: &str, _svg: Option<(&str, &str)>) -> bool {
         false
     }
     /// Give native services access to the window context for platform clipboard output.

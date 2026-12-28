@@ -39,7 +39,7 @@ mod vector_clipboard_tests;
 
 pub use clipboard::{
     CLIP_CLOSE, CLIP_OPEN, DesignClipboardMetadata, clipboard_design_html, copy_to_clipboard, design_clipboard_buffer, design_clipboard_file,
-    design_clipboard_html, design_clipboard_metadata, paste_into,
+    design_clipboard_fingerprint, design_clipboard_html, design_clipboard_metadata, paste_into,
 };
 pub(crate) use clipboard::{apply_copied_props, copied};
 use clipboard::{copy, copy_props, copy_props_of, cut, paste, paste_design_layers, paste_over, paste_props, paste_replace};

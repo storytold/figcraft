@@ -1,3 +1,4 @@
+use figcraft_engine::cmd::edit::{design_clipboard_buffer, design_clipboard_fingerprint, design_clipboard_metadata};
 use serde_json::Value;
 
 use super::{FigApp, dev_mode_refuses, json};
@@ -63,23 +64,23 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
     if sys_text.as_deref().is_some_and(|t| crate::widgets::style_picker::paste_style(app, t)) {
         return;
     }
-    // The text matching `last_copy` means the system clipboard still holds what we mirrored only
-    // while the engine clipboard is the one we mirrored. A control-channel copy changes the engine
-    // clipboard without writing the system clipboard, so its generation no longer matches and the
-    // user's own text is pasted instead of the programmatic selection.
-    let ours = sys_text.as_deref().is_some_and(|t| our_copy(app, t));
-    // Only HTML that holds readable design data takes this path; other HTML pastes as before. Our
-    // own copy is already in the engine clipboard (with images and bindings intact), so a self-paste
-    // keeps using it instead of re-reading the HTML mirror.
     let html = app.services.clipboard_get_html();
-    if !ours && let Some((html, bytes)) = html.as_deref().and_then(|h| figcraft_engine::cmd::edit::design_clipboard_buffer(h).map(|bytes| (h, bytes)))
-    {
+    // Matching text is not enough to identify a native copy: two designs can have the same text.
+    let own_design = app.ui.last_copy.is_some()
+        && app.ui.last_copy_generation == app.session.clipboard.layers_generation
+        && app.ui.last_design_copy.is_some_and(|last| html.as_deref().and_then(design_clipboard_fingerprint) == Some(last));
+    if own_design {
+        if !dev_mode_refuses(app, "edit.paste") {
+            app.run("edit.paste", at.map_or(json!({}), |(x, y)| json!({"x": x, "y": y})));
+        }
+        return;
+    }
+    let ours = sys_text.as_deref().is_some_and(|t| our_copy(app, t));
+    if let Some((html, bytes)) = html.as_deref().and_then(|h| design_clipboard_buffer(h).map(|bytes| (h, bytes))) {
         if dev_mode_refuses(app, "edit.paste") {
             return;
         }
-        let source = figcraft_engine::cmd::edit::design_clipboard_metadata(html);
-        let text = sys_text.map(|t| t.into_owned()).unwrap_or_default();
-        crate::design_paste::paste(app, bytes, source, text, at);
+        crate::design_paste::paste(app, bytes, design_clipboard_metadata(html), at);
         return;
     }
     let (cx, cy) = at.or_else(|| app.session.ds().ok().map(|d| (d.view.cx, d.view.cy))).unwrap_or((0.0, 0.0));
@@ -101,10 +102,14 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
         } else {
             let text = sys_text.as_deref();
             // A successful vector paste has no need to decode a potentially large bitmap preview.
-            let svg_error = match paste_svg_flavors(app, text, html.as_deref(), (cx, cy), at.is_none()) {
-                Ok(true) => return,
-                Ok(false) => None,
-                Err(e) => Some(e),
+            let svg_error = if ours {
+                None
+            } else {
+                match paste_svg_flavors(app, text, html.as_deref(), (cx, cy), at.is_none()) {
+                    Ok(true) => return,
+                    Ok(false) => None,
+                    Err(e) => Some(e),
+                }
             };
             let pixels = clipboard_pixels(app);
             if pixels.is_none()

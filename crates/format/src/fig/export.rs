@@ -314,7 +314,7 @@ pub fn export_clipboard(doc: &Document, file_key: &str, paste_id: u32) -> Result
         .map(|p| p.children.iter().filter_map(|c| x.ids.get(c)).map(|l| guid(LAYERS, *l)).collect())
         .unwrap_or_default();
     let mut extra: Fields = vec![
-        ("pasteID", int(i64::from(paste_id.max(1) & 0x7FFF_FFFF))),
+        ("pasteID", int(i64::from((paste_id & 0x7FFF_FFFF).max(1)))),
         ("pasteFileKey", s(file_key)),
         ("pasteIsPartiallyOutsideEnclosingFrame", b(false)),
         ("pastePageId", page_guid.clone()),
@@ -343,11 +343,13 @@ pub fn export_clipboard(doc: &Document, file_key: &str, paste_id: u32) -> Result
 /// A paste id for Figma's clipboard message (and the HTML metadata beside it): any positive number
 /// works; a fresh one per copy keeps a later paste from being taken for the same one.
 pub fn clipboard_paste_id() -> u32 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    // 31 bits, non-zero: a positive `int` that fits Figma's field.
-    let v = (now as u32) ^ (std::process::id().rotate_left(7)) ^ 0x5EED_1234;
-    v.max(1) & 0x7FFF_FFFF
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+    };
+    static NEXT: OnceLock<AtomicU32> = OnceLock::new();
+    let next = NEXT.get_or_init(|| AtomicU32::new(figcraft_doc::NodeGuid::fresh().0 as u32 % i32::MAX as u32));
+    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| Some((id + 1) % i32::MAX as u32)).unwrap_or_default() + 1
 }
 
 /// The zip around `canvas.fig`.

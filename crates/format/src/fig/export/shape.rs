@@ -460,7 +460,7 @@ impl<'d> Exporter<'d> {
         let (w, h) = size.unwrap_or((f64::INFINITY, f64::INFINITY));
         let width = (td.auto_resize != TextAutoResize::WidthAndHeight && w.is_finite() && w > 0.0).then_some(w);
         let height = (td.truncates() && h.is_finite() && h > 0.0).then_some(h);
-        let layout = figcraft_text::layout(td, width, height);
+        let layout = figcraft_text::layout_with_spaces(td, width, height);
         if layout.glyphs.is_empty() {
             return None;
         }
@@ -476,12 +476,15 @@ impl<'d> Exporter<'d> {
             if g.rtl { g.x + g.advance * (1.0 - part) } else { g.x + g.advance * part }
         };
         let mut offsets = vec![f64::NAN; utf16_len];
-        let mut glyphs: Vec<(u32, Kv<'static>)> = Vec::with_capacity(layout.glyphs.len() + chars.len());
+        let mut glyphs: Vec<(u32, Kv<'static>)> = Vec::with_capacity(layout.glyphs.len());
         for g in &layout.glyphs {
             let em = if g.face.upem > 0.0 { g.face.upem } else { 1.0 };
-            let outline = g.face.outline_at(g.gid, &g.coords);
-            let path = Affine::new([1.0 / em, 0.0, 0.0, -1.0 / em, 0.0, 0.0]) * &*outline;
-            let mut commands = path_blob(&path);
+            let mut commands = if g.gid == 0 && chars.get(g.char_start).is_some_and(|ch| ch.is_whitespace() || *ch == '\u{200B}') {
+                Vec::new()
+            } else {
+                let outline = g.face.outline_at(g.gid, &g.coords);
+                path_blob(&(Affine::scale_non_uniform(1.0 / em, -1.0 / em) * &*outline))
+            };
             if commands.is_empty() {
                 commands.push(0);
             }
@@ -508,47 +511,20 @@ impl<'d> Exporter<'d> {
             }
             glyphs.push((first, o(fields)));
         }
-        // The text shaper omits spaces because they have no outline. Figma still expects one glyph
-        // entry per space, with an empty path blob and its real advance, or following characters
-        // land at the wrong indices and spacing collapses.
-        for (i, _) in chars.iter().enumerate().filter(|(_, ch)| ch.is_whitespace() && **ch != '\n' && **ch != '\r' && **ch != '\u{2028}') {
-            let (x, line_index) = layout.caret(i);
-            let Some(line) = layout.lines.get(line_index) else { continue };
-            let next_x = if i < line.char_end { layout.caret(i + 1).0 } else { line.x + line.width };
-            let style = td.style_at(i);
-            let style_id = styles.iter().position(|s| **s == *style).map_or(0, |i| i as u32 + 1);
-            let first = char_utf16(i)?;
-            let start = first as usize;
-            let end = char_utf16(i + 1)? as usize;
-            for offset in offsets.get_mut(start..end)? {
-                *offset = x;
-            }
-            let mut fields = vec![
-                ("commandsBlob", u(self.blob(vec![0])?)),
-                ("position", xy(x, line.baseline + dy)),
-                ("fontSize", fl(style.font_size)),
-                ("firstCharacter", u(first)),
-                ("advance", fl(if style.font_size > 0.0 { (next_x - x).abs() / style.font_size } else { 0.0 })),
-                ("rotation", fl(0.0)),
-            ];
-            if style_id != 0 {
-                fields.push(("styleID", u(style_id)));
-            }
-            glyphs.push((first, o(fields)));
-        }
         glyphs.sort_by_key(|(first, _)| *first);
         // One baseline per laid-out line.
         let baselines: Option<Vec<Kv<'static>>> = layout
             .lines
             .iter()
             .map(|l| {
+                let end = l.char_end - usize::from(l.char_end > l.char_start && matches!(chars.get(l.char_end - 1), Some('\n' | '\u{2028}')));
                 Some(o(vec![
                     ("position", xy(l.x, l.baseline + dy)),
                     ("width", fl(l.width)),
                     ("lineY", fl(l.top + dy)),
                     ("lineHeight", fl(l.height)),
                     ("firstCharacter", u(char_utf16(l.char_start)?)),
-                    ("endCharacter", u(char_utf16(l.char_end)?)),
+                    ("endCharacter", u(char_utf16(end)?)),
                     ("lineAscent", fl(l.baseline - l.top)),
                 ]))
             })
