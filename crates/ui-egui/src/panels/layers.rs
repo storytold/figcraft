@@ -90,6 +90,18 @@ pub fn node_icon(doc: &Document, id: NodeId) -> Icon {
     }
 }
 
+/// Keep the square layer mark legible even for a very thin rectangle. Its corners are
+/// proportional to the layer's shorter side, with the same fitting and style as on the canvas.
+fn rectangle_mark(painter: &egui::Painter, rect: Rect, n: &figcraft_doc::Node, color: Color32) {
+    let c = &n.corners;
+    let side = n.width.min(n.height);
+    let bounds = rect.shrink(2.0);
+    let size = f64::from(bounds.width());
+    let radii = c.radii.map(|r| if side > 0.0 { r / side * size } else { 0.0 });
+    let path = figcraft_geom::styled_rect(size, size, radii, c.smoothing, c.style);
+    icons::paint_outlines(painter, bounds, size, &[(&path, false)], color, icons::ICON_STROKE);
+}
+
 /// The slim icon rail at the far left: main menu, File, Assets, Variables. Returns whether one of
 /// its controls has the keyboard.
 pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
@@ -1630,7 +1642,11 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
             let shown = n.visible && !row.dimmed;
             let icon_col = row_color(&t, is_comp || icon == Icon::Slot, shown, t.icon, t.text_tertiary);
             let icon_rect = Rect::from_center_size(pos2(fx(x0 + 22.0), r.center().y), vec2(14.0, 14.0));
-            icons::paint(ui.painter(), icon_rect, icon, icon_col);
+            if icon == Icon::Rectangle {
+                rectangle_mark(ui.painter(), icon_rect, n, icon_col);
+            } else {
+                icons::paint(ui.painter(), icon_rect, icon, icon_col);
+            }
             let name_x = x0 + 36.0;
             let (buttons_end, buttons) = row_buttons(rr, ui.clip_rect(), name_x, rtl);
             let toggles = swept_state(ui, r, row, n, &mut sweep);
