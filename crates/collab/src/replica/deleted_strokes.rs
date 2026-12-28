@@ -76,6 +76,10 @@ impl DeletedStrokes {
         self.0.is_empty()
     }
 
+    pub(crate) fn contains(&self, id: NodeId) -> bool {
+        self.0.contains_key(&id)
+    }
+
     /// Bound both the number of deleted layers and the total number of saved
     /// overrides. An old peer cannot restore a partial set as if it were complete.
     pub(crate) fn prune(&mut self, guids: &BTreeMap<NodeId, NodeGuid>) {

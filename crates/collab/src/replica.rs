@@ -344,6 +344,8 @@ impl Replica {
                         out.deleted_strokes.capture(n, edges_left);
                         if let Some(r) = &n.repeat {
                             out.deleted_repeats.insert(*g, r.clone());
+                        } else {
+                            out.deleted_repeats.remove(g);
                         }
                     }
                 }

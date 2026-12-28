@@ -152,7 +152,7 @@ fn segment_stroke_returns_on_legacy_undo_after_restarting_a_session_or_branch() 
 #[test]
 fn segment_stroke_branch_recovery_keeps_the_deletion_and_paint_in_one_record() {
     use crate::message::{BranchReq, decode, encode};
-    use figcraft_doc::{SegmentStroke, VectorNetwork};
+    use figcraft_doc::{Repeat, RepeatKind, SegmentStroke, VectorNetwork};
     use figcraft_geom::Point;
     for action in ["create", "edit", "update"] {
         let (mut d, page, _) = doc();
@@ -160,7 +160,15 @@ fn segment_stroke_branch_recovery_keeps_the_deletion_and_paint_in_one_record() {
         let id = d.create(page, NodeKind::Vector { network: net.clone().into() }, "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
         net.segments[0].stroke = Some(SegmentStroke { color: None, weight: Some(6.0) });
         let value = Json::of(&NodeKind::Vector { network: net.into() }).unwrap();
-        let changes = vec![Change::Set { id, prop: Prop::Kind, value }, Change::Delete { id }];
+        let group = d.create(page, NodeKind::Group, "Ring", 0.0, 0.0, 10.0, 10.0).unwrap();
+        let repeat = |count| Some(Box::new(Repeat { kind: RepeatKind::Radial, count, offset: 20.0 }));
+        d.get_mut(group).unwrap().repeat = repeat(8);
+        let changes = vec![
+            Change::Set { id, prop: Prop::Kind, value },
+            Change::Delete { id },
+            Change::Set { id: group, prop: Prop::Repeat, value: Json::of(&repeat(12)).unwrap() },
+            Change::Delete { id: group },
+        ];
         let mut s = Server::new(d, "tok", Limits::default());
         let editor = join(&mut s).id();
         let create =
@@ -179,6 +187,9 @@ fn segment_stroke_branch_recovery_keeps_the_deletion_and_paint_in_one_record() {
         let expected = s.state().unwrap();
         let (base, head) = expected.branch_deleted_strokes.get("b1").unwrap();
         assert!(!head.is_empty() && (action != "update" || !base.is_empty()));
+        assert_eq!(expected.branch_deleted_repeats["b1"][&group].count, 12, "live branch {action}");
+        let from_snapshot = Server::restore(expected.clone(), "tok", Limits::default()).unwrap();
+        assert_eq!(from_snapshot.state().unwrap().branch_deleted_repeats, expected.branch_deleted_repeats, "snapshot {action}");
         // A crash leaves just the first complete record on disk.
         let bytes = encode(&s.take_journal().into_iter().next().unwrap()).unwrap();
         let mut recovered = Server::restore(initial, "tok", Limits::default()).unwrap();
@@ -221,6 +232,7 @@ fn legacy_undo_rejects_lost_edges_but_a_new_generation_starts_clean() {
 
 #[test]
 fn legacy_vector_replacement_cannot_erase_a_segment_stroke() {
+    use crate::message::{BranchEvent, BranchReq};
     use figcraft_doc::{SegmentStroke, VectorNetwork};
     use figcraft_geom::Point;
     let (mut d, page, _) = doc();
@@ -240,6 +252,21 @@ fn legacy_vector_replacement_cannot_erase_a_segment_stroke() {
     let (reason, fixes) = rejected(&mut s, old, vec![replace.clone()]);
     assert!(reason.contains("segment"), "{reason}");
     assert!(!fixes.is_empty());
+    // The final document has no vector to compare. Its deletion would
+    // permanently record the unstyled replacement as the state for Undo.
+    let changes = vec![replace.clone(), Change::Delete { id }];
+    let (reason, _) = rejected(&mut s, old, changes.clone());
+    assert!(reason.contains("segment"), "{reason}");
+    assert!(s.state().unwrap().deleted_strokes.is_empty());
+    let (peer, _) = s.join(hello_of(&client_version().replace(" segment-strokes", ""))).unwrap();
+    let create =
+        BranchReq::Create { id: "b1".into(), name: "Work".into(), time: 1_700_000_000, base_seq: s.seq(), base_diff: vec![], head_diff: vec![] };
+    s.receive(peer, ClientMsg::Branch(Box::new(create)));
+    let before = s.state().unwrap();
+    assert_eq!(before.branches.len(), 1);
+    let out = s.receive(peer, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes })));
+    assert!(matches!(out.as_slice(), [Outgoing::To(_, ServerMsg::Branch(ev))] if matches!(ev.as_ref(), BranchEvent::Rejected { .. })));
+    assert_eq!(s.state().unwrap(), before);
     // A client that understands the field can intentionally clear it.
     let current = join(&mut s);
     s.receive(current.id(), ClientMsg::Changes { base_seq: s.seq(), batch_id: 1, changes: vec![replace] });

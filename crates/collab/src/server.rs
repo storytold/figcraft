@@ -166,6 +166,19 @@ struct BranchData {
 }
 
 impl BranchData {
+    /// Keep the values present at the last deletion, including changes earlier
+    /// in the same edit. Live requests and journal replay share this capture.
+    fn remember_head(&mut self, applied: Applied) {
+        self.head_deleted_strokes.forget(&applied.deleted_guids);
+        for id in applied.deleted_guids.keys() {
+            self.head_deleted_repeats.remove(id);
+        }
+        self.head_deleted_strokes.extend(applied.deleted_strokes);
+        self.head_deleted_repeats.extend(applied.deleted_repeats);
+        self.deleted.extend(applied.deleted);
+        self.head_deleted_guids.extend(applied.deleted_guids);
+    }
+
     /// Put saved version `v` (its diff from this branch's base) at the end of the history, unless
     /// the history has it or is full.
     fn add_version(&mut self, v: SharedVersion) -> Result<(), Error> {
@@ -611,16 +624,12 @@ impl Server {
             }
             Journal::BranchEdit { id, rev, changes, deleted_guids } => {
                 if let Some(b) = self.branches.iter_mut().find(|b| b.id == id && rev > b.rev) {
-                    let applied = b.head.apply(&changes, Mode::Lenient)?;
-                    b.head_deleted_strokes.forget(&deleted_guids);
-                    b.head_deleted_strokes.extend(applied.deleted_strokes);
-                    b.deleted.extend(applied.deleted.iter().copied());
-                    b.head_deleted_guids.extend(applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
-                    b.head_deleted_repeats.extend(applied.deleted_repeats.iter().map(|(id, r)| (*id, r.clone())));
-                    // The canonical diff nets a delete-create-delete edit to deleting the
-                    // original layer; the tokens its deletes actually saw (the delta) win.
+                    let mut applied = b.head.apply(&changes, Mode::Lenient)?;
+                    // Older journals can contain a canonical diff that collapsed
+                    // delete-create-delete. The original captured tokens win.
                     b.deleted.extend(deleted_guids.keys().copied());
-                    b.head_deleted_guids.extend(deleted_guids.iter().map(|(id, g)| (*id, *g)));
+                    applied.deleted_guids.extend(deleted_guids);
+                    b.remember_head(applied);
                     b.prune_deleted();
                     b.rev = rev;
                 }
@@ -629,20 +638,16 @@ impl Server {
             Journal::BranchUpdateFromMain { id, rev, base_changes, head_changes, base_deleted_guids, head_deleted_guids } => {
                 if let Some(b) = self.branches.iter_mut().find(|b| b.id == id && rev > b.rev) {
                     let base_applied = b.base.apply(&base_changes, Mode::Lenient)?;
-                    let applied = b.head.apply(&head_changes, Mode::Lenient)?;
+                    let mut applied = b.head.apply(&head_changes, Mode::Lenient)?;
                     b.base_deleted_strokes.forget(&base_deleted_guids);
-                    b.head_deleted_strokes.forget(&head_deleted_guids);
                     b.base_deleted_strokes.extend(base_applied.deleted_strokes);
-                    b.head_deleted_strokes.extend(applied.deleted_strokes);
                     b.deleted.extend(base_applied.deleted.iter().copied());
-                    b.deleted.extend(applied.deleted.iter().copied());
                     b.base_deleted_guids.extend(base_applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
-                    b.head_deleted_guids.extend(applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
-                    b.head_deleted_repeats.extend(applied.deleted_repeats.iter().map(|(id, r)| (*id, r.clone())));
                     b.deleted.extend(base_deleted_guids.keys().copied());
                     b.deleted.extend(head_deleted_guids.keys().copied());
                     b.base_deleted_guids.extend(base_deleted_guids.iter().map(|(id, g)| (*id, *g)));
-                    b.head_deleted_guids.extend(head_deleted_guids.iter().map(|(id, g)| (*id, *g)));
+                    applied.deleted_guids.extend(head_deleted_guids);
+                    b.remember_head(applied);
                     b.prune_deleted();
                     b.rev = rev;
                     b.base_rev = rev;
@@ -1134,7 +1139,7 @@ impl Server {
         // extra traversal cost even for a batch that ends up refused (it applies to a clone).
         let mut next = self.state.clone();
         let applied = next.apply(changes, Mode::Strict)?;
-        if self.loses_segment_strokes(from, &self.state, &next, changes) {
+        if self.loses_segment_strokes(from, &self.state, &next, changes, &applied.deleted_strokes) {
             return Err(Error::Invalid("Update FigCraft to edit a vector with per-segment strokes.".into()));
         }
         if next.document().node_count() > self.limits.max_nodes {
@@ -1537,7 +1542,7 @@ impl Server {
     /// A legacy editor can view the file and edit unrelated properties, but its
     /// whole-vector replacement cannot distinguish inheritance from a lost field.
     /// Refuse that batch atomically instead of guessing after points are reordered.
-    fn loses_segment_strokes(&self, from: u32, before: &Replica, after: &Replica, changes: &[Change]) -> bool {
+    fn loses_segment_strokes(&self, from: u32, before: &Replica, after: &Replica, changes: &[Change], deleted: &DeletedStrokes) -> bool {
         use figcraft_doc::NodeKind;
         if self.reads(from).segment_strokes {
             return false;
@@ -1551,8 +1556,14 @@ impl Server {
             .collect();
         changed.into_iter().any(|id| {
             let Some(NodeKind::Vector { network: old }) = before.document().node(id).map(|n| &n.kind) else { return false };
-            let Some(NodeKind::Vector { network: new }) = after.document().node(id).map(|n| &n.kind) else { return false };
-            old.has_segment_strokes() && !new.has_segment_strokes()
+            // A later deletion in this batch leaves the replacement only in
+            // the undo record. Check the actual capture, including subtrees.
+            old.has_segment_strokes()
+                && match after.document().node(id).map(|n| &n.kind) {
+                    Some(NodeKind::Vector { network }) => !network.has_segment_strokes(),
+                    None => !deleted.contains(id),
+                    _ => false,
+                }
         })
     }
 
@@ -1565,7 +1576,7 @@ impl Server {
         }
         let mut next = replica.clone();
         let applied = next.apply(changes, Mode::Lenient).ok()?;
-        if self.loses_segment_strokes(from, replica, &next, changes) {
+        if self.loses_segment_strokes(from, replica, &next, changes, &applied.deleted_strokes) {
             return None;
         }
         next.check(&applied.touched).ok()?;
@@ -1607,7 +1618,6 @@ impl Server {
         if self.branch_entries_ok(from, base.document(), &head_diff, head.document(), &[self.state.document()], None).is_none() {
             return self.branch_reject(from, &id, "branch uses an entry id outside your id space");
         }
-        let head_deleted_repeats = repeats_of(base.document(), &head_applied.deleted);
         let mut candidate = BranchData {
             id: id.clone(),
             name: name.clone(),
@@ -1621,7 +1631,7 @@ impl Server {
             // Deleted ids from both diffs start the tombstone set (a base layer the head diff
             // deletes included): starting empty would let the next unrelated edit's prune drop
             // its captured token before any restoration could rejoin it.
-            head_deleted_repeats,
+            head_deleted_repeats: head_applied.deleted_repeats,
             deleted: base_applied.deleted.into_iter().chain(head_applied.deleted).collect(),
             head_deleted_guids: head_applied.deleted_guids,
             base_deleted_guids: base_applied.deleted_guids,
@@ -1698,16 +1708,11 @@ impl Server {
             return self.branch_reject(from, id, "branch edit couldn't be diffed");
         };
         let mut candidate = branch.clone();
-        let Applied { deleted, deleted_guids, deleted_strokes, .. } = captured;
-        candidate.head_deleted_strokes.forget(&deleted_guids);
-        candidate.head_deleted_strokes.extend(deleted_strokes);
-        candidate.head_deleted_repeats.extend(repeats_of(branch.head.document(), &deleted));
         candidate.head = next;
-        candidate.deleted.extend(deleted);
         // The journal delta is the apply's own capture, before the candidate takes it: the
         // canonical diff below cannot represent every deletion this edit made.
-        let journal_guids = deleted_guids.clone();
-        candidate.head_deleted_guids.extend(deleted_guids);
+        let journal_guids = captured.deleted_guids.clone();
+        candidate.remember_head(captured);
         candidate.prune_deleted();
         for (entry, now) in entries {
             if now {
@@ -1822,18 +1827,13 @@ impl Server {
             return self.branch_reject(from, id, "a version in the branch's history would exceed the session's message size limit");
         }
         let Applied { deleted: base_deleted, deleted_guids: base_guids, deleted_strokes: base_strokes, .. } = base_applied;
-        let Applied { deleted, deleted_guids: head_guids, deleted_strokes: head_strokes, .. } = head_applied;
         candidate.base_deleted_strokes.forget(&base_guids);
-        candidate.head_deleted_strokes.forget(&head_guids);
         candidate.base_deleted_strokes.extend(base_strokes);
-        candidate.head_deleted_strokes.extend(head_strokes);
-        candidate.head_deleted_repeats.extend(repeats_of(branch.head.document(), &deleted));
-        candidate.deleted.extend(base_deleted.iter().copied());
-        candidate.deleted.extend(deleted);
+        candidate.deleted.extend(base_deleted);
         let journal_base_guids = base_guids.clone();
-        let journal_head_guids = head_guids.clone();
+        let journal_head_guids = head_applied.deleted_guids.clone();
         candidate.base_deleted_guids.extend(base_guids);
-        candidate.head_deleted_guids.extend(head_guids);
+        candidate.remember_head(head_applied);
         candidate.prune_deleted();
         for (entry, now) in entries {
             if now {
@@ -2124,7 +2124,7 @@ fn branch_from_wire(main: &Replica, wb: SharedBranch, infer_tombstones: bool) ->
     // the same deletions it would live, each side in its own map. Current snapshots record
     // their tombstones separately, and those are authoritative — a base_diff deletion can be
     // main having gained a layer after the branch was made, which the branch never deleted.
-    let head_deleted_repeats = if infer_tombstones { head_applied.deleted_repeats.clone() } else { BTreeMap::new() };
+    let head_deleted_repeats = if infer_tombstones { head_applied.deleted_repeats } else { BTreeMap::new() };
     let (deleted, base_deleted_guids, head_deleted_guids) = if infer_tombstones {
         let mut deleted: BTreeSet<NodeId> = base_applied.deleted.iter().copied().collect();
         deleted.extend(head_applied.deleted.iter().copied());
@@ -2159,11 +2159,6 @@ fn branch_from_wire(main: &Replica, wb: SharedBranch, infer_tombstones: bool) ->
     };
     branch.prune_deleted();
     Ok(branch)
-}
-
-/// The repeats the groups among `ids` had in `doc` (before they were deleted).
-fn repeats_of(doc: &Document, ids: &[NodeId]) -> BTreeMap<NodeId, Box<Repeat>> {
-    ids.iter().filter_map(|id| Some((*id, doc.node(*id)?.repeat.clone()?))).collect()
 }
 
 /// A branch's history as sent and saved: each version as the diff from the branch's base (a
