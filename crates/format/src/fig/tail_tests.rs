@@ -805,8 +805,30 @@ fn segment_canvas(override_fields: Vec<(&'static str, Kv<'static>)>, inline: boo
     }
     let Kv::Array(blobs) = field_mut(&mut message, "blobs").unwrap() else { panic!() };
     *field_mut(&mut blobs[1], "bytes").unwrap() = Kv::Bytes(network::encode(&network));
-    let schema = Schema::parse(&SCHEMA.replace("StyleId styleIdForFill", "StyleId styleIdForFill, StyleId styleIdForStrokeFill")).unwrap();
+    let schema = Schema::parse(
+        &SCHEMA
+            .replace("StyleId styleIdForFill", "StyleId styleIdForFill, StyleId styleIdForStrokeFill")
+            .replace("VariableDataMap parameterConsumptionMap", "VariableDataMap parameterConsumptionMap, VariableDataMap variableConsumptionMap")
+            .replace("enum VariableField MISSING VISIBLE TEXT_DATA", "enum VariableField MISSING VISIBLE TEXT_DATA STROKE_WEIGHT"),
+    )
+    .unwrap();
     canvas(&schema, &message)
+}
+
+#[test]
+fn segment_stroke_warns_instead_of_freezing_a_cached_variable_weight() {
+    for (field, bound) in [("STROKE_WEIGHT", true), ("VISIBLE", false)] {
+        let entry = o(vec![("variableData", alias_data(41)), ("variableField", e(field))]);
+        let fields = vec![
+            ("variableConsumptionMap", o(vec![("entries", arr(vec![entry]))])),
+            ("strokePaints", arr(vec![solid(1.0, 0.0, 0.0)])),
+            ("strokeWeight", f(6.0)),
+        ];
+        let (doc, warnings) = import(&segment_canvas(fields, false), "Weight alias").unwrap();
+        let stroke = network_of(&doc, "Wave").segments[0].stroke;
+        assert_eq!(stroke.is_none(), bound, "{field}");
+        assert_eq!(warnings.iter().any(|w| w.contains("vector segments") && w.contains("Wave")), bound, "{field}: {warnings:?}");
+    }
 }
 
 #[test]

@@ -13,6 +13,15 @@ use crate::rest::props::{MAX_SIZE, clip_str};
 const UNSUPPORTED: &str = "style settings of some vector segments aren't supported; those segments use the layer's stroke";
 const MISSING: &str = "some vector segments refer to style settings missing from the file; they use the layer's stroke";
 
+// The numeric strokeWeight alongside an alias is only its last resolved value.
+fn bound_weight(row: &Kv) -> bool {
+    let entries = row.get("variableConsumptionMap").and_then(|m| m.get("entries")).map(Kv::list).unwrap_or_default();
+    entries.iter().any(|entry| {
+        entry.get("variableField").and_then(Kv::str) == Some("STROKE_WEIGHT")
+            && entry.get("variableData").and_then(|data| data.get("dataType")).and_then(Kv::str) == Some("ALIAS")
+    })
+}
+
 /// An absent paint inherits the layer. An explicitly empty one turns off the edge.
 /// A stack, gradient, linked paint or blend cannot be represented by one solid colour.
 fn stroke(row: &Kv) -> Option<SegmentStroke> {
@@ -23,7 +32,11 @@ fn stroke(row: &Kv) -> Option<SegmentStroke> {
     {
         return None;
     }
-    if ["inheritFillStyleIDForStroke", "styleIdForStroke", "strokeAlign", "dashPattern", "strokeWeightVar"].iter().any(|key| row.get(key).is_some()) {
+    if bound_weight(row)
+        || ["inheritFillStyleIDForStroke", "styleIdForStroke", "strokeAlign", "dashPattern", "strokeWeightVar"]
+            .iter()
+            .any(|key| row.get(key).is_some())
+    {
         return None;
     }
     let weight = match row.get("strokeWeight") {
