@@ -157,7 +157,14 @@ fn native_current_request_rejects_replaced_source_revision_page_selection_keys_a
     specs[0].mode = SampleMode::Active;
     specs[1].mode = SampleMode::Aod;
     let result = job.run().unwrap();
+    // A neutral bookkeeping revision must not retire a source-bound request.
     ds.revision += 1;
+    assert!(requests.preview(&result, &ds, &specs, Padding::None).is_ok());
+    // A preview round trip can restore the exact same source Arc, but must retire the request.
+    let original = ds.doc.clone();
+    ds.start_preview("same", "Same source", 0, original.clone());
+    assert!(ds.end_preview());
+    assert!(Arc::ptr_eq(&ds.doc, &original));
     assert_eq!(requests.take(result, &ds, &specs, Padding::None), Err(WatchfaceKitError::StaleSource));
 }
 

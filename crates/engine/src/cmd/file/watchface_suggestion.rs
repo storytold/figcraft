@@ -27,7 +27,7 @@ pub struct Job {
     token: Weak<()>,
     source: Arc<Document>,
     uid: u64,
-    revision: u64,
+    source_revision: u64,
     page: NodeId,
     pair: [Assignment; 2],
     padding: Padding,
@@ -81,7 +81,7 @@ impl Requests {
             token: Arc::downgrade(&token),
             source: ds.doc.clone(),
             uid: ds.uid,
-            revision: ds.revision,
+            source_revision: ds.source_revision(),
             page: ds.page,
             pair,
             padding,
@@ -138,7 +138,7 @@ impl Job {
 
     fn check_live(&self, ds: &DocState, specs: &[WatchfaceKitFace; 2], padding: Padding) -> Result<()> {
         if self.uid != ds.uid
-            || self.revision != ds.revision
+            || self.source_revision != ds.source_revision()
             || self.page != ds.page
             || !Arc::ptr_eq(&self.source, &ds.doc)
             || self.padding != padding

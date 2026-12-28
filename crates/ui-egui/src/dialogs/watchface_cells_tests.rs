@@ -99,7 +99,15 @@ fn editable_ten_cell_preview_needs_a_real_apply_click_and_never_builds() {
     click(&mut u, fields["AOD Minute ones Height"]);
     let all = egui::Modifiers::COMMAND;
     u.frame_with(vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: all }], all);
-    u.frame(vec![egui::Event::Text("0".into())]);
+    let out = u.frame_output(vec![egui::Event::Text("0".into())]);
+    let update = out.platform_output.accesskit_update.expect("AccessKit update after editing a suggested cell");
+    let error = tr("Enter every integer pixel field explicitly; cells must fit and be ordered left to right.");
+    assert!(
+        update.nodes.iter().any(|(_, n)| {
+            n.role() == egui::accesskit::Role::Status && n.live() == Some(egui::accesskit::Live::Polite) && n.label() == Some(error)
+        }),
+        "invalid suggested cell must announce its error without taking focus"
+    );
     button(&mut u, "Apply suggested cells");
     assert!(prepared(&u).is_none(), "invalid final field must block both modes");
     assert!(setup(&mut u.app).suggesting());
@@ -252,6 +260,16 @@ fn waiting_result_becomes_applicable_after_untouched_manual_editor_loses_focus()
     let source = u.app.session.ds().unwrap().doc.clone();
     let text = source.node(a).unwrap().children[0];
     let release = setup(&mut u.app).hold_ready_suggestion_for_test();
+    let ds = u.app.session.ds().unwrap();
+    let revision = ds.revision;
+    let source_revision = ds.source_revision();
+    u.app.session.execute("doc.list", &serde_json::json!({})).unwrap();
+    let ds = u.app.session.ds().unwrap();
+    assert!(ds.revision > revision);
+    assert_eq!(ds.source_revision(), source_revision);
+    assert!(Arc::ptr_eq(&source, &ds.doc));
+    poll(&mut u.app);
+    assert!(setup(&mut u.app).suggesting(), "read-only command must preserve a pending suggestion");
     let fields = pixel_fields(&mut u);
     click(&mut u, fields["ACTIVE Hour tens X"]);
     let field = u.ctx.memory(|m| m.focused()).expect("manual field focused");
@@ -270,6 +288,9 @@ fn waiting_result_becomes_applicable_after_untouched_manual_editor_loses_focus()
     assert!(prepared(&u).is_none(), "preview alone must not apply");
     assert!(u.app.pending_dialog.is_none());
 
+    u.app.session.execute("doc.list", &serde_json::json!({})).unwrap();
+    poll(&mut u.app);
+    assert!(setup(&mut u.app).suggesting(), "read-only command must preserve the editable draft");
     button(&mut u, "Apply suggested cells");
     no_suggestion(&mut u);
     let p = prepared(&u).expect("explicitly accepted preview");
