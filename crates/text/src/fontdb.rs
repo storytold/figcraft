@@ -1756,8 +1756,8 @@ fn index_bytes(path: &std::path::Path, len: usize) -> Option<Vec<u8>> {
     // over, so each is read once and the sum stays within about the file's own size.
     let mut budget = len.saturating_add(1 << 16);
     let mut fill = |buf: &mut Vec<u8>, at: usize, n: usize| -> Option<()> {
-        budget = budget.checked_sub(n)?;
         let dst = buf.get_mut(at..at.checked_add(n)?)?;
+        budget = budget.checked_sub(n)?;
         file.seek(SeekFrom::Start(u64::try_from(at).ok()?)).ok()?;
         file.read_exact(dst).ok()
     };

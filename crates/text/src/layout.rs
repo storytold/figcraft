@@ -114,6 +114,11 @@ impl Decoration {
     pub(crate) fn within_budget(mut self, used: &mut usize) -> Decoration {
         *used = used.saturating_add(self.steps());
         if *used > MAX_LAYOUT_DECO_STEPS {
+            if self.kind == DecorationStyle::Wavy {
+                let cy = self.rect.center().y;
+                self.rect.y0 = cy - self.thickness / 2.0;
+                self.rect.y1 = cy + self.thickness / 2.0;
+            }
             self.kind = DecorationStyle::Solid;
         }
         self
@@ -124,7 +129,7 @@ impl Decoration {
         let th = self.thickness.max(0.01);
         match self.kind {
             DecorationStyle::Solid => 0,
-            DecorationStyle::Dotted => (((self.rect.width() - th) / (th * 2.0)).max(0.0).ceil() as usize + 1).min(MAX_DECO_STEPS),
+            DecorationStyle::Dotted => (((self.rect.width() - th) / (th * 2.0)).max(0.0).ceil() as usize).saturating_add(1).min(MAX_DECO_STEPS),
             DecorationStyle::Wavy => (((self.rect.width() / wave(th).1) * 8.0).ceil() as usize).clamp(2, MAX_DECO_STEPS),
         }
     }
@@ -2257,9 +2262,14 @@ impl TextLayout {
         let from = line.char_start;
         let last_line = li + 1 == self.lines.len();
         let mut at: Vec<Option<f64>> = vec![None; end.max(from) - from + 1];
+        // Combining marks can all share one large cluster. Visit each position only
+        // for the first glyph covering it, including when clusters partially overlap.
+        let mut pending: std::collections::BTreeSet<usize> = (from..from + at.len()).collect();
         for g in gl.iter().filter(|g| g.char_end > g.char_start) {
-            for i in g.char_start.max(from)..g.char_end.min(line.char_end).min(from + at.len()) {
-                if let Some(slot @ None) = at.get_mut(i - from) {
+            let stop = g.char_end.min(line.char_end);
+            while let Some(i) = pending.range(g.char_start..).next().copied().filter(|i| *i < stop) {
+                pending.remove(&i);
+                if let Some(slot) = at.get_mut(i - from) {
                     let frac = (i - g.char_start) as f64 / (g.char_end - g.char_start) as f64;
                     let frac = if g.rtl { 1.0 - frac } else { frac };
                     *slot = Some(g.x + g.advance * frac);
