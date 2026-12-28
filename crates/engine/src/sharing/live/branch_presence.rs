@@ -13,6 +13,7 @@ pub(super) struct BranchPresence {
     pointer: Option<(u64, f64, f64)>,
     sent: Option<BranchCursor>,
     last: Option<Instant>,
+    pub(super) reconnecting: bool,
 }
 
 impl BranchPresence {
@@ -86,7 +87,7 @@ impl Session {
             let point = state.pointer.filter(|(uid, _, _)| *uid == tab.uid).map(|(_, x, y)| (tab.page, x, y));
             BranchCursor { branch: branch.to_owned(), point }
         });
-        if cursor == state.sent && (state.last.is_some() || cursor.is_none()) {
+        if !state.reconnecting && cursor == state.sent && (state.last.is_some() || cursor.is_none()) {
             return;
         }
         if cursor.as_ref().map(|c| &c.branch) == state.sent.as_ref().map(|c| &c.branch)
@@ -96,6 +97,7 @@ impl Session {
         }
         let signal = Signal::branch_cursor(cursor.as_ref());
         if let Some(live) = self.live.sessions.get_mut(&id) {
+            live.branch_presence.reconnecting = false;
             live.branch_presence.sent = cursor;
             live.branch_presence.last = Some(Instant::now());
         }

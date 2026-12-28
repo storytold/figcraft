@@ -286,7 +286,8 @@ pub fn track_pointer(app: &mut FigApp, ctx: &egui::Context) {
         ui.chat = None;
         ui.report = None;
     }
-    if !live {
+    // A background window leaving its canvas must not clear the focused branch's point.
+    if !live || (app.windows.current != app.windows.focused && app.session.presence_branch().is_some()) {
         ui.seen = None;
         return;
     }

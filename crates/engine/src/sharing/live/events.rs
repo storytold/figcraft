@@ -31,6 +31,9 @@ fn reset_for_reconnect(live: &mut Live) {
     live.peers.clear();
     live.presence.clear();
     live.branch_presence = Default::default();
+    // A resumed connection can replace the previous one without a PeerLeft.
+    // Announce Main explicitly if we left a branch while disconnected.
+    live.branch_presence.reconnecting = true;
     live.sent = None;
     live.signals = false;
     live.shared_branches = false;

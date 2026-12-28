@@ -536,9 +536,14 @@ impl Session {
         Ok(())
     }
 
-    /// The active document's session as JSON (`collab.peers`), with every session in brief.
-    pub fn live_summary(&self) -> Value {
+    /// The people visible on this canvas (collab.peers), including a shared branch's parent.
+    pub fn people_summary(&self) -> Value {
         self.summary(self.people_live())
+    }
+
+    /// The active document's own session for command results, including its invite links.
+    pub fn live_summary(&self) -> Value {
+        self.summary(self.live())
     }
 
     /// The index of the open document session `l` syncs.

@@ -415,28 +415,32 @@ fn branch_cursors_follow_the_shared_branch_not_the_page_id() {
     let main = a.active;
     let b_main = b.active;
     let branch = a.execute("branch.create", &json!({"name":"Review"})).unwrap()["id"].clone();
+    // A branch has its parent's people, but commands must not return the parent's invite.
+    assert!(a.live_summary()["session"].is_null());
+    assert!(a.live_summary()["link"].is_null());
+    assert!(a.execute("collab.peers", &json!({})).unwrap()["session"].is_number());
     let point = json!({"x": 42, "y": 17});
     a.execute("collab.cursor", &point).unwrap();
     pump(&mut [&mut a, &mut b], "Bo sees Ada in Review", |s| {
-        s[1].live_summary()["peers"][0]["branch"] == branch && s[1].docs[b_main].branches.iter().any(|b| b.id == branch)
+        s[1].people_summary()["peers"][0]["branch"] == branch && s[1].docs[b_main].branches.iter().any(|b| b.id == branch)
     });
-    assert!(b.live_summary()["peers"][0]["presence"]["cursor"].is_null());
+    assert!(b.people_summary()["peers"][0]["presence"]["cursor"].is_null());
     let other = b.execute("branch.create", &json!({"name":"Another"})).unwrap()["id"].clone();
     b.execute("collab.cursor", &point).unwrap();
-    pump(&mut [&mut a, &mut b], "different branches", |s| s[0].live_summary()["peers"][0]["branch"] == other);
+    pump(&mut [&mut a, &mut b], "different branches", |s| s[0].people_summary()["peers"][0]["branch"] == other);
     for s in [&a, &b] {
-        assert!(s.live_summary()["peers"][0]["presence"]["cursor"].is_null());
+        assert!(s.people_summary()["peers"][0]["presence"]["cursor"].is_null());
     }
     b.execute("doc.switch", &json!({"index":b_main})).unwrap();
     b.execute("branch.open", &json!({"id":branch})).unwrap();
     b.execute("collab.cursor", &point).unwrap();
     pump(&mut [&mut a, &mut b], "both see each other's cursor", |s| {
-        s.iter().all(|s| s.live_summary()["peers"][0]["presence"]["cursor"][1].as_f64() == Some(42.0))
+        s.iter().all(|s| s.people_summary()["peers"][0]["presence"]["cursor"][1].as_f64() == Some(42.0))
     });
     // A headless client may not run another frame after clearing its cursor.
     a.execute("collab.cursor", &point).unwrap();
     a.execute("collab.cursor", &json!({})).unwrap();
-    pump(&mut [&mut b], "explicit hide", |s| s[0].live_summary()["peers"][0]["presence"]["cursor"].is_null());
+    pump(&mut [&mut b], "explicit hide", |s| s[0].people_summary()["peers"][0]["presence"]["cursor"].is_null());
 
     // Only the detached window has focus. The parent still syncs edits in the background.
     let review = a.active;
@@ -447,10 +451,10 @@ fn branch_cursors_follow_the_shared_branch_not_the_page_id() {
     a.active = main;
     a.live_sync_window(|uid| uid != Some(tab), false);
     a.active = review;
-    pump(&mut [&mut b], "detached branch pointer", |s| s[0].live_summary()["peers"][0]["presence"]["cursor"][1].as_f64() == Some(93.0));
+    pump(&mut [&mut b], "detached branch pointer", |s| s[0].people_summary()["peers"][0]["presence"]["cursor"][1].as_f64() == Some(93.0));
     a.execute("doc.switch", &json!({"index":main})).unwrap();
-    pump(&mut [&mut a, &mut b], "Ada left Review", |s| s[1].live_summary()["peers"][0]["branch"].is_null());
-    assert!(b.live_summary()["peers"][0]["presence"]["cursor"].is_null());
-    assert_eq!(a.live_summary()["peers"][0]["branch"], branch);
+    pump(&mut [&mut a, &mut b], "Ada left Review", |s| s[1].people_summary()["peers"][0]["branch"].is_null());
+    assert!(b.people_summary()["peers"][0]["presence"]["cursor"].is_null());
+    assert_eq!(a.people_summary()["peers"][0]["branch"], branch);
     server.stop();
 }
