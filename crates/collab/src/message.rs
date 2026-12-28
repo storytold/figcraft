@@ -469,6 +469,14 @@ pub struct EditingText {
     pub selection: Option<(usize, usize)>,
 }
 
+/// A pointer on a shared branch. No point means the person is in the branch
+/// with the pointer outside the canvas. The ordinary presence stays on Main.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BranchCursor {
+    pub branch: String,
+    pub point: Option<(NodeId, f64, f64)>,
+}
+
 /// Presence beyond [`Presence`]: someone's cursor chat, or their spotlight. Ephemeral like presence
 /// (never in the document or the log), latest per kind wins. Kinds a side doesn't know are
 /// ignored: a server drops them, a client skips them.
@@ -485,6 +493,34 @@ pub struct Signal {
 }
 
 impl Signal {
+    /// A shared branch id, optionally followed by page and coordinates. Empty on leaving.
+    /// Older servers and clients ignore this kind rather than showing the point on Main.
+    pub const BRANCH_CURSOR: &str = "branchCursor";
+
+    pub fn branch_cursor(cursor: Option<&BranchCursor>) -> Signal {
+        let text = cursor.map_or_else(String::new, |c| match c.point {
+            Some((page, x, y)) => format!("{} {} {x} {y}", c.branch, page.0),
+            None => c.branch.clone(),
+        });
+        Signal { kind: Self::BRANCH_CURSOR.into(), text }
+    }
+
+    /// Read a nonempty branch cursor. Only canonical branch ids and finite points are valid.
+    pub fn branch_cursor_of(&self) -> Option<BranchCursor> {
+        if self.kind != Self::BRANCH_CURSOR || self.text.len() > Self::MAX_BYTES {
+            return None;
+        }
+        let mut parts = self.text.split(' ');
+        let branch = parts.next().filter(|id| crate::server::valid_branch_id(id))?.to_string();
+        let point = if let Some(page) = parts.next() {
+            let mut number = || parts.next()?.parse::<f64>().ok().filter(|v| v.is_finite());
+            Some((NodeId(page.parse().ok()?), number()?, number()?))
+        } else {
+            None
+        };
+        parts.next().is_none().then_some(BranchCursor { branch, point })
+    }
+
     /// The message typed next to someone's pointer.
     pub const CHAT: &str = "chat";
     /// Someone asks everyone to follow their view.
@@ -624,6 +660,7 @@ impl Signal {
                 let text: String = self.text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(Signal::MAX_CHAT).collect();
                 Some(Signal::chat(if text.trim().is_empty() { "" } else { &text }))
             }
+            Signal::BRANCH_CURSOR if self.text.is_empty() || self.branch_cursor_of().is_some() => Some(self),
             Signal::SPOTLIGHT if self.text.is_empty() || self.on() => Some(self),
             Signal::READY if self.text.is_empty() || [Signal::HIGH_FIVE, Signal::NODE_GUID, Signal::REPEAT].contains(&self.text.as_str()) => {
                 Some(self)

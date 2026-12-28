@@ -190,6 +190,10 @@ fn cursor(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => None,
         _ => return Err(bad("collab.cursor", "give both `x` and `y` (page coordinates), or neither to hide the cursor")),
     };
+    if s.branch_pointer(at) {
+        s.live_sync();
+        return Ok(json!({"cursor": at}));
+    }
     if let Some(l) = s.live_mut() {
         l.cursor = at;
     }

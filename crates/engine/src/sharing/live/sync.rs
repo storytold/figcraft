@@ -452,6 +452,7 @@ impl Session {
                 self.live_branches_sync(uid);
             }
             self.live_present(id);
+            self.present_branch(id);
             self.live_kept(id);
         }
     }
@@ -526,7 +527,7 @@ impl Session {
 
     /// The active document's session as JSON (`collab.peers`), with every session in brief.
     pub fn live_summary(&self) -> Value {
-        self.summary(self.live())
+        self.summary(self.people_live())
     }
 
     /// The index of the open document session `l` syncs.
@@ -546,15 +547,16 @@ impl Session {
             let layer = synced.and_then(|d| d.doc.node(e.node)).map(|n| n.name.as_str());
             json!({"node": e.node, "layer": layer, "caret": e.caret, "selection": e.selection})
         };
+        let branch = self.presence_branch().filter(|(uid, _)| Some(*uid) == l.doc_uid).map(|(_, id)| id);
         let peers: Vec<Value> = l
             .peers
             .values()
             .map(|p| {
-                let presence = l.presence.get(&p.client_id);
+                let presence = l.peer_presence(p.client_id, branch);
                 let typing = presence.and_then(|pr| pr.editing_text.as_deref()).map(editing);
                 let chat = l.chats.get(&p.client_id);
                 let hand = super::high_five::hand_json(&l.hands, p.client_id);
-                json!({"id": p.client_id, "name": p.name, "color": p.color, "editing": typing, "chat": chat, "highFive": hand, "presence": presence})
+                json!({"branch": l.peer_branch(p.client_id), "id": p.client_id, "name": p.name, "color": p.color, "editing": typing, "chat": chat, "highFive": hand, "presence": presence})
             })
             .collect();
         let mine = synced.and_then(|d| d.text_edit.as_ref()).map(|t| editing(&editing_of(t)));
@@ -579,6 +581,7 @@ impl Session {
             })
             .collect();
         json!({
+            "branch": branch,
             "available": self.live.available(),
             "canHost": self.live.can_host(),
             "session": (l.id != NO_SESSION).then_some(l.id),

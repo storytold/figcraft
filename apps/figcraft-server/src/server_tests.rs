@@ -403,3 +403,39 @@ fn shared_branch_histories_sync_and_survive_a_server_restart() {
     assert_eq!(branch_history(&b, &id), want);
     server.stop();
 }
+
+#[test]
+fn branch_cursors_follow_the_shared_branch_not_the_page_id() {
+    let dir = TempDir::new("branch-cursors");
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let mut a = session("Ada");
+    let p = publish(&mut a, dir.path(), server.addr());
+    let mut b = join(&p.edit, "Bo");
+    pump(&mut [&mut a, &mut b], "branches and signals", |s| s.iter().all(|s| live(s) && s.live().shared_branches && s.live().signals));
+    let main = a.active;
+    let b_main = b.active;
+    let branch = a.execute("branch.create", &json!({"name":"Review"})).unwrap()["id"].clone();
+    let point = json!({"x": 42, "y": 17});
+    a.execute("collab.cursor", &point).unwrap();
+    pump(&mut [&mut a, &mut b], "Bo sees Ada in Review", |s| {
+        s[1].live_summary()["peers"][0]["branch"] == branch && s[1].docs[b_main].branches.iter().any(|b| b.id == branch)
+    });
+    assert!(b.live_summary()["peers"][0]["presence"]["cursor"].is_null());
+    let other = b.execute("branch.create", &json!({"name":"Another"})).unwrap()["id"].clone();
+    b.execute("collab.cursor", &point).unwrap();
+    pump(&mut [&mut a, &mut b], "different branches", |s| s[0].live_summary()["peers"][0]["branch"] == other);
+    for s in [&a, &b] {
+        assert!(s.live_summary()["peers"][0]["presence"]["cursor"].is_null());
+    }
+    b.execute("doc.switch", &json!({"index":b_main})).unwrap();
+    b.execute("branch.open", &json!({"id":branch})).unwrap();
+    b.execute("collab.cursor", &point).unwrap();
+    pump(&mut [&mut a, &mut b], "both see each other's cursor", |s| {
+        s.iter().all(|s| s.live_summary()["peers"][0]["presence"]["cursor"][1].as_f64() == Some(42.0))
+    });
+    a.execute("doc.switch", &json!({"index":main})).unwrap();
+    pump(&mut [&mut a, &mut b], "Ada left Review", |s| s[1].live_summary()["peers"][0]["branch"].is_null());
+    assert!(b.live_summary()["peers"][0]["presence"]["cursor"].is_null());
+    assert_eq!(a.live_summary()["peers"][0]["branch"], branch);
+    server.stop();
+}

@@ -281,6 +281,9 @@ impl Session {
     /// cursors on) raises your hand to them; moving away from them, or nearer someone else, starts
     /// it over.
     pub fn live_pointer(&mut self, at: Option<(f64, f64)>, screen: Option<(f64, f64)>) {
+        if self.branch_pointer(at) {
+            return;
+        }
         let page = self.page().ok();
         let shared = self.live_shared();
         let zoom = self.ds().map_or(1.0, |d| d.view.zoom);

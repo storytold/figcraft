@@ -2007,7 +2007,7 @@ struct NewBranch {
     head_diff: Vec<Change>,
 }
 
-fn valid_branch_id(id: &str) -> bool {
+pub(crate) fn valid_branch_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 

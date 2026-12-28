@@ -512,6 +512,14 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   the user is typing in a text layer, with their caret and selection inside it
   (`editing_text {node, caret, selection}`, in characters). The message is the core's `Presence`; the engine builds yours from the active document (page, selection, view,
   edited text) and the pointer over the canvas, and sends it only when it changed.
+- **Shared branch tabs** use the parent file's people list. The menu shows each person's
+  branch. On the wire, `branchCursor` is an ephemeral signal: the branch id alone when the
+  pointer is off the canvas, `<branch> <page> <x> <y>` on the canvas, empty on leaving.
+  Keeping it separate from Main's presence prevents identical page ids from mixing cursors.
+  A newcomer triggers a resend. Older servers and clients ignore the new signal. No change to
+  saved files or the sync log. In `collab.peers`, `branch` on the result and on each peer is a
+  shared branch id or null. Cursor visibility requires matching branches and pages. Following,
+  selections and text carets remain Main features.
 - Shown as named, coloured cursors on the canvas (a pointer drawn in code with a name tag in the
   person's colour, gliding to each reported position; reduced motion makes it jump), selection
   outlines in the person's colour, and avatars (initials) at the top of the right panel beside

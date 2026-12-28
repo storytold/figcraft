@@ -61,6 +61,7 @@ use crate::params::{get, num, req_string, string};
 use crate::tools::ToolId;
 use crate::{DocState, EngineError, Result, Session, TextEdit, ViewState, bad, spec};
 
+mod branch_presence;
 mod branch_versions;
 mod branches;
 mod embed;
@@ -114,6 +115,7 @@ pub struct Live {
     pub peers: BTreeMap<u32, Peer>,
     /// Their latest presence (only while they're in the session).
     pub presence: BTreeMap<u32, Presence>,
+    branch_presence: branch_presence::BranchPresence,
     /// The peer whose viewport you follow.
     pub follow: Option<u32>,
     followed: Option<FollowedView>,

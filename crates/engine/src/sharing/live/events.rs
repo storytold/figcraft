@@ -30,6 +30,7 @@ fn joined_opening_page(doc: &Document) -> Option<NodeId> {
 fn reset_for_reconnect(live: &mut Live) {
     live.peers.clear();
     live.presence.clear();
+    live.branch_presence = Default::default();
     live.sent = None;
     live.signals = false;
     live.shared_branches = false;
@@ -260,6 +261,7 @@ impl Session {
                         log::warn!("live session: {MAX_PEERS} people already here; leaving out another");
                         return;
                     }
+                    live.branch_presence.resend();
                     self.message = Some(format!("{} joined{behind}", p.name));
                 }
                 live.peers.insert(p.client_id, p);
@@ -271,6 +273,7 @@ impl Session {
             }
             Event::Code(code) => live.code = Some(code),
             Event::PeerLeft(peer) => {
+                live.branch_presence.peers.remove(&peer);
                 live.presence.remove(&peer);
                 live.chats.remove(&peer);
                 live.hands.forget(peer);
@@ -376,6 +379,7 @@ impl Session {
                 // the old name.
                 self.live_send_name(id);
             }
+            (Signal::BRANCH_CURSOR, Some(_)) => live.branch_presence.receive(peer, &sig),
             (Signal::CHAT, Some(_)) if sig.text.is_empty() => {
                 live.chats.remove(&peer);
             }

@@ -95,7 +95,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
 fn people_and_share(app: &mut FigApp, ui: &mut Ui) {
     /// Avatars shown before the rest fold into a count.
     const AVATARS: usize = 5;
-    let others = app.session.live().peers.len().min(AVATARS);
+    let others = app.session.people_live().peers.len().min(AVATARS);
     let w = crate::live::people_width(app, ui.ctx(), others);
     let (people, _) = ui.allocate_exact_size(vec2(w, CELL), egui::Sense::hover());
     crate::live::people_bar(app, ui, people);
