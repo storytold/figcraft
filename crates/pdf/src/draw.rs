@@ -695,10 +695,11 @@ impl<'a> Exporter<'a> {
         // Every tile draws the source again, and a source's own patterns draw theirs inside: the
         // total over the export is bounded, and the paint falls back to an image past it.
         let work = (doc.subtree(src.id).len() as u64).saturating_mul(cell.tiles.len() as u64);
-        self.pattern_layers = self.pattern_layers.saturating_add(work);
-        if self.pattern_layers > MAX_PATTERN_LAYERS {
+        let next = self.pattern_layers.saturating_add(work);
+        if next > MAX_PATTERN_LAYERS {
             return false;
         }
+        self.pattern_layers = next;
         let unrotated = src.transform.inverse();
         let stream = {
             let mut sb = s.stream_builder();
