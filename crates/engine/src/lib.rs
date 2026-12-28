@@ -32,6 +32,7 @@ pub mod restore;
 mod selection;
 mod sharing;
 pub mod tab_groups;
+pub mod watchface_preview;
 pub use assets::components;
 pub use assets::library;
 pub use assets::library_builtin;

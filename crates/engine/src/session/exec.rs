@@ -692,6 +692,9 @@ impl Session {
             return;
         };
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        if !Arc::ptr_eq(&ds.doc, &bdoc) || ds.page != bpage {
+            ds.note_source_change();
+        }
         ds.clean_selection();
         // A command that left the text being edited (deleted it, went to another page): the typing
         // is a step of its own before this one. A group ends it once, at its end.

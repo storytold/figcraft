@@ -76,6 +76,9 @@ pub struct Windows {
     /// can never accept pixels from the new one.
     presented: std::collections::HashMap<u64, (u64, u64)>,
     presentation_generation: u64,
+    /// Explicit selections from the shared session belong only to the window that ran them.
+    selection_revisions: std::collections::HashMap<u64, u64>,
+    selection_baseline: u64,
 }
 
 impl Windows {
@@ -120,6 +123,22 @@ impl Windows {
         self.presentation_generation = self.presentation_generation.wrapping_add(1);
         self.presented.insert(id, (document, self.presentation_generation));
         (document, self.presentation_generation)
+    }
+
+    /// Commit the current pane's explicit selection count before swapping to another pane.
+    fn settle_selection_revision(&mut self, session: &Session) {
+        let now = session.document_selection_revision();
+        let delta = now.wrapping_sub(self.selection_baseline);
+        let revision = self.selection_revisions.entry(self.current).or_default();
+        *revision = revision.wrapping_add(delta);
+        self.selection_baseline = now;
+    }
+
+    /// Includes uncommitted selections only for the pane currently drawing. Detects an
+    /// A→B→A command sequence even before the next presentation observation.
+    pub(crate) fn selection_revision(&self, session: &Session, id: u64) -> u64 {
+        let revision = self.selection_revisions.get(&id).copied().unwrap_or(0);
+        if id == self.current { revision.wrapping_add(session.document_selection_revision().wrapping_sub(self.selection_baseline)) } else { revision }
     }
 
     /// What window `id` last presented: its file and generation (see [`Self::presentation`]).
@@ -434,6 +453,9 @@ pub fn focus_doc(app: &mut FigApp, ctx: &Context, uid: u64) {
     let left = if win == 0 { app.windows.main_active } else { app.windows.list.iter().find(|w| w.id == win).and_then(|w| w.active) };
     if let Some(left) = left.filter(|left| *left != uid) {
         app.session.plugins.expire_switches(left);
+        // Explicit navigation of an inactive pane can switch away and back before it draws.
+        let revision = app.windows.selection_revisions.entry(win).or_default();
+        *revision = revision.wrapping_add(1);
     }
     reveal_doc(app, ctx, uid);
 }
@@ -854,6 +876,8 @@ pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
     // A restored window whose online files are still on their way waits for them.
     let waiting: Vec<usize> = app.session.restore.joining().map(|(k, _)| k).collect();
     app.windows.list.retain(|w| !w.docs.is_empty() || w.restored.is_some_and(|k| waiting.contains(&k)));
+    let list = &app.windows.list;
+    app.windows.selection_revisions.retain(|id, _| *id == 0 || list.iter().any(|w| w.id == *id));
     for id in closed {
         if !app.windows.exists(id) {
             // A window left without files is closed: forget its IME context so a later window
@@ -940,6 +964,7 @@ struct Entered {
 /// Swap window `id`'s state into the app and show its file; `None` when there is no such window.
 fn enter(app: &mut FigApp, id: u64) -> Option<Entered> {
     let k = app.windows.list.iter().position(|w| w.id == id)?;
+    app.windows.settle_selection_revision(&app.session);
     let main_active = app.session.ds().ok().map(|d| d.uid);
     let newest = app.session.docs.iter().map(|d| d.uid).max().unwrap_or(0);
     let w = app.windows.list.get_mut(k)?;
@@ -964,6 +989,7 @@ fn adopt(app: &mut FigApp, e: &Entered) {
 /// Swap the entered window's state back out (with where it is on screen, when it drew: `ctx`) and
 /// the main window's back in.
 fn leave(app: &mut FigApp, mut e: Entered, ctx: Option<&Context>) {
+    app.windows.settle_selection_revision(&app.session);
     let shown = app.session.ds().ok().map(|d| d.uid).filter(|u| app.windows.of(*u) == e.id);
     exchange(app, &mut e.pane);
     if let Some(w) = app.windows.list.iter_mut().find(|w| w.id == e.id) {

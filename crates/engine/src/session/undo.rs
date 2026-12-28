@@ -268,6 +268,9 @@ impl Session {
         }
         let ds = self.ds_mut().ok()?;
         let it = ds.interaction.take_if(|it| it.settles)?;
+        if !Arc::ptr_eq(&ds.doc, &it.doc) {
+            ds.note_source_change();
+        }
         (ds.doc, ds.selection) = (it.doc, it.selection);
         ds.revision += 1;
         Some((ds.uid, it.label))
@@ -326,6 +329,7 @@ impl Session {
             if doc == *ds.doc && sel == ds.selection {
                 return res;
             }
+            ds.note_source_change();
             ds.doc = Arc::new(doc);
             ds.selection = sel;
             ds.clean_selection();
@@ -358,6 +362,9 @@ impl Session {
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return Ok(()) };
         let Some(it) = ds.interaction.take() else { return Ok(()) };
         let (uid, page) = (ds.uid, made_on.unwrap_or(ds.page));
+        if !Arc::ptr_eq(&it.doc, &ds.doc) {
+            ds.note_source_change();
+        }
         ds.revision += 1;
         if !Arc::ptr_eq(&it.doc, &ds.doc) && *it.doc != *ds.doc {
             self.record(uid, Some(&it.label), it.doc, it.selection, page);
@@ -371,6 +378,9 @@ impl Session {
     pub fn cancel_interaction(&mut self) -> Result<()> {
         let ds = self.ds_mut()?;
         if let Some(it) = ds.interaction.take() {
+            if !Arc::ptr_eq(&ds.doc, &it.doc) {
+                ds.note_source_change();
+            }
             ds.doc = it.doc;
             ds.selection = it.selection;
             ds.revision += 1;
@@ -492,6 +502,8 @@ impl Session {
         }
         ds.selection = e.selection;
         ds.page = page_after_travel(&ds.doc, ds.page, e.page, page_only);
+        // Undo or redo may restore the exact Arc previously captured by an export.
+        ds.note_source_change();
         ds.clean_selection();
         ds.revision += 1;
         let (uid, doc) = (ds.uid, ds.doc.clone());
@@ -809,6 +821,9 @@ impl Session {
         for saved in before.docs {
             if let Some(ds) = self.docs.iter_mut().find(|ds| ds.uid == saved.uid) {
                 ds.history.redo = saved.redo;
+                if !Arc::ptr_eq(&ds.doc, &saved.doc) || ds.page != saved.page {
+                    ds.note_source_change();
+                }
                 ds.doc = saved.doc;
                 ds.selection = saved.selection;
                 ds.page = saved.page;
