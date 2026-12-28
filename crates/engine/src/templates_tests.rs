@@ -243,7 +243,8 @@ fn junk_never_panics_or_opens_anything() {
 fn building_stays_within_its_time_budget() {
     // Coverage instrumentation (cargo llvm-cov sets this) on shared runners slows the build
     // by an unpredictable factor, so it gets a looser budget that still catches a runaway build.
-    let budget = std::time::Duration::from_secs(if std::env::var_os("LLVM_PROFILE_FILE").is_some() { 30 } else { 3 });
+    // Plain debug builds on a busy shared runner have taken 3.6 s for "dashboard", so 10 s.
+    let budget = std::time::Duration::from_secs(if std::env::var_os("LLVM_PROFILE_FILE").is_some() { 30 } else { 10 });
     // Indexing the fonts (in `built`) is not part of the budget.
     built("icon-set");
     for t in TEMPLATES {
