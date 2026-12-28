@@ -53,20 +53,35 @@ struct Junction {
 /// A split run can be traversed backwards when its first stored segment
 /// points towards the cut. Pin asymmetric caps to the original endpoints.
 /// The layer's arrows belong only to the first start and the last end.
-fn layer_caps(net: &VectorNetwork, props: &StrokeProps, ends: &mut [Junction]) {
+fn layer_caps(net: &VectorNetwork, props: &StrokeProps, ends: &mut [Junction], groups: &[Group]) -> HashMap<usize, BezPath> {
+    let mut arrows = HashMap::<usize, BezPath>::new();
     if props.cap_start == props.cap_end && !props.cap_start.is_arrow() {
-        return;
+        return arrows;
     }
     let mut runs = net.stroke_path_runs().into_iter().filter(|r| !r.closed).peekable();
     let mut first = true;
     while let Some(run) = runs.next() {
-        for (v, cap, outer) in [(run.start, props.cap_start, first), (run.end, props.cap_end, runs.peek().is_none())] {
-            if let Some(end) = ends.get_mut(v).filter(|e| e.degree == 1) {
-                end.layer_cap = Some(if !outer && cap.is_arrow() { StrokeCap::None } else { cap });
+        for (v, cap, outer, at_end) in [(run.start, props.cap_start, first, false), (run.end, props.cap_end, runs.peek().is_none(), true)] {
+            let Some(end) = ends.get_mut(v).filter(|e| e.degree == 1) else { continue };
+            if !cap.is_arrow() {
+                end.layer_cap = Some(cap);
+                continue;
+            }
+            // Only a point-owned arrow follows the width profile. Draw
+            // the layer arrow once with the endpoint's full pen width.
+            end.layer_cap = Some(StrokeCap::None);
+            if outer
+                && net.vertices.get(v).is_some_and(|p| p.cap.is_none())
+                && let Some((_, group)) = end.first
+                && let Some(g) = groups.get(group).filter(|g| g.width > 0.0)
+                && let Some(head) = crate::arrowhead(&run.path, cap, g.width, at_end)
+            {
+                arrows.entry(group).or_default().extend(head);
             }
         }
         first = false;
     }
+    arrows
 }
 
 /// Keep only the vertices a paint uses. A colour boundary suppresses the
@@ -176,6 +191,7 @@ fn outlines(original: &VectorNetwork, props: &StrokeProps, layer_painted: bool, 
         let widths: Vec<_> = groups.iter().map(|g| g.width).collect();
         crate::brush::edge_outlines(net, &pen, &assigned, &widths)
     });
+    let mut arrows = HashMap::new();
     if areas.is_none() {
         let profile = pen.profile().filter(|_| pen.brush.is_none()).map(|p| p.sanitized());
         let solid = profile.as_ref().filter(|_| dashed.is_none()).and_then(|_| crate::points::profile_spans(net));
@@ -184,7 +200,7 @@ fn outlines(original: &VectorNetwork, props: &StrokeProps, layer_painted: bool, 
             dashed.as_ref().and_then(|(_, origins)| origins.get(i)).map(|o| o.span).or_else(|| solid.as_ref()?.get(i).copied())
         };
         if dashed.is_none() {
-            layer_caps(net, &pen, &mut ends);
+            arrows = layer_caps(net, &pen, &mut ends, &groups);
         }
         split_parts(net, &assigned, &ends, &mut groups, &span);
         if profile.is_some() {
@@ -216,6 +232,9 @@ fn outlines(original: &VectorNetwork, props: &StrokeProps, layer_painted: bool, 
             let mut area =
                 areas.get_mut(i).map(std::mem::take).unwrap_or_else(|| crate::stroke_outline_of(&part.stroke_path(), &pen, false, Some(&part)));
             area.extend(turns.elements().iter().copied());
+            if let Some(heads) = arrows.remove(&i) {
+                area = crate::with_heads(area, heads, false);
+            }
             if boundary && let Some(fill) = &fill {
                 let op = if props.align == StrokeAlign::Inside { linesweeper::BinaryOp::Intersection } else { linesweeper::BinaryOp::Difference };
                 area = crate::clip(area, fill, even_odd, op);

@@ -101,7 +101,8 @@ Dash spacing, width profiles and dynamic strokes follow the whole line across
 colour changes. A brush ignores dashes and keeps its shape and pressure through a
 colour change. All colours share the stroke's sampling and scatter-copy limits.
 Caps and arrowheads stay on the original endpoints even when the file stores
-an edge in the opposite direction.
+an edge in the opposite direction. A layer arrow uses the full pen width.
+An arrow set on the point itself follows the width profile at that point.
 An instance takes its edge settings from the same vector data as its points. Scale
 changes explicit weights along with the layer weight. Resizing the box alone keeps them.
 Each side keeps its paint halfway around a rounded corner.

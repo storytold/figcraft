@@ -197,6 +197,33 @@ fn segment_stroke_layer_caps_follow_the_original_ends_when_an_edge_is_reversed()
 }
 
 #[test]
+fn segment_stroke_layer_arrows_keep_their_size_even_at_a_zero_width_tip() {
+    use figcraft_doc::{StrokeCap, WidthProfile};
+    for (start, sample) in [(false, Point::new(85.0, 6.0)), (true, Point::new(15.0, 6.0))] {
+        let caps = if start { [StrokeCap::TriangleArrow, StrokeCap::None] } else { [StrokeCap::None, StrokeCap::TriangleArrow] };
+        let widths = if start { [(0.0, 0.0), (1.0, 1.0)] } else { [(0.0, 1.0), (1.0, 0.0)] };
+        let props = StrokeProps {
+            weight: 10.0,
+            align: StrokeAlign::Center,
+            cap_start: caps[0],
+            cap_end: caps[1],
+            width_profile: Some(WidthProfile::new(widths)),
+            ..Default::default()
+        };
+        let mut net = two_inks();
+        let painted = |net: &VectorNetwork| crate::segment_outlines(net, &props, true).iter().any(|(_, path)| path.winding(sample) != 0);
+        assert_ne!(crate::stroke_outline_of(&net.stroke_path(), &props, false, Some(&net)).winding(sample), 0);
+        assert!(painted(&net), "the layer arrow at {sample:?} takes the pen width");
+        net.vertices[if start { 0 } else { 2 }].cap = Some(StrokeCap::TriangleArrow);
+        assert!(!painted(&net), "a point's own arrow takes the local width");
+        net.vertices[if start { 0 } else { 2 }].cap = None;
+        let i = usize::from(!start);
+        net.segments[i] = Segment { stroke: net.segments[i].stroke, ..Segment::line(i + 1, i) };
+        assert!(painted(&net), "reversed storage leaves the layer endpoint unchanged");
+    }
+}
+
+#[test]
 fn segment_stroke_brush_arrow_covers_the_ribbon_without_cancelling_it() {
     let mut net = two_inks();
     net.vertices[2].cap = Some(figcraft_doc::StrokeCap::TriangleArrow);
