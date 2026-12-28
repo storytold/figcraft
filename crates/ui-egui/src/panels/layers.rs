@@ -170,10 +170,12 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
         }
         y += 68.0;
     }
-    // Preferences, as at the bottom of the Home sidebar. A window too short for it leaves it out.
+    // Preferences, as at the bottom of the Home sidebar, above the toolbar where it reaches across
+    // the rail (`above_toolbar`). A window too short for it leaves it out.
     let pr = Rect::from_center_size(pos2(r.center().x, r.max.y - 26.0), vec2(40.0, 36.0));
     if pr.min.y >= y {
         let resp = ui.interact(pr, ui.scope_id().with("rail_preferences"), Sense::click()).tip(tr("Preferences"));
+        a11y::toggle(&resp, tr("Preferences"), app.ui.preferences);
         focused |= resp.has_focus();
         if app.ui.preferences || resp.hovered() {
             ui.painter().rect_filled(pr, CornerRadius::same(6), if app.ui.preferences { t.selected_row } else { t.hover });
