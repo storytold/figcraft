@@ -276,7 +276,8 @@ fn xd_auto_size_text(doc: &mut Document) {
     for id in ids {
         let Some(n) = doc.node(id) else { continue };
         let (Some((w, h)), NodeKind::Text(t)) = (figcraft_text::auto_size(n), &n.kind) else { continue };
-        let baseline = figcraft_text::layout_cached(t, None, None).lines.first().map(|l| l.baseline);
+        let wrap = (t.auto_resize == Height).then_some(n.width);
+        let baseline = figcraft_text::layout_cached(t, wrap, None).lines.first().map(|l| l.baseline);
         let down = baseline.map_or(0.0, |b| figcraft_format::xd::POINT_ASCENT * t.style.font_size - b);
         let shift = aligned_edge_shift(n, w);
         figcraft_layout::set_size(doc, id, w, h);

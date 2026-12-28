@@ -74,6 +74,8 @@ fn xd_auto_height_text_is_measured() {
     text["text"]["paragraphs"][0]["lines"][0][0]["y"] = 30.into();
     text["text"]["frame"] = json!({"type": "autoHeight", "width": 80});
     text["text"]["rawText"] = "A paragraph long enough to wrap onto several lines".into();
+    // Larger text further down doesn't move the first line.
+    text["meta"] = json!({"ux": {"rangedStyles": [{"length": 40, "fontSize": 24}, {"length": 10, "fontSize": 60}]}});
     let mut s = Session::new();
     open(&mut s, &xd(json!([text])));
     let doc = s.doc().unwrap();
