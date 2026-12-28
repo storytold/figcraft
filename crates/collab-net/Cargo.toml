@@ -50,5 +50,7 @@ web-sys = { version = "0.3", features = [
 windows-registry = "0.6"
 
 [dev-dependencies]
+# A router's compressed answers in the port tests; the version ureq reads them with.
+flate2 = { workspace = true }
 proptest = { workspace = true }
 serde_json = { workspace = true }

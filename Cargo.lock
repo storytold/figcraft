@@ -3264,6 +3264,7 @@ dependencies = [
  "figcraft-collab",
  "figcraft-doc",
  "figcraft-engine",
+ "flate2",
  "getrandom 0.4.3",
  "js-sys",
  "log",

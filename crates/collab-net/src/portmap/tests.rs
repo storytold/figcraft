@@ -8,14 +8,14 @@ use std::sync::mpsc;
 use super::*;
 
 pub(super) const LOCAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 47900);
-const SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
+pub(super) const SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
 pub(super) const PUBLIC: &str = "81.2.69.160";
 
 /// What the fake router holds: its outside address, ports other devices have, whether it refuses
 /// leases, whether it refuses to remove a mapping, whether it makes a mapping and then answers
 /// nothing that can be read, how long it thinks before it says whose a mapping is, the status it
 /// answers a question about a mapping with and nothing else (once it was asked for one), a request
-/// it answers in an odd way, where it says a mapping leads when that isn't to [`LOCAL`] (address and port, as it
+/// it answers in an odd way, whether it compresses what it sends, where it says a mapping leads when that isn't to [`LOCAL`] (address and port, as it
 /// writes them), a stop in the middle of answering for its outside address (it says it got there,
 /// then waits for word), how often it was asked for a mapping, and the mappings made (outside
 /// port to the port on this computer).
@@ -29,6 +29,7 @@ pub(super) struct Home {
     pub(super) slow_lookup: Duration,
     pub(super) blank_lookup: Option<u16>,
     pub(super) odd: Option<Odd>,
+    pub(super) packs: bool,
     pub(super) leads_to: Option<(String, String)>,
     pub(super) pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     pub(super) asked: u32,
@@ -70,12 +71,23 @@ pub(super) fn router(home: Home) -> (Router, Arc<Mutex<Home>>) {
                 let thinks = held.lock().unwrap().slow_lookup;
                 std::thread::sleep(thinks);
             }
-            let Some((status, body)) = reply(&request, &mut held.lock().unwrap()) else { continue };
-            let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-            stream.write_all((head + &body).as_bytes()).unwrap();
+            let (answer, packs) = {
+                let mut home = held.lock().unwrap();
+                (reply(&request, &mut home), home.packs)
+            };
+            let Some((status, body)) = answer else { continue };
+            let (body, packed) = if packs { (gzip(&body), "Content-Encoding: gzip\r\n") } else { (body.into_bytes(), "") };
+            let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{packed}Connection: close\r\n\r\n", body.len());
+            stream.write_all(&[head.as_bytes(), &body].concat()).unwrap();
         }
     });
     (Router { control, service: SERVICE.into() }, home)
+}
+
+fn gzip(body: &str) -> Vec<u8> {
+    let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    packed.write_all(body.as_bytes()).unwrap();
+    packed.finish().unwrap()
 }
 
 /// A whole request: up to the end of the body its length names.

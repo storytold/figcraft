@@ -89,15 +89,53 @@ fn a_port_the_router_keeps_as_the_app_quits_is_told() {
 fn quitting_doesnt_wait_for_ever() {
     let leaving = Leaving::default();
     let (stuck, done) = mpsc::channel::<()>();
-    leaving.add(leaving.enter(), LOCAL.port(), done);
+    leaving.stop(leaving.enter(LOCAL.port(), done));
     assert!(!leaving.settle(Duration::from_millis(20)));
     drop(stuck);
     assert!(leaving.settle(Duration::from_secs(10)));
 
     let (_stuck, done) = mpsc::channel::<()>();
-    leaving.add(leaving.enter(), LOCAL.port(), done);
+    leaving.stop(leaving.enter(LOCAL.port(), done));
     assert!(!leaving.settle(Duration::from_millis(20)));
-    assert!(!leaving.turn(leaving.enter(), LOCAL.port(), Duration::from_millis(20)));
+    let (_next, done) = mpsc::channel::<()>();
+    assert!(!leaving.turn(leaving.enter(LOCAL.port(), done), LOCAL.port(), Duration::from_millis(20)));
+}
+
+/// Two forwards for one port, and nobody stopped the first: the second asks the router for nothing
+/// while the first holds the port there, and has its turn once that one was stopped and is done.
+#[test]
+fn a_second_forward_waits_for_one_that_still_runs() {
+    let (r, home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
+    let leaving = Arc::<Leaving>::default();
+    let start = |r: Router| {
+        let (tx, rx) = mpsc::channel();
+        (Forward::with(LOCAL, leaving.clone(), move |_| Ok(r), move |r| drop(tx.send(r))).unwrap(), rx)
+    };
+    let (first, opened) = start(r.clone());
+    assert!(matches!(opened.recv_timeout(Duration::from_secs(10)), Ok(Report::Open { .. })));
+    let (_second, waits) = start(r);
+    assert!(waits.recv_timeout(Duration::from_millis(300)).is_err());
+    assert_eq!(home.lock().unwrap().asked, 1, "only the first asked");
+    drop(first);
+    let Ok(Report::Open { at, .. }) = waits.recv_timeout(Duration::from_secs(10)) else { panic!("the second forward opens") };
+    assert_eq!(at.port(), LOCAL.port(), "the first has closed it");
+}
+
+/// Two sessions on two addresses of this computer could listen on the same port, and the second's
+/// forward would wait for the first's in vain: a session's door takes a port no forward has.
+#[test]
+fn a_door_takes_no_port_another_forward_has() {
+    let _app = one_app();
+    // The one it would take otherwise: nothing listens there now.
+    let free = |port: &u16| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok();
+    let taken = PORTS.into_iter().find(free).unwrap();
+    let (_busy, done) = mpsc::channel::<()>();
+    let place = Leaving::shared().enter(taken, done);
+    let (r, _home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
+    let link = open_through(r);
+    let door = link.host_handle(SESSION).unwrap().door().unwrap();
+    assert!(PORTS.contains(&door) && door != taken);
+    Leaving::shared().stop(place);
 }
 
 /// Whatever ends a forward's thread while its port is open, here what hears of it: the port is given
