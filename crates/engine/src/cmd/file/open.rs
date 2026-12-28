@@ -147,7 +147,8 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Stamped before reading: a change made during the read makes the next save refuse.
     let on_disk = crate::library::stat(&path).ok();
-    let (loaded, rest, retryable) = load_path_with_budget(&path, variables.as_ref(), boolean(p, "higherFigLimits").unwrap_or(false))?;
+    let (mut loaded, rest, retryable) = load_path_with_budget(&path, variables.as_ref(), boolean(p, "higherFigLimits").unwrap_or(false))?;
+    theme_pages(s, &mut loaded);
     remember(s, &path);
     let native = !rest && matches!(ext(&path).as_str(), "figcraft" | "json");
     let warnings = rest || matches!(ext(&path).as_str(), "svg" | "penpot");
@@ -159,12 +160,14 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         });
     }
     let summary = import_summary(&loaded.doc);
+    let awaits_theme = loaded.uncoloured_pages && s.ui_dark.is_none();
     let images_left_out = if native { loaded.images_past_budget } else { 0 };
     let mut ds = DocState::new(loaded.doc, native.then(|| path.clone()))
         .with_versions(loaded.versions)
         .with_branches(loaded.branches)
         .with_images_left_in_file(&path, images_left_out);
     ds.on_disk = on_disk.filter(|_| native);
+    ds.awaits_theme = awaits_theme;
     s.docs.push(ds);
     s.active = s.docs.len() - 1;
     s.restore_view();
@@ -360,14 +363,18 @@ fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) 
     let name = req_string("file.open", p, "name")?;
     let data = data.split_once(',').map_or(data, |(_, b)| b);
     let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| bad("file.open", e.to_string()))?;
-    let (loaded, rest, retryable) =
+    let (mut loaded, rest, retryable) =
         load_with(&bytes, &name, variables, &figcraft_format::rest::no_images, boolean(p, "higherFigLimits").unwrap_or(false))?;
     if whole(p) {
         refuse_incomplete(&loaded)?;
     }
+    theme_pages(s, &mut loaded);
     let warnings = rest || matches!(ext(&name).as_str(), "svg" | "penpot");
     let summary = import_summary(&loaded.doc);
-    s.docs.push(DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches));
+    let awaits_theme = loaded.uncoloured_pages && s.ui_dark.is_none();
+    let mut ds = DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches);
+    ds.awaits_theme = awaits_theme;
+    s.docs.push(ds);
     s.active = s.docs.len() - 1;
     let mut out = json!({"index": s.active, "summary": summary});
     out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
@@ -375,6 +382,20 @@ fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) 
         out["retryWithHigherFigLimits"] = json!(true);
     }
     Ok(out)
+}
+
+/// Give the pages of a file whose reader found no page colours (`.sketch`, `.xd`) the colour a new
+/// file's pages get. The reader says so, not the file's name: a `.fig` named `.sketch` keeps its
+/// colours. Drawings and pictures stay on the light page, where dark artwork shows.
+fn theme_pages(s: &Session, loaded: &mut figcraft_format::Loaded) {
+    if !loaded.uncoloured_pages {
+        return;
+    }
+    for page in loaded.doc.pages.clone() {
+        if let Some(NodeKind::Page { background, .. }) = loaded.doc.node_mut(page).map(|n| &mut n.kind) {
+            *background = s.new_page_background();
+        }
+    }
 }
 
 /// `file.open {whole: true}`.
@@ -506,7 +527,8 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let sibling = if variables.is_none() { path.as_deref().and_then(sibling_variables) } else { None };
             let higher = boolean(p, "higherFigLimits").unwrap_or(false);
-            let (other, rest, retryable) = load_with(&bytes, &name, variables.as_ref().or(sibling.as_ref()), images, higher)?;
+            let (mut other, rest, retryable) = load_with(&bytes, &name, variables.as_ref().or(sibling.as_ref()), images, higher)?;
+            theme_pages(s, &mut other);
             let summary = import_summary(&other.doc);
             let pages = append_pages(s.doc_mut()?, &other.doc)?;
             if !other.issues.is_empty() {

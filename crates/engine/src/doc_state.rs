@@ -287,6 +287,9 @@ pub struct DocState {
     pub(crate) rotation_origin: Option<rotation_origin::RotationOrigin>,
     /// The View toggles the preferences keep were applied ([`Session::apply_view_prefs`]).
     pub(crate) view_from_prefs: bool,
+    /// Opened from a file without page colours before the interface told its theme (a file the app
+    /// was started with): its pages take the theme's colour then ([`Session::set_ui_dark`]).
+    pub(crate) awaits_theme: bool,
     /// The last duplicate while its copies are the selection: Duplicate repeats its offset (see
     /// [`cmd::edit::Duplicated`]; not saved).
     pub(crate) last_duplicate: Option<cmd::edit::Duplicated>,
@@ -392,6 +395,7 @@ impl DocState {
             guide: None,
             rotation_origin: None,
             view_from_prefs: false,
+            awaits_theme: false,
             last_duplicate: None,
             images_left_in_file: None,
             on_disk: None,
