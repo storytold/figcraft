@@ -1,4 +1,5 @@
 use super::ask::Question;
+use super::door::Way;
 use super::limits::ip_blocks;
 use super::{
     Access, Arc, AtomicUsize, Bytes, ClientMsg, CloseCode, HashMap, IpAddr, Mutex, Ordering, PoisonError, Presence, SyncSender, TcpStream,
@@ -224,6 +225,8 @@ pub(super) enum HubIn {
         admitted: SyncSender<()>,
         /// Its TLS session's code ([`crate::tls::session_code`]).
         code: Option<String>,
+        /// The way it came in ([`super::door`]).
+        way: Way,
     },
     Msg {
         conn: u64,
@@ -252,6 +255,8 @@ pub(super) enum HubIn {
         /// Told what came of it: why they didn't get in, when they were to be let in and didn't.
         done: Question<Result<(), String>>,
     },
+    /// A [`Door`](super::Door) was shut.
+    DoorShut,
     /// A connection's writer wrote out what was queued before an [`Out::Written`].
     Written(Written),
     /// Cut every connection without a word (tests: a network failure).

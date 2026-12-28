@@ -32,6 +32,8 @@ struct Script {
     answered: Vec<(u32, bool)>,
     /// The session each answer was for.
     answered_in: Vec<u64>,
+    /// Asked to open a private session to other networks, or to close it.
+    outside: Vec<bool>,
     events: Vec<LiveEvent>,
     session: u64,
     copied: Vec<String>,
@@ -142,7 +144,11 @@ impl LiveLink for Link {
     }
     fn invite(&mut self, _: u64, access: Access) -> Result<Invitation, String> {
         let link = "figcraft://join?server=wss://192.168.1.20:47900/&cert=c&file=f&token=invite".to_string();
-        Ok(Invitation { id: 1, access, way: WayIn { url: String::new(), link } })
+        Ok(Invitation { id: 1, access, way: WayIn { url: String::new(), link }, near: None })
+    }
+    fn outside(&mut self, _: u64, open: bool) -> Result<u32, String> {
+        self.0.lock().unwrap().outside.push(open);
+        Ok(1)
     }
     fn answer(&mut self, session: u64, request: u32, admit: bool) -> Result<(), String> {
         let mut s = self.0.lock().unwrap();

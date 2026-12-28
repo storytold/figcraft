@@ -175,6 +175,14 @@ impl Session {
         }
     }
 
+    /// The app starts: ports a router kept when it last quit are told at the next
+    /// [`live_poll`](Self::live_poll), once ([`Lives::finish`](super::Lives::finish)).
+    pub fn live_kept_ports(&mut self) {
+        for port in std::mem::take(&mut self.prefs.kept_ports) {
+            self.live.kept.add(super::types::NO_SESSION, port);
+        }
+    }
+
     /// Take in what happened in every session (the UI calls it every frame; the network wakes the
     /// UI when something arrives). Returns whether anything changed.
     pub fn live_poll(&mut self) -> bool {
@@ -183,7 +191,7 @@ impl Session {
         let events = link.poll();
         // This pass decides afresh whether time runs out with batches left.
         let sliced = std::mem::take(&mut self.live.sliced);
-        if events.is_empty() && !sliced {
+        if events.is_empty() && !sliced && !super::kept::to_say(self) {
             return false;
         }
         // A ready_for(nodeGuid) anywhere in this batch proves the server reads tokens on this
@@ -214,6 +222,7 @@ impl Session {
             self.live_kept(id);
         }
         self.online_recoveries();
+        super::kept::say_kept(self);
         true
     }
 
@@ -222,6 +231,8 @@ impl Session {
             Event::Library { link, reply } => return self.library_answer(&link, reply),
             Event::LibraryPublished { library, version } => return self.library_published(id, &library, version),
             Event::Net { job, reply } => return self.background_answer(job, *reply),
+            Event::Outside { attempt, result } => return super::private::outside_now(self, id, attempt, result),
+            Event::OutsideKept { kept, .. } => return super::kept::outside_kept(self, id, kept),
             e => e,
         };
         // A session left meanwhile: what was still on its way is dropped.
@@ -325,7 +336,7 @@ impl Session {
                     Some(error.map_or_else(|| "Your report was sent to the server's operator".into(), |e| format!("The report wasn't sent: {e}")));
             }
             // Answered above.
-            Event::Library { .. } | Event::LibraryPublished { .. } | Event::Net { .. } => {}
+            Event::Library { .. } | Event::LibraryPublished { .. } | Event::Net { .. } | Event::Outside { .. } | Event::OutsideKept { .. } => {}
         }
     }
 

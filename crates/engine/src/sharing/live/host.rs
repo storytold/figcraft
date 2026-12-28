@@ -59,7 +59,7 @@ fn check_sharable(cmd: &str, doc: &figcraft_doc::Document) -> Result<()> {
 /// list or an object. [`get`] and [`string`] read those as left out, and what is left out of a
 /// command that shares takes a default that gives more away than whoever wrote it may have meant:
 /// `via` goes to a server, `server` is the one in Preferences (and gets the `key` meant for
-/// another), `bind` is the local network, `access` lets people edit, `expires`
+/// another), `bind` is the local network, `access` lets people edit, `on` opens a port, `expires`
 /// never comes. No option of these commands is a list or an object. Anything but an object (a list,
 /// `false`, null) reads as one with every option left out, so it is refused for the same reason. Every command that opens a way into a file starts with this, so it holds for
 /// options added later too.

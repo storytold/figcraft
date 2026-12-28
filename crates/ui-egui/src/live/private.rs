@@ -1,13 +1,13 @@
 //! Private sessions in the window: choosing one in the Share popover, the invite to give the next
 //! person, who waits to be let in (in the popover and in a banner on the canvas, so a closed popover
 //! hides nobody), and, for whoever joins, the code to read to the host. Everything acts through
-//! `collab.invite`, `collab.admit` and `collab.decline`.
+//! `collab.invite`, `collab.outside`, `collab.admit` and `collab.decline`.
 //!
 //! Invariant: Let in is never drawn without what it grants. Both places that answer someone draw
 //! [`answer_buttons`], which puts the access label of their invite beside the decision.
 
 use egui::{Rect, Ui};
-use figcraft_engine::live::{Access, Knock, SessionId, Status};
+use figcraft_engine::live::{Access, Knock, Outside, SessionId, Status};
 use serde_json::json;
 
 use super::{LiveUi, STOP, link_rows, people_count};
@@ -23,6 +23,11 @@ pub const NOTE: &str = tr_noop(
 
 /// What an invite is.
 const INVITE_NOTE: &str = tr_noop("For one person, once: it carries a secret, so send it to them alone. They need FigCraft 0.19.0 or later.");
+
+/// What opening the session to other networks does.
+const OUTSIDE_NOTE: &str = tr_noop(
+    "Opens a port on your router while you share. People still need an invite, and you still let each of them in. Turning it off turns away whoever came that way and still waits. People you let in stay.",
+);
 
 /// What to do before letting someone in.
 const CHECK_NOTE: &str = tr_noop("Anyone can type any name. Call them and compare the code first.");
@@ -63,6 +68,9 @@ pub fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         Some(i) => {
             let what = trf("Invite link ({access})", &[("access", &access_label(i.access))]);
             link_rows(app, ui, &[(&what, &i.way.link, tr("Invite link copied"))]);
+            if let Some(near) = &i.near {
+                link_rows(app, ui, &[(tr("The same invite, for your own network"), &near.link, tr("Invite link copied"))]);
+            }
             widgets::label(ui, tr(INVITE_NOTE), t.text_secondary);
         }
         None => widgets::label(ui, tr("The invite was used. Make one for the next person."), t.text_secondary),
@@ -78,6 +86,7 @@ pub fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
             app.run("collab.invite", json!({"access": "view"}));
         }
     });
+    outside_ui(app, ui, t, &private.outside);
     let names: Vec<String> = app.session.live().peers.values().map(|p| p.name.clone()).collect();
     if !names.is_empty() {
         let here = trf("Here: {names}", &[("names", &names.join(", "))]);
@@ -87,6 +96,29 @@ pub fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     if widgets::button(ui, tr("Stop sharing"), false, true).on_hover_text(tr("Ends the session; everyone keeps their copy")).clicked() {
         app.run(STOP, json!({}));
     }
+}
+
+/// Letting people on other networks join, through the home router: off until the person hosting
+/// turns it on, with what that does (a session on this computer only has no network to open).
+fn outside_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, outside: &Outside) {
+    if !app.session.live().info.as_ref().is_some_and(|i| i.network) {
+        return;
+    }
+    let on = matches!(outside, Outside::Asking | Outside::Open(_));
+    if widgets::checkbox(ui, on, tr("Let people on other networks join")) {
+        app.run("collab.outside", json!({"on": !on}));
+    }
+    let text = match outside {
+        Outside::Off => tr(OUTSIDE_NOTE).to_string(),
+        Outside::Asking => tr("Asking your router…").to_string(),
+        Outside::Open(address) => trf("Open at {address}. Copy the invite link again: it names this address now.", &[("address", address)]),
+        Outside::Failed(why) => trf("Your router didn't open it: {reason}", &[("reason", why)]),
+        Outside::Kept(k) => trf(
+            "Your router ({router}) kept port {port} open: {reason}. Remove the FigCraft entry for port {port} in its settings.",
+            &[("router", &k.router), ("port", &k.port), ("reason", &k.why)],
+        ),
+    };
+    widgets::label(ui, &text, t.text_secondary);
 }
 
 /// The popover's status line.

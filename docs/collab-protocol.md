@@ -811,8 +811,52 @@ resuming with its offline edits, and leaving the session going back to snapshot 
     seconds, which every version ignores, so it doesn't count the host as gone (45 s). So 0.19.0 and
     later, which read pinned links, join a private session by pasting its invite where they join a
     network share; they show no code. Earlier versions can't read a pinned link and can't join.
-  - Not there: a way in for people on other networks (a VPN or a port forwarded by hand still works).
-    The browser can't join (it can't pin a certificate).
+  - **Other networks** (`collab.outside {on}`, Share ▸ Private ▸ Let people on other networks join):
+    off until the person hosting turns it on. The app asks the home router (UPnP IGD) to forward one
+    TCP port to it, and the unused invites name the router's public address while it does; the
+    same invites with the host's own address (`near`) are for people on its network, whom many
+    routers don't lead back in from outside. The
+    certificate pin, the invite's secret and the lobby hold as before: the router only lets
+    connections arrive. The mapping is a 20-minute lease renewed at half of it, and is removed when
+    sharing stops or this is turned off; a router that only allows permanent ones gets one, which a
+    crash leaves behind. It fails, and says why, when no router answers, the router refuses, or the
+    router itself has no public address (the provider shares one between customers).
+    Only a router that answers from a local address and describes itself at that same address is
+    asked. When two answer and name different public addresses, neither is asked, and the host is
+    told which two: any device can claim to be the router. One that is alone in answering can't be
+    told apart; it could keep people out, and not read the session or stand in for the host, whose
+    certificate the invite pins. Guests need nothing new. Turned off and on again, or sharing stopped and started again
+    on the same port, the new request waits until the old one has finished with the router (at
+    most 30 seconds; whether or not the router removed the mapping), and news of an earlier request
+    is ignored (each is numbered). The address is given out only while the router confirms both the
+    mapping and a public address. Removal names only the outside port, so the router is asked first
+    where that port leads: one that leads to another device by then is left alone. A router
+    did what it was asked only when a whole SOAP answer to that request says so, whatever its HTTP
+    status. An opening without that word isn't given out and is undone; after a removal without it
+    the router is asked whose the port is now. A port is asked for only once the router says that
+    nobody has it, and renewed only while it leads nowhere else: some routers let a computer's new
+    mapping replace one it had for another program, or one made by hand. A port that a crash left
+    open is therefore not used again while it is there; the session gets another one. A router
+    that doesn't remove the mapping when asked, or doesn't say whose it is, or never answered the
+    request to open it, is reported
+    (`private.outside.status` `kept`, with the router's address and the port): the
+    port may still be open there, though an invite and the host are still needed to get in.
+    Stopping doesn't wait for the router; quitting the app does, at most 8.5 seconds, also for a
+    port turned off just before. One it still kept, or gave no word on by then, is told at the
+    next start. A router is asked only for ports 47901 to 47916, and no session on the network
+    listens on one of those, private or not: it is refused when `port` names one. While other networks
+    are let in, a private session has a second listener, on the first of them that is free, beside its
+    own port, and only at the address the router leads to. It closes when this is turned off, when sharing stops, and when the router says the port
+    isn't open. So a port left open by this session, an earlier one, a crash or another window leads
+    to nobody, or to a session that is open to other networks itself. When it closes, whoever came
+    in that way and was let in stays in the session; whoever still waits, or hasn't said hello yet,
+    is turned away, and their invite stays valid. When a renewal fails, the mapping is removed
+    before the listener closes: its port may be another session's a moment later. Which ports
+    routers kept is one list for all sessions: a port that another session opens again is no
+    longer reported.
+  - Not there: hole punching or a relay for hosts whose router can't do that (a VPN or a port
+    forwarded by hand still works), and PCP or NAT-PMP. The browser can't join (it can't pin a
+    certificate).
 - **In the browser** a code joins like a link (the page asks the server over its own WebSocket,
   then opens the session's); it shares online through the server in Preferences as the desktop
   app does, and not on the local network (a page can't listen).

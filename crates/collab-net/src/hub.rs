@@ -49,6 +49,7 @@ use crate::throttle::{PRESENCE_INTERVAL, Throttle, earliest};
 mod ask;
 mod backend;
 mod conn;
+mod door;
 mod hosting;
 mod limits;
 mod lobby;
@@ -57,6 +58,7 @@ mod queue;
 pub use backend::{Backend, Closing, Handled, OpenFile};
 pub use conn::{SIGNAL_BURST, SIGNAL_RATE};
 use conn::{encode, reason, refuse, refused};
+pub(crate) use door::{Door, Shutter};
 pub use hosting::Hosting;
 pub(crate) use hosting::{Local, clean_name};
 pub use limits::{Admission, Block, ip_blocks, ip_key};
@@ -106,6 +108,8 @@ struct Pending {
     admitted: SyncSender<()>,
     /// Its TLS session's code.
     code: Option<String>,
+    /// The way it came in: nobody is let in by one that was shut meanwhile ([`door`]).
+    way: door::Way,
 }
 
 /// A connection the hub took in.
@@ -236,8 +240,12 @@ impl<B: Backend> Hub<B> {
 
     fn handle(&mut self, m: HubIn) {
         match m {
-            HubIn::Open { conn, ip, first, out, sock, bytes, admitted, code } => {
+            HubIn::Open { conn, ip, first, out, sock, bytes, admitted, code, way } => {
                 self.in_flight.give(bytes);
+                if way.is_shut() {
+                    log::info!("event=refused ip={ip} reason=other_networks_off");
+                    return refuse(&out, door::SHUT);
+                }
                 // The operator (with the server key) gets in from anywhere; everyone else is
                 // checked (blocked addresses, connection rates).
                 let operator = matches!(&first, ClientMsg::Manage(m) if self.backend.manage(&m.key).is_ok());
@@ -245,7 +253,7 @@ impl<B: Backend> Hub<B> {
                     log::info!("event=refused ip={ip} reason={why:?}");
                     return refuse(&out, &why);
                 }
-                let c = Pending { out, sock, ip, admitted, code };
+                let c = Pending { out, sock, ip, admitted, code, way };
                 match first {
                     ClientMsg::Hello(hello) if self.lobby.is_some() => self.knock(conn, hello, c),
                     ClientMsg::Hello(hello) => self.join(conn, hello, c),
@@ -294,6 +302,7 @@ impl<B: Backend> Hub<B> {
             HubIn::Answer { request, admit, done } => {
                 done.answer(|| self.answer_knock(request, admit));
             }
+            HubIn::DoorShut => self.door_shut(),
             #[cfg(test)]
             HubIn::Cut => {
                 for c in self.conns.values() {

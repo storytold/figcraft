@@ -3,12 +3,11 @@
 //! own, keeps the mapping going, and removes it when it is dropped (Stop sharing). Dropping one
 //! doesn't wait for the router; quitting does, for a limited time ([`finish`]).
 //!
-//! Nothing starts a [`Forward`] yet: no session opens a port.
-//!
 //! Adapted from `veil-portmap` (Veil, MIT OR Apache-2.0, same author), which maps UDP for calls.
 //!
 //! Invariants:
-//! - One port, TCP only, to this machine's own address on the local network.
+//! - One port, TCP only, to this machine's own address on the local network. Only ever asked for
+//!   by the person hosting (`collab.outside`), never by sharing alone.
 //! - An answer to the search is trusted only from a local address, and only if the description it
 //!   names is on that very address ([`text::RouterUrl`]): another device can't send us elsewhere.
 //!   Devices that disagree on the outside address are asked for nothing ([`search`]). One that
@@ -56,6 +55,7 @@ mod search;
 mod text;
 
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::ops::RangeInclusive;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -114,6 +114,17 @@ pub(crate) enum Report {
     /// made one or whose it is now: the port may still be open. Why.
     Kept { router: Ipv4Addr, port: u16, why: String },
 }
+
+/// The local ports a router is ever asked to lead people outside to. A session others on the
+/// network reach never listens on one, private or not, except a private one while the person
+/// hosting lets people on other networks in ([`crate::host::Host::outside`]).
+///
+/// A mapping can outlive its session, the app and a crash, and another window may have made it.
+/// Nothing can tell for certain that it is gone, so the ports are told apart for good instead of
+/// remembered: one left open leads to nobody, or to a session that is open to other networks anyway.
+/// Changing the range, or asking for a port outside it, breaks that for the mappings earlier versions
+/// left.
+pub(crate) const PORTS: RangeInclusive<u16> = 47901..=47916;
 
 /// A port held open on the router until this is dropped.
 pub(crate) struct Forward {
@@ -565,6 +576,8 @@ fn spare_port() -> u16 {
     49152 + u16::from_be_bytes(b) % 16384
 }
 
+#[cfg(test)]
+mod door_tests;
 #[cfg(test)]
 mod link_tests;
 #[cfg(test)]
