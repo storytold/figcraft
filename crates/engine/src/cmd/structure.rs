@@ -878,12 +878,29 @@ fn composite_outline(doc: &mut Document, group: NodeId, fill: NodeId) -> Result<
     let style = f.styles.effect.take();
     let visible = std::mem::replace(&mut f.visible, true);
     let locked = std::mem::take(&mut f.locked);
-    let bindings = ["opacity", "visible"].map(|k| (k, f.bound.remove(k)));
+    let modes = f.var_modes.clone();
+    let (bindings, keep) = std::mem::take(&mut f.bound)
+        .into_iter()
+        .partition::<std::collections::BTreeMap<_, _>, _>(|(k, _)| matches!(k.as_str(), "opacity" | "visible") || k.starts_with("effects/"));
+    f.bound = keep;
+    // The fill is already in group coordinates. Its box can be rotated
+    // and is usually smaller than the box fitted around the outline.
+    let (xf, width, height) = (f.transform, f.width, f.height);
     let g = doc.get_mut(group)?;
     (g.opacity, g.blend, g.effects, g.styles.effect, g.visible, g.locked) = (opacity, blend, effects, style, visible, locked);
-    for (field, value) in bindings {
-        if let Some(id) = value {
-            g.bound.insert(field.into(), id);
+    g.var_modes = modes;
+    g.bound.extend(bindings);
+    let into_group = |(x, y): (f64, f64)| {
+        let p = xf * figcraft_geom::Point::new(x * width, y * height);
+        (p.x / g.width.max(1e-12), p.y / g.height.max(1e-12))
+    };
+    for effect in &mut g.effects {
+        use figcraft_doc::EffectKind;
+        if let EffectKind::LayerBlur(b) | EffectKind::BackgroundBlur(b) = &mut effect.kind
+            && b.is_progressive()
+        {
+            b.start = into_group(b.start);
+            b.end = into_group(b.end);
         }
     }
     Ok(())

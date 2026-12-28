@@ -540,6 +540,63 @@ fn segment_stroke_outline_preserves_the_paint_of_each_edge() {
     }
 }
 
+fn filled_segment_stroke(s: &mut Session) -> NodeId {
+    use figcraft_doc::{
+        SegmentStroke, VectorNetwork,
+        color::{Color, Paint},
+    };
+    let page = s.page().unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(0.0, 40.0)], true);
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(Color::BLACK), weight: Some(12.0) });
+    let d = s.doc_mut().unwrap();
+    let id = d.create(page, NodeKind::Vector { network: net.into() }, "Triangle", 0.0, 0.0, 40.0, 40.0).unwrap();
+    let n = d.get_mut(id).unwrap();
+    n.fills = vec![Paint::solid(Color::WHITE)];
+    n.strokes.clear();
+    id
+}
+
+#[test]
+fn segment_stroke_outline_keeps_variable_modes_and_shadow_bindings_live() {
+    let mut s = Session::new();
+    let id = filled_segment_stroke(&mut s);
+    ex(&mut s, "effect.add", json!({"ids":[id], "type":"dropShadow"}));
+    ex(&mut s, "variable.createCollection", json!({"name":"Theme","modes":["Day","Night"]}));
+    for (name, field, day, night) in [("alpha", "opacity", 100, 50), ("offset", "effects/0/offsetY", 2, 6)] {
+        ex(&mut s, "variable.create", json!({"collection":"Theme","name":name,"type":"number","value":day}));
+        ex(&mut s, "variable.set", json!({"variable":name,"mode":"Night","value":night}));
+        ex(&mut s, "variable.bind", json!({"ids":[id],"field":field,"variable":name}));
+    }
+    ex(&mut s, "variable.setMode", json!({"ids":[id],"collection":"Theme","mode":"Night"}));
+    assert_eq!(node(&s, id).opacity, 0.5);
+    let group = id_of(&ex(&mut s, "vector.outlineStroke", json!({"ids":[id]}))["ids"][0]).unwrap();
+    ex(&mut s, "variable.set", json!({"variable":"offset","mode":"Night","value":11}));
+    ex(&mut s, "variable.set", json!({"variable":"alpha","mode":"Night","value":25}));
+    let g = node(&s, group);
+    let figcraft_doc::EffectKind::DropShadow(shadow) = &g.effects[0].kind else { panic!("missing shadow") };
+    assert_eq!((g.opacity, shadow.offset.1), (0.25, 11.0));
+    assert!(!node(&s, id).bound.contains_key("effects/0/offsetY"));
+}
+
+#[test]
+fn segment_stroke_outline_keeps_progressive_blur_in_place_on_a_rotated_vector() {
+    use figcraft_doc::{Blur, BlurType, Effect, EffectKind};
+    let mut s = Session::new();
+    let id = filled_segment_stroke(&mut s);
+    let n = s.doc_mut().unwrap().get_mut(id).unwrap();
+    n.transform = figcraft_geom::Affine::translate((32.0, 20.0)) * figcraft_geom::Affine::rotate(0.5);
+    n.effects = vec![Effect { kind: EffectKind::LayerBlur(Blur { blur_type: BlurType::Progressive, ..Default::default() }), visible: true }];
+    let endpoints = |n: &Node| {
+        let EffectKind::LayerBlur(b) = &n.effects[0].kind else { panic!("missing blur") };
+        [b.start, b.end].map(|(x, y)| n.transform * Point::new(x * n.width, y * n.height))
+    };
+    let before = endpoints(n);
+    let group = id_of(&ex(&mut s, "vector.outlineStroke", json!({"ids":[id]}))["ids"][0]).unwrap();
+    for (a, b) in before.into_iter().zip(endpoints(&node(&s, group))) {
+        assert!(a.distance(b) < 1e-8, "{a:?} moved to {b:?}");
+    }
+}
+
 #[test]
 fn segment_stroke_outline_leaves_no_second_stroke_on_the_original_fill() {
     use figcraft_doc::color::{Color, Paint};
