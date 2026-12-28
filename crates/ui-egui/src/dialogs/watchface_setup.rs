@@ -115,6 +115,7 @@ pub(super) struct WatchfaceSetup {
     source: Arc<Document>,
     uid: u64,
     page: NodeId,
+    source_revision: u64,
     candidates: [FaceIdentity; 2],
     active: Option<usize>,
     cells: RawCells,
@@ -126,15 +127,15 @@ pub(super) struct WatchfaceSetup {
 pub(super) struct PreparedWatchface {
     pub(super) source: Arc<Document>,
     uid: u64,
-    revision: u64,
+    source_revision: u64,
     pub(super) page: NodeId,
     pub(super) active: WatchfaceKitFace,
     pub(super) aod: WatchfaceKitFace,
 }
 
-fn recheck(ds: &DocState, source: &Arc<Document>, uid: u64, page: NodeId) -> Result<(), SetupError> {
+fn recheck(ds: &DocState, source: &Arc<Document>, uid: u64, page: NodeId, source_revision: u64) -> Result<(), SetupError> {
     settled(ds)?;
-    if ds.uid != uid || ds.page != page || !Arc::ptr_eq(&ds.doc, source) {
+    if ds.uid != uid || ds.page != page || ds.source_revision() != source_revision || !Arc::ptr_eq(&ds.doc, source) {
         return Err(SetupError::Stale);
     }
     Ok(())
@@ -160,6 +161,7 @@ impl WatchfaceSetup {
             source: ds.doc.clone(),
             uid: ds.uid,
             page: ds.page,
+            source_revision: ds.source_revision(),
             candidates,
             active: None,
             cells: empty_cells(),
@@ -223,7 +225,7 @@ impl WatchfaceSetup {
     }
 
     pub(super) fn prepare(&self, ds: &DocState) -> Result<PreparedWatchface, SetupError> {
-        recheck(ds, &self.source, self.uid, self.page)?;
+        recheck(ds, &self.source, self.uid, self.page, self.source_revision)?;
         let active = self.active.ok_or(SetupError::Unassigned)?;
         let build = |mode, i: usize| -> Result<WatchfaceKitFace, SetupError> {
             let identity = self.candidates[i];
@@ -236,7 +238,7 @@ impl WatchfaceSetup {
         Ok(PreparedWatchface {
             source: self.source.clone(),
             uid: self.uid,
-            revision: ds.revision,
+            source_revision: self.source_revision,
             page: self.page,
             active: build(SampleMode::Active, active)?,
             aod: build(SampleMode::Aod, 1 - active)?,
@@ -250,17 +252,13 @@ impl PreparedWatchface {
         Arc::ptr_eq(&self.source, &other.source)
             && self.uid == other.uid
             && self.page == other.page
-            && self.revision == other.revision
+            && self.source_revision == other.source_revision
             && same_face(&self.active, &other.active)
             && same_face(&self.aod, &other.aod)
     }
 
     pub(super) fn recheck(&self, ds: &DocState) -> Result<(), SetupError> {
-        recheck(ds, &self.source, self.uid, self.page)?;
-        if ds.revision != self.revision {
-            return Err(SetupError::Stale);
-        }
-        Ok(())
+        recheck(ds, &self.source, self.uid, self.page, self.source_revision)
     }
 }
 
@@ -290,7 +288,7 @@ impl WatchfaceSetup {
         scope: Option<SuggestionScope>,
     ) -> Result<Option<PreparedWatchface>, SetupError> {
         use crate::i18n::tr;
-        recheck(ds, &self.source, self.uid, self.page)?;
+        recheck(ds, &self.source, self.uid, self.page, self.source_revision)?;
         ui.label(tr("HWHD09 · 466 × 466 · native reference resources only; not Huawei HWT."));
         ui.label(tr("Choose the ACTIVE frame and text. The other pair is AOD."));
         let suggested = self.suggested_active();

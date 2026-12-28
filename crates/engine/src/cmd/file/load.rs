@@ -816,18 +816,50 @@ fn link_instances(doc: &mut Document, fig: bool) {
     crate::cmd::styles::unfold_imported_bound_alpha(doc);
     crate::style_vars::after_load(doc);
     crate::cmd::styles::apply_paint_bindings_on_load(doc);
-    let mut insts: Vec<(usize, NodeId)> =
-        doc.nodes().filter(|n| matches!(n.kind, NodeKind::Instance { .. })).map(|n| (doc.ancestors(n.id).len(), n.id)).collect();
-    insts.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let insts = instances_after_mains(doc);
     // Rebasing leaves the mains alone, so each main's layer paths are worked out once.
     let mut mains = crate::components::MainPaths::new();
-    for &(_, i) in &insts {
+    for &i in &insts {
         crate::components::rebase_instance_with(doc, i, &mut mains);
     }
     if fig {
-        keep_unbound_edits(doc, insts.iter().map(|(_, i)| *i));
+        keep_unbound_edits(doc, insts.iter().copied());
     }
     crate::cmd::styles::apply_prop_bindings_on_load(doc);
+}
+
+/// Every instance of `doc`, each after the instances inside it and the ones inside its main: a
+/// layer two instances deep finds its main layer through the main's own link to it, which must be
+/// there by then.
+fn instances_after_mains(doc: &Document) -> Vec<NodeId> {
+    let main = |id: NodeId| match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Instance { component, .. }) => Some(*component),
+        _ => None,
+    };
+    let mut starts: Vec<(usize, NodeId)> = doc.nodes().filter(|n| main(n.id).is_some()).map(|n| (doc.ancestors(n.id).len(), n.id)).collect();
+    starts.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut out = Vec::with_capacity(starts.len());
+    // Instances and mains looked into (mains can hold each other's instances in a damaged file).
+    let mut seen = BTreeSet::new();
+    for (_, start) in starts {
+        // Layers to look into, and instances to add once what they wait for is in.
+        let mut work = vec![(start, false)];
+        while let Some((id, ready)) = work.pop() {
+            if ready {
+                out.push(id);
+                continue;
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(component) = main(id) {
+                work.push((id, true));
+                work.push((component, false));
+            }
+            work.extend(doc.subtree(id).into_iter().skip(1).filter(|i| main(*i).is_some()).map(|i| (i, false)));
+        }
+    }
+    out
 }
 
 /// A `.fig` instance's layer the file doesn't bind to the property its main layer's text or

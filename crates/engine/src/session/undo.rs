@@ -268,6 +268,9 @@ impl Session {
         }
         let ds = self.ds_mut().ok()?;
         let it = ds.interaction.take_if(|it| it.settles)?;
+        if !Arc::ptr_eq(&ds.doc, &it.doc) {
+            ds.note_source_change();
+        }
         (ds.doc, ds.selection) = (it.doc, it.selection);
         ds.revision += 1;
         Some((ds.uid, it.label))
@@ -326,6 +329,7 @@ impl Session {
             if doc == *ds.doc && sel == ds.selection {
                 return res;
             }
+            ds.note_source_change();
             ds.doc = Arc::new(doc);
             ds.selection = sel;
             ds.clean_selection();
@@ -358,6 +362,9 @@ impl Session {
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return Ok(()) };
         let Some(it) = ds.interaction.take() else { return Ok(()) };
         let (uid, page) = (ds.uid, made_on.unwrap_or(ds.page));
+        if !Arc::ptr_eq(&it.doc, &ds.doc) {
+            ds.note_source_change();
+        }
         ds.revision += 1;
         if !Arc::ptr_eq(&it.doc, &ds.doc) && *it.doc != *ds.doc {
             self.record(uid, Some(&it.label), it.doc, it.selection, page);
@@ -371,6 +378,9 @@ impl Session {
     pub fn cancel_interaction(&mut self) -> Result<()> {
         let ds = self.ds_mut()?;
         if let Some(it) = ds.interaction.take() {
+            if !Arc::ptr_eq(&ds.doc, &it.doc) {
+                ds.note_source_change();
+            }
             ds.doc = it.doc;
             ds.selection = it.selection;
             ds.revision += 1;
@@ -475,10 +485,11 @@ impl Session {
             // Steps of other pages came after it: only what it changed goes back, and the copies
             // the later steps keep lose it too, so that taking them back keeps it as it is now.
             let mut doc = (*ds.doc).clone();
-            e.footprint.take_from(&mut doc, &e.doc);
+            splice_step(&mut doc, &before, &e.doc, &e.footprint);
             ds.doc = Arc::new(doc);
             for later in &mut stack[at..] {
-                e.footprint.take_from(Arc::make_mut(&mut later.doc), &e.doc);
+                let later_before = later.doc.clone();
+                splice_step(Arc::make_mut(&mut later.doc), &later_before, &e.doc, &e.footprint);
             }
         }
         cmd::facilitate::keep(&before, &mut ds.doc);
@@ -491,6 +502,8 @@ impl Session {
         }
         ds.selection = e.selection;
         ds.page = page_after_travel(&ds.doc, ds.page, e.page, page_only);
+        // Undo or redo may restore the exact Arc previously captured by an export.
+        ds.note_source_change();
         ds.clean_selection();
         ds.revision += 1;
         let (uid, doc) = (ds.uid, ds.doc.clone());
@@ -808,6 +821,9 @@ impl Session {
         for saved in before.docs {
             if let Some(ds) = self.docs.iter_mut().find(|ds| ds.uid == saved.uid) {
                 ds.history.redo = saved.redo;
+                if !Arc::ptr_eq(&ds.doc, &saved.doc) || ds.page != saved.page {
+                    ds.note_source_change();
+                }
                 ds.doc = saved.doc;
                 ds.selection = saved.selection;
                 ds.page = saved.page;
@@ -842,6 +858,17 @@ impl Session {
             panel.read_only_files = at.map(|at| saved.swap_remove(at).1).unwrap_or_default();
         }
     }
+}
+
+/// Apply `footprint` from `from` onto `doc` (which was `before`), refresh cross-page Markdown
+/// links affected by the spliced nodes, and drain dirty marks so skipping post-command
+/// normalization does not leak them into the next edit.
+fn splice_step(doc: &mut Document, before: &Document, from: &Document, footprint: &crate::doc_state::Footprint) {
+    footprint.take_from(doc, from);
+    let touched = doc.take_dirty();
+    let force = footprint.order || touched.iter().any(|&id| crate::markdown_doc::document_of(doc, id).is_some());
+    crate::markdown_doc::refresh_links(doc, before, &touched, force);
+    doc.take_dirty();
 }
 
 /// `onto` (`base` with other edits) with what turned `base` into `changed`, made on `page`: the

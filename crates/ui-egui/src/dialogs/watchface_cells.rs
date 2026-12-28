@@ -80,7 +80,7 @@ impl WatchfaceSetup {
 
     fn assignments(&self, ds: &DocState) -> Result<[WatchfaceKitFace; 2], WatchfaceKitError> {
         let current = self.candidates.map(|c| c.root.id);
-        if !self.empty() || ds.selection.as_slice() != current || recheck(ds, &self.source, self.uid, self.page).is_err() {
+        if !self.empty() || ds.selection.as_slice() != current || recheck(ds, &self.source, self.uid, self.page, self.source_revision).is_err() {
             return Err(WatchfaceKitError::StaleSource);
         }
         let active = self.active.ok_or(WatchfaceKitError::Mode)?;

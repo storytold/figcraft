@@ -251,7 +251,7 @@ The desktop app also offers a loopback-only control channel (`figcraft --control
 - **Preferences** groups settings under General, Appearance, Canvas and Collaboration. On desktop, Files contains the save and recovery options. Integrations appears when clipboard image settings or AI agent settings are available. Screen readers can navigate by section heading.
 - **Languages:** English, Russian and Turkish (reviewed by native speakers), and Spanish, French, German, Brazilian Portuguese, Japanese, Korean, Simplified Chinese, Czech, Indonesian, Georgian, Vietnamese and Bosnian drafts, picked in Preferences or taken from the system or browser and switched live; adding a language is one catalog file ([`docs/translating.md`](docs/translating.md)).
 - **Plugins:** sandboxed WebAssembly plugins (a metered, pure-Rust interpreter with a memory cap and no file or network access, in the browser too) that act through the same commands, each run one undo step, within the permissions their manifest asks for. A Rust SDK and nine example plugins are in [`plugins/`](plugins) — including Watchface layer names (`theme-names`), which checks layer names against our team's naming convention for a Theme Studio handoff, and Tick ring (`tick-ring`), which draws a dial's minute ticks and hour batons; see [`docs/plugins.md`](docs/plugins.md).
-- **Live sessions (preview):** share the open file from the app (Share ▸ Start sharing: online through a server, or on your local network), give the others the short join code it shows (or the invite link), and edit it together: everyone's changes sync live, with cursors, selections, avatars and follow, and undo takes back only your own changes. Others join from the desktop app (invite links open it) or from the browser build. See [`docs/collab-protocol.md`](docs/collab-protocol.md).
+- **Live sessions (preview):** share the open file from the app (Share ▸ Start sharing: online through a server, on your local network, or privately from your own app to people you let in one by one), give the others the short join code it shows (or the invite link), and edit it together: everyone's changes sync live, with cursors, selections, avatars and follow, and undo takes back only your own changes. Others join from the desktop app (invite links open it) or from the browser build; a private session is joined from the desktop app only. See [`docs/collab-protocol.md`](docs/collab-protocol.md).
 - **A server of your own (preview):** `figcraft-server` keeps a team's files, publishes them from the app (File ▸ Publish to server…, or Share ▸ Online with your server in Preferences) and hands out share links and join codes that let people edit or only view; files survive restarts and apps reconnect where they were. No accounts yet: links are the access. Releases ship it for Linux, and the desktop app joins over `wss://`; [hosting it on a rented Linux server](docs/server.md#deploy-on-a-linux-server) takes a systemd unit and Caddy or nginx (or Docker). See [`docs/server.md`](docs/server.md).
 - **Never crashes:** no `unwrap`, `expect` or `panic` in shipped code, enforced by clippy; commands run behind a guard so a bug fails one action, not your session.
 - **Clean-room:** implemented from public documentation and observed behaviour only. No proprietary code, file formats, icons or images.
@@ -318,11 +318,16 @@ know what sharing does:
   server stores the file unencrypted and whoever runs the server can read it. Don't share
   confidential work through a server you don't trust; run your own
   ([`docs/server.md`](docs/server.md)) or share on the local network instead.
-- **The code or link is the access.** There are no accounts: anyone who has an edit code or link
-  can open and change the file, anyone with a view code or link can open it. Stop sharing revokes
-  them and disconnects everyone else.
+- **Online and on the local network, the code or link is the access.** There are no accounts:
+  anyone who has an edit code or link can open and change the file, anyone with a view code or
+  link can open it. Stop sharing revokes them and disconnects everyone else. A private session is
+  different (below).
 - **Share ▸ Local network involves no server**, but it is not encrypted either: your app hosts
   the session and others connect to it directly, so use it on networks you trust.
+- **Share ▸ Private involves no server and is encrypted.** Your app hosts the session, and each
+  person gets an invite link that works once. A link alone opens nothing: they wait until you let
+  them in, and you can compare a code with them first. "Let people on other networks join" is off
+  until you turn it on; it asks your router to open one port while you share.
 - **No guarantees.** The public server is offered as is, without backups or uptime promises, and
   files on it can be removed. Keep your own saved copy of anything you share.
 

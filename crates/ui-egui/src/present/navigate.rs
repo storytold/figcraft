@@ -95,8 +95,12 @@ impl Presenter {
         }
         self.uses_pads = d.as_ref().is_some_and(figcraft_doc::proto::uses_gamepad);
         self.doc = d;
+        self.replay_timelines();
+    }
+
+    /// The timelines play on the current layout, for the screen shown.
+    fn replay_timelines(&mut self) {
         self.rev += 1;
-        // The timelines play on the new layout.
         self.timeline_frames.clear();
         self.animated = None;
         self.step_timelines();
@@ -240,7 +244,12 @@ impl Presenter {
         self.current = frame;
         // The destination's timeline starts now, so the kept offset fits its opening pose.
         self.timeline_since = now;
-        self.relayout();
+        // Only a responsive layout depends on the screen shown; laying out again walks the whole document.
+        if self.fit.is_some() {
+            self.relayout();
+        } else {
+            self.replay_timelines();
+        }
         if let Some(s) = kept
             && let Some(doc) = self.base()
         {

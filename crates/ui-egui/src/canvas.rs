@@ -63,6 +63,20 @@ pub(crate) mod sticker_picker;
 pub mod variant_add;
 pub mod widget_bar;
 
+/// An active Cmd/Ctrl + Space scrubby zoom drag: the document and page it started on, where it
+/// began on screen and on the page, its starting zoom, whether it has crossed the drag deadzone,
+/// and its last direction for the cursor.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScrubbyZoom {
+    pub(crate) doc_uid: u64,
+    pub(crate) page: NodeId,
+    pub(crate) start: Pos2,
+    pub(crate) anchor: (f64, f64),
+    pub(crate) zoom0: f64,
+    pub(crate) scrubbed: bool,
+    pub(crate) out: bool,
+}
+
 pub struct CanvasState {
     pub rect: Rect,
     /// The window's content rect at the last pass: a canvas that changes inside the same window
@@ -75,6 +89,8 @@ pub struct CanvasState {
     tex_view: Option<figcraft_render::View>,
     /// Geometry of the layers in the displayed texture.
     tex_doc: Option<Arc<Document>>,
+    /// The just-committed rotation, until its pixels arrive. Any subsequent edit supersedes it.
+    pending_rotation: Weak<Document>,
     tex_scale: Option<figcraft_engine::tools::ScaleHint>,
     /// The file ([`figcraft_engine::DocState::uid`]) and page the texture shows: it is drawn only
     /// on them.
@@ -127,6 +143,10 @@ pub struct CanvasState {
     space_pan: bool,
     /// Space held while layers are being moved: they keep their parent (it doesn't pan).
     space_keep: bool,
+    /// Cmd/Ctrl + Space held on the canvas: arms scrubby zoom instead of Space panning.
+    scrubby_zoom_armed: bool,
+    /// Active scrubby zoom drag (Cmd/Ctrl + Space + primary drag).
+    scrubby_zoom: Option<ScrubbyZoom>,
     middle_pan: Option<(Pos2, f64, f64)>,
     /// The zoom tool (Z held): zooming out (Alt) or in, and where its drag started.
     zoom_tool: Option<bool>,
@@ -226,6 +246,7 @@ impl Default for CanvasState {
             tex_pixels: None,
             tex_view: None,
             tex_doc: None,
+            pending_rotation: Weak::new(),
             tex_scale: None,
             tex_of: None,
             tex_coarse: false,
@@ -250,6 +271,8 @@ impl Default for CanvasState {
             crop_resize: false,
             space_pan: false,
             space_keep: false,
+            scrubby_zoom_armed: false,
+            scrubby_zoom: None,
             middle_pan: None,
             cursor: None,
             zoom_tool: None,
@@ -426,6 +449,9 @@ impl CanvasState {
         }
         self.take_pixels(ctx, done.image, filter);
         self.tex_frame = (done.frame != 0 && !done.coarse).then_some(done.frame);
+        if self.pending_rotation.as_ptr() == Arc::as_ptr(&done.doc) {
+            self.pending_rotation = Weak::new();
+        }
         self.tex_doc = Some(done.doc);
         self.tex_scale = done.scale_hint;
         self.tex_view = Some(done.view);
@@ -631,12 +657,18 @@ impl FigApp {
     }
 }
 
-/// Scale handles follow the image on screen, including the gap between pressing a handle and moving it.
-fn scale_handle_doc(app: &FigApp) -> Option<&Arc<Document>> {
+/// Keep the transform box on the displayed fill through the last frame of a scale or rotation.
+fn displayed_handle_doc(app: &FigApp) -> Option<&Arc<Document>> {
     let ds = app.session.ds().ok()?;
     let scaling = app.session.tool.overlay.scale.is_some()
         || (app.session.tool.tool == ToolId::Scale && ds.interaction.as_ref().is_none_or(|i| i.label == "Scale"));
-    (scaling && app.ui.motion.preview.is_none() && app.canvas.tex_of == Some((ds.uid, ds.page))).then_some(app.canvas.tex_doc.as_ref()).flatten()
+    // Pressing a resize handle doesn't change the document until the first move.
+    let rotating = app.session.tool.rotating()
+        || (ds.interaction.as_ref().is_none_or(|i| i.label == "Resize") && app.canvas.pending_rotation.as_ptr() == Arc::as_ptr(&ds.doc));
+    if !(scaling || rotating) || app.ui.motion.preview.is_some() || app.canvas.tex_of != Some((ds.uid, ds.page)) {
+        return None;
+    }
+    app.canvas.tex_doc.as_ref().filter(|shown| Arc::ptr_eq(shown, &ds.doc) || ds.selection.iter().all(|id| shown.node(*id).is_some()))
 }
 
 fn surround_image(app: &FigApp, ppp: f32) -> Option<(egui::TextureId, Rect)> {
@@ -897,9 +929,10 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     // The cursor: the tool's, unless something on the canvas with its own has the pointer.
     app.canvas.cursor = None;
     if let (true, Some(at)) = (own_cursor && resp.hovered(), ctx.input(|i| i.pointer.hover_pos())) {
-        let panning = app.canvas.space_pan || app.canvas.middle_pan.is_some();
-        let mut shown =
-            crate::cursors::on_canvas(panning, ctx.input(|i| i.pointer.any_down()), app.canvas.zoom_tool, app.session.tool.overlay.cursor);
+        let panning = (app.canvas.space_pan || app.canvas.middle_pan.is_some()) && app.canvas.scrubby_zoom.is_none();
+        let zoom_cursor =
+            app.canvas.zoom_tool.or_else(|| app.canvas.scrubby_zoom.map(|s| s.out).or_else(|| app.canvas.scrubby_zoom_armed.then_some(false)));
+        let mut shown = crate::cursors::on_canvas(panning, ctx.input(|i| i.pointer.any_down()), zoom_cursor, app.session.tool.overlay.cursor);
         if let crate::cursors::Shown::Drawn(crate::cursors::Glyph::Dot { .. }) = shown
             && let Some(tip) = app.session.ds().ok().and_then(|ds| app.session.ink_tip(app.to_page(at), ds.view.zoom))
         {

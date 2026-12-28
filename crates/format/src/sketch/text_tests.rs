@@ -41,6 +41,19 @@ fn two_runs() {
     assert!(red(&a.fills) || (red(&Some(node.fills.clone())) && !red(&b.fills)));
 }
 
+/// A carriage return breaks a line as a newline does, and one with a newline after it is one break: the runs
+/// after it stay on their letters.
+#[test]
+fn carriage_returns_break_lines() {
+    let runs = [(0, 3, "Helvetica", 12.0, BLACK), (3, 3, "Helvetica", 16.0, BLACK), (6, 2, "Helvetica", 20.0, BLACK)];
+    let (doc, _) = open(vec![text("T", 0.0, 0.0, 200.0, 80.0, "a\nb\rc\r\nd", &runs)]);
+    let td = data(&doc, "T");
+    assert_eq!(td.characters, "a\nb\nc\nd");
+    let size = |i: usize| td.runs.iter().find(|r| r.start <= i && i < r.end).map_or(td.style.font_size, |r| r.style.font_size);
+    // The one break is in the carriage return's style.
+    assert_eq!([0, 2, 3, 4, 5, 6].map(size), [12.0, 12.0, 16.0, 16.0, 16.0, 20.0]);
+}
+
 #[test]
 fn utf16_ranges() {
     // "a😀b": the emoji takes two UTF-16 units.
@@ -280,4 +293,23 @@ fn runs_that_overlap_a_great_deal_stop_being_applied() {
     runs.extend((0..17).map(|i| (0, n, "Helvetica", 11.0 + f64::from(i), BLACK)));
     let (_, warnings) = open(vec![text("Long", 0.0, 0.0, 200.0, 20.0, &"a".repeat(n), &runs)]);
     assert!(warnings.iter().any(|w| w.contains("overlap a great deal")), "{warnings:?}");
+}
+
+/// A text whose fills are all switched off shows in its text colour.
+#[test]
+fn a_text_with_its_fills_off_keeps_its_colour() {
+    let label = |id: &str, on: bool| {
+        let mut fill = solid_fill(0.0, 0.0, 1.0, 1.0);
+        fill["isEnabled"] = json!(on);
+        styled(text(id, 0.0, 0.0, 80.0, 20.0, "Go", &[(0, 2, "Helvetica", 14.0, [1.0, 0.0, 0.0, 1.0])]), "fills", json!([fill]))
+    };
+    let z = sketch_zip("2025.1", 173, document(&["P"]), &[page("P", "Page", vec![label("Off", false), label("On", true)])], &[]);
+    let (doc, _) = import(&z, "f").unwrap();
+    let shown = |name: &str| {
+        let n = doc.nodes().find(|n| n.name == name).unwrap();
+        n.fills.iter().filter(|f| f.visible).map(|f| format!("{:?}", f.kind)).collect::<Vec<_>>()
+    };
+    let (off, on) = (shown("Off"), shown("On"));
+    assert_eq!((off.len(), on.len()), (1, 1));
+    assert!(off[0].contains("r: 1.0") && on[0].contains("b: 1.0"), "{off:?} {on:?}");
 }

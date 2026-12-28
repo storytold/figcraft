@@ -221,3 +221,99 @@ fn synthetic_stale_centered_measure_and_dirty_sibling_keep_source_unchanged() {
     assert_eq!(shown.document.node(adjacent), source.node(adjacent));
     assert_eq!(serde_json::to_vec(source.as_ref()).unwrap(), before);
 }
+
+const FIRST_FILL_KEYS: [&str; 5] = ["fill", "fills", "fills/0", "fills/0/color", "fills/00/color"];
+
+fn rename_fill_binding(d: &mut Document, id: NodeId, field: &str) {
+    let n = d.node_mut(id).unwrap();
+    let variable = n.bound.remove("fill").unwrap();
+    assert!(n.bound.insert(field.into(), variable).is_none());
+}
+
+#[test]
+fn synthetic_native_first_fill_spelling_does_not_change_preview_or_source() {
+    let (source, page, root, text, adjacent) = fixture();
+    let time = Time::new(23, 59, 0, 0).unwrap();
+    for root_field in FIRST_FILL_KEYS {
+        for text_field in FIRST_FILL_KEYS {
+            let mut d = source.as_ref().clone();
+            rename_fill_binding(&mut d, root.id, root_field);
+            rename_fill_binding(&mut d, text.id, text_field);
+            let d = Arc::new(d);
+            let before = serde_json::to_vec(d.as_ref()).unwrap();
+            for mode in [Mode::Active, Mode::Aod] {
+                let expected = resolve_centered_bound_digital_snapshot(&source, page, root, text, time, mode).unwrap();
+                let result = resolve_centered_bound_digital_snapshot(&d, page, root, text, time, mode)
+                    .unwrap_or_else(|e| panic!("root={root_field}, text={text_field}: {e:?}"));
+                assert_eq!(result.root_modes, expected.root_modes);
+                assert_eq!(result.text_modes, expected.text_modes);
+                assert_eq!(result.document.node(root.id), d.node(root.id));
+                assert_eq!(result.document.node(adjacent), d.node(adjacent));
+                let t = result.document.node(text.id).unwrap();
+                assert_eq!(t.kind.text().unwrap().characters, "23:59");
+                assert_eq!(t.bound, d.node(text.id).unwrap().bound);
+                assert_eq!(t.fills, d.node(text.id).unwrap().fills);
+                assert_eq!(t.transform, expected.document.node(text.id).unwrap().transform);
+            }
+            assert_eq!(serde_json::to_vec(d.as_ref()).unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn synthetic_rejects_non_first_fill_and_duplicate_native_bindings() {
+    let (source, page, root, text, _) = fixture();
+    let time = Time::new(12, 34, 0, 0).unwrap();
+    let check = |d: Document, id: NodeId| {
+        let d = Arc::new(d);
+        let before = serde_json::to_vec(d.as_ref()).unwrap();
+        assert!(matches!(resolve_centered_bound_digital_snapshot(&d,page,root,text,time,Mode::Aod),
+            Err(BoundDigitalError::Unsupported{node,field:"bindings"}) if node==id));
+        assert_eq!(serde_json::to_vec(d.as_ref()).unwrap(), before);
+    };
+    for id in [root.id, text.id] {
+        for field in ["fills/1/color", "strokes/0/color", "fills/0/opacity", "fills/0/stops/0/color", "fills/+0/color", "fills/0/color/extra"] {
+            let mut d = source.as_ref().clone();
+            rename_fill_binding(&mut d, id, field);
+            check(d, id);
+        }
+        for duplicate_var in ["dialFill", "displayFill"] {
+            let mut d = source.as_ref().clone();
+            d.node_mut(id).unwrap().bound.insert("fills/0/color".into(), duplicate_var.into());
+            check(d, id);
+        }
+    }
+    // Total key count is correct, but one mandatory geometry binding is missing.
+    let mut d = source.as_ref().clone();
+    let r = d.node_mut(root.id).unwrap();
+    r.bound.remove("width");
+    r.bound.insert("fills/0/color".into(), "dialFill".into());
+    check(d, root.id);
+}
+
+#[test]
+fn synthetic_indexed_fill_keeps_strict_direct_binding_validation() {
+    let (source, page, root, text, _) = fixture();
+    let time = Time::new(12, 34, 0, 0).unwrap();
+    let mut d = source.as_ref().clone();
+    rename_fill_binding(&mut d, root.id, "fills/0/color");
+    rename_fill_binding(&mut d, text.id, "fills/0/color");
+    let check = |d: Document, id: NodeId| {
+        let d = Arc::new(d);
+        let before = serde_json::to_vec(d.as_ref()).unwrap();
+        assert!(matches!(resolve_centered_bound_digital_snapshot(&d,page,root,text,time,Mode::Aod),
+            Err(BoundDigitalError::InvalidBinding{node,field:"fill"}) if node==id));
+        assert_eq!(serde_json::to_vec(d.as_ref()).unwrap(), before);
+    };
+    let mut missing = d.clone();
+    missing.node_mut(page).unwrap().var_modes.remove("palette");
+    check(missing, root.id);
+    let mut stale = d.clone();
+    stale.node_mut(text.id).unwrap().fills = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+    check(stale, text.id);
+    let mut wrong = d.clone();
+    wrong.variables.variables.iter_mut().find(|v| v.id == "displayFill").unwrap().values.insert("dim".into(), VariableValue::Number(1.0));
+    check(wrong, text.id);
+    d.variables.variables.iter_mut().find(|v| v.id == "displayFill").unwrap().values.insert("dim".into(), VariableValue::Alias("dialFill".into()));
+    check(d, text.id);
+}
