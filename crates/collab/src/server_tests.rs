@@ -72,6 +72,116 @@ fn edit(c: &mut Client, f: impl FnOnce(&mut Document)) -> ClientMsg {
 }
 
 #[test]
+fn segment_stroke_returns_on_legacy_undo_after_restarting_a_session_or_branch() {
+    use crate::message::{BranchEvent, BranchReq};
+    use figcraft_doc::{SegmentStroke, VectorNetwork};
+    use figcraft_geom::Point;
+    // A branch logs its net diff. If a current editor changes or clears the
+    // stroke and deletes the vector together, that diff contains just a delete.
+    let basic = [(true, false), (false, false), (true, true), (false, true)].map(|(branch, replay)| (branch, replay, None));
+    for (branch, replay, change) in basic.into_iter().chain([(true, true, Some(true)), (true, true, Some(false))]) {
+        let (mut d, page, _) = doc();
+        let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(8.0, 0.0), Point::new(8.0, 5.0)], false);
+        let old_kind = Json::of(&NodeKind::Vector { network: net.clone().into() }).unwrap();
+        net.segments[1].stroke = Some(SegmentStroke { color: Some(figcraft_doc::color::Color::BLACK), weight: Some(6.0) });
+        let id = d.create(page, NodeKind::Vector { network: net.clone().into() }, "Corner", 0.0, 0.0, 8.0, 5.0).unwrap();
+        if let Some(painted) = change {
+            net.segments[1].stroke = painted.then_some(SegmentStroke { color: None, weight: Some(12.0) });
+        }
+        let expected = NodeKind::Vector { network: net.into() };
+        let mut s = Server::new(d, "tok", Limits::default());
+        let older = client_version().replace(" segment-strokes", "");
+        let (old, _) = s.join(hello_of(&older)).unwrap();
+        let edit = |change| {
+            if branch {
+                ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![change] }))
+            } else {
+                ClientMsg::Changes { base_seq: 0, batch_id: 1, changes: vec![change] }
+            }
+        };
+        if branch {
+            s.receive(
+                old,
+                ClientMsg::Branch(Box::new(BranchReq::Create {
+                    id: "b1".into(),
+                    name: "Work".into(),
+                    time: 1_700_000_000,
+                    base_seq: 0,
+                    base_diff: vec![],
+                    head_diff: vec![],
+                })),
+            );
+        }
+        let initial = s.state().unwrap();
+        s.journaling(true);
+        if change.is_some() {
+            let current = join(&mut s);
+            let set = Change::Set { id, prop: Prop::Kind, value: Json::of(&expected).unwrap() };
+            let changes = vec![set, Change::Delete { id }];
+            s.receive(current.id(), ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes })));
+        } else {
+            s.receive(old, edit(Change::Delete { id }));
+        }
+        let snapshot = if replay { initial } else { s.state().unwrap() };
+        let bytes = crate::message::encode(&snapshot).unwrap();
+        let log = s.take_journal();
+        let mut s = Server::restore(crate::message::decode(&bytes, bytes.len()).unwrap(), "tok", Limits::default()).unwrap();
+        if replay {
+            for record in log {
+                let bytes = crate::message::encode(&record).unwrap();
+                s.replay(crate::message::decode(&bytes, bytes.len()).unwrap()).unwrap();
+            }
+        }
+        let watcher = join(&mut s);
+        let (old, _) = s.join(hello_of(&older)).unwrap();
+        let undo = Change::Create { id, kind: old_kind, parent: Some(page), position: "a0".into(), props: vec![] };
+        let out = s.receive(old, edit(undo));
+        if branch {
+            let restored = for_client(&out, watcher.id()).into_iter().any(|m| {
+                let ServerMsg::Branch(ev) = m else { return false };
+                let BranchEvent::Edited { changes, .. } = *ev else { return false };
+                changes.iter().any(|c| matches!(c, Change::Create { id: i, kind, .. } if *i == id && *kind == Json::of(&expected).unwrap()))
+            });
+            assert!(restored, "the branch broadcast should include the last edge settings, replay={replay}, change={change:?}");
+        } else {
+            assert_eq!(s.document().node(id).unwrap().kind, expected);
+        }
+    }
+}
+
+#[test]
+fn legacy_undo_rejects_lost_edges_but_a_new_generation_starts_clean() {
+    use figcraft_doc::{SegmentStroke, VectorNetwork};
+    use figcraft_geom::Point;
+    let (mut d, page, _) = doc();
+    let mut net = VectorNetwork::from_points(&[Point::ZERO, Point::new(8.0, 0.0)], false);
+    let kind = Json::of(&NodeKind::Vector { network: net.clone().into() }).unwrap();
+    net.segments[0].stroke = Some(SegmentStroke { color: None, weight: Some(6.0) });
+    let id = d.create(page, NodeKind::Vector { network: net.into() }, "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let (old, _) = s.join(hello_of(&client_version().replace(" segment-strokes", ""))).unwrap();
+    s.receive(old, ClientMsg::Changes { base_seq: s.seq(), batch_id: next_batch(), changes: vec![Change::Delete { id }] });
+    assert!(!s.document().contains(id));
+    let create = |kind, props| Change::Create { id, kind, parent: Some(page), position: "a0".into(), props };
+    let mut reversed = VectorNetwork::from_points(&[Point::ZERO, Point::new(8.0, 0.0)], false);
+    reversed.segments[0].a = 1;
+    reversed.segments[0].b = 0;
+    let other = Json::of(&NodeKind::Vector { network: reversed.into() }).unwrap();
+    let (reason, _) = rejected(&mut s, old, vec![create(other, vec![])]);
+    assert!(reason.contains("segment"), "{reason}");
+    // A replacement in the same batch would immediately wipe the restored ink.
+    let set = Change::Set { id, prop: Prop::Kind, value: kind.clone() };
+    let (reason, _) = rejected(&mut s, old, vec![create(kind.clone(), vec![]), set]);
+    assert!(reason.contains("segment"), "{reason}");
+    let guid = NodeGuid::fresh();
+    let new = create(kind.clone(), vec![(Prop::Guid, Json::of(&guid).unwrap())]);
+    s.receive(old, ClientMsg::Changes { base_seq: s.seq(), batch_id: next_batch(), changes: vec![new] });
+    let n = s.document().node(id).unwrap();
+    assert_eq!(n.guid, guid);
+    assert_eq!(Json::of(&n.kind).unwrap(), kind);
+}
+
+#[test]
 fn legacy_vector_replacement_cannot_erase_a_segment_stroke() {
     use figcraft_doc::{SegmentStroke, VectorNetwork};
     use figcraft_geom::Point;

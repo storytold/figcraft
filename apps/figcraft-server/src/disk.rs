@@ -208,6 +208,15 @@ struct SessionStateV2 {
     branches: Vec<figcraft_collab::SharedBranch>,
 }
 
+/// Before the edge stroke records. Postcard encodes struct fields in order,
+/// so the unchanged prefix can use the previous reader.
+#[derive(serde::Deserialize)]
+struct SessionStateV7 {
+    previous: SessionStateV6,
+    deleted_repeats: figcraft_collab::server::DeletedRepeats,
+    branch_deleted_repeats: std::collections::BTreeMap<String, figcraft_collab::server::DeletedRepeats>,
+}
+
 /// Snapshot state before deleted groups' repeats were tracked (the layout before
 /// `deleted_repeats` joined `SessionState`): decodes with no repeat tombstones.
 #[derive(serde::Deserialize)]
@@ -320,7 +329,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
     let state = match message::decode::<SessionState>(body, body.len()) {
         Ok(state) => state,
         Err(err) => {
-            let v6 = message::decode::<SessionStateV6>(body, body.len()).map(|v6| SessionState {
+            let upgrade = |v6: SessionStateV6| SessionState {
                 session: v6.session,
                 snapshot: v6.snapshot,
                 seq: v6.seq,
@@ -336,7 +345,15 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: v6.branch_base_deleted_guids,
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                deleted_strokes: Default::default(),
+                branch_deleted_strokes: Default::default(),
+            };
+            let v7 = message::decode::<SessionStateV7>(body, body.len()).map(|v| SessionState {
+                deleted_repeats: v.deleted_repeats,
+                branch_deleted_repeats: v.branch_deleted_repeats,
+                ..upgrade(v.previous)
             });
+            let v6 = message::decode::<SessionStateV6>(body, body.len()).map(upgrade);
             let v5 = message::decode::<SessionStateV5>(body, body.len()).map(|v5| SessionState {
                 session: v5.session,
                 snapshot: v5.snapshot,
@@ -353,6 +370,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                deleted_strokes: Default::default(),
+                branch_deleted_strokes: Default::default(),
             });
             let v4 = message::decode::<SessionStateV4>(body, body.len()).map(|v4| SessionState {
                 session: v4.session,
@@ -370,6 +389,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                deleted_strokes: Default::default(),
+                branch_deleted_strokes: Default::default(),
             });
             let v3 = message::decode::<SessionStateV3>(body, body.len()).map(|v3| SessionState {
                 session: v3.session,
@@ -387,6 +408,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                deleted_strokes: Default::default(),
+                branch_deleted_strokes: Default::default(),
             });
             let v2 = message::decode::<SessionStateV2>(body, body.len()).map(|v2| SessionState {
                 session: v2.session,
@@ -404,6 +427,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                deleted_strokes: Default::default(),
+                branch_deleted_strokes: Default::default(),
             });
             let v1 = message::decode::<SessionStateV1>(body, body.len()).map(|v1| SessionState {
                 session: v1.session,
@@ -421,8 +446,10 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                deleted_strokes: Default::default(),
+                branch_deleted_strokes: Default::default(),
             });
-            v6.or(v5).or(v4).or(v3).or(v2).or(v1).map_err(|_| format!("the snapshot can't be read: {err}"))?
+            v7.or(v6).or(v5).or(v4).or(v3).or(v2).or(v1).map_err(|_| format!("the snapshot can't be read: {err}"))?
         }
     };
     Ok((generation, state))
@@ -808,6 +835,16 @@ mod tests {
         let (_, state) = decode_snapshot(&legacy_snapshot(&v6)).unwrap();
         assert_eq!(state.branch_base_deleted_guids, base, "the base tombstones are kept");
         assert!(state.deleted_repeats.is_empty(), "repeat tombstones start empty");
+
+        // The next format kept both sets of repeats, still without edge strokes.
+        let repeat = figcraft_doc::Repeat { kind: figcraft_doc::RepeatKind::Radial, count: 8, offset: 30.0 };
+        let saved = BTreeMap::from([(figcraft_collab::NodeId(10), Box::new(repeat))]);
+        let branches = BTreeMap::from([(String::from("b1"), saved.clone())]);
+        let (_, v7) = decode_snapshot(&legacy_snapshot(&(v6, &saved, &branches))).unwrap();
+        assert_eq!(v7.deleted_repeats, saved);
+        assert_eq!(v7.branch_deleted_repeats, branches);
+        assert_eq!(v7.branch_base_deleted_guids, base);
+        assert!(v7.branch_deleted_strokes.is_empty());
     }
 
     /// Journal entries written before tombstone deltas joined the branch variants decode

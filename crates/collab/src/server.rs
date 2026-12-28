@@ -15,7 +15,7 @@ use crate::message::{
     Presence, Processed, Resume, ServerMsg, SharedBranch, SharedVersion, Signal, reads_branch_versions, reads_branches, reads_comments,
     reads_delta_snapshot, reads_high_fives, reads_image_cache, reads_repeat, reads_signals,
 };
-use crate::replica::{Mode, Replica, create_change_restoring};
+use crate::replica::{Applied, DeletedStrokes, Mode, Replica, create_change_restoring};
 use crate::{Error, Limits, docprops, same_secret};
 
 /// A message for the transport to deliver.
@@ -101,6 +101,9 @@ pub enum Journal {
         #[serde(default)]
         head_deleted_guids: BTreeMap<NodeId, NodeGuid>,
     },
+    /// A net diff can lose the last edge settings of a layer edited and
+    /// deleted in one batch. Keep these alongside the branch revision.
+    BranchDeletedStrokes { id: String, rev: u64, base: DeletedStrokes, head: DeletedStrokes },
 }
 
 /// A shared branch's version history as saved with the session's state: each version's `diff`
@@ -153,6 +156,9 @@ struct BranchData {
     /// `Server::deleted_repeats`): an older client's head restoration, which can't carry it,
     /// gets it back.
     head_deleted_repeats: BTreeMap<NodeId, Box<Repeat>>,
+    // The same id on the two sides can have different edge paints.
+    base_deleted_strokes: DeletedStrokes,
+    head_deleted_strokes: DeletedStrokes,
     /// Document-level entries removed on this branch (so undo can bring them back).
     removed: BTreeSet<Entry>,
     /// The branch's own version history, oldest first.
@@ -191,6 +197,8 @@ impl BranchData {
         self.head_deleted_guids.retain(|id, _| self.deleted.contains(id));
         self.base_deleted_guids.retain(|id, _| self.deleted.contains(id));
         self.head_deleted_repeats.retain(|id, _| self.deleted.contains(id));
+        self.base_deleted_strokes.prune(&self.base_deleted_guids);
+        self.head_deleted_strokes.prune(&self.head_deleted_guids);
     }
 }
 
@@ -219,6 +227,7 @@ pub struct Server {
     /// doesn't read repeats (`repeat`) arrives without it, and is given it back before it applies,
     /// so the group comes back repeated for everyone. Bounded together with `deleted`.
     deleted_repeats: BTreeMap<NodeId, Box<Repeat>>,
+    deleted_strokes: DeletedStrokes,
     /// Removed document-level entries (styles, variables, collections, comments): these may be
     /// put back by anyone (undo); a new one must not have an id from another client's space.
     removed: BTreeSet<Entry>,
@@ -312,6 +321,9 @@ pub(crate) const MAX_DELETED: usize = 1 << 18;
 /// room's memory stays bounded.
 const MAX_DELTA_CACHE_BYTES: usize = 16 << 20;
 
+/// The repeat records in a persisted session, including snapshots predating edge strokes.
+pub type DeletedRepeats = BTreeMap<NodeId, Box<Repeat>>;
+
 /// What a session server needs to carry on after a restart: the document, the sequence number,
 /// the client-id counter (so ids are never handed out twice), the clients that can reconnect,
 /// the deleted ids and removed entries that may be created again and the log of recent batches.
@@ -351,11 +363,17 @@ pub struct SessionState {
     /// before repeats were tracked (last, so an older
     /// snapshot's layout is this one without it).
     #[serde(default)]
-    pub deleted_repeats: BTreeMap<NodeId, Box<Repeat>>,
+    pub deleted_repeats: DeletedRepeats,
     /// Branch id → the repeats of groups deleted from that branch's head (see
     /// `BranchData::head_deleted_repeats`). Saved beside `deleted_repeats` and absent with it.
     #[serde(default)]
-    pub branch_deleted_repeats: BTreeMap<String, BTreeMap<NodeId, Box<Repeat>>>,
+    pub branch_deleted_repeats: BTreeMap<String, DeletedRepeats>,
+    /// Edge overrides missing from a legacy restoration, alongside their generation.
+    #[serde(default)]
+    pub deleted_strokes: DeletedStrokes,
+    /// The corresponding records for each shared branch's base and head.
+    #[serde(default)]
+    pub branch_deleted_strokes: BTreeMap<String, (DeletedStrokes, DeletedStrokes)>,
 }
 
 impl Server {
@@ -377,6 +395,7 @@ impl Server {
             deleted: BTreeSet::new(),
             deleted_guids: BTreeMap::new(),
             deleted_repeats: BTreeMap::new(),
+            deleted_strokes: DeletedStrokes::default(),
             removed: BTreeSet::new(),
             issued: BTreeMap::new(),
             secrets: BTreeMap::new(),
@@ -411,6 +430,12 @@ impl Server {
             deleted: self.deleted.clone(),
             deleted_guids: self.deleted_guids.clone(),
             deleted_repeats: self.deleted_repeats.clone(),
+            deleted_strokes: self.deleted_strokes.clone(),
+            branch_deleted_strokes: self
+                .branches
+                .iter()
+                .map(|b| (b.id.clone(), (b.base_deleted_strokes.clone(), b.head_deleted_strokes.clone())))
+                .collect(),
             branch_deleted_repeats: self.branches.iter().map(|b| (b.id.clone(), b.head_deleted_repeats.clone())).collect(),
             removed: self.removed.clone(),
             log: self.log.iter().cloned().collect(),
@@ -444,6 +469,7 @@ impl Server {
         server.deleted = state.deleted;
         server.deleted_guids = state.deleted_guids;
         server.deleted_repeats = state.deleted_repeats;
+        server.deleted_strokes = state.deleted_strokes;
         server.forget_deleted();
         server.removed = state.removed;
         let contiguous = state.log.windows(2).all(|w| matches!(w, [a, b] if a.seq + 1 == b.seq));
@@ -495,6 +521,12 @@ impl Server {
             if let Some(b) = server.branches.iter_mut().find(|b| b.id == id) {
                 b.deleted.extend(guids.keys().copied());
                 b.base_deleted_guids.extend(guids);
+            }
+        }
+        for (id, (base, head)) in state.branch_deleted_strokes {
+            if let Some(b) = server.branches.iter_mut().find(|b| b.id == id) {
+                b.base_deleted_strokes = base;
+                b.head_deleted_strokes = head;
             }
         }
         for (id, repeats) in state.branch_deleted_repeats {
@@ -579,6 +611,10 @@ impl Server {
             Journal::BranchEdit { id, rev, changes, deleted_guids } => {
                 if let Some(b) = self.branches.iter_mut().find(|b| b.id == id && rev > b.rev) {
                     let applied = b.head.apply(&changes, Mode::Lenient)?;
+                    // The net diff can delete the old styled layer even if
+                    // its strokes were cleared first. Only the separate
+                    // stroke record describes what was actually deleted.
+                    b.head_deleted_strokes.forget(&deleted_guids);
                     b.deleted.extend(applied.deleted.iter().copied());
                     b.head_deleted_guids.extend(applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
                     b.head_deleted_repeats.extend(applied.deleted_repeats.iter().map(|(id, r)| (*id, r.clone())));
@@ -595,6 +631,8 @@ impl Server {
                 if let Some(b) = self.branches.iter_mut().find(|b| b.id == id && rev > b.rev) {
                     let base_applied = b.base.apply(&base_changes, Mode::Lenient)?;
                     let applied = b.head.apply(&head_changes, Mode::Lenient)?;
+                    b.base_deleted_strokes.forget(&base_deleted_guids);
+                    b.head_deleted_strokes.forget(&head_deleted_guids);
                     b.deleted.extend(base_applied.deleted.iter().copied());
                     b.deleted.extend(applied.deleted.iter().copied());
                     b.base_deleted_guids.extend(base_applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
@@ -607,6 +645,14 @@ impl Server {
                     b.prune_deleted();
                     b.rev = rev;
                     b.base_rev = rev;
+                }
+                Ok(())
+            }
+            Journal::BranchDeletedStrokes { id, rev, base, head } => {
+                if let Some(b) = self.branches.iter_mut().find(|b| b.id == id && b.rev == rev) {
+                    b.base_deleted_strokes.extend(base);
+                    b.head_deleted_strokes.extend(head);
+                    b.prune_deleted();
                 }
                 Ok(())
             }
@@ -665,6 +711,7 @@ impl Server {
         }
         self.deleted_guids.retain(|id, _| self.deleted.contains(id));
         self.deleted_repeats.retain(|id, _| self.deleted.contains(id));
+        self.deleted_strokes.prune(&self.deleted_guids);
     }
 
     /// Beyond [`MAX_REMEMBERED`] client ids, forget the oldest one that isn't connected.
@@ -935,7 +982,8 @@ impl Server {
                     Some(Access::Comment) if !changes.iter().all(Change::is_comment) => Err(Error::Invalid(COMMENT_ONLY.into())),
                     _ => {
                         denied = false;
-                        self.accept(from, base_seq, &changes)
+                        let restores = if self.reads(from).segment_strokes { Ok(()) } else { self.deleted_strokes.restore(&mut changes) };
+                        restores.and_then(|()| self.accept(from, base_seq, &changes))
                     }
                 };
                 if let Some(p) = self.issued.get_mut(&from) {
@@ -1114,6 +1162,8 @@ impl Server {
         self.deleted.extend(applied.deleted.iter().filter(|id| !next.document().contains(**id)));
         self.deleted_guids.extend(applied.deleted_guids.iter().filter(|(id, _)| !next.document().contains(**id)).map(|(id, g)| (*id, *g)));
         self.deleted_repeats.extend(applied.deleted_repeats.iter().filter(|(id, _)| !next.document().contains(**id)).map(|(id, r)| (*id, r.clone())));
+        self.deleted_strokes.forget(&applied.deleted_guids);
+        self.deleted_strokes.extend(applied.deleted_strokes);
         // Pruning walks the tombstone map: only pay it when this batch changed the deleted set
         // (a deletion, or a creation resurrecting a remembered id), never on ordinary edits.
         if !applied.deleted.is_empty() || changes.iter().any(|c| matches!(c, Change::Create { .. })) {
@@ -1513,7 +1563,7 @@ impl Server {
         })
     }
 
-    fn apply_branch(&self, from: u32, replica: &Replica, changes: &[Change]) -> Option<(Replica, Vec<NodeId>, BTreeMap<NodeId, NodeGuid>)> {
+    fn apply_branch(&self, from: u32, replica: &Replica, changes: &[Change]) -> Option<(Replica, Applied)> {
         for c in changes {
             if matches!(c, Change::Put { entry: Entry::Image(_), .. }) {
                 let mut probe = replica.clone();
@@ -1526,7 +1576,13 @@ impl Server {
             return None;
         }
         next.check(&applied.touched).ok()?;
-        (next.document().node_count() <= self.limits.max_nodes).then_some((next, applied.deleted.clone(), applied.deleted_guids.clone()))
+        (next.document().node_count() <= self.limits.max_nodes).then_some((next, applied))
+    }
+
+    fn note_deleted_strokes(&mut self, id: &str, rev: u64, base: DeletedStrokes, head: DeletedStrokes) {
+        if !base.is_empty() || !head.is_empty() {
+            self.note(Journal::BranchDeletedStrokes { id: id.into(), rev, base, head });
+        }
     }
 
     fn branch_create(&mut self, from: u32, req: NewBranch) -> Vec<Outgoing> {
@@ -1550,7 +1606,7 @@ impl Server {
         if name.is_empty() {
             return self.branch_reject(from, &id, "branch name can't be empty");
         }
-        let Some((base, base_deleted, base_guids)) = self.apply_branch(from, &self.state, &base_diff) else {
+        let Some((base, base_applied)) = self.apply_branch(from, &self.state, &base_diff) else {
             return self.branch_reject(from, &id, "branch base couldn't be applied");
         };
         if self.branch_entries_ok(from, self.state.document(), &base_diff, base.document(), &[], None).is_none()
@@ -1558,13 +1614,13 @@ impl Server {
         {
             return self.branch_reject(from, &id, "branch uses an id outside your id space");
         }
-        let Some((head, head_deleted, head_guids)) = self.apply_branch(from, &base, &head_diff) else {
+        let Some((head, head_applied)) = self.apply_branch(from, &base, &head_diff) else {
             return self.branch_reject(from, &id, "branch edits couldn't be applied");
         };
         if self.branch_entries_ok(from, base.document(), &head_diff, head.document(), &[self.state.document()], None).is_none() {
             return self.branch_reject(from, &id, "branch uses an entry id outside your id space");
         }
-        let head_deleted_repeats = repeats_of(base.document(), &head_deleted);
+        let head_deleted_repeats = repeats_of(base.document(), &head_applied.deleted);
         let mut candidate = BranchData {
             id: id.clone(),
             name: name.clone(),
@@ -1579,9 +1635,11 @@ impl Server {
             // deletes included): starting empty would let the next unrelated edit's prune drop
             // its captured token before any restoration could rejoin it.
             head_deleted_repeats,
-            deleted: base_deleted.into_iter().chain(head_deleted).collect(),
-            head_deleted_guids: head_guids,
-            base_deleted_guids: base_guids,
+            deleted: base_applied.deleted.into_iter().chain(head_applied.deleted).collect(),
+            head_deleted_guids: head_applied.deleted_guids,
+            base_deleted_guids: base_applied.deleted_guids,
+            base_deleted_strokes: base_applied.deleted_strokes.clone(),
+            head_deleted_strokes: head_applied.deleted_strokes.clone(),
             removed: BTreeSet::new(),
             versions: Vec::new(),
         };
@@ -1603,6 +1661,7 @@ impl Server {
                 head_deleted_guids: journal_head_guids,
             });
         }
+        self.note_deleted_strokes(&id, 0, base_applied.deleted_strokes, head_applied.deleted_strokes);
         self.broadcast_branch(None, BranchEvent::Created { author: from, branch: wb })
     }
 
@@ -1629,7 +1688,12 @@ impl Server {
         if !self.reads(from).repeat {
             Self::inject_tombstone_repeats(&mut changes, &branch.head_deleted_repeats);
         }
-        let Some((next, deleted, deleted_guids)) = self.apply_branch(from, &branch.head, &changes) else {
+        if !self.reads(from).segment_strokes
+            && let Err(e) = branch.head_deleted_strokes.restore(&mut changes)
+        {
+            return self.branch_reject(from, id, e.to_string());
+        }
+        let Some((next, captured)) = self.apply_branch(from, &branch.head, &changes) else {
             return self.branch_reject(from, id, "branch edit couldn't be applied");
         };
         let existing: Vec<&Document> = [self.state.document(), branch.base.document()].into_iter().chain(versions).collect();
@@ -1643,6 +1707,9 @@ impl Server {
             return self.branch_reject(from, id, "branch edit couldn't be diffed");
         };
         let mut candidate = branch.clone();
+        let Applied { deleted, deleted_guids, deleted_strokes, .. } = captured;
+        candidate.head_deleted_strokes.forget(&deleted_guids);
+        candidate.head_deleted_strokes.extend(deleted_strokes.clone());
         candidate.head_deleted_repeats.extend(repeats_of(branch.head.document(), &deleted));
         candidate.head = next;
         candidate.deleted.extend(deleted);
@@ -1666,7 +1733,8 @@ impl Server {
         let tombstones_changed = candidate.deleted != branch.deleted
             || candidate.head_deleted_guids != branch.head_deleted_guids
             || candidate.base_deleted_guids != branch.base_deleted_guids
-            || candidate.head_deleted_repeats != branch.head_deleted_repeats;
+            || candidate.head_deleted_repeats != branch.head_deleted_repeats
+            || candidate.head_deleted_strokes != branch.head_deleted_strokes;
         if applied.changes.is_empty() && !tombstones_changed {
             return vec![Outgoing::To(
                 from,
@@ -1682,6 +1750,7 @@ impl Server {
             *b = candidate;
         }
         self.note(Journal::BranchEdit { id: id.to_string(), rev, changes: applied.changes.clone(), deleted_guids: journal_guids });
+        self.note_deleted_strokes(id, rev, DeletedStrokes::default(), deleted_strokes);
         self.broadcast_branch(None, BranchEvent::Edited { id: id.to_string(), author: from, rev, changes: applied.changes })
     }
 
@@ -1710,10 +1779,16 @@ impl Server {
         if !self.reads(from).repeat {
             Self::inject_tombstone_repeats(&mut head_changes, &branch.head_deleted_repeats);
         }
-        let Some((next_base, base_deleted, base_guids)) = self.apply_branch(from, &branch.base, &base_changes) else {
+        if !self.reads(from).segment_strokes
+            && let Err(e) =
+                branch.base_deleted_strokes.restore(&mut base_changes).and_then(|()| branch.head_deleted_strokes.restore(&mut head_changes))
+        {
+            return self.branch_reject(from, id, e.to_string());
+        }
+        let Some((next_base, base_applied)) = self.apply_branch(from, &branch.base, &base_changes) else {
             return self.branch_reject(from, id, "branch base update couldn't be applied");
         };
-        let Some((next_head, deleted, head_guids)) = self.apply_branch(from, &branch.head, &head_changes) else {
+        let Some((next_head, head_applied)) = self.apply_branch(from, &branch.head, &head_changes) else {
             return self.branch_reject(from, id, "branch head update couldn't be applied");
         };
         if self
@@ -1755,6 +1830,12 @@ impl Server {
         if !candidate.versions.iter().all(|v| wire_version(&candidate, v).is_some_and(|w| self.version_fits(&candidate, &w))) {
             return self.branch_reject(from, id, "a version in the branch's history would exceed the session's message size limit");
         }
+        let Applied { deleted: base_deleted, deleted_guids: base_guids, deleted_strokes: base_strokes, .. } = base_applied;
+        let Applied { deleted, deleted_guids: head_guids, deleted_strokes: head_strokes, .. } = head_applied;
+        candidate.base_deleted_strokes.forget(&base_guids);
+        candidate.head_deleted_strokes.forget(&head_guids);
+        candidate.base_deleted_strokes.extend(base_strokes.clone());
+        candidate.head_deleted_strokes.extend(head_strokes.clone());
         candidate.head_deleted_repeats.extend(repeats_of(branch.head.document(), &deleted));
         candidate.deleted.extend(base_deleted.iter().copied());
         candidate.deleted.extend(deleted);
@@ -1785,6 +1866,7 @@ impl Server {
             base_deleted_guids: journal_base_guids,
             head_deleted_guids: journal_head_guids,
         });
+        self.note_deleted_strokes(id, rev, base_strokes, head_strokes);
         self.broadcast_branch(
             None,
             BranchEvent::UpdatedFromMain { id: id.to_string(), author: from, rev, base_changes: bd.changes, head_changes: hd.changes },
@@ -1962,7 +2044,7 @@ impl Server {
         if !self.branch_node_ids_ok(from, &v.diff, &existing, Some(&b.deleted)) {
             return reject("the version uses a node id outside your id space");
         }
-        let Some((doc, _, _)) = self.apply_branch(from, &b.base, &v.diff) else {
+        let Some((doc, _)) = self.apply_branch(from, &b.base, &v.diff) else {
             return reject("the version couldn't be applied");
         };
         if self.branch_entries_ok(from, b.base.document(), &v.diff, doc.document(), &existing, Some(&b.removed)).is_none() {
@@ -2080,6 +2162,9 @@ fn branch_from_wire(main: &Replica, wb: SharedBranch, infer_tombstones: bool) ->
         head_deleted_guids,
         base_deleted_guids,
         head_deleted_repeats,
+        // Edge settings have always had separate snapshot and journal records.
+        base_deleted_strokes: DeletedStrokes::default(),
+        head_deleted_strokes: DeletedStrokes::default(),
         removed: BTreeSet::new(),
         versions: Vec::new(),
     };

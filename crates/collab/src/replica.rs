@@ -9,6 +9,9 @@ use crate::change::{Change, Json, Prop, Target};
 use crate::frac::{self, FIRST_KEY};
 use crate::{Error, docprops};
 
+mod deleted_strokes;
+pub use deleted_strokes::DeletedStrokes;
+
 /// Fractional position keys by node.
 pub type Positions = imbl::OrdMap<NodeId, String>;
 
@@ -49,6 +52,8 @@ pub struct Applied {
     /// The repeat of each deleted group that had one, captured likewise: a restoration from a peer
     /// that doesn't read repeats arrives without it, and the server puts it back.
     pub deleted_repeats: std::collections::BTreeMap<NodeId, Box<figcraft_doc::Repeat>>,
+    /// Settings an older editor cannot put on the edges of a restored vector.
+    pub deleted_strokes: DeletedStrokes,
     /// Changes skipped in [`Mode::Lenient`].
     pub skipped: usize,
 }
@@ -214,13 +219,14 @@ impl Replica {
     pub fn apply(&mut self, changes: &[Change], mode: Mode) -> Result<Applied, Error> {
         self.doc.take_dirty();
         let mut out = Applied::default();
+        let mut edges_left = crate::server::MAX_DELETED;
         let (mut relist, mut relist_all) = (BTreeSet::new(), false);
         let mut index = docprops::Index::default();
         for c in changes {
             // While a snapshot is applied, on the web the heap grows in large steps instead of
             // page by page ([`crate::heap`]); a live batch doesn't reserve anything.
             crate::heap::keep_ahead();
-            match self.apply_one(c, &mut out, &mut index) {
+            match self.apply_one(c, &mut out, &mut index, &mut edges_left) {
                 Ok(Relist::No) => {}
                 Ok(Relist::Page(p)) => {
                     relist.insert(p);
@@ -241,7 +247,7 @@ impl Replica {
     }
 
     /// Apply one change. Returns what of the page list needs rebuilding.
-    fn apply_one(&mut self, c: &Change, out: &mut Applied, index: &mut docprops::Index) -> Result<Relist, Error> {
+    fn apply_one(&mut self, c: &Change, out: &mut Applied, index: &mut docprops::Index, edges_left: &mut usize) -> Result<Relist, Error> {
         match c {
             Change::Create { id, kind, parent, position, props } => {
                 frac::validate(position).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -335,6 +341,7 @@ impl Replica {
                 for g in &gone {
                     if let Some(n) = self.doc.node(*g) {
                         out.deleted_guids.insert(*g, n.guid);
+                        out.deleted_strokes.capture(n, edges_left);
                         if let Some(r) = &n.repeat {
                             out.deleted_repeats.insert(*g, r.clone());
                         }

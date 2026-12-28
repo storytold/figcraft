@@ -169,6 +169,15 @@ Every synced thing is an **object** with an id, a type and a set of **properties
   server rejects the batch and returns the current property. The same guard
   applies to shared branch edits. An editor that announces the capability can
   deliberately clear the strokes. Older servers lack this guard.
+
+  When an older editor undoes a deletion, the server restores the edge settings
+  before broadcasting the vector. It remembers them with the deleted layer's
+  generation, separately on the main document and on each branch's base and head.
+  These records survive snapshots and journal replay. Each set holds at most
+  262,144 edge overrides. If the server still knows the deletion but could not
+  keep all the settings for that vector, or if its segment count or the saved
+  endpoints no longer match, it asks the editor to upgrade. A new generation
+  with the same numeric id does not inherit the deleted layer's strokes.
 - **Tree structure** is two properties on the child: `parent` (an object id) and `position` (a
   **fractional index** string, e.g. between `"a0"` and `"a1"` sits `"a0V"`). A parent's children
   are its children sorted by `position`, so two clients inserting into the same frame never
