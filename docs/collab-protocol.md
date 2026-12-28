@@ -173,7 +173,11 @@ Every synced thing is an **object** with an id, a type and a set of **properties
   When an older editor undoes a deletion, the server restores the edge settings
   before broadcasting the vector. It remembers them with the deleted layer's
   generation, separately on the main document and on each branch's base and head.
-  These records survive snapshots and journal replay. Each set holds at most
+  These records survive snapshots and journal replay. A shared branch journals
+  a deletion with the changes leading up to it, so even the last complete
+  record before a crash can restore the final edge settings. Peers still
+  receive just the net changes. See [server backups](server.md#backups) before
+  an upgrade or rollback. Each set holds at most
   262,144 edge overrides. If the server still knows the deletion but could not
   keep all the settings for that vector, or if its segment count or the saved
   endpoints no longer match, it asks the editor to upgrade. A new generation

@@ -71,7 +71,8 @@ impl DeletedStrokes {
         self.0.extend(other.0);
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    /// True when the snapshot needs no extra storage for deleted edge settings.
+    pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
