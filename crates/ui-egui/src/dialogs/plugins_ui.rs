@@ -398,20 +398,23 @@ fn is_docked(p: &OpenPanel) -> bool {
     p.panel.placement == Placement::Sidebar
 }
 
-/// Some plugin's panel is docked in the sidebar: the rail shows the Plugins tab.
-pub fn any_docked(app: &FigApp) -> bool {
-    window_panels(app).any(is_docked)
+/// Sidebar tabs belong to the same window and file as their panels.
+pub fn docked_panels(app: &FigApp) -> impl Iterator<Item = &OpenPanel> {
+    window_panels(app).filter(|p| is_docked(p))
 }
 
-/// A panel newly docked in the sidebar shows its tab; the tab gives way to File once none is.
 fn show_docked_tab(app: &mut FigApp) {
-    let docked: Vec<String> = window_panels(app).filter(|p| is_docked(p)).map(|p| p.manifest.id.clone()).collect();
-    if docked.iter().any(|id| !app.ui.docked_plugins.contains(id)) {
+    let docked: Vec<String> = docked_panels(app).map(|p| p.manifest.id.clone()).collect();
+    if let Some(new) = docked.iter().rev().find(|id| !app.ui.docked_plugins.contains(id)) {
+        app.ui.docked_plugin = Some(new.clone());
         app.ui.left_tab = crate::LeftTab::Plugins;
         app.ui.versions = Default::default();
         app.ui.open_left_panel();
-    } else if docked.is_empty() && app.ui.left_tab == crate::LeftTab::Plugins {
-        app.ui.left_tab = crate::LeftTab::File;
+    } else if app.ui.docked_plugin.as_ref().is_none_or(|id| !docked.contains(id)) {
+        app.ui.docked_plugin = docked.last().cloned();
+        if docked.is_empty() && app.ui.left_tab == crate::LeftTab::Plugins {
+            app.ui.left_tab = crate::LeftTab::File;
+        }
     }
     app.ui.docked_plugins = docked;
 }
@@ -443,17 +446,21 @@ fn panel_windows(app: &mut FigApp, ctx: &Context) {
     apply(app, actions);
 }
 
-/// The sidebar's Plugins tab: each docked panel under its title, with a button that closes it
+/// The active plugin's panel under its title, with a button that closes it
 /// (ending its plugin's session); its controls call the plugin back as a window's do.
 pub fn docked(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let mut actions: Vec<(String, Option<Used>)> = Vec::new();
-    egui::ScrollArea::vertical().id_salt("plugin_docked").auto_shrink([false, false]).show(ui, |ui| {
+    let active = app.ui.docked_plugin.as_deref();
+    egui::ScrollArea::vertical().id_salt(("plugin_docked", active)).auto_shrink([false, false]).show(ui, |ui| {
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
             // The fields take what the captions leave, up to a window's width.
             let field_w = (ui.available_width() * 0.6).clamp(100.0, FIELD_W);
             for open in window_panels(app).filter(|p| is_docked(p)) {
                 let id = open.manifest.id.as_str();
+                if Some(id) != active {
+                    continue;
+                }
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(open.title()).font(semibold(12.0)).color(t.text));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -16,7 +16,7 @@
 //!   for the frames that follow (all false: released); `gamepad` presses a controller button in the
 //!   prototype playing (presenter or preview pane)
 //! - `ui.menu.invoke {id}` — a menu item exactly like clicking it (may open a dialog)
-//! - `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeFolder?, homeProjectsKind?, homeProjectsFilter?, homeProjectsView?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, focusRegion?, preview?, presentScroll?, …}`
+//! - `ui.set {rightTab?, leftTab?, dockedPlugin?, theme?, home?, homeSection?, homeSearch?, homeFolder?, homeProjectsKind?, homeProjectsFilter?, homeProjectsView?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, focusRegion?, preview?, presentScroll?, …}`
 //! - `ui.screenshot {path?}` — PNG of the window, written to `path` or returned as base64 `data`;
 //!   a hidden window is asked to paint (`RequestPaintWhileHidden`) and the request expires once at
 //!   its deadline (native; the shared web runner does not implement hidden paint yet)
@@ -1397,6 +1397,16 @@ fn ui_set_view(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String>
 }
 
 fn ui_set_plugins(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String> {
+    if let Some(value) = p.get("dockedPlugin") {
+        let id = value.as_str().ok_or("dockedPlugin must be a plugin id")?;
+        if !crate::plugins_ui::docked_panels(app).any(|p| p.manifest.id == id) {
+            return Err("that plugin has no docked panel in this window".into());
+        }
+        app.ui.docked_plugin = Some(id.to_owned());
+        app.ui.left_tab = crate::LeftTab::Plugins;
+        app.ui.versions = Default::default();
+        app.ui.open_left_panel();
+    }
     if let Some(h) = p.get("pluginsWindow").and_then(Value::as_bool) {
         app.ui.plugins_window = h;
     }
