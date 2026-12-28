@@ -370,6 +370,22 @@ fn play_change_to(w: f64, h: f64, ms: u32, cost: fn(f64) -> f64) -> (Vec<egui::C
 
 /// [`play_change_to`] on a screen with `props`.
 fn play_change_on(props: serde_json::Value, w: f64, h: f64, ms: u32, cost: fn(f64) -> f64) -> (Vec<egui::ColorImage>, egui::ColorImage) {
+    let (mut ui, screen) = start_change_on(props, w, h, ms, cost);
+    for _ in 0..200 {
+        ui.frame(vec![]);
+        if ui.app.ui.present.as_ref().unwrap().anim.is_none() {
+            break;
+        }
+    }
+    let p = ui.app.ui.present.as_mut().unwrap();
+    assert!(p.anim.is_none(), "it lands");
+    assert!(p.anim_patch.is_none(), "and lets go of the image it kept");
+    let landed = p.uploaded.iter().find(|(id, _)| *id == Some(screen)).expect("the screen it lands on is drawn").1.clone();
+    (p.uploaded.drain(..).filter(|(id, _)| id.is_none()).map(|(_, img)| img).collect(), landed)
+}
+
+/// The presenter as the click that starts [`play_change_on`]'s motion leaves it, and its screen.
+fn start_change_on(props: serde_json::Value, w: f64, h: f64, ms: u32, cost: fn(f64) -> f64) -> (Ui, NodeId) {
     let mut s = figcraft_engine::Session::new();
     let mut ex = |cmd: &str, p: serde_json::Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
     let fill = |c: &str| json!([{"type": "solid", "color": c}]);
@@ -390,7 +406,9 @@ fn play_change_on(props: serde_json::Value, w: f64, h: f64, ms: u32, cost: fn(f6
     );
     // Off the pixel grid, as a screen anywhere on a page can be.
     let screen = id(&ex("frame.create", json!({"x": 0.3, "y": 0.7, "width": 400, "height": 300, "name": "Screen"})));
-    ex("node.set", json!({"ids": [screen], "props": props}));
+    if props.as_object().is_some_and(|p| !p.is_empty()) {
+        ex("node.set", json!({"ids": [screen], "props": props}));
+    }
     for k in 0..40 {
         let dot = json!({"name": format!("Dot {k}"), "fills": fill("#112233")});
         ex(
@@ -407,17 +425,54 @@ fn play_change_on(props: serde_json::Value, w: f64, h: f64, ms: u32, cost: fn(f6
     p.anim_cost = Some(cost);
     p.uploaded.clear();
     assert!(p.fire(inst, 0, None, now), "the click changes the variant");
+    (ui, screen)
+}
+
+/// What a screen shows outside its bounds stays in view when a motion inside it is too slow to
+/// patch and is rendered whole: its frames are clipped as the screen at rest is.
+#[test]
+fn a_smart_animate_inside_a_screen_keeps_its_shadow_when_rendered_whole() {
+    let shadow = json!({"effects": [{"type": "dropShadow", "color": "#000000", "offset": [0, 0], "radius": 20, "spread": 10}]});
+    let (mut ui, _) = start_change_on(shadow, 200.0, 20.0, 300, |_| 200.0);
+    let mut whole = 0;
+    let mut clips = Vec::new();
     for _ in 0..200 {
-        ui.frame(vec![]);
+        for m in present_meshes(&mut ui, 1.0) {
+            whole += usize::from(m.name == "present-anim");
+            clips.push(m.clip.intersect(m.rect));
+        }
         if ui.app.ui.present.as_ref().unwrap().anim.is_none() {
             break;
         }
     }
-    let p = ui.app.ui.present.as_mut().unwrap();
-    assert!(p.anim.is_none(), "it lands");
-    assert!(p.anim_patch.is_none(), "and lets go of the image it kept");
-    let landed = p.uploaded.iter().find(|(id, _)| *id == Some(screen)).expect("the screen it lands on is drawn").1.clone();
-    (p.uploaded.drain(..).filter(|(id, _)| id.is_none()).map(|(_, img)| img).collect(), landed)
+    assert!(whole > 0, "it is rendered whole");
+    let landed = *clips.last().unwrap();
+    let screen = 400.0 * ui.app.ui.present.as_ref().unwrap().shown.unwrap().1.scale as f32;
+    assert!(landed.width() > screen + 10.0, "the shadow shows at rest: {landed:?} for a screen {screen} wide");
+    for c in &clips {
+        assert!(c.contains_rect(landed.shrink(2.0)), "{c:?} shows less than {landed:?}");
+    }
+}
+
+/// A motion cut short, by a change without one or by an edit, lets go of the image it kept, as
+/// one that ends does.
+#[test]
+fn a_smart_animate_cut_short_lets_go_of_the_image_it_kept() {
+    for edit in [false, true] {
+        let (mut ui, screen) = start_change_on(json!({}), 200.0, 20.0, 300, |_| 1.0);
+        ui.frame(vec![]);
+        let now = ui.time;
+        let p = ui.app.ui.present.as_mut().unwrap();
+        assert!(p.anim.is_some() && p.anim_patch.is_some(), "it is playing");
+        if edit {
+            ui.run("node.set", json!({"ids": [screen], "props": {"name": "Renamed"}}));
+            ui.frame(vec![]);
+        } else {
+            p.begin(Transition::Instant, 0.0, Easing::Linear, now);
+        }
+        let p = ui.app.ui.present.as_ref().unwrap();
+        assert!(p.anim.is_none() && p.anim_patch.is_none(), "it stops and lets go: edit {edit}");
+    }
 }
 
 /// A component that changes in place moves its own layers only: the rest of the screen keeps the

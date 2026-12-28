@@ -176,7 +176,8 @@ fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, 
     // Its code shaders play on through the transition, as on the screen it lands on.
     let (live, clock) = p.frame_clock(ctx, &tmp, p.current, now);
     // Inside one screen (a component changing to another variant, say) most of it stands still.
-    let patched = (a.from_frame == p.current && !a.whole && clock.is_none()).then_some(bounds).flatten().and_then(|b| {
+    let inside = a.from_frame == p.current;
+    let patched = (inside && !a.whole && clock.is_none()).then_some(bounds).flatten().and_then(|b| {
         let first = !a.shown;
         patched_frame(&mut p.anim_patch, ctx, &tmp, p.current, b, texture_scale(ctx, b, px), first)
     });
@@ -214,7 +215,9 @@ fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, 
             }
         };
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        let clip = painter.with_clip_rect(l.screen);
+        // Clipped as the frames before it and the screen it lands on are, so what the screen shows
+        // outside its bounds (a shadow, say) stays in view.
+        let clip = painter.with_clip_rect(if inside { l.clip } else { l.screen });
         let rect = l.place.rect(b);
         clip.image(tex.id(), rect, uv, Color32::WHITE);
         if e > 0.0 && clip.clip_rect().intersect(rect).is_positive() {
