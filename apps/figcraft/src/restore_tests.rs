@@ -271,6 +271,207 @@ fn a_quit_that_keeps_unsaved_files_brings_them_back_at_the_next_start() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn kept_unsaved_tabs_reopen_in_place_with_the_same_tab_in_front() {
+    let dir = root("keep-tab-order");
+    let recovery = dir.join("Recovery");
+    let (mut app, shared) = unsaved_run(&dir, &recovery, true);
+    let s = &mut app.session;
+    s.execute("file.new", &json!({"name": "Saved"})).unwrap();
+    s.execute("file.saveAs", &json!({"path": dir.join("Saved.figcraft")})).unwrap();
+    // Both unsaved tabs have the same name. Only the first contains a rectangle.
+    s.execute("file.new", &json!({"name": "Scratch"})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    s.execute("doc.switch", &json!({"index": 0})).unwrap();
+    let ctx = egui::Context::default();
+    ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui)).textures_delta.clear();
+    assert!(app.quit_keeps_unsaved());
+    app.ui.quit = true;
+    let copies = crate::recovery::lock(&shared).take();
+    crate::services::shutdown(&mut app, Some(&dir), copies);
+    wait_for_ended_runs(&recovery);
+    let mut after = next(&dir);
+    assert_eq!(recover(&recovery, &mut after), 2);
+    assert_eq!(start_session(Some(&dir), &mut after, false), Start::Restore);
+    assert_eq!(names(&after), ["Scratch", "Saved", "Scratch"]);
+    assert_eq!(after.active, 0);
+    let layers = |d: &figcraft_engine::DocState| d.doc.nodes().map(|n| n.name.clone()).collect::<Vec<_>>();
+    for (reopened, original) in after.docs.iter().zip(&app.session.docs) {
+        assert_eq!(layers(reopened), layers(original));
+        assert_eq!(reopened.path, original.path);
+        assert_eq!(reopened.is_dirty(), original.is_dirty());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn restore_kept_main_and_branch_views() {
+    let dir = root("kept-branch");
+    let recovery = dir.join("Recovery");
+    let (mut app, shared) = unsaved_run(&dir, &recovery, true);
+    let s = &mut app.session;
+    s.execute("page.add", &json!({"name": "Second"})).unwrap();
+    s.execute("page.select", &json!({"index": 1})).unwrap();
+    let d = s.ds_mut().unwrap();
+    (d.view.cx, d.view.cy, d.view.zoom) = (123.0, -45.0, 2.5);
+    let id = s.execute("branch.create", &json!({"name": "Try"})).unwrap()["id"].as_str().unwrap().to_owned();
+    s.execute("page.add", &json!({"name": "Branch edit"})).unwrap();
+    assert!(app.quit_keeps_unsaved());
+    app.ui.quit = true;
+    crate::services::shutdown(&mut app, Some(&dir), crate::recovery::lock(&shared).take());
+    wait_for_ended_runs(&recovery);
+    let mut after = next(&dir);
+    assert_eq!(recover(&recovery, &mut after), 1);
+    assert_eq!(start_session(Some(&dir), &mut after, false), Start::Restore);
+    let main = &after.docs[0];
+    assert_eq!(main.page, main.doc.pages[1]);
+    assert_eq!((main.view.cx, main.view.cy, main.view.zoom), (123.0, -45.0, 2.5));
+    assert_eq!((after.docs.len(), after.active), (2, 1));
+    let branch = after.ds().unwrap();
+    assert_eq!(branch.branch_of, Some((main.uid, id)));
+    assert_eq!(branch.doc.pages.len(), 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn restore_untouched_tabs_on_a_keep_enabled_quit() {
+    let dir = root("kept-clean");
+    let recovery = dir.join("Recovery");
+    let shared = Arc::new(Mutex::new(Recovery::start(&recovery)));
+    let mut s = Session::empty();
+    s.prefs.keep_unsaved = true;
+    s.execute("file.new", &json!({"name": "Empty"})).unwrap();
+    s.execute("file.new", &json!({"name": "Saved"})).unwrap();
+    s.execute("file.saveAs", &json!({"path": dir.join("Saved.figcraft")})).unwrap();
+    s.execute("file.newBoard", &json!({"name": "Empty"})).unwrap();
+    let mut app = FigApp::new(s, Box::new(Desktop::load_from(Some(dir.clone()), shared.clone())));
+    let ctx = egui::Context::default();
+    ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui)).textures_delta.clear();
+    assert!(app.quit_keeps_unsaved());
+    app.ui.quit = true;
+    crate::services::shutdown(&mut app, Some(&dir), crate::recovery::lock(&shared).take());
+    wait_for_ended_runs(&recovery);
+    let mut after = next(&dir);
+    // Leaving the Home screen without taking the offer keeps the copies for the following run.
+    let recovered = crate::recovery::recover_all(&recovery, &mut after);
+    assert_eq!(recovered.copies, 0);
+    assert_eq!(start_session(Some(&dir), &mut after, true), Start::Fresh);
+    assert!(after.docs.is_empty());
+    let mut run = Recovery::start(&recovery).unwrap();
+    run.adopt(recovered.waiting);
+    run.tick(&after, 1.0);
+    run.quit(&after, true);
+    wait_for_ended_runs(&recovery);
+    let mut after = next(&dir);
+    assert_eq!(recover(&recovery, &mut after), 0);
+    assert_eq!(start_session(Some(&dir), &mut after, false), Start::Restore);
+    assert_eq!(names(&after), ["Empty", "Saved", "Empty"]);
+    assert_eq!(after.active, 2);
+    for (d, original) in after.docs.iter().zip(&app.session.docs) {
+        assert_eq!(d.doc.kind, original.doc.kind);
+        assert_eq!(d.path, original.path);
+        assert!(!d.is_dirty());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn deferred_restore_opens_only_edited_work_until_the_session_is_requested() {
+    for fresh in [false, true] {
+        let dir = root(if fresh { "fresh-clean" } else { "home-clean" });
+        let recovery = dir.join("Recovery");
+        let (mut app, shared) = unsaved_run(&dir, &recovery, true);
+        app.session.execute("file.new", &json!({"name": "Untouched"})).unwrap();
+        assert!(app.quit_keeps_unsaved());
+        app.ui.quit = true;
+        crate::services::shutdown(&mut app, Some(&dir), crate::recovery::lock(&shared).take());
+        wait_for_ended_runs(&recovery);
+        let mut after = next(&dir);
+        after.prefs.start_on_home = !fresh;
+        assert_eq!(recover(&recovery, &mut after), 1);
+        assert_eq!(start_session(Some(&dir), &mut after, fresh), Start::Fresh);
+        assert_eq!(names(&after), ["Scratch"]);
+        after.execute("session.restore", &json!({})).unwrap();
+        assert_eq!(names(&after), ["Scratch", "Untouched"]);
+        assert!(!after.ds().unwrap().is_dirty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn quitting_after_a_fresh_start_keeps_the_deferred_tabs_in_order() {
+    let dir = root("deferred-quit");
+    let recovery = dir.join("Recovery");
+    let (mut app, shared) = unsaved_run(&dir, &recovery, true);
+    app.session.execute("file.new", &json!({"name": "Saved"})).unwrap();
+    app.session.execute("file.saveAs", &json!({"path": dir.join("Saved.figcraft")})).unwrap();
+    app.session.execute("file.new", &json!({"name": "Untouched"})).unwrap();
+    assert!(app.quit_keeps_unsaved());
+    app.ui.quit = true;
+    crate::services::shutdown(&mut app, Some(&dir), crate::recovery::lock(&shared).take());
+    wait_for_ended_runs(&recovery);
+
+    let mut fresh = next(&dir);
+    let recovered = crate::recovery::recover_all(&recovery, &mut fresh);
+    assert_eq!(recovered.copies, 1);
+    assert_eq!(start_session(Some(&dir), &mut fresh, true), Start::Fresh);
+    assert_eq!(names(&fresh), ["Scratch"]);
+    let mut run = Recovery::start(&recovery).unwrap();
+    run.adopt(recovered.waiting);
+    let shared = Arc::new(Mutex::new(Some(run)));
+    let mut app = FigApp::new(fresh, Box::new(Desktop::load_from(Some(dir.clone()), shared.clone())));
+    let ctx = egui::Context::default();
+    ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui)).textures_delta.clear();
+    assert!(app.quit_keeps_unsaved());
+    app.ui.quit = true;
+    crate::services::shutdown(&mut app, Some(&dir), crate::recovery::lock(&shared).take());
+    wait_for_ended_runs(&recovery);
+
+    let mut after = next(&dir);
+    assert_eq!(recover(&recovery, &mut after), 1);
+    assert_eq!(start_session(Some(&dir), &mut after, true), Start::Fresh);
+    let restored = after.execute("session.restore", &json!({})).unwrap();
+    assert_eq!(restored["missing"], json!([]));
+    assert_eq!(names(&after), ["Scratch", "Saved", "Untouched"]);
+    assert_eq!(after.active, 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_unwritable_clean_copy_refuses_quit_and_is_omitted_from_the_snapshot() {
+    let dir = root("clean-blocked");
+    let recovery = dir.join("Recovery");
+    let shared = Arc::new(Mutex::new(Recovery::start(&recovery)));
+    let mut s = Session::empty();
+    s.prefs.keep_unsaved = true;
+    s.execute("file.new", &json!({"name": "Kept"})).unwrap();
+    s.execute("file.newBoard", &json!({"name": "Blocked"})).unwrap();
+    let blocked = recovery.join(std::process::id().to_string()).join(format!("{}.clean.figcraft", s.ds().unwrap().uid));
+    std::fs::create_dir(&blocked).unwrap();
+    let mut app = FigApp::new(s, Box::new(Desktop::load_from(Some(dir.clone()), shared.clone())));
+    let ctx = figcraft_ui_egui::framework::headless_context();
+    let mut input = egui::RawInput::default();
+    input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    app.before_input(&ctx);
+    let mut output = ctx.run_ui(input, |ui| {
+        app.close_path(ui.ctx());
+        app.ui(ui);
+    });
+    output.textures_delta.clear();
+    assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose));
+    assert!(!app.ui.quit);
+    assert!(figcraft_ui_egui::control::handle(&mut app, &ctx, "app.quit", &json!({})).is_err());
+    assert!(!app.ui.quit);
+    // A forced shutdown still records the tab whose copy succeeded.
+    crate::services::shutdown(&mut app, Some(&dir), crate::recovery::lock(&shared).take());
+    let mut after = next(&dir);
+    assert_eq!(after.prefs.session.tabs(), 1);
+    recover(&recovery, &mut after);
+    assert_eq!(start_session(Some(&dir), &mut after, false), Start::Restore);
+    assert_eq!(names(&after), ["Kept"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// With Keep unsaved files when quitting on, a copy that can't be written (here a folder stands
 /// where it goes; a full disk or a lost permission alike) means the quit asks about the unsaved
 /// changes instead of going and losing them; so does one whose newest change can't be copied

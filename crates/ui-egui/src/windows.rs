@@ -545,8 +545,8 @@ pub(crate) fn close_decision(app: &mut FigApp, ctx: &Context) -> CloseDecision {
     }
     let hold = !app.unsaved().is_empty() || !app.windows.list.is_empty();
     request_close(app, ctx);
-    // The project library couldn't be kept: asked first ([`FigApp::projects_kept_for_quit`]).
-    if hold || app.ui.home_view.projects.quit_unsaved.is_some() { CloseDecision::Hold } else { CloseDecision::Close }
+    // A failed copy or project save can leave even a clean window open.
+    if hold || !app.windows.closing.contains(&0) { CloseDecision::Hold } else { CloseDecision::Close }
 }
 
 /// The custom title bar's Close button uses the same unsaved-file check as a system close event.
@@ -555,7 +555,12 @@ pub(crate) fn close_decision(app: &mut FigApp, ctx: &Context) -> CloseDecision {
 pub(crate) fn request_close(app: &mut FigApp, ctx: &Context) {
     let quits = app.windows.current == 0 && app.windows.list.is_empty();
     let unsaved = !app.unsaved().is_empty();
-    let keeps = unsaved && quits && app.quit_keeps_unsaved();
+    let clean = quits && app.session.docs.iter().any(|d| app.session.keep_clean_tab(d));
+    let keeps = (unsaved || clean) && quits && app.quit_keeps_unsaved();
+    if clean && !unsaved && !keeps {
+        app.toast(tr("A tab couldn't be kept for the next start. Save or close it before quitting."));
+        return;
+    }
     if unsaved && !keeps {
         app.ui.confirm_close = true;
         ctx.request_repaint();
@@ -810,7 +815,7 @@ fn save_then_close(app: &mut FigApp, ctx: &Context) {
             return;
         }
     }
-    close_current(app, ctx);
+    request_close(app, ctx);
 }
 
 /// Before the main window draws: windows asked to close close, closed files leave their windows

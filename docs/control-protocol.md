@@ -563,7 +563,7 @@ request, and `figcraft-cli mcp` sends it nothing else: the call fails and says t
 Close the app (every window, without asking about unsaved changes). Their changes are lost,
 unless Preferences ▸ Files ▸ Keep unsaved files when quitting (`pref.keepUnsaved`) is on and their recovery
 copies could be written: then they open again, unsaved, at the next start. With that preference
-on, a copy that can't be written refuses the quit with an error and leaves the files open.
+on, untouched tabs also need a copy and reopen clean when their session is restored. If a copy can't be written, the command returns an error and leaves the files open.
 
 ### Session restore
 
@@ -571,10 +571,13 @@ The desktop app keeps its windows and tabs with the preferences as they change a
 again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh`, or holding
 Shift as the app starts (Windows, macOS, X11), starts without them. `ui.inspect` reports it as `session`:
 
-- `saved`: the session kept now, `{windows: [{rect, scale, maximized, fullscreen, monitor, tabs: [{path}
-  | {server, file}, page, view: [cx, cy, zoom], group?], front, leftTab, rightTab, leftCollapsed,
+- `saved`: the session kept now, `{windows: [{rect, scale, maximized, fullscreen, monitor, tabs: [{path, branch?}
+  | {server, file} | {recovery, branch?}, page, view: [cx, cy, zoom], group?], front, leftTab, rightTab, leftCollapsed,
   panelWidths, groups?: [{name, color, folded}]}]}`, the main window first. Tabs are saved files and your online files (their
-  server and id, never a token); documents never saved aren't in it. A tab's `group` is its tab
+  server and id, never a token); documents never saved aren't in it, except when a quit keeps
+  their recovery copies: each is then a `recovery` tab naming its copy, and opens again from it
+  in its place, on its saved page and view. A branch tab names the main document's copy and its branch ID.
+  With Keep unsaved files when quitting enabled, untouched tabs reopen clean. A tab's `group` is its tab
   group's place in its window's `groups`.
   `rect` and `monitor` are in the points of the screen the window was on, and `scale` is that
   screen's pixels a point, so a window comes back at the same place and size in pixels on a
