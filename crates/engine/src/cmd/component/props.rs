@@ -115,7 +115,7 @@ fn coerce(cmd: &str, doc: &Document, name: &str, def: &PropDef, v: &Value) -> Re
     }
 }
 
-pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "instance.setProperties";
     let ids = req_targets(cmd, s, p)?;
     let props = get(p, "properties").and_then(Value::as_object).cloned().ok_or_else(|| bad(cmd, "`properties` object required"))?;

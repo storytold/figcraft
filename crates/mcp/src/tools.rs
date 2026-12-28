@@ -209,21 +209,28 @@ fn tools() -> Vec<Value> {
             "Create a layer (engine `node.create`) and return its id and inspected properties. Coordinates are page units, y down; x/y are relative to the parent frame (the page when there is none, so then they are page coordinates; groups don't count). Inside an auto-layout frame the position is decided by the layout. The new layer becomes the selection. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `fields` / `outline` shrink the returned layer as they do for get_node; the layer is created either way.",
             obj(
                 json!({
-                    "type": {"type": "string", "enum": ["frame", "rectangle", "ellipse", "polygon", "star", "line", "arrow", "text", "vector", "section", "component", "slice"], "description": "Layer type"},
+                    "type": {"type": "string", "enum": ["frame", "rectangle", "ellipse", "polygon", "star", "line", "arrow", "text", "vector", "section", "component", "slice", "image", "svg", "instance"], "description": "Layer type. image and svg are made from a file (`path`) or `data`; svg becomes a frame of editable layers; instance is an instance of `component`"},
                     "x": num("Left, relative to the parent frame (default 0). For a vector with `path` or `points`, x/y move their own origin instead: data whose box starts at (30, 0) makes a layer whose left is x + 30. Start the path at 0,0 to place its left edge at x, or set x afterwards with set_properties (which moves the left edge)"),
                     "y": num("Top, relative to the parent frame (default 0). For a vector with `path` or `points`, their own top is added, as for x"),
-                    "width": num("Width (default 100; text hugs its content unless width is set, which makes it wrap; for a vector with path, width/height scale the path, one alone keeping its proportion, and without them the path's own box is used)"),
+                    "width": num("Width (default 100; text hugs its content unless width is set, which makes it wrap; for a vector with path, an image or an svg, width/height scale it, one alone keeping its proportion, and without them its own size is used)"),
                     "height": num("Height (default 100; ignored for lines/arrows and auto-height text)"),
                     "parent": id_schema("Parent frame/group/component id, or a page id to put the layer on that page whichever page is shown (default: the current page, which a person or another agent may switch at any time)"),
                     "index": int("Z-index among the parent's children (default: on top)"),
                     "name": string("Layer name"),
                     "text": string("Characters, for type text"),
-                    "path": string("SVG path data, for type vector (e.g. \"M0 0 L100 0 L50 80 Z\"); its coordinates are kept relative to x/y, so a path that doesn't start at 0,0 is offset by its own box"),
+                    "path": string("For type image or svg: the file to read (inside the folders this server may read). For type vector: SVG path data (e.g. \"M0 0 L100 0 L50 80 Z\"); its coordinates are kept relative to x/y, so a path that doesn't start at 0,0 is offset by its own box"),
                     "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "For type vector, instead of path: the points [[x, y], ...]"},
                     "closed": boolean("For type vector: close the path"),
+                    "data": string("For type image or svg, instead of path: the file as base64; an svg also as its own text"),
+                    "mode": {"type": "string", "enum": ["fill", "fit", "crop", "tile"], "description": "For type image: how it sits in its box (default fill)"},
+                    "color": string("For type svg: every fill and stroke in it takes this colour, keeping its opacity"),
+                    "component": id_schema("For type instance: the component, or a component set for its default variant"),
+                    "properties": {"type": "object", "description": "For type instance: component property values, {name: value}; a variant property switches the variant"},
+                    "overrides": {"type": "object", "additionalProperties": {"type": "object"}, "description": "For type instance: changes to its layers, by layer name (`Group/Name` when two share one): {\"Title\": {\"text\": \"Hello\", \"fill\": \"#FF3366\"}, \"Photo\": {\"image\": \"photo.jpg\"}}. `image` is a path or {path | data, mode?}; any other set_properties key works too"},
+                    "as": string("A name for this layer, unique in the call (in the batch for a node.create step): the result's `named` has its id, and later batch steps take it with {\"$ref\": name}. Works on every layer in `children`"),
                     "select": boolean("Select the new layer (default true)"),
                     "props": {"type": "object", "description": "Any set_properties keys applied at creation, e.g. {\"fill\":\"#3366FF\",\"cornerRadius\":12,\"fontSize\":24,\"layout\":\"vertical\",\"gap\":8,\"padding\":16}"},
-                    "children": {"type": "array", "items": {"type": "object"}, "description": "Layers to make inside this one in the same call and undo step: each takes these same keys except parent (and select), including its own children. The result's `children` mirrors the tree ([{id, children?}, ...]), so a batch step can name any of them with a field path such as children/1/id. A refused child is named by its place (children[1].children[0]: ...) and nothing is made"},
+                    "children": {"type": "array", "items": {"type": "object"}, "description": "Layers to make inside this one in the same call and undo step: each takes these same keys except parent (and select), including its own children. The result's `children` mirrors the tree ([{id, children?}, ...]), so a batch step can name any of them with a field path such as children/1/id, or by the name `as` gave it. image, svg and instance layers take no children. A refused child is named by its place (children[1].children[0]: ...) and nothing is made"},
                     "fields": fields_schema(),
                     "outline": outline_schema(),
                 }),
@@ -737,6 +744,9 @@ fn normalize_tree(params: &mut Map<String, Value>) {
     if let Some(Value::Object(p)) = params.get_mut("props") {
         normalize_props(p);
     }
+    if let Some(Value::Object(layers)) = params.get_mut("overrides") {
+        layers.values_mut().filter_map(Value::as_object_mut).for_each(normalize_props);
+    }
     if let Some(Value::Array(kids)) = params.get_mut("children") {
         for kid in kids.iter_mut().filter_map(Value::as_object_mut) {
             normalize_tree(kid);
@@ -965,7 +975,30 @@ fn create_node(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult
     // Checked before the layer is made, so a bad option changes nothing.
     let options = inspection_options(a)?;
     let mut params = Map::new();
-    for k in ["type", "x", "y", "width", "height", "parent", "index", "name", "text", "path", "points", "closed", "props", "select", "children"] {
+    for k in [
+        "type",
+        "x",
+        "y",
+        "width",
+        "height",
+        "parent",
+        "index",
+        "name",
+        "text",
+        "path",
+        "points",
+        "closed",
+        "data",
+        "mode",
+        "color",
+        "component",
+        "properties",
+        "overrides",
+        "as",
+        "props",
+        "select",
+        "children",
+    ] {
         if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
             params.insert(k.into(), v.clone());
         }
@@ -975,7 +1008,7 @@ fn create_node(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult
     let id = r.get("id").cloned().ok_or("node.create returned no id")?;
     let node = node_get(b, id_arg(&id)?, 0, &options)?;
     let mut out = json!({"id": id, "node": node});
-    for k in ["warnings", "children"] {
+    for k in ["warnings", "children", "named"] {
         if let Some(v) = r.get(k) {
             out[k] = v.clone();
         }

@@ -3,7 +3,8 @@
 //! `{"$step": n}` stands for the `id` in the result of step `n` (zero-based), and `{"$ref": "name"}`
 //! for the `id` in the result of the step that called itself `name` with `"as": "name"`. Either
 //! takes a `field`, a key of that result or a slash path into it (`ids/0`, `map/3`, `bounds/x`), the
-//! way `variable.bind` names `fills/0/color`. The CLI's script runner resolves its steps the same way.
+//! way `variable.bind` names `fills/0/color`. A layer inside a `node.create` tree has a name of its
+//! own the same way, `"as"` among its params. The CLI's script runner resolves its steps the same way.
 
 use std::collections::{HashMap, HashSet};
 
@@ -89,7 +90,9 @@ pub fn refuse_unknown_step_keys(step: usize, json: &Value) -> Result<()> {
 /// A nested `command.batch` step gets its own scope, so its references are to its own steps.
 #[derive(Clone, Debug, Default)]
 pub struct BatchScope {
-    names: HashMap<String, usize>,
+    /// The step each name belongs to and where in its result: empty for the step's own name, the
+    /// layer's place (`children/1`) for one in a `node.create` tree.
+    names: HashMap<String, (usize, String)>,
     results: Vec<Value>,
     failed: HashSet<usize>,
     /// The plugin panels each step's result reports, kept out of the results that references read.
@@ -97,13 +100,16 @@ pub struct BatchScope {
 }
 
 impl BatchScope {
-    /// The scope for running `steps`. Two steps with the same name fail here, before any step runs.
+    /// The scope for running `steps`. Two uses of one name fail here, before any step runs.
     pub fn new(steps: &[BatchStep]) -> Result<Self> {
         let mut names = HashMap::new();
         for (i, step) in steps.iter().enumerate() {
-            let Some(name) = &step.name else { continue };
-            if let Some(first) = names.insert(name.clone(), i) {
-                return Err(bad("command.batch", format!("step {i}: `as` \"{name}\" is already step {first}'s name")));
+            let in_tree = if step.command == "node.create" { crate::cmd::create::names(&step.params).map_err(|e| e.at_step(i))? } else { Vec::new() };
+            for (name, path) in step.name.iter().map(|n| (n.clone(), String::new())).chain(in_tree) {
+                if let Some((first, at)) = names.insert(name.clone(), (i, path)) {
+                    let whose = if at.is_empty() { format!("step {first}'s name") } else { format!("a layer's name in step {first}") };
+                    return Err(bad("command.batch", format!("step {i}: `as` \"{name}\" is already {whose}")));
+                }
             }
         }
         Ok(Self { names, results: Vec::with_capacity(steps.len()), failed: HashSet::new(), reported: Vec::new() })
@@ -180,20 +186,24 @@ impl BatchScope {
         if let Some(k) = o.keys().find(|k| *k != key && *k != "field") {
             return Err(fail(format!("a `{key}` reference takes only `field`, not `{k}`")));
         }
-        let (n, who) = if key == "$step" {
+        let (n, at, who) = if key == "$step" {
             let n = o.get("$step").and_then(Value::as_u64).ok_or_else(|| fail("`$step` must be a step index (0, 1, …)".into()))?;
             let n = usize::try_from(n).ok().filter(|n| *n < step).ok_or_else(|| {
                 let range = if step == 0 { "there is none before step 0".to_string() } else { format!("0 to {}", step - 1) };
                 fail(format!("`$step` {n} must be an earlier step ({range})"))
             })?;
-            (n, format!("step {n}"))
+            (n, "", format!("step {n}"))
         } else {
             let name = o.get("$ref").and_then(Value::as_str).ok_or_else(|| fail("`$ref` must be a step name (a string)".into()))?;
-            let n = *self.names.get(name).ok_or_else(|| fail(format!("`$ref` \"{name}\" names no step ({})", self.known_names())))?;
+            let (n, at) = self
+                .names
+                .get(name)
+                .map(|(n, at)| (*n, at.as_str()))
+                .ok_or_else(|| fail(format!("`$ref` \"{name}\" names no step ({})", self.known_names())))?;
             if n >= step {
                 return Err(fail(format!("`$ref` \"{name}\" is step {n}, not an earlier step")));
             }
-            (n, format!("step {n} (\"{name}\")"))
+            (n, at, format!("step {n} (\"{name}\")"))
         };
         if self.failed.contains(&n) {
             return Err(fail(format!("references {who}, which failed")));
@@ -204,6 +214,7 @@ impl BatchScope {
             Some(_) => return Err(fail("`field` must be a string".into())),
         };
         let result = self.results.get(n).ok_or_else(|| fail(format!("{who} has no result")))?;
+        let result = if at.is_empty() { result } else { lookup(result, at).map_err(|why| fail(format!("{who}'s layer is missing{why}")))? };
         let value = lookup(result, path).map_err(|why| fail(format!("{who}'s result has no `{path}`{why}")))?;
         // Counted before copying: a few references to one big result can't multiply it.
         *left = left.checked_sub(weight(value, *left)).ok_or_else(|| fail("the references copy more than the batch may expand".into()))?;
@@ -215,13 +226,17 @@ impl BatchScope {
 
     fn known_names(&self) -> String {
         let mut names: Vec<_> = self.names.iter().collect();
-        names.sort_by_key(|(_, i)| **i);
+        names.sort_by_key(|(name, (i, _))| (*i, *name));
         if names.is_empty() {
             return "no step has an `as` name".into();
         }
         // A few of them: the list is built for every missing reference and, with `onError:
         // continue`, kept for each, so a long table would cost its length per failed step.
-        let list: Vec<_> = names.iter().take(Self::NAME_HINTS).map(|(name, i)| format!("\"{name}\" is step {i}")).collect();
+        let list: Vec<_> = names
+            .iter()
+            .take(Self::NAME_HINTS)
+            .map(|(name, (i, at))| format!("\"{name}\" is {}step {i}", if at.is_empty() { "" } else { "in " }))
+            .collect();
         let more = names.len().saturating_sub(Self::NAME_HINTS);
         if more > 0 { format!("{}, {more} more", list.join(", ")) } else { list.join(", ") }
     }

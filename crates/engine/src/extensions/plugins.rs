@@ -378,6 +378,9 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
     if command == "image.place" && get(params, "path").is_some() {
         return Some("plugins can't read files: pass the image as `data`".into());
     }
+    if command == "node.create" && crate::cmd::create::reads_file(params) {
+        return Some("plugins can't read files: pass the image or SVG as `data`".into());
+    }
     if command == "text.loadFont" && get(params, "path").is_some() {
         return Some("plugins can't read files: pass the font as `data`".into());
     }

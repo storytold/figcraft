@@ -27,8 +27,8 @@ use instance::{
 };
 pub(crate) use instance::{swap_at, swap_instance};
 pub use props::check_prop_binding;
-use props::{add_prop, bind_prop, delete_prop, edit_prop, set_props};
-pub(crate) use props::{apply_prop_bindings, describe_props};
+use props::{add_prop, bind_prop, delete_prop, edit_prop};
+pub(crate) use props::{apply_prop_bindings, describe_props, set_props};
 pub(crate) use variants::fit_set;
 use variants::{add_variant, combine, create_set};
 pub use variants::{can_add_variant, can_combine_variants, can_create_set};
