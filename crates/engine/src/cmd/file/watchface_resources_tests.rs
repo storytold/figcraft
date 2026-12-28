@@ -124,10 +124,7 @@ fn portrait_reference_frame_renders_without_square_clipping() {
 
     // Single-frame portrait support does not imply a portrait cell export.
     let cell = binding(&doc, glyph, SampleRole::HourHigh, 95);
-    assert!(matches!(
-        render_opaque_watchface_cells(&doc, page, key, SampleMode::Aod, &[cell]),
-        Err(ResourceRenderError::FrameGeometry)
-    ));
+    assert!(matches!(render_opaque_watchface_cells(&doc, page, key, SampleMode::Aod, &[cell]), Err(ResourceRenderError::FrameGeometry)));
 }
 
 #[test]
