@@ -1,5 +1,5 @@
 //! Public synthetic native regression: no external design, assets, file, or environment variable.
-use super::bound_digital::{BoundDigitalError, resolve_centered_bound_digital_snapshot};
+use super::bound_digital::{BoundDigitalError, resolve_centered_bound_digital_snapshot, resolve_portrait_bound_digital_snapshot};
 use super::core::{DigitalFormat, Time};
 use super::*;
 use figcraft_doc::color::{Color, Paint};
@@ -316,4 +316,168 @@ fn synthetic_indexed_fill_keeps_strict_direct_binding_validation() {
     check(wrong, text.id);
     d.variables.variables.iter_mut().find(|v| v.id == "displayFill").unwrap().values.insert("dim".into(), VariableValue::Alias("dialFill".into()));
     check(d, text.id);
+}
+
+// Reuse this module's synthetic document, preserving the direct bindings and native layout.
+fn resized_fixture(width: f64, height: f64, radius: f64) -> (Arc<Document>, NodeId, NodeKey, NodeKey, NodeId) {
+    let (source, page, root, text, adjacent) = fixture();
+    let mut d = source.as_ref().clone();
+    let width_var = d.variables.variables.iter_mut().find(|v| v.id == "diameter").unwrap();
+    width_var.values.insert("standard".into(), VariableValue::Number(width));
+    let mut height_var = width_var.clone();
+    height_var.id = "height".into();
+    height_var.name = "Height".into();
+    height_var.values.insert("standard".into(), VariableValue::Number(height));
+    d.variables.variables.push(height_var);
+    d.variables.variables.iter_mut().find(|v| v.id == "radius").unwrap().values.insert("standard".into(), VariableValue::Number(radius));
+    let r = d.node_mut(root.id).unwrap();
+    r.width = width;
+    r.height = height;
+    r.corners.radii = [radius; 4];
+    r.bound.insert("height".into(), "height".into());
+    crate::normalize(&mut d, source.as_ref());
+    assert!(d.validate().is_empty());
+    let t = d.node(text.id).unwrap();
+    let m = t.transform.as_coeffs();
+    assert!((m[4] + t.width / 2. - width / 2.).abs() < 0.01 && (m[5] + t.height / 2. - height / 2.).abs() < 0.01);
+    (Arc::new(d), page, root, text, adjacent)
+}
+
+#[test]
+fn explicit_portrait_snapshot_is_centered_detached_and_legacy_round_entry_refuses_it() {
+    let (source, page, root, text, adjacent) = resized_fixture(408., 480., 0.);
+    let before = serde_json::to_vec(source.as_ref()).unwrap();
+    for (h, m, expected) in [(23, 59, "23:59"), (0, 0, "00:00")] {
+        let time = Time::new(h, m, 59, 999).unwrap();
+        assert_eq!(
+            resolve_centered_bound_digital_snapshot(&source, page, root, text, time, Mode::Active).err(),
+            Some(BoundDigitalError::Unsupported { node: root.id, field: "frame" })
+        );
+        for mode in [Mode::Active, Mode::Aod] {
+            let result = resolve_portrait_bound_digital_snapshot(&source, page, root, text, time, mode);
+            assert!(result.is_ok(), "valid bound 408x480 preview refused: {:?}", result.err());
+            let shown = result.unwrap();
+            assert_eq!((shown.root, shown.text, shown.mode), (root, text, mode));
+            assert_eq!(shown.root_modes.get("extent").map(String::as_str), Some("standard"));
+            assert_eq!(shown.text_modes.get("palette").map(String::as_str), Some("dim"));
+            let t = shown.document.node(text.id).unwrap();
+            let m = t.transform.as_coeffs();
+            assert_eq!(t.kind.text().unwrap().characters, expected);
+            assert!((m[4] + t.width / 2. - 204.).abs() < 0.01 && (m[5] + t.height / 2. - 240.).abs() < 0.01);
+            assert!(m[4] >= 0. && m[5] >= 0. && m[4] + t.width <= 408. && m[5] + t.height <= 480.);
+            assert_eq!(shown.document.node(root.id), source.node(root.id));
+            assert_eq!(shown.document.node(adjacent), source.node(adjacent));
+            assert!(!Arc::ptr_eq(&source, &shown.document));
+        }
+    }
+    assert_eq!(serde_json::to_vec(source.as_ref()).unwrap(), before);
+}
+
+#[test]
+fn explicit_portrait_keeps_round_466_on_the_existing_entry_only() {
+    let (source, page, root, text, _) = resized_fixture(466., 466., 233.);
+    let time = Time::new(12, 34, 0, 0).unwrap();
+    for mode in [Mode::Active, Mode::Aod] {
+        resolve_centered_bound_digital_snapshot(&source, page, root, text, time, mode).unwrap();
+        assert_eq!(
+            resolve_portrait_bound_digital_snapshot(&source, page, root, text, time, mode).err(),
+            Some(BoundDigitalError::Unsupported { node: root.id, field: "frame" })
+        );
+    }
+}
+
+#[test]
+fn explicit_portrait_refuses_other_frames_stale_bindings_and_aliases() {
+    let (source, page, root, text, _) = resized_fixture(408., 480., 0.);
+    let time = Time::new(12, 34, 0, 0).unwrap();
+    let check = |d: Document, error| {
+        let d = Arc::new(d);
+        let before = serde_json::to_vec(d.as_ref()).unwrap();
+        assert_eq!(resolve_portrait_bound_digital_snapshot(&d, page, root, text, time, Mode::Active).err(), Some(error));
+        assert_eq!(serde_json::to_vec(d.as_ref()).unwrap(), before);
+    };
+    for (w, h) in [(480., 408.), (408., 481.), (407., 480.), (466., 466.)] {
+        let mut d = source.as_ref().clone();
+        let r = d.node_mut(root.id).unwrap();
+        (r.width, r.height) = (w, h);
+        check(d, BoundDigitalError::Unsupported { node: root.id, field: "frame" });
+    }
+    for change in [0, 1, 2] {
+        let mut d = source.as_ref().clone();
+        let c = &mut d.node_mut(root.id).unwrap().corners;
+        match change {
+            0 => c.radii[3] = 0.001,
+            1 => c.smoothing = 0.5,
+            _ => c.style = figcraft_geom::CornerStyle::Chamfer,
+        }
+        check(d, BoundDigitalError::Unsupported { node: root.id, field: "frame" });
+    }
+    for (id, field, value) in [
+        ("radius", "cornerRadius", VariableValue::Number(1.)),
+        ("radius", "cornerRadius", VariableValue::Alias("diameter".into())),
+        ("diameter", "width", VariableValue::Number(409.)),
+        ("height", "height", VariableValue::Number(479.)),
+    ] {
+        let mut d = source.as_ref().clone();
+        d.variables.variables.iter_mut().find(|v| v.id == id).unwrap().values.insert("standard".into(), value);
+        check(d, BoundDigitalError::InvalidBinding { node: root.id, field });
+    }
+    let mut missing = source.as_ref().clone();
+    missing.node_mut(root.id).unwrap().bound.remove("cornerRadius");
+    check(missing, BoundDigitalError::Unsupported { node: root.id, field: "bindings" });
+    let stale = NodeKey { guid: NodeGuid::ZERO, ..text };
+    assert_eq!(
+        resolve_portrait_bound_digital_snapshot(&source, page, root, stale, time, Mode::Active).err(),
+        Some(BoundDigitalError::Identity(PreviewError::StaleNode(text.id)))
+    );
+}
+
+#[test]
+fn explicit_portrait_checks_actual_edges_independently_of_center_tolerance() {
+    let (source, page, root, text, _) = resized_fixture(408., 480., 0.);
+    let time = Time::new(12, 34, 0, 0).unwrap();
+    for (x, y, w, h) in [
+        (0., 0., 408., 480.),
+        (-0.005, 0., 408., 480.),
+        (0.005, 0., 408., 480.),
+        (0., -0.005, 408., 480.),
+        (0., 0.005, 408., 480.),
+        (-1., 220., 410., 40.),
+        (154.02, 220., 100., 40.),
+    ] {
+        let mut d = source.as_ref().clone();
+        let t = d.node_mut(text.id).unwrap();
+        (t.width, t.height) = (w, h);
+        t.transform = figcraft_geom::Affine::translate((x, y));
+        let d = Arc::new(d);
+        let before = serde_json::to_vec(d.as_ref()).unwrap();
+        let result = resolve_portrait_bound_digital_snapshot(&d, page, root, text, time, Mode::Aod);
+        if x == 0. && y == 0. {
+            let shown = result.unwrap();
+            assert!(shown.document.node(text.id).unwrap().width < w);
+        } else {
+            assert_eq!(result.err(), Some(BoundDigitalError::Unsupported { node: text.id, field: "text" }));
+        }
+        assert_eq!(serde_json::to_vec(d.as_ref()).unwrap(), before);
+    }
+}
+
+#[test]
+fn explicit_portrait_rejects_overflow_after_native_normalization() {
+    let (source, page, root, text, _) = resized_fixture(408., 480., 0.);
+    let mut d = source.as_ref().clone();
+    let t = d.node_mut(text.id).unwrap();
+    assert!(t.width < 408. && t.height < 480.);
+    t.kind.text_mut().unwrap().style.font_size = 512.;
+    let mut sample = t.clone();
+    sample.kind.text_mut().unwrap().characters = "23:59".into();
+    let (w, h) = figcraft_text::auto_size(&sample).unwrap();
+    assert!(w > 408. || h > 480.);
+    let d = Arc::new(d);
+    let before = serde_json::to_vec(d.as_ref()).unwrap();
+    assert_eq!(
+        resolve_portrait_bound_digital_snapshot(&d, page, root, text, Time::new(23, 59, 0, 0).unwrap(), Mode::Active).err(),
+        Some(BoundDigitalError::Normalization)
+    );
+    assert_eq!(serde_json::to_vec(d.as_ref()).unwrap(), before);
 }
