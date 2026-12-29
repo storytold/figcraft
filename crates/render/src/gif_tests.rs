@@ -123,7 +123,7 @@ fn the_first_frame_draws_unless_time_moves_on() {
 fn a_gif_in_a_pattern_source_moves_the_clock_of_the_layer_it_fills() {
     let mut d = Document::new("t");
     let page = d.add_page("Page 1");
-    let mut rect = |d: &mut Document, x: f64| d.create(page, NodeKind::Rectangle, "R", x, 0.0, 4.0, 4.0).unwrap();
+    let rect = |d: &mut Document, x: f64| d.create(page, NodeKind::Rectangle, "R", x, 0.0, 4.0, 4.0).unwrap();
     let (gif_layer, between, filled) = (rect(&mut d, 0.0), rect(&mut d, 10.0), rect(&mut d, 20.0));
     let hash = "gif-in-pattern".to_string();
     d.images.insert(hash.clone(), data(gif(&[(RED, 100), (GREEN, 100)], 4, 4)));
