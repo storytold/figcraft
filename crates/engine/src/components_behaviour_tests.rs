@@ -1694,3 +1694,29 @@ fn interactions_a_file_does_not_record_as_overrides_stay_the_layers_own() {
     assert!(node(&s, chip).interactions.is_empty());
     healthy(&s);
 }
+
+/// Links read without an override are the copy's one change: Reset right after an edit of the main
+/// takes them back.
+#[test]
+fn a_reset_right_after_an_edit_takes_back_links_a_file_did_not_record() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    let screen = idv(&ex(&mut s, "frame.create", json!({"x": 600, "y": 0, "width": 100, "height": 100, "name": "Screen"})));
+    let other = idv(&ex(&mut s, "frame.create", json!({"x": 800, "y": 0, "width": 100, "height": 100, "name": "Other"})));
+    let bg = k.copy(&s, Layer::Bg);
+    ex(&mut s, "proto.interaction.add", json!({"id": bg, "dest": screen}));
+    s.doc_mut().unwrap().node_mut(bg).unwrap().overrides.clear();
+    let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+    *s.doc_mut().unwrap() = figcraft_format::load_bytes(&bytes).unwrap().0;
+    let own = node(&s, bg).interactions.clone();
+
+    ex(&mut s, "proto.interaction.add", json!({"id": k.bg, "dest": other}));
+    assert_eq!(node(&s, bg).interactions, own);
+    assert_eq!(node(&s, bg).overrides.iter().collect::<Vec<_>>(), ["interactions"]);
+
+    ex(&mut s, "component.resetInstance", json!({"ids": [k.inst]}));
+    assert_ne!(node(&s, bg).interactions, own);
+    assert_eq!(node(&s, bg).interactions, node(&s, k.bg).interactions);
+    assert!(node(&s, bg).overrides.is_empty());
+    healthy(&s);
+}
