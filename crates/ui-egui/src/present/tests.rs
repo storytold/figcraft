@@ -386,24 +386,39 @@ fn play_change_on(props: serde_json::Value, w: f64, h: f64, ms: u32, cost: fn(f6
 
 /// The presenter as the click that starts [`play_change_on`]'s motion leaves it, and its screen.
 fn start_change_on(props: serde_json::Value, w: f64, h: f64, ms: u32, cost: fn(f64) -> f64) -> (Ui, NodeId) {
+    start_knob(props, (w, h), 0.0, [0.0, w - 20.0], json!({"easing": "linear", "durationMs": ms}), cost)
+}
+
+/// [`start_change_on`] with the component `at` that far from the screen's left edge, its knob
+/// moving between the places `knob` in it (past its ends too) with `timing`.
+fn start_knob(
+    props: serde_json::Value,
+    (w, h): (f64, f64),
+    at: f64,
+    knob: [f64; 2],
+    timing: serde_json::Value,
+    cost: fn(f64) -> f64,
+) -> (Ui, NodeId) {
     let mut s = figcraft_engine::Session::new();
     let mut ex = |cmd: &str, p: serde_json::Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
     let fill = |c: &str| json!([{"type": "solid", "color": c}]);
-    let variants: Vec<NodeId> = [("Left", 0.0, "#DDDDDD"), ("Right", w - 20.0, "#BBBBFF")]
+    let variants: Vec<NodeId> = [("Left", knob[0], "#DDDDDD"), ("Right", knob[1], "#BBBBFF")]
         .into_iter()
         .map(|(state, x, c)| {
-            let f = id(&ex("frame.create", json!({"x": 500.0 + x, "y": 600, "width": w, "height": h, "name": format!("State={state}")})));
-            ex("node.set", json!({"ids": [f], "props": {"fills": fill(c)}}));
+            let f = id(&ex(
+                "frame.create",
+                json!({"x": if state == "Left" { 500.0 } else { 1000.0 }, "y": 600, "width": w, "height": h, "name": format!("State={state}")}),
+            ));
+            ex("node.set", json!({"ids": [f], "props": {"fills": fill(c), "clipsContent": false}}));
             let knob = json!({"name": "Knob", "fills": fill("#FF0000")});
             ex("shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20, "parent": f, "props": knob}));
             id(&ex("component.create", json!({"ids": [f]})))
         })
         .collect();
     ex("component.combineVariants", json!({"ids": variants.clone()}));
-    ex(
-        "proto.interaction.add",
-        json!({"id": variants[0], "trigger": {"type": "onClick"}, "action": {"type": "changeTo", "dest": variants[1]}, "transition": {"type": "smartAnimate"}, "easing": "linear", "durationMs": ms}),
-    );
+    let mut change = json!({"id": variants[0], "trigger": {"type": "onClick"}, "action": {"type": "changeTo", "dest": variants[1]}, "transition": {"type": "smartAnimate"}});
+    change.as_object_mut().unwrap().extend(timing.as_object().unwrap().clone());
+    ex("proto.interaction.add", change);
     // Off the pixel grid, as a screen anywhere on a page can be.
     let screen = id(&ex("frame.create", json!({"x": 0.3, "y": 0.7, "width": 400, "height": 300, "name": "Screen"})));
     if props.as_object().is_some_and(|p| !p.is_empty()) {
@@ -416,7 +431,7 @@ fn start_change_on(props: serde_json::Value, w: f64, h: f64, ms: u32, cost: fn(f
             json!({"x": 10.4 + f64::from(k % 10) * 38.0, "y": 60.6 + f64::from(k / 10) * 50.0, "width": 7, "height": 5, "parent": screen, "props": dot}),
         );
     }
-    let inst = id(&ex("instance.create", json!({"component": variants[0], "x": 0, "y": 0, "parent": screen})));
+    let inst = id(&ex("instance.create", json!({"component": variants[0], "x": at, "y": 0, "parent": screen})));
     let mut ui = Ui::new(s);
     ui.run("proto.present", json!({"start": screen}));
     ui.frames(2, Vec::new);
@@ -494,6 +509,63 @@ fn a_smart_animate_inside_a_screen_keeps_the_rest_of_it_sharp() {
         frames.iter().filter_map(|f| f.pixels[..f.size[0]].iter().position(|p| p.r() > 200 && p.g() < 60 && p.b() < 60)).collect();
     assert_eq!(knobs.len(), frames.len(), "the knob shows in each frame");
     assert!(knobs.windows(2).all(|k| k[1] >= k[0]) && knobs.last() > knobs.first(), "and moves: {knobs:?}");
+}
+
+/// A small layer that moves past the edge of a screen that doesn't clip, on its way or only where
+/// a spring overshoots, changes how far the screen's picture reaches: the rest of it stays sharp
+/// and in place all the same, and the layer shows out there.
+#[test]
+fn a_smart_animate_past_the_edge_of_a_screen_keeps_the_rest_of_it_sharp() {
+    let cost = |detail: f64| 2.0 * draw::ANIM_FRAME_MS * detail * detail;
+    let linear = json!({"easing": "linear", "durationMs": 300});
+    let bouncy = json!({"easing": "bouncy"});
+    let cases = [
+        ("right", 200.0, [100.0, 190.4], &linear, 1.0),
+        ("left", 0.0, [100.0, -10.4], &linear, -1.0),
+        ("back in", 200.0, [190.4, 100.0], &linear, 1.0),
+        ("right, overshooting", 200.0, [80.0, 180.0], &bouncy, 1.0),
+        ("left, overshooting", 0.0, [100.0, 0.0], &bouncy, -1.0),
+    ];
+    for (name, at, knob, timing, side) in cases {
+        let (mut ui, screen) = start_knob(json!({"clipsContent": false}), (200.0, 20.0), at, knob, timing.clone(), cost);
+        // Where the red knob ends on `side` and where the dots are, from the window's left edge and
+        // the dots' top, and the dots' pixels.
+        let mut shown = Vec::new();
+        for _ in 0..400 {
+            let before = ui.app.ui.present.as_ref().unwrap().uploaded.len();
+            let meshes = present_meshes(&mut ui, 1.0);
+            let p = ui.app.ui.present.as_ref().unwrap();
+            if let Some((id, img)) = p.uploaded.get(before) {
+                let [w, _] = img.size;
+                let at = |q: usize| (q % w, q / w);
+                let dot = |c: &egui::Color32| c.r() < 40 && c.g() < 60 && c.b() < 80 && c.a() == 255;
+                let red = |c: &egui::Color32| c.r() > 200 && c.g() < 60 && c.b() < 60;
+                let dots: Vec<_> = img.pixels.iter().enumerate().filter(|(_, c)| dot(c)).map(|(q, _)| at(q)).collect();
+                let (left, top) = (dots.iter().map(|d| d.0).min().unwrap(), dots.iter().map(|d| d.1).min().unwrap());
+                let still: Vec<egui::Color32> = (top - 5..top + 160).flat_map(|y| img.pixels[y * w + left - 5..][..370].to_vec()).collect();
+                let reds = img.pixels.iter().enumerate().filter(|(_, c)| red(c)).map(|(q, _)| at(q).0 as f64);
+                let end = if side > 0.0 { reds.fold(f64::MIN, f64::max) } else { reds.fold(f64::MAX, f64::min) };
+                let m = &meshes[0];
+                assert!(m.pixel_for_pixel(1.0), "{name}, frame {}: it is drawn at the full resolution: {m:?}", shown.len());
+                let place = (f64::from(m.rect.min.x) + left as f64, f64::from(m.rect.min.y) + top as f64);
+                shown.push((id.is_some(), end - left as f64, place, still));
+            }
+            if p.anim.is_none() {
+                break;
+            }
+        }
+        assert!(ui.app.ui.present.as_ref().unwrap().anim.is_none(), "{name}: it lands");
+        let (true, _, place, still) = shown.last().unwrap().clone() else { panic!("{name}: the screen it lands on is drawn: {screen:?}") };
+        assert!(shown.len() > 5, "{name}: it plays");
+        // The dots start 10 units into the screen and it is 400 wide.
+        let past = |end: f64| if side > 0.0 { end > 391.0 } else { end < -12.0 };
+        assert!(shown.iter().any(|(landed, end, ..)| !landed && past(*end)), "{name}: the knob shows past the edge");
+        for (k, (_, _, at, pixels)) in shown.iter().enumerate() {
+            assert!((at.0 - place.0).abs() < 0.01 && (at.1 - place.1).abs() < 0.01, "{name}, frame {k}: the dots are at {at:?}, not {place:?}");
+            let off = pixels.iter().zip(&still).flat_map(|(a, b)| (0..4).map(|c| a[c].abs_diff(b[c]))).max().unwrap();
+            assert!(off <= 2, "{name}, frame {k}: the dots are {off} off");
+        }
+    }
 }
 
 /// Where a screen lets the prototype's background through (a fill with some transparency, rounded
