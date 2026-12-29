@@ -16,6 +16,9 @@ use std::collections::HashSet;
 /// Layers listed in one manifest, at most (the other examples' limit).
 const MAX_LAYERS: usize = 10_000;
 
+/// Leave room for `A100_10000_` and `.png` in a 255-byte filename component.
+const MAX_SLICE_STEM_BYTES: usize = 240;
+
 /// A layer's local box as `node.get` reports it (`absoluteBounds`): (x, y, width,
 /// height) in page coordinates of the transformed local box — frame-relative
 /// positions are plain differences, but this is *not* the tight painted/export
@@ -368,6 +371,9 @@ fn is_dial_frame_name(name: &str) -> bool {
 fn file_stem(name: &str) -> String {
     let stem: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     let stem = stem.trim_matches('_');
+    // Sanitizing above leaves only ASCII, so every byte offset is a character boundary.
+    let stem = &stem[..stem.len().min(MAX_SLICE_STEM_BYTES)];
+    let stem = stem.trim_end_matches('_');
     if stem.is_empty() { "layer".to_string() } else { stem.to_string() }
 }
 
@@ -1228,6 +1234,44 @@ mod tests {
         assert_eq!(layers[1]["offsetFromCenter"]["dx"], -8.0);
         assert_eq!(layers[2]["role"], "complication");
         assert_eq!(layers[3]["role"], "unclassified", "unprefixed layers are listed, not dropped");
+    }
+
+    #[test]
+    fn long_slice_names_keep_portable_filenames_and_full_layer_names() {
+        // The cutoff falls on an underscore, before the two names differ.
+        let shared = format!("hand_{}", "x".repeat(234));
+        let names =
+            [format!("{shared}__first_{}", "a".repeat(80)), format!("{shared}__second_{}", "b".repeat(80)), "bg_dial".to_string(), "???".to_string()];
+        let layers = names
+            .iter()
+            .map(|name| super::LayerData {
+                name: name.clone(),
+                ty: "RECTANGLE".to_string(),
+                bounds: Some((0.0, 0.0, 20.0, 20.0)),
+                tight: Some((0.0, 0.0, 20.0, 20.0)),
+                placement_reliable: true,
+            })
+            .collect();
+        let frame =
+            super::FrameData { name: "S01_ACTIVE".to_string(), width: Some(466.0), height: Some(466.0), variant: "active", aod_twin: false, layers };
+        let report = super::manifest_json(&[frame], false);
+        let layers = report["frames"][0]["layers"].as_array().expect("layers");
+        assert_eq!(layers.len(), names.len());
+        for (i, layer) in layers.iter().enumerate() {
+            let file = layer["file"].as_str().expect("filename");
+            assert!(file.len() <= 255 && file.is_ascii(), "invalid component: {} bytes", file.len());
+            assert!(file.starts_with(&format!("A100_{:03}_", i + 1)) && file.ends_with(".png"));
+            assert_eq!(layer["layer"].as_str(), Some(names[i].as_str()));
+            assert!(!file.ends_with("_.png"), "clipping must not leave a trailing separator");
+        }
+        assert_ne!(layers[0]["file"], layers[1]["file"]);
+        assert_eq!(layers[0]["role"], "hand");
+        assert_eq!(layers[0]["pivotCandidate"]["x"], 10.0);
+        assert_eq!(layers[0]["pivotCandidate"]["y"], 10.0);
+        assert_eq!(layers[2]["file"], "A100_003_bg_dial.png");
+        assert_eq!(layers[3]["file"], "A100_004_layer.png");
+        let max_sequence_file = format!("A100_{:03}_{}.png", super::MAX_LAYERS, super::file_stem(&"x".repeat(300)));
+        assert!(max_sequence_file.len() <= 255);
     }
 
     #[test]
