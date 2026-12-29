@@ -590,8 +590,16 @@ impl Chat {
                     *raw = raw_text;
                     if !title.is_empty() {
                         *t = title.clone();
-                        if step_title.is_none() || title.starts_with("Skill:") || title.starts_with("Design system:") {
-                            *step_title = Some(figcraft_agent::step_title(&title, None));
+                        let end_title = figcraft_agent::step_title(&title, None);
+                        let should_update = match (step_title.as_ref(), &end_title) {
+                            (None, _) => true,
+                            (Some(StepTitle::Raw(_)), _) => !matches!(end_title, StepTitle::Raw(_)),
+                            (Some(StepTitle::LoadedSkill), StepTitle::LoadedSkillNamed(_)) => true,
+                            (Some(StepTitle::DesignSystemRead), StepTitle::DesignSystemCreate | StepTitle::DesignSystemSkip) => true,
+                            _ => false,
+                        };
+                        if should_update {
+                            *step_title = Some(end_title);
                             label.clear();
                         }
                     }
@@ -2641,6 +2649,9 @@ fn format_step_title(title: &StepTitle) -> String {
         StepTitle::ExportedAssets => tr("Exported assets").to_string(),
         StepTitle::LoadedSkillNamed(name) => trf("Loaded skill \"{name}\"", &[("name", name)]),
         StepTitle::LoadedSkill => tr("Loaded skill").to_string(),
+        StepTitle::DesignSystemSkip => tr("Design system: keep whether this file goes without one").to_string(),
+        StepTitle::DesignSystemCreate => tr("Design system: make the 00 · Design System page").to_string(),
+        StepTitle::DesignSystemRead => tr("Design system: read the 00 · Design System page").to_string(),
         StepTitle::Raw(s) => s.clone(),
     }
 }

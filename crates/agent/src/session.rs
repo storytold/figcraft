@@ -1054,6 +1054,9 @@ pub enum StepTitle {
     ExportedAssets,
     LoadedSkillNamed(String),
     LoadedSkill,
+    DesignSystemSkip,
+    DesignSystemCreate,
+    DesignSystemRead,
     Raw(String),
 }
 
@@ -1096,6 +1099,9 @@ impl StepTitle {
             Self::ExportedAssets => "Exported assets".into(),
             Self::LoadedSkillNamed(n) => format!("Loaded skill \"{n}\""),
             Self::LoadedSkill => "Loaded skill".into(),
+            Self::DesignSystemSkip => "Design system: keep whether this file goes without one".into(),
+            Self::DesignSystemCreate => "Design system: make the 00 · Design System page".into(),
+            Self::DesignSystemRead => "Design system: read the 00 · Design System page".into(),
             Self::Raw(s) => s.clone(),
         }
     }
@@ -1165,8 +1171,24 @@ pub fn step_title(tool_or_cmd: &str, args: Option<&Value>) -> StepTitle {
         "run_command" | "read_command" => args.and_then(|a| a.get("command").and_then(Value::as_str)).unwrap_or(tool_or_cmd),
         other => other,
     };
-    if cmd.starts_with("Skill:") || cmd.starts_with("Design system:") {
-        return StepTitle::Raw(cmd.to_string());
+    if let Some(rest) = cmd.strip_prefix("Skill:") {
+        let name = rest.trim();
+        return if name.is_empty() { StepTitle::LoadedSkill } else { StepTitle::LoadedSkillNamed(name.to_string()) };
+    }
+    match cmd {
+        "Design system: keep whether this file goes without one" => return StepTitle::DesignSystemSkip,
+        "Design system: make the 00 · Design System page" => return StepTitle::DesignSystemCreate,
+        "Design system: read the 00 · Design System page" => return StepTitle::DesignSystemRead,
+        _ => {}
+    }
+    if cmd == crate::brief::TOOL_NAME {
+        return if args.and_then(|a| a.get("skip")).is_some() {
+            StepTitle::DesignSystemSkip
+        } else if args.and_then(|a| a.get("spec").or_else(|| a.get("brief"))).is_some() {
+            StepTitle::DesignSystemCreate
+        } else {
+            StepTitle::DesignSystemRead
+        };
     }
     let str_arg = |k: &str| args.and_then(|a| a.get(k).and_then(Value::as_str)).filter(|s| !s.trim().is_empty());
     let param_str = |k: &str| {
@@ -1219,7 +1241,7 @@ pub fn step_title(tool_or_cmd: &str, args: Option<&Value>) -> StepTitle {
         "redo" => StepTitle::RedidChange,
         "export" => StepTitle::ExportedSelection,
         "export_assets" => StepTitle::ExportedAssets,
-        "load_skill" => match str_arg("name") {
+        c if c == crate::skills::TOOL_NAME || c == "load_skill" => match str_arg("name") {
             Some(n) => StepTitle::LoadedSkillNamed(n.to_string()),
             None => StepTitle::LoadedSkill,
         },
@@ -1320,12 +1342,20 @@ pub fn step_summary(tool_or_cmd: &str, raw: &str, ok: bool) -> StepSummary {
                         let h = node_obj.get("height")?.as_f64()?.round();
                         (w.is_finite() && h.is_finite()).then_some((w as i64, h as i64))
                     });
+                // Paged `get_node` responses slice `children` to the requested window while
+                // reporting the full count under `truncated.children.total` (and `childCount`).
                 let children = node_obj
-                    .get("children")
-                    .and_then(Value::as_array)
-                    .map(Vec::len)
-                    .or_else(|| obj.get("children").and_then(Value::as_array).map(Vec::len))
+                    .get("truncated")
+                    .and_then(|t| t.pointer("/children/total"))
+                    .and_then(Value::as_u64)
+                    .and_then(|c| usize::try_from(c).ok())
+                    .or_else(|| {
+                        obj.get("truncated").and_then(|t| t.pointer("/children/total")).and_then(Value::as_u64).and_then(|c| usize::try_from(c).ok())
+                    })
                     .or_else(|| node_obj.get("childCount").and_then(Value::as_u64).and_then(|c| usize::try_from(c).ok()))
+                    .or_else(|| obj.get("childCount").and_then(Value::as_u64).and_then(|c| usize::try_from(c).ok()))
+                    .or_else(|| node_obj.get("children").and_then(Value::as_array).map(Vec::len))
+                    .or_else(|| obj.get("children").and_then(Value::as_array).map(Vec::len))
                     .unwrap_or(0);
                 return StepSummary::Layer { name: name.to_string(), dims, children };
             }
@@ -2137,7 +2167,15 @@ mod tests {
         assert_eq!(human_step_title("batch", None), "Batch commands");
         assert_eq!(human_step_title("get_node", Some(&json!({"id": 42}))), "Inspected layer #42");
         assert_eq!(human_step_title("list_commands", Some(&json!({"filter": "export"}))), "Checked export commands");
-        assert_eq!(human_step_title("Skill: Design review", None), "Skill: Design review");
+        assert_eq!(step_title("Skill: Design review", None), StepTitle::LoadedSkillNamed("Design review".into()));
+        assert_eq!(human_step_title("Skill: Design review", None), "Loaded skill \"Design review\"");
+        assert_eq!(step_title("Skill:", None), StepTitle::LoadedSkill);
+        assert_eq!(step_title("design_system", Some(&json!({"skip": true}))), StepTitle::DesignSystemSkip);
+        assert_eq!(step_title("design_system", Some(&json!({"spec": {}}))), StepTitle::DesignSystemCreate);
+        assert_eq!(step_title("design_system", Some(&json!({}))), StepTitle::DesignSystemRead);
+        assert_eq!(step_title("Design system: make the 00 · Design System page", None), StepTitle::DesignSystemCreate);
+        assert_eq!(step_title("Design system: read the 00 · Design System page", None), StepTitle::DesignSystemRead);
+        assert_eq!(step_title("Design system: keep whether this file goes without one", None), StepTitle::DesignSystemSkip);
         assert_eq!(human_step_title("frame.create", None), "Frame create");
         assert_eq!(human_step_title("é.step", None), "é step");
     }
@@ -2153,6 +2191,19 @@ mod tests {
         assert_eq!(
             human_step_summary("get_node", r#"{"name":"Concept D","absoluteBounds":{"width":1440.0,"height":810.0},"children":[{},{}]}"#, true),
             "\"Concept D\" (1440×810, 2 children)"
+        );
+        // Paged `get_node` returns a single window of children alongside `truncated.children.total`.
+        assert_eq!(
+            human_step_summary(
+                "get_node",
+                r#"{"name":"Card","absoluteBounds":{"width":320.0,"height":180.0},"children":[{"id":2}],"truncated":{"children":{"from":1,"shown":1,"total":2,"nextOffset":null}}}"#,
+                true
+            ),
+            "\"Card\" (320×180, 2 children)"
+        );
+        assert_eq!(
+            human_step_summary("get_node", r#"{"name":"Wide","absoluteBounds":{"width":600.0,"height":400.0},"childCount":64}"#, true),
+            "\"Wide\" (600×400, 64 children)"
         );
         // `create_node` returns `{"id": N, "node": {...}}`, not a bare node.
         assert_eq!(

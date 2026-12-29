@@ -1442,7 +1442,7 @@ fn tool_entries_store_structured_metadata_and_raw() {
         _ => panic!("expected a tool entry"),
     }
 
-    // Skill titles arrive on ToolEnd and refresh the structured title.
+    // Skill titles arriving on ToolEnd stay structured and translatable (never downgraded to Raw).
     chat.apply(ChatEvent::ToolStart { id: "t2".into(), name: "load_skill".into(), args: json!({"name": "Design review"}) });
     chat.apply(ChatEvent::ToolEnd {
         id: "t2".into(),
@@ -1455,7 +1455,26 @@ fn tool_entries_store_structured_metadata_and_raw() {
     match &chat.entries[1] {
         Entry::Tool { title, step_title, label, .. } => {
             assert_eq!(title, "Skill: Design review");
-            assert_eq!(step_title.as_ref(), Some(&StepTitle::Raw("Skill: Design review".into())));
+            assert_eq!(step_title.as_ref(), Some(&StepTitle::LoadedSkillNamed("Design review".into())));
+            assert!(label.is_empty());
+        }
+        _ => panic!("expected a tool entry"),
+    }
+
+    // Design system steps keep structured titles across ToolStart and ToolEnd (including enrichment when ToolStart has no args).
+    chat.apply(ChatEvent::ToolStart { id: "t2b".into(), name: "design_system".into(), args: json!({}) });
+    chat.apply(ChatEvent::ToolEnd {
+        id: "t2b".into(),
+        name: "design_system".into(),
+        ok: true,
+        title: "Design system: make the 00 · Design System page".into(),
+        text: "done".into(),
+        summary: None,
+    });
+    match &chat.entries[2] {
+        Entry::Tool { title, step_title, label, .. } => {
+            assert_eq!(title, "Design system: make the 00 · Design System page");
+            assert_eq!(step_title.as_ref(), Some(&StepTitle::DesignSystemCreate));
             assert!(label.is_empty());
         }
         _ => panic!("expected a tool entry"),
@@ -1473,7 +1492,7 @@ fn tool_entries_store_structured_metadata_and_raw() {
         text: batch_payload.into(),
         summary: None,
     });
-    match &chat.entries[2] {
+    match &chat.entries[3] {
         Entry::Tool { title, step_title, summary, step_summary, .. } => {
             assert_eq!(title, "batch");
             assert_eq!(step_title.as_ref(), Some(&StepTitle::BatchCommands(2)));
@@ -1493,7 +1512,7 @@ fn tool_entries_store_structured_metadata_and_raw() {
         text: "{\"id\":7\n…[9000 bytes left out]…\n}".into(),
         summary: Some(StepSummary::Layer { name: "Hero".into(), dims: Some((1440, 810)), children: 12 }),
     });
-    match &chat.entries[3] {
+    match &chat.entries[4] {
         Entry::Tool { step_title, summary, step_summary, raw, .. } => {
             assert_eq!(step_title.as_ref(), Some(&StepTitle::InspectedLayerById(7)));
             assert_eq!(summary, "\"Hero\" (1440×810, 12 children)");
