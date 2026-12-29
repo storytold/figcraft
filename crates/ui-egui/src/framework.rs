@@ -164,6 +164,7 @@ impl FigApp {
         let root = crate::controls::palette::environment(ctx, self.ui.dark, crate::theme::accent_color(&self.session.prefs.accent))
             .scale(Scale::new(self.ui.ui_scale.zoom))
             .direction(direction)
+            .pointer_scoped_field_wheel(true)
             .ctrl_wheel_pinch(false);
         FrameInput::new(root).commands(CommandInput::new().overrides(command_overrides())).host(Arc::clone(&self.framework_host))
     }

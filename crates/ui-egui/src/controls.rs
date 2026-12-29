@@ -413,7 +413,14 @@ fn number_in_slot<T: egui::emath::Numeric>(
         Some(places) => field.fixed_decimals(places),
         None => field,
     };
-    let mut response = field.id(id).show_at(ui, rect).edit.response;
+    let show = |ui: &mut Ui| field.id(id).show_at(ui, rect).edit.response;
+    let mut response = if crate::widgets::field_wheel::enabled(ui) {
+        show(ui)
+    } else {
+        use craft_ui::runtime::env::{WheelScope, with_env};
+        let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        with_env(&mut slot, |env| env.wheel = Some(WheelScope::Scroll), show)
+    };
     if shown.is_finite() && shown != value.to_f64() {
         *value = T::from_f64(shown);
         response.mark_changed();
@@ -743,6 +750,71 @@ mod tests {
         let text = "The imported page has unsupported effects";
         crate::import_report::capture(&mut h.app, "file.import", &json!({"path":"design.fig"}), &json!({"warnings":[text]}));
         copy_part(&mut h, text, "imported page");
+    }
+
+    fn wheel(h: &mut Harness, at: egui::Pos2) {
+        let event = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            source: egui::MouseWheelSource::Wheel,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.frame(vec![Event::PointerMoved(at), event]);
+        h.skip(0.5);
+        h.frames(2);
+    }
+
+    #[test]
+    fn nudge_wheel_requires_the_preference_focus_and_the_pointer() {
+        for (on, focus, target, expected) in [(false, true, "1", 1.), (true, false, "1", 1.), (true, true, "10", 1.), (true, true, "1", 2.)] {
+            let (mut h, _) = Harness::new();
+            h.app.session.prefs.wheel_steps_fields = on;
+            let shapes = h.preferences_showing("Nudge amount");
+            let row = text_center(&shapes, "Nudge amount");
+            let field = |label: &str| {
+                crate::live_tests::texts(&shapes)
+                    .into_iter()
+                    .map(|(s, p, size)| (s, p + size * 0.5))
+                    .find(|(s, p)| s == label && (p.y - row.y).abs() < 2.)
+                    .expect("nudge value")
+                    .1
+            };
+            if focus {
+                h.click(field("1"));
+                h.frames(2);
+            }
+            wheel(&mut h, field(target));
+            let prefs = &h.app.session.prefs;
+            assert_eq!((prefs.nudge_small, prefs.nudge_big), (expected, 10.), "preference={on}, focused={focus}, over {target}");
+        }
+    }
+
+    #[test]
+    fn board_number_wheel_and_batch_rename_follow_the_preference() {
+        for on in [false, true] {
+            let (mut h, _) = Harness::new();
+            h.app.session.prefs.wheel_steps_fields = on;
+            h.preferences_showing("Spacing");
+            h.skip(0.5);
+            let before = h.app.session.prefs.board_grid.spacing;
+            let pos = text_center(&h.frames(3), &before.to_string());
+            h.click(pos);
+            h.frames(2);
+            wheel(&mut h, pos);
+            assert_eq!(h.app.session.prefs.board_grid.spacing, if on { before + 1.0 } else { before });
+
+            let (mut h, id) = Harness::new();
+            h.app.session.prefs.wheel_steps_fields = on;
+            crate::dialogs::open_batch_rename(&mut h.app, &[id]);
+            h.frames(3);
+            h.skip(0.5);
+            let pos = text_center(&h.frames(2), "1");
+            h.click(pos);
+            h.frames(2);
+            wheel(&mut h, pos);
+            assert_eq!(h.app.ui.batch_rename.as_ref().unwrap().start, if on { 2 } else { 1 });
+        }
     }
 
     #[test]
