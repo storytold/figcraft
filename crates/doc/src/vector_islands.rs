@@ -17,13 +17,17 @@
 //! outermost first, each read at one of its own points, so neither the order of the loops nor the
 //! size of the shapes changes the result. The reading is exact for loops that don't cross
 //! themselves; crossings are found on the curves cut into short straight lines.
+//!
+//! [`VectorNetwork::without_holes`] is the exception that changes what is drawn: it takes a hole
+//! apart from the shape around it too.
 
-use figcraft_geom::kurbo::{CubicBez, ParamCurve};
+use figcraft_geom::kurbo::{self, CubicBez, ParamCurve, PathSeg};
 use figcraft_geom::{BezPath, Point, Rect, Shape};
 
 use crate::vector::{Region, Segment, VectorNetwork, WindingRule};
 
-/// Union-find over the network's points.
+/// Union-find over the network's points; a set's root is its first point.
+#[derive(Clone)]
 struct Islands {
     parent: Vec<usize>,
 }
@@ -65,14 +69,55 @@ impl VectorNetwork {
     /// (see the module notes). Segments that name a missing point and loops that name
     /// a missing segment are dropped. A connected network gives one piece; an empty one none.
     pub fn islands(&self) -> Vec<VectorNetwork> {
+        let mut sets = self.joined_points();
+        let loops = self.join_crossing_fills(&mut sets);
+        self.join_nested_fills(&mut sets, &loops);
+        self.apart(sets)
+    }
+
+    /// As [`Self::islands`], but each hole comes apart from the shape around it too, as a filled
+    /// shape of its own. The pieces come outermost first: in that order a hole lies on its shape.
+    pub fn without_holes(&self) -> Vec<VectorNetwork> {
+        let mut sets = self.joined_points();
+        let loops = self.join_crossing_fills(&mut sets);
+        let places = self.join_nested_fills(&mut sets.clone(), &loops);
+        let mut placed = vec![false; self.vertices.len()];
+        for p in &places {
+            if let Some(done) = placed.get_mut(p.piece) {
+                *done = true;
+            }
+            if p.onto != p.piece && !self.is_hole(p.piece, &loops, &placed) {
+                sets.join(p.piece, p.onto);
+            }
+        }
+        let mut rank_of_root = vec![usize::MAX; self.vertices.len()];
+        for (rank, p) in places.iter().enumerate().rev() {
+            if let Some(r) = rank_of_root.get_mut(sets.find(p.piece)) {
+                *r = rank;
+            }
+        }
+        // `apart` numbers the pieces by their first point, which is their root.
+        let ranks = rank_of_root.into_iter().enumerate().filter(|(v, _)| sets.find(*v) == *v).map(|(_, rank)| rank).collect::<Vec<_>>();
+        let mut pieces: Vec<(usize, VectorNetwork)> = ranks.into_iter().zip(self.apart(sets)).collect();
+        pieces.sort_by_key(|(rank, _)| *rank);
+        pieces.into_iter().map(|(_, piece)| piece).collect()
+    }
+
+    /// The network's points, those joined by segments in one set.
+    fn joined_points(&self) -> Islands {
         let nv = self.vertices.len();
-        let ns = self.segments.len();
         let mut sets = Islands::new(nv);
-        let valid = |s: &Segment| s.a < nv && s.b < nv;
-        for s in self.segments.iter().filter(|s| valid(s)) {
+        for s in self.segments.iter().filter(|s| s.a < nv && s.b < nv) {
             sets.join(s.a, s.b);
         }
-        self.join_fill_interactions(&mut sets);
+        sets
+    }
+
+    /// The pieces `sets` names, each as a network of its own ([`Self::islands`]).
+    fn apart(&self, mut sets: Islands) -> Vec<VectorNetwork> {
+        let nv = self.vertices.len();
+        let ns = self.segments.len();
+        let valid = |s: &Segment| s.a < nv && s.b < nv;
         // Number the pieces by their first point.
         let mut piece_of_root = vec![usize::MAX; nv];
         let mut piece_of_vertex = vec![0; nv];
@@ -130,10 +175,9 @@ impl VectorNetwork {
         pieces
     }
 
-    /// Join the pieces whose fills interact (see the module notes): pieces with crossing or
-    /// touching loops, then, outermost first, each piece and the group that fills the spot it lies
-    /// in. A piece in an empty spot stands alone: drawn apart, every group fills there as before.
-    fn join_fill_interactions(&self, sets: &mut Islands) {
+    /// Join the pieces with crossing or touching loops (see the module notes), and return the loops
+    /// with the piece each is then in.
+    fn join_crossing_fills(&self, sets: &mut Islands) -> Vec<FillLoop> {
         let nv = self.vertices.len();
         let valid = |i: &usize| self.segments.get(*i).is_some_and(|s| s.a < nv && s.b < nv);
         let mut loops = Vec::new();
@@ -150,7 +194,7 @@ impl VectorNetwork {
             }
         }
         if loops.len() < 2 {
-            return;
+            return loops;
         }
         loop_segments.sort_unstable();
         loop_segments.dedup();
@@ -173,14 +217,22 @@ impl VectorNetwork {
             })
             .collect();
         join_crossings(sets, &curves);
-        // From here no piece crosses a loop of another, so each lies wholly inside or outside every
-        // loop of the others, and the pieces nest. A point on one of its loops tells where.
         for l in &mut loops {
             l.piece = sets.find(l.point);
         }
+        loops
+    }
+
+    /// Join, outermost first, each piece and the group that fills the spot it lies in, and return
+    /// where each was placed. A piece in an empty spot stands alone: drawn apart, every group fills
+    /// there as before.
+    fn join_nested_fills(&self, sets: &mut Islands, loops: &[FillLoop]) -> Vec<Placed> {
+        let nv = self.vertices.len();
+        // No piece crosses a loop of another any more, so each lies wholly inside or outside every
+        // loop of the others, and the pieces nest. A point on one of its loops tells where.
         let mut reps: Vec<(usize, Point)> = Vec::new();
         let mut seen = vec![false; nv];
-        for l in &loops {
+        for l in loops {
             if let Some(s) = seen.get_mut(l.piece).filter(|s| !**s) {
                 *s = true;
                 reps.push((l.piece, self.vertices.get(l.point).map_or(Point::ZERO, |v| v.point())));
@@ -191,6 +243,7 @@ impl VectorNetwork {
         let mut order: Vec<(usize, usize, Point)> = reps.into_iter().map(|(p, q)| (loops.iter().filter(|l| around(p, q, l)).count(), p, q)).collect();
         order.sort_unstable_by_key(|(depth, p, _)| (*depth, *p));
         let mut placed = vec![false; nv];
+        let mut places: Vec<Placed> = Vec::new();
         for (_, piece, q) in order {
             // The groups placed so far that fill the spot where this piece lies, in any region: one
             // pass over the loops, adding up the winding of each region's groups around the spot.
@@ -201,23 +254,40 @@ impl VectorNetwork {
                     *windings.entry((l.region, sets.find(l.piece))).or_insert(0) += w;
                 }
             }
-            let filling: Vec<usize> = windings
-                .into_iter()
-                .map(|((r, g), w)| (r, g, w))
-                .filter(|(r, _, w)| {
-                    let even_odd = self.regions.get(*r).is_some_and(|r| r.winding == WindingRule::EvenOdd);
-                    if even_odd { w % 2 != 0 } else { *w != 0 }
-                })
-                .map(|(_, g, _)| g)
-                .collect();
+            let filling: Vec<usize> =
+                windings.into_iter().map(|((r, g), w)| (r, g, w)).filter(|(r, _, w)| self.region_fills(*r, *w)).map(|(_, g, _)| g).collect();
             // None: the piece is drawn in an empty spot and stands alone. One: it is a hole in that
             // group's fill or lies on it, and only together do they draw the same. (Placed groups
             // never fill a spot twice, so there is no more than one.)
+            let around = filling.first().copied();
+            let onto = around.and_then(|g| places.iter().find(|p| sets.find(p.piece) == g)).map_or(piece, |p| p.piece);
             join_all(sets, std::iter::once(piece).chain(filling));
             if let Some(p) = placed.get_mut(piece) {
                 *p = true;
             }
+            places.push(Placed { piece, onto });
         }
+        places
+    }
+
+    /// Whether region `r` fills a spot its loops wind around `winding` times.
+    fn region_fills(&self, r: usize, winding: i32) -> bool {
+        let even_odd = self.regions.get(r).is_some_and(|r| r.winding == WindingRule::EvenOdd);
+        if even_odd { winding % 2 != 0 } else { winding != 0 }
+    }
+
+    /// Whether `piece`, which lies on a filled spot, leaves the inside of each of its loops empty.
+    /// Only the `placed` pieces count: one deeper in the hole doesn't fill it.
+    fn is_hole(&self, piece: usize, loops: &[FillLoop], placed: &[bool]) -> bool {
+        let counted = |l: &&FillLoop| placed.get(l.piece).copied().unwrap_or(false);
+        loops.iter().filter(|l| l.piece == piece).all(|own| {
+            let Some(inside) = point_inside(&own.path, own.bbox) else { return false };
+            let mut windings: std::collections::BTreeMap<usize, i32> = std::collections::BTreeMap::new();
+            for l in loops.iter().filter(counted).filter(|l| l.bbox.contains(inside)) {
+                *windings.entry(l.region).or_insert(0) += l.path.winding(inside);
+            }
+            windings.into_iter().all(|(r, winding)| !self.region_fills(r, winding))
+        })
     }
 }
 
@@ -229,6 +299,33 @@ struct FillLoop {
     region: usize,
     point: usize,
     piece: usize,
+}
+
+/// Where a piece was placed: on its own (`onto` is itself), or on the first piece of the group that
+/// fills the spot it lies in. Pieces are named by their first point.
+struct Placed {
+    piece: usize,
+    onto: usize,
+}
+
+/// A point inside a closed outline that doesn't cross itself: halfway between the first two places
+/// where a level line meets it.
+fn point_inside(path: &BezPath, bbox: Rect) -> Option<Point> {
+    // Off the middle, where a corner is less likely to lie.
+    let y = bbox.y0 + bbox.height() * 0.4871;
+    let mut lines = BezPath::new();
+    kurbo::flatten(path, (1e-3 * bbox.width().min(bbox.height())).max(1e-9), |el| lines.push(el));
+    let mut met: Vec<f64> = lines.segments().filter_map(|seg| crossing_x(seg, y)).collect();
+    met.sort_by(f64::total_cmp);
+    let left = met.first()?;
+    let right = met.iter().find(|x| **x - left > 1e-9 * bbox.width())?;
+    Some(Point::new((left + right) / 2.0, y))
+}
+
+/// Where a straight line crosses the height `y`, if it does.
+fn crossing_x(seg: PathSeg, y: f64) -> Option<f64> {
+    let (a, b) = (seg.start(), seg.end());
+    ((a.y <= y) != (b.y <= y)).then_some(a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y))
 }
 
 /// Straight lines each segment is cut into for the crossing test.

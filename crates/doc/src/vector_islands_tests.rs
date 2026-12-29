@@ -2,7 +2,7 @@
 //! their regions, holes stay with the shape around them, and empty or damaged networks don't crash.
 
 use figcraft_color::Paint;
-use figcraft_geom::Point;
+use figcraft_geom::{BezPath, Point};
 
 use crate::vector::{Region, Segment, VectorNetwork, Vertex, WindingRule};
 
@@ -211,4 +211,64 @@ fn damaged_networks_split_without_crashing() {
     assert_eq!(pieces.len(), 2);
     assert_eq!(pieces.iter().map(|p| p.segments.len()).sum::<usize>(), 8, "the broken segment is dropped");
     assert_eq!(pieces.iter().flat_map(|p| &p.regions).map(|r| r.loops.len()).sum::<usize>(), 1, "broken loops are dropped");
+}
+
+/// Whatever the order of the loops, a hole comes apart as a filled shape, after the shape around it.
+#[test]
+fn a_hole_comes_apart_filled_and_after_its_shape() {
+    // (left and top edge, size) of squares around one another: a shape, its hole, a dot in the hole.
+    let nested = [(0.0, 300.0), (50.0, 200.0), (120.0, 60.0)];
+    for winding in [WindingRule::EvenOdd, WindingRule::NonZero] {
+        for order in [vec![0, 1], vec![1, 0], vec![0, 1, 2], vec![2, 1, 0], vec![1, 2, 0]] {
+            let mut n = VectorNetwork::default();
+            let loops = order
+                .iter()
+                .map(|i| {
+                    let (at, size) = nested[*i];
+                    if *i == 1 { square_reversed(&mut n, at, at, size) } else { square(&mut n, at, at, size) }
+                })
+                .collect();
+            n.regions.push(Region { loops, winding, ..Default::default() });
+            let pieces = n.without_holes();
+            assert_eq!(pieces.len(), order.len(), "{winding:?}, {order:?}");
+            for (piece, (at, size)) in pieces.iter().zip(nested) {
+                assert_eq!(piece.bounds().map(|b| (b.x0, b.width())), Some((at, size)), "{winding:?}, {order:?}");
+                assert!(piece.fill_contains(Point::new(150.0, 150.0)), "{winding:?}, {order:?}: filled all through");
+            }
+        }
+    }
+}
+
+/// The hole of a letter in a TrueType font is made of quadratic curves.
+#[test]
+fn a_hole_of_quadratic_curves_comes_apart() {
+    let zero = "M0 0V80H60V0Z M15 10Q20 10 20 32Q20 54 15 54Q10 54 10 32Q10 10 15 10Z";
+    let pieces = VectorNetwork::from_path(&BezPath::from_svg(zero).unwrap()).without_holes();
+    assert_eq!(pieces.iter().filter_map(|p| p.bounds()).map(|b| b.width().round()).collect::<Vec<_>>(), [60.0, 10.0]);
+}
+
+/// Only a hole comes apart: a shape drawn on another, a filled hole and a notch in the edge stay.
+#[test]
+fn shapes_on_a_filled_spot_stay_together_without_holes() {
+    let even_odd = |loops| Region { loops, winding: WindingRule::EvenOdd, ..Default::default() };
+    let mut on_top = VectorNetwork::default();
+    let (small, big) = (square(&mut on_top, 20.0, 20.0, 40.0), square(&mut on_top, 0.0, 0.0, 100.0));
+    on_top.regions = vec![even_odd(vec![small]), even_odd(vec![big])];
+    let mut filled_hole = VectorNetwork::default();
+    let (outer, hole) = (square(&mut filled_hole, 0.0, 0.0, 100.0), square(&mut filled_hole, 20.0, 20.0, 40.0));
+    filled_hole.regions = vec![even_odd(vec![outer, hole.clone(), hole])];
+    let mut notch = VectorNetwork::default();
+    let loops = vec![square(&mut notch, 0.0, 0.0, 100.0), square(&mut notch, 0.0, 20.0, 40.0)];
+    notch.regions = vec![even_odd(loops)];
+    for (case, n) in [("a shape on another", &on_top), ("a filled hole", &filled_hole), ("a notch", &notch)] {
+        assert_eq!(n.without_holes(), std::slice::from_ref(n), "{case}");
+    }
+
+    // With a hole beside it, the shape drawn first still lies under the big one.
+    let hole = square(&mut on_top, 70.0, 70.0, 20.0);
+    on_top.regions[1].loops.push(hole);
+    let pieces = on_top.without_holes();
+    let [both, hole] = pieces.as_slice() else { panic!("the two shapes, and the hole: {pieces:?}") };
+    assert_eq!(both.regions.len(), 2);
+    assert!(both.fill_contains(Point::new(80.0, 80.0)) && hole.fill_contains(Point::new(80.0, 80.0)));
 }

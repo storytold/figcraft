@@ -181,3 +181,50 @@ fn nothing_to_split_is_refused_and_changes_nothing() {
     assert_eq!(s.undo_depth(), depth);
     assert!(s.doc().unwrap().node(rect).is_some() && s.doc().unwrap().node(single).is_some());
 }
+
+/// #4289: a shape with holes becomes the solid shape with each hole as a shape on top, for every
+/// selected vector and in an auto layout frame too, in one undo step.
+#[test]
+fn a_shape_with_holes_splits_into_the_solid_shape_and_its_holes() {
+    const RING: &str = "M0 0H60V60H0Z M20 20V40H40V20Z";
+    const TWO_HOLES_FIRST: &str = "M10 10V20H20V10Z M30 30V50H50V30Z M0 0H60V60H0Z";
+    // (paths of the selected vectors, in a flow, the boxes of each vector's pieces from the bottom up)
+    let ring = vec![(0.0, 60.0), (20.0, 20.0)];
+    let two_holes = vec![(0.0, 60.0), (10.0, 10.0), (30.0, 20.0)];
+    let cases = [
+        (vec![RING], false, vec![ring.clone()]),
+        (vec![TWO_HOLES_FIRST], false, vec![two_holes.clone()]),
+        (vec![RING, TWO_HOLES_FIRST], false, vec![ring.clone(), two_holes.clone()]),
+        (vec![RING, TWO_HOLES_FIRST], true, vec![ring, two_holes]),
+    ];
+    for (paths, in_flow, expected) in cases {
+        let mut s = Session::new();
+        let vectors: Vec<NodeId> = (0u32..)
+            .zip(&paths)
+            .map(|(i, path)| id(&run(&mut s, "vector.create", json!({"path": path, "x": 80 * i, "y": 40, "props": {"fill": "#FF0000"}}))["id"]))
+            .collect();
+        if in_flow {
+            run(&mut s, "layout.add", json!({"ids": vectors, "direction": "horizontal"}));
+        }
+        let case = format!("{paths:?}, in a flow {in_flow}");
+        let places: Vec<_> = vectors.iter().map(|v| s.doc().unwrap().world_transform(*v).translation()).collect();
+        let depth = s.undo_depth();
+        let out = run(&mut s, "vector.split", json!({"ids": vectors}));
+        let doc = s.doc().unwrap();
+        let mut pieces = out["ids"].as_array().unwrap().iter().map(id);
+        for (place, boxes) in places.iter().zip(&expected) {
+            let made: Vec<NodeId> = pieces.by_ref().take(boxes.len()).collect();
+            for (piece, (at, size)) in made.iter().zip(boxes) {
+                let n = doc.node(*piece).unwrap();
+                let from_shape = doc.world_transform(*piece).translation() - *place;
+                assert_eq!((from_shape.x, from_shape.y, n.width, n.height), (*at, *at, *size, *size), "{case}");
+                let NodeKind::Vector { network } = &n.kind else { panic!("{case}: {:?}", n.kind) };
+                assert!(network.fill_contains(figcraft_geom::Point::new(size / 2.0, size / 2.0)), "{case}: a hole is a filled shape now");
+            }
+            let order: Vec<_> = made.iter().map(|p| doc.index_in_parent(*p)).collect();
+            assert!(order.is_sorted(), "{case}: the holes lie on top, {order:?}");
+        }
+        assert!(pieces.next().is_none(), "{case}");
+        assert_eq!(s.undo_depth(), (depth.0 + 1, 0), "{case}");
+    }
+}
