@@ -548,6 +548,8 @@ fn a_smart_animate_past_the_edge_of_a_screen_keeps_the_rest_of_it_sharp() {
                 let m = &meshes[0];
                 assert!(m.pixel_for_pixel(1.0), "{name}, frame {}: it is drawn at the full resolution: {m:?}", shown.len());
                 let place = (f64::from(m.rect.min.x) + left as f64, f64::from(m.rect.min.y) + top as f64);
+                let knob = f64::from(m.rect.min.x) + end + 0.5;
+                assert!(m.clip.x_range().contains(knob as f32), "{name}, frame {}: the knob isn't cut off: {m:?}", shown.len());
                 shown.push((id.is_some(), end - left as f64, place, still));
             }
             if p.anim.is_none() {
