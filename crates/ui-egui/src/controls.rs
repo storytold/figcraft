@@ -250,16 +250,17 @@ impl Widget for Action {
         } else if let Some(selected) = self.selected {
             let mut button = Button::new(label).tight().id(id).selected(selected).variant(craft_theme::Variant::GHOST);
             if selected {
-                // Craft chooses the text colour from the tint. Give it the visible
-                // colour after the translucent selection is drawn over the panel.
                 let fill = crate::theme::over(ui.visuals().selection.bg_fill, ui.visuals().panel_fill);
                 button = button.tint(craft_theme::Rgba(fill.to_srgba_unmultiplied()));
             }
-            if formatted {
+            // A tint forces black or white text. Keep the theme's label colour
+            // on selected choices by using the same layout as rich labels.
+            let paint_label = selected || formatted;
+            if paint_label {
                 button = button.painted("");
             }
             let response = button.show_at(ui, rect).response;
-            if formatted {
+            if paint_label {
                 let start = rect.center() - text.size() * 0.5;
                 ui.painter().with_clip_rect(rect).galley(start, text, ui.style().interact(&response).text_color());
             }

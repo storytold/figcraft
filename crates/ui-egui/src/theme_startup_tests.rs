@@ -188,6 +188,7 @@ fn appearance_choices_keep_their_names_and_apply_the_selected_theme_and_accent()
                 _ => None,
             })
             .expect("selected theme label");
+        assert_eq!(ink, Tokens::get(&h.ctx).text, "{name} should keep the theme’s label colour while selected");
         let style = h.ctx.global_style();
         let fill = crate::theme::over(style.visuals.selection.bg_fill, style.visuals.panel_fill);
         assert!(crate::theme::ratio(ink, fill) >= 4.5, "{name} must be readable on its selected fill, {ink:?} on {fill:?}");
