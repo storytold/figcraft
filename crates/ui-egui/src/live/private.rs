@@ -6,6 +6,7 @@
 //! Invariant: Let in is never drawn without what it grants. Both places that answer someone draw
 //! [`answer_buttons`], which puts the access label of their invite beside the decision.
 
+use crate::controls::EditorUi as _;
 use egui::{Rect, Ui};
 use figcraft_engine::live::{Access, Knock, Outside, SessionId, Status};
 use serde_json::json;
@@ -56,7 +57,7 @@ pub fn mode_choice(ui: &mut Ui, live: &mut LiveUi, online: bool) {
 pub fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     let Some(private) = app.session.live().private.clone() else { return };
     if !private.waiting.is_empty() {
-        ui.label(egui::RichText::new(tr("Waiting to be let in")).font(semibold(11.0)).color(t.text));
+        ui.caption(egui::RichText::new(tr("Waiting to be let in")).font(semibold(11.0)).color(t.text));
         widgets::label(ui, tr(CHECK_NOTE), t.text_secondary);
     }
     for k in &private.waiting {
@@ -90,7 +91,7 @@ pub fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     let names: Vec<String> = app.session.live().peers.values().map(|p| p.name.clone()).collect();
     if !names.is_empty() {
         let here = trf("Here: {names}", &[("names", &names.join(", "))]);
-        ui.label(egui::RichText::new(widgets::elide(ui, &here, ui.available_width())).font(regular(11.0)).color(t.text_secondary))
+        ui.caption(egui::RichText::new(widgets::elide(ui, &here, ui.available_width())).font(regular(11.0)).color(t.text_secondary))
             .on_hover_text(here);
     }
     if widgets::button(ui, tr("Stop sharing"), false, true).on_hover_text(tr("Ends the session; everyone keeps their copy")).clicked() {
@@ -170,8 +171,8 @@ pub fn knock_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) -> bool
     let t = Tokens::get(ctx);
     widgets::canvas_banner(ctx, egui::Id::unique("live_knock"), canvas, |ui| {
         ui.vertical(|ui| {
-            ui.label(egui::RichText::new(trf("{name} asks to join", &[("name", &k.name)])).font(semibold(11.0)).color(t.text));
-            ui.label(egui::RichText::new(code_text(&k)).font(regular(11.0)).color(t.text_secondary));
+            ui.caption(egui::RichText::new(trf("{name} asks to join", &[("name", &k.name)])).font(semibold(11.0)).color(t.text));
+            ui.caption(egui::RichText::new(code_text(&k)).font(regular(11.0)).color(t.text_secondary));
         });
         answer_buttons(app, ui, &t, &k);
     });

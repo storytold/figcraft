@@ -175,7 +175,7 @@ fn activity(ui: &mut Ui, t: &Tokens, files: &[Value], active_only: &mut bool) {
     let (active, total) = counts(files);
     let status =
         trf("Last check · Active files {active}/{files} · Connections {total}", &[("active", &active), ("files", &files.len()), ("total", &total)]);
-    a11y::announce(&ui.label(egui::RichText::new(&status).color(t.text_secondary)), &status);
+    a11y::announce(&ui.caption(egui::RichText::new(&status).color(t.text_secondary)), &status);
     if widgets::checkbox(ui, *active_only, tr("Active sessions only")) {
         *active_only = !*active_only;
     }
