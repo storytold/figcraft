@@ -292,7 +292,7 @@ class TrustedSourcePreparation(unittest.TestCase):
 
 
 class NightlyTrustAnchors(unittest.TestCase):
-    """The public stable identities each platform's signed nightly must carry (all three platforms)."""
+    """The public stable identities each platform's signed nightly must carry (all four platforms)."""
 
     def setUp(self):
         self.policy = json.loads(INSTALLED_POLICY.read_text())

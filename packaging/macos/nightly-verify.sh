@@ -38,7 +38,8 @@ done
 VERSION="$(mac_nightly_version_from_asset "$(basename -- "$INPUT")")" || mac_nightly_die 'the input is not a prepared Nightly archive name'
 ARCH="${INPUT##*-macos-}"
 ARCH="${ARCH%-nightly.zip}"
-[[ "$(uname -s)" == Darwin && "$(uname -m)" == "$(mac_nightly_cpu "$ARCH")" ]] || mac_nightly_die 'use a Mac matching the nightly architecture'
+CPU="$(mac_nightly_cpu "$ARCH")" || mac_nightly_die 'unsupported macOS CPU'
+[[ "$(uname -s)" == Darwin && "$(uname -m)" == "$CPU" && "$(/usr/sbin/sysctl -in sysctl.proc_translated)" != 1 ]] || mac_nightly_die 'use a native Mac matching the nightly architecture'
 
 WORK="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/figcraft-nightly-verify.XXXXXX")"
 trap 'rm -rf -- "$WORK"' EXIT
