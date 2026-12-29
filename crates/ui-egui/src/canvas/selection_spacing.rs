@@ -154,8 +154,9 @@ enum Action {
     /// handle, moving the rest of their row (or column). `gap` is the pressed handle's gap at the
     /// press: its two layers keep the handle and its label while the gesture moves them.
     Spacing { vertical: bool, value: f64, last_value: Option<f64>, between: Option<(NodeId, NodeId)>, gap: Gap },
-    /// `marked` are the layers that move with `source` as one block (empty for one layer).
-    Reorder { layout: Arc<ReorderLayout>, source: NodeId, marked: Vec<NodeId>, target: NodeId, swap: bool },
+    /// `marked` are the layers that move with `source` as one block (empty for one layer). `ahead`
+    /// is how far on screen `source` was from where it showed at the press, its pixels being behind.
+    Reorder { layout: Arc<ReorderLayout>, source: NodeId, marked: Vec<NodeId>, target: NodeId, swap: bool, ahead: egui::Vec2 },
 }
 
 #[derive(Clone)]
@@ -395,8 +396,9 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                         }
                     }
                 }
-                Action::Reorder { layout, source, marked, target, swap } if app.canvas.rect.contains(p) => {
+                Action::Reorder { layout, source, marked, target, swap, ahead } if app.canvas.rect.contains(p) => {
                     drag.moved |= p.distance(drag.start) >= 3.0;
+                    let p = p + *ahead;
                     // Hit original slots, never the moving preview: otherwise a stationary
                     // pointer could alternate between two permutations on successive frames.
                     // The slot under the pointer wins, else the nearest centre, as cells of an
@@ -470,14 +472,16 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
     if let Some(reorder) = reorder_layout(app, ctx, &ids) {
         for (id, _) in &reorder.slots {
             let shown = super::handle_doc(app).and_then(|doc| doc.world_bounds(*id));
-            if shown.and_then(|b| ring(app, b)).is_some_and(|(center, r)| center.distance(p) <= r) {
+            if let Some((center, _)) = shown.and_then(|b| ring(app, b)).filter(|(center, r)| center.distance(p) <= *r) {
                 ctx.set_cursor_icon(CursorIcon::Grab);
                 if ctx.input(|i| i.pointer.primary_pressed()) {
                     let source = *id;
                     // A marked ring drags every marked layer; an unmarked one drags its layer alone.
                     let marked = marked(app, ctx);
                     let marked = if marked.contains(&source) { marked } else { vec![] };
-                    start_drag(app, ctx, ids, p, Action::Reorder { layout: reorder, source, marked, target: source, swap: false });
+                    let live = app.session.doc().ok().and_then(|doc| doc.world_bounds(source)).and_then(|b| ring(app, b));
+                    let ahead = live.map_or(egui::Vec2::ZERO, |(live, _)| live - center);
+                    start_drag(app, ctx, ids, p, Action::Reorder { layout: reorder, source, marked, target: source, swap: false, ahead });
                 }
                 return true;
             }

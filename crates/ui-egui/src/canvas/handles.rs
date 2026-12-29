@@ -86,6 +86,11 @@ fn crop_target(app: &FigApp, doc: &Document) -> Option<CropTarget> {
     Some((id, fills, index, img.clone(), ImagePaint::crop_rect(crop)))
 }
 
+/// The corners of a crop, clockwise from the top left as the handles are numbered.
+fn rect_corners((x0, y0, x1, y1): UnitRect) -> [(f64, f64); 4] {
+    [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+}
+
 /// The [`crop_target`] in the document as edited, which the handles act on.
 fn live_crop_target(app: &FigApp) -> Option<CropTarget> {
     crop_target(app, app.session.doc().ok()?)
@@ -819,6 +824,8 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
         let corner = c.iter().position(|p| (*p - pos).length() <= 8.0);
         let inside =
             start.0 >= shown.0.min(shown.2) && start.0 <= shown.0.max(shown.2) && start.1 >= shown.1.min(shown.3) && start.1 <= shown.1.max(shown.3);
+        // A corner is dragged from where it shows.
+        let start = corner.and_then(|i| rect_corners(shown).get(i).copied()).unwrap_or(start);
         let which = match corner {
             Some(i) => i,
             None if inside => 4,
@@ -861,7 +868,12 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
         return Input::Hover(cursor);
     }
     for (i, g) in gaps.into_iter().enumerate() {
-        let value = live.gaps.get(i).filter(|now| now.key == g.key).map_or(g.value, |now| now.value);
+        // A gap dragged to nothing has no band, only the layout's value.
+        let set = || {
+            let l = app.session.doc().ok()?.node(id)?.layout.as_ref()?;
+            Some(if g.key == "crossGap" { l.cross_gap } else { l.gap })
+        };
+        let value = live.gaps.get(i).filter(|now| now.key == g.key).map(|now| now.value).or_else(set).unwrap_or(g.value);
         if g.rect.contains(pos) {
             ctx.set_cursor_icon(if g.vertical { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
             if pressed {
@@ -940,11 +952,12 @@ fn apply(app: &mut FigApp, drag: &Drag, pos: Pos2, modifiers: egui::Modifiers) {
                 (x0 + dx, y0 + dy, x1 + dx, y1 + dy)
             } else {
                 // Scale about the opposite corner, keeping the image's aspect ratio with Shift.
-                let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+                let corners = rect_corners(*rect);
                 let (ax, ay) = corners.get((*which + 2) % 4).copied().unwrap_or((x0, y0));
                 let (cx, cy) = corners.get(*which).copied().unwrap_or((x1, y1));
                 let (ow, oh) = (cx - ax, cy - ay);
-                let (mut nw, mut nh) = (u.0 - ax, u.1 - ay);
+                // The corner follows the pointer, plus how far it was ahead of the pixels when pressed.
+                let (mut nw, mut nh) = (u.0 + cx - start.0 - ax, u.1 + cy - start.1 - ay);
                 if modifiers.shift {
                     // Node aspect matters: the unit box is not square in pixels.
                     let Some(n) = app.session.doc().ok().and_then(|d| d.node(*id)).cloned() else { return };

@@ -674,7 +674,8 @@ fn follow_handle_drag(app: &mut FigApp, ctx: &egui::Context) {
     let Ok(ds) = app.session.ds() else { return };
     let now = Arc::downgrade(&ds.doc);
     let edited = app.canvas.handle_drag.as_ref().is_some_and(|before| !before.ptr_eq(&now));
-    if edited && app.canvas.tex_doc.as_ref().is_some_and(|shown| !Arc::ptr_eq(shown, &ds.doc)) {
+    // Also where the pixels shown are this document's: after a cancel, those of the drag can still arrive.
+    if edited {
         app.canvas.pending_handle_drag = now.clone();
     }
     app.canvas.handle_drag = dragging.then_some(now);
