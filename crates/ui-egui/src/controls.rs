@@ -166,6 +166,30 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text()));
         return response;
     }
+    // Craft's display spans are passive. Joining a selection across multiple
+    // captions needs the host's single selection and exact shaped runs. Keep
+    // the same text ranges available for the accessibility client as well.
+    if ui.style().interaction.selectable_labels {
+        use egui::text_selection::LabelSelectionState;
+        let sense = if ui.input(|i| i.has_touch_screen()) { egui::Sense::click() } else { egui::Sense::click_and_drag() };
+        // Preserve touch scrolling and keep ordinary captions out of the Tab order.
+        let sense = if ui.memory(|m| m.options.screen_reader) { sense } else { sense - egui::Sense::FOCUSABLE };
+        let selection = ui.interact(rect, id, sense);
+        selection.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text()));
+        if selection.hovered()
+            || selection.is_pointer_button_down_on()
+            || ui.ctx().has_accesskit_node(id)
+            || ui.ctx().with_plugin::<LabelSelectionState, _>(|state| state.has_selection()).unwrap_or(false)
+        {
+            let at = match galley.job.halign {
+                egui::Align::LEFT => rect.left_top(),
+                egui::Align::Center => rect.center_top(),
+                egui::Align::RIGHT => rect.right_top(),
+            };
+            LabelSelectionState::label_text_selection(ui, &selection, at, galley, ui.visuals().text_color(), egui::Stroke::NONE);
+            return selection;
+        }
+    }
     let runs: Vec<_> = galley
         .job
         .sections
@@ -730,6 +754,35 @@ mod tests {
             })
             .collect();
         assert_eq!(copied, [part]);
+    }
+
+    #[test]
+    fn copy_part_of_a_template_caption_and_replacement_prompt() {
+        for (theme, access) in [("light", false), ("dark", true)] {
+            for confirm in [false, true] {
+                let (mut h, _) = Harness::new();
+                h.app.session.prefs.theme = theme.into();
+                if access {
+                    h.ctx.enable_accesskit();
+                }
+                h.app.session.execute("file.newBoard", &serde_json::json!({})).unwrap();
+                let name = if confirm { "Standup".into() } else { String::new() };
+                h.app.ui.menu_input = Some(crate::dialogs::MenuInput::SaveTemplate { name, confirm });
+                if confirm {
+                    copy_part(&mut h, "You have a template called “Standup”. Replace it?", "called “Standup”");
+                } else {
+                    copy_part(&mut h, "Template name", "plate");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_part_of_the_import_report_title() {
+        use serde_json::json;
+        let (mut h, _) = Harness::new();
+        crate::import_report::capture(&mut h.app, "file.import", &json!({"path":"poster-design.fig"}), &json!({"warnings":["Missing layer"]}));
+        copy_part(&mut h, "poster-design.fig", "design");
     }
 
     #[test]
