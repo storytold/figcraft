@@ -522,7 +522,11 @@ fn spacing_hover(app: &mut FigApp, ctx: &egui::Context, ids: Vec<NodeId>, p: Pos
 /// shows their gap even when the gesture moves layers past one another.
 fn active_handle(app: &FigApp, doc: &Document, vertical: bool, gap: Gap) -> Option<Handle> {
     let (a, b) = (doc.world_bounds(gap.before)?, doc.world_bounds(gap.after)?);
-    let live = if vertical { Gap { end: a.y1, start: b.y0, ..gap } } else { Gap { end: a.x1, start: b.x0, ..gap } };
+    // Across the axis too: an earlier drag can have taken the two to another row, ahead of the pixels.
+    let ds = app.session.ds().ok()?;
+    let shown = if std::ptr::eq(doc, &*ds.doc) { vec![] } else { gaps(doc, &ds.selection, vertical) };
+    let cross = shown.iter().find(|g| (g.before, g.after) == (gap.before, gap.after)).map_or(gap.cross, |g| g.cross);
+    let live = if vertical { Gap { end: a.y1, start: b.y0, cross, ..gap } } else { Gap { end: a.x1, start: b.x0, cross, ..gap } };
     // Shown even where it would be left out at rest: it is the one being dragged.
     handle(app, vertical, live).or_else(|| {
         let middle = (live.end + live.start) * 0.5;

@@ -927,6 +927,34 @@ fn a_ring_pressed_again_before_the_pixels_drops_under_the_pointer() {
     }
 }
 
+/// A spacing handle pressed before the pixels of layers moved to another row stays in the row where
+/// it was pressed until they arrive (#4282).
+#[test]
+fn a_spacing_handle_pressed_before_the_pixels_stays_in_the_row_shown() {
+    let (mut app, ctx, ids) = setup();
+    present(&mut app, &ctx);
+    for id in &ids[..3] {
+        app.session.execute("node.set", &json!({"id": id, "props": {"y": 100}})).unwrap();
+    }
+    // As after a drag that took them there.
+    app.canvas.pending_handle_drag = Arc::downgrade(&app.session.ds().unwrap().doc);
+    let bar_at = |shapes: &[egui::Shape], at: egui::Pos2| {
+        shapes.iter().any(|s| {
+            matches!(s, egui::Shape::LineSegment { stroke, .. } if stroke.color == crate::handles::PINK && stroke.width == 3.0)
+                && s.visual_bounding_rect().center().distance(at) < 0.6
+        })
+    };
+    let (shown, edited) = (app.to_screen(65.0, 25.0), app.to_screen(65.0, 125.0));
+    handle_pass(&mut app, &ctx, shown, None);
+    handle_pass(&mut app, &ctx, shown, Some(true));
+    let held = handle_pass(&mut app, &ctx, shown, None);
+    assert!(crate::selection_spacing::dragging(&ctx));
+    assert!(bar_at(&held, shown) && !bar_at(&held, edited), "in the row shown");
+    present(&mut app, &ctx);
+    let caught_up = handle_pass(&mut app, &ctx, shown, None);
+    assert!(bar_at(&caught_up, edited) && !bar_at(&caught_up, shown), "with its layers once they show");
+}
+
 /// The image in crop mode is pressed where it shows while its layer, scaled, is ahead of the
 /// pixels: inside it to move the crop, on a corner to go on from the crop as it is (#4282).
 #[test]
