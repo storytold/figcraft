@@ -154,17 +154,26 @@ fn child_constraints(n: &Node, sizing: Sizing) -> bool {
     n.child_layout == ChildLayout { sizing_h: sizing, sizing_v: sizing, ..ChildLayout::default() }
 }
 
-fn box_fits_dial(root: &Node, text: &Node) -> bool {
+#[derive(Clone, Copy)]
+enum Profile {
+    Round,
+    Portrait,
+}
+
+fn box_fits_dial(root: &Node, text: &Node, profile: Profile) -> bool {
     let m = text.transform.as_coeffs();
+    // Centering tolerates native layout rounding. Clipping never does.
+    let inside = |x: f64, y: f64| match profile {
+        Profile::Round => (x - root.width / 2.0).hypot(y - root.height / 2.0) <= root.width / 2.0,
+        Profile::Portrait => (0.0..=root.width).contains(&x) && (0.0..=root.height).contains(&y),
+    };
     const EPS: f64 = 0.01;
     geometry::validate_size([text.width, text.height]).is_ok()
         && geometry::validate_matrix(m).is_ok()
         && m[..4] == [1.0, 0.0, 0.0, 1.0]
         && (m[4] + text.width / 2.0 - root.width / 2.0).abs() < EPS
         && (m[5] + text.height / 2.0 - root.height / 2.0).abs() < EPS
-        && [m[4], m[4] + text.width]
-            .into_iter()
-            .all(|x| [m[5], m[5] + text.height].into_iter().all(|y| (x - root.width / 2.0).hypot(y - root.height / 2.0) <= root.width / 2.0))
+        && [m[4], m[4] + text.width].into_iter().all(|x| [m[5], m[5] + text.height].into_iter().all(|y| inside(x, y)))
 }
 
 fn valid_sample(s: &str) -> bool {
@@ -213,6 +222,30 @@ pub fn resolve_centered_bound_digital_snapshot(
     time: Time,
     mode: Mode,
 ) -> Result<ResolvedBoundDigitalSnapshot, BoundDigitalError> {
+    resolve(source, page, root, text, time, mode, Profile::Round)
+}
+
+/// Preview a centered HH:MM layer in an explicitly bound 408 × 480 frame with square corners.
+pub fn resolve_portrait_bound_digital_snapshot(
+    source: &Arc<Document>,
+    page: NodeId,
+    root: NodeKey,
+    text: NodeKey,
+    time: Time,
+    mode: Mode,
+) -> Result<ResolvedBoundDigitalSnapshot, BoundDigitalError> {
+    resolve(source, page, root, text, time, mode, Profile::Portrait)
+}
+
+fn resolve(
+    source: &Arc<Document>,
+    page: NodeId,
+    root: NodeKey,
+    text: NodeKey,
+    time: Time,
+    mode: Mode,
+    profile: Profile,
+) -> Result<ResolvedBoundDigitalSnapshot, BoundDigitalError> {
     if source.node_count() > super::MAX_DOCUMENT_NODES
         || !source.images.is_empty()
         || source.published.is_some()
@@ -248,14 +281,17 @@ pub fn resolve_centered_bound_digital_snapshot(
     let Some(text_fill_key) = first_fill_binding(t).filter(|_| t.bound.len() == 1) else {
         return Err(unsupported(t, "bindings"));
     };
+    let shape_matches = match profile {
+        Profile::Round => r.width == r.height && r.corners.uniform() == Some(r.width / 2.0),
+        Profile::Portrait => r.width == 408.0 && r.height == 480.0 && r.corners.radii == [0.0; 4],
+    };
     if !simple(r)
         || !r.clip
         || !r.styles.is_empty()
         || !child_constraints(r, Sizing::Fixed)
-        || r.width != r.height
+        || !shape_matches
         || r.corners.smoothing != 0.0
         || !r.corners.style.is_round()
-        || r.corners.uniform() != Some(r.width / 2.0)
     {
         return Err(unsupported(r, "frame"));
     }
@@ -276,7 +312,7 @@ pub fn resolve_centered_bound_digital_snapshot(
     if !simple(t)
         || t.layout.is_some()
         || !child_constraints(t, Sizing::Hug)
-        || !box_fits_dial(r, t)
+        || !box_fits_dial(r, t, profile)
         || t.styles.fill.is_some()
         || t.styles.stroke.is_some()
         || t.styles.effect.is_some()
@@ -320,7 +356,15 @@ pub fn resolve_centered_bound_digital_snapshot(
     let text_context = source.modes_for(text.id);
     number(source, r, "width", r.width, &root_context, &mut root_modes)?;
     number(source, r, "height", r.height, &root_context, &mut root_modes)?;
-    number(source, r, "cornerRadius", r.width / 2.0, &root_context, &mut root_modes)?;
+    match profile {
+        Profile::Round => number(source, r, "cornerRadius", r.width / 2.0, &root_context, &mut root_modes)?,
+        Profile::Portrait => {
+            let radius = direct(source, r, "cornerRadius", "cornerRadius", VariableType::Number, &root_context, &mut root_modes)?;
+            if !matches!(radius, VariableValue::Number(x) if *x == 0.0) {
+                return Err(invalid(r, "cornerRadius"));
+            }
+        }
+    }
     fill(source, r, root_fill_key, &root_context, &mut root_modes)?;
     fill(source, t, text_fill_key, &text_context, &mut text_modes)?;
 
@@ -348,7 +392,7 @@ pub fn resolve_centered_bound_digital_snapshot(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::normalize(&mut shown, source.as_ref())))
         .map_err(|_| BoundDigitalError::Normalization)?;
     let result = shown.node(text.id).ok_or(BoundDigitalError::Normalization)?;
-    if !box_fits_dial(r, result) || result.kind.text().is_none_or(|x| x.characters != sample) {
+    if !box_fits_dial(r, result, profile) || result.kind.text().is_none_or(|x| x.characters != sample) {
         return Err(BoundDigitalError::Normalization);
     }
     // Build an independent expected model: never reuse the editor's replace_range path.
@@ -394,9 +438,9 @@ mod review_boundary_tests {
         let root = Node::new(NodeId(1), NodeKind::Frame, "synthetic dial", 100., 100.);
         let mut text = Node::new(NodeId(2), NodeKind::Text(TextData::new("08:15").into()), "synthetic text", 80., 60.);
         text.transform = Affine::translate((10., 20.));
-        assert!(box_fits_dial(&root, &text));
+        assert!(box_fits_dial(&root, &text, Profile::Round));
         text.transform = Affine::translate((10.009, 20.009));
-        assert!(!box_fits_dial(&root, &text));
+        assert!(!box_fits_dial(&root, &text, Profile::Round));
     }
 
     #[test]
