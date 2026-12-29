@@ -1564,30 +1564,44 @@ fn anthropic_model_chip_omits_effort_and_submenus() {
     }
 }
 
-fn collect_text_in(shape: &egui::Shape, rect: egui::Rect, out: &mut Vec<String>) {
+fn collect_visible_text_in(shape: &egui::Shape, visible: egui::Rect, out: &mut String) {
+    if !visible.is_positive() {
+        return;
+    }
     match shape {
-        egui::Shape::Text(t) if rect.contains(t.visual_bounding_rect().center()) => {
-            out.push(t.galley.text().to_string());
+        egui::Shape::Text(t) if t.visual_bounding_rect().intersects(visible) => {
+            for placed in &t.galley.rows {
+                let row_origin = t.pos + placed.pos.to_vec2();
+                let row_rect = placed.rect().translate(t.pos.to_vec2());
+                for g in &placed.row.glyphs {
+                    let gx0 = row_origin.x + g.pos.x;
+                    let gx1 = gx0 + g.advance_width;
+                    let glyph_rect = egui::Rect::from_min_max(egui::pos2(gx0, row_rect.min.y), egui::pos2(gx1, row_rect.max.y));
+                    if visible.contains_rect(glyph_rect) {
+                        out.push(g.chr);
+                    }
+                }
+            }
         }
         egui::Shape::Vec(v) => {
             for s in v {
-                collect_text_in(s, rect, out);
+                collect_visible_text_in(s, visible, out);
             }
         }
         _ => {}
     }
 }
 
-fn visible_model_chip_text(u: &mut crate::layers_drag_tests::Ui) -> String {
-    let chip = model_chip_node(u).expect("model chip button");
-    let b = chip.bounds().expect("model chip bounds");
+fn visible_model_chip_text(u: &mut crate::layers_drag_tests::Ui) -> Result<String, &'static str> {
+    let chip = model_chip_node(u).ok_or("model chip button missing")?;
+    let b = chip.bounds().ok_or("model chip bounds missing")?;
     let rect = egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
     let out = u.frame_output(vec![]);
-    let mut texts = Vec::new();
+    let mut text = String::new();
     for clipped in &out.shapes {
-        collect_text_in(&clipped.shape, rect, &mut texts);
+        collect_visible_text_in(&clipped.shape, rect.intersect(clipped.clip_rect), &mut text);
     }
-    texts.join("")
+    Ok(text)
 }
 
 #[test]
@@ -1601,7 +1615,7 @@ fn long_model_name_keeps_effort_suffix_visible_on_chip() {
     openai.reasoning = Reasoning::Auto;
     let mut u = model_chip_ui(openai);
 
-    let auto_visible = visible_model_chip_text(&mut u);
+    let auto_visible = visible_model_chip_text(&mut u).expect("Auto chip visible text");
     assert!(auto_visible.contains('…') && auto_visible.ends_with(" ▾"), "long Auto chip should elide model name: {auto_visible:?}");
     assert!(!auto_visible.contains("High"), "Auto chip should not show High: {auto_visible:?}");
 
@@ -1609,7 +1623,7 @@ fn long_model_name_keeps_effort_suffix_visible_on_chip() {
     for _ in 0..3 {
         u.frame(vec![]);
     }
-    let high_visible = visible_model_chip_text(&mut u);
+    let high_visible = visible_model_chip_text(&mut u).expect("High chip visible text");
     assert!(high_visible.contains('…'), "long High chip should still elide the model name: {high_visible:?}");
     assert!(
         high_visible.contains(" · High") && high_visible.ends_with(" ▾"),
