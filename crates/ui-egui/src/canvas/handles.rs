@@ -57,9 +57,12 @@ fn edited_list(app: &FigApp, n: &figcraft_doc::Node, fills: bool) -> Option<Vec<
     if fills { figcraft_engine::cmd::lists::character_fills(n) } else { Some(n.strokes.clone()) }
 }
 
+/// The layer, whether the paint is a fill, its index, the image paint and its upright crop.
+type CropTarget = (NodeId, bool, usize, ImagePaint, UnitRect);
+
 /// The paint open in the colour picker, else the image fill in crop mode (while its layer is the
 /// selection).
-fn crop_target(app: &FigApp, doc: &Document) -> Option<(NodeId, bool, usize, ImagePaint, UnitRect)> {
+fn crop_target(app: &FigApp, doc: &Document) -> Option<CropTarget> {
     let (id, fills, index) = match (&app.ui.picker, app.ui.crop) {
         (Some(PickerTarget::Paint { fills, index, ids }), _) => match ids.as_slice() {
             [id] => (*id, *fills, *index),
@@ -84,13 +87,13 @@ fn crop_target(app: &FigApp, doc: &Document) -> Option<(NodeId, bool, usize, Ima
 }
 
 /// The [`crop_target`] in the document as edited, which the handles act on.
-fn live_crop_target(app: &FigApp) -> Option<(NodeId, bool, usize, ImagePaint, UnitRect)> {
+fn live_crop_target(app: &FigApp) -> Option<CropTarget> {
     crop_target(app, app.session.doc().ok()?)
 }
 
 /// The [`crop_target`] as displayed, which a drag's edits can be ahead of, and the document it is
 /// in: the document as edited when the one displayed doesn't crop the image yet.
-fn shown_crop_target(app: &FigApp) -> Option<(&Document, (NodeId, bool, usize, ImagePaint, UnitRect))> {
+fn shown_crop_target(app: &FigApp) -> Option<(&Document, CropTarget)> {
     [super::handle_doc(app), app.session.doc().ok()].into_iter().flatten().find_map(|doc| Some((doc, crop_target(app, doc)?)))
 }
 
