@@ -14,6 +14,8 @@
 //! Spotlight: your avatar's menu asks everyone to follow you; a banner says so and stops it.
 
 use crate::controls::EditorUi as _;
+use craft_ui::contract::{Props as _, Show as _};
+use craft_ui::display::{Spinner, SpinnerSize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -1043,7 +1045,7 @@ fn joining_dialog(app: &mut FigApp, ctx: &egui::Context) -> bool {
         match &failed {
             None => {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(14.0));
+                    Spinner::new().extent(SpinnerSize::Md).label(tr("Joining live session…")).show(ui);
                     widgets::label(ui, tr("Joining live session…"), t.text);
                 });
             }

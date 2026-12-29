@@ -4,6 +4,8 @@
 //! (every drop in the browser) waits behind the card until its contents arrive.
 
 use crate::controls::EditorUi as _;
+use craft_ui::contract::{Props as _, Show as _};
+use craft_ui::display::{Spinner, SpinnerSize};
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll, Waker};
 
@@ -209,13 +211,13 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
             ui.add_space(12.0);
             for p in pending {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(16.0));
+                    Spinner::new().extent(SpinnerSize::Md).label(p.label.clone()).show(ui);
                     ui.caption(p.label.as_str());
                 });
             }
             ui.add_space(16.0);
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(12.0));
+                Spinner::new().extent(SpinnerSize::Sm).show(ui);
                 ui.caption(egui::RichText::new(tr("Opening the file…")).color(t.text_secondary));
             });
         },

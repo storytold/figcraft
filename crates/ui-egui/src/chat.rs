@@ -10,6 +10,7 @@
 
 use crate::controls::EditorUi as _;
 use craft_ui::contract::Show as _;
+use craft_ui::display::{Spinner, SpinnerSize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -1708,7 +1709,7 @@ impl Chat {
         if self.running {
             inset(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    Spinner::new().extent(SpinnerSize::Control).show(ui);
                     let resp = ui.caption(RichText::new(tr("Working…")).font(regular(11.0)).color(t.text_secondary));
                     a11y::status(&resp, tr("Working…"), tr("The agent is working on the canvas"));
                 });
@@ -2139,7 +2140,7 @@ impl Chat {
                             }
                         }
                         (None, _) => {
-                            ui.spinner();
+                            Spinner::new().extent(SpinnerSize::Control).show(ui);
                         }
                         _ => {
                             if ui.compact_action(tr("Check again")).clicked() {
@@ -2177,7 +2178,7 @@ impl Chat {
                             ui.caption(RichText::new(format!("✓ {}", tr("In use"))).font(semibold(10.5)).color(t.success));
                         } else if !open && !preset.needs_key() {
                             if trying {
-                                ui.spinner();
+                                Spinner::new().extent(SpinnerSize::Control).show(ui);
                             } else if primary_button(ui, t, tr("Connect")) {
                                 *action = Some(Action::ConnectKey(i));
                             }
@@ -2205,7 +2206,7 @@ impl Chat {
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if trying {
-                                ui.spinner();
+                                Spinner::new().extent(SpinnerSize::Control).show(ui);
                                 ui.caption(RichText::new(tr("Checking…")).font(regular(10.5)).color(t.text_secondary));
                             } else if primary_button(ui, t, tr("Connect")) {
                                 *action = Some(Action::ConnectKey(i));
@@ -2597,7 +2598,7 @@ fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) -> Option<
         let mut x = rect.min.x + 6.0;
         if running {
             let sr = egui::Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(12.0, 12.0));
-            egui::Spinner::new().size(12.0).paint_at(ui, sr);
+            Spinner::new().extent(SpinnerSize::Sm).show_at(ui, sr);
         } else {
             ui.painter().text(pos2(x + 6.0, rect.center().y), egui::Align2::CENTER_CENTER, mark, semibold(11.0), color);
         }
