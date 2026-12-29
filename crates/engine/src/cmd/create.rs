@@ -132,7 +132,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "frame.addBeside",
             "Add frame beside",
-            "{id? (a frame placed on the page; default: the one selected), empty? (true: an empty frame of its size instead of a copy)} → {id}  the copy (edit.duplicate) or empty frame goes to its right at its spacing (the gap to its nearest neighbour in its row, right side first, else 100) and is selected; the layers to its right that share its row move right by its width plus that gap; one undo step",
+            "{id? (a frame placed on the page; default: the one selected), empty? (true: an empty frame of its size instead of a copy)} → {id}  the copy (edit.duplicate) or empty frame goes to its right and is selected: at the gap to its nearest neighbour in its row (right side first, else 100), the layers to its right that share its row moving right by its width plus that gap; or, when the gap on its right is at least as wide as the frame, inside it at the spacing of the frames around (at most 100), those layers moving only by what is missing; one undo step",
             true,
             add_beside
         ),
@@ -140,7 +140,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// `frame.addBeside`, the "+" beside a frame on the page: a copy of it (or, `empty`, a frame of its
-/// size) to its right, its neighbours on that side pushed aside to make room.
+/// size) to its right, its neighbours on that side pushed aside where there is too little room.
 fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "frame.addBeside";
     let [id] = req_targets(CMD, s, p)?[..] else { return Err(bad(CMD, "takes one frame")) };
@@ -159,18 +159,15 @@ fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
         .filter_map(|c| Some((*c, doc.world_bounds(*c)?)))
         .filter(|(_, r)| r.y0 < b.y1 && r.y1 > b.y0)
         .collect();
+    let rects: Vec<_> = row.iter().map(|(_, r)| *r).collect();
+    let frames: Vec<_> = row.iter().filter(|(c, _)| doc.node(*c).is_some_and(|n| n.kind.is_frame_like())).map(|(_, r)| *r).collect();
+    let Room { spacing, push } = room_beside(b, &rects, &frames);
+    let step = b.width() + spacing;
     let right: Vec<NodeId> = row.iter().filter(|(_, r)| r.x0 >= b.x1).map(|(c, _)| *c).collect();
     // A locked layer is never moved for another; pushing the rest past it would overlap it.
-    if right.iter().any(|c| doc.node(*c).is_some_and(|n| n.locked)) {
+    if push > 0.0 && right.iter().any(|c| doc.node(*c).is_some_and(|n| n.locked)) {
         return Err(EngineError::Disabled(CMD.into(), "a locked layer to its right is in the way".into()));
     }
-    let gap = row
-        .iter()
-        .filter_map(|(_, r)| (r.x0 >= b.x1).then_some(r.x0 - b.x1))
-        .min_by(f64::total_cmp)
-        .or_else(|| row.iter().filter_map(|(_, r)| (r.x1 <= b.x0).then_some(b.x0 - r.x1)).min_by(f64::total_cmp))
-        .unwrap_or(100.0);
-    let step = b.width() + gap;
     // A layer that stays (it starts left of the frame's right edge) but reaches into the new
     // frame's place would end up under it.
     if row.iter().any(|(c, r)| !right.contains(c) && r.x0 < b.x1 + step && r.x1 > b.x0 + step) {
@@ -180,8 +177,10 @@ fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
     let (w, h, transform) = (n.width, n.height, n.transform);
     let empty = boolean(p, "empty") == Some(true);
     let doc = s.doc_mut()?;
-    for c in &right {
-        super::arrange::move_world(doc, *c, step, 0.0)?;
+    if push > 0.0 {
+        for c in &right {
+            super::arrange::move_world(doc, *c, push, 0.0)?;
+        }
     }
     // Run in this command, not through `execute`, so the push and the new frame are one undo step.
     let made = if empty {
@@ -194,6 +193,33 @@ fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
         super::edit::duplicate(s, &json!({"ids": [id], "dx": step, "dy": 0}))?["ids"][0].clone()
     };
     Ok(json!({"id": made}))
+}
+
+/// Where a copy goes to the right of a frame.
+struct Room {
+    /// The gap between the frame and its copy.
+    spacing: f64,
+    /// How far the layers on the right move to keep that gap past the copy.
+    push: f64,
+}
+
+/// The room for a copy of the frame at `b` to its right. In a gap at least as wide as the frame the
+/// copy takes the spacing of the `frames` around it, and the `row` moves only by what is missing.
+fn room_beside(b: figcraft_geom::Rect, row: &[figcraft_geom::Rect], frames: &[figcraft_geom::Rect]) -> Room {
+    const DEFAULT: f64 = 100.0;
+    let left_gap = |of: &[figcraft_geom::Rect]| of.iter().filter(|r| r.x1 <= b.x0).map(|r| b.x0 - r.x1).min_by(f64::total_cmp);
+    let Some(next) = row.iter().filter(|r| r.x0 >= b.x1).min_by(|p, q| p.x0.total_cmp(&q.x0)) else {
+        return Room { spacing: left_gap(row).unwrap_or(DEFAULT), push: 0.0 };
+    };
+    let gap = next.x0 - b.x1;
+    if gap < b.width() {
+        return Room { spacing: gap, push: b.width() + gap };
+    }
+    let past_next = frames.iter().filter(|r| r.x0 >= next.x1).map(|r| r.x0 - next.x1).min_by(f64::total_cmp);
+    let spacing = left_gap(frames).into_iter().chain(past_next).fold(gap.min(DEFAULT), f64::min);
+    let missing = b.width() + 2.0 * spacing - gap;
+    // Less than this is rounding, which must not move a layer or stop at a locked one.
+    Room { spacing, push: if missing > 1e-6 { missing } else { 0.0 } }
 }
 
 /// The top-most frame-like (or section) node on the page containing page point `pt`,

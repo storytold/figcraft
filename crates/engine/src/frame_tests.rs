@@ -60,6 +60,37 @@ fn add_beside_copies_at_the_spacing_and_pushes_the_row() {
     assert_eq!((left(&s, b), left(&s, c)), (240.0, 480.0));
 }
 
+/// #4326: a gap as wide as the frame takes the copy at the row's spacing and the row moves only by what is missing,
+/// so past a locked neighbour too when nothing is.
+#[test]
+fn add_beside_uses_a_wide_gap_on_the_right() {
+    // The 200 wide frames of a row, the one copied, where its copy goes and how far the frames after it move.
+    let rows: [(&str, &[f64], usize, f64, f64); 7] = [
+        ("a wide gap: at the spacing further on", &[0.0, 1000.0, 1230.0], 0, 230.0, 0.0),
+        ("a wide gap without another spacing", &[0.0, 1000.0], 0, 300.0, 0.0),
+        ("a wide gap among wider ones", &[0.0, 1000.0, 1700.0], 1, 1300.0, 0.0),
+        ("the place of a removed frame", &[0.1, 240.1, 720.1, 960.1], 1, 480.1, 0.0),
+        ("a gap that is a little too narrow", &[0.0, 240.0, 660.0], 1, 480.0, 60.0),
+        ("an even row", &[0.0, 350.0, 700.0], 0, 350.0, 350.0),
+        ("frames that touch", &[0.0, 200.0, 400.0], 0, 200.0, 200.0),
+    ];
+    for (row, at, from, copy_at, moved) in rows {
+        let mut s = Session::new();
+        let frames: Vec<_> = at.iter().map(|x| frame(&mut s, *x, 0.0)).collect();
+        // A note close to the frame doesn't set the spacing.
+        s.execute("shape.rectangle", &json!({"x": at[from] - 28.0, "y": 10, "width": 20, "height": 20})).unwrap();
+        if moved == 0.0 {
+            s.execute("node.set", &json!({"ids": frames[from + 1..], "props": {"locked": true}})).unwrap();
+        }
+        let copy = id_of(&s.execute("frame.addBeside", &json!({"id": frames[from]})).expect(row)["id"]).unwrap();
+        assert!((left(&s, copy) - copy_at).abs() < 1e-6, "{row}: the copy is at {}", left(&s, copy));
+        for (i, (id, x)) in frames.iter().zip(at).enumerate() {
+            let expected = if i > from { x + moved } else { *x };
+            assert!((left(&s, *id) - expected).abs() < 1e-6, "{row}: frame {i} is at {}", left(&s, *id));
+        }
+    }
+}
+
 /// With Alt (`empty`): an empty frame of the same size; a frame alone takes the default 100 gap,
 /// one with only a left neighbour takes that gap.
 #[test]
