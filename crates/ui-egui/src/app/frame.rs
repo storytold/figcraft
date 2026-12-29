@@ -413,11 +413,35 @@ impl FigApp {
         });
     }
 
+    /// What the navigation bar, when `docked`, leaves of `room` for the side panels and the canvas.
+    /// Worked out before the bar draws, so it keeps clear of the toolbar as the panels do.
+    pub(super) fn beside_rail(room: egui::Rect, docked: bool, mirrored: bool) -> egui::Rect {
+        match (docked, mirrored) {
+            (false, _) => room,
+            (true, false) => room.with_min_x(room.min.x + crate::layers::RAIL_WIDTH),
+            (true, true) => room.with_max_x(room.max.x - crate::layers::RAIL_WIDTH),
+        }
+    }
+
+    /// The navigation bar in its place at the window's edge (`side`), its controls clear of what
+    /// the `toolbar` covers.
+    pub(super) fn docked_rail(&mut self, ui: &mut egui::Ui, side: egui::Panel, toolbar: Option<egui::Rect>) {
+        let t = theme::Tokens::get(ui.ctx());
+        side.exact_size(crate::layers::RAIL_WIDTH)
+            .resizable(false)
+            .frame(egui::Frame::NONE.fill(t.panel).stroke(egui::Stroke::new(1.0, t.border)))
+            .show(ui, |ui| {
+                a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
+                self.above_toolbar(ui, toolbar, crate::layers::rail);
+            });
+    }
+
     /// The navigation bar when it hides itself (`view.autoHideNavBar`): it comes out over the layers
     /// panel (the canvas keeps its width) when the pointer reaches the window's edge in `room`, and
     /// stays while the pointer is on it, the main menu it opened is open or one of its controls has
-    /// the keyboard. Pointer moves already draw frames, so this asks for none.
-    pub(super) fn nav_bar_peek(&mut self, ctx: &egui::Context, room: egui::Rect, mirrored: bool) {
+    /// the keyboard. Its controls keep clear of what the `toolbar` covers. Pointer moves already draw
+    /// frames, so this asks for none.
+    pub(super) fn nav_bar_peek(&mut self, ctx: &egui::Context, room: egui::Rect, mirrored: bool, toolbar: Option<egui::Rect>) {
         /// How far in from the window's edge the pointer brings the bar out.
         const EDGE: f32 = 4.0;
         let at_edge = |w: f32| if mirrored { room.with_min_x(room.max.x - w) } else { room.with_max_x(room.min.x + w) };
@@ -437,7 +461,7 @@ impl FigApp {
             ui.set_max_size(bar.size());
             ui.painter().rect(bar, 0.0, t.panel, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
             a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
-            self.ui.nav_bar_focus = crate::layers::rail(self, ui);
+            self.ui.nav_bar_focus = self.above_toolbar(ui, toolbar, crate::layers::rail);
         });
     }
 

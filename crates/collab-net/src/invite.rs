@@ -119,6 +119,15 @@ impl Endpoint {
         format!("{}://{}{}", if self.secure { "wss" } else { "ws" }, self.host, self.path)
     }
 
+    /// The address with its certificate's pin, when it has one ([`parse`](Self::parse) reads it back
+    /// the same): what a server allowlist keeps.
+    pub fn address(&self) -> String {
+        match self.cert {
+            Some(c) => format!("{}?{CERT}={}", self.url(), B64.encode(c)),
+            None => self.url(),
+        }
+    }
+
     /// How the address is shown: `host:port` for a plain endpoint, else its URL.
     pub fn display(&self) -> String {
         if self.is_plain() { self.host.clone() } else { self.url() }
@@ -145,15 +154,17 @@ impl Endpoint {
 
     /// A server confined automation may reach (`--automation-allow-server`), as the allowlist
     /// keeps it: its URL with the scheme's port. `url` is a ws:// or wss:// server address without
-    /// a query, so no key or secret ends up in the list. The error follows the flag's name.
+    /// a key or secret, so none ends up in the list. Only a certificate's pin may follow the
+    /// address: it is no secret, and it narrows what is allowed to the one session whose
+    /// certificate it names. A link with a pin is never within an address without one
+    /// ([`is_within`](Self::is_within)): don't relax that here. The error follows the flag's name.
     pub fn allowlisted(url: &str) -> Result<String, &'static str> {
-        const QUERY: &str = "must not contain a query or key";
-        if url.contains('?') {
-            return Err(QUERY);
-        }
+        const QUERY: &str = "must not contain a key or a query other than cert= (a certificate's pin, from an invite link)";
         match Endpoint::parse(url) {
-            Ok((endpoint, query)) if query.is_empty() => Ok(endpoint.url()),
+            Ok((endpoint, query)) if query.is_empty() && (endpoint.cert.is_some() || !url.contains('?')) => Ok(endpoint.address()),
             Ok(_) => Err(QUERY),
+            // Unreadable, and it may hold a key.
+            Err(_) if url.contains('?') => Err(QUERY),
             Err(_) => Err("must be a ws:// or wss:// server URL"),
         }
     }

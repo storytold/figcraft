@@ -22,6 +22,8 @@ use crate::right::{menu_item, menu_popup, row};
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{self, FIELD_H, FieldEdit, Lead, PAD};
 
+mod destinations;
+
 /// The interaction whose editor popover is open in the current window: (layer, index). Each
 /// window has its own, so one window's Prototype panel doesn't close another's editor.
 fn editor_id(viewport: egui::ViewportId) -> Id {
@@ -512,14 +514,6 @@ fn frames_for(doc: &Document, page: NodeId) -> Vec<NodeId> {
     doc.top_frames(page)
 }
 
-/// Destinations for "Navigate to": the top-level frames, then the sections (navigating to a
-/// section shows the frame of it shown last, else its first).
-fn nav_targets(doc: &Document, page: NodeId) -> Vec<NodeId> {
-    let mut v = frames_for(doc, page);
-    v.extend(doc.sections_in(page));
-    v
-}
-
 fn name_of(doc: &Document, id: NodeId) -> String {
     doc.node(id).map(|n| n.name.clone()).unwrap_or_else(|| tr("Missing layer").into())
 }
@@ -528,6 +522,7 @@ fn name_of(doc: &Document, id: NodeId) -> String {
 pub(crate) fn action_summary(doc: &Document, a: &Action) -> String {
     let vars = &doc.variables;
     match a {
+        Action::Navigate { dest, .. } => format!("{} {}", tr(a.label()), destinations::destination_name(doc, *dest)),
         Action::OpenUrl { url, .. } if !url.is_empty() => trf("Open link {url}", &[("url", url)]),
         Action::SetVariable { variable, expr, .. } => {
             let name = vars.get_by_id(variable).map_or(variable.as_str(), |v| v.name.as_str());
@@ -573,7 +568,13 @@ pub(crate) fn action_of(label: &str, doc: &Document, page: NodeId, node: NodeId,
     let cur_dest = cur.and_then(|a| a.dest()).filter(|d| frames.contains(d));
     let frame_dest = cur_dest.or_else(|| frames.iter().copied().find(|f| Some(*f) != own)).or(frames.first().copied());
     Some(match label {
-        "Navigate to" => Action::Navigate { dest: frame_dest?, preserve_scroll: matches!(cur, Some(Action::Navigate { preserve_scroll: true, .. })) },
+        "Navigate to" => {
+            let dest = match cur {
+                Some(Action::Navigate { dest, .. }) if doc.contains(*dest) => *dest,
+                _ => frame_dest.or_else(|| doc.pages.iter().filter(|p| **p != page).find_map(|p| doc.top_frames(*p).first().copied()))?,
+            };
+            Action::Navigate { dest, preserve_scroll: matches!(cur, Some(Action::Navigate { preserve_scroll: true, .. })) }
+        }
         "Change to" => {
             let vs = variants_for(doc, node);
             let mine = figcraft_engine::components::owning_component(doc, node);
@@ -713,10 +714,14 @@ fn picked_connections(app: &mut FigApp, ui: &mut Ui, doc: &std::sync::Arc<Docume
         return;
     };
     let cur = actions.first().and_then(|a| a.dest()).filter(|c| actions.iter().all(|a| a.dest() == Some(*c)));
-    // Sections take a Navigate to only.
-    let options = if actions.iter().all(|a| matches!(a, Action::Navigate { .. })) { nav_targets(doc, page) } else { frames_for(doc, page) };
-    let text = cur.map(|d| name_of(doc, d)).unwrap_or_else(|| tr("Mixed").into());
-    if let Some(d) = dest_menu(ui, doc, &options, cur, &text, tr("Destination")) {
+    // Only navigation can target sections and frames on other pages.
+    let chosen = if actions.iter().all(|a| matches!(a, Action::Navigate { .. })) {
+        destinations::picker(app, ui, doc, page, cur)
+    } else {
+        let text = cur.map(|d| name_of(doc, d)).unwrap_or_else(|| tr("Mixed").into());
+        dest_menu(ui, doc, &frames_for(doc, page), cur, &text, tr("Destination"))
+    };
+    if let Some(d) = chosen {
         retarget(app, ui.ctx(), doc, picked, d);
     }
 }
@@ -1007,9 +1012,13 @@ fn interactions(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId, nod
         ui.painter().circle_filled(g, 2.0, glyph);
         let tx = body.min.x + 28.0;
         let clip = ui.painter().with_clip_rect(body);
-        clip.text(pos2(tx, body.center().y - 7.0), Align2::LEFT_CENTER, trigger_summary(&it.trigger), semibold(11.0), t.text);
+        let trigger = trigger_summary(&it.trigger);
+        clip.text(pos2(tx, body.center().y - 7.0), Align2::LEFT_CENTER, &trigger, semibold(11.0), t.text);
         let summary = it.actions.iter().map(|a| action_summary(doc, a)).collect::<Vec<_>>().join(", ");
-        clip.text(pos2(tx, body.center().y + 8.0), Align2::LEFT_CENTER, summary, regular(11.0), t.text_secondary);
+        crate::a11y::disclosure(&resp, &format!("{trigger}, {summary}"), active);
+        let shown = widgets::elide(ui, &summary, body.max.x - tx);
+        let resp = if shown != summary { resp.on_hover_text(summary) } else { resp };
+        clip.text(pos2(tx, body.center().y + 8.0), Align2::LEFT_CENTER, shown, regular(11.0), t.text_secondary);
         if resp.clicked() {
             open_editor(ui.ctx(), if active { None } else { Some((id, i)) });
         }
@@ -1325,16 +1334,12 @@ fn dest_menu(ui: &mut Ui, doc: &Document, options: &[NodeId], cur: Option<NodeId
 /// editors in `proto_editor`).
 pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId, slot: &Slot, action: &Action) {
     let node = slot.node;
-    let frames = frames_for(doc, page);
     match action {
         Action::Navigate { dest, preserve_scroll } => {
             let (dest, preserve_scroll) = (*dest, *preserve_scroll);
-            let mk = |d| Action::Navigate { dest: d, preserve_scroll };
-            dest_dropdown(
-                app,
-                ui,
-                DestinationPicker { doc, options: &nav_targets(doc, page), current: Some(dest), label: tr("Destination"), make: mk, slot },
-            );
+            if let Some(d) = destinations::picker(app, ui, doc, page, Some(dest)) {
+                set_action(app, slot, Action::Navigate { dest: d, preserve_scroll });
+            }
             row(ui, 28.0, |ui| {
                 if widgets::checkbox(ui, preserve_scroll, tr("Preserve scroll position")) {
                     set_action(app, slot, Action::Navigate { dest, preserve_scroll: !preserve_scroll });
@@ -1344,7 +1349,14 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
         Action::SwapOverlay { dest } => dest_dropdown(
             app,
             ui,
-            DestinationPicker { doc, options: &frames, current: Some(*dest), label: tr("Overlay"), make: |d| Action::SwapOverlay { dest: d }, slot },
+            DestinationPicker {
+                doc,
+                options: &frames_for(doc, page),
+                current: Some(*dest),
+                label: tr("Overlay"),
+                make: |d| Action::SwapOverlay { dest: d },
+                slot,
+            },
         ),
         Action::ChangeTo { dest } => {
             let vs = variants_for(doc, node);
@@ -1408,7 +1420,11 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
         Action::OpenOverlay { dest, position, close_on_outside, background, offset, anchor } => {
             let (dest, position, close_on_outside, background, offset, anchor) = (*dest, *position, *close_on_outside, *background, *offset, *anchor);
             let mk = move |d: NodeId| Action::OpenOverlay { dest: d, position, close_on_outside, background, offset, anchor };
-            dest_dropdown(app, ui, DestinationPicker { doc, options: &frames, current: Some(dest), label: tr("Overlay"), make: mk, slot });
+            dest_dropdown(
+                app,
+                ui,
+                DestinationPicker { doc, options: &frames_for(doc, page), current: Some(dest), label: tr("Overlay"), make: mk, slot },
+            );
             widgets::sublabels(ui, tr("Overlay position"), None);
             row(ui, 32.0, |ui| {
                 let resp = widgets::dropdown(ui, tr(position.label()), ui.available_width(), None);
