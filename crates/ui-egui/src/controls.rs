@@ -84,7 +84,7 @@ impl EditorUi for Ui {
     }
 
     fn compact_action(&mut self, text: impl Into<WidgetText>) -> Response {
-        self.add(Action::new(text).small())
+        self.add(Action::new(text).small().frame(false))
     }
 
     fn choice(&mut self, selected: bool, text: impl Into<WidgetText>) -> Response {
@@ -641,6 +641,48 @@ mod tests {
             }
         }
         assert!(problems.is_empty(), "{} of {checked} captions: {:#?}", problems.len(), &problems[..problems.len().min(40)]);
+    }
+
+    #[test]
+    fn compact_actions_are_unframed_at_rest_and_accept_pointer_and_keyboard_input() {
+        use super::EditorUi;
+        use egui::{Key, Modifiers, Shape};
+        for dark in [false, true] {
+            let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+            app.ui.dark = dark;
+            let ctx = crate::framework::headless_context();
+            ctx.enable_accesskit();
+            crate::theme::apply(&ctx, if dark { crate::theme::Tokens::dark() } else { crate::theme::Tokens::light() });
+            let mut frame = |events| {
+                app.before_input(&ctx);
+                let mut action = None;
+                let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    ui.horizontal(|ui| action = Some(ui.compact_action("Check again")));
+                });
+                out.textures_delta.clear();
+                (action.unwrap(), crate::live_tests::flat(&out.shapes))
+            };
+            frame(vec![]);
+            let (button, shapes) = frame(vec![]);
+            let pos = text_center(&shapes, "Check again");
+            assert!(button.rect.contains(pos));
+            for s in &shapes {
+                if let Shape::Rect(r) = s
+                    && r.rect.contains(pos)
+                    && r.rect.width() <= button.rect.width() + 2.0
+                {
+                    assert!(r.stroke.is_empty() && r.fill == egui::Color32::TRANSPARENT, "compact button has an idle frame: {r:?}");
+                }
+            }
+            let click = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            frame(vec![Event::PointerMoved(pos)]);
+            frame(vec![click(true)]);
+            assert!(frame(vec![click(false)]).0.clicked());
+            button.request_focus();
+            assert!(frame(vec![Event::PointerGone]).0.has_focus());
+            let enter = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+            assert!(frame(vec![enter(true), enter(false)]).0.clicked());
+        }
     }
 
     #[test]
