@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use figcraft_doc::Document;
 use figcraft_engine::live::{Access, Bind, Event, HostOptions, LiveLink, NO_SESSION, WayIn};
 
-use super::tests::{Home, LOCAL, PUBLIC, router};
+use super::tests::{Home, LOCAL, Odd, PUBLIC, fault, router};
 use super::*;
 use crate::{Invite, NetLink};
 
@@ -30,6 +30,11 @@ fn as_seen(at: SocketAddrV4) -> SocketAddrV4 {
 
 /// A link that hosts [`SESSION`] privately, whose port `r` holds open.
 fn open_through(r: Router) -> NetLink {
+    open_renewing(r, LIFETIME / 2)
+}
+
+/// The same, asking `r` again every `renew`.
+fn open_renewing(r: Router, renew: Duration) -> NetLink {
     let mut link = NetLink::new(Arc::new(|| {}));
     let mut doc = Document::new("Shared file");
     doc.repair();
@@ -39,15 +44,11 @@ fn open_through(r: Router) -> NetLink {
     let host = link.host_handle_mut(SESSION).unwrap();
     let (tx, rx) = mpsc::channel();
     let forward = |at, tell: Box<dyn Fn(Report) + Send>| {
-        Forward::with(
-            as_seen(at),
-            Leaving::shared(),
-            move |_| Ok(r),
-            move |r| {
-                let _ = tx.send(matches!(r, Report::Open { .. }));
-                tell(r);
-            },
-        )
+        let tell = move |r| {
+            let _ = tx.send(matches!(r, Report::Open { .. }));
+            tell(r);
+        };
+        Forward::renewing(as_seen(at), Leaving::shared(), move |_| Ok(r), tell, renew)
     };
     host.let_in(Ipv4Addr::LOCALHOST, forward).unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true), "the port opens");
@@ -129,12 +130,14 @@ fn a_door_takes_no_port_another_forward_has() {
     // The one it would take otherwise: nothing listens there now.
     let free = |port: &u16| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok();
     let taken = PORTS.into_iter().find(free).unwrap();
-    let (_busy, done) = mpsc::channel::<()>();
+    let (busy, done) = mpsc::channel::<()>();
     let place = Leaving::shared().enter(taken, done);
     let (r, _home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
     let link = open_through(r);
     let door = link.host_handle(SESSION).unwrap().door().unwrap();
     assert!(PORTS.contains(&door) && door != taken);
+    // Finished, or the link would wait for it as it is dropped.
+    drop(busy);
     Leaving::shared().stop(place);
 }
 
@@ -194,6 +197,41 @@ fn an_invite_keeps_a_way_in_for_people_on_the_same_network() {
 
     link.outside(SESSION, false).unwrap();
     assert!(link.readdress(SESSION, &made.way.link) == Some((near, None)), "closed: only its own address is left");
+}
+
+/// The router lost the mapping and won't make it again, and then takes its time over what is left to
+/// ask it. An invite made meanwhile no longer names the address outside. The door's port is given up
+/// only once the router is done with.
+#[test]
+fn an_invite_names_no_dead_address_while_the_router_is_slow() {
+    let _app = one_app();
+    let (r, home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
+    let mut link = open_renewing(r, Duration::from_millis(50));
+    assert!(link.invite(SESSION, Access::View).unwrap().way.url.contains(PUBLIC));
+    {
+        let mut home = home.lock().unwrap();
+        home.open.clear();
+        home.odd = Some(Odd { action: "AddPortMapping", body: Some(fault(606)), acts: false });
+        home.slow_lookup = Duration::from_millis(1000);
+    }
+    let wait = |link: &mut NetLink, what: fn(&Event) -> bool| {
+        let start = Instant::now();
+        loop {
+            let news: Vec<Event> = link.poll().into_iter().map(|(_, e)| e).collect();
+            if news.iter().any(what) {
+                return news;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no news");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let failed = |e: &Event| matches!(e, Event::Outside { result: Err(_), .. });
+    let news = wait(&mut link, |e| matches!(e, Event::OutsideLost { .. }));
+    let made = link.invite(SESSION, Access::View).unwrap();
+    assert!(!made.way.url.contains(PUBLIC) && made.near.is_none());
+    assert!(!news.iter().any(failed) && link.host_handle(SESSION).unwrap().door().is_some(), "the router is still asked");
+    wait(&mut link, failed);
+    assert_eq!(link.host_handle(SESSION).unwrap().door(), None);
 }
 
 /// A session on `bind`: the port it listens on, or why it got none.

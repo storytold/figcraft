@@ -336,6 +336,12 @@ pub enum Event {
         attempt: u32,
         result: std::result::Result<Opened, String>,
     },
+    /// A private session this app hosts: the address people on other networks reach it at is dead
+    /// (attempt `attempt`), so no invite is to name it. [`Event::Outside`] says why once the router
+    /// was asked to close the port.
+    OutsideLost {
+        attempt: u32,
+    },
     /// A private session this app hosts stopped letting other networks in (attempt `attempt`), and
     /// the router didn't remove an outside port, or didn't say whether it had opened it or whose
     /// it is now. People outside may still reach it.

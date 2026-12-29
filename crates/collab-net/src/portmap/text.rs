@@ -1,4 +1,4 @@
-//! The text side of UPnP: SSDP answers, device descriptions, SOAP bodies, and router URLs.
+//! The text side of UPnP: SSDP answers, device descriptions, and router URLs.
 //!
 //! Adapted from `veil-portmap` (Veil, MIT OR Apache-2.0, same author).
 //!
@@ -7,14 +7,11 @@
 //! parser, and it does not need to be: unknown elements are skipped.
 //!
 //! Invariants:
-//! - What a router sent goes through [`plain`] before anything is read from it: a tag in a comment
-//!   or in CDATA is never taken for an element.
-//! - Only what is complete counts: a value has its closing tag, and an answer is a whole envelope
-//!   whose body holds one thing, the action's response or a fault ([`response`], [`error_code`]).
-//!   What is nested anywhere else in it, or cut off, says nothing.
-//! - Those elements count only in the namespaces UPnP gives them ([`Names`]), whatever the prefixes:
-//!   the envelope, its body and a fault in SOAP's, a response in that of the service that was asked,
-//!   an error in UPnP's own. Another service's answer says nothing about this one.
+//! - A description goes through [`plain`] before anything is read from it: a tag in a comment or in
+//!   CDATA is never taken for an element.
+//! - Only what is complete counts: a value has its closing tag.
+//! - What a router did is never read here: its answers to requests are [`super::soap`]'s, which is
+//!   strict. A description only says where to ask, and many aren't well-formed.
 //! - A router URL is `http://IPV4[:PORT]/PATH` with a printable ASCII path ([`RouterUrl`]).
 //!   No names (nothing to resolve or spoof), no `https`, no user info.
 //! - A control URL must be on the same address and port as the description that named it.
@@ -24,13 +21,6 @@
 
 use std::fmt;
 use std::net::Ipv4Addr;
-
-use super::names::Names;
-
-/// The namespace of a SOAP 1.1 envelope, its body and a fault.
-const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
-/// The namespace of a UPnP error in a fault.
-const CONTROL: &str = "urn:schemas-upnp-org:control-1-0";
 
 /// A router's URL, checked (see the module's invariants).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,123 +149,6 @@ fn valid_service(service: &str) -> bool {
     matches!(name, "WANIPConnection" | "WANPPPConnection") && version.len() == 1 && version.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// A SOAP request for `action` on `service` (checked by [`wan_service`]) with `args`, which
-/// are our own numbers, addresses and words, never text from the network.
-pub(super) fn soap(service: &str, action: &str, args: &[(&str, &str)]) -> String {
-    let mut body = String::new();
-    for (name, value) in args {
-        body.push_str(&format!("<{name}>{value}</{name}>"));
-    }
-    format!(
-        "<?xml version=\"1.0\"?>\r\n<s:Envelope xmlns:s=\"{SOAP}\" \
-         s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>\
-         <u:{action} xmlns:u=\"{service}\">{body}</u:{action}></s:Body></s:Envelope>\r\n"
-    )
-}
-
-/// The UPnP error code when a whole SOAP answer is a fault, such as 718 for a port already mapped.
-pub(super) fn error_code(answer: &str) -> Option<u16> {
-    let (names, fault) = entry(answer)?;
-    let names = fault.called("Fault")?.names(names, SOAP)?;
-    let detail = child(fault.inside, "detail")?;
-    let error = child(detail.inside, "UPnPError")?;
-    error.names(names.within(detail.attributes)?, CONTROL)?;
-    value(error.inside, "errorCode")?.parse().ok()
-}
-
-/// What a SOAP answer to `action` of `service` says: what is inside its `<actionResponse>`, which may
-/// be nothing (`<actionResponse/>`). None when the answer isn't one to `action`, is another service's,
-/// or was cut off anywhere: a web page, an empty body, a fault and half an envelope don't say that
-/// the router did it.
-pub(super) fn response<'a>(answer: &'a str, service: &str, action: &str) -> Option<&'a str> {
-    let (names, said) = entry(answer)?;
-    said.names(names, service)?;
-    (said.name.strip_suffix("Response") == Some(action)).then_some(said.inside)
-}
-
-/// The one element in the body of a SOAP answer, and the namespaces declared around it. The envelope
-/// is all there is in the answer.
-fn entry(answer: &str) -> Option<(Names<'_>, Element<'_>)> {
-    let envelope = only(answer)?.called("Envelope")?;
-    let names = envelope.names(Names::default(), SOAP)?;
-    let body = child(envelope.inside, "Body")?;
-    Some((body.names(names, SOAP)?, only(body.inside)?))
-}
-
-/// An element, and what is inside it.
-#[derive(Clone, Copy)]
-struct Element<'a> {
-    /// Its namespace prefix, empty for none.
-    prefix: &'a str,
-    /// Without that prefix.
-    name: &'a str,
-    attributes: &'a str,
-    inside: &'a str,
-}
-
-impl<'a> Element<'a> {
-    fn called(self, name: &str) -> Option<Self> {
-        (self.name == name).then_some(self)
-    }
-
-    /// The namespaces in force inside it, where `around` are around it; None unless it is in
-    /// `namespace` itself.
-    fn names(self, around: Names<'a>, namespace: &str) -> Option<Names<'a>> {
-        around.enter(namespace, self.prefix, self.attributes)
-    }
-}
-
-/// The text of the element called `name` directly inside `parent`, entities decoded.
-pub(super) fn value(parent: &str, name: &str) -> Option<String> {
-    child(parent, name).map(|e| e.inside).filter(|text| !text.contains('<')).map(|text| decode(text.trim()))
-}
-
-/// The element called `name` directly inside `parent`. None when there are two: they may say different
-/// things.
-fn child<'a>(parent: &'a str, name: &str) -> Option<Element<'a>> {
-    let mut named = children(parent)?.into_iter().filter_map(|e| e.called(name));
-    let found = named.next()?;
-    named.next().is_none().then_some(found)
-}
-
-/// The element directly inside `parent`, when there is one and no other.
-fn only(parent: &str) -> Option<Element<'_>> {
-    match children(parent)?[..] {
-        [only] => Some(only),
-        _ => None,
-    }
-}
-
-/// The elements directly inside `parent`. None when any tag in it isn't closed in its turn.
-fn children(parent: &str) -> Option<Vec<Element<'_>>> {
-    let mut found = Vec::new();
-    // Those that are open now, and the outermost one of them, whose inside isn't known yet.
-    let (mut open, mut outer): (Vec<&str>, Option<Tag<'_>>) = (Vec::new(), None);
-    let mut end = 0;
-    for tag in tags(parent) {
-        end = tag.after;
-        match tag.kind {
-            Kind::Opens => {
-                open.push(tag.name);
-                outer = outer.or(Some(tag));
-            }
-            Kind::Empty if open.is_empty() => found.push(tag.element("")),
-            Kind::Empty => {}
-            Kind::Closes => {
-                if open.pop() != Some(tag.name) {
-                    return None;
-                }
-                if open.is_empty() {
-                    let opening = outer.take()?;
-                    found.push(opening.element(&parent[opening.after..tag.start]));
-                }
-            }
-        }
-    }
-    // (A `<` after the last tag is one that was cut off.)
-    (open.is_empty() && !parent[end..].contains('<')).then_some(found)
-}
-
 /// `text` as sent by a device, without its comments and processing instructions, and with its CDATA
 /// as ordinary escaped text. One that never ends takes the rest of the text with it.
 pub(super) fn plain(text: &str) -> String {
@@ -343,21 +216,13 @@ enum Kind {
 }
 
 struct Tag<'a> {
-    /// As in [`Element`].
-    prefix: &'a str,
+    /// Without its namespace prefix.
     name: &'a str,
-    attributes: &'a str,
     kind: Kind,
     /// Where it starts, and where the text after it does. `<` and `>` are ASCII, so both are char
     /// boundaries.
     start: usize,
     after: usize,
-}
-
-impl<'a> Tag<'a> {
-    fn element(&self, inside: &'a str) -> Element<'a> {
-        Element { prefix: self.prefix, name: self.name, attributes: self.attributes, inside }
-    }
 }
 
 /// The tags in `text` ([`plain`]), in order.
@@ -374,9 +239,9 @@ fn tags(text: &str) -> impl Iterator<Item = Tag<'_>> {
             (None, None) => (inner, Kind::Opens),
         };
         let inner = inner.trim_start();
-        let (name, attributes) = inner.split_at(inner.find(char::is_whitespace).unwrap_or(inner.len()));
-        let (prefix, name) = name.rsplit_once(':').unwrap_or(("", name));
-        Some(Tag { prefix, name, attributes, kind, start, after: at })
+        let name = inner.split(char::is_whitespace).next()?;
+        let name = name.rsplit_once(':').map_or(name, |(_, local)| local);
+        Some(Tag { name, kind, start, after: at })
     })
 }
 
@@ -485,95 +350,5 @@ mod tests {
         assert_eq!(element(&plain("<!-- <c>1</c>"), "c"), None);
         let service = "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl</controlURL></service>";
         assert_eq!(wan_service(&plain(&format!("<!-- {service} -->"))), None);
-    }
-
-    const SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
-
-    /// An envelope that declares `u` for [`SERVICE`], with `inside` in its body.
-    fn said(inside: &str) -> String {
-        format!("<s:Envelope xmlns:s=\"{SOAP}\" xmlns:u=\"{SERVICE}\"><s:Body>{inside}</s:Body></s:Envelope>")
-    }
-
-    /// Only a whole answer to the action asked for says what the router did.
-    #[test]
-    fn only_a_whole_answer_to_the_action_counts() {
-        fn response<'a>(answer: &'a str, action: &str) -> Option<&'a str> {
-            super::response(answer, SERVICE, action)
-        }
-        for empty in [&format!("<v:AResponse xmlns:v=\"{SERVICE}\"/>"), &format!("<AResponse xmlns='{SERVICE}' />"), "<u:AResponse></u:AResponse>"] {
-            assert_eq!(response(&said(empty), "A"), Some(""), "{empty}");
-        }
-        let whole = said("<u:AResponse><b>1</b></u:AResponse>");
-        assert_eq!(response(&whole, "A"), Some("<b>1</b>"));
-        let headed = whole.replace("<s:Body>", "<s:Header><h/></s:Header><s:Body>");
-        assert_eq!(response(&headed, "A"), Some("<b>1</b>"), "a header is allowed");
-        for end in 0..whole.len() {
-            assert_eq!(response(&whole[..end], "A"), None, "cut off at {end}");
-        }
-        let nested = said("<s:Fault><detail><u:AResponse/></detail></s:Fault>");
-        let both = said("<u:AResponse/><s:Fault/>");
-        let bodies = said("<u:AResponse/></s:Body><s:Body><s:Fault/>");
-        let envelopes = said("<u:AResponse/>") + &said("<s:Fault/>");
-        let beside = said("<u:AResponse/>") + "<Fault/>";
-        let page = "<html><body>Sign in</body></html>";
-        for other in
-            ["", page, &said(""), &said("<u:BResponse/>"), &said("<s:Fault/>"), "<u:AResponse/>", &nested, &both, &bodies, &envelopes, &beside]
-        {
-            assert_eq!(response(other, "A"), None, "{other}");
-        }
-        assert_eq!(element("<port>479", "port"), None, "a value cut off");
-    }
-
-    /// The prefixes are the router's to choose. What they stand for isn't: an envelope that isn't
-    /// SOAP's, or an answer of another service, is no answer, and a fault that isn't SOAP's no refusal.
-    #[test]
-    fn an_answer_counts_only_in_its_own_namespaces() {
-        let answer = said("<u:AResponse/>");
-        let odd = format!(
-            "<SOAP-ENV:Envelope xmlns:SOAP-ENV='{SOAP}'><SOAP-ENV:Body><n.0:AResponse xmlns:n.0='{SERVICE}'/></SOAP-ENV:Body></SOAP-ENV:Envelope>"
-        );
-        assert_eq!(super::response(&odd, SERVICE, "A"), Some(""), "{odd}");
-
-        let fault = said(&format!("<s:Fault><detail><e:UPnPError xmlns:e='{CONTROL}'><errorCode>714</errorCode></e:UPnPError></detail></s:Fault>"));
-        assert_eq!(error_code(&fault), Some(714));
-        let own_body = |s: &str| s.replace("<s:Body>", "<s:Body xmlns:s=\"x\">");
-        for foreign in [
-            answer.replace(SOAP, "x"),
-            own_body(&answer),
-            answer.replace(SERVICE, "x"),
-            answer.replace("IPConn", "PPPConn"),
-            answer.replace("xmlns:u", "xmlns:v"),
-        ] {
-            assert_eq!(super::response(&foreign, SERVICE, "A"), None, "{foreign}");
-        }
-        for foreign in [fault.replace(SOAP, "x"), own_body(&fault), fault.replace(CONTROL, "x"), fault.replace("s:Fault", "u:Fault")] {
-            assert_eq!(error_code(&foreign), None, "{foreign}");
-        }
-    }
-
-    #[test]
-    fn soap_bodies_and_answers() {
-        let body = soap(SERVICE, "GetExternalIPAddress", &[]);
-        assert!(body.contains("<u:GetExternalIPAddress xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">"));
-        let answer = said(
-            "<u:GetExternalIPAddressResponse>\
-             <NewExternalIPAddress>81.2.69.160</NewExternalIPAddress>\
-             </u:GetExternalIPAddressResponse>",
-        );
-        let inside = response(&answer, SERVICE, "GetExternalIPAddress").unwrap();
-        assert_eq!(value(inside, "NewExternalIPAddress").as_deref(), Some("81.2.69.160"));
-        let fault = said(
-            "<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring>\
-             <detail><UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\">\
-             <errorCode>714</errorCode><errorDescription>NoSuchEntryInArray\
-             </errorDescription></UPnPError></detail></s:Fault>",
-        );
-        assert_eq!(error_code(&fault), Some(714));
-        for end in 0..fault.len() {
-            assert_eq!(error_code(&fault[..end]), None, "cut off at {end}");
-        }
-        for other in ["<a/>", "<errorCode>714</errorCode>", &answer.replace("81.2.69.160", "<errorCode>714</errorCode>")] {
-            assert_eq!(error_code(other), None, "{other}");
-        }
     }
 }

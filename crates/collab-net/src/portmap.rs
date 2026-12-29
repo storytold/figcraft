@@ -27,7 +27,7 @@
 //!   not ([`queue`]), so a late removal never takes the new mapping away. One that is still not done
 //!   after [`SETTLE`] makes the next fail: it asks the router for nothing.
 //! - The router did what it was asked only when it says so in a whole answer to that request
-//!   ([`text::response`]), whatever its HTTP status. An opening without that word is undone and
+//!   ([`soap::response`]), whatever its HTTP status. An opening without that word is undone and
 //!   never advertised; a removal without it is reported, unless the router then says the mapping
 //!   is gone or another device's ([`remove`]).
 //! - A port is asked for only once the router says nobody has it, and renewed only while nobody else
@@ -38,7 +38,9 @@
 //!   readable word on (it is reported instead).
 //! - An address is advertised only while the router confirms both the mapping and a public
 //!   address ([`Lease::good`]), and no longer once it says the mapping is gone and doesn't make it
-//!   again ([`Lease::lost`]); a mapping the router didn't remove is reported ([`Report::Kept`]).
+//!   again ([`Lease::lost`]). It is withdrawn before the router is asked to clean up, which may
+//!   take a while ([`Report::Withdrawn`]). A mapping the router didn't remove is reported
+//!   ([`Report::Kept`]).
 //!
 //! No child process ever runs here (a hidden one to read the routing table looks like malware).
 //!
@@ -51,9 +53,9 @@
 //! sharing stops; after a crash it stays until someone removes the "FigCraft" entry. Nothing
 //! listens behind it then. Remove it at the next start if that turns out to matter.
 
-mod names;
 mod queue;
 mod search;
+mod soap;
 mod text;
 
 use std::io::Read;
@@ -110,6 +112,9 @@ struct Failed {
 pub(crate) enum Report {
     /// The port is open at this address outside, on `router` (told again when the address changes).
     Open { at: SocketAddrV4, router: Ipv4Addr },
+    /// The address leads nobody here any more, and is no longer to be given out. The router is still
+    /// asked to close the port: [`Report::Failed`] follows once that is done.
+    Withdrawn,
     /// It isn't open, or no longer: why. The forward asks nothing more of the router, and
     /// only [`Report::Kept`] may follow.
     Failed(String),
@@ -154,6 +159,17 @@ impl Forward {
         find: impl FnOnce(&dyn Fn() -> bool) -> Result<Router, String> + Send + 'static,
         report: impl Fn(Report) + Send + 'static,
     ) -> std::io::Result<Self> {
+        Self::renewing(local, leaving, find, report, LIFETIME / 2)
+    }
+
+    /// The same, with its mapping renewed every `renew`.
+    fn renewing(
+        local: SocketAddrV4,
+        leaving: Arc<Leaving>,
+        find: impl FnOnce(&dyn Fn() -> bool) -> Result<Router, String> + Send + 'static,
+        report: impl Fn(Report) + Send + 'static,
+        renew: Duration,
+    ) -> std::io::Result<Self> {
         let address: Arc<Mutex<Option<SocketAddrV4>>> = Arc::default();
         let (stop, stopped) = channel();
         let (finished, done) = channel();
@@ -161,7 +177,7 @@ impl Forward {
         let place = leaving.enter(local.port(), done);
         std::thread::Builder::new().name("port-forward".into()).spawn(move || {
             if line.turn(place, local.port(), SETTLE) {
-                hold(local, find, &stopped, &|router, port| line.may_have(place, router, port), |r| {
+                hold(local, find, renew, &stopped, &|router, port| line.may_have(place, router, port), |r| {
                     *at.lock().unwrap_or_else(PoisonError::into_inner) = if let Report::Open { at, .. } = &r { Some(*at) } else { None };
                     report(r);
                 });
@@ -219,11 +235,12 @@ fn unfinished(leaving: &Leaving, limit: Duration) -> Vec<Kept> {
     open.into_iter().map(|(router, port)| Kept { router: router.to_string(), port, why: why.into() }).collect()
 }
 
-/// The thread of a [`Forward`]: open, renew until `stopped`, remove. `asking` hears of each port
-/// before the router is asked to open it.
+/// The thread of a [`Forward`]: open, renew every `renew` until `stopped`, remove. `asking` hears of
+/// each port before the router is asked to open it.
 fn hold(
     local: SocketAddrV4,
     find: impl FnOnce(&dyn Fn() -> bool) -> Result<Router, String>,
+    renew: Duration,
     stopped: &Receiver<()>,
     asking: &dyn Fn(Ipv4Addr, u16),
     report: impl Fn(Report),
@@ -261,12 +278,12 @@ fn hold(
     if !over() {
         report(Report::Open { at: lease.outside, router: home });
     }
-    let mut wait = LIFETIME / 2;
+    let mut wait = renew;
     while stopped.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
         let before = lease.outside;
         match lease.renew(&over) {
             Ok(()) => {
-                wait = LIFETIME / 2;
+                wait = renew;
                 if lease.outside != before && !over() {
                     report(Report::Open { at: lease.outside, router: home });
                 }
@@ -283,11 +300,14 @@ fn hold(
 /// Remove the mapping of `lease` on `router`, and report how it ended: `failed` when it wasn't
 /// stopped but failed, and a mapping the router kept.
 ///
-/// Reported only once this is done with the router: at [`Report::Failed`] the local port is given
-/// up, another session may take it and have the same port mapped, and a removal still to come would
-/// take that mapping away.
+/// The address is withdrawn at once, and the rest reported only when this is done with the router: at
+/// [`Report::Failed`] the local port is given up, another session may take it and have the same port
+/// mapped, and a removal still to come would take that mapping away.
 fn end(lease: Lease, router: Ipv4Addr, failed: Option<String>, report: impl Fn(Report)) {
     let port = lease.outside.port();
+    if failed.is_some() {
+        report(Report::Withdrawn);
+    }
     let closed = lease.close();
     if let Some(why) = failed {
         report(Report::Failed(why));
@@ -455,8 +475,8 @@ fn owner(router: &Router, port: u16, local: SocketAddrV4) -> Result<Owner, Strin
         Err(e) if e.code == Some(NO_ENTRY) => return Ok(Owner::Nobody),
         Err(e) => return Err(e.text),
     };
-    let client = text::value(&entry, "NewInternalClient").and_then(|c| c.parse::<Ipv4Addr>().ok());
-    let inside = text::value(&entry, "NewInternalPort").and_then(|p| p.parse::<u16>().ok());
+    let client = entry.get("NewInternalClient").and_then(|c| c.parse::<Ipv4Addr>().ok());
+    let inside = entry.get("NewInternalPort").and_then(|p| p.parse::<u16>().ok());
     match (client, inside) {
         (Some(client), Some(inside)) if SocketAddrV4::new(client, inside) == local => Ok(Owner::Us),
         (Some(_), Some(_)) => Ok(Owner::Other),
@@ -513,8 +533,8 @@ fn add(router: &Router, port: u16, local: SocketAddrV4, lease: Duration) -> Resu
 
 /// The router's outside address, when people outside can reach it.
 fn public_ip(router: &Router) -> Result<Ipv4Addr, String> {
-    let body = call(router, "GetExternalIPAddress", &[]).map_err(|e| e.text)?;
-    let ip = text::value(&body, "NewExternalIPAddress").and_then(|ip| ip.parse().ok());
+    let said = call(router, "GetExternalIPAddress", &[]).map_err(|e| e.text)?;
+    let ip = said.get("NewExternalIPAddress").and_then(|ip| ip.parse().ok());
     let ip: Ipv4Addr = ip.ok_or("the router gave no outside address")?;
     match is_public(ip) {
         true => Ok(ip),
@@ -525,20 +545,20 @@ fn public_ip(router: &Router) -> Result<Ipv4Addr, String> {
 /// Ask the router for `action`: what it says in its answer. An answer that doesn't say it did what it
 /// was asked is a failure, whatever its HTTP status: with a code only when it is a whole fault that
 /// names one, and without for anything else (a web page, half a reply).
-fn call(router: &Router, action: &str, args: &[(&str, &str)]) -> Result<String, Failed> {
+fn call(router: &Router, action: &str, args: &[(&str, &str)]) -> Result<soap::Values, Failed> {
     let sent = agent()
         .post(router.control.to_string())
         .header("SOAPAction", format!("\"{}#{action}\"", router.service))
         .content_type("text/xml; charset=\"utf-8\"")
-        .send(text::soap(&router.service, action, args));
+        .send(soap::request(&router.service, action, args));
     let mut response = sent.map_err(|e| Failed { code: None, text: format!("can't reach the router: {e}"), silent: true })?;
     let status = response.status().as_u16();
     // (An answer that never came to its end isn't the router's word that it is done.)
     let body = read(&mut response).map_err(|text| Failed { code: None, text, silent: true })?;
-    if let Some(said) = text::response(&body, &router.service, action).filter(|_| status == 200) {
-        return Ok(said.to_string());
+    if let Some(said) = soap::response(&body, &router.service, action).filter(|_| status == 200) {
+        return Ok(said);
     }
-    let code = text::error_code(&body);
+    let code = soap::error_code(&body);
     let text = match code {
         Some(CONFLICT) => TAKEN.into(),
         Some(606) => "the router doesn't let apps open ports (it is turned off in its settings)".into(),
@@ -553,8 +573,8 @@ fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(HTTP_TIMEOUT)).http_status_as_error(false).max_redirects(0).proxy(None).build().new_agent()
 }
 
-/// The body of an answer, without what isn't data in it ([`text::plain`]). `limit` counts what is
-/// sent, before it is decompressed, so what comes out has a limit of its own.
+/// The body of an answer. `limit` counts what is sent, before it is decompressed, so what comes out
+/// has a limit of its own.
 fn read(response: &mut ureq::http::Response<ureq::Body>) -> Result<String, String> {
     let mut body = String::new();
     let sent = response.body_mut().with_config().limit(MAX_BODY).reader();
@@ -562,7 +582,7 @@ fn read(response: &mut ureq::http::Response<ureq::Body>) -> Result<String, Strin
     if body.len() as u64 > MAX_BODY {
         return Err("the router's answer is too long".into());
     }
-    Ok(text::plain(&body))
+    Ok(body)
 }
 
 /// An address anyone on the internet can send to. Two that aren't, whatever they look like: those

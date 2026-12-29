@@ -257,6 +257,16 @@ pub(super) fn outside_now(s: &mut Session, id: SessionId, attempt: u32, r: std::
     }
 }
 
+/// The outside address of private session `id`, asked for as `attempt`, is dead: its unused invites
+/// name it no longer. The router is still asked to close the port, so why comes later
+/// ([`outside_now`]), and until then the session waits for its router again.
+pub(super) fn outside_lost(s: &mut Session, id: SessionId, attempt: u32) {
+    let open = |p: &Private| p.attempt == attempt && matches!(p.outside, Outside::Open(_));
+    if s.live.sessions.get(&id).and_then(|l| l.private.as_ref()).is_some_and(open) {
+        set_outside(s, id, Outside::Asking);
+    }
+}
+
 /// The outside port in an address the router gave.
 pub(super) fn port_of(address: &str) -> Option<u16> {
     address.parse::<std::net::SocketAddr>().ok().map(|a| a.port())

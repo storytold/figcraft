@@ -3270,6 +3270,7 @@ dependencies = [
  "log",
  "proptest",
  "ring",
+ "roxmltree 0.21.2",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",

@@ -90,6 +90,43 @@ fn an_answer_in_foreign_namespaces_isnt_the_routers_word() {
     }
 }
 
+/// An answer that says two things, or isn't well-formed, says nothing about the removal or about whose
+/// the port is: the mapping is there, it isn't touched on a guess, and that is told.
+#[test]
+fn an_answer_that_says_two_things_isnt_the_routers_word() {
+    let done = said("DeletePortMapping", "");
+    let refused = fault(501);
+    let body = |answer: &str| answer.split_once("<s:Body>").unwrap().1.split_once("</s:Body>").unwrap().0.to_string();
+    let gone = fault(NO_ENTRY);
+    let whose = |more: &str| {
+        let ours = format!("<NewInternalPort>{}</NewInternalPort><NewInternalClient>{}</NewInternalClient>", LOCAL.port(), LOCAL.ip());
+        said("GetSpecificPortMappingEntry", &format!("{ours}{more}"))
+    };
+    let removal = [
+        done.replace("</s:Body>", &format!("</s:Body><s:Body>{}</s:Body>", body(&refused))),
+        done.replace("</s:Body>", &format!("{}</s:Body>", body(&refused))),
+        format!("{done} but it failed"),
+        done.replace("</s:Body>", "</u:Body>"),
+    ];
+    let lookup = [
+        gone.replace("</s:Body>", &format!("</s:Body><s:Body>{}</s:Body>", body(&whose("")))),
+        gone.replace("<errorCode>", "<errorCode xmlns=\"urn:other\">"),
+        gone.replace("</errorCode>", "</errorCode><errorCode>501</errorCode>"),
+        whose("<NewInternalClient>192.168.1.77</NewInternalClient>"),
+        whose("<NewInternalPort>8080</NewInternalPort>"),
+    ];
+    let odd = |action| move |body: String| Odd { action, body: Some(body), acts: false };
+    for odd in removal.map(odd("DeletePortMapping")).into_iter().chain(lookup.map(odd("GetSpecificPortMappingEntry"))) {
+        let (r, home) = router(at_home(Home::default()));
+        let (f, opened, more) = forward_and_more(r);
+        opened.unwrap();
+        home.lock().unwrap().odd = Some(odd.clone());
+        close(f);
+        assert!(kept(&more), "{:?}", odd.body);
+        assert!(!home.lock().unwrap().open.is_empty(), "{:?}", odd.body);
+    }
+}
+
 /// The router started again: it says the mapping is gone, and doesn't make it again (it refuses, or
 /// gives no answer). The address leads nobody here, so the forward gives up at once. While the
 /// mapping is there, a refusal only makes it try again.

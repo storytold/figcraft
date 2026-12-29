@@ -182,6 +182,7 @@ pub(super) fn forward_and_more(router: Router) -> (Forward, Result<SocketAddrV4,
     let first = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
         Report::Open { at, .. } => Ok(at),
         Report::Failed(why) | Report::Kept { why, .. } => Err(why),
+        Report::Withdrawn => Err("withdrawn".into()),
     };
     (f, first, rx)
 }
@@ -454,6 +455,10 @@ fn a_forward_that_failed_has_nothing_left_to_remove() {
         let lease = Lease::open(r.clone(), public_ip(&r).unwrap(), LOCAL, &|| false, &|_| ()).unwrap();
         let said = Mutex::new(Vec::new());
         end(lease, at, Some("no answer".into()), |report| {
+            if report == Report::Withdrawn {
+                assert!(said.lock().unwrap().is_empty() && !home.lock().unwrap().open.is_empty(), "first of all");
+                return;
+            }
             // As another session would, once it has the port.
             if matches!(report, Report::Failed(_)) && !keeps {
                 assert!(home.lock().unwrap().open.is_empty(), "removed before it is told");

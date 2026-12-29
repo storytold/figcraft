@@ -456,6 +456,7 @@ fn reporter(attempt: u32, inbox: Inbox, after: Option<Inbox>, over: Arc<Mutex<bo
             Report::Open { at, router } => {
                 inbox.push(Event::Outside { attempt, result: Ok(Opened { address: at.to_string(), router: router.to_string() }) });
             }
+            Report::Withdrawn => inbox.push(Event::OutsideLost { attempt }),
             Report::Failed(why) => inbox.push(Event::Outside { attempt, result: Err(why) }),
         }
     }
