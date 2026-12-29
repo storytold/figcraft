@@ -761,22 +761,27 @@ fn truncate_strings(value: &mut Value, cap: usize) {
             }
         }
         Value::Object(map) => {
-            for (_, item) in map {
-                truncate_strings(item, cap);
+            for (key, item) in map {
+                if !matches!(key.as_str(), "id" | "status" | "variant") {
+                    truncate_strings(item, cap);
+                }
             }
         }
         _ => {}
     }
 }
 
-fn bounded_report(mut value: Value) -> Value {
-    for cap in [1024usize, 256, 64] {
-        if serde_json::to_string(&value).map_or(usize::MAX, |s| s.len()) <= MAX_REPORT_BYTES {
-            return value;
+fn bounded_report(mut value: Value) -> Result<Value> {
+    for cap in [None, Some(1024), Some(256), Some(64), Some(32), Some(16)] {
+        if let Some(cap) = cap {
+            truncate_strings(&mut value, cap);
         }
-        truncate_strings(&mut value, cap);
+        let bytes = serde_json::to_string(&value).map_err(|e| format!("Could not serialize watchface report: {e}"))?.len();
+        if bytes <= MAX_REPORT_BYTES {
+            return Ok(value);
+        }
     }
-    value
+    Err("Watchface report still exceeds 8 MiB after shortening display text".into())
 }
 
 fn run_with(engine: EngineCall, selection: &[u64], inside: bool) -> Result<Value> {
@@ -815,7 +820,7 @@ fn run_with(engine: EngineCall, selection: &[u64], inside: bool) -> Result<Value
         "warnings": warns,
         "truncated": truncated,
         "skippedNonFrame": skipped_non_frame,
-    }));
+    }))?;
     notify(&format!("Watchface check: {} frame(s), {} fail(s), {} warning(s){partial_note}{skipped_note}", frames.len(), fails, warns));
     Ok(report)
 }
@@ -1425,7 +1430,7 @@ mod tests {
             figcraft_plugin_sdk::serde_json::to_string(&worst).expect("serializes").len() > super::MAX_REPORT_BYTES,
             "the fixture really is over budget"
         );
-        let bounded = super::bounded_report(worst);
+        let bounded = super::bounded_report(worst).expect("report fits");
         assert!(figcraft_plugin_sdk::serde_json::to_string(&bounded).expect("serializes").len() <= super::MAX_REPORT_BYTES, "bounded under the cap");
         assert_eq!(bounded["frames"].as_array().map(Vec::len), Some(1400), "every frame survives bounding");
     }
@@ -1467,7 +1472,7 @@ mod tests {
         );
         let initial = super::serde_json::to_string(&report).expect("serializes").len();
         assert!(initial > super::MAX_REPORT_BYTES);
-        let bounded = super::bounded_report(report);
+        let bounded = super::bounded_report(report).expect("report fits");
         let bytes = super::serde_json::to_string(&bounded).expect("serializes").len();
         eprintln!("report bytes: {initial} before, {bytes} after");
         assert!(bytes <= super::MAX_REPORT_BYTES, "oversized report: {bytes} bytes");
@@ -1496,7 +1501,14 @@ mod tests {
     fn a_small_report_is_unchanged() {
         let report =
             super::json!({"frames": [{"name": "S01_ACTIVE", "checks": [{"id": "size", "status": "pass", "detail": "S01_ACTIVE is 466x466"}]}]});
-        assert_eq!(super::bounded_report(report.clone()), report);
+        assert_eq!(super::bounded_report(report.clone()).expect("report fits"), report);
+    }
+
+    #[test]
+    fn a_report_that_cannot_fit_without_changing_ids_is_rejected() {
+        // Synthetic fixed data alone exceeds the limit. Never shorten identifiers to fit.
+        let report = super::json!({"frames": [{"checks": [{"id": "x".repeat(super::MAX_REPORT_BYTES), "status": "pass"}]}]});
+        assert!(matches!(super::bounded_report(report), Err(message) if message.contains("8 MiB")));
     }
 
     #[test]
