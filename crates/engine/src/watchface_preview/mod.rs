@@ -3,6 +3,7 @@
 pub mod core;
 pub mod geometry;
 pub mod owner;
+pub mod playback;
 
 use self::core::{Candidate, Capabilities, FaceMode, FrameError, LayerId, Mode, PointMilli, Preview, PreviewData, Role};
 use self::geometry::{Calibration, GeometryError};
