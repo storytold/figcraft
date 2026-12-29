@@ -59,6 +59,19 @@ impl Session {
     /// or its error. A command already waiting is cancelled first: one job per command.
     pub fn start_background(&mut self, id: &str, params: Value) -> Result<Option<Value>> {
         self.cancel_background(id);
+        self.start_job(id, params)
+    }
+
+    /// [`start_background`](Self::start_background) for a command that acts on one thing named by
+    /// its params (a link card's preview): only the same command with the same params on the same
+    /// file is replaced; the others (another card's) keep waiting alongside it.
+    pub fn start_background_each(&mut self, id: &str, params: Value) -> Result<Option<Value>> {
+        let doc = self.ds().ok().map(|d| d.uid);
+        self.background.jobs.retain(|j| !(j.command == id && j.params == params && j.doc == doc));
+        self.start_job(id, params)
+    }
+
+    fn start_job(&mut self, id: &str, params: Value) -> Result<Option<Value>> {
         self.background.next += 1;
         let job =
             Job { id: self.background.next, command: id.to_string(), params, doc: self.ds().ok().map(|d| d.uid), answers: Vec::new(), out: None };

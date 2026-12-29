@@ -46,26 +46,38 @@ use crate::join::{ENDED, RESTARTING};
 use crate::net::{Bucket, Duplex, Meter, NetLimits, Readers, config, shutdown};
 use crate::throttle::{PRESENCE_INTERVAL, Throttle, earliest};
 
+mod ask;
 mod backend;
 mod conn;
+mod door;
 mod hosting;
 mod limits;
+mod lobby;
 mod queue;
 
 pub use backend::{Backend, Closing, Handled, OpenFile};
 pub use conn::{SIGNAL_BURST, SIGNAL_RATE};
 use conn::{encode, reason, refuse, refused};
+pub(crate) use door::{Door, Shutter};
 pub use hosting::Hosting;
 pub(crate) use hosting::{Local, clean_name};
 pub use limits::{Admission, Block, ip_blocks, ip_key};
 pub use queue::wide_block;
 #[cfg(test)]
 use queue::{BlockUse, Blocks};
-use queue::{Charges, HubIn, InFlight, Line, Out, Push};
+use queue::{Charges, HubIn, InFlight, Line, Out, Push, Written};
 
 /// Most messages the hub handles before it sends what they produced (bounds the delay a burst
 /// adds).
 const BURST: usize = 256;
+
+/// A plugin's bundle sent to a client that says when it has one: counted once its writer has
+/// written it (`written`) and the client has said it has it (`received`), in either order.
+struct Delivery {
+    id: String,
+    written: bool,
+    received: bool,
+}
 
 /// What a connection is for.
 enum Kind {
@@ -78,8 +90,10 @@ enum Kind {
     /// Using `file`'s team library through link `link` of `access` (revoking it disconnects).
     Library { file: String, access: Access, link: Option<String> },
     /// Using the plugin directory; `publisher`: with the server's key; `reads`: what its client
-    /// reads of an entry (`message::PLUGIN_HOSTS`, `message::PLUGIN_TEAM_LIBRARIES`).
-    Plugins { publisher: bool, reads: message::PluginReads },
+    /// reads of an entry (`message::PLUGIN_HOSTS`, `message::PLUGIN_TEAM_LIBRARIES`,
+    /// `message::PLUGIN_INSTALLS`); `delivery`: the bundle sent last to a client that says when it
+    /// has one, until it is counted.
+    Plugins { publisher: bool, reads: message::PluginReads, delivery: Option<Delivery> },
     /// Publishing without the key, or managing the file `owns` with its owner token; `comments`:
     /// its client reads comment links; `expiry`: link expiry.
     Hosting { owns: Option<String>, comments: bool, expiry: bool },
@@ -92,6 +106,10 @@ struct Pending {
     ip: IpAddr,
     /// Told when it is taken in.
     admitted: SyncSender<()>,
+    /// Its TLS session's code.
+    code: Option<String>,
+    /// The way it came in: nobody is let in by one that was shut meanwhile ([`door`]).
+    way: door::Way,
 }
 
 /// A connection the hub took in.
@@ -168,14 +186,17 @@ struct Hub<B> {
     /// Addresses ([`ip_key`]) removed from each open file: they can't join it again until its
     /// session closes (the file is closed or removed; the entry goes with it).
     barred: HashMap<String, HashSet<IpAddr>>,
+    /// A private session: who waits to be let in, and its invites.
+    lobby: Option<lobby::Lobby>,
 }
 
 impl<B: Backend> Hub<B> {
     fn run(mut self, rx: &Receiver<HubIn>) {
         'run: loop {
-            // Presence held back, and whatever the backend does on its own (letting go of a file
-            // everyone left): both come due without anyone connecting.
-            let due = earliest(self.rooms.values().flat_map(|r| r.throttles.values().map(Throttle::due)).chain([self.backend.wake_at()]));
+            // Presence held back, whoever waits in the lobby, and whatever the backend does on its own
+            // (letting go of a file everyone left): all come due without anyone connecting.
+            let throttles = self.rooms.values().flat_map(|r| r.throttles.values().map(Throttle::due));
+            let due = earliest(throttles.chain(self.lobby.iter().map(lobby::Lobby::due)).chain([self.backend.wake_at()]));
             let first = match due {
                 Some(d) => match rx.recv_timeout(d.saturating_duration_since(Instant::now())) {
                     Ok(m) => Some(m),
@@ -209,17 +230,22 @@ impl<B: Backend> Hub<B> {
             Closing::Ended => (CloseCode::Away, ENDED),
             Closing::Restarting => (CloseCode::Restart, RESTARTING),
         };
-        for c in self.conns.values() {
-            if c.out.tx.try_send(Out::Close(code, why.into())).is_err() {
-                shutdown(&c.sock);
+        let waiting = self.lobby.iter().flat_map(lobby::Lobby::lines);
+        for (out, sock) in self.conns.values().map(|c| (&c.out, &c.sock)).chain(waiting) {
+            if out.tx.try_send(Out::Close(code, why.into())).is_err() {
+                shutdown(sock);
             }
         }
     }
 
     fn handle(&mut self, m: HubIn) {
         match m {
-            HubIn::Open { conn, ip, first, out, sock, bytes, admitted } => {
+            HubIn::Open { conn, ip, first, out, sock, bytes, admitted, code, way } => {
                 self.in_flight.give(bytes);
+                if way.is_shut() {
+                    log::info!("event=refused ip={ip} reason=other_networks_off");
+                    return refuse(&out, door::SHUT);
+                }
                 // The operator (with the server key) gets in from anywhere; everyone else is
                 // checked (blocked addresses, connection rates).
                 let operator = matches!(&first, ClientMsg::Manage(m) if self.backend.manage(&m.key).is_ok());
@@ -227,8 +253,9 @@ impl<B: Backend> Hub<B> {
                     log::info!("event=refused ip={ip} reason={why:?}");
                     return refuse(&out, &why);
                 }
-                let c = Pending { out, sock, ip, admitted };
+                let c = Pending { out, sock, ip, admitted, code, way };
                 match first {
+                    ClientMsg::Hello(hello) if self.lobby.is_some() => self.knock(conn, hello, c),
                     ClientMsg::Hello(hello) => self.join(conn, hello, c),
                     ClientMsg::Manage(m) => self.manage(conn, &m, c),
                     ClientMsg::OpenLibrary(o) => self.open_library(conn, o, c),
@@ -261,6 +288,7 @@ impl<B: Backend> Hub<B> {
                     self.client_message(&file, id, msg, None);
                 }
             }
+            HubIn::Written(w) => self.written(w),
             HubIn::Remove(id) => {
                 if let Some(file) = self.local.clone()
                     && let Err(why) = self.remove_peer(&file, id)
@@ -268,12 +296,21 @@ impl<B: Backend> Hub<B> {
                     log::info!("live session: couldn't remove client {id}: {why}");
                 }
             }
+            HubIn::Invite { id, token, access, kept } => {
+                kept.answer(|| self.invite(id, token, access));
+            }
+            HubIn::Answer { request, admit, done } => {
+                done.answer(|| self.answer_knock(request, admit));
+            }
+            HubIn::DoorShut => self.door_shut(),
             #[cfg(test)]
             HubIn::Cut => {
                 for c in self.conns.values() {
                     shutdown(&c.sock);
                 }
             }
+            #[cfg(test)]
+            HubIn::Hold(until) => drop(until.recv()),
             HubIn::Stop => {}
         }
     }
@@ -331,10 +368,44 @@ impl<B: Backend> Hub<B> {
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
                 _ => self.kick(&[conn], "only library requests are spoken on this connection"),
             },
-            Some(Kind::Plugins { publisher, reads }) => match msg {
+            Some(Kind::Plugins { publisher, reads, .. }) => match msg {
+                // The client has the bundle sent last in full: once its writer has written it
+                // too, a completed download.
+                ClientMsg::Plugins(PluginReq::Received { id }) => {
+                    let written = match self.delivery(conn) {
+                        Some(Some(d)) if d.id == id && !d.received => {
+                            d.received = true;
+                            d.written
+                        }
+                        _ => return self.answer(conn, &ServerMsg::Plugins(Box::new(PluginReply::Noted { installs: None }))),
+                    };
+                    // Otherwise answered when the writer says it wrote the bundle.
+                    if written {
+                        self.delivered(conn, ip, &id);
+                    }
+                }
                 ClientMsg::Plugins(req) => {
                     let reply = self.backend.plugins(ip, *publisher, req).for_client(*reads);
+                    let bundle = match &reply {
+                        PluginReply::Bundle { entry, .. }
+                        | PluginReply::BundleWithHosts { entry, .. }
+                        | PluginReply::BundleWithTeamLibraries { entry, .. }
+                        | PluginReply::BundleWithInstalls { entry, .. } => Some(entry.id.clone()),
+                        _ => None,
+                    };
+                    // A client sent the count with its bundle also says when it has it.
+                    let confirms = matches!(reply, PluginReply::BundleWithInstalls { .. });
+                    if let Some(slot) = self.delivery(conn) {
+                        *slot = bundle.clone().filter(|_| confirms).map(|id| Delivery { id, written: false, received: false });
+                    }
                     self.answer(conn, &ServerMsg::Plugins(Box::new(reply)));
+                    // The writer reports the bundle once it is written and flushed (never if the
+                    // connection fails first; a full queue loses the report, not the download).
+                    if let Some(id) = bundle
+                        && let Some(c) = self.conns.get(&conn)
+                    {
+                        let _ = c.out.tx.try_send(Out::Written(Written::Plugin { conn, ip, id, confirms }));
+                    }
                 }
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
                 _ => self.kick(&[conn], "only plugin directory requests are spoken on this connection"),
@@ -394,7 +465,7 @@ impl<B: Backend> Hub<B> {
         self.outbox.extend(outs.into_iter().map(|o| (file.to_string(), o)));
     }
 
-    fn join(&mut self, conn: u64, mut hello: Hello, c: Pending) {
+    fn join(&mut self, conn: u64, hello: Hello, c: Pending) {
         let admission = match self.backend.admit(&hello.file, &hello.token) {
             Ok(a) => a,
             Err(why) => return refuse(&c.out, &why),
@@ -403,6 +474,12 @@ impl<B: Backend> Hub<B> {
             log::info!("event=refused ip={} reason=removed", c.ip);
             return refuse(&c.out, BARRED);
         }
+        self.seat(conn, hello, c, admission);
+    }
+
+    /// Put connection `c`, admitted with `admission`, in the session its hello names: its client
+    /// id (`None`: the session refused it, and it was told).
+    fn seat(&mut self, conn: u64, mut hello: Hello, c: Pending, admission: Admission) -> Option<u32> {
         let hosting = reads_hosting(&hello.client_version);
         let notices = message::reads_library_notices(&hello.client_version);
         let packed = message::reads_packed(&hello.client_version);
@@ -414,11 +491,14 @@ impl<B: Backend> Hub<B> {
                 Ok(server) => {
                     self.rooms.insert(file.clone(), Room::new(server));
                 }
-                Err(why) => return refuse(&c.out, &why),
+                Err(why) => {
+                    refuse(&c.out, &why);
+                    return None;
+                }
             }
         }
         let info = if hosting { self.backend.hosting(&file) } else { None };
-        let Some(room) = self.rooms.get_mut(&file) else { return };
+        let room = self.rooms.get_mut(&file)?;
         // Colours: the first one nobody has.
         let taken: Vec<&str> = room.server.peers().map(|p| p.color.as_str()).collect();
         let color = PEOPLE.iter().find(|c| !taken.contains(c)).copied().unwrap_or(PEOPLE[taken.len() % PEOPLE.len()]);
@@ -453,14 +533,17 @@ impl<B: Backend> Hub<B> {
                     Conn { out: c.out, sock: c.sock, kind: Kind::Joined { file: file.clone(), id, link: admission.link, notices }, ip: c.ip },
                 );
                 self.queue(&file, more);
+                Some(id)
             }
             Err(ServerMsg::Refused { reason }) => {
                 refuse(&c.out, &reason);
                 self.close_if_empty(&file);
+                None
             }
             Err(_) => {
                 refuse(&c.out, "refused");
                 self.close_if_empty(&file);
+                None
             }
         }
     }
@@ -484,6 +567,9 @@ impl<B: Backend> Hub<B> {
             shutdown(&c.sock);
         }
         self.gone(conn);
+        if let Some(l) = self.lobby.as_mut() {
+            l.revoke(id);
+        }
         Ok(())
     }
 
@@ -577,7 +663,46 @@ impl<B: Backend> Hub<B> {
         }
         let reads = message::plugin_reads(&o.client_version);
         let ready = PluginReply::Ready { publisher }.for_client(reads);
-        self.take_in(conn, c, Kind::Plugins { publisher, reads }, &ServerMsg::Plugins(Box::new(ready)));
+        self.take_in(conn, c, Kind::Plugins { publisher, reads, delivery: None }, &ServerMsg::Plugins(Box::new(ready)));
+    }
+
+    /// Plugin directory connection `conn`'s bundle on its way (`None` inside: none waits).
+    fn delivery(&mut self, conn: u64) -> Option<&mut Option<Delivery>> {
+        match self.conns.get_mut(&conn) {
+            Some(Conn { kind: Kind::Plugins { delivery, .. }, .. }) => Some(delivery),
+            _ => None,
+        }
+    }
+
+    /// A connection's writer wrote out a plugin's bundle in full. From a client that doesn't say
+    /// when it has a bundle, that is a completed download; from one that does, it is once the
+    /// client has said so too.
+    fn written(&mut self, w: Written) {
+        let Written::Plugin { conn, ip, id, confirms } = w;
+        if !confirms {
+            self.backend.plugin_sent(ip, &id);
+            return;
+        }
+        let received = match self.delivery(conn) {
+            Some(Some(d)) if d.id == id && !d.written => {
+                d.written = true;
+                d.received
+            }
+            _ => false,
+        };
+        if received {
+            self.delivered(conn, ip, &id);
+        }
+    }
+
+    /// Both the writer and the client say connection `conn` delivered plugin `id`'s bundle: count
+    /// it and answer the client's [`PluginReq::Received`] with the plugin's count.
+    fn delivered(&mut self, conn: u64, ip: IpAddr, id: &str) {
+        if let Some(slot) = self.delivery(conn) {
+            *slot = None;
+        }
+        let installs = self.backend.plugin_sent(ip, id);
+        self.answer(conn, &ServerMsg::Plugins(Box::new(PluginReply::Noted { installs })));
     }
 
     /// An open hosting connection: what the server says about its hosting, then publishing (when
@@ -788,6 +913,7 @@ impl<B: Backend> Hub<B> {
     }
 
     fn flush_due(&mut self, now: Instant) {
+        self.tend_lobby(now);
         let mut outs = Vec::new();
         for (file, room) in &mut self.rooms {
             let due: Vec<(u32, Presence)> = room.throttles.iter_mut().filter_map(|(id, t)| t.take_due(now).map(|p| (*id, p))).collect();

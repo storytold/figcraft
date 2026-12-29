@@ -15,10 +15,12 @@ Simplified.
 `pref.language {language}` does the same from the CLI, MCP and the control channel.
 
 The catalogs: English (`en`, the source), and Spanish (`es`, with the Latin American overlay
-`es-419`), French (`fr`), German (`de`), Dutch (`nl`), Brazilian Portuguese (`pt-BR`), Japanese
-(`ja`), Korean (`ko`), Simplified Chinese (`zh-Hans`), Traditional Chinese (`zh-Hant`), Czech
+`es-419`), French (`fr`), German (`de`), Dutch (`nl`), Brazilian Portuguese (`pt-BR`), Korean
+(`ko`), Simplified Chinese (`zh-Hans`), Traditional Chinese (`zh-Hant`), Czech
 (`cs`), Indonesian (`id`), Finnish
-(`fi`), Bengali (`bn`), Italian (`it`), Vietnamese (`vi`), Thai (`th`), Bosnian (`bs`) and Hindi (`hi`), machine-drafted and waiting for native speakers' review. Polish (`pl`,
+(`fi`), Bengali (`bn`), Italian (`it`), Vietnamese (`vi`), Thai (`th`), Bosnian (`bs`) and Hindi (`hi`), machine-drafted and waiting for native speakers' review. Japanese (`ja`, 日本語) was
+machine-drafted, then completed with AI assistance (native-speaker review still pending), and stays a
+draft until a maintainer changes its status. Polish (`pl`,
 Polski) was reviewed and approved by Lucas (@lukasz-sklad). Georgian (`ka`) was written with AI
 assistance and reviewed by a native speaker, and stays a draft until a maintainer changes its status.
 Russian (`ru`, Русский) was reviewed and approved by VanTan; its catalog keeps Frame and
@@ -38,6 +40,15 @@ maintainer changes its status.
   `[menu]`, the few menu items the main menu words differently from the command (the Select matching
   submenu's "Fill" for "Select same fill"). Command ids, the CLI, MCP and control-channel output stay
   English.
+- **`[engine]`** translates the engine's refusals that the app shows as toasts (a board command on
+  a design file, prototyping or Developer Mode on a board, an edit of a library copy, a view-only or
+  comment-only live file, a file being published, an earlier version on the canvas) by stable key:
+  `"live.viewOnly" = "…"`. The keys and their English text are `MESSAGES` in
+  `crates/engine/src/error.rs`; `en.toml` has no `[engine]` table, since English comes from the
+  engine. The toast wraps the reason in the `[ui]` strings
+  ``"command `{command}` is not available right now: {why}"`` and, for a step of a batch,
+  `"step {step}: {why}"`. A key a catalog lacks reads the engine's English; the CLI, MCP and the
+  control channel (`lastError` and the notifications in `ui.inspect` too) always read English.
 - `[meta] name` is the language's own name (the picker shows it untranslated); `[meta] status` marks
   a draft (the Preferences window says so).
 - A **regional overlay** (`es-419.toml`: a code with a region whose language has a catalog) lists
@@ -177,7 +188,7 @@ checks of long labels in the right panel.
 1. Copy `crates/ui-egui/locales/es.toml` to `<code>.toml` (a BCP 47 code: `fr`, `pt-BR`, `ja`) and
    set `[meta] name` and `status = "draft — needs native review"`.
 2. Translate every value; keep the keys. Keep `{placeholders}` exactly, "…" where English has it,
-   brand names and keyboard glyphs. English labels of commands: `figcraft-cli commands`.
+   brand names and keyboard glyphs. English labels of commands: `figcraft-cli commands --all`.
 3. Plurals: give `one` only if the language has a singular form (Japanese, Korean, Chinese and
    Vietnamese give only `other`). `other` is required; `one`, `few` and `many` are optional. `trn` picks `one` for
    1 (also 0 in French, Brazilian Portuguese and Hindi). Russian uses `one` for 1, 21, 31… except 11;

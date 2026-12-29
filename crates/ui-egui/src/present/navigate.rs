@@ -1,4 +1,4 @@
-use super::scroll::{apply_scroll, clamp_scroll, fit_viewport, page_settings, raise_fixed, viewport};
+use super::scroll::{apply_scroll, clamp_scroll, fit_viewport, raise_fixed};
 use super::{
     Action, Anim, Arc, Document, Easing, HashMap, HashSet, NodeId, Presenter, Scroller, Snapshot, Transition, Trigger, Value, VecDeque, Visit, json,
 };
@@ -45,6 +45,10 @@ impl Presenter {
             return;
         }
         let first = self.source.is_none();
+        // Use the starting page until it's deleted, then keep the surviving screen's page.
+        if self.settings_page.is_none_or(|page| !doc.pages.contains(&page)) {
+            self.settings_page = doc.page_of(self.current).or_else(|| doc.page_of(self.start));
+        }
         self.source = Some(doc.clone());
         let copy = Document::clone(doc);
         self.original = Some(copy.clone());
@@ -52,6 +56,7 @@ impl Presenter {
         self.relayout();
         if first {
             self.arrived = now;
+            self.timeline_since = now;
             return;
         }
         if !doc.contains(self.current) {
@@ -73,7 +78,7 @@ impl Presenter {
         // The edit's playback options replace what video actions set.
         self.reset_media(now);
         self.scroll.retain(|f, _| doc.contains(*f));
-        if let Some(laid) = self.doc.as_ref() {
+        if let Some(laid) = self.base() {
             let clamped: Vec<(NodeId, (f64, f64))> = self.scroll.iter().map(|(f, s)| (*f, clamp_scroll(*s, self.range(laid, *f)))).collect();
             self.scroll.extend(clamped);
         }
@@ -94,7 +99,15 @@ impl Presenter {
         }
         self.uses_pads = d.as_ref().is_some_and(figcraft_doc::proto::uses_gamepad);
         self.doc = d;
+        self.replay_timelines();
+    }
+
+    /// The timelines play on the current layout, for the screen shown.
+    fn replay_timelines(&mut self) {
         self.rev += 1;
+        self.timeline_frames.clear();
+        self.animated = None;
+        self.step_timelines();
     }
 
     /// After an action changed layers of `design` (since `before`): text resizes to what it shows,
@@ -116,17 +129,23 @@ impl Presenter {
         }
     }
 
-    /// The player's document with scroll offsets applied and the presented frame sized to the
-    /// device's screen (cached per revision).
+    /// The player's document with the Motion timelines shown at the player's clock, scroll offsets
+    /// applied and the presented frame sized to the device's screen (cached per revision; a
+    /// timeline's next frame is a new one).
     pub(crate) fn display(&mut self) -> Option<Document> {
+        self.step_timelines();
         if let Some((r, d)) = &self.display
             && *r == self.rev
         {
             return Some(d.clone());
         }
-        let doc = self.doc.as_ref()?;
-        let mut d = apply_scroll(doc, &self.scroll);
-        if let Some(vp) = self.screen(doc) {
+        // After the timeline step and the layout's screen, either of which may narrow a range.
+        self.clamp_settled_scroll();
+        // The timeline first: scrolling then moves the animated layers with their frame, and the
+        // screen clips the frame at its animated size.
+        let shown = self.base()?;
+        let mut d = apply_scroll(shown, &self.scroll);
+        if let Some(vp) = self.screen(shown) {
             fit_viewport(&mut d, self.current, vp);
         }
         self.apply_media(&mut d);
@@ -136,8 +155,9 @@ impl Presenter {
 
     /// The player's state for `ui.inspect`.
     pub fn inspect(&self) -> Value {
-        let doc = self.doc.as_ref();
+        let doc = self.base();
         let pan = self.offset(Scroller::View);
+        let settings = doc.map(|d| self.settings(d)).unwrap_or_default();
         json!({
             "current": self.current,
             "name": doc.and_then(|d| d.node(self.current)).map(|n| n.name.as_str()),
@@ -146,9 +166,9 @@ impl Presenter {
             "overlays": self.overlays.iter().map(|o| o.id).collect::<Vec<_>>(),
             "scroll": self.scroll.get(&self.current).map_or([0.0, 0.0], |s| [s.0, s.1]),
             "scrollRange": doc.map(|d| { let r = self.range(d, self.current); [r.0, r.1] }),
-            "device": doc.and_then(|d| page_settings(d, self.current).device()).map(|d| d.name),
-            "landscape": doc.is_some_and(|d| page_settings(d, self.current).landscape()),
-            "viewport": doc.and_then(|d| viewport(d, self.current)).map(|v| [v.0, v.1]),
+            "device": settings.device().map(|d| d.name),
+            "landscape": settings.landscape(),
+            "viewport": doc.and_then(|d| self.device_viewport(d)).map(|v| [v.0, v.1]),
             "scale": self.view.scale.id(),
             "deviceFrame": self.view.device_frame,
             "comments": self.view.comments,
@@ -158,10 +178,11 @@ impl Presenter {
             "waiting": self.waiting.len(),
             "held": self.held.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
             "videos": self.media_json(),
+            "timelines": self.timelines_json(),
             "inspect": self.view.inspect,
             "inspected": self.inspected,
             "hideUi": self.view.hide_ui,
-            "deviceColor": doc.and_then(|d| page_settings(d, self.current).device_color()).map(|c| c.name),
+            "deviceColor": settings.device_color().map(|c| c.name),
             "responsive": self.fit.map(|f| [f.0, f.1]),
             "frameSize": doc.and_then(|d| d.node(self.current)).map(|n| [n.width, n.height]),
             "pan": [pan.0, pan.1],
@@ -201,6 +222,7 @@ impl Presenter {
             figcraft_engine::proto_run::remember_sections(doc, self.current, &mut self.sections);
         }
         self.arrived = now;
+        self.timeline_since = now;
         self.delays_fired.clear();
         self.media.clear();
         self.media_seen.clear();
@@ -225,11 +247,20 @@ impl Presenter {
         self.pan = None;
         self.temp = None;
         self.current = frame;
-        self.relayout();
+        // The destination's timeline starts now, so the kept offset fits its opening pose.
+        self.timeline_since = now;
+        // Only a responsive layout depends on the screen shown; laying out again walks the whole document.
+        if self.fit.is_some() {
+            self.relayout();
+        } else {
+            self.replay_timelines();
+        }
         if let Some(s) = kept
-            && let Some(doc) = self.doc.as_ref()
+            && let Some(doc) = self.base()
         {
-            let to = clamp_scroll(s, self.range(doc, frame));
+            // Without a device the screen is the window, which the next layout measures for this
+            // frame; `display()` clamps the offset then.
+            let to = if self.device_viewport(doc).is_some() { clamp_scroll(s, self.range(doc, frame)) } else { s };
             self.scroll.insert(frame, to);
         }
         self.arrive(now);
@@ -237,6 +268,9 @@ impl Presenter {
 
     /// Start over at `start` with the document as the editor has it.
     pub fn restart(&mut self, start: NodeId, now: f64) {
+        if start != self.start {
+            self.settings_page = self.original.as_ref().and_then(|doc| doc.page_of(start));
+        }
         self.start = start;
         self.current = start;
         self.sections.clear();
@@ -274,6 +308,10 @@ impl Presenter {
         // A layer the temporary change added is gone again (and its id may be issued anew).
         fired.retain(|(id, _)| restored.contains(*id));
         self.begin(t.transition.reversed(), t.dur, t.easing, now);
+        // A screen put back shows its Motion timeline from the start; a change within it leaves it.
+        if t.snap.current != self.current {
+            self.timeline_since = now;
+        }
         self.current = t.snap.current;
         self.design = Some(t.snap.doc);
         self.relayout();

@@ -197,6 +197,10 @@ pub struct Prefs {
     /// [`online`]), most recently opened first, at most [`online::MAX_ONLINE_FILES`].
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "online::read")]
     pub online_files: Vec<online::OnlineFile>,
+    /// Ports a router kept open when the app last quit, with nobody left to tell: the next start
+    /// says so and forgets them ([`Session::live_kept_ports`](crate::Session::live_kept_ports)).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kept_ports: Vec<crate::live::Kept>,
     /// The Getting started tips on the home screen were closed (Help ▸ Getting started shows them
     /// again).
     pub getting_started_dismissed: bool,
@@ -242,6 +246,10 @@ pub struct Prefs {
     /// The music this computer plays while a board's timer runs (`board.timerMusic`).
     #[serde(deserialize_with = "crate::timer_music::read")]
     pub timer_music: crate::timer_music::TimerMusic,
+    /// Your own board templates (`board.saveTemplate`), as saved: each is read when it is used, so
+    /// one that no longer reads is skipped with a warning and the others still work.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board_own_templates::read")]
+    pub board_templates: Vec<Value>,
     /// Recently run actions (the Actions palette's Recents), newest first, at most
     /// [`MAX_RECENT_ACTIONS`]. Entries are `command:<id>`, `plugin:<plugin>/<command>` or
     /// `widget:<plugin>`.
@@ -369,6 +377,7 @@ impl Default for Prefs {
             session: Default::default(),
             file_views: Vec::new(),
             online_files: Vec::new(),
+            kept_ports: Vec::new(),
             getting_started_dismissed: false,
             link_notice_skipped: false,
             home_views: BTreeMap::new(),
@@ -383,6 +392,7 @@ impl Default for Prefs {
             ink_pens: Vec::new(),
             sticker_recents: Vec::new(),
             timer_music: Default::default(),
+            board_templates: Vec::new(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),
             shortcuts: BTreeMap::new(),

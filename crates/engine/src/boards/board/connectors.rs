@@ -34,7 +34,7 @@ fn end_param(cmd: &str, s: &Session, p: &Value, [key, side_key, at_key]: [&str; 
             }
         }
         Some(v) => {
-            let node = id_of(v).ok_or_else(|| bad(cmd, format!("`{key}` is a layer id or {{x, y}}")))?;
+            let node = id_of(v).ok_or_else(|| crate::params::not_an_id(cmd, format!("`{key}` is a layer id or {{x, y}}"), v))?;
             let doc = s.doc()?;
             let n = doc.get(node)?;
             if n.is_page() || doc.page_of(node) != Some(s.page()?) {

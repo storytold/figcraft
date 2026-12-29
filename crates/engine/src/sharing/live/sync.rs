@@ -1,6 +1,7 @@
 use figcraft_doc::NodeId;
 
 use super::host::hosting_json;
+use super::private::{Private, way_in};
 use super::types::{NO_SESSION, SessionId, Share, SharedLink, Status};
 use super::{
     Access, Arc, Client, EditingText, EngineError, EngineRecompute, FollowedView, Live, Result, ServerMsg, Session, Value, ViewState, bad, busy,
@@ -350,25 +351,36 @@ impl Session {
         if !to_page && live.followed.is_some_and(|f| f.from == viewport && close(ds.view.vw, f.vw) && close(ds.view.vh, f.vh)) {
             return;
         }
+        // Typing on the page left is a step of its own (synced), never a gesture left open.
+        let left = to_page.then(|| (ds.uid, ds.doc.clone(), ds.page));
         if to_page {
             ds.page = page;
             ds.selection.clear();
             ds.text_edit = None;
         }
-        if !(w > 0.0 && h > 0.0 && x.is_finite() && y.is_finite()) {
-            return;
+        if w > 0.0 && h > 0.0 && x.is_finite() && y.is_finite() {
+            ds.view.cx = x + w / 2.0;
+            ds.view.cy = y + h / 2.0;
+            let zoom = (ds.view.vw / w).min(ds.view.vh / h);
+            if zoom.is_finite() {
+                ds.view.zoom = zoom.clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM);
+            }
+            ds.revision += 1;
+            // The canvas keeps the followed view when it first gets its size (no page or `&node=` fit).
+            ds.fit_when_sized = false;
+            live.followed = Some(FollowedView {
+                from: viewport,
+                page: ds.page,
+                cx: ds.view.cx,
+                cy: ds.view.cy,
+                zoom: ds.view.zoom,
+                vw: ds.view.vw,
+                vh: ds.view.vh,
+            });
         }
-        ds.view.cx = x + w / 2.0;
-        ds.view.cy = y + h / 2.0;
-        let zoom = (ds.view.vw / w).min(ds.view.vh / h);
-        if zoom.is_finite() {
-            ds.view.zoom = zoom.clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM);
+        if let Some((uid, doc, page)) = left {
+            self.end_left_text_session(uid, &doc, page);
         }
-        ds.revision += 1;
-        // The canvas keeps the followed view when it first gets its size (no page or `&node=` fit).
-        ds.fit_when_sized = false;
-        live.followed =
-            Some(FollowedView { from: viewport, page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom, vw: ds.view.vw, vh: ds.view.vh });
     }
 
     /// Session `id`'s file is kept by a server that never expires it, and the server confirmed all
@@ -468,7 +480,7 @@ impl Session {
             live.unfollow();
         }
         if changed {
-            if let Some(link) = self.live.link.as_mut() {
+            if let Some(link) = self.live.link.unchecked() {
                 link.presence(id, &p);
             }
             live.sent = Some(p);
@@ -546,7 +558,7 @@ impl Session {
             })
             .collect();
         let mine = synced.and_then(|d| d.text_edit.as_ref()).map(|t| editing(&editing_of(t)));
-        let (link, url) = l.invite();
+        let (link, url) = way_in(l);
         let sessions: Vec<Value> = self
             .live
             .iter()
@@ -559,9 +571,10 @@ impl Session {
                     "reason": reason(o),
                     "role": o.role(),
                     "fileName": info.map(|i| i.file_name.as_str()),
-                    "link": o.invite().0,
+                    "link": way_in(o).0,
                     "peers": o.peers.len(),
                     "upload": o.upload(),
+                    "sessionCode": o.code,
                 })
             })
             .collect();
@@ -592,8 +605,8 @@ impl Session {
                 let code = |l: Option<&SharedLink>| l.and_then(|l| l.code.as_deref()).map(code::grouped);
                 json!({
                     "via": sh.via,
-                    "access": sh.access.id(),
-                    "shared": sh.links.is_some(),
+                    "access": l.shared_access().map(Access::id),
+                    "shared": sh.is_shared(),
                     "editCode": code(edit),
                     "viewCode": code(view),
                     "commentCode": code(comment),
@@ -603,6 +616,8 @@ impl Session {
                     "expires": sh.links.as_ref().and_then(|s| s.expires),
                 })
             }),
+            "private": l.private.as_ref().map(Private::json),
+            "sessionCode": l.code,
             "hosting": l.hosting.as_ref().map(hosting_json),
             "follow": l.follow,
             "signals": l.signals,
