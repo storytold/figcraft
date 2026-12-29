@@ -117,6 +117,26 @@ fn the_first_frame_draws_unless_time_moves_on() {
     assert!(images::animation_clock(&d, page, 0.15).is_none(), "hidden layers don't keep the presenter awake");
 }
 
+/// A pattern plays the GIF in its source, wherever that lies, so the frame it fills has a clock
+/// too; patterns that draw each other don't keep it looking.
+#[test]
+fn a_gif_in_a_pattern_source_moves_the_clock_of_the_layer_it_fills() {
+    let mut d = Document::new("t");
+    let page = d.add_page("Page 1");
+    let mut rect = |d: &mut Document, x: f64| d.create(page, NodeKind::Rectangle, "R", x, 0.0, 4.0, 4.0).unwrap();
+    let (gif_layer, between, filled) = (rect(&mut d, 0.0), rect(&mut d, 10.0), rect(&mut d, 20.0));
+    let hash = "gif-in-pattern".to_string();
+    d.images.insert(hash.clone(), data(gif(&[(RED, 100), (GREEN, 100)], 4, 4)));
+    d.get_mut(gif_layer).unwrap().fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
+    d.get_mut(between).unwrap().fills = vec![Paint::pattern(gif_layer.0), Paint::pattern(filled.0)];
+    d.get_mut(filled).unwrap().fills = vec![Paint::pattern(between.0)];
+    let clock = |d: &Document, t| images::animation_clock(d, filled, t);
+    let (frame, next) = clock(&d, 0.15).expect("it moves");
+    assert!(frame != clock(&d, 0.05).unwrap().0 && (next - 0.05).abs() < 1e-9);
+    d.get_mut(filled).unwrap().fills[0].visible = false;
+    assert!(clock(&d, 0.15).is_none(), "a hidden pattern doesn't");
+}
+
 #[test]
 fn a_frame_descriptor_bigger_than_the_canvas_is_refused_before_it_is_allocated() {
     // A 4 × 4 canvas whose first frame descriptor claims 16,383 × 16,383 (a gigabyte of RGBA):

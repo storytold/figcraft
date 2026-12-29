@@ -1006,13 +1006,26 @@ pub fn frame_at(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, pr
 
 /// Where the animated GIFs and videos in `root`'s visible fills and strokes are `t` seconds in: a number for
 /// the frames they show (a cache key) and the seconds until one of them changes. `None` when
-/// nothing there moves.
+/// nothing there moves. A pattern fill plays its source, so what moves there counts too.
 /// shortcut: text runs with their own image fills aren't looked at; add them if anyone animates text.
 pub fn animation_clock(doc: &Document, root: NodeId, t: f64) -> Option<(u64, f64)> {
     let mut clock: Option<(u64, f64)> = None;
-    for n in doc.subtree(root).into_iter().filter_map(|id| doc.node(id)).filter(|n| n.visible) {
-        for p in n.fills.iter().chain(&n.strokes).filter(|p| p.visible) {
-            let PaintKind::Image(img) = &p.kind else { continue };
+    let mut roots = vec![root];
+    let mut seen = HashSet::from([root]);
+    while let Some(root) = roots.pop() {
+        for p in doc.subtree(root).into_iter().filter_map(|id| doc.node(id)).filter(|n| n.visible).flat_map(|n| n.fills.iter().chain(&n.strokes)) {
+            let img = match &p.kind {
+                _ if !p.visible => continue,
+                PaintKind::Image(img) => img,
+                PaintKind::Pattern(pt) => {
+                    // Each source once: patterns can share one, or draw each other.
+                    if seen.insert(NodeId(pt.source)) {
+                        roots.push(NodeId(pt.source));
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
             let data = doc.images.get(&img.image);
             let moving = match video_at(img, data, t) {
                 // A video held still keeps its frame: nothing to wake up for.
