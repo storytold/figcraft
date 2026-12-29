@@ -195,3 +195,28 @@ fn enter_after_an_outside_change_to_a_stepped_padding_writes_no_side() {
     assert_eq!(padding(&u, f), [10.5, 11.0, 11.0, 11.0], "Enter writes the adopted top to no other side");
     assert_eq!(u.app.session.undo_depth().0, history);
 }
+
+/// Each group of an auto layout's fields has its heading, right above it and lined up with it: the
+/// flow, the alignment picker, the gap beside it, and the padding (#4283).
+#[test]
+fn the_auto_layout_fields_are_headed() {
+    let (mut u, f) = scene();
+    for layout in ["horizontal", "vertical", "grid"] {
+        u.app.run("node.set", json!({"ids": [f], "props": {"layout": layout}}));
+        u.frame(vec![]);
+        let shown = crate::live_tests::texts(&crate::live_tests::flat(&u.frame_output(vec![]).shapes));
+        let panel = u.app.ui.right_panel_rect.unwrap();
+        // The Position section above has an "Alignment" of its own: look from the flow down.
+        let top = shown.iter().find(|(t, p, _)| t == "Flow" && panel.contains(*p)).map(|(_, p, _)| p.y).expect("the flow's heading");
+        let heading = |name: &str| {
+            let at: Vec<_> = shown.iter().filter(|(t, p, _)| t == name && panel.contains(*p) && p.y >= top).map(|(_, p, _)| *p).collect();
+            assert_eq!(at.len(), 1, "one {name} heading in a {layout} layout: {shown:?}");
+            at[0]
+        };
+        let (flow, align, gap, padding) = (heading("Flow"), heading("Alignment"), heading("Gap"), heading("Padding"));
+        assert!(flow.y < align.y && align.y == gap.y && gap.y < padding.y, "{layout}");
+        assert!(flow.x == align.x && align.x == padding.x && align.x < gap.x, "{layout}");
+        let field = named_field(&mut u, "Horizontal padding");
+        assert!((0.0..40.0).contains(&(field.y - padding.y)), "{layout}: the padding's heading is right above its fields");
+    }
+}
