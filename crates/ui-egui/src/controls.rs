@@ -293,7 +293,7 @@ impl Widget for Action {
 /// while the value is being scrubbed and write back in the document's units.
 pub fn number<T: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut T, bounds: std::ops::RangeInclusive<T>, step: f64) -> Response {
     let slot = ui.allocate_space(egui::vec2(46., ui.spacing().interact_size.y));
-    number_in_slot(ui, label.to_owned(), value, bounds, step, slot)
+    number_in_slot(ui, label.to_owned(), value, bounds, step, None, slot)
 }
 
 /// Show nudge amounts as centred values with a field outline only while editing.
@@ -318,7 +318,7 @@ pub fn nudge_amounts(ui: &mut Ui, label: &str, small: &mut f64, big: &mut f64) -
                 // Plain numbers align to the end. Centre the text without reducing the hit target.
                 let offset = ((slot.x - size.x) * 0.5 - inset).round_to_pixels(ui.ctx().pixels_per_point());
                 let dx = if ui.layout().prefer_right_to_left() { offset } else { -offset };
-                number_in_slot(ui, format!("{label}, {size_name}"), value, bounds, 1., (id, rect.translate(egui::vec2(dx, 0.))))
+                number_in_slot(ui, format!("{label}, {size_name}"), value, bounds, 1., None, (id, rect.translate(egui::vec2(dx, 0.))))
             };
             (field(small, 0.1..=100., tr("Small")), field(big, 1.0..=1000., tr("Large")))
         },
@@ -331,6 +331,7 @@ fn number_in_slot<T: egui::emath::Numeric>(
     value: &mut T,
     bounds: std::ops::RangeInclusive<T>,
     step: f64,
+    precision: Option<usize>,
     (id, rect): (egui::Id, egui::Rect),
 ) -> Response {
     use craft_ui::text::{NumberField, NumberFit};
@@ -343,6 +344,10 @@ fn number_in_slot<T: egui::emath::Numeric>(
         .max_decimals(if T::INTEGRAL { 0 } else { 2 })
         .whole_only(T::INTEGRAL)
         .select_on_focus();
+    let field = match precision {
+        Some(places) => field.fixed_decimals(places),
+        None => field,
+    };
     let mut response = field.id(id).show_at(ui, rect).edit.response;
     if shown.is_finite() && shown != value.to_f64() {
         *value = T::from_f64(shown);
@@ -369,7 +374,9 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut T, 
     if bar.changed() {
         *value = T::from_f64((value.to_f64() * 100.).round() / 100.);
     }
-    bar.union(number(ui, label, value, bounds, 0.01))
+    // The grid sliders always display hundredths, including trailing zeros.
+    let slot = ui.allocate_space(egui::vec2(46., ui.spacing().interact_size.y));
+    bar.union(number_in_slot(ui, label.to_owned(), value, bounds, 0.01, (!T::INTEGRAL).then_some(2), slot))
 }
 
 /// A text field fills just the requested space in horizontal menu rows.
@@ -420,6 +427,33 @@ mod tests {
             let caption = &nodes[id];
             assert_eq!((caption.role(), caption.value(), caption.label()), (Role::Label, Some("Read-only access token"), None));
             assert!(caption.bounds().unwrap().y0 >= f64::from(h.ctx.content_rect().max.y), "caption lies below the view");
+        }
+    }
+
+    #[test]
+    fn grid_sliders_display_hundredths_including_trailing_zeros() {
+        for dark in [false, true] {
+            for ppp in [1.0, 1.5, 2.0] {
+                let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+                app.ui.dark = dark;
+                let ctx = crate::framework::headless_context();
+                ctx.set_pixels_per_point(ppp);
+                let theme = if dark { crate::theme::Tokens::dark() } else { crate::theme::Tokens::light() };
+                crate::theme::apply(&ctx, theme);
+                for value in [0.25, 0.5, 1.0, 1.5, 2.25, 4.0] {
+                    app.before_input(&ctx);
+                    let mut shown = value;
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        ui.horizontal(|ui| {
+                            super::slider(ui, "Contrast", &mut shown, 0.25..=4.0);
+                        });
+                    });
+                    out.textures_delta.clear();
+                    let shapes = crate::live_tests::flat(&out.shapes);
+                    assert!(crate::live_tests::has_text(&shapes, &format!("{value:.2}")), "{value} at {ppp}x, dark={dark}");
+                    assert_eq!(shown, value);
+                }
+            }
         }
     }
 
