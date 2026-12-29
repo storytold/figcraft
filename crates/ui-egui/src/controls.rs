@@ -138,9 +138,17 @@ impl Widget for Caption {
 }
 
 fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
-    let galley = text.into_galley(ui, Some(mode), ui.available_width(), TextStyle::Body);
-    let (id, rect) = ui.allocate_space(galley.size());
-    let rect = ui.layout().align_size_within_rect(galley.size(), rect);
+    let room = ui.available_width();
+    let galley = text.into_galley(ui, Some(mode), room, TextStyle::Body);
+    // Only wrapped captions can accumulate a line-height difference across several rows.
+    let wrapped = (galley.rows.len() > 1).then(|| as_craft_lays_out(ui, &galley));
+    let mut size = galley.size();
+    if let Some(painted) = &wrapped {
+        let extra_first = (painted.rows[0].height() - galley.rows[0].height()).max(0.0);
+        size.y = size.y.max(painted.size().y - extra_first);
+    }
+    let (id, rect) = ui.allocate_space(size);
+    let rect = ui.layout().align_size_within_rect(size, rect);
     // A long library update can be scrolled entirely outside the review.
     // Keep its extent for the scrollbar without submitting hidden text.
     if !ui.is_rect_visible(rect) {
@@ -169,9 +177,57 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
         })
         .collect();
     let how = if mode == TextWrapMode::Truncate { Elide::End } else { Elide::Off };
-    let response = Text::spans(&runs).id(id).elide(how).show_at(ui, rect);
+    // Craft clips text to its own rectangle. Allow for ink beyond the advance width and descenders
+    // below the line box, while keeping the original layout and the same line breaks.
+    let painted = wrapped.as_ref().unwrap_or(&galley);
+    let (ink, laid) = (painted.mesh_bounds, painted.rect);
+    let past = (ink.max.x - laid.max.x).max(laid.min.x - ink.min.x).max(0.5);
+    let width = match mode {
+        TextWrapMode::Truncate => rect.width(),
+        _ if galley.rows.len() > 1 => {
+            let wider = (rect.width() + past).max(rect.width());
+            if wider <= room || breaks_hold(ui, &galley, wider) { wider } else { room.max(rect.width()) }
+        }
+        _ => rect.width() + past,
+    };
+    let height = rect.height().max(painted.size().y).max(ink.max.y - laid.min.y);
+    // Craft rounds a single line up to the next whole point.
+    let shown = Vec2::new(width, if wrapped.is_some() { height } else { height + 1.0 });
+    let rtl = craft_ui::runtime::env::Env::of(ui).view().text_direction() == craft_i18n::Direction::Rtl;
+    let shown =
+        if rtl { egui::Rect::from_min_size(egui::pos2(rect.max.x - width, rect.min.y), shown) } else { egui::Rect::from_min_size(rect.min, shown) };
+    let mut response = Text::spans(&runs).id(id).elide(how).show_at(ui, shown);
+    // Keep the original hit target and the original space in the row.
+    response.rect = rect;
+    response.interact_rect = rect.intersect(ui.clip_rect());
     ui.ctx().accesskit_node_builder(response.id, |node| node.clear_label());
     response
+}
+
+/// Whether egui breaks `galley`'s text into the same rows at `width` as in the room it was laid out in.
+fn breaks_hold(ui: &Ui, galley: &egui::Galley, width: f32) -> bool {
+    let mut job = (*galley.job).clone();
+    job.wrap.max_width = width;
+    let wider = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+    wider.rows.len() == galley.rows.len()
+        && wider.rows.iter().zip(&galley.rows).all(|(a, b)| a.char_count_including_newline() == b.char_count_including_newline())
+}
+
+/// Match the line heights and alignment of Craft's document runs on wrapped text.
+fn as_craft_lays_out(ui: &Ui, galley: &egui::Galley) -> std::sync::Arc<egui::Galley> {
+    let mut job = (*galley.job).clone();
+    job.halign = egui::Align::LEFT;
+    job.justify = false;
+    job.first_row_min_height = 0.0;
+    ui.ctx().fonts_mut(|fonts| {
+        for section in &mut job.sections {
+            let format = &mut section.format;
+            format.extra_letter_spacing = 0.0;
+            format.valign = egui::text::TextFormat::default().valign;
+            format.line_height = Some(fonts.row_height(&format.font_id).ceil());
+        }
+        fonts.layout_job(job)
+    })
 }
 
 pub struct Action {
@@ -508,6 +564,83 @@ mod tests {
                 assert_focus_colours(&mut h, "Nudge amount, Large");
             }
         }
+    }
+
+    fn painted(shapes: &[egui::epaint::ClippedShape], text: &str) -> Vec<(egui::Rect, std::sync::Arc<egui::Galley>, egui::Pos2)> {
+        fn walk(clip: egui::Rect, s: &egui::Shape, text: &str, out: &mut Vec<(egui::Rect, std::sync::Arc<egui::Galley>, egui::Pos2)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(clip, s, text, out)),
+                egui::Shape::Text(t) if t.galley.text() == text => out.push((clip, t.galley.clone(), t.pos)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|c| walk(c.clip_rect, &c.shape, text, &mut out));
+        out
+    }
+
+    #[test]
+    fn a_wrapped_caption_shows_every_row_whole_and_breaks_where_the_label_did() {
+        // The Agent panel's API-key note (chat.rs `caption`, 10 pt), its longer German and Finnish wordings, and a line
+        // with descenders, at the sizes FigCraft's notes, rows and headings use, across column widths and display scales.
+        let notes = [
+            "Paste a key and FigCraft picks a model for you. Keys stay in this app's settings, readable only by you.",
+            "Fügen Sie einen Schlüssel ein, und FigCraft wählt ein Modell für Sie. Schlüssel bleiben in den Einstellungen dieser App und sind nur für Sie lesbar.",
+            "Liitä avain, niin FigCraft valitsee mallin puolestasi. Avaimet säilyvät tämän sovelluksen asetuksissa vain sinun luettavissasi.",
+            "Spacing, typography and gjpqy",
+        ];
+        let ctx = crate::framework::headless_context();
+        let input =
+            || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))), ..Default::default() };
+        let (mut problems, mut checked) = (Vec::new(), 0);
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            ctx.set_pixels_per_point(ppp);
+            for size in [9.0, 10.0, 11.0, 11.5, 12.0, 13.0, 15.0] {
+                let font = crate::theme::regular(size);
+                for note in notes {
+                    for width in (100..=460).step_by(9).map(|w| w as f32) {
+                        let (mut slot, mut label_rows, mut out) = (egui::Rect::NOTHING, 0, None);
+                        for _ in 0..2 {
+                            let mut frame = ctx.run_ui(input(), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(width);
+                                    // The rows A's `ui.label` broke the note into.
+                                    let label = egui::WidgetText::from(egui::RichText::new(note).font(font.clone())).into_galley(
+                                        ui,
+                                        Some(egui::TextWrapMode::Wrap),
+                                        ui.available_width(),
+                                        egui::TextStyle::Body,
+                                    );
+                                    label_rows = label.rows.len();
+                                    slot = super::EditorUi::caption(ui, egui::RichText::new(note).font(font.clone())).rect;
+                                });
+                            });
+                            // No painter takes the font atlas's updates here; epaint panics on dropping them unapplied.
+                            frame.textures_delta.clear();
+                            out = Some(frame);
+                        }
+                        let shown = painted(&out.expect("two frames ran").shapes, note);
+                        let case = format!("{ppp}x {size} pt {width} wide {:?}", note.chars().take(12).collect::<String>());
+                        checked += 1;
+                        let [(clip, galley, pos)] = shown.as_slice() else {
+                            problems.push(format!("{case}: painted {} times", shown.len()));
+                            continue;
+                        };
+                        let ink = galley.mesh_bounds.translate(pos.to_vec2());
+                        if galley.rows.len() != label_rows {
+                            problems.push(format!("{case}: {} rows, the label had {label_rows}", galley.rows.len()));
+                        }
+                        if ink.max.y > clip.max.y + 0.01 || ink.max.x > clip.max.x + 0.01 || ink.min.x < clip.min.x - 0.01 {
+                            problems.push(format!("{case}: ink {ink:?} cut by the clip {clip:?} (slot {slot:?})"));
+                        }
+                        if ink.max.y > slot.max.y + 1.0 {
+                            problems.push(format!("{case}: ink {ink:?} reaches past the slot {slot:?} into what follows"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{} of {checked} captions: {:#?}", problems.len(), &problems[..problems.len().min(40)]);
     }
 
     #[test]
