@@ -297,7 +297,7 @@ fn a_label_hidden_after_the_import_stays_hidden() {
 
 #[test]
 fn relinking_uses_the_library_layer_id_when_a_label_and_swapped_icon_were_renamed() {
-    let dir = std::env::temp_dir().join(format!("figcraft-relink-renamed-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("figcraft-relink-renamed-swapped-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let library = dir.join("kit.figcraft");
     let screen = dir.join("screen.figcraft");
