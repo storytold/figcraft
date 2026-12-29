@@ -49,7 +49,7 @@ pub(crate) fn environment(ctx: &egui::Context, dark: bool, accent: egui::Color32
             (C::TextMuted, t.text_secondary),
             (C::TextFaint, t.text_secondary),
             (C::TextOnSelected, t.text),
-            (C::LineFocus, t.accent),
+            (C::LineFocus, t.focus),
             (C::LineControlEdge, t.border),
             (C::AccentFill, t.accent),
             (C::AccentText, t.accent_text),
@@ -57,6 +57,8 @@ pub(crate) fn environment(ctx: &egui::Context, dark: bool, accent: egui::Color32
             (C::AccentBorder, t.accent),
             (C::StateSelected, t.selected_row),
             (C::StatePressed, t.selected_row),
+            (C::StateTextSelection, t.text_selection),
+            (C::StateTextSelectionInk, t.accent_text),
         ]
         .into_iter()
         .map(|(key, color)| (key, Rgba(color.to_srgba_unmultiplied())))

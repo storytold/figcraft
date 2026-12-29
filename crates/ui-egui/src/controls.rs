@@ -457,6 +457,59 @@ mod tests {
         }
     }
 
+    fn assert_focus_colours(h: &mut Harness, name: &str) {
+        use crate::theme::{Tokens, over, ratio};
+        let out = h.frame_output(vec![]);
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let node = tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap();
+        assert_eq!(node.1.label(), Some(name));
+        let b = node.1.bounds().unwrap();
+        let field = egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
+        let t = Tokens::get(&h.ctx);
+        let mut colours = Vec::new();
+        for part in h.ctx.tessellate(out.shapes, out.pixels_per_point) {
+            if let egui::epaint::Primitive::Mesh(mesh) = part.primitive {
+                colours.extend(mesh.vertices.into_iter().filter(|v| field.expand(2.0).contains(v.pos)));
+            }
+        }
+        // Allow for premultiplication when the translucent selection tint is converted to a theme token.
+        let close = |a: egui::Color32, b: egui::Color32| a.to_array().iter().zip(b.to_array()).all(|(x, y)| x.abs_diff(y) <= 2);
+        let solid = egui::epaint::WHITE_UV;
+        assert!(colours.iter().any(|v| v.uv == solid && close(v.color, t.text_selection)), "{name} selection");
+        assert!(colours.iter().any(|v| v.uv != solid && close(v.color, t.accent_text)), "{name} selected digits");
+        for side in [field.left(), field.right()] {
+            assert!(colours.iter().any(|v| v.uv == solid && (v.pos.x - side).abs() <= 2.0 && v.color == t.focus), "{name} focus outline");
+        }
+        for bg in [t.field, t.panel] {
+            assert!(ratio(over(t.focus, bg), bg) >= 3.0);
+        }
+    }
+
+    #[test]
+    fn focused_nudge_fields_follow_the_theme_and_accent() {
+        for theme in ["light", "dark"] {
+            for accent in ["", "#0D99FF"] {
+                let (mut h, _) = Harness::new();
+                h.app.session.prefs.theme = theme.into();
+                h.app.session.prefs.accent = accent.into();
+                h.ctx.enable_accesskit();
+                h.preferences_showing("Nudge amount");
+                h.skip(1.0);
+                h.frames(2);
+                let tree = h.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+                let (_, small) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Nudge amount, Small")).unwrap();
+                h.click(crate::plugins_browse_tests::centre(small));
+                h.frame(vec![Event::PointerGone]);
+                h.frames(3);
+                assert_focus_colours(&mut h, "Nudge amount, Small");
+                let tab = |pressed| Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+                h.frame(vec![tab(true), tab(false)]);
+                h.frames(3);
+                assert_focus_colours(&mut h, "Nudge amount, Large");
+            }
+        }
+    }
+
     #[test]
     fn clicking_the_about_link_asks_the_platform_once() {
         let (mut h, _) = Harness::new();
