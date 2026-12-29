@@ -241,6 +241,8 @@ pub struct Preedit {
 pub struct DocState {
     pub doc: Arc<Document>,
     pub selection: Vec<NodeId>,
+    /// Last solid fill on deselection for the shape tools. Local to this open document.
+    pub(crate) last_shape_fill: Option<figcraft_color::Paint>,
     pub page: NodeId,
     pub history: History,
     pub(crate) saved_doc: Arc<Document>,
@@ -372,6 +374,7 @@ impl DocState {
             saved_doc: doc.clone(),
             doc,
             selection: Vec::new(),
+            last_shape_fill: None,
             page,
             history: History { limit: 1000, ..Default::default() },
             path,

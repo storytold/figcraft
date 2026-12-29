@@ -100,9 +100,8 @@ pub fn specs() -> Vec<CommandSpec> {
             if doc.is_divider(id) {
                 return Ok(json!({"id": id, "divider": true}));
             }
-            let ds = s.ds_mut()?;
-            ds.open_page(id);
-            ds.selection.clear();
+            s.set_selection(vec![]);
+            s.ds_mut()?.open_page(id);
             Ok(json!({"id": id}))
         }),
         spec!("page.select", "Go to page", "{id | index}", false, |s, p| {
@@ -120,9 +119,9 @@ pub fn specs() -> Vec<CommandSpec> {
             if doc.is_divider(id) {
                 return Err(bad("page.select", "a divider isn't a page to open"));
             }
+            s.set_selection(vec![]);
             let ds = s.ds_mut()?;
             ds.open_page(id);
-            ds.selection.clear();
             ds.text_edit = None;
             ok()
         }),
@@ -137,6 +136,9 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         spec!("page.delete", "Delete page", "{id?}", true, |s, p| {
             let id = page_target(s, "page.delete", p)?;
+            if id == s.page()? {
+                s.set_selection(vec![]);
+            }
             let doc = s.doc_mut()?;
             let at = doc.pages.iter().position(|p| *p == id).unwrap_or(0);
             doc.remove(id)?;

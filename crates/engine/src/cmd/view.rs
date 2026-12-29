@@ -227,9 +227,8 @@ fn page_step(s: &mut Session, dir: i64) -> Result<Value> {
             _ => break ds.page,
         }
     };
-    let ds = s.ds_mut()?;
-    ds.open_page(pg);
-    ds.selection.clear();
+    s.set_selection(vec![]);
+    s.ds_mut()?.open_page(pg);
     Ok(json!({"page": pg}))
 }
 
@@ -629,7 +628,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "pref.shapeColorFromSelection",
             "New shapes use the selected layer's color",
-            "{on?}  rectangles, ellipses, polygons and stars drawn with their tools take the top visible solid fill of the selected layer (over the default properties); without a selection, or one with no solid fill, they keep the default fill (grey, or the one Set default properties set); off by default → {on}",
+            "{on?}  rectangles, ellipses, polygons and stars drawn with their tools take the top visible solid fill of the selected layer (over the default properties); after deselection they reuse the last such fill in the open document. A selection without a solid fill keeps the default; off by default → {on}",
             false,
             |s, p| pref(s, p, |x| &mut x.shape_color_from_selection)
         ),
