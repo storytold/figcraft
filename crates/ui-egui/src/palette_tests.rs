@@ -585,9 +585,24 @@ fn assets_search_finds_and_applies_published_library_styles() {
         assert!(lib_styles(&u, q).is_empty(), "{q:?} must not list arbitrary unstyled colours");
     }
 
-    // Apply the library colour style to the rectangle.
+    // Developer Mode (Inspect tab) refuses both local and published style activation without mutating layers.
     let color_key = lib_styles(&u, "sunset").into_iter().next().unwrap().1;
+    let local_style = u.app.session.execute("style.create", &json!({"name": "LocalBrand", "type": "paint", "value": "#112233"})).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let local_key = format!("style:{local_style}");
     u.app.session.execute("select.set", &json!({"ids": [rect_id.0]})).unwrap();
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    for key in [&color_key, &local_key] {
+        u.app.ui.toast = None;
+        crate::menus::run_action(&mut u.app, key);
+        assert!(u.app.session.doc().unwrap().node(rect_id).unwrap().styles.fill.is_none(), "{key} must not apply in Developer Mode");
+        assert!(u.app.ui.toast.as_ref().is_some_and(|(m, _)| m.contains("Shift+D")), "{key} shows Dev Mode notice");
+    }
+    u.app.ui.right_tab = crate::RightTab::Design;
+
+    // Apply the library colour style to the rectangle.
     crate::menus::run_action(&mut u.app, &color_key);
     assert!(u.app.session.doc().unwrap().node(rect_id).unwrap().styles.fill.is_some(), "library colour style applied");
 

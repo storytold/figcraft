@@ -92,9 +92,10 @@ fn option_2_opens_assets_panel_and_focuses_search_without_tm() {
     assert_eq!(filter, "btn");
 
     // Pressing Option+2 again while already focused in Assets search does not insert '™',
-    // and preserves unrelated text batched in the same frame.
+    // and preserves preceding text batched in the same frame before selecting the updated filter.
     u.frame_with(
         vec![
+            Event::Text(" card".into()),
             Event::Key { key: Key::Num2, physical_key: Some(Key::Num2), pressed: true, repeat: false, modifiers: Modifiers::ALT },
             Event::Text("™".into()),
             Event::Key { key: Key::Num2, physical_key: Some(Key::Num2), pressed: false, repeat: false, modifiers: Modifiers::ALT },
@@ -102,7 +103,11 @@ fn option_2_opens_assets_panel_and_focuses_search_without_tm() {
         Modifiers::ALT,
     );
     let filter: String = u.ctx.data(|d| d.get_temp(egui::Id::unique("asset_filter"))).unwrap_or_default();
-    assert_eq!(filter, "btn", "repeated Option+2 does not insert '™'");
+    assert_eq!(filter, "btn card", "preceding batched text is preserved before Option+2 selects all");
+    // The updated filter is now selected, so typing on the next frame replaces it cleanly.
+    u.frame(vec![Event::Text("icon".into())]);
+    let filter: String = u.ctx.data(|d| d.get_temp(egui::Id::unique("asset_filter"))).unwrap_or_default();
+    assert_eq!(filter, "icon", "next-frame typing replaces the selected filter");
 
     // When the interface is hidden or minimized, Option+2 restores it and focuses Assets search immediately.
     for cmd in ["view.toggleUi", "view.minimize"] {

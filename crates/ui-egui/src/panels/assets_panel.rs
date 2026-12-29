@@ -455,48 +455,86 @@ fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
     libraries_snapshot(app, doc).0
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct Alt2Events {
+    pressed: bool,
+    text_before: bool,
+    text_after: bool,
+}
+
+fn is_alt_2_press(e: &egui::Event) -> bool {
+    matches!(
+        e,
+        egui::Event::Key { key, physical_key, pressed: true, modifiers, .. }
+            if modifiers.alt
+                && !modifiers.command
+                && !modifiers.ctrl
+                && !modifiers.shift
+                && (*key == egui::Key::Num2 || *physical_key == Some(egui::Key::Num2))
+    )
+}
+
 /// Consume `Alt+2` (`Option+2` on macOS) and its own generated text (`™` or a trailing `2`) while
-/// preserving unrelated `Event::Text` events in the same frame.
-pub(crate) fn consume_alt_2(i: &mut egui::InputState) -> bool {
-    let mut alt_2 = false;
+/// preserving unrelated `Event::Text` events in the same frame and reporting whether text preceded
+/// or followed the shortcut.
+fn consume_alt_2_for_search(i: &mut egui::InputState) -> Alt2Events {
+    let mut alt_pos: Option<usize> = None;
     let mut expect_text = false;
     let mut consumed_text = false;
-    i.events.retain(|e| {
-        if let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = e
-            && modifiers.alt
-            && !modifiers.command
-            && !modifiers.ctrl
-            && !modifiers.shift
-            && (*key == egui::Key::Num2 || *physical_key == Some(egui::Key::Num2))
-        {
-            alt_2 = true;
+    let mut kept = Vec::with_capacity(i.events.len());
+    for e in i.events.drain(..) {
+        if is_alt_2_press(&e) {
+            alt_pos = Some(kept.len());
             expect_text = true;
-            return false;
+            continue;
         }
         if expect_text
-            && let egui::Event::Text(s) = e
+            && let egui::Event::Text(s) = &e
             && (s == "™" || s == "2")
         {
             expect_text = false;
             consumed_text = true;
-            return false;
+            continue;
         }
         if !matches!(e, egui::Event::Key { pressed: false, .. }) {
             expect_text = false;
         }
-        true
-    });
-    if alt_2 && !consumed_text {
-        let mut dropped = false;
-        i.events.retain(|e| {
-            if !dropped && matches!(e, egui::Event::Text(s) if s == "™") {
-                dropped = true;
-                return false;
-            }
-            true
-        });
+        kept.push(e);
     }
-    alt_2
+    if let Some(pos) = alt_pos.as_mut()
+        && !consumed_text
+        && let Some(tm_idx) = kept.iter().position(|e| matches!(e, egui::Event::Text(s) if s == "™"))
+    {
+        kept.remove(tm_idx);
+        if tm_idx < *pos {
+            *pos -= 1;
+        }
+    }
+    let Some(pos) = alt_pos else {
+        i.events = kept;
+        return Alt2Events::default();
+    };
+    let text_before = kept[..pos].iter().any(|e| matches!(e, egui::Event::Text(_)));
+    let text_after = kept[pos..].iter().any(|e| matches!(e, egui::Event::Text(_)));
+    if text_before && text_after {
+        // Alt+2 selects all text typed before it, so trailing text replaces the entire field.
+        let mut idx = 0;
+        kept.retain(|e| {
+            let keep = idx >= pos || !matches!(e, egui::Event::Text(_));
+            idx += 1;
+            keep
+        });
+        i.events = kept;
+        return Alt2Events { pressed: true, text_before: false, text_after: true };
+    }
+    i.events = kept;
+    Alt2Events { pressed: true, text_before, text_after }
+}
+
+/// Consume `Alt+2` (`Option+2` on macOS) and its own generated text (`™` or a trailing `2`) while
+/// preserving unrelated `Event::Text` events in the same frame.
+pub(crate) fn consume_alt_2(i: &mut egui::InputState) -> bool {
+    consume_alt_2_for_search(i).pressed
 }
 
 /// What the panel lists for search `q`, from every source or, with `only`, from that one alone
@@ -640,10 +678,15 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     let rtl = rtl(ui);
     let field = flip_rect(rtl, fr, Rect::from_min_max(pos2(fr.min.x + 12.0, fr.min.y + 8.0), pos2(fr.max.x - 72.0, fr.max.y - 4.0)));
     let field_id = Id::unique("asset_filter_field");
+    let mut select_after = false;
     if ui.memory(|m| m.has_focus(field_id)) {
-        let alt_2 = ui.ctx().input_mut(consume_alt_2);
-        if alt_2 && !filter.is_empty() {
-            crate::widgets::select_all_next(ui, field_id, &filter);
+        let alt_2 = ui.ctx().input_mut(consume_alt_2_for_search);
+        if alt_2.pressed {
+            if alt_2.text_before && !alt_2.text_after {
+                select_after = true;
+            } else if !filter.is_empty() {
+                crate::widgets::select_all_next(ui, field_id, &filter);
+            }
         }
     }
     if std::mem::take(&mut app.ui.assets_search_focus) {
@@ -655,6 +698,10 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     let r = crate::widgets::search_box(ui, field, field_id, &mut filter, tr("Search assets"));
     if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         filter.clear();
+        select_after = false;
+    }
+    if select_after && !filter.is_empty() {
+        crate::widgets::select_all_next(ui, field_id, &filter);
     }
     ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
     let br = Rect::from_center_size(pos2(flip_x(rtl, fr, fr.max.x - 26.0), field.center().y), vec2(24.0, 24.0));

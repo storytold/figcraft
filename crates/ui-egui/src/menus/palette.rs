@@ -422,12 +422,18 @@ pub(crate) fn run_action(app: &mut FigApp, key: &str) {
             };
         }
     } else if let Some(style) = key.strip_prefix("style:") {
+        if super::dev_mode_refuses(app, "style.apply") {
+            return;
+        }
         if app.session.selection().is_empty() {
             app.toast(tr("Select layers to apply the style to"));
         } else {
             app.run("style.apply", json!({ "style": style }));
         }
     } else if let Some((style, lib)) = key.strip_prefix("libstyle:").and_then(|rest| rest.rsplit_once('/')) {
+        if super::dev_mode_refuses(app, "library.applyStyle") {
+            return;
+        }
         if app.session.selection().is_empty() {
             app.toast(tr("Select layers to apply the style to"));
         } else {
