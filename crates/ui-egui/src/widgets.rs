@@ -1519,7 +1519,8 @@ fn elide_with(ui: &Ui, s: &str, max_w: f32, font: egui::FontId, shortened: impl 
     if fit == 0 { "…".into() } else { shortened(&chars, fit) }
 }
 
-/// A row of icon buttons; returns the index clicked.
+/// A row of icon buttons; returns the index clicked. The order stays as given in a mirrored
+/// window (alignment and direction buttons point where they act).
 pub fn segmented(ui: &mut Ui, items: &[(Icon, &str)], active: Option<usize>, cell: f32) -> Option<usize> {
     segmented_in(ui, items, active, cell, false)
 }

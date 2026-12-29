@@ -299,7 +299,7 @@ impl PointerEvent {
     pub(crate) fn p(&self) -> Point {
         Point::new(self.x, self.y)
     }
-    fn tol(&self) -> f64 {
+    pub(crate) fn tol(&self) -> f64 {
         1.0 / self.zoom.max(1e-6)
     }
 }
@@ -481,6 +481,8 @@ pub(crate) struct ResizeStart {
     frame: (Affine, f64, f64),
     /// One layer (resized in place) rather than several (mapped from the old box to the new).
     single: bool,
+    /// The press hit an older render, so the committed handle can be elsewhere.
+    from_displayed_box: bool,
     handle: Handle,
 }
 
@@ -736,9 +738,9 @@ pub struct ToolState {
     pub pencil_ink: Ink,
     /// The board tools' colours and choices.
     pub board: crate::board::BoardTool,
-    /// The table cell colours apply to, and where the press that may pick another one was.
-    pub(crate) table_cell: Option<NodeId>,
-    pub(crate) table_press: Option<Point>,
+    /// The table cells colours apply to, and where the press that may pick others was and how.
+    pub(crate) table_pick: crate::board_table::TablePick,
+    pub(crate) table_press: Option<(Point, crate::board_table::Pick)>,
     /// The eyedropper samples for a colour picker (`edit.pickColor` with `apply: false`): the
     /// colour goes to `picked`, for the picker to write to the paint it edits, not to the fill.
     pub pick_only: bool,
@@ -787,6 +789,11 @@ impl ToolState {
 
     pub fn busy(&self) -> bool {
         !matches!(self.gesture, Gesture::None)
+    }
+
+    /// The selection is being rotated from a corner of its transform box.
+    pub fn rotating(&self) -> bool {
+        matches!(self.gesture, Gesture::Rotate { .. })
     }
 
     /// Whether layers are being moved (pressed on, dragged or not yet): Space then keeps them in

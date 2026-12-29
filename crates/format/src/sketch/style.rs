@@ -3,8 +3,8 @@
 //! A layer's `style` lists `fills` and `borders` (each a colour, gradient or, for fills, an image
 //! pattern, with its own `contextSettings` opacity and blend mode), `borderOptions` (dashes, caps,
 //! joins), `shadows`, `innerShadows`, one `blur` and the layer's own `contextSettings`. Every
-//! border has its own thickness and position; FigCraft strokes share one, so the first enabled
-//! border's is used.
+//! border has its own thickness and position; FigCraft strokes share one, so the layer takes the
+//! first enabled border's and borders of other widths or positions are drawn by stroked copies.
 
 use serde_json::{Map as JsonMap, Value, json};
 
@@ -13,12 +13,20 @@ use super::tree::{Cx, color};
 
 /// Most paints or effects read from one list.
 const MAX_LIST: usize = 64;
+/// The largest blur a shadow is drawn with, whatever the file says.
+const MAX_SHADOW_BLUR: f64 = 100.0;
+/// Where [`apply`] leaves the borders a layer's own strokes can't carry (other widths or
+/// positions): a list of `{strokes, strokeWeight, strokeAlign, individualStrokeWeights}`, bottom to
+/// top. Not REST: `tree::border_copies` turns it into stroked copies of the layer.
+pub(crate) const MORE_BORDERS: &str = "sketchMoreBorders";
 
 /// Write the paints, strokes, effects, opacity and blend mode of `style` into `node`, a layer of
 /// `w`×`h`. Lists the style doesn't have are left as they are.
 pub(crate) fn apply(cx: &mut Cx, style: &Value, w: f64, h: f64, node: &mut JsonMap<String, Value>) {
     let fills = fills(cx, style, w, h);
-    if !fills.is_empty() {
+    // A text without a fill that is on keeps its own colour.
+    let on = || fills.iter().any(|f| f.get("visible").and_then(Value::as_bool) != Some(false));
+    if !fills.is_empty() && (node.get("type").and_then(Value::as_str) != Some("TEXT") || on()) {
         node.insert("fills".into(), Value::Array(fills));
     }
     borders(cx, style, w, h, node);
@@ -38,8 +46,25 @@ pub(crate) fn apply(cx: &mut Cx, style: &Value, w: f64, h: f64, node: &mut JsonM
 
 /// A style's fills as REST paints.
 pub(crate) fn fills(cx: &mut Cx, style: &Value, w: f64, h: f64) -> Vec<Value> {
-    // Tints (`layeringType` 1) colour the layers inside; they aren't paints of the layer.
-    list(style, "fills").iter().filter(|f| f.get("layeringType").and_then(Value::as_i64) != Some(1)).filter_map(|f| paint(cx, f, w, h)).collect()
+    let glass = has_glass(style);
+    let painted = |f: &&Value| match f.get("layeringType").and_then(Value::as_i64) {
+        // A tint colours the layers inside; it isn't a paint of the layer.
+        Some(1) => false,
+        // Kept in the file, but not drawn on a layer without glass.
+        Some(2 | 3) => glass,
+        _ => true,
+    };
+    list(style, "fills").iter().filter(painted).filter_map(|f| paint(cx, f, w, h)).collect()
+}
+
+/// Whether a style's layer is glass: an enabled blur of `type` 4.
+fn has_glass(style: &Value) -> bool {
+    let many = style.get("blurs").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().take(MAX_LIST);
+    style
+        .get("blur")
+        .into_iter()
+        .chain(many)
+        .any(|b| b.get("isEnabled").and_then(Value::as_bool) == Some(true) && b.get("type").and_then(Value::as_i64) == Some(4))
 }
 
 /// A style's borders as REST paints.
@@ -54,6 +79,8 @@ pub(crate) fn clear(node: &mut JsonMap<String, Value>) {
         "strokes",
         "strokeWeight",
         "strokeAlign",
+        "individualStrokeWeights",
+        MORE_BORDERS,
         "strokeDashes",
         "strokeCap",
         "strokeCapStart",
@@ -164,43 +191,54 @@ fn pt((x, y): (f64, f64)) -> Value {
     json!({"x": x, "y": y})
 }
 
-/// Borders → stroke paints, and the first enabled border's thickness and position.
+/// Borders → stroke paints. The layer takes the first enabled border's thickness and position, with
+/// the enabled borders right after it that share them (and the disabled ones); each later run of
+/// borders of one thickness and position goes under [`MORE_BORDERS`], drawn above the layer by a
+/// stroked copy of it (see `tree::border_copies`).
 fn borders(cx: &mut Cx, style: &Value, w: f64, h: f64, node: &mut JsonMap<String, Value>) {
     let list = list(style, "borders");
-    let strokes = border_paints(cx, style, w, h);
+    let enabled = |b: &Value| b.get("isEnabled").and_then(Value::as_bool).unwrap_or(true);
+    let shape = |b: &Value| (num(b, "thickness").unwrap_or(1.0), b.get("position").and_then(Value::as_i64).unwrap_or(0));
+    let same = |a: &Value, b: &Value| shape(a) == shape(b) && a.get("sides") == b.get("sides");
+    let mut strokes = Vec::new();
+    let mut first: Option<&Value> = None;
+    // Later runs: (their first border, their paints), bottom to top.
+    let mut more: Vec<(&Value, Vec<Value>)> = Vec::new();
+    for b in list {
+        let Some(p) = paint(cx, b, w, h) else { continue };
+        match first {
+            _ if !enabled(b) => strokes.push(p),
+            None => {
+                first = Some(b);
+                strokes.push(p);
+            }
+            Some(f) if more.is_empty() && same(f, b) => strokes.push(p),
+            Some(_) => match more.last_mut() {
+                Some((m, paints)) if same(m, b) => paints.push(p),
+                _ => more.push((b, vec![p])),
+            },
+        }
+    }
     if strokes.is_empty() {
         return;
     }
-    let enabled: Vec<&Value> = list.iter().filter(|b| b.get("isEnabled").and_then(Value::as_bool).unwrap_or(true)).collect();
-    let first = enabled.first().copied().or(list.first());
-    let shape = |b: &Value| (num(b, "thickness").unwrap_or(1.0), b.get("position").and_then(Value::as_i64).unwrap_or(0));
-    if let Some(b) = first {
-        let (t, pos) = shape(b);
-        if enabled.iter().any(|o| shape(o) != (t, pos)) {
-            cx.warn("layers with several borders of different widths or positions use the first one's");
-        }
-        node.insert("strokeWeight".into(), json!(t.clamp(0.0, 1e6)));
-        node.insert(
-            "strokeAlign".into(),
-            json!(match pos {
-                1 => "INSIDE",
-                2 => "OUTSIDE",
-                _ => "CENTER",
-            }),
-        );
+    if let Some(b) = first.or_else(|| list.iter().find(|b| enabled(b))).or(list.first()) {
+        stroke_shape(b, node);
     }
     node.insert("strokes".into(), Value::Array(strokes));
-    // Per-side thickness (Sketch 2025+): a side is as thick as the border less its inset.
-    let first = list.iter().find(|b| b.get("isEnabled").and_then(Value::as_bool) != Some(false));
-    if let Some(b) = first
-        && let Some(sides) = b.get("sides")
-    {
-        let t = num(b, "thickness").unwrap_or(1.0).clamp(0.0, 1e6);
-        let side = |k: &str| (t - num(sides, k).unwrap_or(0.0)).clamp(0.0, 1e6);
-        node.insert(
-            "individualStrokeWeights".into(),
-            json!({"top": side("topInset"), "right": side("rightInset"), "bottom": side("bottomInset"), "left": side("leftInset")}),
-        );
+    node.remove(MORE_BORDERS);
+    if !more.is_empty() {
+        cx.warn("layers with several borders of different widths or positions keep the first ones as their strokes; the others are drawn by stroked copies above them, named after the layer with (border)");
+        let runs: Vec<Value> = more
+            .into_iter()
+            .map(|(b, paints)| {
+                let mut m = JsonMap::new();
+                stroke_shape(b, &mut m);
+                m.insert("strokes".into(), Value::Array(paints));
+                Value::Object(m)
+            })
+            .collect();
+        node.insert(MORE_BORDERS.into(), Value::Array(runs));
     }
     if let Some(o) = style.get("borderOptions") {
         let dashes: Vec<f64> = o
@@ -248,6 +286,28 @@ fn borders(cx: &mut Cx, style: &Value, w: f64, h: f64, node: &mut JsonMap<String
     }
 }
 
+/// Border `b`'s thickness and position as REST stroke weight and alignment, and its per-side
+/// thickness (Sketch 2025+: a side is as thick as the border less its inset).
+fn stroke_shape(b: &Value, node: &mut JsonMap<String, Value>) {
+    let t = num(b, "thickness").unwrap_or(1.0).clamp(0.0, 1e6);
+    node.insert("strokeWeight".into(), json!(t));
+    node.insert(
+        "strokeAlign".into(),
+        json!(match b.get("position").and_then(Value::as_i64).unwrap_or(0) {
+            1 => "INSIDE",
+            2 => "OUTSIDE",
+            _ => "CENTER",
+        }),
+    );
+    if let Some(sides) = b.get("sides").filter(|_| b.get("isEnabled").and_then(Value::as_bool) != Some(false)) {
+        let side = |k: &str| (t - num(sides, k).unwrap_or(0.0)).clamp(0.0, 1e6);
+        node.insert(
+            "individualStrokeWeights".into(),
+            json!({"top": side("topInset"), "right": side("rightInset"), "bottom": side("bottomInset"), "left": side("leftInset")}),
+        );
+    }
+}
+
 /// Shadows, inner shadows and the blur as REST effects.
 pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
     let mut out = Vec::new();
@@ -258,10 +318,12 @@ pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
             let mut c = s.get("color").and_then(color).unwrap_or_else(|| json!({"r": 0.0, "g": 0.0, "b": 0.0, "a": 0.5}));
             let o = s.get("contextSettings").and_then(|c| num(c, "opacity")).unwrap_or(1.0).clamp(0.0, 1.0);
             c["a"] = json!(c["a"].as_f64().unwrap_or(1.0) * o);
+            let blend = s.get("contextSettings").and_then(|c| c.get("blendMode")).and_then(Value::as_i64).and_then(blend);
             out.push(json!({
                 "type": ty,
+                "blendMode": blend,
                 "visible": s.get("isEnabled").and_then(Value::as_bool).unwrap_or(true),
-                "radius": num(s, "blurRadius").unwrap_or(0.0).clamp(0.0, 1e6),
+                "radius": num(s, "blurRadius").unwrap_or(0.0).clamp(0.0, MAX_SHADOW_BLUR),
                 "spread": num(s, "spread").unwrap_or(0.0),
                 "offset": {"x": num(s, "offsetX").unwrap_or(0.0), "y": num(s, "offsetY").unwrap_or(0.0)},
                 "color": c,

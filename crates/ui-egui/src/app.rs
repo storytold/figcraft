@@ -1,4 +1,6 @@
-use super::clock::{AUTO_SAVE_RETRY_SECS, AUTO_SAVE_SECS, AUTOSAVE_SECS, CJK_CHANGES, FrameClock, TOAST_SECS, ToastClock, repaint_in};
+use super::clock::{
+    AUTO_SAVE_BLOCKED_SECS, AUTO_SAVE_RETRY_SECS, AUTO_SAVE_SECS, AUTOSAVE_SECS, CJK_CHANGES, FrameClock, TOAST_SECS, ToastClock, repaint_in,
+};
 use super::open::open_extensions;
 use super::services::{DialogFuture, PickFuture, Picked, RepaintWaker, Services};
 use super::state::{LEFT_PANEL, LeftTab, MOBILE_STRIP, MobilePanel, NARROW_WIDTH, PANEL_DEFAULT, RIGHT_PANEL, RightTab, TitleBar, fit_panels};
@@ -31,6 +33,7 @@ impl FigApp {
         let within = |w: f32, range: std::ops::RangeInclusive<f32>| if w.is_finite() { w.clamp(*range.start(), *range.end()) } else { PANEL_DEFAULT };
         let (left_width, right_width) = (within(left_width, LEFT_PANEL), within(right_width, RIGHT_PANEL));
         let pages_height = session.prefs.pages_height;
+        let host_files = Arc::new(crate::framework::HostFiles::default());
         Self {
             ui: UiState { left_width, right_width, pages_height, ..UiState::default() },
             session,
@@ -62,6 +65,8 @@ impl FigApp {
             monitors_ppp: None,
             restore: crate::restore::Restore::default(),
             pending_dialog: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            watchface_export: None,
             dialog_front: None,
             ui_context: None,
             automation_roots: None,
@@ -86,7 +91,8 @@ impl FigApp {
             ime: egui::ime_context::ImeContextTracker::new(),
             updates_rt: updates_ui::Runtime::default(),
             framework_dialogs: craft_ui::dialog::DialogHost::new(),
-            framework_host: crate::framework::host(),
+            framework_host: crate::framework::host(Arc::clone(&host_files)),
+            host_files,
             #[cfg(test)]
             ime_observations: 0,
         }
@@ -304,6 +310,8 @@ impl FigApp {
     pub(crate) fn frame(&mut self, ui: &mut egui::Ui) {
         motion::begin_frame(self);
         self.frame_body(ui);
+        // Picks the frame's Browse… buttons asked for, while dialogs still have this window as parent.
+        self.open_host_picks(ui.ctx());
         motion::end_frame(self);
     }
 
@@ -465,21 +473,8 @@ impl FigApp {
                 .show(ui, |ui| motion::timeline::panel(self, ui));
         }
         let rail_shown = !hidden && !minimized && (!narrow || mobile == Some(MobilePanel::Left));
-        if rail_shown && self.session.prefs.nav_bar_auto_hide {
-            self.nav_bar_peek(&ctx, ui.available_rect_before_wrap(), mirrored);
-        } else {
-            self.ui.nav_bar_out = false;
-        }
-        if rail_shown && !self.session.prefs.nav_bar_auto_hide {
-            side(true, "left_rail")
-                .exact_size(layers::RAIL_WIDTH)
-                .resizable(false)
-                .frame(egui::Frame::NONE.fill(t.panel).stroke(egui::Stroke::new(1.0, t.border)))
-                .show(ui, |ui| {
-                    a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
-                    layers::rail(self, ui);
-                });
-        }
+        let rail_docked = rail_shown && !self.session.prefs.nav_bar_auto_hide;
+        let room = Self::beside_rail(ui.available_rect_before_wrap(), rail_docked, mirrored);
         // The panels are as wide as asked, less in a window too small for them and the canvas.
         let left_open = !hidden && !minimized && if narrow { mobile == Some(MobilePanel::Left) } else { !self.ui.left_collapsed };
         // The buttons floating at the canvas's top left sit inside the corner the rulers leave, not
@@ -487,16 +482,23 @@ impl FigApp {
         let ruler = self.ruler_inset();
         let strip = MOBILE_STRIP + ruler;
         let (left_w, right_w) = if narrow {
-            let w = (ui.available_width() - strip).max(0.0);
+            let w = (room.width() - strip).max(0.0);
             (if left_open { w } else { 0.0 }, w)
         } else {
-            fit_panels(ui.available_width(), left_open.then_some(self.ui.left_width), right_open.then_some(self.ui.right_width))
+            fit_panels(room.width(), left_open.then_some(self.ui.left_width), right_open.then_some(self.ui.right_width))
         };
-        let room = ui.available_rect_before_wrap();
         let rows = room.y_range();
         // The toolbar's pill, taken once, so the sidebars make room for the one it draws.
         let pill = (!hidden && mobile.is_none()).then(|| toolbar::kind(self));
         let bar = self.toolbar_footprint(&ctx, room, left_open.then_some(left_w), right_open.then_some(right_w), pill);
+        if rail_shown && !rail_docked {
+            self.nav_bar_peek(&ctx, ui.available_rect_before_wrap(), mirrored, bar);
+        } else {
+            self.ui.nav_bar_out = false;
+        }
+        if rail_docked {
+            self.docked_rail(ui, side(true, "left_rail"), bar);
+        }
         let mut edges: Vec<(&str, f32, f32, f32)> = Vec::new();
         // The x of the edge facing the canvas of a panel `w` wide on the window's start (left)
         // side, or its end side, and which way a drag to the right sizes it.

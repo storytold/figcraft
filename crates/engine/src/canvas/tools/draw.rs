@@ -189,9 +189,12 @@ impl Session {
     }
 
     pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
-        // Alt or Space went down or up since the last move: the drop is a copy or a move, into the
-        // frame under the pointer or not, as the release has it.
-        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, keep_parent, .. } if *duplicate != ev.alt || *keep_parent != ev.space)
+        // Alt or Space went down or up since the last move, or the pointer moved on before letting
+        // go: the drop is a copy or a move, into the frame under the pointer or not, and lands
+        // where the release has it.
+        let last = self.tool.last_move.take();
+        let elsewhere = last.is_none_or(|m| m.p() != ev.p());
+        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, keep_parent, .. } if elsewhere || *duplicate != ev.alt || *keep_parent != ev.space)
         {
             self.drag(ev)?;
         } else {

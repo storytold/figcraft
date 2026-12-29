@@ -314,6 +314,77 @@ The messages and both transports are the shared contract of [`craft-web-host`](h
 - **Files from the host are untrusted input.** An opened file goes through the same reading as one picked with File ▸ Open or dropped on the window, with the same format limits; before it is copied into the app's memory, its size is checked against the host open limit (512 MB) and a larger file is refused, and a name is cut to 255 characters.
 - **The event and message names are the interface.** `figcraft:ready`, `figcraft:open`, `figcraft:save`, `figcraft:saved`, `figcraft:dirty`, `figcraft:failed`, `figcraft:publish` and `figcraft:published`, and the fields they carry (the same as the `?host=parent` messages), stay stable; changing one is a breaking change.
 
+## A page's own document (`data-document-key`)
+
+A page can be for one document that the browser keeps: it opens in place of the home screen and is
+saved as it changes, with no server and no host page. The page serves its own copy of `index.html`
+and names the document on the canvas:
+
+```html
+<canvas id="figcraft_canvas" data-document-key="user-17/design-42" data-document-name="Poster"></canvas>
+```
+
+| Attribute | Meaning |
+|---|---|
+| `data-document-key` | The key the document is kept under: 1 to 1024 bytes, no control characters. Opaque to FigCraft. An unusable key opens nothing. Without the attribute the page is the normal app |
+| `data-document-name` | The document's name, trimmed and cut to 255 characters; `Untitled` when missing. The page's name wins on every load, so File ▸ Rename is unavailable for this document |
+
+**Keys.** Everyone who uses the same browser profile on the same origin (the same scheme, host and port)
+shares its storage. Put the user in the key (`<user>/<document>`), or the next person to sign in there
+gets the last one's document. The key keeps documents apart; it doesn't protect them: any script of
+the origin can read the database.
+
+**What is stored.** An IndexedDB database `figcraft-documents` with one object store, `documents`
+(out-of-line keys, no indexes). The value under a key:
+
+| Field | Type | |
+|---|---|---|
+| `name` | string | the document's name at the last save |
+| `updatedMs` | number | when it was last saved (`Date.now()`) |
+| `bytes` | `ArrayBuffer` | the whole document as a `.figcraft` file |
+| `id` | string | the document's own id, random, made with its first record; missing in one another page wrote without it |
+| `revision` | number | how many times it was saved; missing counts as 0 |
+
+A page of the same origin can list the store, delete a record, or put one there; a page of another
+scheme, host or port (a subdomain, for one) has a database of its own. Whatever writes a record over
+another must keep its `id` and count `revision` up by one from it, in the same transaction. A record
+put where there is none needs a new random `id` (`crypto.randomUUID()`), never one used before: a tab
+still open on a deleted document takes a record with the same `id` and `revision` for its own and
+saves over it. Open the database
+without a version number: FigCraft raises it when it has to add the object store, and closes its
+connection when another page asks for an upgrade. Do the same in your page (`db.onversionchange = () =>
+db.close()`): until every connection is closed FigCraft can't add the store, and the document doesn't
+open.
+
+**Saving.** A change is saved a second after the last one, and at least every 10 seconds while changes keep coming.
+The tab strip shows Saved, Saving… or why a save failed; a failed one is tried again until it works.
+Closing the page with changes that aren't stored yet hands them to the browser and asks first. The
+browser may still drop them when the user leaves at that question. Documents over 512 MB are
+neither opened nor saved, and one with more images, versions or branches than FigCraft reads from one
+file isn't saved. A kept document that can't be opened, or not in full, stays as it is; the
+page says why and, when it could read the file, offers it as a download. The browser can clear an origin's storage: ask for
+`navigator.storage.persist()` in the page if that matters.
+
+**Two tabs.** A save only replaces the `id` and `revision` its tab last loaded or saved. When another tab saved or
+deleted the document in between, the later tab stops saving, keeps its work open and asks:
+download a copy, or load the stored version (offered only when there is one). The stored version opens
+in place of the tab's own, which goes only once the other is open.
+
+**Other files.** The document's tab can't be closed. Other files opened in the same window are not
+kept: they show no save state, and closing the page asks while they have unsaved changes.
+
+**When FigCraft stops on an internal error.** Files with unsaved changes go to local storage
+(`figcraft.recovery:<key>`) as far as it has room, behind those of another tab that stopped. The next
+page of the same document opens them again, unsaved. The document itself is among them until its last
+changes are stored, and stays there when they can't be: another tab changed it, for one. The page says
+what comes back, and says to keep it open while changes are only on their way to the database.
+
+**Which mode wins.** `embed` pages ignore `data-document-key`. On every other page it comes before
+`data-host`, `?host=parent`, the workspace meta tag, `#present=` and `#join=`, which are then ignored.
+
+A screen reader is told when saving fails and when it works again, through a `role="status"`
+element FigCraft adds to the page.
+
 ## Renderer selection and fallback flags
 
 FigCraft renders with wgpu. It uses **WebGPU** when the browser has it and falls back to
@@ -338,3 +409,21 @@ on SwiftShader:
   --use-angle=swiftshader --enable-unsafe-swiftshader --window-size=1440,900 \
   --timeout=30000 --screenshot=figcraft-web.png "http://127.0.0.1:8767/?webgl"
 ```
+
+## Tests in a browser
+
+The code only the browser build has (the document database, a page's own document from open to stop)
+is tested in a real browser with [`wasm-bindgen-test`](https://crates.io/crates/wasm-bindgen-test). The
+runner's version must be `wasm-bindgen`'s in `Cargo.lock`, and ChromeDriver's must be Chrome's:
+
+```sh
+cargo install wasm-bindgen-cli --version 0.2.129
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner CHROMEDRIVER=/path/to/chromedriver
+cargo test -p figcraft-web --target wasm32-unknown-unknown
+```
+
+A Chrome that isn't in the usual place, or needs flags (`--no-sandbox` as root), is named in a file
+`WASM_BINDGEN_TEST_WEBDRIVER_JSON` points at:
+`{"goog:chromeOptions": {"binary": "/path/to/chrome", "args": ["--headless", "--no-sandbox"]}}`.
+`NO_HEADLESS=1` serves the tests for any browser to open instead. The other tests of the crate run
+natively, with `cargo test -p figcraft-web`.

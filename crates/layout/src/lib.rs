@@ -533,7 +533,7 @@ fn flow_items(doc: &Document, kids: &[NodeId], horizontal: bool, hug_main: bool,
             && !matches!(node.kind, NodeKind::Text(_))
             && main > 0.0
             && cross > 0.0)
-            .then(|| cross / main)
+            .then_some(cross / main)
             .filter(|r| r.is_finite());
         items.push(Item {
             id: *child,

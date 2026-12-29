@@ -4,7 +4,6 @@ use super::draw::draw;
 use super::input::{InputMode, input};
 use super::layout::{Chrome, Layout, hotspots, layout};
 use super::navigate::next_delay;
-use super::scroll::page_settings;
 use super::transition::lerp;
 use super::{
     Action, Align2, Arc, Color32, CornerRadius, Device, Icon, NodeId, NodeKind, PresentScale, Presenter, Rect, Sense, Stroke, StrokeKind, Tip,
@@ -16,11 +15,13 @@ use super::{
 pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrome: Chrome) -> Option<BarAction> {
     let ctx = ui.ctx().clone();
     p.clock = now;
+    // Fit, panning and scrolling measure the timelines' frame of this clock.
+    p.step_timelines();
     // Hide UI (the full-window presenter only): no bar, the prototype takes the whole window.
     let hidden = p.view.hide_ui && !chrome.pane;
     let bar = Rect::from_min_size(rect.min, vec2(rect.width(), if hidden { 0.0 } else { chrome.bar_h }));
     let area = Rect::from_min_max(pos2(rect.min.x, bar.max.y), pos2(rect.max.x - chrome.covered_right, rect.max.y));
-    let bg = crate::theme::doc_c32(ui.ctx(), p.doc.as_ref().map(|d| page_settings(d, p.current)).unwrap_or_default().background);
+    let bg = crate::theme::doc_c32(ui.ctx(), p.doc.as_ref().map(|d| p.settings(d)).unwrap_or_default().background);
     let r = chrome.round;
     ui.painter().rect_filled(area, CornerRadius { nw: 0, ne: 0, sw: r, se: r }, bg);
     // A menu open as the frame began (the bar's Options or flows, or any other) takes this frame's
@@ -115,6 +116,10 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
         && let Some((_, due)) = next_delay(p, &l.disp, l.active(p.current).0, now)
     {
         crate::repaint_in(&ctx, due.min(60.0));
+    }
+    // And for the next frame of a Motion timeline playing.
+    if let Some(due) = p.next_timeline_frame() {
+        crate::repaint_in(&ctx, due);
     }
     // And for the soonest mouse trigger waiting out its delay.
     if let Some(due) = p.waiting.iter().map(|w| w.due - now).reduce(f64::min) {
@@ -356,7 +361,7 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
         Some(NodeKind::Page { flows, .. }) => flows.clone(),
         _ => vec![],
     };
-    let settings = page_settings(doc, p.current);
+    let settings = p.settings(doc);
     let device = settings.device();
     let mut action = None;
     // Right: the buttons, right to left (English labels key their ids; shown translated).

@@ -731,10 +731,17 @@ pub fn specs() -> Vec<CommandSpec> {
                 ok()
             }
         ),
-        spec!("text.edit.begin", "Edit text", "{id, caret? (char index; default select all)}", false, |s, p| {
+        spec!("text.edit.begin", "Edit text", "{id, caret? (char index; default select all)} (shows the text's page)", false, |s, p| {
             let id = req_id("text.edit.begin", p, "id")?;
             let caret = num(p, "caret").map(|c| c.max(0.0) as usize);
+            // A text is edited where it shows: editing ends when another page does. A text with no
+            // page to show (in the library store) is refused before editing changes anything.
+            let doc = s.doc()?;
+            doc.get(id)?;
+            let page =
+                doc.page_of(id).filter(|p| doc.pages.contains(p)).ok_or_else(|| bad("text.edit.begin", format!("layer {id} is on no page")))?;
             textedit::begin(s, id, caret, false)?;
+            s.ds_mut()?.open_page(page);
             ok()
         }),
         spec!("text.edit.insert", "Type text", "{text}", true, |s, p| {

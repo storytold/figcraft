@@ -95,6 +95,11 @@ pub(super) fn to_rest_with(
 ) -> (Value, Vec<String>, Vec<Option<VectorNetwork>>) {
     let options = rest::Options { max_nodes, geometry: &FigGeometry, outlined_stroke: Some(super::export::STASH), board };
     let run_styles = run_styles::prepare(msg);
+    // Superscript and subscript are `fontVariantPosition` per style, which the shared mapper
+    // leaves out: a raised footnote marker came back on the line. Read before the layers are
+    // mapped, so the extra mapping reading them takes is dropped before theirs is made: a large
+    // file holding both at once took gigabytes more (#3933).
+    let positions = text_positions(msg, name, &options);
     let mut mapped = rest::to_rest(msg, name, &options);
     run_styles::restore(&mut mapped.json, &run_styles);
     // Before the table cells and label pills below, which set paddings of their own.
@@ -127,9 +132,9 @@ pub(super) fn to_rest_with(
     // keeps the fallback variant (the light one). Its blend then darkens the dark-mode fill into a
     // solid pill, where the dark variant lightens it.
     variant_bindings(msg, &mut mapped.json);
-    // Superscript and subscript are `fontVariantPosition` per style, which the shared mapper
-    // leaves out: a raised footnote marker came back on the line.
-    text_positions(msg, name, &options, &mut mapped.json);
+    if let Some(positions) = positions {
+        put_text_positions(&mut mapped.json, positions);
+    }
     guides::ruler_guides(msg, &mut mapped.json, &mut mapped.warnings);
     (mapped.json, mapped.warnings, networks)
 }
@@ -693,19 +698,28 @@ fn put_position(style: &mut Value, position: &str) {
 /// The field that carries each style's position through the second mapping in
 /// [`text_positions`]: one the shared mapper copies as it is, on the text and on each run.
 const POSITION_CARRIER: &str = "textCase";
+/// The name [`carry_positions`] keeps the carrier's own values under meanwhile: no file's field
+/// has it (the binary schema's names end at a NUL).
+const CARRIER_KEPT: &str = "\u{0}textCase";
 
-/// `msg` with every known `fontVariantPosition` in the carrier field, and the carrier's own values
-/// taken out (an unknown position is left out, as if missing). Walked with an explicit stack.
-fn carried_positions<'s>(msg: &Kv<'s>) -> Kv<'s> {
-    let mut out = msg.clone();
-    let mut pending = vec![&mut out];
+/// Put every known `fontVariantPosition` of `msg` in the carrier field, with the carrier's own
+/// values kept aside (an unknown position is left out, as if missing); with `carry` false, put
+/// `msg` back as it was. In place: a copy of a large file's message takes gigabytes (#3933).
+/// Walked with an explicit stack.
+fn carry_positions(msg: &mut Kv, carry: bool) {
+    let mut pending = vec![msg];
     while let Some(v) = pending.pop() {
         match v {
             Kv::Object(fields) => {
-                let position = known_position(fields.iter().find(|(k, _)| *k == "fontVariantPosition").and_then(|(_, v)| v.str()));
-                fields.retain(|(k, _)| *k != POSITION_CARRIER);
-                if let Some(p) = position {
-                    fields.push((POSITION_CARRIER, Kv::Enum(p)));
+                if carry {
+                    let position = known_position(fields.iter().find(|(k, _)| *k == "fontVariantPosition").and_then(|(_, v)| v.str()));
+                    rename(fields, POSITION_CARRIER, CARRIER_KEPT);
+                    if let Some(p) = position {
+                        fields.push((POSITION_CARRIER, Kv::Enum(p)));
+                    }
+                } else {
+                    fields.retain(|(k, _)| *k != POSITION_CARRIER);
+                    rename(fields, CARRIER_KEPT, POSITION_CARRIER);
                 }
                 pending.extend(fields.iter_mut().map(|(_, v)| v));
             }
@@ -713,7 +727,13 @@ fn carried_positions<'s>(msg: &Kv<'s>) -> Kv<'s> {
             _ => {}
         }
     }
-    out
+}
+
+/// Rename the fields called `from` to `to`, where they are.
+fn rename(fields: &mut [(&str, Kv)], from: &'static str, to: &'static str) {
+    for (k, _) in fields.iter_mut().filter(|(k, _)| *k == from) {
+        *k = to;
+    }
 }
 
 /// Whether any record of `msg` has a `fontVariantPosition`.
@@ -737,18 +757,24 @@ fn has_positions(msg: &Kv) -> bool {
 /// A mapped text's resolved positions: its base style's, and each run style's by `styleID`.
 type TextPositions = (Option<&'static str>, Vec<(String, &'static str)>);
 
-/// Set superscript and subscript on the mapped texts from the file's `fontVariantPosition`, on
-/// the base style and on each style-override row, so the characters each covers are raised or
-/// lowered. Which value a text or an expanded copy of it takes (the layer's, a linked style's, an
-/// instance's override rows, nested and restated levels, derived rows, text property values) is
-/// the shared mapper's own resolution: `msg` is mapped again with each position in a field the
-/// mapper copies as it is, and read back by layer id. Only a file that has positions pays for it.
-fn text_positions(msg: &Kv, name: &str, options: &rest::Options, json: &mut Value) {
+/// The file's positions as [`text_positions`] reads them: each mapped text's by layer id, and each
+/// saved text style's by style id.
+type Positions = (std::collections::BTreeMap<String, TextPositions>, std::collections::BTreeMap<String, &'static str>);
+
+/// The superscript and subscript of the file's texts from its `fontVariantPosition`, on the base
+/// style and on each style-override row, and of its saved text styles. Which value a text or an
+/// expanded copy of it takes (the layer's, a linked style's, an instance's override rows, nested
+/// and restated levels, derived rows, text property values) is the shared mapper's own
+/// resolution: `msg` is mapped with each position in a field the mapper copies as it is, read back
+/// by layer id, and left as it was. `None` when the file has none: only a file that has positions
+/// pays for it.
+fn text_positions(msg: &mut Kv, name: &str, options: &rest::Options) -> Option<Positions> {
     if !has_positions(msg) {
-        return;
+        return None;
     }
-    let carried = carried_positions(msg);
-    let mut probe = rest::to_rest(&carried, name, options).json;
+    carry_positions(msg, true);
+    let mut probe = rest::to_rest(msg, name, options).json;
+    carry_positions(msg, false);
     let carrier = |style: Option<&Value>| known_position(style.and_then(|s| s.get(POSITION_CARRIER)).and_then(Value::as_str));
     let mut by_id: std::collections::BTreeMap<String, TextPositions> = std::collections::BTreeMap::new();
     each_mapped_layer(&mut probe, &mut |layer| {
@@ -769,8 +795,13 @@ fn text_positions(msg: &Kv, name: &str, options: &rest::Options, json: &mut Valu
         }
     });
     // Saved text styles: each definition's sample layer holds the style's values.
-    let styles: std::collections::BTreeMap<String, &'static str> =
-        text_style_samples(&mut probe).filter_map(|(id, sample)| Some((id, carrier(sample.get("style"))?))).collect();
+    let styles = text_style_samples(&mut probe).filter_map(|(id, sample)| Some((id, carrier(sample.get("style"))?))).collect();
+    Some((by_id, styles))
+}
+
+/// Raise or lower the mapped texts and saved text styles of `json` as [`text_positions`] read
+/// them, so the characters each style covers are raised or lowered.
+fn put_text_positions(json: &mut Value, (by_id, styles): Positions) {
     for (id, sample) in text_style_samples(json) {
         if let (Some(position), Some(object)) = (styles.get(&id), sample.as_object_mut()) {
             put_position(object.entry("style").or_insert_with(|| serde_json::json!({})), position);

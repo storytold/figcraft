@@ -476,8 +476,8 @@ fn actions_button(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, row: Row, t: &
 /// The mode switcher from `x` in `row`: Draw · Design · Prototype · Animation · Inspect (code).
 fn mode_switcher(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, row: Row, t: &Tokens) {
     let modes = [
-        (Icon::Pencil, tr("Draw")),
-        (Icon::Frame, tr("Design")),
+        (Icon::Draw, tr("Draw")),
+        (Icon::Design, tr("Design")),
         (Icon::Prototype, tr("Prototype")),
         (Icon::Timer, tr("Animation")),
         (Icon::Code, tr("Inspect")),
@@ -817,10 +817,6 @@ pub(crate) fn tool_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSal
 const STAND_REST: f32 = 8.0;
 const STAND_HOVER: f32 = 12.0;
 const STAND_UP: f32 = 20.0;
-/// A standing tool's body width, and the length of its point.
-const STAND_W: f32 = 12.0;
-const STAND_TIP: f32 = 13.0;
-
 /// A standing tool's outline, which reads against the pill as a control's edge should (3:1) where
 /// the body's own fill doesn't (the faint field colour, or the accent on a light pill): the icon
 /// colour when chosen, else the secondary icon colour.
@@ -856,7 +852,7 @@ fn standing_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSalt, acti
     // so it is opened for the button as well as for the painting. The painter is taken while it is
     // open: a painter's `with_clip_rect` only narrows its clip, never opens it.
     let clip = ui.clip_rect();
-    let stand_clip = Rect::from_min_max(pos2(clip.min.x, top - STAND_UP - 1.0), pos2(clip.max.x, r.max.y + 4.0));
+    let stand_clip = Rect::from_min_max(pos2(clip.min.x, top - STAND_UP - 2.5), pos2(clip.max.x, r.max.y + 4.0));
     ui.set_clip_rect(stand_clip);
     let resp = ui.interact(hit, ui.scope_id().with(id), Sense::click_and_drag()).on_hover_ui(|ui| {
         ui.label(tip);
@@ -872,43 +868,101 @@ fn standing_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSalt, acti
         STAND_REST
     };
     let (cx, tip_y) = (r.center().x, top - rise);
-    let shoulder = tip_y + STAND_TIP;
-    let half = STAND_W / 2.0;
-    let edge = Stroke::new(1.0, stand_edge(t, active));
-    let body = Rect::from_min_max(pos2(cx - half, shoulder), pos2(cx + half, r.max.y + 8.0));
-    painter.rect_filled(body, CornerRadius::ZERO, if active { t.accent } else { t.field });
-    painter.rect_stroke(body, CornerRadius::ZERO, edge, StrokeKind::Inside);
-    // Two ridges along the body.
-    let ridge = Stroke::new(1.0, if active { crate::theme::text_ink(t.tool_foreground, t.accent) } else { t.border });
-    for dx in [-half / 3.0, half / 3.0] {
-        painter.line_segment([pos2(cx + dx, shoulder + 3.0), pos2(cx + dx, body.max.y)], ridge);
-    }
-    if let Point::Lead(ink) = point {
-        // A sharpened point, its lead in the ink colour.
-        painter.add(egui::Shape::convex_polygon(vec![pos2(cx - half, shoulder), pos2(cx + half, shoulder), pos2(cx, tip_y)], t.panel, edge));
-        let len = STAND_TIP * 0.4;
-        let w = half * len / STAND_TIP;
-        let (left, right) = match ink {
-            Some(c) => (c, c),
-            None => (crate::theme::c32(figcraft_engine::tools::PENCIL_STROKE.0), Color32::WHITE),
-        };
-        let base = tip_y + len;
-        painter.add(egui::Shape::convex_polygon(vec![pos2(cx - w, base), pos2(cx, base), pos2(cx, tip_y)], left, Stroke::NONE));
-        painter.add(egui::Shape::convex_polygon(vec![pos2(cx, base), pos2(cx + w, base), pos2(cx, tip_y)], right, Stroke::NONE));
-    } else {
-        // A nib with its slit and breather hole.
-        let nib = vec![
-            pos2(cx - half, shoulder),
-            pos2(cx + half, shoulder),
-            pos2(cx + half - 1.0, tip_y + 6.0),
-            pos2(cx, tip_y),
-            pos2(cx - half + 1.0, tip_y + 6.0),
-        ];
-        painter.add(egui::Shape::convex_polygon(nib, t.icon, Stroke::NONE));
-        painter.line_segment([pos2(cx, tip_y + 2.0), pos2(cx, shoulder - 4.0)], Stroke::new(1.0, t.panel));
-        painter.circle_filled(pos2(cx, shoulder - 4.0), 1.5, t.panel);
-    }
+    standing_art(&painter, t, cx, tip_y, r.max.y + 4.0, active, point);
     resp
+}
+
+/// A sprung fountain nib and a faceted wood pencil. The end sits at the clip line of the pill.
+fn standing_art(p: &egui::Painter, t: &Tokens, cx: f32, y: f32, end: f32, active: bool, point: Point) {
+    use egui::{Pos2, Shape};
+    let width = icons::ICON_STROKE;
+    let outline = stand_edge(t, active);
+    let edge = Stroke::new(width, outline);
+    let body = if active { t.accent } else { t.field };
+    let at = |dx: f32, dy: f32| pos2(cx + dx, y + dy);
+    let quad = |a: Pos2, b: Pos2, c: Pos2| {
+        (0..=6).map(move |i| {
+            let v = i as f32 / 6.0;
+            a + (b - a) * (2.0 * v * (1.0 - v)) + (c - a) * (v * v)
+        })
+    };
+    let fill = |pts: Vec<Pos2>, color| {
+        p.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+    };
+    let line = |pts: Vec<Pos2>| {
+        p.add(Shape::line(pts, edge));
+    };
+    // Above the pill the canvas may have any colour. Pair the white silhouette with a
+    // dark inner line on active tips; muted tools keep the editor's theme.
+    let rim = if active { Tokens::light().icon } else { outline };
+    let head = Stroke::new(width, rim);
+    let halo = |path: &[Pos2]| {
+        if active {
+            p.add(Shape::line(path.to_vec(), Stroke::new(width + 2.2, Color32::WHITE)));
+        }
+    };
+    let h = end - y;
+    match point {
+        Point::Nib => {
+            // The ink channel runs into a circular vent. Its collar bridges the nib and barrel.
+            let mut nib = vec![at(-4.65, 17.0), at(-6.48, 10.1)];
+            nib.extend(quad(at(-6.48, 10.1), at(-6.9, 8.5), at(-5.95, 7.25)).skip(1));
+            nib.extend(quad(at(-0.88, 1.02), at(0.0, -0.07), at(0.88, 1.02)));
+            nib.extend(quad(at(5.95, 7.25), at(6.9, 8.5), at(6.48, 10.1)));
+            nib.push(at(4.65, 17.0));
+            halo(&nib);
+            fill(nib.clone(), if active { Color32::WHITE } else { t.panel });
+            p.add(Shape::line(nib, head));
+            p.line_segment([at(0.0, 0.9), at(0.0, 9.95)], head);
+            p.circle_filled(at(0.0, 9.95), 1.92, rim);
+            let mut barrel = vec![at(-6.8, h)];
+            barrel.extend(quad(at(-6.8, 24.2), at(-6.8, 21.3), at(-5.65, 19.0)));
+            barrel.extend(quad(at(5.65, 19.0), at(6.8, 21.3), at(6.8, 24.2)));
+            barrel.push(at(6.8, h));
+            fill(barrel.clone(), body);
+            line(barrel);
+            let mut band: Vec<_> = quad(at(-5.45, 16.0), at(-7.3, 16.0), at(-7.3, 17.85)).collect();
+            band.extend(quad(at(-7.3, 17.85), at(-7.3, 19.7), at(-5.45, 19.7)).skip(1));
+            band.extend(quad(at(5.45, 19.7), at(7.3, 19.7), at(7.3, 17.85)));
+            band.extend(quad(at(7.3, 17.85), at(7.3, 16.0), at(5.45, 16.0)).skip(1));
+            if active {
+                p.add(Shape::closed_line(band.clone(), Stroke::new(2.2, Color32::WHITE)));
+            }
+            fill(band, rim);
+        }
+        Point::Lead(ink) => {
+            let (left, right) = match ink {
+                Some(c) => (c, c),
+                None => (crate::theme::c32(figcraft_engine::tools::PENCIL_STROKE.0), Color32::WHITE),
+            };
+            let wood = t.panel.lerp_to_gamma(Color32::from_rgb(0xe4, 0xb7, 0x7d), if t.dark { 0.76 } else { 0.54 });
+            let flank = body.lerp_to_gamma(Color32::BLACK, if active { 0.16 } else { 0.11 });
+            let mut contour = vec![at(-6.35, h), at(-6.35, 16.35)];
+            contour.extend(quad(at(-0.81, 1.53), at(0.0, -0.55), at(0.81, 1.53)));
+            contour.extend([at(6.35, 16.35), at(6.35, h)]);
+            halo(&contour[1..contour.len() - 1]);
+            fill(contour.clone(), wood);
+            // One shallow arc separates the sharpened wood from each of the two lacquer facets.
+            let mut front = vec![at(-6.35, h)];
+            front.extend(quad(at(-6.35, 16.35), at(-2.2, 12.35), at(2.15, 16.35)));
+            front.push(at(2.15, h));
+            let mut side = vec![at(2.15, h)];
+            side.extend(quad(at(2.15, 16.35), at(4.25, 13.95), at(6.35, 16.35)));
+            side.push(at(6.35, h));
+            fill(front.clone(), body);
+            fill(side.clone(), flank);
+            let mut cut = front[1..front.len() - 1].to_vec();
+            cut.extend_from_slice(&side[2..side.len() - 1]);
+            p.add(Shape::line(cut, head));
+            // Keep the automatic black/white split. A selected colour fills the entire lead.
+            fill(vec![at(-2.90, 7.2), at(-0.78, 1.4), at(0.0, 0.65), at(0.0, 7.2)], left);
+            fill(vec![at(0.0, 7.2), at(0.0, 0.65), at(0.78, 1.4), at(2.90, 7.2)], right);
+            p.add(Shape::line(vec![at(-2.90, 7.2), at(2.90, 7.2)], head));
+            p.add(Shape::line(contour[1..contour.len() - 1].to_vec(), head));
+            line(contour[..2].to_vec());
+            line(contour[contour.len() - 2..].to_vec());
+        }
+    }
 }
 
 const DONE_W: f32 = 56.0;
@@ -1133,6 +1187,19 @@ mod tests {
                 Shape::LineSegment { stroke, .. } => Some(stroke.width),
                 Shape::Path(p) => Some(p.stroke.width),
                 Shape::Rect(r) => Some(r.stroke.width),
+                Shape::Mesh(mesh) => {
+                    // Rounded strokes have four vertices across the strip. At the first
+                    // full section the two antialias fringes span one pixel each.
+                    let (inner, outer) = mesh
+                        .vertices
+                        .chunks_exact(4)
+                        .map(|v| (v[1].pos.distance(v[2].pos), v[0].pos.distance(v[3].pos)))
+                        .find(|(inner, outer)| (outer - inner - 2.0 / ppp).abs() < 0.0001)
+                        .expect("full stroke cross section");
+                    // Discard floating-point noise from measuring the painted vertices.
+                    let width = (inner + outer) * 0.5;
+                    Some((width * 10_000.0).round() / 10_000.0)
+                }
                 _ => None,
             })
             .filter(|w| *w > 0.0)
@@ -1141,15 +1208,19 @@ mod tests {
         w
     }
 
-    /// The flyout carets and the marks beside them draw with one stroke width (#737), and the
-    /// mode switcher's marks are the tool marks' size (#738).
+    /// The tool marks, their flyout carets and the smaller mode marks share one stroke
+    /// width at the sizes the toolbar actually uses (#737, #738).
     #[test]
     fn toolbar_marks_share_one_stroke_width() {
-        for ppp in [1.0, 1.5, 2.0] {
+        // At 1.75×, rounding to whole pixels gave the caret one pixel and the tool two.
+        for ppp in [1.0, 1.5, 1.75, 2.0] {
             let mark = widths(ppp, Icon::Rectangle, GLYPH);
             assert_eq!(mark.len(), 1, "one width at {ppp}×: {mark:?}");
             assert_eq!(widths(ppp, Icon::Chevron, CARET), mark, "caret at {ppp}×");
             assert_eq!(widths(ppp, Icon::Code, GLYPH), mark, "mode mark at {ppp}×");
+            for icon in [Icon::Draw, Icon::Design, Icon::Prototype, Icon::Timer, Icon::Code] {
+                assert_eq!(widths(ppp, icon, MODE_GLYPH), mark, "{icon:?} at {ppp}×");
+            }
             for icon in [Icon::Frame, Icon::Text, Icon::Annotate] {
                 assert_eq!(widths(ppp, icon, GLYPH), mark, "{icon:?} at {ppp}×");
             }

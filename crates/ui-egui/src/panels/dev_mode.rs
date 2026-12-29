@@ -118,12 +118,17 @@ pub struct DevUi {
 }
 
 /// The component playground of the Inspect tab: the layer it is for, the property values tried
-/// there, and what they gave (for the document, layer, values and language it was made from).
+/// there and the kind of property each was tried as, and what they gave (for the document, layer,
+/// values and language it was made from); the values last shown, which a refused value goes back
+/// to, and why it was refused.
 #[derive(Default)]
 struct Playground {
     target: Option<NodeId>,
     values: serde_json::Map<String, serde_json::Value>,
+    kinds: std::collections::HashMap<String, String>,
     shown: Option<(PlayKey, Played)>,
+    good: serde_json::Map<String, serde_json::Value>,
+    refused: Option<String>,
 }
 
 type PlayKey = (u64, u64, NodeId, String, CodeLang);
@@ -428,7 +433,8 @@ pub fn code(app: &mut FigApp, ui: &Ui, id: NodeId, lang: CodeLang) -> String {
 }
 
 /// The component playground, for a selected instance, component or component set: a preview of the
-/// component and a control for each variant, boolean, text and instance-swap property. The values
+/// component and a control for each variant, boolean, text and instance-swap property and each
+/// slot (a component to fill it with, empty, or the main's default content). The values
 /// tried here change the preview and the code only (returned when any is set: the Code section
 /// shows it), never the document.
 pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, lang: CodeLang) -> Option<String> {
@@ -442,11 +448,27 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
     }
     let key: PlayKey = (uid, revision, id, serde_json::Value::Object(play.values.clone()).to_string(), lang);
     if play.shown.as_ref().is_none_or(|(k, _)| *k != key) {
+        let built = match figcraft_engine::playground::build(doc, id, &play.values) {
+            Ok(b) => {
+                play.refused = None;
+                Ok(b)
+            }
+            // A value just tried is refused: say why, and keep what was shown before.
+            Err(e) if play.values != play.good => {
+                play.refused = Some(e.to_string());
+                play.values = play.good.clone();
+                figcraft_engine::playground::build(doc, id, &play.values)
+            }
+            Err(e) => Err(e),
+        }
         // Values the component no longer takes (a property renamed or removed) are dropped.
-        let built = figcraft_engine::playground::build(doc, id, &play.values).or_else(|_| {
+        .or_else(|_| {
             play.values.clear();
             figcraft_engine::playground::build(doc, id, &play.values)
         });
+        if built.is_ok() {
+            play.good = play.values.clone();
+        }
         let played = built.ok().map(|(copy, inst)| Played {
             preview: crate::assets_panel::thumbnail(ui.ctx(), &copy, inst, 416.0),
             properties: figcraft_engine::playground::properties(&copy, inst)["properties"].as_array().cloned().unwrap_or_default(),
@@ -471,7 +493,9 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
         }
     });
     ui.add_space(4.0);
-    let mut set: Option<(String, serde_json::Value)> = None;
+    let mut set: Option<(String, serde_json::Value, String)> = None;
+    // A slot's pick: content to try (`Some`), or back to the main's default content (`None`).
+    let mut slot_pick: Option<(String, Option<serde_json::Value>)> = None;
     for p in &shown.properties {
         let (Some(name), Some(kind)) = (p["name"].as_str(), p["type"].as_str()) else { continue };
         let value = &p["value"];
@@ -483,7 +507,7 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
                 menu_popup(&resp).show(|ui| {
                     for o in p["options"].as_array().into_iter().flatten().filter_map(|o| o.as_str()) {
                         if crate::right::menu_item(ui, o, "") {
-                            set = Some((name.to_string(), json!(o)));
+                            set = Some((name.to_string(), json!(o), kind.into()));
                             ui.close();
                         }
                     }
@@ -492,7 +516,7 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
             "boolean" => row(ui, 28.0, |ui| {
                 let on = value.as_bool().unwrap_or(false);
                 if widgets::checkbox(ui, on, name) {
-                    set = Some((name.to_string(), json!(!on)));
+                    set = Some((name.to_string(), json!(!on), kind.into()));
                 }
             }),
             "text" => row(ui, 32.0, |ui| {
@@ -502,7 +526,7 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
                 if let Some(new) = widgets::text_field_named(ui, field, cur, ui.available_width().max(60.0), name)
                     && new != cur
                 {
-                    set = Some((name.to_string(), json!(new.chars().take(10_000).collect::<String>())));
+                    set = Some((name.to_string(), json!(new.chars().take(10_000).collect::<String>()), kind.into()));
                 }
             }),
             "instanceSwap" => row(ui, 32.0, |ui| {
@@ -512,12 +536,26 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
                 if let Some(c) =
                     crate::component_panel::swap_dropdown(ui, doc, figcraft_engine::params::id_of(value), false, &preferred, &comps, w, name).1
                 {
-                    set = Some((name.to_string(), json!(c.0)));
+                    set = Some((name.to_string(), json!(c.0), kind.into()));
                 }
             }),
-            // Slots show as the component has them.
+            // A slot the shown variant doesn't have (no value) has no control; what was tried in
+            // it stays for the variants that have it.
+            "slot" if value.is_null() => {}
+            "slot" => row(ui, 32.0, |ui| {
+                widgets::label(ui, name, t.text_secondary);
+                let w = ui.available_width().max(60.0);
+                slot_pick =
+                    slot_dropdown(ui, doc, p, play.values.get(name), &comps, w, name).map(|pick| (name.to_string(), pick)).or(slot_pick.take());
+            }),
             _ => {}
         }
+    }
+    if let Some(why) = &play.refused {
+        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(PAD as i8, 6)).show(ui, |ui| {
+            let r = ui.add(egui::Label::new(egui::RichText::new(why).font(regular(11.0)).color(t.danger)).wrap());
+            crate::a11y::announce(&r, why);
+        });
     }
     widgets::note(ui, tr("What you try here changes this preview and the code below, not the file"), t.text_secondary);
     let code = tried.then(|| shown.code.clone());
@@ -525,10 +563,109 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
     if reset {
         play.values.clear();
     }
-    if let Some((k, v)) = set {
-        play.values.insert(k, v);
+    if let Some((k, v, kind)) = set {
+        play.values.insert(k.clone(), v);
+        let variant = kind == "variant";
+        play.kinds.insert(k, kind);
+        if variant {
+            keep_fitting(doc, id, &mut play.values, &play.kinds);
+        }
+    }
+    if let Some((k, pick)) = slot_pick {
+        play.kinds.insert(k.clone(), "slot".into());
+        try_slot(&mut play.values, k, pick);
     }
     code
+}
+
+/// Drop the tried values the variant now tried has as another kind of property (variants combined
+/// from separate components can use one name for a text property in one and a slot in another) or
+/// refuses (a slot that takes only other components, a text property not listed), so a value meant
+/// for the variant before doesn't refuse the new one.
+fn keep_fitting(
+    doc: &Document,
+    id: NodeId,
+    values: &mut serde_json::Map<String, serde_json::Value>,
+    kinds: &std::collections::HashMap<String, String>,
+) {
+    let kind_of = |k: &str| kinds.get(k).map(String::as_str);
+    let variants: serde_json::Map<_, _> = values.iter().filter(|(k, _)| kind_of(k) == Some("variant")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let Ok((copy, inst)) = figcraft_engine::playground::build(doc, id, &variants) else { return };
+    let props = figcraft_engine::playground::properties(&copy, inst);
+    let props = props["properties"].as_array().cloned().unwrap_or_default();
+    values.retain(|k, v| {
+        if kind_of(k) == Some("variant") {
+            return true;
+        }
+        let mut there = props.iter().filter(|p| p["name"].as_str() == Some(k)).filter_map(|p| p["type"].as_str()).peekable();
+        // A name the variant doesn't have keeps its value for the variants that have it.
+        let same_kind = there.peek().is_none() || kind_of(k).is_none_or(|kind| there.any(|t| t == kind));
+        let mut one = variants.clone();
+        one.insert(k.clone(), v.clone());
+        same_kind && figcraft_engine::playground::build(doc, id, &one).is_ok()
+    });
+}
+
+/// Try slot `k` with `pick` (a component's id, or `null` for empty), or back to the main's default
+/// content (`None`).
+fn try_slot(values: &mut serde_json::Map<String, serde_json::Value>, k: String, pick: Option<serde_json::Value>) {
+    match pick {
+        Some(v) => values.insert(k, v),
+        None => values.remove(&k),
+    };
+}
+
+/// The playground's dropdown for slot property `p`, tried with `tried` (a component's id, `null`
+/// for empty, or nothing for the main's default content): its searchable menu lists the slot's
+/// preferred components, then (unless it takes only those) every component in the file, as the
+/// Design panel's slot menu does, with Empty and Default content below them. The pick:
+/// `Some(value)` to try, `None` to go back to the default content.
+fn slot_dropdown(
+    ui: &mut Ui,
+    doc: &Document,
+    p: &serde_json::Value,
+    tried: Option<&serde_json::Value>,
+    comps: &[(NodeId, String)],
+    w: f32,
+    name: &str,
+) -> Option<Option<serde_json::Value>> {
+    let tried_comp = tried.and_then(figcraft_engine::params::id_of).filter(|c| doc.contains(*c));
+    let label = match (tried, tried_comp) {
+        (_, Some(c)) => doc.node(c).map(|n| n.name.clone()).unwrap_or_default(),
+        (Some(_), None) => tr("Empty").to_string(),
+        (None, None) if p["value"]["layers"].as_u64() == Some(0) => tr("Empty").to_string(),
+        (None, None) => tr("Default content").to_string(),
+    };
+    let resp = widgets::dropdown(ui, &label, w, Some(Icon::Slot));
+    crate::a11y::combo(&resp, name, &label, crate::a11y::menu_open(&resp));
+    let groups = || {
+        let preferred = p["preferred"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(figcraft_engine::params::id_of)
+            .filter_map(|c| doc.node(c).map(|n| (c, n.name.as_str())))
+            .collect();
+        let mut groups: crate::component_panel::CompGroups<NodeId> = vec![(Some(tr("Preferred")), preferred)];
+        if p["preferredOnly"].as_bool() != Some(true) {
+            groups.push((Some(tr("All components")), comps.iter().map(|(c, n)| (*c, n.as_str())).collect()));
+        }
+        groups
+    };
+    let mut pick = None;
+    let footer = |ui: &mut Ui| {
+        if menu_check(ui, tried.is_some() && tried_comp.is_none(), tr("Empty"), "") {
+            pick = Some(Some(serde_json::Value::Null));
+            ui.close();
+        }
+        if menu_check(ui, tried.is_none(), tr("Default content"), "") {
+            pick = Some(None);
+            ui.close();
+        }
+    };
+    let comp = crate::component_panel::component_menu_with(ui, &resp, w.max(200.0), groups, |c| tried_comp == Some(c), false, Some(footer));
+    // Picking what is tried already picks nothing.
+    comp.map(|c| Some(json!(c.0))).or(pick).filter(|v| v.as_ref() != tried)
 }
 
 /// Connect to code for the selected component, set or instance (its main), in the Code section's
@@ -566,15 +703,18 @@ pub fn connect_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId
     // The badge, and what the snippet comes from.
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
     let g = ui.painter().layout_no_wrap(tr("Connected").to_string(), semibold(10.0), Color32::WHITE);
-    let pill = Rect::from_min_size(pos2(r.min.x + PAD, r.center().y - g.size().y / 2.0 - 2.0), g.size() + vec2(10.0, 4.0));
+    // Mirrored in a right-to-left window: the badge on the right, what it comes from to its left.
+    let rtl = widgets::rtl(ui);
+    let pill_ltr = Rect::from_min_size(pos2(r.min.x + PAD, r.center().y - g.size().y / 2.0 - 2.0), g.size() + vec2(10.0, 4.0));
+    let pill = widgets::flip_rect(rtl, r, pill_ltr);
     ui.painter().rect_filled(pill, CornerRadius::same(4), t.success);
     ui.painter().galley(pill.min + vec2(5.0, 2.0), g, Color32::WHITE);
     let from =
         if link.import_path.is_empty() { link.name.clone() } else { trf("{name} from {path}", &[("name", &link.name), ("path", &link.import_path)]) };
     crate::a11y::status(&resp, tr("Connected"), &trf("Connected to code: {from}", &[("from", &from)]));
-    let from_x = pill.max.x + 8.0;
+    let from_x = pill_ltr.max.x + 8.0;
     let from = widgets::elide(ui, &from, r.max.x - PAD - from_x);
-    ui.painter().text(pos2(from_x, r.center().y), Align2::LEFT_CENTER, from, regular(11.0), t.text_secondary);
+    ui.painter().text(pos2(widgets::flip_x(rtl, r, from_x), r.center().y), widgets::start_align(rtl), from, regular(11.0), t.text_secondary);
     let mut edit: Option<(&str, String)> = None;
     // A raw template has no import line: its name takes the whole row.
     let raw = lang == CodeLang::Raw;
@@ -635,7 +775,13 @@ fn variant_values(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId, 
             let current = link.values.get(property).and_then(|m| m.get(option)).map_or("", String::as_str);
             row(ui, 32.0, |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.allocate_ui_with_layout(vec2(col, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                // The value's name at its column's start: the right in a right-to-left window.
+                let layout = if widgets::rtl(ui) {
+                    egui::Layout::right_to_left(egui::Align::Center)
+                } else {
+                    egui::Layout::left_to_right(egui::Align::Center)
+                };
+                ui.allocate_ui_with_layout(vec2(col, 24.0), layout, |ui| {
                     ui.set_min_width(col);
                     ui.add(egui::Label::new(format!("{property}: {option}")).truncate());
                 });
@@ -764,9 +910,11 @@ pub fn plugins_section(app: &mut FigApp, ui: &mut Ui) {
         if resp.hovered() {
             ui.painter().rect_filled(r.shrink2(vec2(8.0, 0.0)), CornerRadius::same(5), t.hover);
         }
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(r.min.x + PAD + 6.0, r.center().y), vec2(12.0, 12.0)), Icon::Actions, t.icon);
+        let rtl = widgets::rtl(ui);
+        let fx = |x: f32| widgets::flip_x(rtl, r, x);
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(fx(r.min.x + PAD + 6.0), r.center().y), vec2(12.0, 12.0)), Icon::Actions, t.icon);
         let name = widgets::elide(ui, label, r.width() - PAD * 2.0 - 20.0);
-        ui.painter().text(pos2(r.min.x + PAD + 20.0, r.center().y), Align2::LEFT_CENTER, name, regular(11.0), t.text);
+        ui.painter().text(pos2(fx(r.min.x + PAD + 20.0), r.center().y), widgets::start_align(rtl), name, regular(11.0), t.text);
         if resp.clicked() {
             run = Some((id.clone(), command.clone()));
         }
@@ -833,14 +981,16 @@ pub fn annotations_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: No
     widgets::section_header(ui, tr("Annotations"), &[], n.annotations.is_empty());
     for (k, a) in n.annotations.iter().enumerate() {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+        // Mirrored in a right-to-left window: the label on the right, − on the left.
+        let rtl = widgets::rtl(ui);
         ui.painter().text(
-            pos2(r.min.x + PAD, r.center().y),
-            Align2::LEFT_CENTER,
+            pos2(widgets::flip_x(rtl, r, r.min.x + PAD), r.center().y),
+            widgets::start_align(rtl),
             trf("Note {n}", &[("n", &(k + 1))]),
             semibold(10.0),
             t.text_secondary,
         );
-        let del = Rect::from_center_size(pos2(r.max.x - PAD - 4.0, r.center().y), vec2(22.0, 22.0));
+        let del = widgets::flip_rect(rtl, r, Rect::from_center_size(pos2(r.max.x - PAD - 4.0, r.center().y), vec2(22.0, 22.0)));
         if widgets::icon_button_at(ui, Id::unique(("annot_del", id, k)), del, Icon::Minus, tr("Remove annotation")) {
             app.run("annotation.remove", json!({"id": id, "index": k}));
         }
@@ -936,14 +1086,23 @@ pub fn dev_resources_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: 
             ui.painter().rect_filled(r.shrink2(vec2(PAD / 2.0, 1.0)), CornerRadius::same(4), t.hover);
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(r.min.x + PAD + 7.0, r.center().y), vec2(14.0, 14.0)), Icon::Link, t.icon_secondary);
-        let x = r.min.x + PAD + 22.0;
-        ui.painter().text(pos2(x, r.center().y - 7.0), Align2::LEFT_CENTER, widgets::elide(ui, name, text_w), semibold(11.0), t.accent_text);
+        // Laid out left to right, mirrored inside the row in a right-to-left window.
+        let rtl = widgets::rtl(ui);
+        let fx = |x: f32| widgets::flip_x(rtl, r, x);
+        let start = widgets::start_align(rtl);
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(pos2(fx(r.min.x + PAD + 7.0), r.center().y), vec2(14.0, 14.0)),
+            Icon::Link,
+            t.icon_secondary,
+        );
+        let x = fx(r.min.x + PAD + 22.0);
+        ui.painter().text(pos2(x, r.center().y - 7.0), start, widgets::elide(ui, name, text_w), semibold(11.0), t.accent_text);
         let below = match item.from.and_then(|f| doc.node(f)) {
             Some(m) => trf("From {name}", &[("name", &m.name)]),
             None => url.clone(),
         };
-        ui.painter().text(pos2(x, r.center().y + 7.0), Align2::LEFT_CENTER, widgets::elide(ui, &below, text_w), regular(10.0), t.text_secondary);
+        ui.painter().text(pos2(x, r.center().y + 7.0), start, widgets::elide(ui, &below, text_w), regular(10.0), t.text_secondary);
         crate::a11y::link(&resp, name);
         // Opened only on a click, never fetched, and a dev resource's URL comes from the
         // document, so only a web link opens.
@@ -952,7 +1111,8 @@ pub fn dev_resources_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: 
         }
         if let Some(i) = item.index {
             let del = Rect::from_center_size(pos2(r.max.x - PAD - 4.0, r.center().y), vec2(22.0, 22.0));
-            let pen = del.translate(vec2(-26.0, 0.0));
+            let pen = widgets::flip_rect(rtl, r, del.translate(vec2(-26.0, 0.0)));
+            let del = widgets::flip_rect(rtl, r, del);
             if widgets::icon_button_at(ui, Id::unique(("devres_edit", id, i)), pen, Icon::Pencil, tr("Edit dev resource")) {
                 editing = Some(i);
             }
@@ -1056,7 +1216,15 @@ fn measurement_row(ui: &mut Ui, t: &Tokens, doc: &Document, m: &Placed) -> Optio
     if resp.hovered() {
         ui.painter().rect_filled(r.shrink2(vec2(PAD / 2.0, 1.0)), CornerRadius::same(4), t.hover);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(r.min.x + PAD + 7.0, r.center().y), vec2(14.0, 14.0)), Icon::Measure, t.icon_secondary);
+    // Laid out left to right, mirrored inside the row in a right-to-left window.
+    let rtl = widgets::rtl(ui);
+    let fx = |x: f32| widgets::flip_x(rtl, r, x);
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(pos2(fx(r.min.x + PAD + 7.0), r.center().y), vec2(14.0, 14.0)),
+        Icon::Measure,
+        t.icon_secondary,
+    );
     let what = match (m.measurement.to, m.measurement.side) {
         (Some(to), _) => format!("{} → {}", name(m.from), name(to)),
         (None, side) => format!("{} · {}", name(m.from), side.map_or("", side_label)),
@@ -1065,8 +1233,10 @@ fn measurement_row(ui: &mut Ui, t: &Tokens, doc: &Document, m: &Placed) -> Optio
     let del = Rect::from_center_size(pos2(r.max.x - PAD - 4.0, r.center().y), vec2(22.0, 22.0));
     let x = r.min.x + PAD + 22.0;
     let text_w = del.min.x - 6.0 - x;
-    ui.painter().text(pos2(x, r.center().y - 7.0), Align2::LEFT_CENTER, widgets::elide(ui, &what, text_w), regular(11.0), t.text);
-    ui.painter().text(pos2(x, r.center().y + 7.0), Align2::LEFT_CENTER, widgets::elide(ui, &value, text_w), regular(10.0), t.text_secondary);
+    let del = widgets::flip_rect(rtl, r, del);
+    let start = widgets::start_align(rtl);
+    ui.painter().text(pos2(fx(x), r.center().y - 7.0), start, widgets::elide(ui, &what, text_w), regular(11.0), t.text);
+    ui.painter().text(pos2(fx(x), r.center().y + 7.0), start, widgets::elide(ui, &value, text_w), regular(10.0), t.text_secondary);
     crate::a11y::button(&resp, &format!("{what}: {value}"));
     if resp.clicked() {
         action = Some(("select.set", json!({"ids": [m.from]})));
@@ -1145,8 +1315,10 @@ pub fn categories_section(app: &mut FigApp, ui: &mut Ui) {
     let mut action: Option<(&str, serde_json::Value)> = None;
     for c in annotations::categories(&doc) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+        // Mirrored in a right-to-left window: the colour on the right, − on the left.
+        let rtl = widgets::rtl(ui);
         // The colour: click for the palette.
-        let sw = Rect::from_center_size(pos2(r.min.x + PAD + 8.0, r.center().y), vec2(16.0, 16.0));
+        let sw = widgets::flip_rect(rtl, r, Rect::from_center_size(pos2(r.min.x + PAD + 8.0, r.center().y), vec2(16.0, 16.0)));
         let sw_resp = ui.interact(sw, Id::unique(("cat_color", &c.id)), Sense::click()).tip(tr("Colour"));
         crate::a11y::color(&sw_resp, &c.name, &c.color.to_css_hex());
         ui.painter().rect_filled(sw, CornerRadius::same(4), doc_c32(ui.ctx(), c.color));
@@ -1172,14 +1344,15 @@ pub fn categories_section(app: &mut FigApp, ui: &mut Ui) {
                 }
             });
         });
-        let name_r = Rect::from_min_max(pos2(sw.max.x + 8.0, r.min.y + 3.0), pos2(r.max.x - PAD - 28.0, r.max.y - 3.0));
+        let name_r =
+            widgets::flip_rect(rtl, r, Rect::from_min_max(pos2(r.min.x + PAD + 24.0, r.min.y + 3.0), pos2(r.max.x - PAD - 28.0, r.max.y - 3.0)));
         if let Some(name) = widgets::text_field_inline(ui, Id::unique(("cat_name", &c.id)), &c.name, name_r, regular(11.0))
             && name.trim() != c.name
             && !name.trim().is_empty()
         {
             action = Some(("annotation.editCategory", json!({"id": c.id, "name": name.trim()})));
         }
-        let del = Rect::from_center_size(pos2(r.max.x - PAD - 8.0, r.center().y), vec2(22.0, 22.0));
+        let del = widgets::flip_rect(rtl, r, Rect::from_center_size(pos2(r.max.x - PAD - 8.0, r.center().y), vec2(22.0, 22.0)));
         if widgets::icon_button_at(ui, Id::unique(("cat_del", &c.id)), del, Icon::Minus, tr("Delete category (its annotations stay)")) {
             action = Some(("annotation.removeCategory", json!({"id": c.id})));
         }
@@ -1258,26 +1431,35 @@ pub fn ready_list(app: &mut FigApp, ui: &mut Ui) {
         // The status colours the canvas badges use; a changed one also says so after its name.
         let n = doc.node(item.id);
         let dot = n.and_then(crate::canvas::status_label).map_or(t.text_tertiary, |(_, c)| c);
-        ui.painter().circle_filled(pos2(r.min.x + PAD + 4.0, r.center().y), 4.0, dot);
+        // Laid out left to right, mirrored inside the row in a right-to-left window.
+        let rtl = widgets::rtl(ui);
+        let flip = |rect: Rect| widgets::flip_rect(rtl, r, rect);
+        ui.painter().circle_filled(pos2(widgets::flip_x(rtl, r, r.min.x + PAD + 4.0), r.center().y), 4.0, dot);
         let page = doc.node(item.page).map(|p| p.name.clone()).unwrap_or_default();
         let page_w = ui.painter().layout_no_wrap(page.clone(), regular(10.0), t.text_secondary).size().x.min(90.0);
-        let page_r = Rect::from_min_max(pos2(r.max.x - PAD - page_w, r.min.y), pos2(r.max.x - PAD, r.max.y));
-        ui.painter().with_clip_rect(page_r).text(page_r.right_center(), Align2::RIGHT_CENTER, page, regular(10.0), t.text_secondary);
-        let name_r = Rect::from_min_max(pos2(r.min.x + PAD + 14.0, r.min.y), pos2(page_r.min.x - 8.0, r.max.y));
+        let page_ltr = Rect::from_min_max(pos2(r.max.x - PAD - page_w, r.min.y), pos2(r.max.x - PAD, r.max.y));
+        let page_r = flip(page_ltr);
+        let (page_at, page_align) = if rtl { (page_r.left_center(), Align2::LEFT_CENTER) } else { (page_r.right_center(), Align2::RIGHT_CENTER) };
+        ui.painter().with_clip_rect(page_r).text(page_at, page_align, page, regular(10.0), t.text_secondary);
+        let name_r = flip(Rect::from_min_max(pos2(r.min.x + PAD + 14.0, r.min.y), pos2(page_ltr.min.x - 8.0, r.max.y)));
         // Room for the changed badge (its label, padding and gap) after the name.
         let badge = n.filter(|_| item.changed).and_then(crate::canvas::status_label);
         let badge_w = badge.map_or(0.0, |(label, _)| ui.painter().layout_no_wrap(label.to_string(), semibold(10.0), t.text).size().x + 16.0);
         let name = widgets::elide(ui, &item.name, name_r.width() - badge_w);
-        let name_end = ui.painter().text(name_r.left_center(), Align2::LEFT_CENTER, name, regular(11.0), t.text).max.x;
+        let name_at = if rtl { name_r.right_center() } else { name_r.left_center() };
+        let name_rect = ui.painter().text(name_at, widgets::start_align(rtl), name, regular(11.0), t.text);
         if let Some(n) = n.filter(|_| item.changed) {
-            crate::canvas::status_badge(&ui.painter().with_clip_rect(name_r), n, pos2(name_end + 6.0, r.center().y));
+            let clip = ui.painter().with_clip_rect(name_r);
+            // The badge paints rightwards from its left end: mirrored, its whole width left of the name.
+            let x = if rtl { name_rect.min.x - badge_w } else { name_rect.max.x + 6.0 };
+            crate::canvas::status_badge(&clip, n, pos2(x, r.center().y));
         }
         // Hovered: a button to open it in the focus view, over the page name.
-        let focus_r = Rect::from_center_size(pos2(r.max.x - PAD - 10.0, r.center().y), vec2(22.0, 22.0));
+        let focus_r = flip(Rect::from_center_size(pos2(r.max.x - PAD - 10.0, r.center().y), vec2(22.0, 22.0)));
         let over_focus = !previewing && ui.rect_contains_pointer(focus_r);
         if !previewing && (resp.hovered() || over_focus) {
             ui.painter().rect_filled(
-                Rect::from_min_max(pos2(focus_r.min.x - 4.0, r.min.y + 2.0), pos2(r.max.x - 8.0, r.max.y - 2.0)),
+                flip(Rect::from_min_max(pos2(r.max.x - PAD - 10.0 - 11.0 - 4.0, r.min.y + 2.0), pos2(r.max.x - 8.0, r.max.y - 2.0))),
                 CornerRadius::same(5),
                 t.hover,
             );

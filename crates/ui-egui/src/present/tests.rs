@@ -1588,3 +1588,22 @@ fn preview_pane_follow_keeps_navigation_when_a_drag_reparents_the_layer() {
     assert_eq!(u.preview()["current"], json!(a));
     assert_eq!(u.app.session.selection(), vec![a]);
 }
+
+/// A device change the file refuses (an earlier version is on the canvas) toasts the engine's
+/// refusal as the UI language reads it; the notifications keep the engine's English.
+#[test]
+fn a_refused_device_change_toasts_the_refusal_in_the_ui_language() {
+    let mut session = figcraft_engine::Session::new();
+    let frame = id(&session.execute("node.create", &json!({"type": "frame", "width": 894, "height": 844})).unwrap());
+    session.execute("file.saveVersion", &json!({"name": "Before"})).unwrap();
+    let mut ui = Ui::new(session);
+    ui.run("version.preview", json!({"index": 0}));
+    ui.run("proto.present", json!({"start": frame}));
+    let err = ui.app.session.execute("proto.settings", &json!({"device": "iPhone 17", "responsive": true})).unwrap_err();
+    assert!(err.refusal().is_some(), "{err}");
+
+    let mut presenter = ui.app.ui.present.take().unwrap();
+    choose_device(&mut ui.app, &mut presenter, "iPhone 17");
+    assert_eq!(ui.app.ui.toast.as_ref().map(|t| t.0.clone()), Some(crate::i18n::engine_error(&err)));
+    assert_eq!(ui.app.inspect()["notices"]["items"][0]["text"], json!(err.to_string()));
+}

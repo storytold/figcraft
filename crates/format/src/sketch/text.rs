@@ -75,7 +75,8 @@ pub(crate) fn node(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
         };
         m.insert("textAutoResize".into(), json!(resize));
     }
-    node.insert("characters".into(), json!(string));
+    // A carriage return starts a new line too, and one with a newline after it is one break with that.
+    node.insert("characters".into(), json!(string.replace("\r\n", "\n").replace('\r', "\n")));
     node.insert("style".into(), style);
     if let Some(f) = fills {
         node.insert("fills".into(), f);
@@ -100,6 +101,10 @@ pub(crate) fn node(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
         }
     }
     if !table.is_empty() {
+        // A break is in the style of what starts it.
+        let before = [0].into_iter().chain(string.encode_utf16());
+        let dropped = before.zip(string.encode_utf16()).map(|pair| pair == (0x0D, 0x0A));
+        let ids: Vec<u64> = ids.into_iter().zip(dropped).filter_map(|(id, dropped)| (!dropped).then_some(id)).collect();
         node.insert("characterStyleOverrides".into(), json!(ids));
         node.insert("styleOverrideTable".into(), Value::Object(table));
     }

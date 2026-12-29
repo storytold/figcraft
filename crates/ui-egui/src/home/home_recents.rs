@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use chrono::Datelike;
-use egui::{Align2, Color32, CornerRadius, Id, Key, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Color32, CornerRadius, Id, Key, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::Prefs;
 use figcraft_format::thumbnail::{FileKind, Preview};
 use serde_json::{Value, json};
@@ -340,10 +340,14 @@ struct Known {
     /// still under way.
     asked: bool,
     pending: bool,
+    /// The pending dates were asked for ahead of the rest ([`Recents::refresh_first`]).
+    rushed: bool,
     /// The picture shown (an older one stays until a changed file's new one is in).
     shown: Option<Ready>,
     /// The picture being read, by the file's [`Stat::version`].
     wanted: Option<Option<(std::time::SystemTime, u64)>>,
+    /// The picture being read was asked for ahead of the rest ([`Recents::refresh_first`]).
+    wanted_rushed: bool,
     /// What the file is, read without its picture ([`Recents::discover_kind`]), and whether that
     /// was asked for.
     kind: Option<figcraft_doc::FileKind>,
@@ -364,6 +368,8 @@ pub struct Recents {
     /// the window gets the focus back.
     checked: f64,
     focused: bool,
+    /// Files whose pictures are in view now ([`Recents::refresh_first`]): read before the rest.
+    urgent: HashSet<String>,
 }
 
 /// How often the dates of the recent files in view are read again (seconds).
@@ -408,23 +414,71 @@ fn run(job: Job) -> Reply {
     }
 }
 
+/// The reader's work: what is in view now goes before what was queued earlier.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Queue {
+    urgent: std::collections::VecDeque<Job>,
+    rest: std::collections::VecDeque<Job>,
+    /// The loader is gone: the thread ends.
+    closed: bool,
+    /// Nothing is read while this is set, so a test sees the order jobs are taken in.
+    #[cfg(test)]
+    held: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type Shared = std::sync::Arc<(std::sync::Mutex<Queue>, std::sync::Condvar)>;
+
+/// The next job, urgent ones first; `None` once the loader is gone.
+#[cfg(not(target_arch = "wasm32"))]
+fn next_job(queue: &Shared) -> Option<Job> {
+    let (lock, ready) = &**queue;
+    let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        #[cfg(test)]
+        let held = q.held && !q.closed;
+        #[cfg(not(test))]
+        let held = false;
+        if !held && let Some(job) = q.urgent.pop_front().or_else(|| q.rest.pop_front()) {
+            return Some(job);
+        }
+        if q.closed {
+            return None;
+        }
+        q = ready.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
 /// Reads files on a thread of its own (on the web, where there are no files to read, in place).
 struct Loader {
     #[cfg(not(target_arch = "wasm32"))]
-    thread: Option<(std::sync::mpsc::Sender<Job>, std::sync::mpsc::Receiver<Reply>)>,
+    thread: Option<(Shared, std::sync::mpsc::Receiver<Reply>)>,
     /// Replies read in place.
     done: Vec<Reply>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Loader {
+    fn drop(&mut self) {
+        if let Some((queue, _)) = &self.thread {
+            let (lock, ready) = &**queue;
+            lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closed = true;
+            ready.notify_all();
+        }
+    }
 }
 
 impl Loader {
     fn new(ctx: &egui::Context) -> Loader {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let (tx, jobs) = std::sync::mpsc::channel::<Job>();
+            let queue = Shared::default();
+            let jobs = queue.clone();
             let (done_tx, rx) = std::sync::mpsc::channel::<Reply>();
             let ctx = ctx.clone();
             let spawned = std::thread::Builder::new().name("figcraft-recents".into()).spawn(move || {
-                while let Ok(job) = jobs.recv() {
+                while let Some(job) = next_job(&jobs) {
                     let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job)));
                     if let Ok(reply) = reply
                         && done_tx.send(reply).is_err()
@@ -435,7 +489,7 @@ impl Loader {
                 }
             });
             let thread = match spawned {
-                Ok(_) => Some((tx, rx)),
+                Ok(_) => Some((queue, rx)),
                 Err(e) => {
                     log::warn!("recent files: no reader thread ({e}); reading in place");
                     None
@@ -450,15 +504,21 @@ impl Loader {
         }
     }
 
-    fn submit(&mut self, job: Job) {
+    /// Queue `job`; an `urgent` one goes before everything queued that isn't.
+    fn submit(&mut self, job: Job, urgent: bool) {
         #[cfg(not(target_arch = "wasm32"))]
-        let job = match &self.thread {
-            Some((tx, _)) => match tx.send(job) {
-                Ok(()) => return,
-                Err(std::sync::mpsc::SendError(job)) => job,
-            },
-            None => job,
-        };
+        if let Some((queue, _)) = &self.thread {
+            let (lock, ready) = &**queue;
+            let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if urgent {
+                q.urgent.push_back(job)
+            } else {
+                q.rest.push_back(job)
+            }
+            ready.notify_one();
+            return;
+        }
+        let _ = urgent;
         self.done.push(run(job));
     }
 
@@ -471,12 +531,59 @@ impl Loader {
         };
         out
     }
+
+    /// Move the waiting read of `path`'s picture (at `version`) ahead of everything that isn't
+    /// urgent. One already being read, or read in place, is left as it is.
+    fn rush_preview(&mut self, path: &str, version: Option<(std::time::SystemTime, u64)>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((queue, _)) = &self.thread {
+            let (lock, _) = &**queue;
+            let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let at = q.rest.iter().position(|j| matches!(j, Job::Preview(p, v) if p == path && *v == version));
+            if let Some(job) = at.and_then(|i| q.rest.remove(i)) {
+                q.urgent.push_back(job);
+            }
+        }
+        let _ = (path, version);
+    }
+
+    /// How many jobs wait that `which` picks out.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn waiting(&self, which: impl Fn(&Job) -> bool) -> usize {
+        let Some((queue, _)) = &self.thread else { return 0 };
+        let q = queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.urgent.iter().chain(&q.rest).filter(|j| which(j)).count()
+    }
+
+    /// Stop or resume reading ([`Queue::held`]).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn hold(&self, on: bool) {
+        if let Some((queue, _)) = &self.thread {
+            let (lock, ready) = &**queue;
+            lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).held = on;
+            ready.notify_all();
+        }
+    }
 }
 
 impl Recents {
     /// Take in what the reader found, forget files no longer listed, and ask for the dates of
     /// files not looked at since the recent files came into view. `time`: the input time.
     pub(crate) fn refresh(&mut self, ctx: &egui::Context, paths: &[String], time: f64) {
+        self.refresh_first(ctx, &[], paths, time);
+    }
+
+    /// [`Recents::refresh`] for `first` and `paths`, where `first` (pictures in view) are read
+    /// before anything already waiting to be read.
+    pub(crate) fn refresh_first(&mut self, ctx: &egui::Context, first: &[String], paths: &[String], time: f64) {
+        self.urgent = first.iter().cloned().collect();
+        let joined: Vec<String>;
+        let paths: &[String] = if first.is_empty() {
+            paths
+        } else {
+            joined = first.iter().chain(paths).cloned().collect();
+            &joined
+        };
         let pass = ctx.cumulative_pass_nr();
         let (focused, refocused) = ctx.input(|i| (i.focused, i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))));
         let back = pass > self.drawn.saturating_add(1) || refocused || (focused && !self.focused);
@@ -494,6 +601,7 @@ impl Recents {
                     if let Some(k) = self.files.get_mut(&path) {
                         k.stat = Some(stat);
                         k.pending = false;
+                        k.rushed = false;
                     }
                 }
                 Reply::Preview(path, version, preview) => {
@@ -510,6 +618,7 @@ impl Recents {
                         let arrived = if k.shown.is_some() { f64::NEG_INFINITY } else { time };
                         k.shown = Some(Ready { version, page, texture, kind: preview.kind, arrived });
                         k.wanted = None;
+                        k.wanted_rushed = false;
                     }
                 }
                 Reply::Kind(path, kind) => {
@@ -527,10 +636,13 @@ impl Recents {
         }
         for p in paths {
             let k = self.files.entry(p.clone()).or_default();
-            if !k.pending && !k.asked {
+            let urgent = self.urgent.contains(p);
+            // A file come into view while its dates wait behind others is asked for again, first.
+            if (!k.pending && !k.asked) || (urgent && k.pending && !k.rushed) {
                 k.pending = true;
                 k.asked = true;
-                loader.submit(Job::Stat(p.clone()));
+                k.rushed = urgent;
+                loader.submit(Job::Stat(p.clone()), urgent);
             }
         }
     }
@@ -541,16 +653,30 @@ impl Recents {
     pub(crate) fn picture(&mut self, path: &str, visible: bool, time: f64) -> Option<(Option<Color32>, Option<egui::TextureHandle>, f32)> {
         let k = self.files.get_mut(path)?;
         let stat = k.stat.filter(|s| s.exists)?;
-        let current = k.shown.as_ref().is_some_and(|r| r.version == stat.version) || k.wanted == Some(stat.version);
+        let shown = k.shown.as_ref().is_some_and(|r| r.version == stat.version);
+        let queued = k.wanted == Some(stat.version);
+        let urgent = self.urgent.contains(path);
         if visible
-            && !current
+            && !shown
             && let Some(loader) = self.loader.as_mut()
         {
-            loader.submit(Job::Preview(path.to_string(), stat.version));
-            k.wanted = Some(stat.version);
+            if !queued {
+                loader.submit(Job::Preview(path.to_string(), stat.version), urgent);
+                k.wanted = Some(stat.version);
+                k.wanted_rushed = urgent;
+            } else if urgent && !k.wanted_rushed {
+                // Waiting behind others while it is now wanted first: the same read, moved ahead.
+                loader.rush_preview(path, stat.version);
+                k.wanted_rushed = true;
+            }
         }
         let r = k.shown.as_ref()?;
         Some((r.page, r.texture.clone(), (((time - r.arrived) / FADE_SECS) as f32).clamp(0.0, 1.0)))
+    }
+
+    /// Whether `path` was found missing when its dates were last read.
+    pub(crate) fn missing(&self, path: &str) -> bool {
+        self.files.get(path).and_then(|k| k.stat).is_some_and(|s| !s.exists)
     }
 
     /// What `path` is, once its picture or a read of its own ([`Recents::discover_kind`]) says.
@@ -571,7 +697,7 @@ impl Recents {
         if !Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("figcraft")) {
             k.kind = Some(figcraft_doc::FileKind::Design);
         } else if let Some(loader) = self.loader.as_mut() {
-            loader.submit(Job::Kind(path.to_string()));
+            loader.submit(Job::Kind(path.to_string()), false);
         }
     }
 
@@ -725,17 +851,22 @@ pub(crate) fn apply(app: &mut FigApp, action: Action, section: &str) {
 }
 
 /// `title`, and at the right the sort menu and the grid and list buttons. What was asked, and the
-/// row with its left part still free (up to the sort menu).
+/// row's part still free from its start up to the sort menu (its right part when mirrored).
 pub(crate) fn toolbar(ui: &mut Ui, t: &Tokens, title: &str, view: View, sort: Sort, with_created: bool) -> (Option<Action>, Rect) {
     let mut action = None;
     ui.add_space(28.0);
     let width = ui.available_width();
     let (row, _) = ui.allocate_exact_size(vec2(width, widgets::FIELD_H), Sense::hover());
-    ui.painter().text(pos2(row.min.x, row.center().y), Align2::LEFT_CENTER, title, semibold(12.0), t.text_secondary);
-    let toggle = Rect::from_min_size(pos2(row.max.x - 56.0, row.min.y), vec2(56.0, widgets::FIELD_H));
+    // Mirrored in a right-to-left window: the title on the right, the buttons on the left.
+    let rtl = widgets::rtl(ui);
+    let flip = |r: Rect| widgets::flip_rect(rtl, row, r);
+    let title_x = widgets::flip_x(rtl, row, row.min.x);
+    ui.painter().text(pos2(title_x, row.center().y), widgets::start_align(rtl), title, semibold(12.0), t.text_secondary);
+    let toggle_ltr = Rect::from_min_size(pos2(row.max.x - 56.0, row.min.y), vec2(56.0, widgets::FIELD_H));
+    let toggle = flip(toggle_ltr);
     ui.scope_builder(egui::UiBuilder::new().max_rect(toggle), |ui| {
         let active = Some(if view == View::Grid { 0 } else { 1 });
-        match widgets::segmented(ui, &[(Icon::ViewGrid, tr("Show as grid")), (Icon::ViewList, tr("Show as list"))], active, 28.0) {
+        match widgets::start_segmented(ui, &[(Icon::ViewGrid, tr("Show as grid")), (Icon::ViewList, tr("Show as list"))], active, 28.0) {
             Some(0) if view != View::Grid => action = Some(Action::View(View::Grid)),
             Some(1) if view != View::List => action = Some(Action::View(View::List)),
             _ => {}
@@ -743,7 +874,8 @@ pub(crate) fn toolbar(ui: &mut Ui, t: &Tokens, title: &str, view: View, sort: So
     });
     let label = tr(sort.key.label());
     let w = (ui.painter().layout_no_wrap(label.to_string(), regular(11.0), t.text).size().x + 40.0).max(110.0);
-    let menu = Rect::from_min_size(pos2(toggle.min.x - 8.0 - w, row.min.y), vec2(w, widgets::FIELD_H));
+    let menu_ltr = Rect::from_min_size(pos2(toggle_ltr.min.x - 8.0 - w, row.min.y), vec2(w, widgets::FIELD_H));
+    let menu = flip(menu_ltr);
     ui.scope_builder(egui::UiBuilder::new().max_rect(menu), |ui| {
         let resp = widgets::dropdown(ui, label, w, None);
         crate::right::menu_popup(&resp).show(|ui| {
@@ -765,13 +897,14 @@ pub(crate) fn toolbar(ui: &mut Ui, t: &Tokens, title: &str, view: View, sort: So
             }
         });
     });
-    (action, Rect::from_min_max(row.min, pos2(menu.min.x - 8.0, row.max.y)))
+    (action, flip(Rect::from_min_max(row.min, pos2(menu_ltr.min.x - 8.0, row.max.y))))
 }
 
 /// A group's heading in a menu.
 fn heading(ui: &mut Ui, t: &Tokens, text: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-    ui.painter().text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, text, regular(10.5), t.text_secondary);
+    let rtl = widgets::rtl(ui);
+    ui.painter().text(pos2(widgets::flip_x(rtl, r, r.min.x + 8.0), r.center().y), widgets::start_align(rtl), text, regular(10.5), t.text_secondary);
 }
 
 /// A card or row is clicked, and dragged onto a library folder where there is a library.
@@ -854,9 +987,11 @@ fn reveal_label() -> &'static str {
 fn arrows(ui: &Ui, recents: &mut Recents, files: &[Shown], across: usize, down: usize) {
     let Some(at) = files.iter().position(|f| ui.memory(|m| m.has_focus(card_id(&f.path)))) else { return };
     let pressed = |k: Key| ui.input(|i| i.key_pressed(k) && !i.modifiers.any());
-    let to = if pressed(Key::ArrowRight) {
+    // A mirrored grid runs from the right: the next card is on the left.
+    let (next, previous) = if widgets::rtl(ui) { (Key::ArrowLeft, Key::ArrowRight) } else { (Key::ArrowRight, Key::ArrowLeft) };
+    let to = if pressed(next) {
         (across > 0).then(|| at + across)
-    } else if pressed(Key::ArrowLeft) {
+    } else if pressed(previous) {
         (across > 0).then(|| at.checked_sub(across)).flatten()
     } else if pressed(Key::ArrowDown) {
         Some(at + down)
@@ -914,8 +1049,10 @@ pub(crate) fn grid(
     let mut fading = false;
     for row in files.chunks(columns) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), card_h), Sense::hover());
+        // A mirrored grid runs from the right.
+        let rtl = widgets::rtl(ui);
         for (i, file) in row.iter().enumerate() {
-            let rect = Rect::from_min_size(pos2(r.min.x + i as f32 * (card_w + GAP), r.min.y), vec2(card_w, card_h));
+            let rect = widgets::flip_rect(rtl, r, Rect::from_min_size(pos2(r.min.x + i as f32 * (card_w + GAP), r.min.y), vec2(card_w, card_h)));
             let resp = ui.interact(rect, card_id(&file.path), card_sense());
             a11y::named_button(&resp, &spoken(file, now));
             let resp = resp.on_hover_text(&file.path);
@@ -950,13 +1087,14 @@ pub(crate) fn grid(
 /// A card while its file is being looked at: grey blocks where the picture, icon and text go.
 fn skeleton(ui: &Ui, t: &Tokens, rect: Rect, picture_h: f32) {
     let p = ui.painter();
+    let flip = |r: Rect| widgets::flip_rect(widgets::rtl(ui), rect, r);
     p.rect_filled(rect, CornerRadius::same(8), t.panel);
     let picture = Rect::from_min_size(rect.min, vec2(rect.width(), picture_h)).shrink(1.0);
     p.rect_filled(picture, CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, t.field);
     let y = picture.max.y + FOOTER_H / 2.0;
-    p.rect_filled(Rect::from_center_size(pos2(rect.min.x + 24.0, y), vec2(16.0, 16.0)), CornerRadius::same(4), t.field);
-    p.rect_filled(Rect::from_min_size(pos2(rect.min.x + 44.0, y - 11.0), vec2(rect.width() * 0.45, 9.0)), CornerRadius::same(3), t.field);
-    p.rect_filled(Rect::from_min_size(pos2(rect.min.x + 44.0, y + 4.0), vec2(rect.width() * 0.3, 8.0)), CornerRadius::same(3), t.field);
+    p.rect_filled(flip(Rect::from_center_size(pos2(rect.min.x + 24.0, y), vec2(16.0, 16.0))), CornerRadius::same(4), t.field);
+    p.rect_filled(flip(Rect::from_min_size(pos2(rect.min.x + 44.0, y - 11.0), vec2(rect.width() * 0.45, 9.0))), CornerRadius::same(3), t.field);
+    p.rect_filled(flip(Rect::from_min_size(pos2(rect.min.x + 44.0, y + 4.0), vec2(rect.width() * 0.3, 8.0))), CornerRadius::same(3), t.field);
     p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, t.border), StrokeKind::Inside);
 }
 
@@ -975,6 +1113,28 @@ struct CardPaint<'a> {
     favorite: bool,
 }
 
+/// A file's picture ([`Recents::picture`]) in `area`: its page colour filling it, its thumbnail
+/// fitted inside, both at `alpha` while fading in.
+pub(crate) fn paint_picture(
+    p: &egui::Painter,
+    area: Rect,
+    radius: CornerRadius,
+    page: Option<Color32>,
+    texture: Option<&egui::TextureHandle>,
+    alpha: f32,
+) {
+    if let Some(page) = page {
+        p.rect_filled(area, radius, page.gamma_multiply(alpha));
+    }
+    if let Some(texture) = texture {
+        let size = texture.size_vec2();
+        let inner = area.shrink(area.height() * 0.05);
+        let fit = (inner.width() / size.x.max(1.0)).min(inner.height() / size.y.max(1.0));
+        let image = Rect::from_center_size(inner.center(), size * fit);
+        p.image(texture.id(), image, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(alpha));
+    }
+}
+
 fn card(paint: CardPaint<'_>) {
     let CardPaint { ui, tokens: t, rect, picture_h, response: resp, selected, file, stat, picture, alpha, now, favorite } = paint;
     let p = ui.painter();
@@ -984,16 +1144,7 @@ fn card(paint: CardPaint<'_>) {
     p.rect_filled(area, top, t.canvas);
     match picture {
         Some((page, texture, _)) if stat.exists && (page.is_some() || texture.is_some()) => {
-            if let Some(page) = page {
-                p.rect_filled(area, top, page.gamma_multiply(alpha));
-            }
-            if let Some(texture) = texture {
-                let size = texture.size_vec2();
-                let inner = area.shrink(area.height() * 0.05);
-                let fit = (inner.width() / size.x.max(1.0)).min(inner.height() / size.y.max(1.0));
-                let image = Rect::from_center_size(inner.center(), size * fit);
-                p.image(texture.id(), image, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(alpha));
-            }
+            paint_picture(p, area, top, page, texture.as_ref(), alpha)
         }
         // Being read: the empty area, the picture fades in.
         None if stat.exists => {}
@@ -1002,14 +1153,18 @@ fn card(paint: CardPaint<'_>) {
     }
     p.line_segment([pos2(rect.min.x, area.max.y + 0.5), pos2(rect.max.x, area.max.y + 0.5)], Stroke::new(1.0, t.border));
     let y = area.max.y + 1.0 + FOOTER_H / 2.0;
-    file_icon(ui, t, pos2(rect.min.x + 24.0, y), file);
-    let (x, w) = (rect.min.x + 44.0, rect.width() - 56.0);
+    // The mark and the text from the card's start edge: its right in a right-to-left window.
+    let rtl = widgets::rtl(ui);
+    let (fx, start) = (|x: f32| widgets::flip_x(rtl, rect, x), widgets::start_align(rtl));
+    file_icon(ui, t, pos2(fx(rect.min.x + 24.0), y), file);
+    let (x, w) = (fx(rect.min.x + 44.0), rect.width() - 56.0);
     let name = widgets::elide_font(ui, &file.name, w, semibold(12.5));
-    p.text(pos2(x, y - 8.0), Align2::LEFT_CENTER, name, semibold(12.5), t.text);
+    p.text(pos2(x, y - 8.0), start, name, semibold(12.5), t.text);
     let detail = widgets::elide_font(ui, &file.detail(now), w, regular(11.5));
-    p.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, detail, regular(11.5), t.text_secondary);
+    p.text(pos2(x, y + 9.0), start, detail, regular(11.5), t.text_secondary);
     if favorite {
-        crate::home_projects::favorite_badge(p, t, pos2(area.max.x - 18.0, area.min.y + 18.0));
+        // At the picture's end corner: its top left in a right-to-left window.
+        crate::home_projects::favorite_badge(p, t, pos2(fx(area.max.x - 18.0), area.min.y + 18.0));
     }
     let ground = if resp.hovered() { t.hover } else { t.panel };
     if selected {
@@ -1064,6 +1219,10 @@ pub(crate) fn list(
     let folder_x = date_x(1) - folder_w;
     let name_end = if menu.library { type_x } else { date_x(1) };
     let mut action = None;
+    // Laid out left to right, mirrored inside the table in a right-to-left window: the names on
+    // the right, the dates to their left.
+    let rtl = widgets::rtl(ui);
+    let start = widgets::start_align(rtl);
     let (header, _) = ui.allocate_exact_size(vec2(width, HEADER_H), Sense::hover());
     for (i, (key, label)) in columns.iter().enumerate() {
         let x0 = if i == 0 { header.min.x } else { header.min.x + date_x(i) };
@@ -1074,7 +1233,7 @@ pub(crate) fn list(
         } else {
             header.max.x
         };
-        let cell = Rect::from_min_max(pos2(x0, header.min.y), pos2(x1, header.max.y));
+        let cell = widgets::flip_rect(rtl, header, Rect::from_min_max(pos2(x0, header.min.y), pos2(x1, header.max.y)));
         let resp = ui.interact(cell, Id::unique(("home_recents_header", key.id())), Sense::click());
         a11y::button(&resp, &trf("Sort by {column}", &[("column", label)]));
         let on = sort.key == *key;
@@ -1082,14 +1241,17 @@ pub(crate) fn list(
             ui.painter().rect_filled(cell, CornerRadius::same(4), t.hover);
         }
         let font = if on { semibold(11.0) } else { regular(11.0) };
-        let end = ui
-            .painter()
-            .text(pos2(cell.min.x + 12.0, cell.center().y), Align2::LEFT_CENTER, *label, font, if on { t.text } else { t.text_secondary })
-            .max
-            .x;
+        let painted = ui.painter().text(
+            pos2(widgets::flip_x(rtl, cell, cell.min.x + 12.0), cell.center().y),
+            start,
+            *label,
+            font,
+            if on { t.text } else { t.text_secondary },
+        );
         if on {
             let icon = if sort.descending { Icon::Chevron } else { Icon::ChevronUp };
-            icons::paint(ui.painter(), Rect::from_center_size(pos2(end + 10.0, cell.center().y), vec2(10.0, 10.0)), icon, t.icon_secondary);
+            let x = if rtl { painted.min.x - 10.0 } else { painted.max.x + 10.0 };
+            icons::paint(ui.painter(), Rect::from_center_size(pos2(x, cell.center().y), vec2(10.0, 10.0)), icon, t.icon_secondary);
         }
         if resp.has_focus() {
             ui.painter().rect_stroke(cell, CornerRadius::same(4), Stroke::new(2.0, t.focus), StrokeKind::Outside);
@@ -1100,7 +1262,8 @@ pub(crate) fn list(
     }
     if menu.library {
         for (x, label) in [(type_x, tr("Type")), (folder_x, tr("Folder"))] {
-            ui.painter().text(pos2(header.min.x + x + 12.0, header.center().y), Align2::LEFT_CENTER, label, regular(11.0), t.text_secondary);
+            let at = widgets::flip_x(rtl, header, header.min.x + x + 12.0);
+            ui.painter().text(pos2(at, header.center().y), start, label, regular(11.0), t.text_secondary);
         }
     }
     ui.painter().line_segment([pos2(header.min.x, header.max.y - 0.5), pos2(header.max.x, header.max.y - 0.5)], Stroke::new(1.0, t.border));
@@ -1128,13 +1291,15 @@ pub(crate) fn list(
         if resp.has_focus() && !selected {
             p.rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, t.focus), StrokeKind::Inside);
         }
-        file_icon(ui, t, pos2(r.min.x + 20.0, r.center().y), file);
+        let fx = |x: f32| widgets::flip_x(rtl, r, x);
+        file_icon(ui, t, pos2(fx(r.min.x + 20.0), r.center().y), file);
         let favorite = menu.projects.is_favorite(&figcraft_engine::projects::Favorite::File(file.path.clone()));
         let name_w = name_end - 52.0 - if favorite { 20.0 } else { 0.0 };
         let name = widgets::elide_font(ui, &file.name, name_w, regular(12.0));
-        let name_end_x = p.text(pos2(r.min.x + 40.0, r.center().y), Align2::LEFT_CENTER, name, regular(12.0), t.text).max.x;
+        let painted = p.text(pos2(fx(r.min.x + 40.0), r.center().y), start, name, regular(12.0), t.text);
         if favorite {
-            crate::home_projects::favorite_badge(p, t, pos2(name_end_x + 12.0, r.center().y));
+            let x = if rtl { painted.min.x - 12.0 } else { painted.max.x + 12.0 };
+            crate::home_projects::favorite_badge(p, t, pos2(x, r.center().y));
         }
         let mut cells: Vec<(f32, f32, String)> = Vec::new();
         if menu.library {
@@ -1152,8 +1317,8 @@ pub(crate) fn list(
         }
         for (x, w, text) in &cells {
             p.text(
-                pos2(r.min.x + x + 12.0, r.center().y),
-                Align2::LEFT_CENTER,
+                pos2(fx(r.min.x + x + 12.0), r.center().y),
+                start,
                 widgets::elide_font(ui, text, w - 16.0, regular(11.5)),
                 regular(11.5),
                 t.text_secondary,
@@ -1178,6 +1343,87 @@ pub(crate) fn type_label(file: &Shown) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reader's order of work (it has a thread of its own only off the web).
+    #[cfg(not(target_arch = "wasm32"))]
+    mod reader {
+        use super::super::*;
+
+        /// A file in a fresh temporary folder, and paths of files that aren't there beside it.
+        fn files(tag: &str, n: usize) -> (std::path::PathBuf, String, Vec<String>) {
+            let dir = std::env::temp_dir().join(format!("figcraft-recents-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let seen = dir.join("seen.figcraft");
+            std::fs::write(&seen, b"not a real file").unwrap();
+            let seen = seen.to_string_lossy().into_owned();
+            let backlog = (0..n).map(|i| dir.join(format!("gone-{i}.figcraft")).to_string_lossy().into_owned()).collect();
+            (dir, seen, backlog)
+        }
+
+        /// How many replies the reader sends before the first one `wanted` picks out.
+        fn replies_before(r: &mut Recents, wanted: impl Fn(&Reply) -> bool) -> usize {
+            let loader = r.loader.as_mut().expect("a reader");
+            let start = std::time::Instant::now();
+            let mut before = 0;
+            loop {
+                for reply in loader.poll() {
+                    if wanted(&reply) {
+                        return before;
+                    }
+                    before += 1;
+                }
+                assert!(start.elapsed() < std::time::Duration::from_secs(60), "never read ({before} others)");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        /// A file come into view is read ahead of others already waiting to be read (a folder card's
+        /// pictures on a page that listed the whole library first).
+        #[test]
+        fn a_file_in_view_is_read_before_a_backlog() {
+            let (dir, seen, backlog) = files("backlog", 2_000);
+            let ctx = egui::Context::default();
+            let mut r = Recents::default();
+            r.refresh(&ctx, &[], 0.0);
+            // Held while the work is queued, so the order it is taken in is what is measured.
+            r.loader.as_ref().expect("a reader").hold(true);
+            r.refresh(&ctx, &backlog, 0.0);
+            r.refresh_first(&ctx, std::slice::from_ref(&seen), &backlog, 0.0);
+            r.loader.as_ref().expect("a reader").hold(false);
+            let before = replies_before(&mut r, |reply| matches!(reply, Reply::Stat(p, _) if *p == seen));
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(before, 0, "read after {before} of the {} waiting", backlog.len());
+        }
+
+        /// A picture already waiting behind other reads (asked for by a file card) is moved ahead of
+        /// them once a folder card in view wants it too.
+        #[test]
+        fn a_waiting_picture_is_moved_ahead_when_in_view() {
+            let (dir, seen, backlog) = files("rush", 2_000);
+            let ctx = egui::Context::default();
+            let mut r = Recents::default();
+            let start = std::time::Instant::now();
+            while r.files.get(&seen).and_then(|k| k.stat).is_none() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(30), "never read");
+                r.refresh(&ctx, std::slice::from_ref(&seen), 0.0);
+            }
+            let mut all = vec![seen.clone()];
+            all.extend(backlog);
+            r.loader.as_ref().expect("a reader").hold(true);
+            // Its picture is asked for after the backlog, in the ordinary order; then it comes into view.
+            r.refresh(&ctx, &all, 0.0);
+            let _ = r.picture(&seen, true, 0.0);
+            r.refresh_first(&ctx, std::slice::from_ref(&seen), &all, 0.0);
+            let _ = r.picture(&seen, true, 0.0);
+            // Moved, not asked for twice: the picture is decoded once.
+            let reads = r.loader.as_ref().expect("a reader").waiting(|j| matches!(j, Job::Preview(p, _) if *p == seen));
+            assert_eq!(reads, 1);
+            r.loader.as_ref().expect("a reader").hold(false);
+            let before = replies_before(&mut r, |reply| matches!(reply, Reply::Preview(p, _, _) if *p == seen));
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(before, 0, "read after {before} of the {} waiting", all.len() - 1);
+        }
+    }
 
     /// `date` keeps the exact "Mon D, YYYY" (UTC) output the hand-rolled days-from-civil code
     /// produced. With no catalog loaded the month and format strings pass through in English.
