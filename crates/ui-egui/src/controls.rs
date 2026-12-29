@@ -144,7 +144,10 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
     // A long library update can be scrolled entirely outside the review.
     // Keep its extent for the scrollbar without submitting hidden text.
     if !ui.is_rect_visible(rect) {
-        return ui.interact(rect, id, egui::Sense::hover());
+        // A field can still reference this caption by ID after the caption scrolls out of view.
+        let response = ui.interact(rect, id, egui::Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text()));
+        return response;
     }
     let runs: Vec<_> = galley
         .job
@@ -387,6 +390,38 @@ pub fn field<'a>(value: &'a mut String, label: &str) -> craft_ui::text::TextFiel
 mod tests {
     use crate::live_tests::{Harness, text_center};
     use egui::{Event, OutputCommand, PointerButton};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_offscreen_token_caption_still_names_its_field() {
+        use egui::accesskit::Role;
+
+        struct Profile;
+        impl crate::Services for Profile {
+            fn design_image_dir(&self) -> Option<std::path::PathBuf> {
+                Some(std::path::PathBuf::from("test-profile"))
+            }
+        }
+        for theme in ["dark", "light"] {
+            let (mut h, _) = Harness::new();
+            h.app.session.prefs.theme = theme.into();
+            h.app.services = Box::new(Profile);
+            h.ctx.enable_accesskit();
+            let shapes = h.preferences_showing("Clipboard images");
+            h.click(text_center(&shapes, "Clipboard images"));
+            h.skip(1.0);
+            let tree = h.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+            let nodes: std::collections::HashMap<_, _> = tree.nodes.into_iter().collect();
+            for node in nodes.values() {
+                assert!(node.labelled_by().iter().all(|id| nodes.contains_key(id)), "{theme}: missing label for {:?}", node.role());
+            }
+            let field = nodes.values().find(|n| n.role() == Role::PasswordInput).expect("access token input");
+            let [id] = field.labelled_by() else { panic!("expected one token caption") };
+            let caption = &nodes[id];
+            assert_eq!((caption.role(), caption.value(), caption.label()), (Role::Label, Some("Read-only access token"), None));
+            assert!(caption.bounds().unwrap().y0 >= f64::from(h.ctx.content_rect().max.y), "caption lies below the view");
+        }
+    }
 
     #[test]
     fn clicking_the_about_link_asks_the_platform_once() {
