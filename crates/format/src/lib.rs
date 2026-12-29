@@ -710,7 +710,7 @@ fn load_archive<R: std::io::Read + std::io::Seek>(
         ..LeftOut::default()
     };
     let images_past_budget = past_budget.len();
-    doc.published = library_read(library::read(z, &images, &mut unpacked), &mut issues, &mut left_out);
+    doc.published = library_read(library::read(z, &images, &mut unpacked, false), &mut issues, &mut left_out);
     let mut budget = MAX_VERSION_BYTES;
     let (mut lost_versions, mut lost_branches) = (Vec::new(), Vec::new());
     let versions = read_versions(z, raw.as_deref_mut(), "versions", &images, &mut lost_versions, &mut budget, &mut unpacked);
@@ -1303,7 +1303,7 @@ fn load_archive_lazy(
     let placeholder_keys: BTreeMap<String, ImageData> =
         member_entries.iter().map(|(h, _, _)| (h.clone(), ImageData::new(Arc::new(Vec::new()), 0, 0))).collect();
     let mut left_out = LeftOut { layers: removed, ..LeftOut::default() };
-    doc.published = library_read(library::read(&mut z, &placeholder_keys, &mut unpacked), &mut issues, &mut left_out);
+    doc.published = library_read(library::read(&mut z, &placeholder_keys, &mut unpacked, false), &mut issues, &mut left_out);
 
     let mut ver_budget = MAX_VERSION_BYTES;
     let has_history = z.contains("versions/index.json") || z.contains(BRANCH_INDEX);

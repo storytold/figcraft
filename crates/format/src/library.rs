@@ -106,11 +106,13 @@ fn from_native_manifest(m: native::Manifest) -> LibraryManifest {
 /// The published library in an archive (`None` when the file was never published), and how many of
 /// the images kept with it are left out: they couldn't be read. `own` are the images already read
 /// from `images/`; what it unpacks comes out of `unpacked` (beyond the
-/// per-part caps).
+/// per-part caps). With `refuse_unread`, an image that is in the archive but couldn't be read is
+/// an error: a caller that has nowhere to report the count gets no incomplete snapshot.
 pub(crate) fn read(
     z: &mut impl craft_figcraft_format::NativeArchive,
     own: &BTreeMap<String, ImageData>,
     unpacked: &mut Unpacked,
+    refuse_unread: bool,
 ) -> Result<Option<(PublishedLibrary, usize)>, FormatError> {
     if !z.contains(native::MANIFEST) {
         return Ok(None);
@@ -127,7 +129,7 @@ pub(crate) fn read(
     let images = native::read_image_resources(z, requested.iter().cloned(), &available, unpacked);
     // The native reader skips both absent members and failed reads. Keep placeholders for
     // missing files, but never silently publish an incomplete snapshot after a read limit.
-    for hash in requested.difference(&available) {
+    for hash in requested.difference(&available).filter(|_| refuse_unread) {
         if images.contains_key(hash) {
             continue;
         }
@@ -174,7 +176,7 @@ pub fn read_library<R: Read + Seek>(r: R) -> Result<Option<PublishedLibrary>, Fo
 /// people the reader doesn't trust (a server).
 pub fn read_library_within<R: Read + Seek>(r: R, max_bytes: u64) -> Result<Option<PublishedLibrary>, FormatError> {
     let mut z = craft_figcraft_format::SeekArchive::open(r, u64::MAX).map_err(corrupt)?;
-    Ok(read(&mut z, &BTreeMap::new(), &mut Unpacked::new(max_bytes))?.map(|(library, _)| library))
+    Ok(read(&mut z, &BTreeMap::new(), &mut Unpacked::new(max_bytes), true)?.map(|(library, _)| library))
 }
 
 #[cfg(test)]
