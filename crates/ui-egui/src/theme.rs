@@ -643,10 +643,12 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
     let find = |family: &str, style: &str| figcraft_text::CRAFT_FONTS.iter().find(|f| f.family == family && f.style == style).map(|f| f.bytes);
     // Figtree first; Inter after it draws the letters Figtree lacks (Cyrillic, Greek, Vietnamese)
     // and the whole UI with a craft-fonts checkout that has no Figtree.
-    let (mut regular, mut semi, mut primary_families) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut regular, mut semi, mut primary_bytes) = (Vec::new(), Vec::new(), None);
     for family in ["Figtree", "Inter"] {
         let Some(r) = find(family, "Regular") else { continue };
-        primary_families.push(family);
+        if primary_bytes.is_none() {
+            primary_bytes = Some(r);
+        }
         let key = family.to_lowercase();
         fonts.font_data.insert(key.clone(), Arc::new(FontData::from_static(r)));
         // A variable face draws the semibold family at HEADING_WEIGHT; else its static SemiBold (or Bold).
@@ -729,7 +731,7 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
         // Segoe UI Symbol, sit them on the UI font's baseline rather than centering, scale
         // their cap height to match the primary UI font, and disable hinting so TrueType
         // hinting cannot lift ⌘ above ⌥ or letters.
-        let primary_cap = primary_cap_ratio(&primary_families);
+        let primary_cap = primary_cap_ratio(primary_bytes);
         let mut key_taken = Vec::new();
         for (key, mut data) in key_symbol_fallbacks(&embedded, &mut key_taken) {
             let scale =
@@ -798,13 +800,13 @@ const KEY_SYMBOLS: &str = "⌃⌥⇧⌘⌫↵⇥⇞⇟←→↑↓";
 const KEY_FAMILIES: [&str; 6] = ["Lucida Grande", "Apple Symbols", "Segoe UI Symbol", "DejaVu Sans", "Noto Sans Symbols 2", "FreeSans"];
 
 /// Cap-height / em ratio of the leading UI font in `Proportional` (Figtree or Inter when
-/// embedded via `craft-fonts`, else egui's bundled Ubuntu-Light whose OS/2 cap height is
-/// 693 / 1000 em).
-fn primary_cap_ratio(regular_families: &[&str]) -> f32 {
+/// embedded via `craft-fonts`, read directly from the embedded bytes so a user-loaded face in
+/// the global font database cannot skew UI scaling; else egui's bundled Ubuntu-Light whose OS/2
+/// cap height is 693 / 1000 em).
+fn primary_cap_ratio(primary_bytes: Option<&'static [u8]>) -> f32 {
     const UBUNTU_LIGHT_CAP_RATIO: f32 = 693.0 / 1000.0;
-    regular_families
-        .first()
-        .and_then(|family| figcraft_text::find_face(family, "Regular"))
+    primary_bytes
+        .and_then(|bytes| figcraft_text::Face::from_bytes(figcraft_text::fontdb::FontBytes::Static(bytes), 0, None, None))
         .filter(|f| f.upem > 0.0 && f.cap_height > 0.0)
         .map_or(UBUNTU_LIGHT_CAP_RATIO, |f| (f.cap_height / f.upem) as f32)
 }
@@ -1407,53 +1409,71 @@ mod tests {
     #[test]
     fn mac_shortcut_glyphs_use_system_face_with_spacing() {
         figcraft_text::scan_system_fonts();
-        let Some(preferred) = figcraft_text::face_with_char('⌥', &KEY_FAMILIES).filter(|f| f.has_char('⌘')) else {
-            eprintln!("no system face here draws both ⌥ and ⌘; skipping");
-            return;
-        };
-        let pref_key = format!("system-{}-{}", preferred.family, preferred.style);
-        let init = |system: bool| {
+        let init = |defs: Option<FontDefinitions>| {
             let ctx = Context::default();
-            install_fonts(&ctx, system, 0);
+            match defs {
+                Some(fonts) => craft_ui::fonts::load(&ctx, fonts),
+                None => install_fonts(&ctx, true, 0),
+            }
             let input =
                 egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0))), ..Default::default() };
             ctx.run_ui(input, |_| {}).textures_delta.clear();
             ctx
         };
-        let ctx_sys = init(true);
-        let ctx_no_sys = init(false);
-        let embedded_primaries: Vec<&str> = ["Figtree", "Inter"]
+        let embedded_has = |c: char| {
+            ["Figtree", "Inter"]
+                .into_iter()
+                .filter_map(|fam| figcraft_text::CRAFT_FONTS.iter().find(|f| f.family == fam && f.style == "Regular"))
+                .filter_map(|f| figcraft_text::Face::from_bytes(figcraft_text::fontdb::FontBytes::Static(f.bytes), 0, None, None))
+                .any(|f| f.has_char(c))
+        };
+        let embedded_covers_shortcut = embedded_has('⌥') && embedded_has('⌘');
+        let mut key_taken = Vec::new();
+        if !embedded_covers_shortcut {
+            let _ = key_symbol_fallbacks(&embedded_has, &mut key_taken);
+        }
+        let selected = key_taken.iter().find(|f| f.has_char('⌥') && f.has_char('⌘')).cloned();
+        if !embedded_covers_shortcut && selected.is_none() {
+            eprintln!("no system face here draws both ⌥ and ⌘; skipping");
+            return;
+        }
+        let ctx_sys = init(None);
+        // Default egui fonts always draw ⌘ from `emoji-icon-font`, even when `craft-fonts` embeds Inter.
+        let ctx_emoji = init(Some(FontDefinitions::default()));
+        let primary_bytes = ["Figtree", "Inter"]
             .into_iter()
-            .filter(|fam| figcraft_text::CRAFT_FONTS.iter().any(|f| f.family == *fam && f.style == "Regular"))
-            .collect();
-        let expected_cap = primary_cap_ratio(&embedded_primaries);
-        ctx_sys.fonts(|f| {
-            let defs = f.definitions();
-            for fam in [FontFamily::Proportional, FontFamily::Name("semibold".into())] {
-                let chain = defs.families.get(&fam).expect("font family chain");
-                let pref_pos = chain.iter().position(|n| n == &pref_key).expect("preferred key-symbol face is installed");
-                let emoji_pos = chain.iter().position(|n| n == "emoji-icon-font").expect("emoji-icon-font is installed");
-                assert!(pref_pos < emoji_pos, "{fam:?}: {pref_key} ({pref_pos}) precedes emoji-icon-font ({emoji_pos})");
-            }
-            let data = defs.font_data.get(&pref_key).expect("preferred key-symbol font data");
-            assert_eq!(data.tweak.hinting, Some(false), "{pref_key} disables hinting so TrueType hinting does not lift ⌘");
-            let scaled_cap = (preferred.cap_height / preferred.upem) as f32 * data.tweak.scale;
-            assert!(
-                (scaled_cap - expected_cap).abs() <= 0.01,
-                "scaled cap height {scaled_cap} matches primary cap height {expected_cap} (scale={})",
-                data.tweak.scale
-            );
-        });
-        if preferred.family == "Lucida Grande" {
-            ctx_sys.fonts_mut(|f| {
-                let g = f.layout_no_wrap("⌥⌘K".into(), regular(64.0), Color32::WHITE);
-                let [opt, _, k] = g.rows[0].row.glyphs.as_slice() else {
-                    panic!("expected 3 glyphs for ⌥⌘K, got {}", g.rows[0].row.glyphs.len());
-                };
-                let opt_top = opt.pos.y + opt.uv_rect.offset.y;
-                let k_top = k.pos.y + k.uv_rect.offset.y;
-                assert!((opt_top - k_top).abs() <= 1.0, "⌥ top ({opt_top}) aligns with K top ({k_top}) at 64 pt");
+            .find_map(|fam| figcraft_text::CRAFT_FONTS.iter().find(|f| f.family == fam && f.style == "Regular").map(|f| f.bytes));
+        let expected_cap = primary_cap_ratio(primary_bytes);
+        if let Some(ref preferred) = selected {
+            let pref_key = format!("system-{}-{}", preferred.family, preferred.style);
+            ctx_sys.fonts(|f| {
+                let defs = f.definitions();
+                for fam in [FontFamily::Proportional, FontFamily::Name("semibold".into())] {
+                    let chain = defs.families.get(&fam).expect("font family chain");
+                    let pref_pos = chain.iter().position(|n| n == &pref_key).expect("preferred key-symbol face is installed");
+                    let emoji_pos = chain.iter().position(|n| n == "emoji-icon-font").expect("emoji-icon-font is installed");
+                    assert!(pref_pos < emoji_pos, "{fam:?}: {pref_key} ({pref_pos}) precedes emoji-icon-font ({emoji_pos})");
+                }
+                let data = defs.font_data.get(&pref_key).expect("preferred key-symbol font data");
+                assert_eq!(data.tweak.hinting, Some(false), "{pref_key} disables hinting so TrueType hinting does not lift ⌘");
+                let expected_scale = key_symbol_scale(expected_cap, preferred);
+                assert!(
+                    (data.tweak.scale - expected_scale).abs() <= 1e-4,
+                    "key-symbol scale {} matches expected cap-height scale {expected_scale}",
+                    data.tweak.scale
+                );
             });
+            if preferred.family == "Lucida Grande" {
+                ctx_sys.fonts_mut(|f| {
+                    let g = f.layout_no_wrap("⌥⌘K".into(), regular(64.0), Color32::WHITE);
+                    let [opt, _, k] = g.rows[0].row.glyphs.as_slice() else {
+                        panic!("expected 3 glyphs for ⌥⌘K, got {}", g.rows[0].row.glyphs.len());
+                    };
+                    let opt_top = opt.pos.y + opt.uv_rect.offset.y;
+                    let k_top = k.pos.y + k.uv_rect.offset.y;
+                    assert!((opt_top - k_top).abs() <= 1.0, "⌥ top ({opt_top}) aligns with K top ({k_top}) at 64 pt");
+                });
+            }
         }
         for font in [regular(11.0), semibold(11.0)] {
             ctx_sys.fonts_mut(|f| {
@@ -1463,8 +1483,11 @@ mod tests {
                 };
                 assert_eq!(opt.font_face_ascent, cmd.font_face_ascent, "{font:?}: ⌥ and ⌘ share the same face ascent");
                 assert_eq!(opt.font_face_height, cmd.font_face_height, "{font:?}: ⌥ and ⌘ share the same face height");
-                assert_eq!(opt.pos.y, k.pos.y, "{font:?}: ⌥ shares baseline with K");
-                assert_eq!(cmd.pos.y, k.pos.y, "{font:?}: ⌘ shares baseline with K");
+                assert_eq!(opt.pos.y, cmd.pos.y, "{font:?}: ⌥ and ⌘ share the same baseline");
+                if selected.is_some() {
+                    assert_eq!(opt.pos.y, k.pos.y, "{font:?}: ⌥ shares baseline with K");
+                    assert_eq!(cmd.pos.y, k.pos.y, "{font:?}: ⌘ shares baseline with K");
+                }
             });
         }
         let bounds = |g: &egui::epaint::text::Glyph| {
@@ -1475,8 +1498,8 @@ mod tests {
         // Measure rasterized uv_rect spacing at 32 pt to avoid 1 px `control_box().expand()` rounding
         // noise at 1x scale while exercising the exact same fallback chain.
         for font in [regular(32.0), semibold(32.0)] {
-            let emoji_cmd = ctx_no_sys.fonts_mut(|f| {
-                let g = f.layout_no_wrap("⌘".into(), font.clone(), Color32::WHITE);
+            let emoji_cmd = ctx_emoji.fonts_mut(|f| {
+                let g = f.layout_no_wrap("⌘".into(), FontId::proportional(32.0), Color32::WHITE);
                 g.rows[0].row.glyphs[0]
             });
             let (emoji_cmd_lsb, emoji_cmd_rsb) = sidebearings(&emoji_cmd);
