@@ -122,10 +122,15 @@ pub fn can_show(code: &str) -> bool {
     shows(code, cfg!(target_arch = "wasm32"))
 }
 
+/// Whether `faces` (family, style pairs) holds `family`'s Regular face.
+fn embedded_in<'a>(family: &str, faces: impl IntoIterator<Item = (&'a str, &'a str)>) -> bool {
+    faces.into_iter().any(|(f, style)| f == family && style == "Regular")
+}
+
 /// Whether the build embeds `family`'s Regular face from craft-fonts, the test [`shows`] uses
 /// for the Arabic-script faces: a browser-local font is not installed as a fallback on the web.
 fn embedded(family: &str) -> bool {
-    figcraft_text::CRAFT_FONTS.iter().any(|f| f.family == family && f.style == "Regular")
+    embedded_in(family, figcraft_text::CRAFT_FONTS.iter().map(|f| (f.family, f.style)))
 }
 
 /// [`can_show`] in a desktop or (`web`) a web build.
@@ -260,6 +265,15 @@ mod tests {
         assert_eq!(shows("ka", true), face);
         assert_eq!(shows("ka-GE", true), face);
         assert!(shows("en", true) && shows("tr", true));
+    }
+
+    #[test]
+    fn only_an_embedded_regular_face_counts_on_the_web() {
+        assert!(embedded_in("Noto Sans Arabic", [("Noto Sans Arabic", "Regular")]));
+        assert!(!embedded_in("Noto Sans Arabic", [("Noto Sans Arabic", "Bold")]));
+        assert!(!embedded_in("Noto Sans Arabic", [("Noto Sans Hebrew", "Regular")]));
+        let none: [(&str, &str); 0] = [];
+        assert!(!embedded_in("Noto Sans Arabic", none));
     }
 
     #[test]
