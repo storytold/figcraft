@@ -638,7 +638,7 @@ fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
             let v = &s.ds()?.view;
             let (ox, oy) = v.origin();
             let vr = figcraft_geom::Rect::new(ox, oy, ox + v.vw / v.zoom.max(1e-9), oy + v.vh / v.zoom.max(1e-9));
-            match (target, b) {
+            match (target.and_then(|t| placing_frame(doc, t)), b) {
                 (Some(t), Some(b)) => match doc.world_bounds(t) {
                     Some(tb) => {
                         let seen = tb.intersect(vr);
@@ -704,6 +704,16 @@ fn copied_frame_origin(clip: &crate::Clipboard) -> Option<(f64, f64)> {
     src.world_bounds(first).map(|b| (b.x0, b.y0))
 }
 
+/// The container whose box places a paste into `target`: a group's box follows its layers, so the one
+/// around it counts. `None` for a group on the page, where the copies go as on the page.
+fn placing_frame(doc: &Document, target: NodeId) -> Option<NodeId> {
+    let follows = |i: &NodeId| doc.node(*i).is_some_and(|n| n.kind.bounds_follow_children());
+    if !follows(&target) {
+        return Some(target);
+    }
+    std::iter::successors(Some(target), |i| doc.node(*i)?.parent).find(|i| !follows(i)).filter(|i| doc.node(*i).is_some_and(|n| !n.is_page()))
+}
+
 /// The one selected layer a plain paste goes next to: not a page-level layer, not inside an instance
 /// (its children are fixed), not a board atom, a component set (a variant's parent) or inside a copied
 /// component. Else the page, as before.
@@ -713,7 +723,7 @@ fn sibling_anchor(s: &Session, sel: &[NodeId], copy_local: bool) -> Option<NodeI
     let parent = doc.node(*only)?.parent?;
     let pn = doc.node(parent)?;
     let ok = !pn.is_page()
-        && pn.kind.is_frame_like()
+        && (pn.kind.is_frame_like() || pn.kind.bounds_follow_children())
         && !pn.is_board_atom()
         && !crate::components::inside_instance(doc, *only)
         && !matches!(pn.kind, NodeKind::Instance { .. } | NodeKind::ComponentSet { .. })

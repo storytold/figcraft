@@ -178,7 +178,8 @@ in the table. `crates/ui-egui/src/shortcut_keys_tests.rs` drives the keys a look
 - **Fixed (2026-10-17):** Shift+Cmd/Ctrl+V (Paste over selection) and Alt+Cmd/Ctrl+V (Paste
   properties) work on the desktop (they were bound but didn't act there, #716); Cmd/Ctrl+V pastes an
   image copied in another app (#663). Counts above unchanged (the suite checks bindings).
-- **Fixed (2026-11-13):** with one layer inside a frame selected, Cmd/Ctrl+V pastes into its parent
+- **Fixed (2026-11-13):** with one layer inside a frame, group or boolean group selected (the groups since
+  2026-12-29, #4331), Cmd/Ctrl+V pastes into its parent
   just above it (in an auto layout frame, the item after it), #2355.
 - **Added (2026-12-11):** with several frames selected, Cmd/Ctrl+V puts a copy in each, where a
   paste into that one frame puts it, as one undo step; several copied layers are spread over the

@@ -120,3 +120,95 @@ fn paste_with_a_layer_inside_an_instance_selected_is_unchanged() {
     assert_eq!(parent_of(&s, pasted[0]), Some(page), "an instance's children are fixed: the copy goes to the page");
     assert_eq!(kids(&s, inst), inner_kids);
 }
+
+/// Two rectangles at (10, 10) and (100, 100) wrapped by `wrap` inside a frame: the wrapper and the two.
+fn wrapped_in_a_frame(s: &mut Session, wrap: &str) -> (NodeId, NodeId, NodeId) {
+    let frame = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 400, "height": 400})).unwrap());
+    let (a, b) = (rect(s, Some(frame), 10.0, 10.0), rect(s, Some(frame), 100.0, 100.0));
+    s.set_selection(vec![a, b]);
+    s.execute(wrap, &json!({})).unwrap();
+    (parent_of(s, a).unwrap(), a, b)
+}
+
+fn bounds(s: &Session, n: NodeId) -> figcraft_geom::Rect {
+    s.doc().unwrap().world_bounds(n).unwrap()
+}
+
+#[test]
+fn paste_with_a_layer_in_a_group_or_boolean_selected_goes_right_above_it() {
+    for (wrap, first) in ["object.group", "bool.union", "bool.subtract"].into_iter().flat_map(|w| [(w, true), (w, false)]) {
+        let mut s = sess();
+        let (group, a, b) = wrapped_in_a_frame(&mut s, wrap);
+        let (before, page) = (bounds(&s, group), s.page().unwrap());
+        let top_level = kids(&s, page);
+        let picked = if first { a } else { b };
+        s.set_selection(vec![picked]);
+        s.execute("edit.copy", &json!({})).unwrap();
+        let copy = paste(&mut s)[0];
+        assert_eq!(kids(&s, group), if first { vec![a, copy, b] } else { vec![a, b, copy] }, "{wrap}");
+        assert_eq!(bounds(&s, copy), bounds(&s, picked), "{wrap}: in place");
+        assert_eq!(bounds(&s, group), before, "{wrap}: the group keeps its size");
+        assert_eq!(kids(&s, page), top_level, "{wrap}: nothing new on the page");
+        assert!(s.undo().unwrap());
+        assert_eq!(kids(&s, group), vec![a, b], "{wrap}");
+    }
+}
+
+#[test]
+fn a_layer_cut_from_a_group_pastes_back_where_it_was() {
+    let mut s = sess();
+    let (group, a, b) = wrapped_in_a_frame(&mut s, "object.group");
+    let (before, whole) = (bounds(&s, b), bounds(&s, group));
+    s.set_selection(vec![b]);
+    s.execute("edit.cut", &json!({})).unwrap();
+    s.set_selection(vec![a]);
+    let pasted = paste(&mut s)[0];
+    assert_eq!(kids(&s, group), vec![a, pasted]);
+    assert_eq!((bounds(&s, pasted), bounds(&s, group)), (before, whole));
+}
+
+#[test]
+fn a_layer_copied_outside_the_groups_frame_pastes_inside_that_frame() {
+    let mut s = sess();
+    let (group, a, b) = wrapped_in_a_frame(&mut s, "object.group");
+    let frame = parent_of(&s, group).unwrap();
+    let far = rect(&mut s, None, 900.0, 900.0);
+    s.set_selection(vec![far]);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.set_selection(vec![b]);
+    let pasted = paste(&mut s)[0];
+    assert_eq!(kids(&s, group), vec![a, b, pasted]);
+    let (copy, frame) = (bounds(&s, pasted), bounds(&s, frame));
+    assert_eq!(copy.intersect(frame), copy, "not clipped away by the frame");
+}
+
+#[test]
+fn a_layer_pastes_into_a_group_on_the_page_where_it_was_copied() {
+    let mut s = sess();
+    let (a, b) = (rect(&mut s, None, 10.0, 10.0), rect(&mut s, None, 100.0, 100.0));
+    let other = rect(&mut s, None, 200.0, 50.0);
+    s.set_selection(vec![a, b]);
+    s.execute("object.group", &json!({})).unwrap();
+    s.set_selection(vec![other]);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.set_selection(vec![a]);
+    let pasted = paste(&mut s)[0];
+    assert_eq!(parent_of(&s, pasted), parent_of(&s, a));
+    assert_eq!(bounds(&s, pasted), bounds(&s, other));
+}
+
+#[test]
+fn paste_with_a_layer_in_an_instances_group_selected_goes_to_the_page() {
+    let mut s = sess();
+    let (group, ..) = wrapped_in_a_frame(&mut s, "object.group");
+    let frame = parent_of(&s, group).unwrap();
+    let main = id(&s.execute("component.create", &json!({"ids": [frame]})).unwrap());
+    let instance = id(&s.execute("instance.create", &json!({"component": main, "x": 600, "y": 0})).unwrap());
+    let inner_group = kids(&s, instance)[0];
+    let inner = kids(&s, inner_group);
+    s.set_selection(vec![inner[0]]);
+    s.execute("edit.copy", &json!({})).unwrap();
+    let pasted = paste(&mut s);
+    assert_eq!(parent_of(&s, pasted[0]), s.page().ok());
+    assert_eq!(kids(&s, inner_group), inner);
+}
