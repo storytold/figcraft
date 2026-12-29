@@ -44,6 +44,7 @@ pub(crate) fn environment(ctx: &egui::Context, dark: bool, accent: egui::Color32
         let pins: Pins = [
             (C::SurfaceControl, t.field),
             (C::SurfaceSunken, t.field),
+            (C::LineDivider, t.border),
             (C::TextNormal, t.text),
             (C::TextMuted, t.text_secondary),
             (C::TextFaint, t.text_secondary),
