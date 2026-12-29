@@ -402,6 +402,12 @@ pub(crate) fn palette_component_thumb(
     if let Some(hit) = cached {
         return hit;
     }
+    // Never cache a thumbnail rendered from a newer document while `thumbs.docs` still holds the
+    // throttled snapshot: an undo back to that snapshot would otherwise leave the newer thumbnail
+    // in place indefinitely.
+    if repaint_later {
+        return None;
+    }
     if *budget == 0 {
         ctx.request_repaint();
         return None;
