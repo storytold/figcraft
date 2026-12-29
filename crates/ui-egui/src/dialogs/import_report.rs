@@ -3,6 +3,7 @@
 //! left something out (`.fig`, `.jam`, a page file) is reported in the same window.
 
 use crate::controls::EditorUi as _;
+use craft_ui::contract::Show as _;
 use egui::RichText;
 use serde_json::{Value, json};
 
@@ -224,7 +225,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             ui.add_space(4.0);
             egui::ScrollArea::vertical().id_salt("import_report_notes").max_height(260.0).show(ui, |ui| {
                 for note in &report.shown {
-                    ui.caption(note);
+                    craft_ui::text::SelectableText::new(tr("Compatibility notes"), note).multiline().show(ui);
                     ui.add_space(4.0);
                 }
             });

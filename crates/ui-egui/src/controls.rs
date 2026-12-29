@@ -694,6 +694,57 @@ mod tests {
         }
     }
 
+    fn copy_part(h: &mut Harness, text: &str, part: &str) {
+        let shapes = h.frames(4);
+        let text_shape = shapes
+            .iter()
+            .find_map(|shape| match shape {
+                egui::Shape::Text(s) if s.galley.text() == text => Some(s),
+                _ => None,
+            })
+            .expect("the visible message");
+        let cursor = |index| text_shape.pos + text_shape.galley.pos_from_cursor(egui::text::CCursor::new(index)).center().to_vec2();
+        let start = text[..text.find(part).unwrap()].chars().count();
+        let from = cursor(start);
+        let to = cursor(start + part.chars().count());
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.frame(vec![Event::PointerMoved(from)]);
+        h.frame(vec![button(from, true)]);
+        h.frame(vec![Event::PointerMoved(to)]);
+        h.frame(vec![button(to, false)]);
+        let out = h.frame_output(vec![Event::Copy]);
+        let copied: Vec<_> = out
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copied, [part]);
+    }
+
+    #[test]
+    fn copy_part_of_a_comment_including_a_mention() {
+        use serde_json::json;
+        let (mut h, _) = Harness::new();
+        let text = "Please ask @Mira to review";
+        let id = h.app.session.execute("comment.add", &json!({"x": 100, "y": 100, "text": text, "author": "Mira"})).unwrap()["id"].as_u64().unwrap();
+        h.app.session.execute("view.set", &json!({"cx":100,"cy":100,"zoom":1})).unwrap();
+        h.app.ui.comments.open = Some(id);
+        copy_part(&mut h, text, "ask @Mira to");
+    }
+
+    #[test]
+    fn copy_part_of_an_import_warning() {
+        use serde_json::json;
+        let (mut h, _) = Harness::new();
+        let text = "The imported page has unsupported effects";
+        crate::import_report::capture(&mut h.app, "file.import", &json!({"path":"design.fig"}), &json!({"warnings":[text]}));
+        copy_part(&mut h, text, "imported page");
+    }
+
     #[test]
     fn clicking_the_about_link_asks_the_platform_once() {
         let (mut h, _) = Harness::new();

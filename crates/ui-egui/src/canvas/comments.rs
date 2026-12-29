@@ -893,7 +893,9 @@ fn message(
                     ui.add_space(indent);
                     let mut names: Vec<&str> = cx.people.iter().map(String::as_str).collect();
                     names.push(cx.me);
-                    ui.add(crate::controls::Caption::new(rich_text(&m.text, &names, t.text, t.accent_text, ui.available_width())).wrap());
+                    // Keep the shaped text selectable across the individually coloured mention runs.
+                    let body = rich_text(&m.text, &names, t.text, t.accent_text, ui.available_width());
+                    ui.add(egui::Label::new(body).wrap().selectable(true));
                 });
             }
         }
