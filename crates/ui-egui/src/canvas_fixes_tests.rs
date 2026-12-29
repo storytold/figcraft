@@ -157,6 +157,39 @@ fn the_pen_draws_the_handles_of_the_point_being_dragged_and_a_curved_band() {
     assert!(band, "a curve leaving along the out handle");
 }
 
+/// The Pen's path is drawn over its stroke as wide at any zoom (#4285): at 2% the stroke is a
+/// fiftieth of a point, and the segments between the points could hardly be seen.
+#[test]
+fn the_pens_path_is_as_wide_when_zoomed_out() {
+    use egui::{Event, PointerButton};
+    let widths = [1.0, 0.02].map(|zoom| {
+        let mut u = Ui::new(Session::new());
+        u.app.session.ds_mut().unwrap().view.zoom = zoom;
+        u.app.run("tool.set", json!({"tool": "pen"}));
+        let (a, b) = (egui::pos2(600.0, 400.0), egui::pos2(700.0, 450.0));
+        // The first point has a handle, so the segment is a curve.
+        for (p, to) in [(a, a + egui::vec2(0.0, -60.0)), (b, b)] {
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            u.frame(vec![Event::PointerMoved(p), button(p, true)]);
+            u.frame(vec![Event::PointerMoved(to)]);
+            u.frame(vec![button(to, false)]);
+        }
+        let accent = egui::epaint::ColorMode::Solid(crate::theme::ACCENT);
+        let shapes = flat(&u.frame_output(vec![]).shapes);
+        let near = |p: egui::Pos2, q: egui::Pos2| p.distance(q) < 1.0;
+        shapes.iter().find_map(|s| match s {
+            Shape::CubicBezier(c)
+                if c.stroke.color == accent && near(c.points[0], a) && near(c.points[1], a + egui::vec2(0.0, -60.0)) && near(c.points[3], b) =>
+            {
+                Some(c.stroke.width)
+            }
+            _ => None,
+        })
+    });
+    assert!(widths[0].is_some_and(|w| w >= 1.0), "the segment is drawn: {widths:?}");
+    assert_eq!(widths[0], widths[1], "the same at 2%");
+}
+
 /// While drawing, the Pencil shows the stroke it will make, in its colour and weight (#256): in a
 /// dark theme the theme's text colour was white, so over a white shape nothing showed until the
 /// stroke was let go.
