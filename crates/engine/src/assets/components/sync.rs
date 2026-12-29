@@ -1,5 +1,5 @@
 use super::cycles::expansion_layers;
-use super::diff::diff_groups;
+use super::diff::{diff_groups, unrecorded_interactions};
 use super::instances::{Carry, apply_prop, carry_overrides, carry_prop_bindings, copy_group, field_group, follow_variant_resizing, path_map};
 use super::{
     Affine, BTreeMap, BTreeSet, DocError, Document, MAX_DEPTH, Node, NodeGuid, NodeId, NodeKind, SLOT, Sizing, Value, default_instance_name,
@@ -46,6 +46,11 @@ pub(super) fn sync_instance_depth(
     // Old layers (kept alive for their overrides), by (parent, source), by source alone (when only
     // one layer mirrors it) and, only when those don't match, by name path.
     let (mut old, by_source, by_src) = index_old_layers(doc, inst, spare);
+    for o in old.values_mut() {
+        if before.is_some_and(|b| unrecorded_interactions(b, o)) {
+            std::sync::Arc::make_mut(o).overrides.insert("interactions".into());
+        }
+    }
     // Never a copy of itself inside it (components containing each other).
     let Some(src) = expansion_layers(doc, inst, component) else { return };
     let Matched { mut map, used, edited, fresh } = match_layers(doc, inst, component, &src, &mut old, &by_source, &by_src);

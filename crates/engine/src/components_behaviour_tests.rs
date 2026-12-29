@@ -1649,3 +1649,40 @@ fn switching_variants_re_lays_out_stretched_children_like_a_fresh_instance() {
     assert_eq!((bg, x), (inner, 0.0), "the stretched background exactly fits its frame");
     healthy(&s);
 }
+
+#[test]
+fn unrecorded_interactions_of_instance_layers_survive_edits_of_the_main() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    let screen = idv(&ex(&mut s, "frame.create", json!({"x": 600, "y": 0, "width": 100, "height": 100, "name": "Screen"})));
+    let other = idv(&ex(&mut s, "frame.create", json!({"x": 800, "y": 0, "width": 100, "height": 100, "name": "Other"})));
+    let (bg, title, chip) = (k.copy(&s, Layer::Bg), k.copy(&s, Layer::Title), k.copy(&s, Layer::Chip));
+    for id in [bg, chip] {
+        ex(&mut s, "proto.interaction.add", json!({"id": id, "dest": screen}));
+        // As a file saved after a Penpot import has it.
+        s.doc_mut().unwrap().node_mut(id).unwrap().overrides.remove("interactions");
+    }
+    s.doc_mut().unwrap().take_dirty();
+    let own = node(&s, bg).interactions.clone();
+    assert_eq!(own.len(), 1);
+
+    // The main layer's own interactions change: layers without any of their own follow.
+    for id in [k.bg, k.title] {
+        ex(&mut s, "proto.interaction.add", json!({"id": id, "dest": other}));
+    }
+    assert_eq!(node(&s, bg).interactions, own, "after the main's interactions changed");
+    assert_eq!(node(&s, title).interactions, node(&s, k.title).interactions);
+
+    // An edit that rebuilds the instance.
+    ex(&mut s, "node.set", json!({"id": k.row, "props": {"layout": "vertical"}}));
+    for id in [bg, chip] {
+        assert_eq!(node(&s, id).interactions, own, "after a rebuild");
+        assert!(node(&s, id).overrides.contains("interactions"), "recorded, so it can be reset");
+    }
+    assert_eq!(node(&s, title).interactions, node(&s, k.title).interactions);
+
+    ex(&mut s, "component.resetInstance", json!({"ids": [k.inst]}));
+    assert_eq!(node(&s, bg).interactions, node(&s, k.bg).interactions);
+    assert!(node(&s, chip).interactions.is_empty());
+    healthy(&s);
+}

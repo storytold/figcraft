@@ -759,6 +759,7 @@ fn keep_component_sources(doc: &mut Document, file_id: &str, sources: &BTreeMap<
 fn import_prototype_links(doc: &mut Document, warnings: &mut Vec<String>) {
     let by_penpot_id: BTreeMap<String, NodeId> = doc.nodes().filter_map(|n| Some((n.plugin_data.get("penpot.id")?.clone(), n.id))).collect();
     prototype::resolve_destinations(doc, &by_penpot_id, warnings);
+    prototype::record_overrides(doc);
     // The pages' flows name the frames the prototype starts at.
     let pages: Vec<NodeId> = doc.pages.clone();
     for page in pages {
@@ -5631,6 +5632,46 @@ mod tests {
         assert!(label.overrides.contains("fills"));
         assert!(matches!(&label.kind, NodeKind::Text(t) if t.characters == "Changed"));
         assert!(doc.validate().is_empty());
+    }
+
+    #[test]
+    fn links_a_component_copy_does_not_share_with_its_main_are_overrides() {
+        let master = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let copy = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+        let component = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
+        let screen = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+        let (main_own, main_same) = ("11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222");
+        let (copy_own, copy_same) = ("33333333-3333-3333-3333-333333333333", "44444444-4444-4444-4444-444444444444");
+        let link = serde_json::json!([{"eventType":"click","actionType":"navigate","destination":screen}]);
+        let shapes = [
+            (screen, serde_json::json!({"id":screen,"name":"Screen","type":"frame","x":400,"width":100,"height":100})),
+            (
+                master,
+                serde_json::json!({"id":master,"name":"Master","type":"frame","shapes":[main_own,main_same],"width":100,"height":40,"componentId":component,"mainInstance":true}),
+            ),
+            (main_own, serde_json::json!({"id":main_own,"name":"Own","type":"rect","parentId":master,"width":10,"height":10})),
+            (main_same, serde_json::json!({"id":main_same,"name":"Same","type":"rect","parentId":master,"width":10,"height":10,"interactions":link})),
+            (
+                copy,
+                serde_json::json!({"id":copy,"name":"Copy","type":"frame","x":180,"shapes":[copy_own,copy_same],"width":100,"height":40,"componentId":component,"shapeRef":master,"interactions":link}),
+            ),
+            (
+                copy_own,
+                serde_json::json!({"id":copy_own,"name":"Own","type":"rect","parentId":copy,"shapeRef":main_own,"width":10,"height":10,"interactions":link}),
+            ),
+            (
+                copy_same,
+                serde_json::json!({"id":copy_same,"name":"Same","type":"rect","parentId":copy,"shapeRef":main_same,"width":10,"height":10,"interactions":link}),
+            ),
+        ];
+        let components = [(component, serde_json::json!({"id":component,"mainInstanceId":master}))];
+        let (doc, warnings) = import(&archive_with_components(&shapes, &components)).unwrap();
+        let layer = |id: &str| doc.nodes().find(|n| n.plugin_data.get("penpot.id").is_some_and(|v| v == id)).unwrap();
+        assert!(matches!(layer(copy).kind, NodeKind::Instance { .. }), "{warnings:?}");
+        for (id, own) in [(copy_own, true), (copy_same, false), (copy, false)] {
+            assert_eq!(layer(id).interactions.len(), 1);
+            assert_eq!(layer(id).overrides.contains("interactions"), own, "{}", layer(id).name);
+        }
     }
 
     #[test]

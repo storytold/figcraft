@@ -1,5 +1,6 @@
 use super::diff::{
-    binding_group, bound_differently, diff_groups, follow_boolean_defaults, follow_value_defaults, geometry_derived, rebound_groups, variable_groups,
+    binding_group, bound_differently, diff_groups, follow_boolean_defaults, follow_value_defaults, geometry_derived, rebound_groups,
+    unrecorded_interactions, variable_groups,
 };
 use super::guard::{own_slot_content, put_in, relink_copy};
 use super::instances::{copy_group, drawn_scale, field_group, sync_instance_from};
@@ -496,6 +497,7 @@ fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'s
                 .iter()
                 .copied()
                 .filter(|g| !(cn.overrides.contains(*g) || root && matches!(*g, "visible" | "name" | "position" | "exports" | "interactions")))
+                .filter(|g| *g != "interactions" || !unrecorded_interactions(before, cn))
                 .collect();
             if gs.is_empty() {
                 continue;

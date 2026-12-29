@@ -70,6 +70,21 @@ pub(super) fn rebound_groups(n: &Node, src: &Node) -> Vec<&'static str> {
     out
 }
 
+/// Whether two layers have other interactions. Timing a variable sets follows the layer's modes:
+/// only the interactions themselves count.
+fn interactions_differ(a: &Node, b: &Node) -> bool {
+    a.interactions.len() != b.interactions.len() || a.interactions.iter().zip(&b.interactions).any(|(x, y)| !x.same_definition(y))
+}
+
+/// Whether instance layer `n` had interactions of its own in `before`, the document before the
+/// edit, that aren't recorded as an override (files saved after a Penpot import left them out) and
+/// that the edit didn't change: they stay the layer's own instead of following its main layer.
+pub(super) fn unrecorded_interactions(before: &Document, n: &Node) -> bool {
+    let Some(b) = before.node(n.id).filter(|b| !b.overrides.contains("interactions") && b.interactions == n.interactions) else { return false };
+    // An instance's interactions are its own, not overrides of its main's.
+    b.source.and_then(|s| before.node(s)).is_some_and(|s| !matches!(s.kind, NodeKind::Component { .. }) && interactions_differ(s, b))
+}
+
 /// Property groups that differ between two versions of a node.
 pub fn diff_groups(a: &Node, b: &Node) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = [
@@ -113,8 +128,7 @@ pub fn diff_groups(a: &Node, b: &Node) -> Vec<&'static str> {
     if a.exports != b.exports {
         out.push("exports");
     }
-    // Timing a variable sets follows the layer's modes: only the interactions themselves count.
-    if a.interactions.len() != b.interactions.len() || a.interactions.iter().zip(&b.interactions).any(|(x, y)| !x.same_definition(y)) {
+    if interactions_differ(a, b) {
         out.push("interactions");
     }
     if a.var_modes != b.var_modes {
