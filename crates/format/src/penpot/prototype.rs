@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use figcraft_doc::color::Color;
 use figcraft_doc::proto::{Action, Direction, Easing, Flow, Interaction, OverlayPosition, Transition, Trigger};
-use figcraft_doc::{Document, NodeId, NodeKind};
+use figcraft_doc::{Document, NodeId};
 use serde_json::Value;
 
 use super::warn;
@@ -308,26 +308,6 @@ pub(super) fn resolve_destinations(doc: &mut Document, by_penpot_id: &BTreeMap<S
     }
     if missing > 0 {
         warnings.push(format!("{missing} Penpot prototype destination(s) named no layer in the file; those connections were skipped"));
-    }
-}
-
-/// Record the interactions a layer inside a component copy doesn't share with its main layer as an
-/// override. The copies are linked before the interactions are read, so linking can't tell, and an
-/// edit of the main component would replace them with the main layer's.
-pub(super) fn record_overrides(doc: &mut Document) {
-    let own: Vec<NodeId> = doc
-        .nodes()
-        .filter(|n| {
-            let main = n.source.and_then(|s| doc.node(s));
-            // A copy's root keeps its interactions without an override.
-            main.is_some_and(|m| !matches!(m.kind, NodeKind::Component { .. }) && m.interactions != n.interactions)
-        })
-        .map(|n| n.id)
-        .collect();
-    for id in own {
-        if let Some(node) = doc.node_mut(id) {
-            node.overrides.insert("interactions".into());
-        }
     }
 }
 

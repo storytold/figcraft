@@ -1651,37 +1651,45 @@ fn switching_variants_re_lays_out_stretched_children_like_a_fresh_instance() {
 }
 
 #[test]
-fn unrecorded_interactions_of_instance_layers_survive_edits_of_the_main() {
+fn interactions_a_file_does_not_record_as_overrides_stay_the_layers_own() {
     let mut s = Session::new();
     let k = kit(&mut s);
     let screen = idv(&ex(&mut s, "frame.create", json!({"x": 600, "y": 0, "width": 100, "height": 100, "name": "Screen"})));
     let other = idv(&ex(&mut s, "frame.create", json!({"x": 800, "y": 0, "width": 100, "height": 100, "name": "Other"})));
     let (bg, title, chip) = (k.copy(&s, Layer::Bg), k.copy(&s, Layer::Title), k.copy(&s, Layer::Chip));
-    for id in [bg, chip] {
+    ex(&mut s, "node.set", json!({"id": bg, "props": {"fill": "#ff0000"}}));
+    for id in [k.inst, bg, chip] {
         ex(&mut s, "proto.interaction.add", json!({"id": id, "dest": screen}));
         // As a file saved after a Penpot import has it.
         s.doc_mut().unwrap().node_mut(id).unwrap().overrides.remove("interactions");
     }
-    s.doc_mut().unwrap().take_dirty();
+    let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+    *s.doc_mut().unwrap() = figcraft_format::load_bytes(&bytes).unwrap().0;
+    for (id, own) in [(k.inst, false), (bg, true), (title, false), (chip, true)] {
+        assert_eq!(node(&s, id).overrides.contains("interactions"), own, "{}", node(&s, id).name);
+    }
     let own = node(&s, bg).interactions.clone();
     assert_eq!(own.len(), 1);
 
-    // The main layer's own interactions change: layers without any of their own follow.
-    for id in [k.bg, k.title] {
-        ex(&mut s, "proto.interaction.add", json!({"id": id, "dest": other}));
+    // The main layers get the same link, then another one: layers without their own follow.
+    for dest in [screen, other] {
+        for id in [k.bg, k.title] {
+            ex(&mut s, "proto.interaction.add", json!({"id": id, "dest": dest}));
+        }
+        assert_eq!(node(&s, bg).interactions, own);
+        assert_eq!(node(&s, title).interactions, node(&s, k.title).interactions);
     }
-    assert_eq!(node(&s, bg).interactions, own, "after the main's interactions changed");
-    assert_eq!(node(&s, title).interactions, node(&s, k.title).interactions);
 
-    // An edit that rebuilds the instance.
+    // Rebuilds, by an edit and without one.
     ex(&mut s, "node.set", json!({"id": k.row, "props": {"layout": "vertical"}}));
-    for id in [bg, chip] {
-        assert_eq!(node(&s, id).interactions, own, "after a rebuild");
-        assert!(node(&s, id).overrides.contains("interactions"), "recorded, so it can be reset");
+    crate::components::sync_instance(s.doc_mut().unwrap(), k.inst);
+    for id in [k.inst, bg, chip] {
+        assert_eq!(node(&s, id).interactions, own, "{}", node(&s, id).name);
     }
-    assert_eq!(node(&s, title).interactions, node(&s, k.title).interactions);
 
+    // One reset takes back every change.
     ex(&mut s, "component.resetInstance", json!({"ids": [k.inst]}));
+    assert_eq!(fill(&s, bg), fill(&s, k.bg));
     assert_eq!(node(&s, bg).interactions, node(&s, k.bg).interactions);
     assert!(node(&s, chip).interactions.is_empty());
     healthy(&s);

@@ -759,7 +759,8 @@ fn keep_component_sources(doc: &mut Document, file_id: &str, sources: &BTreeMap<
 fn import_prototype_links(doc: &mut Document, warnings: &mut Vec<String>) {
     let by_penpot_id: BTreeMap<String, NodeId> = doc.nodes().filter_map(|n| Some((n.plugin_data.get("penpot.id")?.clone(), n.id))).collect();
     prototype::resolve_destinations(doc, &by_penpot_id, warnings);
-    prototype::record_overrides(doc);
+    // The copies were linked before their interactions were read, so linking couldn't compare them.
+    doc.record_own_interactions();
     // The pages' flows name the frames the prototype starts at.
     let pages: Vec<NodeId> = doc.pages.clone();
     for page in pages {
