@@ -1414,7 +1414,9 @@ fn inspect_code_is_kept_whole_in_the_conversation() {
 }
 
 #[test]
-fn tool_entries_store_human_label_and_raw_while_keeping_canonical_title_and_loading_older_chats() {
+fn tool_entries_store_structured_metadata_and_raw() {
+    use figcraft_agent::{StepSummary, StepTitle};
+
     let mut chat = Chat::default();
     chat.apply(ChatEvent::ToolStart { id: "t1".into(), name: "create_node".into(), args: json!({"type": "frame", "name": "Card"}) });
     // Real `create_node` response shape: `{"id": N, "node": {...}}`.
@@ -1428,17 +1430,19 @@ fn tool_entries_store_human_label_and_raw_while_keeping_canonical_title_and_load
         summary: None,
     });
     match &chat.entries[0] {
-        Entry::Tool { title, label, summary, raw, state, .. } => {
+        Entry::Tool { title, step_title, label, summary, step_summary, raw, state, .. } => {
             assert_eq!(title, "create_node");
-            assert_eq!(label, "Created frame \"Card\"");
+            assert_eq!(step_title.as_ref(), Some(&StepTitle::CreatedLayerNamed { kind: "frame".into(), name: "Card".into() }));
+            assert!(label.is_empty(), "new entries retain structured step_title instead of a frozen label string");
             assert_eq!(summary, "\"Card\" (320×180)");
+            assert_eq!(step_summary.as_ref(), Some(&StepSummary::Layer { name: "Card".into(), dims: Some((320, 180)), children: 0 }));
             assert_eq!(raw, &format!("create_node\n{payload}"));
             assert_eq!(*state, ToolState::Ok);
         }
         _ => panic!("expected a tool entry"),
     }
 
-    // Skill titles arrive on ToolEnd and refresh the human label.
+    // Skill titles arrive on ToolEnd and refresh the structured title.
     chat.apply(ChatEvent::ToolStart { id: "t2".into(), name: "load_skill".into(), args: json!({"name": "Design review"}) });
     chat.apply(ChatEvent::ToolEnd {
         id: "t2".into(),
@@ -1449,9 +1453,10 @@ fn tool_entries_store_human_label_and_raw_while_keeping_canonical_title_and_load
         summary: None,
     });
     match &chat.entries[1] {
-        Entry::Tool { title, label, .. } => {
+        Entry::Tool { title, step_title, label, .. } => {
             assert_eq!(title, "Skill: Design review");
-            assert_eq!(label, "Skill: Design review");
+            assert_eq!(step_title.as_ref(), Some(&StepTitle::Raw("Skill: Design review".into())));
+            assert!(label.is_empty());
         }
         _ => panic!("expected a tool entry"),
     }
@@ -1469,10 +1474,11 @@ fn tool_entries_store_human_label_and_raw_while_keeping_canonical_title_and_load
         summary: None,
     });
     match &chat.entries[2] {
-        Entry::Tool { title, label, summary, .. } => {
+        Entry::Tool { title, step_title, summary, step_summary, .. } => {
             assert_eq!(title, "batch");
-            assert_eq!(label, "Batch (2 commands)");
+            assert_eq!(step_title.as_ref(), Some(&StepTitle::BatchCommands(2)));
             assert_eq!(summary, "2 commands failed");
+            assert_eq!(step_summary.as_ref(), Some(&StepSummary::BatchOutcomes { succeeded: 0, failed: 2 }));
         }
         _ => panic!("expected a tool entry"),
     }
@@ -1485,31 +1491,75 @@ fn tool_entries_store_human_label_and_raw_while_keeping_canonical_title_and_load
         ok: true,
         title: "get_node".into(),
         text: "{\"id\":7\n…[9000 bytes left out]…\n}".into(),
-        summary: Some(figcraft_agent::StepSummary::Layer { name: "Hero".into(), dims: Some((1440, 810)), children: 12 }),
+        summary: Some(StepSummary::Layer { name: "Hero".into(), dims: Some((1440, 810)), children: 12 }),
     });
     match &chat.entries[3] {
-        Entry::Tool { summary, raw, .. } => {
+        Entry::Tool { step_title, summary, step_summary, raw, .. } => {
+            assert_eq!(step_title.as_ref(), Some(&StepTitle::InspectedLayerById(7)));
             assert_eq!(summary, "\"Hero\" (1440×810, 12 children)");
+            assert_eq!(step_summary.as_ref(), Some(&StepSummary::Layer { name: "Hero".into(), dims: Some((1440, 810)), children: 12 }));
             assert!(raw.contains("bytes left out"), "Details keeps clipped raw payload");
         }
         _ => panic!("expected a tool entry"),
     }
+}
 
-    // Older saved chats without `label` or `raw` deserialize cleanly.
+#[test]
+fn tool_entries_roundtrip_structured_metadata_and_load_older_chats() {
+    use figcraft_agent::{StepSummary, StepTitle};
+
+    let mut chat = Chat::default();
+    chat.apply(ChatEvent::ToolStart { id: "t1".into(), name: "create_node".into(), args: json!({"type": "frame", "name": "Card"}) });
+    chat.apply(ChatEvent::ToolEnd {
+        id: "t1".into(),
+        name: "create_node".into(),
+        ok: true,
+        title: "create_node".into(),
+        text: r#"{"id":12,"node":{"id":12,"name":"Card","absoluteBounds":{"width":320,"height":180}}}"#.into(),
+        summary: None,
+    });
+
+    // Persisting and reloading via `save_entries` / `load_entries` retains structured metadata.
+    let dir = std::env::temp_dir().join(format!("figcraft-chat-steps-roundtrip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    chat.chats_dir = Some(dir.clone());
+    chat.doc_key = Some("steps-doc".into());
+    chat.save_entries();
+    let reloaded = chat.load_entries();
+    assert_eq!(reloaded.len(), 1);
+    match &reloaded[0] {
+        Entry::Tool { step_title, step_summary, label, .. } => {
+            assert_eq!(step_title.as_ref(), Some(&StepTitle::CreatedLayerNamed { kind: "frame".into(), name: "Card".into() }));
+            assert_eq!(step_summary.as_ref(), Some(&StepSummary::Layer { name: "Card".into(), dims: Some((320, 180)), children: 0 }));
+            assert!(label.is_empty());
+        }
+        _ => panic!("expected reloaded tool entry"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Older saved chats without `step_title`, `label`, `step_summary`, or `raw` deserialize cleanly.
     let legacy = r#"[{"Tool":{"title":"comment.list","summary":"{\"comments\":[{\"id\":1}]}","state":"Ok"}}]"#;
     let decoded: Vec<Entry> = serde_json::from_str(legacy).expect("legacy tool entry loads");
     match &decoded[0] {
-        Entry::Tool { title, label, summary, raw, layers, .. } => {
+        Entry::Tool { title, step_title, label, summary, step_summary, raw, layers, .. } => {
             assert_eq!(title, "comment.list");
+            assert!(step_title.is_none());
             assert!(label.is_empty());
             assert_eq!(summary, r#"{"comments":[{"id":1}]}"#);
+            assert!(step_summary.is_none());
             assert!(raw.is_empty());
             assert!(layers.is_empty());
         }
         _ => panic!("expected a tool entry"),
     }
     let reencoded = serde_json::to_string(&decoded).expect("serializes");
-    assert!(!reencoded.contains("\"label\"") && !reencoded.contains("\"raw\""), "{reencoded}");
+    assert!(
+        !reencoded.contains("\"step_title\"")
+            && !reencoded.contains("\"label\"")
+            && !reencoded.contains("\"step_summary\"")
+            && !reencoded.contains("\"raw\""),
+        "{reencoded}"
+    );
 }
 
 #[test]
@@ -1645,6 +1695,63 @@ fn tool_step_disclosure_shows_human_title_and_toggles_raw_details_via_click_and_
     assert!(
         !update.nodes.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains(other_payload))),
         "raw payload does not auto-open across conversations"
+    );
+
+    // Rendering prefers structured `step_title`/`step_summary` over stale localized string fields
+    // (e.g. a conversation captured while French was active, then viewed in English), while
+    // preserving stored `label`/`summary` fallbacks for older chats and stored error messages.
+    app.chat.switch_conversation("structured-and-legacy".into());
+    app.chat.entries.push(Entry::Tool {
+        title: "comment.list".into(),
+        step_title: Some(figcraft_agent::StepTitle::ReadComments),
+        label: "Lire les commentaires".into(),
+        summary: "Terminé".into(),
+        step_summary: Some(figcraft_agent::StepSummary::Completed),
+        raw: String::new(),
+        state: ToolState::Ok,
+        layers: Vec::new(),
+    });
+    app.chat.entries.push(Entry::Tool {
+        title: "create_node".into(),
+        step_title: None,
+        label: "Created frame \"Legacy\"".into(),
+        summary: "\"Legacy\" (100×50)".into(),
+        step_summary: None,
+        raw: "create_node\n{}".into(),
+        state: ToolState::Ok,
+        layers: Vec::new(),
+    });
+    app.chat.entries.push(Entry::Tool {
+        title: "save_file".into(),
+        step_title: Some(figcraft_agent::StepTitle::Raw("Save file".into())),
+        label: String::new(),
+        summary: "permission denied".into(),
+        step_summary: Some(figcraft_agent::StepSummary::Text("permission denied".into())),
+        raw: "save_file\npermission denied".into(),
+        state: ToolState::Failed,
+        layers: Vec::new(),
+    });
+    let update = run_panel(&mut app, vec![]);
+    let (_, group_at, _, _) = find_button(&update, "3 steps, 1 failed").unwrap_or_else(|| panic!("3 steps group: {:?}", dump(&update)));
+    let update = click(&mut app, group_at);
+    assert!(update.nodes.iter().any(|(_, n)| node_text(n) == Some("Read comments")), "translates structured step_title: {:?}", dump(&update));
+    assert!(update.nodes.iter().any(|(_, n)| node_text(n) == Some("Completed")), "translates structured step_summary: {:?}", dump(&update));
+    assert!(!update.nodes.iter().any(|(_, n)| node_text(n) == Some("Lire les commentaires")), "ignores stale label when step_title is present");
+    assert!(!update.nodes.iter().any(|(_, n)| node_text(n) == Some("Terminé")), "ignores stale summary when step_summary is present");
+    assert!(
+        update.nodes.iter().any(|(_, n)| node_text(n) == Some("Created frame \"Legacy\"")),
+        "falls back to stored label on older chats: {:?}",
+        dump(&update)
+    );
+    assert!(
+        update.nodes.iter().any(|(_, n)| node_text(n) == Some("\"Legacy\" (100×50)")),
+        "falls back to stored summary on older chats: {:?}",
+        dump(&update)
+    );
+    assert!(
+        update.nodes.iter().any(|(_, n)| node_text(n) == Some("permission denied")),
+        "preserves stored error message verbatim: {:?}",
+        dump(&update)
     );
 }
 

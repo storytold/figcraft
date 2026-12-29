@@ -36,10 +36,18 @@ pub enum Entry {
     Assistant(String),
     Tool {
         title: String,
-        /// Human-readable label captured with tool arguments (e.g. `Created frame "Card"`).
+        /// Structured step title captured with tool arguments so rendering translates it on demand.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_title: Option<StepTitle>,
+        /// Legacy human-readable label fallback from older saved chats.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         label: String,
+        /// Plain-text summary fallback for older saved chats and older builds.
+        #[serde(default)]
         summary: String,
+        /// Structured tool-result summary so rendering translates it on demand.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_summary: Option<StepSummary>,
         /// Raw command and output kept for the expandable Details view.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         raw: String,
@@ -550,15 +558,17 @@ impl Chat {
                 } else {
                     name.clone()
                 };
-                let label = format_step_title(&figcraft_agent::step_title(&name, Some(&args)));
+                let step_title = Some(figcraft_agent::step_title(&name, Some(&args)));
                 // An empty answer placeholder before the first tool is not a message.
                 if matches!(self.entries.last(), Some(Entry::Assistant(t)) if t.trim().is_empty()) {
                     self.entries.pop();
                 }
                 self.entries.push(Entry::Tool {
                     title,
-                    label,
+                    step_title,
+                    label: String::new(),
                     summary: String::new(),
+                    step_summary: None,
                     raw: String::new(),
                     state: ToolState::Running,
                     layers: Vec::new(),
@@ -568,25 +578,36 @@ impl Chat {
                 let state = if ok { ToolState::Ok } else { ToolState::Failed };
                 let cmd = if title.is_empty() { name.as_str() } else { title.as_str() };
                 let parsed = summary.unwrap_or_else(|| figcraft_agent::step_summary(cmd, &text, ok));
-                let summary_text = format_step_summary(&parsed);
+                let summary_fallback = parsed.to_english();
                 let raw_text = if text.trim().is_empty() { cmd.to_string() } else { format!("{cmd}\n{}", text.trim()) };
                 let running = self.entries.iter().rposition(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }));
                 if let Some(i) = running
-                    && let Some(Entry::Tool { state: s, summary, raw, title: t, label, .. }) = self.entries.get_mut(i)
+                    && let Some(Entry::Tool { state: s, summary, step_summary, raw, title: t, step_title, label, .. }) = self.entries.get_mut(i)
                 {
                     *s = state;
-                    *summary = summary_text;
+                    *summary = summary_fallback;
+                    *step_summary = Some(parsed);
                     *raw = raw_text;
                     if !title.is_empty() {
                         *t = title.clone();
-                        if label.is_empty() || title.starts_with("Skill:") || title.starts_with("Design system:") {
-                            *label = format_step_title(&figcraft_agent::step_title(&title, None));
+                        if step_title.is_none() || title.starts_with("Skill:") || title.starts_with("Design system:") {
+                            *step_title = Some(figcraft_agent::step_title(&title, None));
+                            label.clear();
                         }
                     }
                     self.last_ended = Some(i);
                 } else {
-                    let label = format_step_title(&figcraft_agent::step_title(cmd, None));
-                    self.entries.push(Entry::Tool { title, label, summary: summary_text, raw: raw_text, state, layers: Vec::new() });
+                    let step_title = Some(figcraft_agent::step_title(cmd, None));
+                    self.entries.push(Entry::Tool {
+                        title,
+                        step_title,
+                        label: String::new(),
+                        summary: summary_fallback,
+                        step_summary: Some(parsed),
+                        raw: raw_text,
+                        state,
+                        layers: Vec::new(),
+                    });
                     self.last_ended = Some(self.entries.len() - 1);
                 }
             }
@@ -2603,7 +2624,8 @@ fn format_step_title(title: &StepTitle) -> String {
         StepTitle::UpdatedLayerProperties => tr("Updated layer properties").to_string(),
         StepTitle::DeletedLayer => tr("Deleted layer").to_string(),
         StepTitle::MovedLayer => tr("Moved layer").to_string(),
-        StepTitle::BatchCommands(n) => trn("Batch ({n} commands)", *n, &[]),
+        StepTitle::BatchCommands(1) => tr("Batch (1 command)").to_string(),
+        StepTitle::BatchCommands(n) => trf("Batch ({count} commands)", &[("count", n)]),
         StepTitle::Batch => tr("Batch commands").to_string(),
         StepTitle::ListedAvailableFonts => tr("Listed available fonts").to_string(),
         StepTitle::ReadStyles => tr("Read styles").to_string(),
@@ -2628,28 +2650,36 @@ fn format_step_summary(summary: &StepSummary) -> String {
     match summary {
         StepSummary::Empty => String::new(),
         StepSummary::BatchOutcomes { succeeded: 0, failed: 0 } => tr("No commands").to_string(),
-        StepSummary::BatchOutcomes { succeeded, failed: 0 } => trn("{n} commands succeeded", *succeeded, &[]),
-        StepSummary::BatchOutcomes { succeeded: 0, failed } => trn("{n} commands failed", *failed, &[]),
+        StepSummary::BatchOutcomes { succeeded: 1, failed: 0 } => tr("1 command succeeded").to_string(),
+        StepSummary::BatchOutcomes { succeeded, failed: 0 } => trf("{count} commands succeeded", &[("count", succeeded)]),
+        StepSummary::BatchOutcomes { succeeded: 0, failed: 1 } => tr("1 command failed").to_string(),
+        StepSummary::BatchOutcomes { succeeded: 0, failed } => trf("{count} commands failed", &[("count", failed)]),
         StepSummary::BatchOutcomes { succeeded, failed } => {
             trf("{succeeded} succeeded, {failed} failed", &[("succeeded", succeeded), ("failed", failed)])
         }
         StepSummary::Fonts(0) => tr("No fonts").to_string(),
-        StepSummary::Fonts(n) => trn("{n} fonts", *n, &[]),
+        StepSummary::Fonts(1) => tr("1 font").to_string(),
+        StepSummary::Fonts(n) => trf("{count} fonts", &[("count", n)]),
         StepSummary::Items(0) => tr("No items").to_string(),
-        StepSummary::Items(n) => trn("{n} items", *n, &[]),
+        StepSummary::Items(1) => tr("1 item").to_string(),
+        StepSummary::Items(n) => trf("{count} items", &[("count", n)]),
         StepSummary::Comments(0) => tr("No comments").to_string(),
-        StepSummary::Comments(n) => trn("{n} comments", *n, &[]),
+        StepSummary::Comments(1) => tr("1 comment").to_string(),
+        StepSummary::Comments(n) => trf("{count} comments", &[("count", n)]),
         StepSummary::Screenshot { width, height } => trf("{width}×{height} screenshot", &[("width", width), ("height", height)]),
         StepSummary::Layer { name, dims, children } => match (dims, *children) {
-            (Some((width, height)), c) if c > 0 => {
-                trn("\"{name}\" ({width}×{height}, {n} children)", c, &[("name", name), ("width", width), ("height", height)])
+            (Some((width, height)), 1) => trf("\"{name}\" ({width}×{height}, 1 child)", &[("name", name), ("width", width), ("height", height)]),
+            (Some((width, height)), c) if c > 1 => {
+                trf("\"{name}\" ({width}×{height}, {count} children)", &[("name", name), ("width", width), ("height", height), ("count", &c)])
             }
             (Some((width, height)), _) => trf("\"{name}\" ({width}×{height})", &[("name", name), ("width", width), ("height", height)]),
-            (None, c) if c > 0 => trn("\"{name}\" ({n} children)", c, &[("name", name)]),
+            (None, 1) => trf("\"{name}\" (1 child)", &[("name", name)]),
+            (None, c) if c > 1 => trf("\"{name}\" ({count} children)", &[("name", name), ("count", &c)]),
             _ => format!("\"{name}\""),
         },
         StepSummary::StepsCompleted(0) => tr("No steps completed").to_string(),
-        StepSummary::StepsCompleted(n) => trn("{n} steps completed", *n, &[]),
+        StepSummary::StepsCompleted(1) => tr("1 step completed").to_string(),
+        StepSummary::StepsCompleted(n) => trf("{count} steps completed", &[("count", n)]),
         StepSummary::Styles(0) => tr("No styles").to_string(),
         StepSummary::Styles(n) => trn("{n} styles", *n, &[]),
         StepSummary::Variables(0) => tr("No variables").to_string(),
@@ -2664,6 +2694,30 @@ fn format_step_summary(summary: &StepSummary) -> String {
     }
 }
 
+/// Resolve a tool step's display title in the current UI language, falling back to legacy stored
+/// strings for older saved chats.
+fn render_step_title(title: &str, step_title: Option<&StepTitle>, label: &str) -> String {
+    if let Some(step_title) = step_title {
+        format_step_title(step_title)
+    } else if !label.is_empty() {
+        label.to_string()
+    } else {
+        format_step_title(&figcraft_agent::step_title(title, None))
+    }
+}
+
+/// Resolve a tool step's display summary in the current UI language, falling back to legacy stored
+/// strings for older saved chats.
+fn render_step_summary(title: &str, step_summary: Option<&StepSummary>, summary: &str, raw: &str, state: ToolState) -> String {
+    if let Some(step_summary) = step_summary {
+        format_step_summary(step_summary)
+    } else if raw.is_empty() && (summary.trim_start().starts_with('{') || summary.trim_start().starts_with('[')) {
+        format_step_summary(&figcraft_agent::step_summary(title, summary, state != ToolState::Failed))
+    } else {
+        summary.to_string()
+    }
+}
+
 /// A run of tool calls as one line ("5 steps"), opened to show each.
 fn tool_group(ui: &mut Ui, t: &Tokens, conv_gen: u64, start: usize, tools: &[Entry]) -> Option<Vec<u64>> {
     let mut show = None;
@@ -2674,9 +2728,7 @@ fn tool_group(ui: &mut Ui, t: &Tokens, conv_gen: u64, start: usize, tools: &[Ent
     inset(ui, |ui| {
         let summary = if running {
             match tools.iter().rev().find_map(|e| match e {
-                Entry::Tool { title, label, state: ToolState::Running, .. } => {
-                    Some(if label.is_empty() { format_step_title(&figcraft_agent::step_title(title, None)) } else { label.clone() })
-                }
+                Entry::Tool { title, step_title, label, state: ToolState::Running, .. } => Some(render_step_title(title, step_title.as_ref(), label)),
                 _ => None,
             }) {
                 Some(title) => trf("Running {tool}", &[("tool", &title)]),
@@ -2720,14 +2772,11 @@ fn tool_group(ui: &mut Ui, t: &Tokens, conv_gen: u64, start: usize, tools: &[Ent
         }
         if open {
             for (idx, e) in tools.iter().enumerate() {
-                let Entry::Tool { title, label, summary, raw, state, layers } = e else { continue };
-                let shown_title = if label.is_empty() { format_step_title(&figcraft_agent::step_title(title, None)) } else { label.clone() };
-                let shown_summary = if raw.is_empty() && (summary.trim_start().starts_with('{') || summary.trim_start().starts_with('[')) {
-                    format_step_summary(&figcraft_agent::step_summary(title, summary, *state != ToolState::Failed))
-                } else {
-                    summary.clone()
-                };
-                let shown_raw = if raw.is_empty() && shown_summary != *summary { format!("{title}\n{summary}") } else { raw.clone() };
+                let Entry::Tool { title, step_title, label, summary, step_summary, raw, state, layers } = e else { continue };
+                let shown_title = render_step_title(title, step_title.as_ref(), label);
+                let shown_summary = render_step_summary(title, step_summary.as_ref(), summary, raw, *state);
+                let shown_raw =
+                    if raw.is_empty() && step_summary.is_none() && shown_summary != *summary { format!("{title}\n{summary}") } else { raw.clone() };
                 let (c, m) = match state {
                     ToolState::Running => (t.text_secondary, "…"),
                     ToolState::Ok => (t.success, "✓"),

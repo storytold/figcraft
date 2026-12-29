@@ -1018,7 +1018,7 @@ pub(crate) fn tool_title(name: &str, args: &Value) -> String {
 
 /// Structured human-readable title for a tool step, keeping template arguments separate so the UI
 /// can translate every variant through its string catalog.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StepTitle {
     ReadComments,
     AddedComment,
@@ -1103,7 +1103,7 @@ impl StepTitle {
 
 /// Structured summary of a tool result, keeping counts and names separate from templates so the UI
 /// can translate every variant and compute summaries before clipping oversized raw payloads.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StepSummary {
     Empty,
     BatchOutcomes { succeeded: usize, failed: usize },

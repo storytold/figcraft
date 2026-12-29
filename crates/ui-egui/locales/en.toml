@@ -3260,10 +3260,17 @@ name = "English"
 "Watchface resource ZIP saved. This is not a Huawei HWT file." = "Watchface resource ZIP saved. This is not a Huawei HWT file."
 "Watchface resource ZIP saved; staging cleanup could not be confirmed." = "Watchface resource ZIP saved; staging cleanup could not be confirmed."
 "Watchface resource export requires native user input." = "Watchface resource export requires native user input."
+"1 command failed" = "1 command failed"
+"1 command succeeded" = "1 command succeeded"
+"1 comment" = "1 comment"
+"1 font" = "1 font"
+"1 item" = "1 item"
+"1 step completed" = "1 step completed"
 "Added comment" = "Added comment"
 "Added page" = "Added page"
 "Applied design fixes" = "Applied design fixes"
-"Batch ({n} commands)" = { one = "Batch ({n} command)", other = "Batch ({n} commands)" }
+"Batch (1 command)" = "Batch (1 command)"
+"Batch ({count} commands)" = "Batch ({count} commands)"
 "Batch commands" = "Batch commands"
 "Checked available commands" = "Checked available commands"
 "Checked {query} commands" = "Checked {query} commands"
@@ -3306,14 +3313,16 @@ name = "English"
 "Undid change" = "Undid change"
 "Updated design review settings" = "Updated design review settings"
 "Updated layer properties" = "Updated layer properties"
-"\"{name}\" ({n} children)" = { one = "\"{name}\" ({n} child)", other = "\"{name}\" ({n} children)" }
+"\"{name}\" (1 child)" = "\"{name}\" (1 child)"
+"\"{name}\" ({count} children)" = "\"{name}\" ({count} children)"
 "\"{name}\" ({width}×{height})" = "\"{name}\" ({width}×{height})"
-"\"{name}\" ({width}×{height}, {n} children)" = { one = "\"{name}\" ({width}×{height}, {n} child)", other = "\"{name}\" ({width}×{height}, {n} children)" }
-"{n} commands failed" = { one = "{n} command failed", other = "{n} commands failed" }
-"{n} commands succeeded" = { one = "{n} command succeeded", other = "{n} commands succeeded" }
-"{n} comments" = { one = "{n} comment", other = "{n} comments" }
-"{n} fonts" = { one = "{n} font", other = "{n} fonts" }
-"{n} items" = { one = "{n} item", other = "{n} items" }
-"{n} steps completed" = { one = "{n} step completed", other = "{n} steps completed" }
+"\"{name}\" ({width}×{height}, 1 child)" = "\"{name}\" ({width}×{height}, 1 child)"
+"\"{name}\" ({width}×{height}, {count} children)" = "\"{name}\" ({width}×{height}, {count} children)"
+"{count} commands failed" = "{count} commands failed"
+"{count} commands succeeded" = "{count} commands succeeded"
+"{count} comments" = "{count} comments"
+"{count} fonts" = "{count} fonts"
+"{count} items" = "{count} items"
+"{count} steps completed" = "{count} steps completed"
 "{succeeded} succeeded, {failed} failed" = "{succeeded} succeeded, {failed} failed"
 "{width}×{height} screenshot" = "{width}×{height} screenshot"
