@@ -1348,9 +1348,14 @@ pub fn step_summary(tool_or_cmd: &str, raw: &str, ok: bool) -> StepSummary {
                     .get("truncated")
                     .and_then(|t| t.pointer("/children/total"))
                     .and_then(Value::as_u64)
+                    .filter(|&c| c > 0)
                     .and_then(|c| usize::try_from(c).ok())
                     .or_else(|| {
-                        obj.get("truncated").and_then(|t| t.pointer("/children/total")).and_then(Value::as_u64).and_then(|c| usize::try_from(c).ok())
+                        obj.get("truncated")
+                            .and_then(|t| t.pointer("/children/total"))
+                            .and_then(Value::as_u64)
+                            .filter(|&c| c > 0)
+                            .and_then(|c| usize::try_from(c).ok())
                     })
                     .or_else(|| node_obj.get("childCount").and_then(Value::as_u64).and_then(|c| usize::try_from(c).ok()))
                     .or_else(|| obj.get("childCount").and_then(Value::as_u64).and_then(|c| usize::try_from(c).ok()))
@@ -2197,6 +2202,15 @@ mod tests {
             human_step_summary(
                 "get_node",
                 r#"{"name":"Card","absoluteBounds":{"width":320.0,"height":180.0},"children":[{"id":2}],"truncated":{"children":{"from":1,"shown":1,"total":2,"nextOffset":null}}}"#,
+                true
+            ),
+            "\"Card\" (320×180, 2 children)"
+        );
+        // `depth: 0` with a positive offset can emit `truncated.children.total: 0` alongside a positive `childCount`.
+        assert_eq!(
+            human_step_summary(
+                "get_node",
+                r#"{"name":"Card","absoluteBounds":{"width":320.0,"height":180.0},"childCount":2,"truncated":{"children":{"from":1,"shown":0,"total":0,"nextOffset":null}}}"#,
                 true
             ),
             "\"Card\" (320×180, 2 children)"
