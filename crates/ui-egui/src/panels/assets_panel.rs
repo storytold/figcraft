@@ -695,6 +695,9 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
         ui.memory_mut(|m| m.request_focus(field_id));
     }
     let r = crate::widgets::search_box(ui, field, field_id, &mut filter, tr("Search assets"));
+    if r.has_focus() {
+        crate::framework::host_alt_2_field(ui.ctx(), field_id, false);
+    }
     if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         filter.clear();
         select_after = false;

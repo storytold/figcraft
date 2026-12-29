@@ -184,6 +184,7 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                         .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8))),
                 );
                 if !menu_open {
+                    crate::framework::host_alt_2_field(ui.ctx(), r.id, true);
                     ui.memory_mut(|m| m.request_focus_with_filter(r.id, filter));
                 }
                 crate::widgets::select_all_on_focus(ui, &r, &q);
