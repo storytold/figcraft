@@ -270,8 +270,22 @@ fn bounds(doc: &Document, ids: &[NodeId]) -> Option<figcraft_geom::Rect> {
 /// also change a gap in another row (see [`Gap::alone`]), unless the layers are evenly spaced and
 /// a drag keeps them so.
 fn handles(app: &FigApp, ctx: &egui::Context, vertical: bool) -> Vec<Handle> {
+    handles_of(app, ctx, vertical, &gap_layout(app, ctx, vertical))
+}
+
+/// The [`handles`] on the layers as displayed, which a drag's edits can be ahead of: those drawn,
+/// and those a press takes.
+fn shown_handles(app: &FigApp, ctx: &egui::Context, vertical: bool) -> Vec<Handle> {
+    match (super::displayed_handle_doc(app), app.session.ds()) {
+        (Some(doc), Ok(ds)) if !Arc::ptr_eq(doc, &ds.doc) => handles_of(app, ctx, vertical, &gaps(doc, &ds.selection, vertical)),
+        _ => handles(app, ctx, vertical),
+    }
+}
+
+/// The [`handles`] of `gaps`, which can be those of an earlier document still on screen.
+fn handles_of(app: &FigApp, ctx: &egui::Context, vertical: bool, gaps: &[Gap]) -> Vec<Handle> {
     let even = even(app, ctx, vertical).is_some();
-    gap_layout(app, ctx, vertical).iter().filter(|g| g.alone || even).filter_map(|g| handle(app, vertical, *g)).collect()
+    gaps.iter().filter(|g| g.alone || even).filter_map(|g| handle(app, vertical, *g)).collect()
 }
 
 /// The handle of `gap` on screen, `None` where the stretch it spans across the axis is too short.
@@ -307,6 +321,11 @@ fn available(app: &FigApp) -> bool {
         && app.session.tool.tool == figcraft_engine::ToolId::Move
         && !app.session.tool.busy()
         && app.session.ds().is_ok_and(|d| d.text_edit.is_none() && d.vector_edit.is_none())
+}
+
+/// Whether a spacing or reorder handle is being dragged.
+pub(super) fn dragging(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Drag>(drag_id())).is_some()
 }
 
 pub fn cancel(app: &mut FigApp, ctx: &egui::Context) -> bool {
@@ -449,8 +468,9 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
     let Some(p) = pos else { return false };
     let ids = app.session.selection();
     if let Some(reorder) = reorder_layout(app, ctx, &ids) {
-        for (id, b) in &reorder.slots {
-            if ring(app, *b).is_some_and(|(center, r)| center.distance(p) <= r) {
+        for (id, _) in &reorder.slots {
+            let shown = super::handle_doc(app).and_then(|doc| doc.world_bounds(*id));
+            if shown.and_then(|b| ring(app, b)).is_some_and(|(center, r)| center.distance(p) <= r) {
                 ctx.set_cursor_icon(CursorIcon::Grab);
                 if ctx.input(|i| i.pointer.primary_pressed()) {
                     let source = *id;
@@ -472,12 +492,14 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
 /// A spacing handle under the pointer at `p` sets the cursor, and a press on it starts a drag.
 fn spacing_hover(app: &mut FigApp, ctx: &egui::Context, ids: Vec<NodeId>, p: Pos2) -> bool {
     for vertical in [false, true] {
-        let Some(h) = handles(app, ctx, vertical).into_iter().find(|h| h.hit.contains(p)) else { continue };
+        let Some(h) = shown_handles(app, ctx, vertical).into_iter().find(|h| h.hit.contains(p)) else { continue };
         ctx.set_cursor_icon(if vertical { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
         if ctx.input(|i| i.pointer.primary_pressed()) {
             // Evenly spaced layers stay evenly spaced; otherwise (mixed gaps, or a cell narrower
             // than its column) only this gap changes.
-            let gap = h.gap;
+            // Its value is the one as edited, where the pixels are behind.
+            let between = |g: &&Gap| (g.before, g.after) == (h.gap.before, h.gap.after);
+            let gap = gap_layout(app, ctx, vertical).iter().find(between).copied().unwrap_or(h.gap);
             let action = match even(app, ctx, vertical) {
                 Some(even) => Action::Spacing { vertical, value: even, last_value: Some(even), between: None, gap },
                 None => Action::Spacing { vertical, value: gap.value(), last_value: Some(gap.value()), between: Some((gap.before, gap.after)), gap },
@@ -489,10 +511,9 @@ fn spacing_hover(app: &mut FigApp, ctx: &egui::Context, ids: Vec<NodeId>, p: Pos
     false
 }
 
-/// The pressed handle during a spacing drag, where its two layers are now: it stays with them and
+/// The pressed handle during a spacing drag, where its two layers are in `doc`: it stays with them and
 /// shows their gap even when the gesture moves layers past one another.
-fn active_handle(app: &FigApp, vertical: bool, gap: Gap) -> Option<Handle> {
-    let doc = app.session.doc().ok()?;
+fn active_handle(app: &FigApp, doc: &Document, vertical: bool, gap: Gap) -> Option<Handle> {
     let (a, b) = (doc.world_bounds(gap.before)?, doc.world_bounds(gap.after)?);
     let live = if vertical { Gap { end: a.y1, start: b.y0, ..gap } } else { Gap { end: a.x1, start: b.x0, ..gap } };
     // Shown even where it would be left out at rest: it is the one being dragged.
@@ -512,7 +533,9 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
     }
     let Ok(ds) = app.session.ds() else { return };
     let hover = ctx.input(|i| i.pointer.hover_pos());
-    let Some(b) = bounds(&ds.doc, &ds.selection) else { return };
+    // A drag's edits can be ahead of the pixels: draw the handles on the layers as shown.
+    let doc = super::displayed_handle_doc(app).unwrap_or(&ds.doc);
+    let Some(b) = bounds(doc, &ds.selection) else { return };
     let rect = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1)).expand(12.0);
     if drag.is_none() && !hover.is_some_and(|p| rect.contains(p)) {
         return;
@@ -525,7 +548,7 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
     if let Some(layout) = reorder {
         let marked = marked(app, ctx);
         for (id, _) in &layout.slots {
-            let Some((center, r)) = ds.doc.world_bounds(*id).and_then(|b| ring(app, b)) else { continue };
+            let Some((center, r)) = doc.world_bounds(*id).and_then(|b| ring(app, b)) else { continue };
             let hot = hover.is_some_and(|p| center.distance(p) <= r);
             let active = matches!(drag.as_ref().map(|d| &d.action), Some(Action::Reorder { source, .. }) if source == id);
             // Filled, not only coloured: a marked or dragged ring reads by its shape too.
@@ -550,9 +573,9 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
     }
     // While dragging, the pressed handle alone, with the layers it was pressed between.
     let shown: Vec<(bool, Handle)> = if let Some(Drag { action: Action::Spacing { vertical, gap, .. }, .. }) = &drag {
-        active_handle(app, *vertical, *gap).map(|h| (*vertical, h)).into_iter().collect()
+        active_handle(app, doc, *vertical, *gap).map(|h| (*vertical, h)).into_iter().collect()
     } else {
-        [false, true].into_iter().flat_map(|v| handles(app, ctx, v).into_iter().map(move |h| (v, h))).collect()
+        [false, true].into_iter().flat_map(|v| shown_handles(app, ctx, v).into_iter().map(move |h| (v, h))).collect()
     };
     for (vertical, h) in shown {
         let hot = hover.is_some_and(|p| h.hit.contains(p)) || drag.is_some();

@@ -7,7 +7,7 @@ use figcraft_color::{Color, ImageScaleMode, Paint, PaintKind};
 use figcraft_engine::Session;
 use serde_json::json;
 
-use super::crop_target;
+use super::live_crop_target;
 use crate::colorpicker::PickerTarget;
 use crate::layers_drag_tests::Ui;
 use crate::present_tests::id;
@@ -30,7 +30,7 @@ fn the_crop_handles_follow_the_characters_shared_image_in_crop_mode() {
     let mut u = Ui::new(s);
     // The picker on the Fill section's row: the characters' image, already in Crop mode.
     u.app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 0, ids: vec![t] });
-    let (at, fills, index, img, _) = crop_target(&u.app).expect("the handles show the characters' image");
+    let (at, fills, index, img, _) = live_crop_target(&u.app).expect("the handles show the characters' image");
     assert_eq!((at, fills, index), (t, true, 0));
     assert_eq!(img.scale_mode, ImageScaleMode::Crop);
     assert!(

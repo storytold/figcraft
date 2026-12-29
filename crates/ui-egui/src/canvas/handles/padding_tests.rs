@@ -5,8 +5,13 @@ use figcraft_doc::{AutoLayout, NodeId};
 use figcraft_engine::{Session, params::id_of};
 use serde_json::json;
 
-use super::{Drag, al_zones, drag_id};
+use super::{Drag, Zones, drag_id};
 use crate::layers_drag_tests::Ui;
+
+/// The selected frame's zones in the document as edited, which a press acts on.
+fn al_zones(app: &crate::FigApp) -> Option<Zones> {
+    super::zones_in(app, app.session.doc().ok()?)
+}
 
 fn scene() -> (Ui, NodeId) {
     let mut s = Session::new();
@@ -294,7 +299,8 @@ fn modifier_keys_highlight_linked_padding_bands_before_and_during_a_drag() {
     u.button(center, true);
     let modifiers = egui::Modifiers { alt: true, shift: true, ..Default::default() };
     let output = u.frame_with(vec![], modifiers);
-    let zones = al_zones(&u.app).unwrap();
+    // The keys changed the paddings, whose pixels may not have arrived: the bands wait for them.
+    let zones = super::shown_zones(&u.app).unwrap().0;
     let shapes = crate::live_tests::flat(&output.shapes);
     for (_, rect, _) in &zones.bands {
         assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.rect == *rect && r.fill == super::PINK.gamma_multiply(0.25))));

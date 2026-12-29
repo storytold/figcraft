@@ -31,9 +31,11 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     if view.layout_grids {
         all_layout_grids(app, painter, &doc, &shown, zoom);
     }
+    // A frame's name stays on the frame as displayed, as its handles do.
+    let named = super::displayed_handle_doc(app).unwrap_or(&doc);
     for c in &shown {
-        let Some(n) = doc.node(*c) else { continue };
-        let Some(b) = doc.world_bounds(*c) else { continue };
+        let Some(n) = named.node(*c) else { continue };
+        let Some(b) = named.world_bounds(*c) else { continue };
         // Off-screen frames draw no label (labels sit just outside the frame).
         let on_screen = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1)).expand(20.0);
         if !on_screen.intersects(app.canvas.rect) {
@@ -42,7 +44,7 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
         // The focus view's bar names its frame.
         // Board objects (stickies, shapes with text, stamps) are frames without a name label.
         let labelled = focus.is_none() && (n.kind.is_frame_like() || matches!(n.kind, NodeKind::Section { .. })) && !n.is_board_atom();
-        if labelled && let Some(q) = crate::frame_labels::draw(app, painter, t, &doc, *c, sel.contains(c), ds.hover == Some(*c)) {
+        if labelled && let Some(q) = crate::frame_labels::draw(app, painter, t, named, *c, sel.contains(c), ds.hover == Some(*c)) {
             labels.push((*c, q.map(|p| app.to_page(p))));
         }
     }
@@ -506,8 +508,8 @@ fn selection_overlay(
     sel: &[NodeId],
     zoom: f64,
 ) -> Option<Rect> {
-    // A scale or rotation drag can advance several times before its pixels arrive. Draw the frame
-    // and handles from the same snapshot as the fill.
+    // A scale, rotation or layout handle drag can advance several times before its pixels arrive.
+    // Draw the frame and handles from the same snapshot as the fill.
     let active_scale = app.session.tool.overlay.scale;
     let doc = super::displayed_handle_doc(app).unwrap_or(doc);
     let mut size_label = None;

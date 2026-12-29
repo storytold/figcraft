@@ -547,3 +547,145 @@ fn resizing_a_still_displayed_corner_after_rotation_uses_only_the_drag_distance(
     assert!(held, "the displayed box stays put until the first move");
     assert!(super::displayed_handle_doc(&app).is_none());
 }
+
+/// One pass of the canvas's pink handles, as `canvas::show` runs them: the pointer's input, then
+/// the selection's overlay and the handles. Returns what they paint.
+fn handle_pass(app: &mut FigApp, ctx: &Context, at: egui::Pos2, down: Option<bool>) -> Vec<egui::Shape> {
+    let mut events = vec![egui::Event::PointerMoved(at)];
+    let button = egui::PointerButton::Primary;
+    events.extend(down.map(|pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE }));
+    let input = egui::RawInput { screen_rect: Some(app.canvas.rect), events, ..Default::default() };
+    let mut out = ctx.run_ui(input, |ui| {
+        if !crate::selection_spacing::input(app, ctx, Some(at), true, false) {
+            crate::handles::input(app, ctx, at);
+        }
+        super::follow_handle_drag(app, ctx);
+        overlays(app, ui.painter(), &Tokens::light());
+        crate::handles::draw(app, ui.painter());
+        crate::selection_spacing::draw(app, ui.painter());
+    });
+    out.textures_delta.clear();
+    crate::live_tests::flat(&out.shapes)
+}
+
+/// Dragging a pink handle edits the document ahead of the pixels: the selection's outlines and
+/// the handles stay on the layers as shown, through the release, until its pixels arrive (#4282).
+#[test]
+fn layout_handle_drags_draw_over_the_presented_frame() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::render_now;
+
+    // The handle's press and drag in page units, for the gap between two of three layers, a
+    // layer's reorder ring, an auto layout frame's left padding and the gap between its items; and
+    // where the handle goes with the drag.
+    for (what, from, to, after) in [
+        ("Spacing", (65.0, 25.0), (85.0, 25.0), 75.0),
+        ("Reorder selection", (25.0, 25.0), (105.0, 25.0), 105.0),
+        ("Padding", (10.0, 45.0), (30.0, 45.0), 20.0),
+        ("Gap", (75.0, 45.0), (95.0, 45.0), 85.0),
+    ] {
+        let (mut app, ctx, ids) = setup();
+        if matches!(what, "Padding" | "Gap") {
+            let auto = json!({"layout": "horizontal", "padding": 20, "gap": 10});
+            let frame = id(app.session.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 90, "props": auto})).unwrap());
+            app.session.execute("node.reparent", &json!({"ids": ids[..2], "parent": frame})).unwrap();
+            app.session.execute("select.set", &json!({"ids": [frame]})).unwrap();
+        }
+        let present = |app: &mut FigApp| {
+            let ds = app.session.ds().unwrap();
+            let image = render_now(&job(&ds.doc, ds.page, ds.uid, view_at((100.0, 50.0), 1.0, 400, 200))).unwrap();
+            app.canvas.take_render(&ctx, image, egui::TextureOptions::LINEAR);
+        };
+        present(&mut app);
+        let (before, after) = (app.to_screen(from.0, from.1), app.to_screen(after, from.1));
+        let (from, to) = (app.to_screen(from.0, from.1), app.to_screen(to.0, to.1));
+        handle_pass(&mut app, &ctx, from, None);
+        let still = handle_pass(&mut app, &ctx, from, Some(true));
+        assert_eq!(app.session.ds().unwrap().interaction.as_ref().map(|i| i.label.to_string()).as_deref(), Some(what));
+        let held = super::displayed_handle_doc(&app).is_some();
+        assert!(!held, "{what}: nothing changed yet");
+
+        let selection_drawn = |app: &FigApp, shapes: &[egui::Shape], doc: &figcraft_doc::Document| {
+            app.session.selection().iter().all(|id| {
+                let b = doc.world_bounds(*id).unwrap();
+                let (a, z) = (app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1));
+                shapes.iter().any(|s| {
+                    let r = s.visual_bounding_rect();
+                    (r.min - a).length() < 3.0 && (r.max - z).length() < 3.0
+                })
+            })
+        };
+        // The pink handle itself, by its middle.
+        let handle_at = |shapes: &[egui::Shape], at: egui::Pos2| {
+            shapes.iter().any(|s| {
+                let pink = match s {
+                    egui::Shape::LineSegment { stroke, .. } => stroke.color == crate::handles::PINK && stroke.width == 3.0,
+                    egui::Shape::Circle(c) => c.fill == crate::handles::PINK,
+                    egui::Shape::Rect(r) => r.fill == Tokens::get(&ctx).padding_grip || r.fill == crate::handles::PINK.gamma_multiply(0.3),
+                    _ => false,
+                };
+                pink && s.visual_bounding_rect().center().distance(at) < 0.6
+            })
+        };
+        let shown = app.canvas.tex_doc.clone().unwrap();
+        assert!(handle_at(&still, before), "{what}: the pressed handle shows");
+        assert!(selection_drawn(&app, &still, &shown), "{what}");
+        let check = |app: &FigApp, shapes: &[egui::Shape]| {
+            assert!(!Arc::ptr_eq(&shown, &app.session.ds().unwrap().doc), "{what}: the drag edits the document");
+            assert!(selection_drawn(app, shapes, &shown), "{what}: the outlines stay on the layers shown");
+            assert!(!handle_at(shapes, after), "{what}: the handle is not ahead of the layers");
+            assert!(Arc::ptr_eq(super::displayed_handle_doc(app).unwrap(), &shown), "{what}");
+        };
+        let moved = handle_pass(&mut app, &ctx, to, None);
+        check(&app, &moved);
+        assert!(handle_at(&moved, before), "{what}: the dragged handle stays on the layers shown");
+        let released = handle_pass(&mut app, &ctx, to, Some(false));
+        assert!(app.session.ds().unwrap().interaction.is_none(), "{what}: the release ends the drag");
+        check(&app, &released);
+        let waiting = handle_pass(&mut app, &ctx, to, None);
+        check(&app, &waiting);
+        present(&mut app);
+        assert!(super::displayed_handle_doc(&app).is_none(), "{what}: the pixels caught up");
+        let caught_up = handle_pass(&mut app, &ctx, to, None);
+        let live = app.session.doc().unwrap().clone();
+        assert!(selection_drawn(&app, &caught_up, &live), "{what}");
+    }
+}
+
+/// The crop handles too: a drag on the image in crop mode moves them with the picture shown, not
+/// ahead of it (#4282).
+#[test]
+fn a_crop_drag_draws_its_handles_over_the_presented_frame() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::render_now;
+
+    let (crate::layers_drag_tests::Ui { mut app, .. }, _, _) = crate::crop_image_tests::setup();
+    let ctx = Context::default();
+    set_canvas_page(&ctx, Color32::WHITE);
+    app.run("image.crop", json!({}));
+    let present = |app: &mut FigApp| {
+        let ds = app.session.ds().unwrap();
+        let image = render_now(&job(&ds.doc, ds.page, ds.uid, view_at((100.0, 50.0), 1.0, 400, 200))).unwrap();
+        app.canvas.take_render(&ctx, image, egui::TextureOptions::LINEAR);
+    };
+    // The handle on the image's top left corner, `x` page units from the layer's.
+    let handle_at = |app: &FigApp, shapes: &[egui::Shape], x: f64| {
+        let at = app.to_screen(x, 0.0);
+        let small = |r: Rect| r.center().distance(at) < 0.1 && r.width() == 8.0 && r.height() == 8.0;
+        shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if small(r.rect) && r.fill == Color32::WHITE))
+    };
+    present(&mut app);
+    let zoom = app.session.ds().unwrap().view.zoom;
+    let from = app.to_screen(100.0, 50.0);
+    let to = from + vec2((30.0 * zoom) as f32, 0.0);
+    handle_pass(&mut app, &ctx, from, None);
+    let pressed = handle_pass(&mut app, &ctx, from, Some(true));
+    assert!(handle_at(&app, &pressed, 0.0));
+    for button in [None, Some(false), None] {
+        let shapes = handle_pass(&mut app, &ctx, to, button);
+        assert!(handle_at(&app, &shapes, 0.0) && !handle_at(&app, &shapes, 30.0), "the handles wait for the picture");
+    }
+    present(&mut app);
+    let shapes = handle_pass(&mut app, &ctx, to, None);
+    assert!(handle_at(&app, &shapes, 30.0) && !handle_at(&app, &shapes, 0.0), "the picture arrived with its handles");
+}

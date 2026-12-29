@@ -6,7 +6,7 @@
 
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
 use figcraft_color::{ImagePaint, ImageScaleMode, Paint, PaintKind};
-use figcraft_doc::{Blur, ContentAlign, Effect, LayoutMode, NodeId};
+use figcraft_doc::{Blur, ContentAlign, Document, Effect, LayoutMode, NodeId};
 use figcraft_geom::Point;
 use serde_json::json;
 
@@ -59,7 +59,7 @@ fn edited_list(app: &FigApp, n: &figcraft_doc::Node, fills: bool) -> Option<Vec<
 
 /// The paint open in the colour picker, else the image fill in crop mode (while its layer is the
 /// selection).
-fn crop_target(app: &FigApp) -> Option<(NodeId, bool, usize, ImagePaint, UnitRect)> {
+fn crop_target(app: &FigApp, doc: &Document) -> Option<(NodeId, bool, usize, ImagePaint, UnitRect)> {
     let (id, fills, index) = match (&app.ui.picker, app.ui.crop) {
         (Some(PickerTarget::Paint { fills, index, ids }), _) => match ids.as_slice() {
             [id] => (*id, *fills, *index),
@@ -68,7 +68,6 @@ fn crop_target(app: &FigApp) -> Option<(NodeId, bool, usize, ImagePaint, UnitRec
         (None, Some((id, index))) if app.session.selection() == [id] => (id, true, index),
         _ => return None,
     };
-    let doc = app.session.doc().ok()?;
     let n = doc.node(id)?;
     let list = edited_list(app, n, fills)?;
     let PaintKind::Image(img) = &list.get(index)?.kind else { return None };
@@ -84,23 +83,35 @@ fn crop_target(app: &FigApp) -> Option<(NodeId, bool, usize, ImagePaint, UnitRec
     Some((id, fills, index, img.clone(), ImagePaint::crop_rect(crop)))
 }
 
+/// The [`crop_target`] in the document as edited, which the handles act on.
+fn live_crop_target(app: &FigApp) -> Option<(NodeId, bool, usize, ImagePaint, UnitRect)> {
+    crop_target(app, app.session.doc().ok()?)
+}
+
+/// The [`crop_target`] as displayed, which a drag's edits can be ahead of, and the document it is
+/// in: the document as edited when the one displayed doesn't crop the image yet.
+fn shown_crop_target(app: &FigApp) -> Option<(&Document, (NodeId, bool, usize, ImagePaint, UnitRect))> {
+    [super::handle_doc(app), app.session.doc().ok()].into_iter().flatten().find_map(|doc| Some((doc, crop_target(app, doc)?)))
+}
+
 /// Crop mode's image (none outside it): its layer, the image's rectangle in the layer's unit box,
 /// and the screen box around the layer and the image, which crop mode's bar keeps clear of.
 pub(crate) fn crop_mode_image(app: &FigApp) -> Option<(NodeId, UnitRect, Rect)> {
     if app.ui.crop.is_none() || app.ui.picker.is_some() {
         return None;
     }
-    let (id, _, _, _, r) = crop_target(app)?;
-    let corners = [crop_corners(app, id, r)?, crop_corners(app, id, (0.0, 0.0, 1.0, 1.0))?];
+    let (id, _, _, _, r) = live_crop_target(app)?;
+    let (doc, (_, _, _, _, shown)) = shown_crop_target(app)?;
+    let corners = [crop_corners(app, doc, id, shown)?, crop_corners(app, doc, id, (0.0, 0.0, 1.0, 1.0))?];
     Some((id, r, Rect::from_points(corners.as_flattened())))
 }
 
-fn crop_corners(app: &FigApp, id: NodeId, r: (f64, f64, f64, f64)) -> Option<[Pos2; 4]> {
+fn crop_corners(app: &FigApp, doc: &Document, id: NodeId, r: (f64, f64, f64, f64)) -> Option<[Pos2; 4]> {
     Some([
-        unit_to_screen(app, id, (r.0, r.1))?,
-        unit_to_screen(app, id, (r.2, r.1))?,
-        unit_to_screen(app, id, (r.2, r.3))?,
-        unit_to_screen(app, id, (r.0, r.3))?,
+        unit_on_screen(app, doc, id, (r.0, r.1))?,
+        unit_on_screen(app, doc, id, (r.2, r.1))?,
+        unit_on_screen(app, doc, id, (r.2, r.3))?,
+        unit_on_screen(app, doc, id, (r.0, r.3))?,
     ])
 }
 
@@ -144,12 +155,11 @@ fn ghost_texture(ctx: &egui::Context, doc: &figcraft_doc::Document, img: &ImageP
 
 /// The image outside the layer's box, dimmed, so cropping shows what it cuts away. `r` is the
 /// image's rectangle in the layer's unit box: the bands of it outside 0..1 are drawn.
-fn crop_ghost(app: &FigApp, painter: &egui::Painter, id: NodeId, img: &ImagePaint, r: UnitRect) {
+fn crop_ghost(app: &FigApp, painter: &egui::Painter, doc: &Document, id: NodeId, img: &ImagePaint, r: UnitRect) {
     // Only an axis-aligned crop has a rectangle in the unit box (as the crop handles assume).
     if img.crop.is_some_and(|m| m[1] != 0.0 || m[2] != 0.0) {
         return;
     }
-    let Ok(doc) = app.session.doc() else { return };
     let Some(n) = doc.node(id) else { return };
     let Some((tex, iw, ih)) = ghost_texture(painter.ctx(), doc, img) else { return };
     let (w, h) = (n.width.max(1e-9), n.height.max(1e-9));
@@ -171,7 +181,7 @@ fn crop_ghost(app: &FigApp, painter: &egui::Painter, id: NodeId, img: &ImagePain
     for (bx0, by0, bx1, by1) in bands.into_iter().filter(|b| b.2 - b.0 > 1e-9 && b.3 - b.1 > 1e-9) {
         let base = mesh.vertices.len() as u32;
         for (u, v) in [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)] {
-            let Some(pos) = unit_to_screen(app, id, (u, v)) else { return };
+            let Some(pos) = unit_on_screen(app, doc, id, (u, v)) else { return };
             mesh.vertices.push(egui::epaint::Vertex { pos, uv: uv(u, v), color: tint });
         }
         mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -184,8 +194,8 @@ fn crop_ghost(app: &FigApp, painter: &egui::Painter, id: NodeId, img: &ImagePain
 /// Crop mode's marks on the layer's box, heavier than the selection's square handles (hidden in
 /// crop mode): L-shaped brackets at the corners and short bars across the middle of each edge,
 /// in the selection colour.
-fn crop_marks(app: &FigApp, painter: &egui::Painter, id: NodeId) {
-    let Some(b) = crop_corners(app, id, (0.0, 0.0, 1.0, 1.0)) else { return };
+fn crop_marks(app: &FigApp, painter: &egui::Painter, doc: &Document, id: NodeId) {
+    let Some(b) = crop_corners(app, doc, id, (0.0, 0.0, 1.0, 1.0)) else { return };
     const WIDTH: f32 = 5.0;
     let (halo, mark) = (Stroke::new(WIDTH + 2.0, Color32::from_black_alpha(50)), Stroke::new(WIDTH, crate::theme::canvas_accent(painter.ctx())));
     let draw = |pts: Vec<Pos2>| {
@@ -234,11 +244,16 @@ pub fn crop_dragging(app: &FigApp, ctx: &egui::Context) -> bool {
         || (app.canvas.crop_resize && ctx.input(|i| i.pointer.primary_down()))
 }
 
+/// Whether a padding, gap or image crop handle is being dragged.
+pub(super) fn layout_or_crop_dragging(ctx: &egui::Context) -> bool {
+    matches!(ctx.data(|d| d.get_temp::<Drag>(drag_id())), Some(Drag::Padding { .. } | Drag::Gap { .. } | Drag::Crop { .. }))
+}
+
 /// Whether the canvas shows the crop handles of the Crop image paint open in the colour picker,
 /// outside crop mode (Crop chosen in the picker, or a double-click on an image layer): Enter
 /// finishes that crop as it does crop mode, closing the picker (#3347).
 pub fn picker_cropping(app: &FigApp) -> bool {
-    app.ui.picker.is_some() && app.ui.crop.is_none() && crop_target(app).is_some()
+    app.ui.picker.is_some() && app.ui.crop.is_none() && live_crop_target(app).is_some()
 }
 
 /// Whether the document has a gesture open: a handle drag edits only inside its own.
@@ -337,7 +352,11 @@ pub fn remove_selected_stop(app: &mut FigApp, ctx: &egui::Context) -> bool {
 }
 
 fn unit_to_screen(app: &FigApp, id: NodeId, u: (f64, f64)) -> Option<Pos2> {
-    let doc = app.session.doc().ok()?;
+    unit_on_screen(app, app.session.doc().ok()?, id, u)
+}
+
+/// [`unit_to_screen`] with the layer as it is in `doc`.
+fn unit_on_screen(app: &FigApp, doc: &Document, id: NodeId, u: (f64, f64)) -> Option<Pos2> {
     let n = doc.node(id)?;
     let side = figcraft_render::paint::paint_side;
     let p = doc.world_transform(id) * Point::new(u.0 * side(n.width), u.1 * side(n.height));
@@ -397,9 +416,9 @@ pub(crate) fn grip_scale(extent: f32) -> Option<f32> {
     (extent >= HANDLES_HIDE_BELOW).then(|| (extent / HANDLES_FULL_FROM).clamp(0.5, 1.0))
 }
 
-/// The selected auto layout frame's zones and the size of its grips, when it shows them.
+/// The selected auto layout frame's zones as displayed and the size of its grips, when it shows them.
 fn shown_zones(app: &FigApp) -> Option<(Zones, f32)> {
-    let z = al_zones(app)?;
+    let z = zones_in(app, super::handle_doc(app)?)?;
     let scale = handle_scale(z.frame)?;
     Some((z, scale))
 }
@@ -453,13 +472,12 @@ fn dragged_value(app: &FigApp, value: f64, delta: f64, snap: bool) -> f64 {
     (((value + delta) / step).round() * step).max(0.0)
 }
 
-fn al_zones(app: &FigApp) -> Option<Zones> {
+fn zones_in(app: &FigApp, doc: &Document) -> Option<Zones> {
     let ds = app.session.ds().ok()?;
     if ds.selection.len() != 1 || ds.text_edit.is_some() || ds.vector_edit.is_some() {
         return None;
     }
     let id = *ds.selection.first()?;
-    let doc = &ds.doc;
     let n = doc.node(id)?;
     let al = n.layout.as_ref()?;
     // Only for unrotated frames (axis-aligned bands).
@@ -590,9 +608,9 @@ fn draw_gradient(app: &FigApp, painter: &egui::Painter, id: NodeId, g: &figcraft
 }
 
 /// The image's crop outline and corner handles, its dimmed outside and, in crop mode, the marks.
-fn draw_crop(app: &FigApp, painter: &egui::Painter, id: NodeId, img: &ImagePaint, r: UnitRect) {
-    let Some(c) = crop_corners(app, id, r) else { return };
-    crop_ghost(app, painter, id, img, r);
+fn draw_crop(app: &FigApp, painter: &egui::Painter, doc: &Document, id: NodeId, img: &ImagePaint, r: UnitRect) {
+    let Some(c) = crop_corners(app, doc, id, r) else { return };
+    crop_ghost(app, painter, doc, id, img, r);
     let outline = vec![c[0], c[1], c[2], c[3], c[0]];
     painter.add(Shape::line(outline.clone(), Stroke::new(2.0, Color32::WHITE)));
     painter.add(Shape::line(outline, Stroke::new(1.0, crate::theme::canvas_accent(painter.ctx()))));
@@ -602,7 +620,7 @@ fn draw_crop(app: &FigApp, painter: &egui::Painter, id: NodeId, img: &ImagePaint
         painter.rect_stroke(hr, CornerRadius::ZERO, Stroke::new(1.0, crate::theme::canvas_accent(painter.ctx())), StrokeKind::Inside);
     }
     if app.ui.crop.is_some() {
-        crop_marks(app, painter, id);
+        crop_marks(app, painter, doc, id);
     }
 }
 
@@ -611,7 +629,7 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
     // Crop mode ends when a colour picker opens, when its layer leaves the selection or its fill
     // is no longer a Crop image (an undo), or when the layer's points are being edited.
     let editing_points = app.session.ds().is_ok_and(|d| d.vector_edit.is_some());
-    if app.ui.crop.is_some() && (app.ui.picker.is_some() || crop_target(app).is_none() || editing_points) {
+    if app.ui.crop.is_some() && (app.ui.picker.is_some() || live_crop_target(app).is_none() || editing_points) {
         app.ui.crop = None;
     }
     let app = &*app;
@@ -633,8 +651,10 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
         painter.circle_stroke(b, 5.0, Stroke::new(BLUR_END_EDGE, Color32::WHITE));
         return;
     }
-    if let Some((id, _, _, img, r)) = crop_target(app) {
-        draw_crop(app, painter, id, &img, r);
+    // A drag's edits can be ahead of the pixels: draw the crop, the padding and the gaps as in the
+    // image on screen, as the selection's box is.
+    if let Some((doc, (id, _, _, img, r))) = shown_crop_target(app) {
+        draw_crop(app, painter, doc, id, &img, r);
         return;
     }
     let (hover, modifiers) = painter.ctx().input(|i| (i.pointer.hover_pos(), i.modifiers));
@@ -779,7 +799,7 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
             return Input::Captured;
         }
     }
-    if let Some((id, fills, index, _, rect)) = crop_target(app) {
+    if let Some((id, fills, index, _, rect)) = live_crop_target(app) {
         // The layer's own resize handles go to the tool, which crops the layer with them (Cmd/Ctrl,
         // see `pointer_event`); a press on them doesn't close the colour picker that shows the crop.
         // Only a layer's fills crop so; a stroke's image only shows its handles.
@@ -789,10 +809,13 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
             }
             return Input::Ignored;
         }
-        let Some(c) = crop_corners(app, id, rect) else { return Input::Ignored };
+        // The handles are pressed where they show; the drag goes on from the crop as edited.
+        let Some((doc, (_, _, _, _, shown))) = shown_crop_target(app) else { return Input::Ignored };
+        let Some(c) = crop_corners(app, doc, id, shown) else { return Input::Ignored };
         let start = screen_to_unit(app, id, pos).unwrap_or((0.0, 0.0));
         let corner = c.iter().position(|p| (*p - pos).length() <= 8.0);
-        let inside = start.0 >= rect.0.min(rect.2) && start.0 <= rect.0.max(rect.2) && start.1 >= rect.1.min(rect.3) && start.1 <= rect.1.max(rect.3);
+        let inside =
+            start.0 >= shown.0.min(shown.2) && start.0 <= shown.0.max(shown.2) && start.1 >= shown.1.min(shown.3) && start.1 <= shown.1.max(shown.3);
         let which = match corner {
             Some(i) => i,
             None if inside => 4,
@@ -821,7 +844,10 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
         return Input::Ignored;
     }
     let Some((Zones { id, bands, gaps, .. }, scale)) = shown_zones(app) else { return Input::Ignored };
+    // The handles are pressed where they show; the drag goes on from the values as edited.
+    let Some(live) = app.session.doc().ok().and_then(|doc| zones_in(app, doc)) else { return Input::Ignored };
     if let Some((side, _, value)) = padding_at(&padding_handles(&bands, scale), pos) {
+        let value = live.bands.iter().find(|b| b.0 == side).map_or(value, |b| b.2);
         let cursor = if side.is_multiple_of(2) { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal };
         ctx.set_cursor_icon(cursor);
         if pressed {
@@ -831,12 +857,13 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
         }
         return Input::Hover(cursor);
     }
-    for g in gaps {
+    for (i, g) in gaps.into_iter().enumerate() {
+        let value = live.gaps.get(i).filter(|now| now.key == g.key).map_or(g.value, |now| now.value);
         if g.rect.contains(pos) {
             ctx.set_cursor_icon(if g.vertical { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
             if pressed {
                 let _ = app.session.begin_interaction("Gap");
-                ctx.data_mut(|d| d.insert_temp(drag_id(), Drag::Gap { id, start: pos, value: g.value, vertical: g.vertical, key: g.key }));
+                ctx.data_mut(|d| d.insert_temp(drag_id(), Drag::Gap { id, start: pos, value, vertical: g.vertical, key: g.key }));
                 return Input::Captured;
             }
             return Input::Ignored;
