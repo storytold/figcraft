@@ -117,6 +117,7 @@ fn inherited_video_actions_target_the_instance_not_the_component() {
         duration_ms: 0,
         easing: Easing::default(),
         delay_ms: 0,
+        bound: Default::default(),
     }];
     crate::proto_run::play_interactions(&mut doc);
 
@@ -160,6 +161,7 @@ fn inherited_video_actions_on_child_and_nested_instance_layers_remap_through_sou
         duration_ms: 0,
         easing: Easing::default(),
         delay_ms: 0,
+        bound: Default::default(),
     };
     let mut doc = s.doc().unwrap().clone();
     // Find V1 (inside inst_a_in_b) and V2 (inside inst_b) via source links.

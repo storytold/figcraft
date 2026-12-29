@@ -37,6 +37,9 @@ pub enum SvgError {
     Empty,
     #[error(transparent)]
     Depth(#[from] ExportDepthError),
+    /// The file's repeats would make too many layers to write.
+    #[error("{0}")]
+    Repeats(String),
 }
 
 /// Device pixels per page unit of embedded renders (blurs, glass, texture).
@@ -875,9 +878,8 @@ impl W<'_> {
                             j += 1;
                         }
                         let end = glyphs.get(j).map_or(line.char_end, |g| g.char_start).max(start).min(chars.len());
-                        let text: String = chars.get(start.min(end)..end).unwrap_or(&[]).iter().collect();
-                        let prev = start.checked_sub(1).and_then(|k| chars.get(k)).copied();
-                        let before = start.checked_sub(2).and_then(|k| chars.get(k)).copied();
+                        let text = layout.drawn_text(line, &chars, start.min(end)..end);
+                        let (prev, before) = figcraft_text::chars_before(&chars, start);
                         let text = st.case.apply_between(text.trim_end_matches(['\n', '\r']), before, prev);
                         let own = layout
                             .styles
@@ -896,9 +898,8 @@ impl W<'_> {
                     }
                     continue;
                 }
-                let text: String = chars.get(line.char_start..line.char_end.min(chars.len())).unwrap_or(&[]).iter().collect();
-                let prev = line.char_start.checked_sub(1).and_then(|k| chars.get(k)).copied();
-                let before = line.char_start.checked_sub(2).and_then(|k| chars.get(k)).copied();
+                let text = layout.drawn_text(line, &chars, line.char_start..line.char_end.min(chars.len()));
+                let (prev, before) = figcraft_text::chars_before(&chars, line.char_start);
                 let text = st.case.apply_between(text.trim_end_matches(['\n', '\r']), before, prev);
                 let (x, y) = layout.glyphs.get(line.glyph_start).map_or((0.0, line.baseline), |g| (g.x, g.y));
                 condensed(spans.tag("tspan").attr("x", num(x)).attr("y", num(y)), glyphs).text(&text);
@@ -1150,11 +1151,12 @@ impl W<'_> {
         let xf = view.transform() * world;
         let mut out = String::new();
         for nz in noises {
+            let (seed, at) = figcraft_doc::GrainAnchor::resolve(nz.anchor, id);
             let style = match blend_css(nz.blend) {
                 Some(b) => format!("image-rendering:pixelated;mix-blend-mode:{b}"),
                 None => "image-rendering:pixelated".to_string(),
             };
-            if let Some(img) = figcraft_render::grain::grains(&layer, nz, xf, id.0 as u32).and_then(|g| self.image(&g, &view, None, Some(&style))) {
+            if let Some(img) = figcraft_render::grain::grains(&layer, nz, xf * at, seed).and_then(|g| self.image(&g, &view, None, Some(&style))) {
                 out.push_str(&img);
             }
         }
@@ -1391,7 +1393,12 @@ pub fn export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Option<S
 /// Like [`export_svg`], with an actionable error when the visible subtree is too deep. No partial
 /// SVG is returned; the depth limit is relative to each exported root, not the document's page.
 pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Result<String, SvgError> {
-    check_export_depth_with_hidden(doc, ids, opts.clipboard_name.is_some())?;
+    // Repeats are written as the layers Apply repeat makes, so every copy draws as on the canvas.
+    // A clipboard copy keeps hidden layers to show later, so their repeats are written too.
+    let with_hidden = opts.clipboard_name.is_some();
+    let applied = doc.with_repeats_applied_to(ids, with_hidden).map_err(|e| SvgError::Repeats(e.to_string()))?;
+    let doc = &*applied;
+    check_export_depth_with_hidden(doc, ids, with_hidden)?;
     let bounds: Rect = match opts.bounds {
         Some(b) if [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()) => b,
         _ => ids.iter().filter_map(|i| figcraft_render::export_bounds(doc, *i)).reduce(|a, b| a.union(b)).ok_or(SvgError::Empty)?,

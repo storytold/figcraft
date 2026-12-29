@@ -23,7 +23,10 @@ pub(super) fn text_data(cx: &mut Ctx, v: &Value) -> TextData {
         cx.warn("very long text was cut to 1,048,576 characters");
     }
     let style_json = v.get("style").unwrap_or(&Value::Null);
-    let base = type_style(cx, style_json, &TextStyle::default());
+    let mut base = type_style(cx, style_json, &TextStyle::default());
+    if cx.fig_sources.is_some() {
+        base.style_id = v.get("styles").and_then(|s| text(s, "text")).map(super::props::clip_str).map(str::to_owned);
+    }
     let mut td = TextData { characters, style: base, ..TextData::default() };
     paragraph(style_json, &mut td);
     td.runs = runs(cx, v, &td);
@@ -149,6 +152,15 @@ fn position(s: &Value, base: TextPosition) -> TextPosition {
 /// `base` with the fields `s` sets (override table entries only carry what differs).
 fn type_style(cx: &mut Ctx, s: &Value, base: &TextStyle) -> TextStyle {
     let mut t = base.clone();
+    let links = s.get("_figRunStyles").filter(|_| cx.fig_sources.is_some());
+    if let Some(id) = links.and_then(|r| r.get("text")) {
+        t.style_id = None;
+        if let Some(def) = id.as_str().and_then(|id| cx.defined_style(id))
+            && let figcraft_doc::StyleKind::Text { style, .. } = &def.kind
+        {
+            t.take_text_style(style, &def.id);
+        }
+    }
     if let Some(f) = text(s, "fontFamily").filter(|f| !f.trim().is_empty()) {
         t.font_family = super::props::clip_str(f).to_string();
     }
@@ -210,7 +222,11 @@ fn type_style(cx: &mut Ctx, s: &Value, base: &TextStyle) -> TextStyle {
     }
     decoration_look(s, &mut t);
     t.position = position(s, t.position);
-    if let Some(f) = paints(cx, s, "fills") {
+    if let Some(def) = links.and_then(|r| text(r, "fill")).and_then(|id| cx.defined_style(id))
+        && let figcraft_doc::StyleKind::Paint { paints } = &def.kind
+    {
+        t.fills = Some(paints.clone());
+    } else if let Some(f) = paints(cx, s, "fills") {
         t.fills = Some(f);
     }
     if let Some(h) = s.get("hyperlink") {

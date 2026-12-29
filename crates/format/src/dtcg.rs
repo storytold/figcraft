@@ -51,6 +51,10 @@ pub fn export(
         let mut group = Map::new();
         group.insert("$extensions".into(), json!({ EXTENSION: { "modes": c.modes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>() } }));
         for v in vars.variables.iter().filter(|v| v.collection == c.id) {
+            if v.kind == VariableType::Easing {
+                warnings.push(format!("`{}` was left out: design tokens have no easing type", v.name));
+                continue;
+            }
             let value_in = |m: &Mode| -> Option<Value> {
                 let flat = flattener.value(v, &m.id, v.value_or_first(&m.id)?)?;
                 // A reference out of the file's tokens would dangle: it is written as what it shows.
@@ -71,7 +75,7 @@ pub fn export(
                 VariableType::Color => Some("color"),
                 VariableType::Number if unitless(v) => Some("number"),
                 VariableType::Number => Some("dimension"),
-                VariableType::String | VariableType::Boolean => None,
+                VariableType::String | VariableType::Boolean | VariableType::Easing => None,
             };
             if let Some(ty) = ty {
                 token.insert("$type".into(), json!(ty));
@@ -91,7 +95,7 @@ pub fn export(
             match v.kind {
                 VariableType::String => _ = ext.insert("type".into(), json!("string")),
                 VariableType::Boolean => _ = ext.insert("type".into(), json!("boolean")),
-                VariableType::Color | VariableType::Number => {}
+                VariableType::Color | VariableType::Number | VariableType::Easing => {}
             }
             if !ext.is_empty() {
                 token.insert("$extensions".into(), json!({ EXTENSION: ext }));
@@ -153,7 +157,7 @@ fn token_value(vars: &Variables, val: &VariableValue, unitless: bool, profile: C
             let path: Vec<String> = std::iter::once(segment(&c.name)).chain(token_path(&t.name)).collect();
             json!(format!("{{{}}}", path.join(".")))
         }
-        VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => return None,
+        VariableValue::Easing(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => return None,
     })
 }
 
@@ -314,6 +318,8 @@ pub fn import(v: &Value, profile: ColorProfile, default_mode: &dyn Fn(&str) -> O
                     VariableType::Number => number(raw, &mut rems).map(VariableValue::Number),
                     VariableType::String => text(raw).map(VariableValue::String),
                     VariableType::Boolean => raw.as_bool().map(VariableValue::Boolean),
+                    // No token type reads as an easing.
+                    VariableType::Easing => None,
                 },
             };
             match parsed {

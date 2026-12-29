@@ -937,7 +937,7 @@ fn smart_guides_snap_to_edges_centres_and_equal_spacing() {
     ex(&mut s, "select.set", json!({"ids": [b]}));
     // (drag to, B's box after, derivation): B is grabbed at its centre (250, 350).
     let rows: [((f64, f64), (f64, f64), &str); 4] = [
-        ((153.0, 350.0), (100.0, 300.0), "silent: an edge within 5 screen px of another layer's edge snaps to it (pinned)"),
+        ((152.0, 350.0), (100.0, 300.0), "silent: an edge 2 screen px from another layer's edge snaps to it (pinned)"),
         ((302.0, 52.0), (252.0, 0.0), "edges and centres snap (its top to the others' tops)"),
         ((248.0, 52.0), (200.0, 0.0), "between two layers, it snaps to equal gaps on both sides"),
         ((852.0, 52.0), (800.0, 0.0), "beyond the last of a row, to the gap the row already has"),
@@ -960,22 +960,73 @@ fn smart_guides_snap_to_edges_centres_and_equal_spacing() {
 #[test]
 fn a_layer_edge_snaps_within_4_5_screen_pixels_at_any_zoom() {
     // Measured in Figma (2026-11-08): a dragged edge snaps at a gap of 4.4 screen px and not at 4.6,
-    // at 100% and at 200% zoom.
-    for (zoom, gap_px, snaps) in [(1.0, 4.4, true), (1.0, 4.8, false), (2.0, 4.4, true), (2.0, 4.8, false)] {
+    // at 100% and at 200% zoom. #3770: in the outer half of that range it is only pulled part of
+    // the way, and a release where the pointer rests keeps the place the drag showed.
+    for zoom in [1.0, 2.0] {
+        for gap_px in [2.0, 4.4, 4.8] {
+            let mut s = Session::new();
+            ex(&mut s, "view.snapPixel", json!({"on": false}));
+            rect(&mut s, 0.0, 0.0, 100.0, 100.0, None);
+            let b = rect(&mut s, 300.0, 300.0, 100.0, 100.0, None);
+            ex(&mut s, "select.set", json!({"ids": [b]}));
+            let gap = gap_px / zoom;
+            let to = Point::new(350.0 - (200.0 - gap), 350.0);
+            s.pointer(&PointerEvent::at(PointerKind::Down, 350.0, 350.0, zoom)).unwrap();
+            s.pointer(&PointerEvent::at(PointerKind::Move, to.x, to.y, zoom)).unwrap();
+            let shown = bounds(&s, b).x0;
+            let at = format!("zoom {zoom}, gap {gap_px} screen px: left edge at {shown}");
+            if gap_px < 2.25 {
+                assert!(near(shown, 100.0) && !s.tool.overlay.guides.is_empty(), "{at}: aligned");
+            } else if gap_px < 4.5 {
+                assert!(shown > 100.0 && shown < 100.0 + gap, "{at}: pulled part of the way");
+                assert!(s.tool.overlay.guides.is_empty(), "{at}: not aligned yet");
+            } else {
+                assert!(near(shown, 100.0 + gap), "{at}: out of range");
+            }
+            s.pointer(&PointerEvent::at(PointerKind::Up, to.x, to.y, zoom)).unwrap();
+            assert!(near(bounds(&s, b).x0, shown), "{at}: the release kept it there, not {}", bounds(&s, b).x0);
+        }
+    }
+}
+
+#[test]
+fn a_partial_pull_on_the_pixel_grid_moves_by_whole_pixels_and_not_past_its_target() {
+    let mut s = Session::new();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.5, None);
+    let b = rect(&mut s, 300.0, 300.0, 100.0, 100.0, None);
+    ex(&mut s, "select.set", json!({"ids": [b]}));
+    // The bottom edge at 100.5 is a target 3.5 px above b's top edge at 104.
+    s.pointer(&ev(PointerKind::Down, Point::new(350.0, 350.0), NONE)).unwrap();
+    s.pointer(&ev(PointerKind::Move, Point::new(350.0, 154.0), NONE)).unwrap();
+    let y = bounds(&s, b).y0;
+    assert!(y == y.round() && y > 100.5 && y < 104.0, "top edge at {y}");
+}
+
+#[test]
+fn on_the_pixel_grid_a_layer_eases_into_alignment_a_pixel_at_a_time() {
+    // #3770: at 200% a document pixel is two screen pixels; nearing a target in small steps, the
+    // layer passes through the whole pixels in between instead of jumping onto it.
+    let mut last = None;
+    for step in (0..=60).rev() {
+        let gap_px = f64::from(step) / 10.0;
         let mut s = Session::new();
-        ex(&mut s, "view.snapPixel", json!({"on": false}));
         rect(&mut s, 0.0, 0.0, 100.0, 100.0, None);
         let b = rect(&mut s, 300.0, 300.0, 100.0, 100.0, None);
         ex(&mut s, "select.set", json!({"ids": [b]}));
-        let gap = gap_px / zoom;
-        let to = Point::new(350.0 - (200.0 - gap), 350.0);
-        for (kind, p) in [(PointerKind::Down, Point::new(350.0, 350.0)), (PointerKind::Move, to), (PointerKind::Up, to)] {
-            s.pointer(&PointerEvent::at(kind, p.x, p.y, zoom)).unwrap();
+        let x = 350.0 - (200.0 - gap_px / 2.0);
+        s.pointer(&PointerEvent::at(PointerKind::Down, 350.0, 350.0, 2.0)).unwrap();
+        s.pointer(&PointerEvent::at(PointerKind::Move, x, 350.0, 2.0)).unwrap();
+        let shown = bounds(&s, b).x0;
+        s.pointer(&PointerEvent::at(PointerKind::Up, x, 350.0, 2.0)).unwrap();
+        let at = format!("gap {gap_px} screen px: left edge at {shown}");
+        assert!(shown == shown.round(), "{at}: on a whole pixel");
+        assert!(near(bounds(&s, b).x0, shown), "{at}: the release kept it there, not {}", bounds(&s, b).x0);
+        if let Some(prev) = last {
+            assert!(shown <= prev && prev - shown <= 1.0 + 1e-9, "{at}: from {prev}");
         }
-        let want = if snaps { 100.0 } else { 100.0 + gap };
-        let got = bounds(&s, b).x0;
-        assert!(near(got, want), "zoom {zoom}, gap {gap_px} screen px: left edge at {got}, wanted {want}");
+        last = Some(shown);
     }
+    assert_eq!(last, Some(100.0));
 }
 
 #[test]
@@ -1006,6 +1057,114 @@ fn snapping_to_layers_wins_over_the_pixel_grid() {
 }
 
 #[test]
+fn only_layers_in_view_are_snapped_to() {
+    // #3770: a layer scrolled out of sight offers no snapping; panned into view, it does.
+    let mut s = Session::new();
+    rect(&mut s, 0.0, 0.0, 10.0, 10.0, None);
+    let b = rect(&mut s, 200.0, 300.0, 100.0, 100.0, None);
+    ex(&mut s, "select.set", json!({"ids": [b]}));
+    let to = Point::new(6.0, 350.0);
+    ex(&mut s, "view.set", json!({"zoom": 1, "cx": 0, "cy": 500}));
+    s.pointer(&ev(PointerKind::Down, Point::new(250.0, 350.0), NONE)).unwrap();
+    s.pointer(&ev(PointerKind::Move, to, NONE)).unwrap();
+    assert!(near(bounds(&s, b).center().x, 6.0));
+    assert!(s.tool.overlay.guides.is_empty());
+
+    // Pan up 95 px during the same drag, so the top of the viewport cuts through the target; the
+    // still pointer is now over a page point 95 px higher.
+    s.ds_mut().unwrap().view.cy = 405.0;
+    let to = Point::new(6.0, 255.0);
+    s.pointer(&ev(PointerKind::Move, to, NONE)).unwrap();
+    assert!(s.tool.overlay.guides.iter().any(|g| near(g.x0, 5.0) && near(g.x1, 5.0)));
+    s.pointer(&ev(PointerKind::Up, to, NONE)).unwrap();
+    assert!(near(bounds(&s, b).center().x, 5.0));
+}
+
+#[test]
+fn a_turned_layer_beyond_a_corner_of_the_view_is_not_snapped_to() {
+    // A diamond centred at (111, 111), its corners 15 px out: its box starts at (96, 96), inside a
+    // view ending at (100, 100), while the diamond itself lies wholly outside it.
+    let side = 15.0 * std::f64::consts::SQRT_2;
+    for (view_right, snaps) in [(100.0, false), (200.0, true)] {
+        let mut s = Session::new();
+        ex(&mut s, "view.set", json!({"zoom": 1, "vw": 1200, "vh": 800, "cx": view_right - 600.0, "cy": -300}));
+        let d = rect(&mut s, 111.0 - side / 2.0, 111.0 - side / 2.0, side, side, None);
+        set(&mut s, &[d], json!({"rotation": 45}));
+        let db = bounds(&s, d);
+        assert!(near(db.x0, 96.0) && near(db.y0, 96.0), "diamond box {db:?}");
+        let b = rect(&mut s, 0.0, -100.0, 50.0, 50.0, None);
+        ex(&mut s, "select.set", json!({"ids": [b]}));
+        // b's right edge dragged to 95, 1 px short of the box's left edge.
+        s.pointer(&ev(PointerKind::Down, Point::new(25.0, -75.0), NONE)).unwrap();
+        s.pointer(&ev(PointerKind::Move, Point::new(70.0, -75.0), NONE)).unwrap();
+        assert_eq!(!s.tool.overlay.guides.is_empty(), snaps, "view right edge {view_right}");
+        s.pointer(&ev(PointerKind::Up, Point::new(70.0, -75.0), NONE)).unwrap();
+        let want = if snaps { 46.0 } else { 45.0 };
+        assert!(near(bounds(&s, b).x0, want), "view right edge {view_right}: left edge at {}", bounds(&s, b).x0);
+    }
+}
+
+#[test]
+fn an_alt_copy_skips_its_turned_original_beyond_a_corner_of_the_view() {
+    // Only the diamond's bounding box reaches into the viewport ending at (100, 100).
+    // Exercise both ways of starting a copy: Alt at pointer down or during the drag.
+    let side = 15.0 * std::f64::consts::SQRT_2;
+    let copy_right = |s: &Session| bounds(s, s.selection()[0]).x1;
+    for down in [ALT, NONE] {
+        let mut s = Session::new();
+        ex(&mut s, "view.set", json!({"zoom": 1, "vw": 1200, "vh": 800, "cx": -500, "cy": -300}));
+        ex(&mut s, "view.snapPixel", json!({"on": false}));
+        let d = rect(&mut s, 111.0 - side / 2.0, 111.0 - side / 2.0, side, side, None);
+        set(&mut s, &[d], json!({"rotation": 45}));
+        ex(&mut s, "select.set", json!({"ids": [d]}));
+        // The right edge is half a pixel short and faces the original across an overlapping y-span.
+        let to = Point::new(80.5, 88.0);
+        s.pointer(&ev(PointerKind::Down, Point::new(111.0, 111.0), down)).unwrap();
+        s.pointer(&ev(PointerKind::Move, to, ALT)).unwrap();
+        assert_ne!(s.selection(), [d], "a copy moves");
+        assert!(near(copy_right(&s), 95.5), "alt at down {}: copy ends at {}", down.alt, copy_right(&s));
+        assert!(s.tool.overlay.guides.is_empty(), "offscreen original supplied a distance guide");
+        // Pan the original into view, measure a gap, then return to the same fractional position.
+        s.ds_mut().unwrap().view.cx = -400.0;
+        s.ds_mut().unwrap().view.cy = -200.0;
+        s.pointer(&ev(PointerKind::Move, Point::new(71.0, 88.0), ALT)).unwrap();
+        assert!(s.tool.overlay.guides.iter().any(|g| near(g.x0, 86.0) && near(g.x1, 96.0)), "visible original supplies a distance guide");
+        s.pointer(&ev(PointerKind::Move, to, ALT)).unwrap();
+        s.pointer(&ev(PointerKind::Up, to, ALT)).unwrap();
+        assert!(near(copy_right(&s), 96.0), "alt at down {}: copy ends at {}", down.alt, copy_right(&s));
+    }
+}
+
+#[test]
+fn a_multi_layer_alt_drag_snaps_to_the_box_of_the_visible_originals() {
+    let mut s = Session::new();
+    ex(&mut s, "view.set", json!({"zoom": 1, "vw": 1200, "vh": 800, "cx": -500, "cy": -300}));
+    ex(&mut s, "view.snapPixel", json!({"on": false}));
+    let r = rect(&mut s, 60.0, 60.0, 10.0, 30.0, None);
+    let side = 15.0 * std::f64::consts::SQRT_2;
+    let d = rect(&mut s, 111.0 - side / 2.0, 111.0 - side / 2.0, side, side, None);
+    set(&mut s, &[d], json!({"rotation": 45}));
+    ex(&mut s, "select.set", json!({"ids": [r, d]}));
+    let copy_left = |s: &Session| s.doc().unwrap().bounds_of(&s.selection()).unwrap().x0;
+    let to = Point::new(102.5, 75.0);
+    s.pointer(&ev(PointerKind::Down, Point::new(69.0, 75.0), ALT)).unwrap();
+    s.pointer(&ev(PointerKind::Move, to, ALT)).unwrap();
+    assert_eq!(s.selection().len(), 2);
+    assert!(s.selection().iter().all(|id| *id != r && *id != d));
+    assert!(near(copy_left(&s), 93.5), "hidden diamond shifted the copy to {}", copy_left(&s));
+
+    // Only the rectangle is visible. Its centre at 65 remains a target.
+    s.pointer(&ev(PointerKind::Move, Point::new(74.5, 75.0), ALT)).unwrap();
+    assert!(near(copy_left(&s), 65.0));
+    // Once the diamond shows, the two originals' box has its centre at 93.
+    s.ds_mut().unwrap().view.cx = -400.0;
+    s.ds_mut().unwrap().view.cy = -200.0;
+    s.pointer(&ev(PointerKind::Move, to, ALT)).unwrap();
+    s.pointer(&ev(PointerKind::Up, to, ALT)).unwrap();
+    assert!(near(copy_left(&s), 93.0));
+}
+
+#[test]
 fn a_resized_frame_snaps_to_the_layers_in_it() {
     // #3047: dragging a frame's bottom edge near its content's bottom fits it there.
     let mut s = Session::new();
@@ -1014,6 +1173,26 @@ fn a_resized_frame_snaps_to_the_layers_in_it() {
     ex(&mut s, "select.set", json!({"ids": [f]}));
     drag(&mut s, Point::new(100.0, 200.0), Point::new(100.0, 83.0), NONE);
     assert_eq!(bounds(&s, f).y1, bounds(&s, inner).y1, "frame {:?}, inner {:?}", bounds(&s, f), bounds(&s, inner));
+}
+
+#[test]
+fn a_resized_frame_skips_a_turned_layer_in_it_beyond_a_corner_of_the_view() {
+    // #3770: a diamond pinned to the frame's bottom, centred at (111, 111) with its corners 15 px
+    // out: its box's top at y = 96 is inside a view ending at (100, 100), the diamond is not.
+    let side = 15.0 * std::f64::consts::SQRT_2;
+    for (view_end, snaps) in [(100.0, false), (200.0, true)] {
+        let mut s = Session::new();
+        ex(&mut s, "view.set", json!({"zoom": 1, "vw": 1200, "vh": 800, "cx": view_end - 600.0, "cy": view_end - 400.0}));
+        let f = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+        let d = rect(&mut s, 111.0 - side / 2.0, 111.0 - side / 2.0, side, side, Some(f));
+        set(&mut s, &[d], json!({"rotation": 45, "constraints": {"vertical": "bottom"}}));
+        assert!(near(bounds(&s, d).y0, 96.0), "diamond box {:?}", bounds(&s, d));
+        ex(&mut s, "select.set", json!({"ids": [f]}));
+        // The top edge dragged to 95, 1 px short of the box's top.
+        drag(&mut s, Point::new(100.0, 0.0), Point::new(100.0, 95.0), NONE);
+        let want = if snaps { 96.0 } else { 95.0 };
+        assert!(near(bounds(&s, f).y0, want), "view ending at {view_end}: frame {:?}", bounds(&s, f));
+    }
 }
 
 #[test]

@@ -32,6 +32,7 @@ use crate::theme::{ACCENT, Tokens, regular, semibold};
 use crate::widgets;
 
 pub mod agent;
+pub mod private;
 
 /// In the browser: what joining needs (a page can't host, and https pages can't reach `ws://`).
 const BROWSER_NOTE: &str = tr_noop(
@@ -119,6 +120,8 @@ pub struct LiveUi {
     focus_join: bool,
     /// Share on the local network (else online, through the server in Preferences).
     pub local: bool,
+    /// Share privately instead, with people let in one by one ([`private`]).
+    pub private: bool,
     /// What the code a local network share starts with lets people do: edit, or only look (the
     /// edit code then doesn't show until it is picked).
     pub local_access: Access,
@@ -205,8 +208,12 @@ pub fn text_on(fill: Color32) -> Color32 {
 
 /// An avatar: the initials in a circle of the person's colour.
 pub fn avatar(painter: &egui::Painter, center: Pos2, r: f32, name: &str, fill: Color32) {
+    avatar_with_ink(painter, center, r, name, fill, text_on(fill));
+}
+
+fn avatar_with_ink(painter: &egui::Painter, center: Pos2, r: f32, name: &str, fill: Color32, ink: Color32) {
     painter.circle_filled(center, r, fill);
-    painter.text(center, Align2::CENTER_CENTER, initials(name), semibold(r * 0.8), text_on(fill));
+    painter.text(center, Align2::CENTER_CENTER, initials(name), semibold(r * 0.8), ink);
 }
 
 /// FigCraft's remote pointer: a notched dart pointing up-left from `tip`, filled with the
@@ -520,7 +527,7 @@ pub fn chat_box(app: &mut FigApp, ctx: &egui::Context) {
     if resp.changed() {
         chat.typed = Some(now);
         if let Err(e) = app.session.live_chat(&chat.text) {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
             return;
         }
     }
@@ -610,9 +617,13 @@ pub fn connection_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) ->
 /// While you spotlight, or someone does and you stopped following them: a banner on the canvas to
 /// stop, or to follow again.
 pub fn spotlight_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
+    // Someone waiting to be let in comes first: the two share one place.
+    if private::knock_banner(app, ctx, canvas) {
+        return;
+    }
     let live = app.session.live();
     let (text, button, cmd, params) = if live.spotlighting {
-        (tr("You're spotlighting: everyone follows your view").to_string(), tr("Stop"), "collab.spotlight", json!({"on": false}))
+        (tr("You're spotlighting: others are asked to follow your view").to_string(), tr("Stop"), "collab.spotlight", json!({"on": false}))
     } else if let Some(p) = live.spotlight.filter(|p| live.follow != Some(*p)).and_then(|p| live.peers.get(&p)) {
         (trf("{name} is spotlighting", &[("name", &p.name)]), tr("Follow"), "collab.follow", json!({"client": p.client_id}))
     } else {
@@ -663,7 +674,10 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
         Some(i) if !i.name.is_empty() => i.name.clone(),
         _ => app.session.prefs.user_name.clone(),
     };
-    let me_fill = live.info.as_ref().map_or(t.success, |i| color(&i.color));
+    let (me_fill, me_ink) = live.info.as_ref().map_or((t.accent, t.accent_on), |i| {
+        let fill = color(&i.color);
+        (fill, text_on(fill))
+    });
     let peers: Vec<(u32, String, Color32)> = live.peers.values().map(|p| (p.client_id, p.name.clone(), color(&p.color))).collect();
     let follow = live.follow;
     let (in_session, spotlighting) = (live.status == Status::Live, live.spotlighting);
@@ -675,7 +689,7 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
     let (show, more) = if peers.len() > fit { (fit - 1, peers.len() - (fit - 1)) } else { (peers.len(), 0) };
     let mut x = area.min.x + R + 2.0;
     let ring = |ui: &Ui, c: Pos2| ui.painter().circle_stroke(c, R + 1.0, Stroke::new(2.0, t.panel));
-    avatar(ui.painter(), pos2(x, cy), R, &me_name, me_fill);
+    avatar_with_ink(ui.painter(), pos2(x, cy), R, &me_name, me_fill, me_ink);
     // Your avatar's menu: spotlight.
     let mut spotlight = false;
     if in_session {
@@ -808,6 +822,7 @@ pub fn share_popover(app: &mut FigApp, anchor: &egui::Response) {
             let publishing = status == Status::Connecting && role.is_none() && app.session.live().doc_uid.is_some();
             let (line, col) = match (&status, role) {
                 (Status::Off, _) => (String::new(), t.text_secondary),
+                (Status::Live, _) if share.as_ref().is_some_and(|s| s.via == Via::Private) => (private::status_line(others), t.success),
                 // On the server and not shared at the moment: the file is its owner's alone.
                 (Status::Live, _) if share.as_ref().is_some_and(|s| s.links.is_none()) => (tr("Not shared").to_string(), t.text_secondary),
                 (Status::Live, _) if share.as_ref().is_some_and(|s| s.via == Via::Online) => {
@@ -840,6 +855,7 @@ pub fn share_popover(app: &mut FigApp, anchor: &egui::Response) {
             }
             match (&status, role, &share) {
                 (Status::Off | Status::Failed { .. }, ..) => start_ui(app, ui, &t),
+                (Status::Live, _, Some(share)) if share.via == Via::Private => private::share_ui(app, ui, &t),
                 (Status::Live, _, Some(share)) if share.links.is_none() => private_ui(app, ui, &t, share),
                 (_, _, Some(share)) => share_ui(app, ui, &t, share),
                 (Status::Live, Some(Role::Host), _) => host_ui(app, ui),
@@ -907,7 +923,7 @@ pub fn with_upload(label: String, upload: Option<&(String, Option<f32>)>) -> Str
 /// stage can't be measured.
 pub fn paint_upload_bar(painter: &egui::Painter, r: Rect, done: Option<f32>, t: &Tokens) {
     painter.rect_filled(r, CornerRadius::same(2), t.hover);
-    let (w, col) = done.map_or((r.width(), t.text_secondary), |d| (r.width() * d.clamp(0.0, 1.0), ACCENT));
+    let (w, col) = done.map_or((r.width(), t.text_secondary), |d| (r.width() * d.clamp(0.0, 1.0), crate::theme::progress(t, t.hover)));
     painter.rect_filled(Rect::from_min_size(r.min, vec2(w, r.height())), CornerRadius::same(2), col);
 }
 
@@ -1038,6 +1054,9 @@ fn joining_dialog(app: &mut FigApp, ctx: &egui::Context) -> bool {
                     ui.add(egui::Spinner::new().size(14.0));
                     widgets::label(ui, tr("Joining live session…"), t.text);
                 });
+                if let Some((id, _)) = app.ui.live.joining {
+                    private::code_line(app, ui, &t, id);
+                }
             }
             Some(reason) => widgets::label(ui, reason, t.danger),
         }
@@ -1073,9 +1092,12 @@ pub fn join_status(app: &FigApp, ui: &mut Ui, t: &Tokens, session: SessionId) {
     }
 }
 
-/// Why a live session failed, in the UI language when it is a reason the UI knows (the transport's
-/// English otherwise).
+/// Why a live session failed, or someone starting a spotlight you don't follow, in the UI language
+/// when it is a message the UI knows (the transport's English otherwise).
 pub(crate) fn failure_text(reason: &str) -> Cow<'_, str> {
+    if let Some(name) = reason.strip_suffix(figcraft_engine::live::SPOTLIGHTING_SUFFIX) {
+        return Cow::Owned(trf("{name} is spotlighting", &[("name", &name)]));
+    }
     let mb = TOO_LARGE_TO_JOIN.split_once("{mb}").and_then(|(before, after)| reason.strip_prefix(before)?.strip_suffix(after));
     mb.map_or(Cow::Borrowed(reason), |mb| Cow::Owned(trf(TOO_LARGE_TO_JOIN, &[("mb", &mb)])))
 }
@@ -1095,13 +1117,18 @@ fn start_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         return;
     }
     // Without a server in Preferences only the local network is left.
-    let local = hosts && (app.ui.live.local || server.is_empty());
-    if server.is_empty() {
-        widgets::label(ui, tr("Sharing on the local network (online sharing is off: no server is set in Preferences)."), t.text_secondary);
-    } else if hosts && let Some(i) = widgets::segmented_text(ui, &[tr("Online"), tr("Local network")], usize::from(local)) {
-        app.ui.live.local = i == 1;
+    let private = hosts && app.ui.live.private;
+    let local = hosts && !private && (app.ui.live.local || server.is_empty());
+    if hosts {
+        private::mode_choice(ui, &mut app.ui.live, !server.is_empty());
     }
-    if local {
+    if server.is_empty() && !private {
+        widgets::label(ui, tr("Sharing on the local network (online sharing is off: no server is set in Preferences)."), t.text_secondary);
+    }
+    if private {
+        widgets::label(ui, tr(private::NOTE), t.text_secondary);
+        local_access_choice(app, ui);
+    } else if local {
         widgets::label(ui, tr("People on your network join with a code. Nothing goes through a server."), t.text_secondary);
         local_access_choice(app, ui);
     } else {
@@ -1109,9 +1136,9 @@ fn start_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         expiry_choice(app, ui, t);
     }
     if widgets::button(ui, tr("Start sharing"), true, true).clicked() {
-        start_sharing(app, local, &server);
+        start_sharing(app, local || private, &server);
     }
-    join_and_advanced(app, ui, t, |app, ui, t| share_advanced(app, ui, t, local, &server));
+    join_and_advanced(app, ui, t, |app, ui, t| share_advanced(app, ui, t, local || private, &server));
 }
 
 /// What the code of a local network share lets people do, picked before it starts: edit the file,
@@ -1143,10 +1170,14 @@ fn online_share_params(app: &FigApp) -> Value {
     params
 }
 
-/// Start sharing the open file on the local network, or online on `server` (the one in
-/// Preferences).
+/// Start sharing the open file from this app (`local`: on the local network, or privately), or
+/// online on `server` (the one in Preferences).
 fn start_sharing(app: &mut FigApp, local: bool, server: &str) {
-    let mut params = if local { json!({"via": "local", "access": app.ui.live.local_access.id()}) } else { online_share_params(app) };
+    let mut params = if local {
+        json!({"via": if app.ui.live.private { "private" } else { "local" }, "access": app.ui.live.local_access.id()})
+    } else {
+        online_share_params(app)
+    };
     if local && app.ui.live.this_computer {
         params["bind"] = json!("local");
     }
@@ -1817,7 +1848,7 @@ pub fn inspect(app: &FigApp) -> serde_json::Value {
         "joinDialog": app.ui.live.join.is_some(),
         "joinField": app.ui.live.code,
         "code": l.share.as_ref().and_then(Share::code),
-        "share": l.share.as_ref().map(|s| json!({"via": s.via, "access": s.access.id(), "shared": s.links.is_some()})),
+        "share": l.share.as_ref().map(|s| json!({"via": s.via, "access": l.shared_access().map(Access::id), "shared": s.is_shared()})),
         "local": app.ui.live.local,
         "advanced": app.ui.live.advanced,
         "publishDialog": app.ui.live.publish.is_some(),

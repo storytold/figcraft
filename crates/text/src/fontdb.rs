@@ -182,7 +182,8 @@ impl Face {
         let m = f.metrics(Size::unscaled(), LocationRef::default());
         let attrs = f.attributes();
         let hb = harfrust::FontRef::from_index(data, index).ok()?;
-        let shaper = harfrust::ShaperData::new(&hb);
+        let untracked = without_tracking(&f, data, index);
+        let shaper = harfrust::ShaperData::new(&untracked.as_deref().and_then(|d| harfrust::FontRef::from_index(d, index).ok()).unwrap_or(hb));
         let upem = f64::from(m.units_per_em.max(1));
         let ascent = f64::from(m.ascent);
         let descent = -f64::from(m.descent);
@@ -276,6 +277,18 @@ impl Face {
 
     pub fn has_char(&self, c: char) -> bool {
         self.charmap.get(&(c as u32)).is_some_and(|g| *g != 0)
+    }
+
+    /// Whether the face has grapheme cluster `cl`: each of its characters but the joiners and
+    /// variation selectors shaping hides.
+    pub fn covers(&self, cl: &[char]) -> bool {
+        cl.iter()
+            .all(|&c| self.has_char(c) || matches!(c, '\u{034F}' | '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'))
+    }
+
+    /// The characters the face has a glyph for, in no particular order.
+    pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        self.charmap.iter().filter(|(_, g)| **g != 0).filter_map(|(c, _)| char::from_u32(*c))
     }
 
     pub fn glyph_for(&self, c: char) -> u32 {
@@ -556,6 +569,32 @@ fn name_string(f: &skrifa::FontRef, id: StringId) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// `data`, whose face `index` is `f`, without that face's `trak` table, for a face whose tracking the
+/// shaper would add to its advances (it does where a `STAT` table is there too): shaping doesn't know
+/// the text's size and would take every text for 12-point text. Only [`Face::tracking`] reads the
+/// table then. `None` for any other face. The shaper's data keeps the places of a face's tables and
+/// not the bytes, so the copy goes once that is made. The table stays under a tag nothing reads, the
+/// next one in the directory's order.
+fn without_tracking(f: &skrifa::FontRef, data: &[u8], index: u32) -> Option<Vec<u8>> {
+    let has = |tag| f.table_directory().table_records().iter().any(|r| r.tag() == skrifa::Tag::new(tag));
+    if !has(b"trak") || !has(b"STAT") {
+        return None;
+    }
+    let directory = match data.get(..4)? {
+        b"ttcf" => {
+            let at = usize::try_from(index).ok()?.checked_mul(4)?.checked_add(12)?;
+            usize::try_from(u32::from_be_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?)).ok()?
+        }
+        _ => 0,
+    };
+    // The directory's records are 16 bytes each, after a header of 12, and start with the tag.
+    let count = data.get(directory.checked_add(4)?..directory.checked_add(6)?).map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))?;
+    let record = (0..count).map(|i| directory + 12 + i * 16).find(|at| data.get(*at..at + 4) == Some(b"trak"))?;
+    let mut copy = data.to_vec();
+    copy.get_mut(record..record + 4)?.copy_from_slice(b"tral");
+    Some(copy)
+}
+
 /// The normal (0) horizontal track of a `trak` table: (size, tracking in font units) by size. Empty
 /// when the table is missing, damaged or has no normal track. A short size or value array invalidates
 /// the entire track.
@@ -594,8 +633,9 @@ fn names(f: &skrifa::FontRef) -> (Option<String>, Option<String>) {
 /// so a web build that embeds one (`FIGCRAFT_EMBED_SCRIPTS`, #1902) draws that script in an Inter
 /// document: the browser has no other fonts. The symbol fonts come last: Apple Symbols (macOS),
 /// Segoe UI Symbol (Windows) and the Noto symbol and math fonts (Linux), for signs such as ⌖ and ⤒
-/// that no text face has.
-const FALLBACK_FAMILIES: [&str; 42] = [
+/// that no text face has. Last is SF Pro (installed, else the macOS system font it names): Apple's
+/// symbols are private-use characters (U+100000 on) that a face such as SF Compact may lack (#3567).
+const FALLBACK_FAMILIES: [&str; 43] = [
     "Inter",
     "Helvetica Neue",
     "Arial",
@@ -638,6 +678,7 @@ const FALLBACK_FAMILIES: [&str; 42] = [
     "Noto Sans Symbols 2",
     "Noto Sans Symbols2",
     "Noto Sans Math",
+    "SF Pro",
 ];
 
 /// A system font file entry not yet loaded.

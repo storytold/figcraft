@@ -66,6 +66,41 @@ const LEFT: [(f64, f64); 3] = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)];
 const RIGHT: [(f64, f64); 3] = [(200.0, 0.0), (300.0, 0.0), (300.0, 100.0)];
 
 #[test]
+fn select_island_expands_a_segment_to_just_its_connected_points() {
+    let mut s = Session::new();
+    let id = two_islands(&mut s);
+    let n = net(&s, id);
+    ex(&mut s, "vector.edit.select", json!({"vertices": []}));
+    assert!(s.execute("vector.edit.selectIsland", &json!({})).is_err());
+    let right = island(&n, &RIGHT);
+    let segment = n.segments.iter().position(|seg| right.contains(&seg.a)).unwrap();
+    ex(&mut s, "vector.edit.select", json!({"segments": [segment]}));
+    let depth = s.undo_depth().0;
+    ex(&mut s, "vector.edit.selectIsland", json!({}));
+    assert_eq!(selected(&s), right);
+    assert!(ve(&s).segments.is_empty());
+    assert_eq!(s.undo_depth().0, depth);
+}
+
+#[test]
+fn select_island_follows_selected_points_in_each_edited_layer() {
+    let mut s = Session::new();
+    let a = two_islands(&mut s);
+    let b = two_islands(&mut s);
+    ex(&mut s, "vector.edit.begin", json!({"ids": [a, b]}));
+    let left = island(&net(&s, a), &LEFT);
+    let right = island(&net(&s, b), &RIGHT);
+    ex(&mut s, "vector.edit.select", json!({"id": a, "vertices": [left[0]]}));
+    ex(&mut s, "vector.edit.select", json!({"id": b, "vertices": [right[0]], "add": true}));
+    ex(&mut s, "vector.edit.selectIsland", json!({}));
+    let edit = ve(&s);
+    assert_eq!(edit.id, b);
+    assert_eq!(edit.vertices, right);
+    assert_eq!(edit.others[0].id, a);
+    assert_eq!(edit.others[0].vertices, left);
+}
+
+#[test]
 fn double_clicking_a_point_selects_its_island_only() {
     let mut s = Session::new();
     let id = two_islands(&mut s);

@@ -305,6 +305,7 @@ fn callback(s: &mut Session, p: &InstalledPlugin, w: NodeId, event: Option<Value
         json!({"api": m.api, "command": "widget", "params": {}, "selection": s.selection(), "widget": {"id": w, "state": state, "event": event}}),
     );
     let mut instance = Instance::new(&wasm, &limits(fuel)).map_err(|e| plugin_error(&m.name, e))?;
+    let file = s.ds()?.uid;
     let mut out = call_plugin(s, m, &m.name, &mut instance, &input.to_string()).map_err(|(e, _)| e)?;
     match out.widget.take() {
         Some(r) if m.api < 4 && r.uses_api_4() => return Err(bad("widget.render", format!("{}: fields and menus need plugin API 4", m.name))),
@@ -320,7 +321,7 @@ fn callback(s: &mut Session, p: &InstalledPlugin, w: NodeId, event: Option<Value
     // API 5: a widget can open its plugin's panel (an older one's `ui_show` is ignored, as before);
     // the module stays loaded for the panel's callbacks, which can redraw this widget.
     match out.ui.take() {
-        Some(UiChange::Show(panel)) if m.api >= 5 => open_panel(s, m, ("widget", json!({}), m.name.clone()), panel, instance, Some(w)),
+        Some(UiChange::Show(panel)) if m.api >= 5 => open_panel(s, m, ("widget", json!({}), m.name.clone()), panel, instance, Some((file, w))),
         Some(UiChange::Close) if m.api >= 5 => close_panel(s, &m.id),
         _ => {}
     }

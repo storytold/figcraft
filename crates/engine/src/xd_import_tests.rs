@@ -67,6 +67,23 @@ fn xd_files_open_with_point_text_on_its_anchor() {
     }
 }
 
+/// The pages take the interface's canvas colour, told before the file opens or after (a file the
+/// app is started with).
+#[test]
+fn xd_pages_take_the_theme() {
+    for told_first in [true, false] {
+        let mut s = Session::new();
+        if told_first {
+            s.set_ui_dark(true);
+        }
+        open(&mut s, &xd(json!([centred_text()])));
+        s.set_ui_dark(true);
+        let doc = s.doc().unwrap();
+        let NodeKind::Page { background, .. } = doc.node(doc.pages[0]).unwrap().kind else { panic!("not a page") };
+        assert_eq!(background, s.new_page_background(), "told first: {told_first}");
+    }
+}
+
 #[test]
 fn xd_import_appends_its_page_and_damaged_files_fail_cleanly() {
     let mut s = Session::new();

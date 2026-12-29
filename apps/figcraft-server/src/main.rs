@@ -14,6 +14,8 @@ fn main() -> ExitCode {
         }
     };
     if cli.command != Command::Serve {
+        // Offline commands open the store too: show its warnings (on stderr, so the command's output stays clean).
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).target(env_logger::Target::Stderr).try_init().ok();
         return match cli::run(&cli) {
             Ok(out) => {
                 print!("{out}");
@@ -46,7 +48,9 @@ fn main() -> ExitCode {
             std::thread::park();
         }
     }
-    let _ = stopped.recv();
+    if stopped.recv().is_err() {
+        log::warn!("the stop signal channel closed; stopping now");
+    }
     log::info!("stopping: saving open files and telling everyone the server is restarting");
     running.stop();
     log::info!("stopped");

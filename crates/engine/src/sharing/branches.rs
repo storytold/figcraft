@@ -306,7 +306,7 @@ pub(super) const WINDOW: u64 = 1 << 24;
 fn live_window(s: &Session, main: u64, client: u32) -> Option<NodeId> {
     let m = s.docs.iter().find(|d| d.uid == main)?;
     let tabs = s.docs.iter().filter(|d| d.branch_of.as_ref().is_some_and(|(t, _)| *t == main)).map(|d| d.doc.next_id());
-    let next = m.branches.iter().map(|b| b.head.next_id()).chain(tabs).chain([m.doc.next_id()]);
+    let next = m.branches.iter().map(|b| b.head.next_id()).chain(tabs).chain([m.document_itself().next_id()]);
     let top = next.filter(|n| space_of(n.0) == client).max()?;
     let start = top.0.checked_add(WINDOW)?;
     (space_of(start) == client).then_some(NodeId(start))
@@ -449,8 +449,12 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     if state != BranchState::Active {
         return Err(disabled(cmd, "the branch was merged or archived"));
     }
-    // The main file itself, not a version shown in its place.
-    m.end_preview();
+    let evict = if from == Side::Branch {
+        crate::cmd::file::merge_evictions(m)?
+    } else {
+        m.end_preview();
+        Vec::new()
+    };
     // Merging edits the session document, which a view link (or a file on its way) can't.
     if from == Side::Branch
         && let Some(why) = s.live_read_only(main_uid)
@@ -528,6 +532,10 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     let mut out = json!({"changes": plan.changes(from).len(), "conflicts": plan.conflicts.len()});
     if from == Side::Branch {
         let m = s.docs.get_mut(mi).ok_or(EngineError::NoDocument)?;
+        m.end_preview();
+        for i in evict.into_iter().rev() {
+            m.versions_mut().remove(i);
+        }
         let (selection, page) = (m.selection.clone(), m.page);
         // The main file's history keeps it as it was before the merge, then the merge itself; the
         // branch keeps its own history.

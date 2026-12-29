@@ -64,6 +64,8 @@ pub struct Windows {
     pub current: u64,
     /// The window last in front: control requests without a `window` go to it.
     pub focused: u64,
+    /// A switch away and back still invalidates a modal operation. Drawing a background viewport does not.
+    pub(crate) focus_revision: u64,
     /// Where the main window is.
     pub(crate) main: Geometry,
     /// The main window's file while another window draws.
@@ -76,9 +78,19 @@ pub struct Windows {
     /// can never accept pixels from the new one.
     presented: std::collections::HashMap<u64, (u64, u64)>,
     presentation_generation: u64,
+    /// Explicit selections from the shared session belong only to the window that ran them.
+    selection_revisions: std::collections::HashMap<u64, u64>,
+    selection_baseline: u64,
 }
 
 impl Windows {
+    pub(crate) fn set_focused(&mut self, id: u64) {
+        if self.focused != id {
+            self.focused = id;
+            self.focus_revision = self.focus_revision.wrapping_add(1);
+        }
+    }
+
     /// The window holding open file `uid` (0: the main window).
     pub fn of(&self, uid: u64) -> u64 {
         self.list.iter().find(|w| w.docs.contains(&uid)).map_or(0, |w| w.id)
@@ -120,6 +132,33 @@ impl Windows {
         self.presentation_generation = self.presentation_generation.wrapping_add(1);
         self.presented.insert(id, (document, self.presentation_generation));
         (document, self.presentation_generation)
+    }
+
+    /// Commit the current pane's explicit selection count before swapping to another pane.
+    fn settle_selection_revision(&mut self, session: &Session) {
+        let now = session.document_selection_revision();
+        let delta = now.wrapping_sub(self.selection_baseline);
+        let revision = self.selection_revisions.entry(self.current).or_default();
+        *revision = revision.wrapping_add(delta);
+        self.selection_baseline = now;
+    }
+
+    /// Includes uncommitted selections only for the pane currently drawing. Detects an
+    /// A→B→A command sequence even before the next presentation observation.
+    pub(crate) fn selection_revision(&self, session: &Session, id: u64) -> u64 {
+        let revision = self.selection_revisions.get(&id).copied().unwrap_or(0);
+        if id == self.current { revision.wrapping_add(session.document_selection_revision().wrapping_sub(self.selection_baseline)) } else { revision }
+    }
+
+    /// What window `id` last presented: its file and generation (see [`Self::presentation`]).
+    pub(crate) fn last_presented(&self, id: u64) -> Option<(u64, u64)> {
+        self.presented.get(&id).copied()
+    }
+
+    /// Put back what window `id` presented before a command that only passed through another
+    /// file (a callback whose file opened in another window): it never stopped showing it.
+    pub(crate) fn restore_presented(&mut self, id: u64, before: (u64, u64)) {
+        self.presented.insert(id, before);
     }
 }
 
@@ -343,6 +382,13 @@ pub fn open(app: &mut FigApp, ctx: &Context, index: Option<usize>, path: Option<
     if let Some(why) = one {
         return Err(why.into());
     }
+    // A tab group is a window's: an open file moved to a new window (by its index, or by the path
+    // of a file already open) leaves its group behind.
+    if app.session.tab_groups.of(uid).is_some()
+        && let Some(i) = app.session.docs.iter().position(|d| d.uid == uid)
+    {
+        app.run("tabGroup.remove", json!({"tabs": [i]}));
+    }
     let (outer, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
     // A new window opens like the one it comes from: the same tabs, panel widths and pages list
     // height.
@@ -363,7 +409,7 @@ pub fn open(app: &mut FigApp, ctx: &Context, index: Option<usize>, path: Option<
     };
     let id = push(app, ui, geo);
     take_tabs(app, id, &[uid], Some(uid));
-    app.windows.focused = id;
+    app.windows.set_focused(id);
     ctx.request_repaint_of(ViewportId::ROOT);
     Ok(id)
 }
@@ -397,7 +443,7 @@ pub fn focus(app: &mut FigApp, ctx: &Context, id: u64) -> Result<Value, String> 
     if !app.windows.exists(id) {
         return Err(format!("no window {id}"));
     }
-    app.windows.focused = id;
+    app.windows.set_focused(id);
     ctx.send_viewport_cmd_to(viewport(id), ViewportCommand::Focus);
     Ok(json!({"focused": id}))
 }
@@ -412,6 +458,21 @@ pub fn focus_doc(app: &mut FigApp, ctx: &Context, uid: u64) {
         }
         return;
     }
+    // Leaving that window's tab is your navigation there, as `doc.switch` is in this one.
+    let left = if win == 0 { app.windows.main_active } else { app.windows.list.iter().find(|w| w.id == win).and_then(|w| w.active) };
+    if let Some(left) = left.filter(|left| *left != uid) {
+        app.session.plugins.expire_switches(left);
+        // Explicit navigation of an inactive pane can switch away and back before it draws.
+        let revision = app.windows.selection_revisions.entry(win).or_default();
+        *revision = revision.wrapping_add(1);
+    }
+    reveal_doc(app, ctx, uid);
+}
+
+/// Show open document `uid` in the other window that owns it and bring that window to the front
+/// ([`focus_doc`] without its navigation bookkeeping: a plugin's change callback opened it).
+pub(crate) fn reveal_doc(app: &mut FigApp, ctx: &Context, uid: u64) {
+    let win = app.windows.of(uid);
     if win == 0 {
         app.windows.main_active = Some(uid);
     } else if let Some(w) = app.windows.list.iter_mut().find(|w| w.id == win) {
@@ -650,7 +711,7 @@ pub enum TabClose {
 /// question ([`confirm_close_tab`]).
 pub(crate) fn ask_close_tab(app: &mut FigApp, i: usize) {
     let Some(d) = app.session.docs.get(i) else { return };
-    if d.is_dirty() && d.branch_of.is_none() {
+    if d.is_dirty() && d.branch_of.is_none() && !d.hosted {
         app.ui.find = None;
         app.ui.close_tab = Some(TabClose::Ask(d.uid));
     } else {
@@ -813,7 +874,7 @@ pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::OuterPosition(p));
         }
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::InnerSize(w.geo.size));
-        app.windows.focused = 0;
+        app.windows.set_focused(0);
         show_own(app, w.active);
     }
     let open: Vec<u64> = app.session.docs.iter().map(|d| d.uid).collect();
@@ -824,6 +885,8 @@ pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
     // A restored window whose online files are still on their way waits for them.
     let waiting: Vec<usize> = app.session.restore.joining().map(|(k, _)| k).collect();
     app.windows.list.retain(|w| !w.docs.is_empty() || w.restored.is_some_and(|k| waiting.contains(&k)));
+    let list = &app.windows.list;
+    app.windows.selection_revisions.retain(|id, _| *id == 0 || list.iter().any(|w| w.id == *id));
     for id in closed {
         if !app.windows.exists(id) {
             // A window left without files is closed: forget its IME context so a later window
@@ -832,10 +895,10 @@ pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
         }
     }
     if !app.windows.exists(app.windows.focused) {
-        app.windows.focused = 0;
+        app.windows.set_focused(0);
     }
     if ctx.input(|i| i.viewport().focused == Some(true)) {
-        app.windows.focused = 0;
+        app.windows.set_focused(0);
     }
     show_own(app, None);
     // What the main window actually presents this frame: a capture identity for the control channel.
@@ -856,7 +919,7 @@ pub(crate) fn settle(app: &mut FigApp, ctx: &Context, files_before: usize) {
     } else if let Some(w) = app.windows.list.iter_mut().find(|w| w.id == owner) {
         w.active = Some(uid);
     }
-    app.windows.focused = owner;
+    app.windows.set_focused(owner);
     ctx.send_viewport_cmd_to(viewport(owner), ViewportCommand::Focus);
     ctx.request_repaint_of(viewport(owner));
 }
@@ -910,6 +973,7 @@ struct Entered {
 /// Swap window `id`'s state into the app and show its file; `None` when there is no such window.
 fn enter(app: &mut FigApp, id: u64) -> Option<Entered> {
     let k = app.windows.list.iter().position(|w| w.id == id)?;
+    app.windows.settle_selection_revision(&app.session);
     let main_active = app.session.ds().ok().map(|d| d.uid);
     let newest = app.session.docs.iter().map(|d| d.uid).max().unwrap_or(0);
     let w = app.windows.list.get_mut(k)?;
@@ -934,6 +998,7 @@ fn adopt(app: &mut FigApp, e: &Entered) {
 /// Swap the entered window's state back out (with where it is on screen, when it drew: `ctx`) and
 /// the main window's back in.
 fn leave(app: &mut FigApp, mut e: Entered, ctx: Option<&Context>) {
+    app.windows.settle_selection_revision(&app.session);
     let shown = app.session.ds().ok().map(|d| d.uid).filter(|u| app.windows.of(*u) == e.id);
     exchange(app, &mut e.pane);
     if let Some(w) = app.windows.list.iter_mut().find(|w| w.id == e.id) {
@@ -980,7 +1045,7 @@ pub(crate) fn draw(app: &mut FigApp, id: u64, ui: &mut egui::Ui) {
     let prefs = app.session.prefs.clone();
     let Some(e) = enter(app, id) else { return };
     if ctx.input(|i| i.viewport().focused == Some(true)) {
-        app.windows.focused = id;
+        app.windows.set_focused(id);
     }
     on_close_request(app, &ctx);
     // The root window's `App::logic` owns app-global background work (control queues, autosave,

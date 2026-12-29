@@ -162,6 +162,18 @@ fn typography_icon_scrub_changes_only_the_selected_characters_without_ending_tex
     assert_eq!(f.value("ty_ls"), 0.0);
 }
 
+#[test]
+fn caret_run_scrub_keeps_its_bounds_after_matching_the_neighbor() {
+    let mut f = Fields::new();
+    f.app.run("text.style", json!({"id": f.text, "start": 0, "end": 4, "letterSpacing": -4}));
+    figcraft_engine::textedit::begin(&mut f.app.session, f.text, Some(2), false).unwrap();
+    f.frame(vec![], Modifiers::NONE);
+    f.drag("ty_ls", 16.0, Modifiers::NONE);
+    let t = f.app.session.doc().unwrap().node(f.text).unwrap().kind.text().unwrap();
+    assert_eq!(t.style_at(3).letter_spacing, LetterSpacing::Pixels(4.0));
+    assert_eq!(t.style_at(4).letter_spacing, LetterSpacing::Pixels(0.0));
+}
+
 /// Asserts typography spacing fields accept typed percent units, commit on Enter, and
 /// Escape restores the previous value without adding an undo step. Focusing the editor must
 /// also leave the painted value at the same vertical position.

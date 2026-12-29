@@ -55,7 +55,7 @@ impl FigApp {
             "presenting": self.ui.present.is_some(),
             "presenter": tabs::shown_or_paused(self).map(present::Presenter::inspect),
             "presentOptions": {"scale": self.ui.present_view.scale.id(), "deviceFrame": self.ui.present_view.device_frame, "comments": self.ui.present_view.comments, "hotspotHints": self.ui.present_view.hotspot_hints, "inspect": self.ui.present_view.inspect, "hideUi": self.ui.present_view.hide_ui},
-            "preview": self.ui.preview.as_ref().map(|p| p.player.inspect()),
+            "preview": self.ui.preview.as_ref().map(present::Pane::inspect),
             "mainMenu": self.ui.main_menu,
             "palette": self.ui.palette.is_some(),
             "variables": self.ui.variables.is_some(),

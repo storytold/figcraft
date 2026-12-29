@@ -93,6 +93,12 @@ impl ViewState {
         let z = self.zoom.max(1e-9);
         (self.cx - self.vw / 2.0 / z, self.cy - self.vh / 2.0 / z)
     }
+    /// The part of the page the viewport shows.
+    pub fn page_rect(&self) -> figcraft_geom::Rect {
+        let z = self.zoom.max(1e-9);
+        let (x, y) = self.origin();
+        figcraft_geom::Rect::new(x, y, x + self.vw / z, y + self.vh / z)
+    }
     pub fn set_zoom_at(&mut self, zoom: f64, anchor: (f64, f64)) {
         let z = if zoom.is_finite() { zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM) } else { self.zoom };
         let old = self.zoom.max(1e-9);
@@ -146,6 +152,11 @@ impl ViewState {
     /// Whether the pixel grid draws: it's on and the canvas is zoomed in to 400% or more.
     pub fn pixel_grid_shown(&self) -> bool {
         self.pixel_grid && self.zoom >= Self::PIXEL_GRID_ZOOM - 1e-9
+    }
+    /// Whether the rulers draw: they're on and the interface isn't hidden (Cmd/Ctrl+\ hides them
+    /// with the rest of the UI; showing the UI again brings them back).
+    pub fn rulers_shown(&self) -> bool {
+        self.rulers && !self.ui_hidden
     }
     /// Pixel preview's resolution (rendered pixels per page pixel) when it's on and zoomed in past
     /// it; below that the canvas is already coarser than the preview.

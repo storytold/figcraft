@@ -112,8 +112,9 @@ fn effect(r: &mut Lcg) -> Effect {
             secondary: rgb(r),
             opacity: 0.5,
             blend: BlendMode::Normal,
+            anchor: None,
         }),
-        _ => EffectKind::Texture(Texture { size: r.f(1.0, 4.0), size_y: None, radius: r.f(0.0, 4.0), clip_to_shape: r.chance(50) }),
+        _ => EffectKind::Texture(Texture { size: r.f(1.0, 4.0), size_y: None, radius: r.f(0.0, 4.0), clip_to_shape: r.chance(50), anchor: None }),
     };
     Effect { kind, visible: r.chance(90) }
 }
@@ -543,8 +544,15 @@ impl Gen {
                 Easing::Gentle,
                 Easing::CustomBezier { x1: 0.25, y1: 0.125, x2: 0.5, y2: 1.0 },
             ]);
-            let it =
-                Interaction { trigger, actions: vec![action], transition, duration_ms: 10 * (1 + self.r.below(100) as u32), easing, delay_ms: 0 };
+            let it = Interaction {
+                trigger,
+                actions: vec![action],
+                transition,
+                duration_ms: 10 * (1 + self.r.below(100) as u32),
+                easing,
+                delay_ms: 0,
+                bound: Default::default(),
+            };
             let fixed = self.r.chance(20);
             let n = self.doc.node_mut(id).unwrap();
             n.interactions.push(it);
@@ -578,7 +586,7 @@ pub(super) fn generate(seed: u64) -> Document {
         }
         let start = g.doc.node(*page).unwrap().children.iter().copied().find(|c| g.frames.contains(c));
         if let (Some(start), Some(NodeKind::Page { flows, .. })) = (start, g.doc.node_mut(*page).map(|n| &mut n.kind)) {
-            flows.push(Flow { name: "Main flow".into(), start, description: String::new() });
+            flows.push(Flow { name: "Main flow".into(), start, description: String::new(), formatted: false });
         }
     }
     g.interactions();
@@ -760,6 +768,8 @@ fn canon(doc: &Document) -> Vec<Value> {
             let mut v = serde_json::to_value(&n).unwrap();
             // Written even when it's the identity: near-identity read back must compare.
             v["transform"] = serde_json::json!(n.transform.as_coeffs());
+            // `.fig` has nowhere to keep a layer's token; importing mints a new one.
+            v.as_object_mut().unwrap().remove("guid");
             v
         })
         .collect()
@@ -1198,6 +1208,7 @@ fn junk_documents_never_panic() {
                 duration_ms: u32::MAX,
                 easing: Easing::default(),
                 delay_ms: u32::MAX,
+                bound: Default::default(),
             });
             match &mut n.kind {
                 NodeKind::Vector { network } => {
@@ -1652,6 +1663,35 @@ fn set_properties_round_trip() {
     assert_eq!(props.get("Label"), Some(&Value::String("Hi".into())));
 }
 
+/// #3651: components and sets are offered when the file is published as a library (a reader
+/// keeps one without the flags out of it), except those whose name keeps them out.
+#[test]
+fn components_and_sets_are_published_unless_their_name_hides_them() {
+    let (mut doc, _) = set_with_properties();
+    let page = doc.first_page().unwrap();
+    let comp = || NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() };
+    doc.create(page, comp(), ".Private", 0.0, 400.0, 20.0, 20.0).unwrap();
+    doc.create(page, comp(), "_Internal", 40.0, 400.0, 20.0, 20.0).unwrap();
+    let (bytes, _) = export(&doc, None).unwrap();
+    let (schema, message) = decode_canvas(&Archive::open(&bytes).unwrap().canvas).unwrap();
+    let msg = schema.decode_message(schema.find("Message").unwrap(), &message).unwrap();
+    let changes = msg.get("nodeChanges").unwrap().list();
+    let assets: Vec<&Kv> = changes.iter().filter(|n| n.get("type").and_then(Kv::str) == Some("SYMBOL") || n.get("isStateGroup").is_some()).collect();
+    // The set, its two variants, the glyph and the two hidden ones.
+    assert_eq!(assets.len(), 6);
+    for n in assets {
+        let name = n.get("name").and_then(Kv::str).unwrap();
+        let shown = !name.starts_with(['.', '_']);
+        for field in ["isPublishable", "isSymbolPublishable"] {
+            assert_eq!(n.get(field), Some(&Kv::Bool(shown)), "{name}.{field}");
+        }
+    }
+    // Instances and plain layers say nothing about publishing.
+    for n in changes.iter().filter(|n| n.get("type").and_then(Kv::str) != Some("SYMBOL") && n.get("isStateGroup").is_none()) {
+        assert!(n.get("isPublishable").is_none() && n.get("isSymbolPublishable").is_none(), "{n:?}");
+    }
+}
+
 /// #2045: an instance layer bound to a property and then edited directly (the editor keeps the
 /// edit over the property's value) opens again as it was shown, not with the older value.
 #[test]
@@ -1890,8 +1930,15 @@ fn video_triggers_and_actions_round_trip() {
         v(other, VideoOp::SkipBackward, 2.5),
         v(clip, VideoOp::SkipTo, 0.1),
     ];
-    let it =
-        |trigger, actions| Interaction { trigger, actions, transition: Transition::Instant, duration_ms: 300, easing: Easing::EaseOut, delay_ms: 0 };
+    let it = |trigger, actions| Interaction {
+        trigger,
+        actions,
+        transition: Transition::Instant,
+        duration_ms: 300,
+        easing: Easing::EaseOut,
+        delay_ms: 0,
+        bound: Default::default(),
+    };
     doc.node_mut(clip).unwrap().interactions = vec![
         it(Trigger::AfterVideoEnds, vec![v(other, VideoOp::Play, 0.0)]),
         it(Trigger::VideoTime { secs: 0.2 }, vec![v(clip, VideoOp::Pause, 0.0)]),

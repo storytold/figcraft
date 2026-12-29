@@ -97,13 +97,22 @@ impl Session {
                     .is_none_or(|p| !crate::widgets::is_widget(p))
             });
         }
-        // Shift toggles: what was selected and is touched again comes out.
-        let mut sel: Vec<NodeId> = base.iter().copied().filter(|b| !(additive && hits.contains(b))).collect();
-        for h in hits {
-            if !base.contains(&h) && !sel.contains(&h) {
-                sel.push(h);
+        // A marquee walks each layer once. With no prior selection the hits are already
+        // the result, even for a drag across thousands of layers (#3768).
+        if base.is_empty() {
+            return Ok(hits);
+        }
+        // Keep the original selection order and append new hits in layer order. Use the
+        // set only for membership, so a Shift drag does not scan both lists for every hit.
+        let mut new_hits: std::collections::HashSet<NodeId> = hits.iter().copied().collect();
+        let mut sel = Vec::with_capacity(base.len());
+        for &id in base {
+            let touched = new_hits.remove(&id);
+            if !additive || !touched {
+                sel.push(id);
             }
         }
+        sel.extend(hits.into_iter().filter(|h| new_hits.contains(h)));
         Ok(sel)
     }
 
@@ -182,16 +191,35 @@ impl Session {
 
     /// Feed one pointer event to the current tool.
     pub fn pointer(&mut self, ev: &PointerEvent) -> Result<()> {
+        self.pointer_with_displayed_handles(ev, None)
+    }
+
+    /// Dispatch a canvas event with Scale handles hit-tested where the displayed image puts them.
+    pub fn pointer_with_scale_handles(&mut self, ev: &PointerEvent, displayed: Option<&Document>) -> Result<()> {
+        self.pointer_with_displayed_handles(ev, displayed.filter(|_| self.acting_tool() == ToolId::Scale))
+    }
+
+    /// Hit-test the displayed transform box while the latest scale or rotation is still rendering.
+    pub fn pointer_with_displayed_handles(&mut self, ev: &PointerEvent, displayed: Option<&Document>) -> Result<()> {
+        let displayed = displayed.filter(|snapshot| {
+            matches!(self.acting_tool(), ToolId::Scale | ToolId::Move)
+                && matches!(ev.kind, PointerKind::Hover | PointerKind::Down)
+                && self.ds().is_ok_and(|ds| {
+                    !std::ptr::eq(*snapshot, ds.doc.as_ref())
+                        && ds.selection.iter().all(|id| snapshot.node(*id).is_some() && ds.doc.node(*id).is_some() && !locked_in(&ds.doc, *id))
+                })
+        });
         // A click that added a point at a midpoint is kept now, unless this goes on its
         // double-click.
         if !self.continues_click(ev) {
             self.settle_click()?;
         }
         // A held button sends the same move every frame: running the gesture again would only
-        // rebuild the same preview (a new document, and a canvas render, every frame).
-        if ev.kind != PointerKind::Move {
+        // rebuild the same preview (a new document, and a canvas render, every frame). The release
+        // reads the last move to tell whether it lands elsewhere (`up`).
+        if !matches!(ev.kind, PointerKind::Move | PointerKind::Up) {
             self.tool.last_move = None;
-        } else if self.tool.busy() {
+        } else if ev.kind == PointerKind::Move && self.tool.busy() {
             // A marker or highlighter stroke that rested long enough goes on: the rest makes a shape.
             if self.tool.last_move.as_ref() == Some(ev) && !self.ink_hold_due() {
                 return Ok(());
@@ -215,7 +243,7 @@ impl Session {
             return self.shape_builder_pointer(ev);
         }
         match ev.kind {
-            PointerKind::Hover => self.hover(ev),
+            PointerKind::Hover => self.hover(ev, displayed),
             PointerKind::Down => match tool {
                 ToolId::Move | ToolId::Scale => {
                     // While a board's vote runs, a click on an object votes.
@@ -227,7 +255,7 @@ impl Session {
                     let now = self.ds()?.selection.clone();
                     let [_, last] = std::mem::take(&mut self.tool.selections_before_last_two_presses);
                     self.tool.selections_before_last_two_presses = [last, Some((ev.p(), now))];
-                    self.move_down(ev)
+                    self.move_down(ev, displayed)
                 }
                 ToolId::Hand => {
                     let v = &self.ds()?.view;
@@ -240,6 +268,10 @@ impl Session {
                 ToolId::Document => self.document_down(ev),
                 ToolId::Pen => self.pen_down(ev),
                 ToolId::Pencil => {
+                    // Cmd/Ctrl-click on a stroke picks up its style instead of drawing.
+                    if ev.cmd && self.pencil_pick_up(ev)? {
+                        return Ok(());
+                    }
                     // The preview draws in the colour the stroke will have (#1741).
                     self.tool.overlay.pen_color = self.pencil_color_at(ev.p()).ok();
                     self.tool.gesture = Gesture::Pencil { points: vec![ev.p()], pressure: vec![ev.pressure] };
@@ -306,7 +338,7 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn hover(&mut self, ev: &PointerEvent) -> Result<()> {
+    pub(super) fn hover(&mut self, ev: &PointerEvent, displayed: Option<&Document>) -> Result<()> {
         let tool = self.acting_tool();
         let ds = self.ds()?;
         let (doc, sel, page) = (ds.doc.clone(), ds.selection.clone(), ds.page);
@@ -329,9 +361,10 @@ impl Session {
         let mut widget_hover = Vec::new();
         let mut guides = Vec::new();
         let mut measure_box = None;
-        let arc_hover = if self.arc_handles_shown() { crate::arc_handles::hit(&doc, &sel, ev.p(), ev.zoom).map(|(_, h)| h) } else { None };
+        let arc_hover =
+            if displayed.is_none() && self.arc_handles_shown() { crate::arc_handles::hit(&doc, &sel, ev.p(), ev.zoom).map(|(_, h)| h) } else { None };
         self.tool.overlay.arc_hover = arc_hover;
-        let shape_hover = if self.arc_handles_shown() && !on_corner_square(&doc, &sel, ev.p(), ev.zoom) {
+        let shape_hover = if displayed.is_none() && self.arc_handles_shown() && !on_corner_square(&doc, &sel, ev.p(), ev.zoom) {
             crate::shape_handles::hit(&doc, &sel, ev.p(), ev.zoom).map(|(_, h)| h)
         } else {
             None
@@ -343,8 +376,8 @@ impl Session {
         if matches!(tool, ToolId::Move | ToolId::Scale) && on_edited {
             cursor = Cursor::Text;
         } else if matches!(tool, ToolId::Move | ToolId::Scale) && arc_hover.is_none() && shape_hover.is_none() {
-            if let Some(h) = handle_at(&doc, &sel, ev.p(), ev.zoom).filter(|_| !self.tool.dev_mode) {
-                cursor = resize_cursor(&doc, &sel, h);
+            if let Some(h) = handle_at(displayed.unwrap_or(&doc), &sel, ev.p(), ev.zoom).filter(|_| !self.tool.dev_mode) {
+                cursor = resize_cursor(displayed.unwrap_or(&doc), &sel, h);
             } else {
                 let leaf = self.hit_pick(&doc, page, ev.p(), ev.tol() * 2.0, ev.cmd);
                 if leaf.and_then(|l| crate::widgets::target_at(&doc, l, ev.p())).is_some()

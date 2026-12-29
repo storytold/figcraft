@@ -53,6 +53,8 @@ const MAX_BANDS: u32 = 8;
 
 #[derive(Clone)]
 pub struct Job {
+    /// The scale handle readout for this document, while dragging.
+    pub scale_hint: Option<figcraft_engine::tools::ScaleHint>,
     pub doc: Arc<Document>,
     pub page: NodeId,
     pub view: View,
@@ -105,6 +107,9 @@ impl Pixels {
 }
 
 pub struct Done {
+    /// The document these pixels represent, including after a partial update or reuse.
+    pub doc: Arc<Document>,
+    pub scale_hint: Option<figcraft_engine::tools::ScaleHint>,
     /// The image, ready for a texture (converted off the UI thread).
     pub image: Pixels,
     /// Which image of the worker's this is, numbered as they are drawn (0: a preview, or a
@@ -215,6 +220,8 @@ fn done(job: &Job, view: View, pix: &Pixmap, work: Work, ms: f64, coarse: bool, 
         }
     };
     Done {
+        doc: job.doc.clone(),
+        scale_hint: job.scale_hint,
         image,
         frame: 0,
         view,
@@ -266,6 +273,8 @@ pub struct Surround {
     /// The file, page and view of the image handed over last, and whether it was soft-proofed
     /// (marked after the render, so the kept image can't tell).
     of: Option<(u64, NodeId, View, bool)>,
+    /// Snapshot the canvas received with those pixels.
+    doc: std::sync::Weak<Document>,
 }
 
 impl Surround {
@@ -293,10 +302,12 @@ impl Surround {
         let t0 = Instant::now();
         let d = guarded(&mut self.retained, |r| {
             let (snapped, pix, work) = r.render(&job.doc, job.page, &view, &options(job))?;
-            (!(same && work == Work::Reused)).then(|| done(job, snapped, pix, work, t0.elapsed().as_secs_f64() * 1000.0, true, None))
+            (!(same && work == Work::Reused && self.doc.as_ptr() == Arc::as_ptr(&job.doc)))
+                .then(|| done(job, snapped, pix, work, t0.elapsed().as_secs_f64() * 1000.0, true, None))
         });
         if d.is_some() {
             self.of = Some((job.uid, job.page, view, job.proof));
+            self.doc = Arc::downgrade(&job.doc);
         }
         d
     }
@@ -581,7 +592,7 @@ impl Renders {
                 None => return Err(Box::new(None)),
             };
             Err(Box::new(match drawn.take() {
-                Some(d) if work == Work::Reused => Some((d, false)),
+                Some(d) if work == Work::Reused => Some((Done { doc: job.doc.clone(), scale_hint: job.scale_hint, ..d }, false)),
                 _ => full.image().map(|pix| {
                     let patched = full.patched().filter(|_| held);
                     (done(job, view, pix, work, t0.elapsed().as_secs_f64() * 1000.0, false, patched), true)

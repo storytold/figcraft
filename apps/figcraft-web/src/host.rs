@@ -18,10 +18,8 @@
 //!   the file becomes the document's file ([`crate::hostmode::save_as`]):
 //!   - A Save of the file the host opened, by the document it opened as, under its own name:
 //!     `false`.
-//!   - A document file (`.figcraft` or `.json`, the formats `file.save` and `file.saveAs` write)
-//!     under a name the host didn't open — Save As, or a Save of a document the host never sent
-//!     (an untitled one) — or of another document under the host's file name: `true`. It becomes the document's file; the next Save sends its name
-//!     with `false`. Names compare without case.
+//!   - Save As always sends `true`, including when the suggested name matches the current file.
+//!     Save also sends `true` for a document file the host doesn't yet have for this tab.
 //!   - Everything else is a copy or export that never becomes the document: `false` — rendered
 //!     images, SVG and PDF, `.fig` copies, and the variables exports (a `.variables.json`
 //!     sidecar's `.json` extension doesn't make it a document).
@@ -267,9 +265,9 @@ impl Bridge {
     /// `saveAs: false`; to one that doesn't, the `saveAs` rule is this module's documentation's.
     /// `doc`: the tab whose own file this is, if it is one; only the tab the host's file belongs
     /// to sends that file's name with `saveAs: false`.
-    pub fn post_save(&self, path: &str, bytes: &[u8], doc: Option<u64>) -> bool {
+    pub fn post_save(&self, path: &str, bytes: &[u8], doc: Option<u64>, force_save_as: bool) -> bool {
         let name = file_name(path);
-        let save_as = !self.confirms_saves && self.saves.borrow().save_as(&name, doc);
+        let save_as = !self.confirms_saves && self.saves.borrow().save_as(&name, doc, force_save_as);
         let sent = self.host.post_save(&name, bytes, None, save_as).is_ok();
         // After a Save As hand-over the host has the new file: the next Save of it sends its name
         // with `saveAs: false`. A failed send changes nothing, so a retry is still a Save As.
@@ -282,15 +280,15 @@ impl Bridge {
     /// Hand the host the document's own file (Save, Save As) as `file`. To a host that confirms
     /// saves it goes with an `id` and stays unsaved until the host answers ([`Delivery::Pending`]);
     /// otherwise as [`post_save`](Self::post_save).
-    pub fn post_document(&self, path: &str, bytes: &[u8], file: FileSnapshot, now_ms: u64, ctx: &egui::Context) -> Delivery {
+    pub fn post_document(&self, path: &str, bytes: &[u8], file: FileSnapshot, force_save_as: bool, now_ms: u64, ctx: &egui::Context) -> Delivery {
         if !self.confirms_saves {
-            return if self.post_save(path, bytes, Some(file.uid())) { Delivery::Saved } else { Delivery::Refused };
+            return if self.post_save(path, bytes, Some(file.uid()), force_save_as) { Delivery::Saved } else { Delivery::Refused };
         }
         let name = file_name(path);
         // Recorded before the post: a page host can answer while it is still dispatching.
         let (started, timeout_ms) = {
             let mut saves = self.saves.borrow_mut();
-            (saves.start(&name, file.uid(), file, now_ms), saves.timeout_ms())
+            (saves.start(&name, file.uid(), file, now_ms, force_save_as), saves.timeout_ms())
         };
         match self.host.post_save(&name, bytes, Some(&started.id), started.save_as) {
             Ok(()) => {

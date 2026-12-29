@@ -58,7 +58,10 @@ fn center_of(n: &Node) -> Pos2 {
 fn click(u: &mut Ui, label: &str) {
     let all = nodes(u);
     let found = all.iter().find(|n| n.label() == Some(label) || n.value() == Some(label));
-    let at = center_of(found.unwrap_or_else(|| panic!("no control named {label}")));
+    let control = found.unwrap_or_else(|| panic!("no control named {label}"));
+    let bounds = control.bounds().unwrap();
+    assert!(bounds.y0 >= 0.0 && bounds.y1 <= f64::from(u.screen.y), "{label} must fit vertically in the window: {bounds:?}");
+    let at = center_of(control);
     u.button(at, true);
     u.button(at, false);
     u.frame(vec![]);
@@ -81,12 +84,82 @@ fn lines_on_the_area(u: &mut Ui) -> usize {
 }
 
 #[test]
+fn contrast_stays_reachable_at_minimum_height_and_after_reopening() {
+    let mut u = picker_on_grey_text(None, None);
+    u.screen.y = 500.0;
+    let target = u.app.ui.picker.clone();
+    for open in [true, false, true] {
+        click(&mut u, "Contrast");
+        assert_eq!(u.app.session.prefs.contrast_open, open);
+    }
+    crate::colorpicker::close(&mut u.app);
+    u.frame(vec![]);
+    u.app.ui.picker = target;
+    click(&mut u, "Contrast");
+    assert!(!u.app.session.prefs.contrast_open);
+}
+
+fn focus_contrast(u: &mut Ui) -> egui::accesskit::NodeId {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+
+    nodes(u);
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+    let (toggle, _) = update.nodes.into_iter().find(|(_, n)| n.label() == Some("Contrast")).unwrap();
+    u.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Focus,
+        target_tree: TreeId::ROOT,
+        target_node: toggle,
+        data: None,
+    })]);
+    toggle
+}
+
+#[test]
+fn enter_toggles_contrast_twice_without_moving_focus() {
+    let mut u = picker_on_grey_text(None, None);
+    let toggle = focus_contrast(&mut u);
+    for open in [true, false] {
+        crate::component_swap_search_tests::key(&mut u, egui::Key::Enter);
+        assert_eq!(u.app.session.prefs.contrast_open, open);
+        assert_eq!(u.frame_output(vec![]).platform_output.accesskit_update.unwrap().focus, toggle);
+    }
+}
+
+#[test]
+fn tab_reveals_the_contrast_level_at_minimum_height() {
+    use crate::component_swap_search_tests::key;
+
+    let mut u = picker_on_grey_text(None, None);
+    u.screen.y = 500.0;
+    focus_contrast(&mut u);
+    key(&mut u, egui::Key::Enter);
+    assert!(u.app.session.prefs.contrast_open);
+
+    // Tab through the body from its first colour control.
+    u.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("cp_sv")));
+    for _ in 0..24 {
+        key(&mut u, egui::Key::Tab);
+        let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+        if tree.nodes.iter().any(|(id, n)| *id == tree.focus && n.label() == Some("AAA")) {
+            let id = u.ctx.memory(|m| m.focused()).unwrap();
+            let level = u.ctx.read_response(id).unwrap();
+            assert!(level.interact_rect.contains_rect(level.rect), "the whole focused level must be visible");
+            key(&mut u, egui::Key::Enter);
+            assert!(u.app.session.prefs.contrast_aaa);
+            return;
+        }
+    }
+    panic!("Tab did not reach AAA");
+}
+
+#[test]
 fn grey_text_fails_aa_and_the_level_switches_to_aaa() {
     let mut u = picker_on_grey_text(None, None);
-    assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, fails AA"], "#777 on white is just short of 4.5:1");
+    assert!(contrast_names(&mut u).is_empty(), "the ratio starts hidden");
     assert!(!nodes(&mut u).iter().any(|n| n.label() == Some("AAA")), "closed, the section has no level choice");
     click(&mut u, "Contrast");
     assert!(u.app.session.prefs.contrast_open, "opening the section is kept in the preferences");
+    assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, fails AA"], "#777 on white is just short of 4.5:1");
     click(&mut u, "AAA");
     assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, fails AAA"]);
     assert!(u.app.session.prefs.contrast_aaa, "the level is kept in the preferences");
@@ -108,6 +181,7 @@ fn a_category_picked_by_hand_changes_what_passes() {
 #[test]
 fn a_click_on_a_failing_result_moves_the_colour_to_one_that_passes() {
     let mut u = picker_on_grey_text(None, None);
+    click(&mut u, "Contrast");
     let before = u.app.session.doc().unwrap().clone();
     click(&mut u, "Contrast 4.4:1, fails AA");
     let names = contrast_names(&mut u);
@@ -134,6 +208,7 @@ fn the_fix_keeps_a_translucent_fills_opacity() {
     assert!(colour_alpha(&fill(&u)) < 1.0 && fill(&u).opacity < 1.0, "the alpha is in both the colour and the paint: {:?}", fill(&u));
     // The alpha that shows: the paint's opacity folded into its colour's.
     let alpha = |u: &Ui| fill(u).solid_color().unwrap().a;
+    click(&mut u, "Contrast");
     let before = alpha(&u);
     let names = contrast_names(&mut u);
     assert!(names.len() == 1 && names[0].ends_with("fails AA"), "{names:?}");
@@ -152,17 +227,19 @@ fn an_open_section_draws_where_colours_pass_on_the_colour_area() {
     assert!(lines_on_the_area(&mut u) > 0, "open, a line parts the darker colours that pass on white");
     click(&mut u, "Contrast");
     assert_eq!(lines_on_the_area(&mut u), 0, "closing it takes the lines away");
+    assert!(contrast_names(&mut u).is_empty(), "closing it also hides the ratio");
 }
 
 #[test]
 fn no_ratio_over_a_gradient_and_no_row_for_a_stroke() {
     let gradient = json!([{"type": "linearGradient", "stops": ["#ff0000", "#0000ff"]}]);
     let mut u = picker_on_grey_text(Some(gradient), None);
+    click(&mut u, "Contrast");
     assert_eq!(contrast_names(&mut u), ["Contrast: no solid color behind"], "a gradient behind has no single ratio");
-    u.app.session.prefs.contrast_open = true;
     nodes(&mut u);
     assert_eq!(lines_on_the_area(&mut u), 0, "nor any line");
     let mut u = picker_on_grey_text(None, Some(|t| PickerTarget::Paint { fills: false, index: 0, ids: vec![t] }));
+    assert!(!nodes(&mut u).iter().any(|n| n.label() == Some("Contrast")));
     assert!(contrast_names(&mut u).is_empty(), "a stroke's picker has no contrast row");
 }
 
@@ -191,7 +268,12 @@ fn a_variable_from_libraries_binds_the_paint_the_picker_edited() {
     u.app.ui.style_grid = false;
     u.app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 1, ids: vec![r] });
     click(&mut u, "Libraries");
-    nodes(&mut u);
+    let library = nodes(&mut u);
+    let control = |label| library.iter().find(|n| n.label() == Some(label)).unwrap_or_else(|| panic!("missing {label}"));
+    let search = control("Search color styles and variables").bounds().unwrap();
+    let view = control("Show as grid").bounds().unwrap();
+    assert!(search.x1 <= view.x0 && search.y0 < view.y1 && search.y1 > view.y0, "search and view share a row");
+    assert!(!library.iter().flat_map(|n| [n.label(), n.value()]).flatten().any(|s| s.starts_with("No styles yet")));
     click(&mut u, "accent");
     let doc = u.app.session.doc().unwrap();
     let n = doc.node(r).unwrap();

@@ -10,7 +10,7 @@ use figcraft_doc::NodeId;
 
 use crate::Error;
 use crate::change::{Change, DocProp, Entry, Family, Json, Prop, Target};
-use crate::replica::{Mode, Replica, create_change};
+use crate::replica::{Mode, Replica, create_change_restoring};
 
 /// Index of the state before a step in its two-sided records.
 pub(crate) const BACK: usize = 0;
@@ -101,7 +101,9 @@ fn capture(pre: &Replica, post: &Replica, changes: &[Change], same: bool) -> Res
                 if let Some(n) = b.node(*id)
                     && !a.contains(*id)
                 {
-                    nodes.insert(*id, [None, Some(create_change(n, post.key(*id))?)]);
+                    // Redoing the creation brings the same layer back: its token travels
+                    // explicitly (zero included), never re-derived.
+                    nodes.insert(*id, [None, Some(create_change_restoring(n, post.key(*id))?)]);
                 }
             }
             Change::Delete { id } => {
@@ -109,7 +111,9 @@ fn capture(pre: &Replica, post: &Replica, changes: &[Change], same: bool) -> Res
                     if let Some(n) = a.node(d)
                         && !b.contains(d)
                     {
-                        nodes.insert(d, [Some(create_change(n, pre.key(d))?), None]);
+                        // Undoing the deletion restores the same layers: same identity, token
+                        // explicit (zero included), never re-derived.
+                        nodes.insert(d, [Some(create_change_restoring(n, pre.key(d))?), None]);
                     }
                 }
             }

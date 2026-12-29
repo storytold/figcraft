@@ -1,7 +1,7 @@
 //! On-canvas text editing: caret, selection, typing. A whole editing session is one undo step.
 
-use std::collections::BTreeMap;
-use std::sync::{LazyLock, Mutex};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use figcraft_doc::{Document, ImageData, ListStyle, NodeId, NodeKind, TextData};
 
@@ -114,6 +114,10 @@ fn in_code(s: &Session) -> bool {
 /// Start editing text node `id` with the caret at `caret` (None = select all).
 pub fn begin(s: &mut Session, id: NodeId, caret: Option<usize>, created: bool) -> Result<()> {
     text_of(s, id)?;
+    // Another text's editing session ends first, as ending the edit does: never one step of both.
+    if s.ds()?.text_edit.as_ref().is_some_and(|te| te.id != id) {
+        end(s)?;
+    }
     s.begin_interaction("Edit text")?;
     // A widget's empty field showing its placeholder is edited empty, in the field's own colours.
     {
@@ -129,12 +133,15 @@ pub fn begin(s: &mut Session, id: NodeId, caret: Option<usize>, created: bool) -
     let n = text_of(s, id)?.char_count();
     let ds = s.ds_mut()?;
     // Editing the same layer again (a double-click into a text just made) keeps it new.
-    let created = created || ds.text_edit.as_ref().is_some_and(|te| te.id == id && te.created);
+    let again = ds.text_edit.as_ref().filter(|te| te.id == id);
+    let created = created || again.is_some_and(|te| te.created);
+    let replaced = again.and_then(|te| te.replaced.clone());
     let (caret, anchor) = match caret {
         Some(c) => (c.min(n), c.min(n)),
         None => (n, 0),
     };
-    ds.text_edit = Some(TextEdit { id, caret, anchor, created, editing_session: next_editing_session(), preedit: None });
+    ds.text_edit = Some(TextEdit { id, caret, anchor, created, replaced, editing_session: next_editing_session(), preedit: None });
+    hold_session(ds);
     ds.selection = vec![id];
     ds.revision += 1;
     s.live_text_notice(id);
@@ -163,8 +170,15 @@ pub fn end(s: &mut Session) -> Result<()> {
     }
     // A board object's text (a sticky's note) stays when emptied; the object is selected again.
     let owner = s.doc().ok().and_then(|d| crate::board::owner_of_text(d, te.id));
-    let mut empty = owner.is_none() && text_of(s, te.id).map(|t| t.characters.trim().is_empty()).unwrap_or(false);
+    let empty = owner.is_none() && text_of(s, te.id).map(|t| t.characters.trim().is_empty()).unwrap_or(false);
+    // The file with the text, once it is taken away.
+    let mut was = None;
     if empty {
+        // The gesture was dropped (entering Dev Mode): taking the text away is a step of its own
+        // when one is due.
+        if s.ds()?.interaction.is_none() {
+            let _ = s.begin_interaction("Edit text");
+        }
         let ds = s.ds_mut()?;
         let kept = ds.doc.clone();
         let base = ds.interaction.as_ref().map_or_else(|| kept.clone(), |it| it.doc.clone());
@@ -175,36 +189,32 @@ pub fn end(s: &mut Session) -> Result<()> {
             Some(why) => {
                 ds.doc = kept;
                 s.message = Some(why);
-                empty = false;
             }
-            None => ds.selection.clear(),
+            None => {
+                ds.selection.clear();
+                was = Some(kept);
+            }
         }
     }
-    if empty && te.created {
-        // Nothing to undo for a text box that was never filled. The gesture snapshot was taken
-        // after the layer was added, so it still holds it: re-base it on the document without the
-        // layer, and committing then records no step (and leaves the redo stack alone).
-        // A snapshot taken before the layer was added (the Text on a path tool, which also took
-        // the path layer away) is put back whole instead.
+    if let Some(was) = was {
+        // The Text on a path tool took a path layer away for the text: the path goes back where
+        // the text was. Nothing to undo for a new text box no undo step holds (the gesture began
+        // with it unfilled): the gesture snapshot holds the layer, so it is re-based on the
+        // document without it, and committing then records no step (and leaves the redo stack
+        // alone). With the path given back, committing records only what other edits made
+        // meanwhile (none: no step), or the path given back once a step holds the text. Failing
+        // that, a snapshot taken before the text was made is put back whole.
         let ds = s.ds_mut()?;
         let doc = ds.doc.clone();
-        if ds.interaction.as_ref().is_some_and(|it| it.doc.node(te.id).is_none()) {
-            s.cancel_interaction()?;
-        } else if let Some(it) = ds.interaction.as_mut() {
-            it.doc = doc;
+        let back = te.replaced.as_ref().is_some_and(|(path, from)| put_back(ds.doc_mut(), from, *path, &was, te.id).is_ok());
+        match ds.interaction.as_mut() {
+            Some(it) if !te.created || back || has_characters(&it.doc, te.id) => {}
+            Some(it) if it.doc.node(te.id).is_none() => s.cancel_interaction()?,
+            Some(it) => it.doc = doc,
+            None => {}
         }
     }
-    // Editing variants together: the text goes to the matching layers of the other variants, in
-    // the same undo step (cancelling the edit puts the start back, theirs included).
-    let ds = s.ds_mut()?;
-    if ds.view.variant_multi_edit
-        && let Some(start) = ds.interaction.as_ref().map(|it| it.doc.clone())
-    {
-        let typed = ds.doc.clone();
-        let doc = ds.doc_mut();
-        crate::components::mirror_variant_edits(doc, &start, crate::components::VariantEdit { text: Some(te.id), ..Default::default() });
-        crate::normalize(doc, &typed);
-    }
+    mirror_to_variants(s, te.id)?;
     s.commit_interaction()?;
     let ds = s.ds_mut()?;
     if let Some(o) = owner {
@@ -212,6 +222,171 @@ pub fn end(s: &mut Session) -> Result<()> {
     }
     ds.revision += 1;
     Ok(())
+}
+
+/// Insert layer `id` of `from`, its children too, into `doc` where `shown` has layer `text` (the
+/// text that took its place, which `doc` no longer holds): under its parent, at its place in the
+/// list and where it is on the canvas. Instances follow their main, as they do after an edit of it
+/// (not an edit inside them, which their guard refuses): their copies of the layer in `from`,
+/// overrides and all, come back in place of their copies of the text, and instances made since
+/// take theirs from the main. Comments pinned to what comes back are pinned to it again.
+pub(crate) fn put_back(doc: &mut Document, from: &Document, id: NodeId, shown: &Document, text: NodeId) -> figcraft_doc::DocResult<()> {
+    let t = shown.get(text)?;
+    let Some(parent) = t.parent else { return Err(figcraft_doc::DocError::NoNode(text)) };
+    insert_subtree(doc, from, id, parent, shown.index_in_parent(text), Some(t.transform))?;
+    let edited = doc.dirty().clone();
+    let mut back: BTreeSet<NodeId> = from.subtree(id).into_iter().collect();
+    let text_copies = copies_of(doc, text);
+    for c in copies_of(from, id) {
+        let Some(under) = from.node(c).and_then(|n| n.parent).filter(|p| doc.contains(*p) && !doc.contains(c)) else { continue };
+        let instead = text_copies.iter().copied().find(|k| doc.node(*k).is_some_and(|k| k.parent == Some(under)));
+        let at = instead.map_or_else(|| from.index_in_parent(c), |k| doc.index_in_parent(k));
+        if let Some(k) = instead {
+            doc.remove(k)?;
+        }
+        insert_subtree(doc, from, c, under, at, None)?;
+        back.extend(from.subtree(c));
+    }
+    if let Some(main) = crate::components::owning_component(doc, id) {
+        crate::components::follow_main(doc, main);
+    }
+    doc.take_dirty();
+    doc.mark_dirty(edited);
+    pin_again(doc, from, &back);
+    Ok(())
+}
+
+/// Comments `from` pins to layers `back` (taken back from it), which their going left pinned to a
+/// layer above them or to the page ([`crate::cmd::comment::follow_anchors`]), pinned to them again
+/// as `from` has them. A comment pinned elsewhere since stays so.
+fn pin_again(doc: &mut Document, from: &Document, back: &BTreeSet<NodeId>) {
+    let pins: Vec<(usize, figcraft_doc::Comment)> = doc
+        .comments
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let was = from.comment(c.id)?;
+            let a = was.anchor.filter(|a| back.contains(a) && c.anchor != Some(*a))?;
+            let followed = doc.page_of(a) == Some(c.page) && c.anchor.is_none_or(|p| doc.ancestors(a).contains(&p));
+            followed.then(|| (i, figcraft_doc::Comment { x: was.x, y: was.y, anchor: was.anchor, area: was.area, ..c.clone() }))
+        })
+        .collect();
+    for (i, c) in pins {
+        if let Some(slot) = doc.comments.get_mut(i) {
+            *slot = c;
+        }
+    }
+}
+
+/// Insert layer `id` of `from`, its children too, into `doc` under `parent` at `at`, at
+/// `transform` when one is given.
+fn insert_subtree(
+    doc: &mut Document,
+    from: &Document,
+    id: NodeId,
+    parent: NodeId,
+    at: Option<usize>,
+    transform: Option<figcraft_geom::Affine>,
+) -> figcraft_doc::DocResult<()> {
+    for n in from.subtree(id) {
+        let Some(node) = from.node(n) else { continue };
+        let mut node = node.clone();
+        let (under, at) = if n == id {
+            node.transform = transform.unwrap_or(node.transform);
+            (parent, at)
+        } else {
+            (node.parent.unwrap_or(parent), None)
+        };
+        node.children.clear();
+        doc.insert(node, under, at)?;
+    }
+    Ok(())
+}
+
+/// The layers of `doc` that copy layer `id` in instances, or copy such a copy (nested instances).
+fn copies_of(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    let mut of = BTreeSet::from([id]);
+    let mut found = Vec::new();
+    loop {
+        let more: Vec<NodeId> = doc.nodes().filter(|n| n.source.is_some_and(|s| of.contains(&s)) && !of.contains(&n.id)).map(|n| n.id).collect();
+        if more.is_empty() {
+            return found;
+        }
+        of.extend(&more);
+        found.extend(more);
+    }
+}
+
+/// The new text being edited took the place of layer `path` of `from` (Text on a path): left
+/// empty, it gives the path back ([`end`]).
+pub(crate) fn took_place_of(s: &mut Session, path: NodeId, from: Arc<Document>) -> Result<()> {
+    let ds = s.ds_mut()?;
+    if let Some(te) = &mut ds.text_edit {
+        te.replaced = Some((path, from));
+    }
+    hold_session(ds);
+    Ok(())
+}
+
+/// Whether layer `id` of `doc` is a text with characters to show.
+pub(crate) fn has_characters(doc: &Document, id: NodeId) -> bool {
+    doc.node(id).and_then(|n| n.kind.text()).is_some_and(|t| !t.characters.trim().is_empty())
+}
+
+/// Editing variants together: the text of `id` goes to the matching layers of the other variants,
+/// in the editing session's undo step (cancelling the edit puts the start back, theirs included).
+fn mirror_to_variants(s: &mut Session, id: NodeId) -> Result<()> {
+    let ds = s.ds_mut()?;
+    if ds.view.variant_multi_edit
+        && let Some(start) = ds.interaction.as_ref().map(|it| it.doc.clone())
+    {
+        let typed = ds.doc.clone();
+        let doc = ds.doc_mut();
+        crate::components::mirror_variant_edits(doc, &start, crate::components::VariantEdit { text: Some(id), ..Default::default() });
+        crate::normalize(doc, &typed);
+    }
+    Ok(())
+}
+
+/// Close the editing session so far as one undo step, as [`end`] does (the text goes to the other
+/// variants when they are edited together), and stay in the text with its caret and selection:
+/// an edit made beside the typing (a selected range's fill opacity) is then a step of its own.
+/// [`resume`] opens the next session. A widget's editable field is left alone, as its value goes
+/// to its plugin only when editing ends: `false` then, and when nothing is being edited.
+pub fn checkpoint(s: &mut Session) -> Result<bool> {
+    let Some(te) = s.ds()?.text_edit.clone() else { return Ok(false) };
+    if is_widget_field(s) {
+        return Ok(false);
+    }
+    mirror_to_variants(s, te.id)?;
+    s.commit_interaction()?;
+    Ok(true)
+}
+
+/// Open the editing session of the text being edited again (one undo step when it ends), after
+/// [`checkpoint`] and an edit of its own; nothing while another edit is open.
+pub fn resume(s: &mut Session) -> Result<()> {
+    if s.ds()?.text_edit.is_some() && s.ds()?.interaction.is_none() {
+        s.begin_interaction("Edit text")?;
+        hold_session(s.ds_mut()?);
+    }
+    Ok(())
+}
+
+/// The gesture open (an edit's, or one a text put on a path began) holds the editing session of
+/// the text being edited.
+fn hold_session(ds: &mut crate::doc_state::DocState) {
+    let te = ds.text_edit.clone();
+    if let Some(it) = &mut ds.interaction {
+        it.edits_text = te;
+    }
+}
+
+/// Whether the text being edited is a widget's editable field, whose value its plugin sets when
+/// editing ends (`widget.setText`).
+pub fn is_widget_field(s: &Session) -> bool {
+    let Some(te) = s.ds().ok().and_then(|d| d.text_edit.as_ref()) else { return false };
+    s.doc().is_ok_and(|d| crate::widgets::field_of(d, te.id).is_some())
 }
 
 fn range(te: &TextEdit) -> (usize, usize) {
@@ -236,8 +411,13 @@ fn edit(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit)) -> Result
 /// document untouched, so an IME deletion that finds nothing to delete does not cancel an
 /// in-progress composition.
 fn edit_if(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit) -> bool) -> Result<bool> {
+    let Some(mut te) = s.ds()?.text_edit.clone() else { return Err(EngineError::Other("not editing text".into())) };
+    // Typing after a range's slider click starts another text step, even inside the double-click interval.
+    if s.ds()?.interaction.as_ref().is_some_and(|edit| edit.control_click.is_some()) {
+        s.commit_interaction()?;
+    }
+    resume(s)?;
     let ds = s.ds_mut()?;
-    let Some(mut te) = ds.text_edit.clone() else { return Err(EngineError::Other("not editing text".into())) };
     let before = ds.doc.clone();
     let doc = ds.doc_mut();
     let n = doc.get_mut(te.id)?;
@@ -411,6 +591,28 @@ fn insert_model(s: &mut Session, text: &str, ime_commit: bool) -> Result<ImeInse
     Ok(outcome)
 }
 
+/// Type an @mention of `name` in place of the selection, or of the `@query` typed just before the
+/// caret: `@name` as one mention run styled by `look`, then a space (the caret goes after it).
+pub fn insert_mention(s: &mut Session, name: &str, look: impl Fn(&mut figcraft_doc::TextStyle)) -> Result<()> {
+    edit(s, |t, te| {
+        let (mut a, b) = range(te);
+        if a == b
+            && let Some((at, _)) = t.mention_trigger(a)
+        {
+            a = at;
+        }
+        let typed = format!("@{name}");
+        let end = a + typed.chars().count();
+        t.replace_range(a, b, &typed);
+        t.mark_mention(a, end, name, &look);
+        if t.characters.chars().nth(end) != Some(' ') {
+            t.replace_range(end, end, " ");
+        }
+        te.caret = end + 1;
+        te.anchor = te.caret;
+    })
+}
+
 /// The largest number a typed `N. ` can start a numbered list at.
 const MAX_TYPED_LIST_START: u32 = 9999;
 
@@ -562,16 +764,17 @@ fn reading_order(doc: &Document, ids: Vec<NodeId>) -> Vec<NodeId> {
 
 /// The kind of word char `i` belongs to: 0 for spaces and punctuation, else its script, so a word
 /// ends where the script changes (Han, hiragana, katakana and Hangul runs are words of their own in
-/// text without spaces). Combining marks and voicing marks belong to the char before them.
+/// text without spaces). Combining marks, voicing marks and soft hyphens belong to the char before them.
 fn word_class(chars: &[char], mut i: usize) -> u8 {
     while i > 0
         && chars.get(i).is_some_and(
-            // Combining marks, and the Thai vowels and tone marks written above and below a
+            // The soft hyphen, combining marks, and the Thai vowels and tone marks written above and below a
             // letter (U+0E31, U+0E34–0E3A, U+0E47–0E4E), which aren't alphanumeric themselves.
             |c| {
                 matches!(
                     *c as u32,
-                    0x0300..=0x036F
+                    0x00AD
+                        | 0x0300..=0x036F
                         | 0x0E31
                         | 0x0E34..=0x0E3A
                         | 0x0E47..=0x0E4E
@@ -721,7 +924,7 @@ pub fn key(s: &mut Session, key: &str, shift: bool, word: bool, line: bool) -> R
         // Plain arrows move on screen through right-to-left runs, by char elsewhere.
         "Left" | "Right" => match layout.as_ref().and_then(|l| l.visual_step(cur, key == "Right")) {
             Some(i) => i.min(n),
-            None => figcraft_text::grapheme_step(&t.characters, cur, key == "Right").min(n),
+            None => figcraft_text::caret_step(&t.characters, cur, key == "Right", layout.as_deref()).min(n),
         },
         "Home" if line => 0,
         "End" if line => n,
@@ -1150,22 +1353,89 @@ pub fn insert_rich(s: &mut Session, rich: &RichText) -> Result<()> {
             (*from, *to, style)
         })
         .collect();
+    let spans = whole_mentions(&rich.text, spans);
     edit(s, |t, te| {
         let (a, b) = range(te);
         t.replace_range(a, b, &rich.text);
-        for (from, to, style) in &spans {
+        // Mentions go on as runs of their own, after the rest (which may take the whole text as its
+        // base style), each with a key no mention of this text has.
+        let first = t.next_mention_key();
+        let (mentions, rest): (Vec<_>, Vec<_>) = spans.iter().partition(|(_, _, st)| st.mention.is_some());
+        for (from, to, style) in rest {
             t.restyle(a + from, a + to, |x| *x = style.clone());
+        }
+        for (from, to, style) in mentions {
+            let mut style = style.clone();
+            if let Some(m) = style.mention.as_mut() {
+                m.key = first.saturating_add(m.key);
+            }
+            t.restyle_runs(a + from, a + to, |x| *x = style.clone());
         }
         te.caret = a + rich.text.chars().count();
         te.anchor = te.caret;
     })
 }
 
+/// Copied `spans` of `text` with only whole mentions kept: one copied in part (its chars don't read
+/// `@` and its name) is plain text again. The kept ones are numbered 0, 1, … in order as their keys.
+fn whole_mentions(text: &str, mut spans: Vec<(usize, usize, figcraft_doc::TextStyle)>) -> Vec<(usize, usize, figcraft_doc::TextStyle)> {
+    let chars: Vec<char> = text.chars().collect();
+    let same = |a: &figcraft_doc::TextStyle, b: &figcraft_doc::TextStyle| match (&a.mention, &b.mention) {
+        (Some(x), Some(y)) => x.name == y.name && x.key == y.key,
+        _ => false,
+    };
+    let mut i = 0;
+    let mut kept = 0;
+    while i < spans.len() {
+        let Some((from, _, style)) = spans.get(i).filter(|sp| sp.2.mention.is_some()).cloned() else {
+            i += 1;
+            continue;
+        };
+        // The spans of one mention (split where it was formatted in part).
+        let mut j = i + 1;
+        while spans.get(j).is_some_and(|sp| spans.get(j - 1).is_some_and(|p| p.1 == sp.0) && same(&sp.2, &style)) {
+            j += 1;
+        }
+        let to = spans.get(j - 1).map_or(from, |sp| sp.1);
+        let name = style.mention.as_ref().map(|m| m.name.as_str()).unwrap_or_default();
+        let whole = chars.get(from..to).is_some_and(|c| c.first() == Some(&'@') && c.iter().skip(1).copied().eq(name.chars()));
+        for sp in spans.iter_mut().take(j).skip(i) {
+            match sp.2.mention.as_mut() {
+                Some(m) if whole => m.key = kept,
+                _ => sp.2.unmention(),
+            }
+        }
+        kept += u32::from(whole);
+        i = j;
+    }
+    spans
+}
+
 /// The selected range while editing (for styling commands), or None.
 pub fn selected_range(s: &Session) -> Option<(NodeId, usize, usize)> {
-    let te = s.ds().ok()?.text_edit.clone()?;
-    let (a, b) = range(&te);
+    let te = s.ds().ok()?.text_edit.as_ref()?;
+    let (a, b) = range(te);
     Some((te.id, a, b))
+}
+
+/// The character range shown by formatting controls. At a caret in mixed text, use the run
+/// to its left (the first run at the start), as for the caret's own appearance.
+pub fn styling_range(s: &Session) -> Option<(NodeId, usize, usize)> {
+    styling_range_in(s, s.ds().ok()?.document_itself())
+}
+
+pub(crate) fn styling_range_in(s: &Session, doc: &Document) -> Option<(NodeId, usize, usize)> {
+    let selected @ (id, a, b) = selected_range(s)?;
+    if a == b
+        && let Some(t) = doc.node(id)?.kind.text()
+        && !t.runs.is_empty()
+    {
+        let at = a.saturating_sub(1);
+        if let Some((start, end, _)) = t.spans().into_iter().find(|(start, end, _)| *start <= at && at < *end) {
+            return Some((id, start, end));
+        }
+    }
+    Some(selected)
 }
 
 #[cfg(test)]

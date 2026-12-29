@@ -277,7 +277,7 @@ fn letting_a_handle_go_over_the_toolbar_makes_nothing() {
     u.frame(vec![]);
     let before = u.app.session.doc().unwrap().ids().count();
     let from = handle(&u, "below").expect("a handle below").center();
-    let to = crate::toolbar::pill_rect(u.app.canvas.rect, crate::toolbar::bar_width(&u.app)).center();
+    let to = crate::toolbar::bar_rect(&u.app, &u.ctx).center();
     u.drag_to(from, to);
     let_go(&mut u, to);
     assert_eq!(u.app.session.doc().unwrap().ids().count(), before, "nothing made behind the toolbar");

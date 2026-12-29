@@ -112,10 +112,10 @@ fn spotlight_banner_and_your_avatar_menu() {
     assert!(h.app.session.live().spotlighting);
     assert_eq!(h.app.session.live().follow, None);
     let shapes = h.frames(2);
-    assert!(has_text(&shapes, "You're spotlighting: everyone follows your view"));
+    assert!(has_text(&shapes, "You're spotlighting: others are asked to follow your view"));
     h.click(text_center(&shapes, "Stop"));
     assert!(!h.app.session.live().spotlighting);
-    assert!(!has_text(&h.frames(2), "You're spotlighting: everyone follows your view"));
+    assert!(!has_text(&h.frames(2), "You're spotlighting: others are asked to follow your view"));
 }
 
 #[test]
@@ -155,4 +155,25 @@ fn holding_the_emote_key_in_a_design_files_session_plays_an_emote_for_everyone()
     let shapes = h.frames(2);
     assert!(h.app.session.ds().unwrap().emotes.iter().any(|b| b.emote == Emote::Fire && b.by.as_deref() == Some("Hana")));
     assert!(has_text(&shapes, "Hana"));
+}
+
+/// Turning off following spotlights from the Actions palette by keyboard is spoken: its message is
+/// a polite live region.
+#[test]
+fn not_following_spotlights_from_the_keyboard_is_announced() {
+    use egui::accesskit::{Live, Role};
+    let mut u = crate::layers_drag_tests::Ui::new(figcraft_engine::Session::new());
+    u.ctx.enable_accesskit();
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.app.ui.palette = Some("Follow when someone spotlights".into());
+    u.frame(vec![]);
+    crate::shortcuts_tests::press(&mut u, Key::Enter, Modifiers::NONE);
+    assert!(!u.app.session.prefs.follow_spotlight, "Enter ran the command");
+    u.frame(vec![]);
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let said = "Following spotlights off: your view stays when someone spotlights";
+    assert!(
+        update.nodes.iter().any(|(_, n)| n.role() == Role::Status && n.live() == Some(Live::Polite) && n.label() == Some(said)),
+        "the new state is a live region"
+    );
 }

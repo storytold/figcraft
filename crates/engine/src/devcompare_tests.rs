@@ -222,6 +222,44 @@ fn snapshots_are_saved_and_old_files_open() {
 }
 
 #[test]
+fn completed_frames_keep_their_status_and_show_a_reopened_change_until_resolved() {
+    let mut s = Session::new();
+    let sc = screen(&mut s);
+    ex(&mut s, "node.set", json!({"id": sc.frame, "props": {"devStatus": "completed"}}));
+    ex(&mut s, "text.set", json!({"id": sc.title, "characters": "Hello"}));
+    let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+    let (back, _) = figcraft_format::load_bytes(&bytes).unwrap();
+    let n = back.node(sc.frame).unwrap();
+    assert_eq!(n.dev_status, DevStatus::Completed, "the status stays");
+    assert!(n.has_dev_change(), "and shows as changed");
+    let c = compare(&back, sc.frame);
+    assert!(c.snapshot && texts(&c, sc.title).iter().any(|t| t.contains("Welcome")), "the earlier text shows: {c:?}");
+    ex(&mut s, "dev.resolveChange", json!({"ids": [sc.frame]}));
+    let n = node(&s, sc.frame);
+    assert!(n.dev_status == DevStatus::Completed && !n.dev_changed, "resolving keeps it completed, unchanged");
+    assert!(s.doc().unwrap().dev_snapshots.is_empty());
+}
+
+#[test]
+fn a_status_set_with_an_edit_starts_from_the_edited_design() {
+    let mut s = Session::new();
+    let sc = screen(&mut s);
+    let sec = idv(&ex(&mut s, "node.create", json!({"type": "section", "x": -50, "y": -50, "width": 600, "height": 500})));
+    ex(&mut s, "node.reparent", json!({"ids": [sc.frame], "parent": sec}));
+    ex(&mut s, "node.set", json!({"ids": [sec, sc.frame], "props": {"devStatus": "readyForDev"}}));
+    assert!(!node(&s, sc.frame).dev_changed && !node(&s, sec).dev_changed);
+    // Resizing and completing in one step: the frame starts over, the section around it changed.
+    ex(&mut s, "node.set", json!({"id": sc.frame, "props": {"width": 420, "devStatus": "completed"}}));
+    assert!(!node(&s, sc.frame).dev_changed, "completing sets the baseline");
+    assert!(node(&s, sec).dev_changed, "the enclosing section still sees the resize");
+    assert!(!s.doc().unwrap().dev_snapshots.contains_key(&sc.frame));
+    // The next edit is a change, compared with the width the completion set.
+    ex(&mut s, "node.set", json!({"id": sc.frame, "props": {"width": 440}}));
+    assert!(node(&s, sc.frame).has_dev_change());
+    assert_eq!(texts(&compare(s.doc().unwrap(), sc.frame), sc.frame), vec!["width 420 → 440"]);
+}
+
+#[test]
 fn damaged_snapshots_are_ignored() {
     let mut s = Session::new();
     let sc = screen(&mut s);

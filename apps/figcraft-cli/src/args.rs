@@ -59,6 +59,17 @@ pub enum Command {
     Perf(PerfArgs),
 }
 
+/// `run --help` ends with this; a test runs the script in it.
+const RUN_EXAMPLE: &str = r#"Using an earlier step's result:
+  Name a step with "as"; in a later step, {"$ref": "name"} is the id that step returned.
+
+[
+  {"command": "node.create", "as": "card",
+   "params": {"type": "frame", "width": 200, "height": 100}},
+  {"command": "node.create",
+   "params": {"type": "rectangle", "parent": {"$ref": "card"}, "width": 40, "height": 40}}
+]"#;
+
 /// The folders a file subcommand may touch. Without either flag it reads and writes as the user
 /// who started it; with one, reads are allowed only inside a read or write root and writes only
 /// inside a write root, so a read root alone denies writing altogether.
@@ -154,7 +165,7 @@ pub struct ExportArgs {
     #[arg(long, value_name = "bestEffort|exact|ignore", value_parser = vd_compat, default_value = "bestEffort")]
     pub vd_compat: VdCompat,
     /// Write nothing and fail (exit 1, listing why) when the export would leave out or change
-    /// content. For fig, jam, penpot, xml and webm, the formats that report what they can't hold
+    /// content. For fig, jam, penpot, xml, mp4 and webm, the formats that report what they can't hold
     #[arg(long)]
     pub strict: bool,
     /// Write PNGs in the folders an app project reads, at the scales it wants: flat (one file per
@@ -236,6 +247,7 @@ pub struct RenderArgs {
 /// The script is a JSON array (or JSON lines) of {"command": id, "params": {...}}, run as one
 /// all-or-nothing undo step.
 #[derive(Args)]
+#[command(after_help = RUN_EXAMPLE)]
 pub struct RunArgs {
     /// The script to run
     #[arg(value_name = "SCRIPT.json|SCRIPT.jsonl")]
@@ -257,13 +269,21 @@ pub struct RunArgs {
     pub roots: RootArgs,
 }
 
-/// List every command with its label, shortcut, undoable flag (*) and parameters
+/// List command ids and labels by prefix, or show commands with their label, shortcut, undoable
+/// flag (*) and parameters
 #[derive(Args)]
 pub struct CommandsArgs {
-    /// Print JSON
+    /// Show these commands with their parameters (exit 1 for an unknown id)
+    #[arg(value_name = "ID", conflicts_with_all = ["filter", "all"])]
+    pub ids: Vec<String>,
+    /// Every command with its parameters
+    #[arg(long)]
+    pub all: bool,
+    /// Print JSON: every command with its parameters, or the IDs given
     #[arg(long)]
     pub json: bool,
-    /// Only the commands whose id, label or parameters contain this text
+    /// Only the commands whose id or label contains this text (else whose parameters do); a few
+    /// matches show their parameters. With --all or --json, the parameters always count
     #[arg(long, value_name = "TEXT")]
     pub filter: Option<String>,
 }
@@ -296,7 +316,8 @@ pub struct McpArgs {
     /// How long the attached app may take over each request, in seconds (1–600; default 60)
     #[arg(long, value_name = "SECONDS", requires = "attach", value_parser = clap::value_parser!(u64).range(1..=600))]
     pub timeout: Option<u64>,
-    /// Allow a confined headless MCP session to join links on this server and publish to it (repeatable)
+    /// Allow a confined headless MCP session to join links on this server and publish to it (repeatable).
+    /// For a session an app hosts with its own certificate, add the link's pin: wss://host:port/?cert=PIN
     #[arg(long = "automation-allow-server", value_name = "URL", conflicts_with = "attach")]
     pub automation_allow_servers: Vec<String>,
     #[command(flatten)]

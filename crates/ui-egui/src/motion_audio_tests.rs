@@ -250,3 +250,64 @@ fn a_track_says_when_it_is_silent_here() {
     // Only the Windows and macOS builds have a sound output; the rest say why the track is quiet.
     assert_eq!(silent.is_some(), !cfg!(any(windows, target_os = "macos")), "{silent:?}");
 }
+
+/// The light timeline's own colour as the accent: a track's bar, its waveform and its edge still
+/// show on its row, picked or not, as a clip's bar does.
+#[test]
+fn a_track_shows_on_its_row_with_an_accent_the_colour_of_the_timeline() {
+    use crate::theme::{Tokens, over, ratio};
+    let mut u = with_track();
+    u.app.session.execute("view.themeLight", &serde_json::json!({})).unwrap();
+    u.frame(vec![]);
+    let panel = Tokens::get(&u.ctx).panel;
+    let hex = format!("#{:02X}{:02X}{:02X}", panel.r(), panel.g(), panel.b());
+    u.app.session.execute("pref.accentColor", &serde_json::json!({"color": hex})).unwrap();
+    // The file is decoded on a thread of its own: frames until its waveform can be drawn.
+    for _ in 0..100 {
+        u.frame(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let r = bar(&u);
+    // The bar's tint, edge and waveform as painted, and the row's ground under them.
+    let look = |u: &mut Ui| {
+        let out = u.frame_output(vec![]);
+        let t = Tokens::get(&u.ctx);
+        assert!(!t.dark && t.accent == panel, "the accent is the timeline's colour");
+        let shapes = crate::live_tests::flat(&out.shapes);
+        let row_bg = shapes.iter().find_map(|s| match s {
+            egui::Shape::Rect(x) if x.rect.width() > 1000.0 && (x.rect.center().y - r.center().y).abs() < 2.0 && x.rect.height() < 30.0 => {
+                Some(x.fill)
+            }
+            _ => None,
+        });
+        let ground = row_bg.map_or(t.panel, |c| over(c, t.panel));
+        let near = |x: Rect| (x.center() - r.center()).length() < 2.0 && x.height() > 20.0 && x.width() < 1000.0;
+        let fill = shapes.iter().find_map(|s| match s {
+            egui::Shape::Rect(x) if near(x.rect) && x.fill.a() > 0 => Some(x.fill),
+            _ => None,
+        });
+        let edge = shapes.iter().find_map(|s| match s {
+            egui::Shape::Rect(x) if near(x.rect) && x.stroke.width > 0.0 => Some(x.stroke.color),
+            _ => None,
+        });
+        let wave = shapes.iter().find_map(|s| match s {
+            egui::Shape::LineSegment { points, stroke } if r.contains(points[0]) && r.contains(points[1]) => Some(stroke.color),
+            _ => None,
+        });
+        (ground, fill.expect("the bar is filled"), edge.expect("the bar has an edge"), wave.expect("the waveform is drawn"), row_bg.is_some())
+    };
+    for picked in [false, true] {
+        if picked {
+            u.frame(vec![Event::PointerMoved(r.center())]);
+            u.frame(vec![Event::PointerButton { pos: r.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+            u.frame(vec![Event::PointerButton { pos: r.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+            u.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+        }
+        let (ground, fill, edge, wave, painted) = look(&mut u);
+        assert_eq!(painted, picked, "the picked track's row takes the selection tint");
+        let bar_fill = over(fill, ground);
+        assert!(ratio(bar_fill, ground) >= 1.2, "picked {picked}: the bar's tint shows on its row");
+        assert!(ratio(edge, ground) >= 3.0, "picked {picked}: the bar's edge reads on its row");
+        assert!(ratio(wave, bar_fill) >= 3.0, "picked {picked}: the waveform reads on the bar");
+    }
+}

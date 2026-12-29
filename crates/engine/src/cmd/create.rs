@@ -249,6 +249,15 @@ pub fn kind_for(t: &str) -> Option<(NodeKind, &'static str)> {
     })
 }
 
+/// Make `node` a Markdown document of `source`. A name the caller chose (`named`), even
+/// "Document 3", is marked as given by hand, so Rename layers keeps it.
+fn init_document(node: &mut Node, source: String, named: bool) {
+    crate::markdown_doc::init(node, source);
+    if named {
+        super::edit::rename_content::mark_named(node);
+    }
+}
+
 fn create_kind(s: &mut Session, p: &Value, t: &str) -> Result<Value> {
     let mut p = p.clone();
     if let Some(o) = p.as_object_mut() {
@@ -477,11 +486,10 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let name = string(p, "name").unwrap_or_else(|| {
-        if let NodeKind::Text(td) = &kind {
-            let first: String = td.characters.lines().next().unwrap_or("").chars().take(64).collect();
-            if !first.trim().is_empty() {
-                return first;
-            }
+        if let NodeKind::Text(td) = &kind
+            && let Some(first) = super::props::text_layer_name(&td.characters)
+        {
+            return first;
         }
         if matches!(base, "Frame" | "Section" | "Component" | "Group" | "Document") {
             s.doc().map(|d| d.next_name(base)).unwrap_or_else(|_| base.to_string())
@@ -505,7 +513,7 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
         node.stroke.cap_end = StrokeCap::LineArrow;
     }
     if base == "Document" {
-        crate::markdown_doc::init(&mut node, markdown.unwrap_or_default());
+        init_document(&mut node, markdown.unwrap_or_default(), string(p, "name").is_some());
     }
     if let NodeKind::Text(_) = node.kind
         && let Some((tw, th)) = figcraft_text::auto_size(&node)

@@ -105,13 +105,18 @@ mod tests {
             args(&["-V"]),
             args(&["--launch-profile", NIGHTLY_V1_CONTRACT, "--profile-root", absolute(), "--version"]),
             args(&["--launch-profile", NIGHTLY_V1_CONTRACT, "--profile-root", absolute(), "-V"]),
-            args(&["--launch-profile", NIGHTLY_V1_CONTRACT, "--profile-root", absolute(), "--", "--version"]),
             args(&["--profile-root", absolute(), "--launch-profile", NIGHTLY_V1_CONTRACT, "--version"]),
         ] {
             let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv.clone(), &StartupOptions::new()).unwrap();
             assert!(launch.is_version_query(), "{argv:?}");
         }
-        for argv in [args(&[]), args(&["--", "--version"]), args(&["a.figcraft"])] {
+        // After the launcher's `--`, `--version` is a file name: craft-nightly keeps the separator.
+        for argv in [
+            args(&[]),
+            args(&["--", "--version"]),
+            args(&["a.figcraft"]),
+            args(&["--launch-profile", NIGHTLY_V1_CONTRACT, "--profile-root", absolute(), "--", "--version"]),
+        ] {
             let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv.clone(), &StartupOptions::new()).unwrap();
             assert!(!launch.is_version_query(), "{argv:?}");
         }

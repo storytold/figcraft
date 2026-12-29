@@ -21,6 +21,26 @@ fn json_of(doc: &Document) -> String {
     figcraft_format::to_json(doc).unwrap().to_string()
 }
 
+/// `json` with every layer's `guid` removed: two builds mint different tokens, so build-to-build
+/// determinism is about the design, not the tokens.
+fn tokenless_json(json: &str) -> String {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                o.remove("guid");
+                for c in o.values_mut() {
+                    strip(c);
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut v: Value = serde_json::from_str(json).unwrap();
+    strip(&mut v);
+    v.to_string()
+}
+
 fn count(doc: &Document, f: impl Fn(&NodeKind) -> bool) -> usize {
     doc.ids().filter(|id| doc.node(*id).is_some_and(|n| f(&n.kind))).count()
 }
@@ -34,7 +54,7 @@ fn every_template_builds_a_valid_document_the_same_every_time() {
         assert_eq!(doc.name, t.name);
         assert_eq!(doc.current_page, doc.first_page(), "{}: opens on its first page", t.id);
         assert!(doc.ids().count() > 40, "{}: has content", t.id);
-        assert_eq!(json_of(&doc), json_of(&built(t.id)), "{}: two builds differ", t.id);
+        assert_eq!(tokenless_json(&json_of(&doc)), tokenless_json(&json_of(&built(t.id))), "{}: two builds differ", t.id);
         // Real content: shared styles on its layers, and auto layout.
         assert!(doc.styles.len() >= 6, "{}", t.id);
         assert!(doc.ids().any(|id| doc.node(id).is_some_and(|n| n.styles.fill.is_some() || n.styles.text.is_some())), "{}", t.id);
@@ -67,7 +87,10 @@ fn templates_use_the_features_they_show() {
     let sets = |d: &Document| count(d, |k| matches!(k, NodeKind::ComponentSet { .. }));
     let app = built("mobile-app");
     assert!(components(&app) >= 4 && sets(&app) == 1 && instances(&app) >= 7);
-    assert!(matches!(&app.node(app.first_page().unwrap()).unwrap().kind, NodeKind::Page { flows, .. } if flows.len() == 1), "a prototype flow");
+    assert!(
+        matches!(&app.node(app.first_page().unwrap()).unwrap().kind, NodeKind::Page { flows, .. } if flows.len() == 1 && flows[0].name == "Onboarding"),
+        "one named prototype flow"
+    );
     assert!(app.ids().filter(|id| app.node(*id).is_some_and(|n| !n.interactions.is_empty())).count() >= 5, "prototype links");
     let ds = built("design-system");
     assert_eq!(ds.variables.collections.len(), 2);
@@ -214,13 +237,15 @@ fn junk_never_panics_or_opens_anything() {
     }
 }
 
-/// Building is fast enough to do on a click: each template well under a second even in an
-/// unoptimised build on a busy machine (a release build takes a few milliseconds).
+/// Building is fast enough to do on a click: a release build takes a few milliseconds per
+/// template. The budget (10 s, or 30 s under coverage) is loose on purpose, since an unoptimised
+/// build on a busy shared machine can take several seconds; it only guards against a runaway build.
 #[test]
 fn building_stays_within_its_time_budget() {
     // Coverage instrumentation (cargo llvm-cov sets this) on shared runners slows the build
     // by an unpredictable factor, so it gets a looser budget that still catches a runaway build.
-    let budget = std::time::Duration::from_secs(if std::env::var_os("LLVM_PROFILE_FILE").is_some() { 30 } else { 3 });
+    // Plain debug builds on a busy shared runner have taken 3.6 s for "dashboard", so 10 s.
+    let budget = std::time::Duration::from_secs(if std::env::var_os("LLVM_PROFILE_FILE").is_some() { 30 } else { 10 });
     // Indexing the fonts (in `built`) is not part of the budget.
     built("icon-set");
     for t in TEMPLATES {

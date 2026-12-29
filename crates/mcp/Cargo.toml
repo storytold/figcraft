@@ -25,3 +25,5 @@ craft-control = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 image = { workspace = true }
+# Tests write a sound file to place on the timeline and read the sound of the video exported.
+figcraft-format = { workspace = true, features = ["test-support"] }

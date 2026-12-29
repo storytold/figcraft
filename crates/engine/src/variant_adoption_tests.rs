@@ -260,6 +260,30 @@ fn drag_to(s: &mut Session, layer: NodeId, x: f64, y: f64) -> crate::Result<()> 
 }
 
 #[test]
+fn a_layer_that_filled_its_parent_still_fills_the_variant_it_was_dragged_into() {
+    let mut s = Session::new();
+    let set = set(&mut s);
+    ex(&mut s, "node.set", json!({"id": set, "props": {"width": 300, "height": 300}}));
+    let row = id(&ex(&mut s, "frame.create", json!({"x": 600, "y": 0, "width": 300, "height": 40})));
+    ex(&mut s, "node.set", json!({"id": row, "props": {"layout": "horizontal", "padding": 0, "gap": 0}}));
+    let rect = id(&ex(&mut s, "shape.rectangle", json!({"parent": row, "width": 50, "height": 20})));
+    ex(&mut s, "node.set", json!({"id": rect, "props": {"sizingH": "fill"}}));
+    // The layer selected, so the press on it drags it, not its frame.
+    ex(&mut s, "select.set", json!({"ids": [rect]}));
+    let into = s.doc().unwrap().bounds_of(&[set]).unwrap();
+    drag_to(&mut s, rect, into.x0 + 220.0, into.y0 + 220.0).unwrap();
+    let doc = s.doc().unwrap();
+    let wrapper = doc.node(rect).unwrap().parent.unwrap();
+    assert!(matches!(doc.node(wrapper).unwrap().kind, NodeKind::Component { .. }), "{:?}", doc.node(wrapper).unwrap().kind);
+    assert_eq!(doc.node(wrapper).unwrap().parent, Some(set));
+    // The wrapper stretches it, so resizing the variant resizes the layer with it.
+    ex(&mut s, "node.set", json!({"id": wrapper, "props": {"width": 180}}));
+    let doc = s.doc().unwrap();
+    let (w, r) = (doc.node(wrapper).unwrap().width, doc.node(rect).unwrap().width);
+    assert!((w - 180.0).abs() < 0.5 && (w - r).abs() < 0.5, "variant {w} wide, its layer {r}");
+}
+
+#[test]
 fn a_layer_dragged_into_an_auto_layout_set_becomes_a_variant() {
     let mut s = Session::new();
     let set = set(&mut s);
@@ -387,6 +411,6 @@ fn a_plain_layer_named_like_a_variant_is_not_one() {
     let wanted = std::collections::BTreeMap::from([("State".to_string(), "Pill".to_string())]);
     let found = crate::components::find_variant(doc, set, &wanted);
     assert!(found.is_some_and(|f| f != rect), "{found:?}");
-    let found = crate::components::find_variant_changing(doc, set, &wanted, &["State".to_string()]);
+    let found = crate::components::find_variant_keeping(doc, set, &wanted, &wanted);
     assert!(found.is_some_and(|f| f != rect), "{found:?}");
 }

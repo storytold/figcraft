@@ -59,7 +59,11 @@ fn row_under_search(u: &mut Ui, name: &str) -> (f64, f64, f64) {
     let out = u.frame_output(vec![]);
     let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
     let row = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::RadioButton && n.label() == Some(name)).expect("the row");
-    let search = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::TextInput).expect("the search field");
+    let search = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.role() == Role::TextInput && n.label() == Some("Search color styles and variables"))
+        .expect("the search field");
     let (r, s) = (row.bounds().expect("row bounds"), search.bounds().expect("search bounds"));
     (r.y0, r.y1, s.y1)
 }
@@ -120,6 +124,12 @@ fn with_a_style_linked_too_the_picker_opens_at_the_variable() {
     u.app.session.doc_mut().unwrap().get_mut(r).unwrap().bound.insert("fill".into(), v);
     let n = u.app.session.doc().unwrap().node(r).unwrap().clone();
     assert!(n.styles.fill.is_some() && !n.bound.is_empty(), "both links: {:?} {:?}", n.styles.fill, n.bound);
+    // One row: the variable's name in the paint's row, no row of the style above it (#3624).
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let style_row = nodes.iter().any(|(_, n)| n.label() == Some("Detach style"));
+    assert!(!style_row, "the style has no row of its own (Detach style is in the row's menu)");
     let p = chip(&mut u, "text/secondary");
     click(&mut u, p);
     u.frame(vec![]);

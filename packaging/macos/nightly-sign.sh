@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Trusted signing step for the Apple-silicon Nightly, the stable release's macOS signing route
+# Trusted signing step for the macOS Nightly, the stable release's macOS signing route
 # (import-cert.sh, then package.sh's codesign, notarytool and stapler steps):
 #
 #   nightly-sign.sh --arch aarch64 --input /abs/figcraft-<version>-macos-aarch64-nightly.zip \
@@ -34,9 +34,10 @@ while [[ $# -gt 0 ]]; do
     *) mac_nightly_die "unsupported argument: $1" ;;
   esac
 done
-[[ "$ARCH" == aarch64 ]] || mac_nightly_die 'only --arch aarch64 is supported'
+mac_nightly_cpu "$ARCH" >/dev/null || mac_nightly_die 'expected --arch aarch64 or x86_64'
 [[ "$INPUT" == /* && "$OUTPUT" == /* ]] || mac_nightly_die '--input and --output must be absolute paths'
 NAME="$(basename -- "$INPUT")"
+[[ "$NAME" == *"-macos-$ARCH-nightly.zip" ]] || mac_nightly_die 'archive architecture differs from --arch'
 VERSION="$(mac_nightly_version_from_asset "$NAME")" || mac_nightly_die 'the input is not a prepared Nightly archive name'
 [[ "$(basename -- "$OUTPUT")" == "$NAME" ]] || mac_nightly_die 'the output must keep the archive name'
 [[ -f "$INPUT" && ! -L "$INPUT" ]] || mac_nightly_die 'the input must be a regular file'
@@ -65,12 +66,12 @@ if ! { [[ "$IDENTITY" =~ ^[0-9A-F]{40}$ ]] && mac_nightly_keychain_is_ours "$KEY
 fi
 mac_nightly_identity_is_team "$(security find-identity -v -p codesigning "$KEYCHAIN" | grep -F " $IDENTITY " || true)" "$IDENTITY" "$APPLE_TEAM_ID" \
   || mac_nightly_die "the imported identity is not a Developer ID Application of team $APPLE_TEAM_ID"
-echo "==> FigCraft Nightly $VERSION for macOS (aarch64), identity: $IDENTITY"
+echo "==> FigCraft Nightly $VERSION for macOS ($ARCH), identity: $IDENTITY"
 
 # ---- the unsigned bundle ---------------------------------------------------------------------------
 mac_nightly_check_zip_entries "$INPUT"
 ditto -x -k --norsrc --noextattr "$INPUT" "$WORK/payload"
-mac_nightly_check_bundle "$WORK/payload" "$VERSION"
+mac_nightly_check_bundle "$WORK/payload" "$VERSION" "$ARCH"
 APP="$WORK/payload/$MAC_NIGHTLY_APP"
 
 # ---- package.sh's signing and notarization, with a required Developer ID ---------------------------
@@ -125,7 +126,7 @@ staple "$APP"
 # ---- the final archive, checked as the Launcher unpacks it -----------------------------------------
 ditto -c -k --norsrc --noextattr --noacl --keepParent "$APP" "$WORK/final.zip"
 ditto -x -k --norsrc --noextattr "$WORK/final.zip" "$WORK/check"
-mac_nightly_check_bundle "$WORK/check" "$VERSION"
+mac_nightly_check_bundle "$WORK/check" "$VERSION" "$ARCH"
 CHECK="$WORK/check/$MAC_NIGHTLY_APP"
 codesign --verify --strict --deep --verbose=2 "$CHECK"
 mac_nightly_check_signature "$(codesign -d --verbose=2 "$CHECK" 2>&1)" "$APPLE_TEAM_ID" \

@@ -5,6 +5,8 @@
 mod agents;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod canvas_pan_release;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod canvas_scrubby_zoom;
 mod comment_open_other_page;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod file_menu_pdf;

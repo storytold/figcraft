@@ -37,6 +37,16 @@ impl ApiKind {
         matches!(self, ApiKind::ClaudeCode | ApiKind::Codex | ApiKind::OpenCode)
     }
 
+    /// The command-line agent this connection runs (craft-agent's name for it).
+    pub fn cli_kind(self) -> Option<craft_agent::CliKind> {
+        match self {
+            ApiKind::ClaudeCode => Some(craft_agent::CliKind::ClaudeCode),
+            ApiKind::Codex => Some(craft_agent::CliKind::Codex),
+            ApiKind::OpenCode => Some(craft_agent::CliKind::OpenCode),
+            ApiKind::OpenAiCompletions | ApiKind::AnthropicMessages => None,
+        }
+    }
+
     /// The program a command-line connection runs.
     pub fn program(self) -> Option<&'static str> {
         match self {
@@ -44,6 +54,16 @@ impl ApiKind {
             ApiKind::Codex => Some("codex"),
             ApiKind::OpenCode => Some("opencode"),
             ApiKind::OpenAiCompletions | ApiKind::AnthropicMessages => None,
+        }
+    }
+}
+
+impl From<craft_agent::CliKind> for ApiKind {
+    fn from(kind: craft_agent::CliKind) -> Self {
+        match kind {
+            craft_agent::CliKind::ClaudeCode => ApiKind::ClaudeCode,
+            craft_agent::CliKind::Codex => ApiKind::Codex,
+            craft_agent::CliKind::OpenCode => ApiKind::OpenCode,
         }
     }
 }
@@ -96,8 +116,8 @@ pub enum Permission {
     /// waits for the person's Allow.
     #[default]
     AskFiles,
-    /// Everything runs at once. File access is confined only when the app was started with
-    /// automation roots; a window opened normally has none.
+    /// Everything runs at once. Files open from and save to the agent folders only (Preferences ›
+    /// AI agents), or the automation roots the app was started with (#3866).
     Auto,
 }
 

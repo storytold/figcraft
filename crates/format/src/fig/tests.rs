@@ -781,6 +781,15 @@ fn a_defined_style_keeps_its_colour_and_takes_no_bindings_from_layers() {
     assert!(style.bound.is_empty(), "{:?}", style.bound);
     // The layer linked with a plain fill keeps it.
     assert_eq!(named(&doc, "Plain").fills.first().and_then(hex).as_deref(), Some("000000"));
+    // The layer that took a variable keeps it, and its white.
+    let bound = named(&doc, "Bound");
+    assert_eq!(bound.fills.first().and_then(hex).as_deref(), Some("FFFFFF"));
+    let white = doc.variables.variables.iter().find(|v| v.name == "white").expect("the variable");
+    assert_eq!(bound.bound.get("fill"), Some(&white.id));
+    // Both still follow the style.
+    for layer in ["Bound", "Plain"] {
+        assert_eq!(named(&doc, layer).styles.fill.as_ref(), Some(&style.id), "{layer}");
+    }
 }
 
 #[test]

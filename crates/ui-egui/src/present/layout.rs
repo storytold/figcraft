@@ -1,4 +1,4 @@
-use super::scroll::{clamp_scroll, page_settings};
+use super::scroll::clamp_scroll;
 use super::{
     Device, DeviceColor, Document, NodeId, OverlayState, Point, Pos2, PresentScale, PresentView, Presenter, Rect, ScrollPosition, Scroller, Vec2,
     anchored_overlay_rect, pos2, vec2,
@@ -106,14 +106,14 @@ fn body_outset(device: &str, size: Vec2, landscape: bool) -> (f32, f32, f32) {
 /// (`Presenter::pan`). The preview pane always fits. A responsive prototype's frame is first
 /// resized to the device's screen, or without a device to the whole area (shown at 100%).
 pub(super) fn layout(p: &mut Presenter, area: Rect, chrome: Chrome, ppp: f32) -> Option<Layout> {
-    let settings = page_settings(p.doc.as_ref()?, p.current);
+    let settings = p.settings(p.doc.as_ref()?);
     let (device, landscape) = (settings.device(), settings.landscape());
     let fills = settings.responsive && device.is_none();
     let whole_area = (f64::from(area.width().round()), f64::from(area.height().round()));
     p.respond_to(settings.responsive.then(|| device.map_or(whole_area, |d| (d.width, d.height))));
-    // The frame at its own size (the display copy is sized to its screen), and whether it has
-    // layers that keep to its screen as it scrolls.
-    let base = p.doc.as_ref()?;
+    // The frame at its own (animated) size (the display copy is sized to its screen), and whether
+    // it has layers that keep to its screen as it scrolls.
+    let base = p.base()?;
     let frame = base.world_bounds(p.current)?;
     let pins = base
         .node(p.current)
@@ -211,6 +211,9 @@ pub(super) struct Chrome {
     /// The width at the right a floating side panel covers below the bar: the prototype is fitted
     /// beside it.
     pub(super) covered_right: f32,
+    /// The pane's Follow button is on: the editor selects and shows each screen the prototype reaches.
+    pub(super) follow: bool,
 }
 
-pub(super) const FULL: Chrome = Chrome { pane: false, bar_h: 40.0, pad: 32.0, round: 0, keys: true, view_only: false, pop: None, covered_right: 0.0 };
+pub(super) const FULL: Chrome =
+    Chrome { pane: false, bar_h: 40.0, pad: 32.0, round: 0, keys: true, view_only: false, pop: None, covered_right: 0.0, follow: false };

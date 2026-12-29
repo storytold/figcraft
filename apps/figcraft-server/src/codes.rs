@@ -21,12 +21,18 @@ const _: () = assert!(STRETCH >= 10_000);
 const MAX_TOKEN: usize = 32;
 
 /// What a link keeps of its join code (`links.json`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sealed {
     /// The stretched code's hash, hex: what a typed code is looked up by.
     pub hash: String,
     /// The link's token, wrapped with the stretched code (hex).
     pub token: String,
+}
+
+impl std::fmt::Debug for Sealed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sealed").field("hash", &"<hidden>").field("token", &"<hidden>").finish()
+    }
 }
 
 /// A typed code, stretched: ready to look links up with (what it is found by, and the pad its
