@@ -452,7 +452,7 @@ impl eframe::App for WebShell {
             let s = &self.fig.session;
             // `collab.publish` publishes the file in front: bring the chosen one there for it (a
             // recovered file may be behind), then put back the one you had.
-            if let Some((uid, params)) = workspace.step(s.docs.iter().map(|d| d.uid), s.live.iter())
+            if let Some((uid, params)) = workspace.next_publish(s)
                 && let Some(index) = s.docs.iter().position(|d| d.uid == uid)
             {
                 let front = s.active;

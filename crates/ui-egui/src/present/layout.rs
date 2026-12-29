@@ -1,4 +1,4 @@
-use super::scroll::{clamp_scroll, page_settings};
+use super::scroll::clamp_scroll;
 use super::{
     Device, DeviceColor, Document, NodeId, OverlayState, Point, Pos2, PresentScale, PresentView, Presenter, Rect, ScrollPosition, Scroller, Vec2,
     anchored_overlay_rect, pos2, vec2,
@@ -106,7 +106,7 @@ fn body_outset(device: &str, size: Vec2, landscape: bool) -> (f32, f32, f32) {
 /// (`Presenter::pan`). The preview pane always fits. A responsive prototype's frame is first
 /// resized to the device's screen, or without a device to the whole area (shown at 100%).
 pub(super) fn layout(p: &mut Presenter, area: Rect, chrome: Chrome, ppp: f32) -> Option<Layout> {
-    let settings = page_settings(p.doc.as_ref()?, p.current);
+    let settings = p.settings(p.doc.as_ref()?);
     let (device, landscape) = (settings.device(), settings.landscape());
     let fills = settings.responsive && device.is_none();
     let whole_area = (f64::from(area.width().round()), f64::from(area.height().round()));

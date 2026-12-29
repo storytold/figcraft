@@ -23,6 +23,15 @@ fn headings_paragraphs_and_fenced_code_read_as_blocks() {
 }
 
 #[test]
+fn indented_fence_like_lines_stay_inside_fenced_code() {
+    for fence in ["```", "~~~"] {
+        let source = format!("{fence}rs\nlet before = 1;\n    {fence}\n\t{fence}\nlet after = 2;\n   {fence}\nOutside");
+        let code = format!("let before = 1;\n    {fence}\n\t{fence}\nlet after = 2;");
+        assert_eq!(md_blocks(&source), vec![MdBlock::Code { language: CodeLanguage::Rust, code }, MdBlock::Paragraph("Outside".into())]);
+    }
+}
+
+#[test]
 fn what_starts_no_block_shows_as_written() {
     let src = "#hashtag\n> a quote\n\n---\n\n    # indented";
     assert_eq!(

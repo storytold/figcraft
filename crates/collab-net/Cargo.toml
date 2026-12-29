@@ -20,6 +20,8 @@ base64 = { workspace = true }
 
 # Native transport: blocking tungstenite with a reader and a writer thread per connection.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# What a router says when it is asked for a port (`portmap/soap.rs`): already in the tree through usvg.
+roxmltree = "0.21"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # `wss://`: TLS with ring as the crypto provider, the public root certificates of webpki-roots
 # compiled in and the operating system's certificate store read (no OpenSSL). Over our own split
@@ -50,5 +52,7 @@ web-sys = { version = "0.3", features = [
 windows-registry = "0.6"
 
 [dev-dependencies]
+# A router's compressed answers in the port tests; the version ureq reads them with.
+flate2 = { workspace = true }
 proptest = { workspace = true }
 serde_json = { workspace = true }

@@ -306,7 +306,7 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    break inside Latin words, kinsoku to JIS X 4051 for closing and opening punctuation, small kana
    (halfwidth too), the prolonged sound mark, the iteration marks, the (semi-)voiced sound marks
    and the halfwidth parentheses); Thai, Lao, Khmer and Burmese lines break between words (ICU4X's word
-   dictionaries, its LSTM models in the browser), never after a leading vowel or before a mark; justified text widens each line's spaces but the last line's, and in Chinese, Japanese and Korean text, which has none, the gaps between its characters wherever a line could break, a gap beside a right-to-left word opening beside the word (#1970); a style's metrics from its own font, not a fallback; a letter and
+   dictionaries, its LSTM models in the browser), never after a leading vowel or before a mark; a line can break at a soft hyphen (U+00AD) and then shows a hyphen, elsewhere the character is invisible (#3973); justified text widens each line's spaces but the last line's, and in Chinese, Japanese and Korean text, which has none, the gaps between its characters wherever a line could break, a gap beside a right-to-left word opening beside the word (#1970); a style's metrics from its own font, not a fallback; a letter and
    its combining marks (Vietnamese typed decomposed, say) from one font that has them all; carets, Delete and
    Backspace by grapheme cluster; double-click and word moves by script run; IME composition with
    CJK; vertical trim (cap height to baseline). The tail suite (`crates/text/src/tail_tests.rs`,
@@ -387,6 +387,8 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    variant, detach, reset and push. *Left:* QA with real-world (not synthetic) libraries. 1 h.
 5. **Prototyping depth**: *landed:* on-canvas connections with drag-to-connect, interaction editor,
    flows, smart animate, overlays, scroll/fixed/sticky, change-to and set-variable in the presenter.
+   Navigate to searches by page or frame name and can reveal the chosen frame on the canvas.
+   The presentation keeps the starting page's settings throughout the flow.
    Custom bezier and custom spring easings with editor fields; device frames (phone, tablet,
    laptop, desktop bodies drawn in code) around the presented frame; overlays animate out with
    their opening transition reversed; several selected layers edit their interactions together

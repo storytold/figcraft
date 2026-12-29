@@ -2,7 +2,7 @@ use super::actions::find_trigger;
 use super::chrome::layer_at;
 use super::layout::{Layout, Place};
 use super::navigate::next_delay;
-use super::scroll::{COAST_MIN, DECAY_DRAG, DECAY_WHEEL, RUBBER_PTS, clamp_scroll, page_settings, rubber_band, scrollers_at, units_per_point};
+use super::scroll::{COAST_MIN, DECAY_DRAG, DECAY_WHEEL, RUBBER_PTS, clamp_scroll, rubber_band, scrollers_at, units_per_point};
 use super::transition::{direction_vec, lerp};
 use super::{Document, FLASH_SECS, Fling, Held, KeyEvent, KeyMods, NodeId, Pos2, Presenter, Rect, Scroller, Trigger, Vec2, vec2};
 use figcraft_doc::proto::Interaction;
@@ -135,7 +135,7 @@ fn begin_drag_scroll(p: &mut Presenter, doc: &Document, root: NodeId, place: &Pl
         let horizontal = d.x.abs() >= d.y.abs();
         let scrolls = scrollers_at(p, &base, doc, root, place, start);
         let on_axis = |range: (f64, f64)| if horizontal { range.0 > 0.0 } else { range.1 > 0.0 };
-        let mobile = page_settings(&base, root).device().is_some_and(|device| device.rotates);
+        let mobile = p.settings(&base).device().is_some_and(|device| device.rotates);
         let target = scrolls
             .iter()
             .copied()

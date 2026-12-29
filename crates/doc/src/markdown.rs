@@ -132,7 +132,7 @@ pub fn md_blocks(src: &str) -> Vec<MdBlock> {
             while let Some(&l) = lines.get(i) {
                 i += 1;
                 let c = l.trim();
-                if c.chars().count() >= len && c.chars().all(|x| x == ch) {
+                if indent(l) < 4 && c.chars().count() >= len && c.chars().all(|x| x == ch) {
                     break;
                 }
                 code.push(l);
