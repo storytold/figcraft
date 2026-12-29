@@ -227,7 +227,9 @@ fn crop_marks(app: &FigApp, painter: &egui::Painter, doc: &Document, id: NodeId)
 /// Whether screen point `pos` is on a resize handle (a corner or an edge) of the selection's box.
 fn on_resize_handle(app: &FigApp, pos: Pos2) -> bool {
     let Ok(ds) = app.session.ds() else { return false };
-    let handle = figcraft_engine::tools::handle_at(&ds.doc, &ds.selection, app.to_page(pos), ds.view.zoom);
+    // Where they show, as the tool that gets the press takes them.
+    let Some(doc) = super::handle_doc(app) else { return false };
+    let handle = figcraft_engine::tools::handle_at(doc, &ds.selection, app.to_page(pos), ds.view.zoom);
     matches!(handle, Some(figcraft_engine::tools::Handle::Corner(_) | figcraft_engine::tools::Handle::Edge(_)))
 }
 
@@ -372,7 +374,11 @@ fn unit_on_screen(app: &FigApp, doc: &Document, id: NodeId, u: (f64, f64)) -> Op
 }
 
 fn screen_to_unit(app: &FigApp, id: NodeId, s: Pos2) -> Option<(f64, f64)> {
-    let doc = app.session.doc().ok()?;
+    unit_from_screen(app, app.session.doc().ok()?, id, s)
+}
+
+/// [`screen_to_unit`] with the layer as it is in `doc`.
+fn unit_from_screen(app: &FigApp, doc: &Document, id: NodeId, s: Pos2) -> Option<(f64, f64)> {
     let n = doc.node(id)?;
     let p = app.to_page(s);
     let l = doc.world_transform(id).inverse() * p;
@@ -388,6 +394,15 @@ struct GapZone {
     key: &'static str,
     value: f64,
     vertical: bool,
+    /// The items beside it, of a grid's tracks their numbers: which gap this is, whatever others the
+    /// layout has.
+    between: (GapSide, GapSide),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum GapSide {
+    Item(NodeId),
+    Track(usize),
 }
 
 /// Auto layout zones of a single selected AL frame, in screen space.
@@ -397,6 +412,7 @@ struct Zones {
     frame: Rect,
     /// Padding bands: (side, rect, value).
     bands: Vec<(usize, Rect, f64)>,
+    /// Every gap, those too narrow to show included.
     gaps: Vec<GapZone>,
     /// Grid frames: the track boundaries to outline (screen-space segments).
     tracks: Vec<[Pos2; 2]>,
@@ -426,7 +442,8 @@ pub(crate) fn grip_scale(extent: f32) -> Option<f32> {
 
 /// The selected auto layout frame's zones as displayed and the size of its grips, when it shows them.
 fn shown_zones(app: &FigApp) -> Option<(Zones, f32)> {
-    let z = zones_in(app, super::handle_doc(app)?)?;
+    let mut z = zones_in(app, super::handle_doc(app)?)?;
+    z.gaps.retain(|g| g.rect.width() > 0.5 && g.rect.height() > 0.5);
     let scale = handle_scale(z.frame)?;
     Some((z, scale))
 }
@@ -480,6 +497,21 @@ fn dragged_value(app: &FigApp, value: f64, delta: f64, snap: bool) -> f64 {
     (((value + delta) / step).round() * step).max(0.0)
 }
 
+/// What a drag of the gap `shown` goes on from: its value as edited in `live`. Where items wrapped
+/// anew since, its two may no longer be side by side: then the frame's set gap, or, when that is
+/// auto, the distance shown, as no gap now there is this one.
+fn edited_gap(app: &FigApp, live: &Zones, shown: &GapZone) -> f64 {
+    if let Some(now) = live.gaps.iter().find(|g| g.key == shown.key && g.between == shown.between) {
+        return now.value;
+    }
+    let layout = app.session.doc().ok().and_then(|doc| doc.node(live.id)).and_then(|n| n.layout.as_ref());
+    match layout {
+        Some(l) if shown.key == "crossGap" && l.content_align != ContentAlign::SpaceBetween => l.cross_gap,
+        Some(l) if shown.key == "gap" && !l.main_align.is_auto_gap() => l.gap,
+        _ => shown.value,
+    }
+}
+
 fn zones_in(app: &FigApp, doc: &Document) -> Option<Zones> {
     let ds = app.session.ds().ok()?;
     if ds.selection.len() != 1 || ds.text_edit.is_some() || ds.vector_edit.is_some() {
@@ -514,23 +546,29 @@ fn zones_in(app: &FigApp, doc: &Document) -> Option<Zones> {
     // fixed gap again, as typing one does.
     let (auto_main, auto_cross) =
         (al.main_align.is_auto_gap() && al.mode != LayoutMode::Grid, al.wrap && al.content_align == ContentAlign::SpaceBetween);
-    let main = |rect: Rect, vertical: bool, dist: f64| GapZone { rect, key: "gap", value: if auto_main { dist } else { al.gap }, vertical };
-    let cross =
-        |rect: Rect, vertical: bool, dist: f64| GapZone { rect, key: "crossGap", value: if auto_cross { dist } else { al.cross_gap }, vertical };
+    let main = |rect: Rect, vertical: bool, dist: f64, between: (GapSide, GapSide)| {
+        let value = if auto_main { dist } else { al.gap };
+        GapZone { rect, key: "gap", value, vertical, between }
+    };
+    let cross = |rect: Rect, vertical: bool, dist: f64, between: (GapSide, GapSide)| {
+        let value = if auto_cross { dist } else { al.cross_gap };
+        GapZone { rect, key: "crossGap", value, vertical, between }
+    };
     let mut gaps = Vec::new();
     let mut tracks = Vec::new();
     if let Some(g) = figcraft_layout::grid_geometry(doc, id) {
         // Grid: bands between columns (column gap) and between rows (row gap), and the tracks.
         let (top, bottom) = (g.rows.first().map(|r| r.0).unwrap_or(it), g.rows.last().map(|r| r.1).unwrap_or(fh - ib));
         let (left, right) = (g.columns.first().map(|c| c.0).unwrap_or(il), g.columns.last().map(|c| c.1).unwrap_or(fw - ir));
-        for pair in g.columns.windows(2) {
+        let tracks_beside = |i: usize| (GapSide::Track(i), GapSide::Track(i + 1));
+        for (i, pair) in g.columns.windows(2).enumerate() {
             if let [a, b] = pair {
-                gaps.push(main(band(a.1, top, b.0, bottom), false, al.gap));
+                gaps.push(main(band(a.1, top, b.0, bottom), false, al.gap, tracks_beside(i)));
             }
         }
-        for pair in g.rows.windows(2) {
+        for (i, pair) in g.rows.windows(2).enumerate() {
             if let [a, b] = pair {
-                gaps.push(cross(band(left, a.1, right, b.0), true, al.cross_gap));
+                gaps.push(cross(band(left, a.1, right, b.0), true, al.cross_gap, tracks_beside(i)));
             }
         }
         for c in &g.columns {
@@ -549,35 +587,40 @@ fn zones_in(app: &FigApp, doc: &Document) -> Option<Zones> {
         let fband = |x0: f64, y0: f64, x1: f64, y1: f64| if vertical { band(y0, x0, y1, x1) } else { band(x0, y0, x1, y1) };
         // Main-axis length and padding, cross-axis length and padding.
         let (mw, mp0, mp1, cw, cp0, cp1) = if vertical { (fh, it, ib, fw, il, ir) } else { (fw, il, ir, fh, it, ib) };
-        let boxes: Vec<figcraft_geom::Rect> = figcraft_layout::flow_children(doc, id)
+        let boxes: Vec<(NodeId, figcraft_geom::Rect)> = figcraft_layout::flow_children(doc, id)
             .into_iter()
             .filter_map(|c| doc.node(c))
-            .map(|c| flip(figcraft_geom::transform_rect_bbox(c.transform, c.local_rect())))
+            .map(|c| (c.id, flip(figcraft_geom::transform_rect_bbox(c.transform, c.local_rect()))))
             .collect();
         // Lines: a wrapped item starts before the end of the previous one.
-        let mut lines: Vec<Vec<figcraft_geom::Rect>> = Vec::new();
+        let mut lines: Vec<Vec<(NodeId, figcraft_geom::Rect)>> = Vec::new();
         for b in boxes {
             match lines.last_mut() {
-                Some(line) if !al.wrap || line.last().is_some_and(|a| b.x0 >= a.x1 - 1e-6) => line.push(b),
+                Some(line) if !al.wrap || line.last().is_some_and(|a| b.1.x0 >= a.1.x1 - 1e-6) => line.push(b),
                 _ => lines.push(vec![b]),
             }
         }
-        let span = |line: &[figcraft_geom::Rect]| line.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), r| (a.min(r.y0), b.max(r.y1)));
+        let span = |line: &[(NodeId, figcraft_geom::Rect)]| {
+            line.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), (_, r)| (a.min(r.y0), b.max(r.y1)))
+        };
         for line in &lines {
             let (y0, y1) = if al.wrap { span(line) } else { (cp0, cw - cp1) };
             for pair in line.windows(2) {
-                if let [ra, rb] = pair {
-                    gaps.push(main(fband(ra.x1, y0, rb.x0, y1), vertical, rb.x0 - ra.x1));
+                if let [(before, ra), (after, rb)] = pair {
+                    let between = (GapSide::Item(*before), GapSide::Item(*after));
+                    gaps.push(main(fband(ra.x1, y0, rb.x0, y1), vertical, rb.x0 - ra.x1, between));
                 }
             }
         }
         for pair in lines.windows(2) {
-            if let [a, b] = pair {
-                gaps.push(cross(fband(mp0, span(a).1, mw - mp1, span(b).0), !vertical, span(b).0 - span(a).1));
+            if let [a, b] = pair
+                && let (Some((before, _)), Some((after, _))) = (a.last(), b.first())
+            {
+                let between = (GapSide::Item(*before), GapSide::Item(*after));
+                gaps.push(cross(fband(mp0, span(a).1, mw - mp1, span(b).0), !vertical, span(b).0 - span(a).1, between));
             }
         }
     }
-    gaps.retain(|g| g.rect.width() > 0.5 && g.rect.height() > 0.5);
     Some(Zones { id, frame: band(0.0, 0.0, fw, fh), bands, gaps, tracks })
 }
 
@@ -722,6 +765,16 @@ pub enum Input {
     Captured,
 }
 
+/// Whether a padding, gap or crop handle is only held where it was pressed, having edited nothing:
+/// a press is no edit, though applying it would fix an auto gap or round a value. A modifier held
+/// does edit there: Shift snaps the value, Alt takes other sides to it.
+fn unmoved(app: &FigApp, ctx: &egui::Context, drag: &Drag, pos: Pos2, modifiers: egui::Modifiers) -> bool {
+    matches!(drag, Drag::Padding { .. } | Drag::Gap { .. } | Drag::Crop { .. })
+        && modifiers.is_none()
+        && ctx.input(|i| i.pointer.press_origin()) == Some(pos)
+        && app.session.ds().is_ok_and(|ds| ds.interaction.as_ref().is_some_and(|i| std::sync::Arc::ptr_eq(&i.doc, &ds.doc)))
+}
+
 /// Consume active handle gestures, but report padding hover separately from captured input.
 pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
     let (pressed, down, released, modifiers) = ctx.input(|i| {
@@ -740,7 +793,9 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
             return Input::Captured;
         }
         if down {
-            apply(app, &drag, pos, modifiers);
+            if !unmoved(app, ctx, &drag, pos, modifiers) {
+                apply(app, &drag, pos, modifiers);
+            }
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         }
         if released || !down {
@@ -820,12 +875,12 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
         // The handles are pressed where they show; the drag goes on from the crop as edited.
         let Some((doc, (_, _, _, _, shown))) = shown_crop_target(app) else { return Input::Ignored };
         let Some(c) = crop_corners(app, doc, id, shown) else { return Input::Ignored };
-        let start = screen_to_unit(app, id, pos).unwrap_or((0.0, 0.0));
         let corner = c.iter().position(|p| (*p - pos).length() <= 8.0);
-        let inside =
-            start.0 >= shown.0.min(shown.2) && start.0 <= shown.0.max(shown.2) && start.1 >= shown.1.min(shown.3) && start.1 <= shown.1.max(shown.3);
-        // A corner is dragged from where it shows.
-        let start = corner.and_then(|i| rect_corners(shown).get(i).copied()).unwrap_or(start);
+        let inside = unit_from_screen(app, doc, id, pos).is_some_and(|(x, y)| {
+            (shown.0.min(shown.2)..=shown.0.max(shown.2)).contains(&x) && (shown.1.min(shown.3)..=shown.1.max(shown.3)).contains(&y)
+        });
+        // The drag is measured in the layer as edited, which it edits.
+        let start = screen_to_unit(app, id, pos).unwrap_or((0.0, 0.0));
         let which = match corner {
             Some(i) => i,
             None if inside => 4,
@@ -845,6 +900,12 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
             egui::CursorIcon::ResizeNeSw
         });
         if pressed {
+            // The handles stay on the picture shown, whichever edit is ahead of it.
+            if super::displayed_handle_doc(app).is_some()
+                && let Ok(ds) = app.session.ds()
+            {
+                app.canvas.pending_handle_drag = std::sync::Arc::downgrade(&ds.doc);
+            }
             let _ = app.session.begin_interaction("Crop image");
             ctx.data_mut(|d| d.insert_temp(drag_id(), Drag::Crop { id, fills, index, which, start, rect }));
         }
@@ -867,15 +928,9 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
         }
         return Input::Hover(cursor);
     }
-    let same_gaps = live.gaps.len() == gaps.len() && live.gaps.iter().zip(&gaps).all(|(now, g)| (now.key, now.vertical) == (g.key, g.vertical));
-    for (i, g) in gaps.into_iter().enumerate() {
-        // A gap dragged to nothing has no band, and items that wrapped have other ones: then the layout's value.
-        let set = || {
-            let l = app.session.doc().ok()?.node(id)?.layout.as_ref()?;
-            Some(if g.key == "crossGap" { l.cross_gap } else { l.gap })
-        };
-        let value = live.gaps.get(i).filter(|_| same_gaps).map(|now| now.value).or_else(set).unwrap_or(g.value);
+    for g in gaps {
         if g.rect.contains(pos) {
+            let value = edited_gap(app, &live, &g);
             ctx.set_cursor_icon(if g.vertical { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
             if pressed {
                 let _ = app.session.begin_interaction("Gap");
@@ -957,7 +1012,7 @@ fn apply(app: &mut FigApp, drag: &Drag, pos: Pos2, modifiers: egui::Modifiers) {
                 let (ax, ay) = corners.get((*which + 2) % 4).copied().unwrap_or((x0, y0));
                 let (cx, cy) = corners.get(*which).copied().unwrap_or((x1, y1));
                 let (ow, oh) = (cx - ax, cy - ay);
-                // The corner follows the pointer, plus how far it was ahead of the pixels when pressed.
+                // The corner goes as far as the pointer does, from wherever on it the press was.
                 let (mut nw, mut nh) = (u.0 + cx - start.0 - ax, u.1 + cy - start.1 - ay);
                 if modifiers.shift {
                     // Node aspect matters: the unit box is not square in pixels.

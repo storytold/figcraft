@@ -797,3 +797,175 @@ fn pixels_of_a_cancelled_drag_that_arrive_late_keep_their_handles() {
     app.canvas.take_render(&ctx, last, egui::TextureOptions::LINEAR);
     assert!(super::displayed_handle_doc(&app).is_none());
 }
+
+/// Makes the canvas's pixels those of the document as it is.
+fn present(app: &mut FigApp, ctx: &Context) {
+    use super::zoom_preview_tests::{job, view_at};
+    let ds = app.session.ds().unwrap();
+    let image = crate::render_worker::render_now(&job(&ds.doc, ds.page, ds.uid, view_at((100.0, 50.0), 1.0, 400, 200))).unwrap();
+    app.canvas.take_render(ctx, image, egui::TextureOptions::LINEAR);
+}
+
+/// Presses at `from`, holds still for a pass, moves by `by` when there is a move, and lets go.
+fn press_and_drag(app: &mut FigApp, ctx: &Context, from: egui::Pos2, by: egui::Vec2) {
+    handle_pass(app, ctx, from, None);
+    handle_pass(app, ctx, from, Some(true));
+    handle_pass(app, ctx, from, None);
+    if by != egui::Vec2::ZERO {
+        handle_pass(app, ctx, from + by, None);
+    }
+    handle_pass(app, ctx, from + by, Some(false));
+}
+
+/// A frame of the first layers, `widths` wide, with an auto gap; it wraps when they don't fit.
+fn auto_gap_frame(app: &mut FigApp, ids: &[NodeId], widths: &[u32], width: u32) -> NodeId {
+    for (id, width) in ids.iter().zip(widths) {
+        app.session.execute("node.set", &json!({"id": id, "props": {"width": width}})).unwrap();
+    }
+    let props = json!({"layout": "horizontal", "padding": 20, "gap": 0, "wrap": true, "mainAlign": "spaceBetween"});
+    let frame = id(app.session.execute("frame.create", &json!({"x": 0, "y": 0, "width": width, "height": 160, "props": props})).unwrap());
+    app.session.execute("node.reparent", &json!({"ids": ids[..widths.len()], "parent": frame})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [frame]})).unwrap();
+    frame
+}
+
+/// Items that wrapped anew under a padding drag have as many gaps as before, but other ones: a gap
+/// still shown between two layers no longer side by side goes on from the distance it shows, not
+/// from that of the gap now in its place (#4282).
+#[test]
+fn a_gap_pressed_before_the_pixels_of_a_wrap_keeps_its_own_distance() {
+    let (mut app, ctx, ids) = setup();
+    let frame = auto_gap_frame(&mut app, &ids, &[50, 50, 50, 60], 230);
+    present(&mut app, &ctx);
+    let zoom = app.session.ds().unwrap().view.zoom as f32;
+    let x = |app: &FigApp, i: usize| app.session.doc().unwrap().world_bounds(ids[i]).unwrap();
+    // Three in the first line, 20 apart; the right padding then leaves room for two a line.
+    assert_eq!((x(&app, 2).x0 - x(&app, 1).x1, x(&app, 3).y0 > x(&app, 2).y0), (20.0, true));
+    let between = app.to_screen(x(&app, 1).x1 + 10.0, x(&app, 1).y0 + 25.0);
+    let padding = app.to_screen(220.0, 80.0);
+    press_and_drag(&mut app, &ctx, padding, vec2(-45.0 * zoom, 0.0));
+    assert_eq!((x(&app, 1).x0 - x(&app, 0).x1, x(&app, 3).x0 - x(&app, 2).x1), (45.0, 35.0));
+    press_and_drag(&mut app, &ctx, between, vec2(4.0 * zoom, 0.0));
+    let gap = app.session.doc().unwrap().node(frame).unwrap().layout.as_ref().unwrap().gap;
+    assert_eq!(gap, 24.0, "from the 20 shown");
+}
+
+/// A gap or padding handle pressed, held still and let go changes nothing: an auto gap stays auto,
+/// and values between whole pixels stay as they are.
+#[test]
+fn a_layout_handle_held_still_changes_nothing() {
+    let (mut app, ctx, ids) = setup();
+    let frame = auto_gap_frame(&mut app, &ids, &[50, 50], 200);
+    app.session.execute("node.set", &json!({"id": frame, "props": {"paddingLeft": 20.4}})).unwrap();
+    present(&mut app, &ctx);
+    let layout = |app: &FigApp| app.session.doc().unwrap().node(frame).unwrap().layout.clone().unwrap();
+    let before = layout(&app);
+    assert!(before.main_align.is_auto_gap());
+    for (what, at) in [("Gap", (100.0, 45.0)), ("Padding", (10.0, 80.0))] {
+        let at = app.to_screen(at.0, at.1);
+        handle_pass(&mut app, &ctx, at, None);
+        handle_pass(&mut app, &ctx, at, Some(true));
+        assert_eq!(app.session.ds().unwrap().interaction.as_ref().map(|i| i.label.as_str()), Some(what));
+        handle_pass(&mut app, &ctx, at, None);
+        handle_pass(&mut app, &ctx, at, Some(false));
+        assert_eq!(layout(&app), before, "{what}");
+    }
+    // Moved away and back, the drag did change it: the gap is fixed at the distance it had.
+    let at = app.to_screen(100.0, 45.0);
+    handle_pass(&mut app, &ctx, at, Some(true));
+    handle_pass(&mut app, &ctx, at + vec2(9.0, 0.0), None);
+    handle_pass(&mut app, &ctx, at, None);
+    handle_pass(&mut app, &ctx, at, Some(false));
+    assert!(!layout(&app).main_align.is_auto_gap());
+    assert_eq!(layout(&app).gap, 60.0);
+}
+
+/// A ring pressed again before its pixels goes where it is let go: to the place in the row of the
+/// ring shown there, or nowhere when it is back about its own (#4282).
+#[test]
+fn a_ring_pressed_again_before_the_pixels_drops_under_the_pointer() {
+    // The layers' widths, 30 apart; the first drag, between rings; the stops of the second layer's
+    // ring in the drag after it; and the order that makes.
+    let same = [50, 50, 50];
+    let wide = [200, 50, 50];
+    for (widths, (first, onto), stops, order) in [
+        (same, (25.0, 105.0), &[185.0][..], [0, 2, 1]),
+        (same, (25.0, 105.0), &[25.0], [1, 0, 2]),
+        (same, (25.0, 105.0), &[109.0], [1, 0, 2]),
+        (same, (25.0, 105.0), &[140.0], [1, 0, 2]),
+        (same, (25.0, 105.0), &[185.0, 105.0], [1, 0, 2]),
+        // The first layer is moved last: the second is first by now, and stays so or goes last.
+        (wide, (100.0, 335.0), &[100.0], [1, 2, 0]),
+        (wide, (100.0, 335.0), &[335.0], [2, 0, 1]),
+        // The last layer is moved first: the second takes that place, or stays last.
+        (wide, (335.0, 100.0), &[100.0], [1, 2, 0]),
+        (wide, (335.0, 100.0), &[335.0], [2, 0, 1]),
+    ] {
+        let (mut app, ctx, ids) = setup();
+        let mut x = 0;
+        for (id, width) in ids.iter().zip(widths) {
+            app.session.execute("node.set", &json!({"id": id, "props": {"x": x, "width": width}})).unwrap();
+            x += width + 30;
+        }
+        present(&mut app, &ctx);
+        let at = |app: &FigApp, x: f64| app.to_screen(x, 25.0);
+        let (from, to) = (at(&app, first), at(&app, onto));
+        press_and_drag(&mut app, &ctx, from, to - from);
+        let ring = at(&app, f64::from(widths[0]) + 55.0);
+        handle_pass(&mut app, &ctx, ring, None);
+        handle_pass(&mut app, &ctx, ring, Some(true));
+        assert!(crate::selection_spacing::dragging(&ctx));
+        let stops: Vec<_> = stops.iter().map(|x| at(&app, *x)).collect();
+        for stop in &stops {
+            handle_pass(&mut app, &ctx, *stop, None);
+        }
+        handle_pass(&mut app, &ctx, stops[stops.len() - 1], Some(false));
+        let x = |i: usize| app.session.doc().unwrap().world_bounds(ids[i]).unwrap().x0;
+        let mut now = [0, 1, 2];
+        now.sort_by(|a, b| x(*a).total_cmp(&x(*b)));
+        assert_eq!(now, order, "{widths:?}: {first} onto {onto}, then to {stops:?}");
+    }
+}
+
+/// The image in crop mode is pressed where it shows while its layer, scaled, is ahead of the
+/// pixels: inside it to move the crop, on a corner to go on from the crop as it is (#4282).
+#[test]
+fn a_crop_is_pressed_where_it_shows_while_its_layer_scales() {
+    let (crate::layers_drag_tests::Ui { mut app, .. }, layer, _) = crate::crop_image_tests::setup();
+    let ctx = Context::default();
+    set_canvas_page(&ctx, Color32::WHITE);
+    app.run("image.crop", json!({}));
+    present(&mut app, &ctx);
+    let zoom = app.session.ds().unwrap().view.zoom as f32;
+    let crop = |app: &FigApp| match &app.session.doc().unwrap().node(layer).unwrap().fills[0].kind {
+        figcraft_color::PaintKind::Image(img) => img.crop.map(figcraft_color::ImagePaint::crop_rect).unwrap(),
+        _ => panic!("image fill"),
+    };
+    let close = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| [a.0 - b.0, a.1 - b.1, a.2 - b.2, a.3 - b.3].iter().all(|d| d.abs() < 1e-4);
+    // The image's corner away from the layer's own, whose resize handle would take the press.
+    let middle = app.to_screen(100.0, 50.0);
+    press_and_drag(&mut app, &ctx, middle, vec2(30.0, 20.0) * zoom);
+    assert!(close(crop(&app), (0.15, 0.2, 1.15, 1.2)), "{:?}", crop(&app));
+    present(&mut app, &ctx);
+    app.session.tool.tool = figcraft_engine::ToolId::Scale;
+    app.session.execute("node.set", &json!({"id": layer, "props": {"width": 100, "height": 50}})).unwrap();
+    assert!(!Arc::ptr_eq(super::displayed_handle_doc(&app).unwrap(), &app.session.ds().unwrap().doc));
+
+    for corner in [(30.0, 20.0), (32.0, 21.0)] {
+        let corner = app.to_screen(corner.0, corner.1);
+        handle_pass(&mut app, &ctx, corner, None);
+        handle_pass(&mut app, &ctx, corner, Some(true));
+        assert!(crate::handles::layout_or_crop_dragging(&ctx), "the corner shown is pressed");
+        assert!(!Arc::ptr_eq(super::displayed_handle_doc(&app).unwrap(), &app.session.ds().unwrap().doc), "the handles stay on the pixels");
+        handle_pass(&mut app, &ctx, corner, None);
+        handle_pass(&mut app, &ctx, corner, Some(false));
+        assert!(close(crop(&app), (0.15, 0.2, 1.15, 1.2)), "held still: {:?}", crop(&app));
+    }
+    // Inside the image as shown, outside it as edited, and on the edited layer's own edge.
+    for (at, x) in [((150.0, 75.0), 0.25), ((100.0, 40.0), 0.35)] {
+        let at = app.to_screen(at.0, at.1);
+        press_and_drag(&mut app, &ctx, at, vec2(10.0 * zoom, 0.0));
+        assert!(app.ui.crop.is_some(), "still in crop mode");
+        assert!(close(crop(&app), (x, 0.2, x + 1.0, 1.2)), "{:?}", crop(&app));
+    }
+}

@@ -154,9 +154,9 @@ enum Action {
     /// handle, moving the rest of their row (or column). `gap` is the pressed handle's gap at the
     /// press: its two layers keep the handle and its label while the gesture moves them.
     Spacing { vertical: bool, value: f64, last_value: Option<f64>, between: Option<(NodeId, NodeId)>, gap: Gap },
-    /// `marked` are the layers that move with `source` as one block (empty for one layer). `ahead`
-    /// is how far on screen `source` was from where it showed at the press, its pixels being behind.
-    Reorder { layout: Arc<ReorderLayout>, source: NodeId, marked: Vec<NodeId>, target: NodeId, swap: bool, ahead: egui::Vec2 },
+    /// `marked` are the layers that move with `source` as one block (empty for one layer). `shown`
+    /// is the layout as displayed at the press, which an earlier reorder's pixels can be behind.
+    Reorder { layout: Arc<ReorderLayout>, source: NodeId, marked: Vec<NodeId>, target: NodeId, swap: bool, shown: Arc<ReorderLayout> },
 }
 
 #[derive(Clone)]
@@ -350,6 +350,19 @@ pub fn sync(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
+/// The box `b` of the page on screen.
+fn on_screen(app: &FigApp, b: &figcraft_geom::Rect) -> Rect {
+    Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1))
+}
+
+/// The number of the slot under the pointer at `p`, else the one with the nearest centre, as cells of an irregular
+/// grid can be far larger than their neighbours.
+fn slot_at(app: &FigApp, layout: &ReorderLayout, p: Pos2) -> Option<usize> {
+    let slots = || layout.slots.iter().map(|(_, b)| on_screen(app, b)).enumerate();
+    let nearest = || slots().min_by(|(_, a), (_, b)| a.center().distance_sq(p).total_cmp(&b.center().distance_sq(p)));
+    slots().find(|(_, b)| b.contains(p)).or_else(nearest).map(|(i, _)| i)
+}
+
 /// Called before canvas pointer dispatch, also when the pointer leaves the canvas/window.
 pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: bool, space: bool) -> bool {
     let dragging = ctx.data(|d| d.get_temp::<Drag>(drag_id()));
@@ -396,26 +409,14 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                         }
                     }
                 }
-                Action::Reorder { layout, source, marked, target, swap, ahead } if app.canvas.rect.contains(p) => {
+                Action::Reorder { layout, source, marked, target, swap, shown } if app.canvas.rect.contains(p) => {
                     drag.moved |= p.distance(drag.start) >= 3.0;
-                    let p = p + *ahead;
                     // Hit original slots, never the moving preview: otherwise a stationary
                     // pointer could alternate between two permutations on successive frames.
-                    // The slot under the pointer wins, else the nearest centre, as cells of an
-                    // irregular grid can be far larger than their neighbours.
-                    let under = |b: &figcraft_geom::Rect| Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1)).contains(p);
-                    let nearest = layout
-                        .slots
-                        .iter()
-                        .find(|(_, b)| under(b))
-                        .or_else(|| {
-                            layout.slots.iter().min_by(|a, b| {
-                                let center = |b: figcraft_geom::Rect| app.to_screen((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5);
-                                center(a.1).distance_sq(p).total_cmp(&center(b.1).distance_sq(p))
-                            })
-                        })
-                        .map(|(id, _)| *id)
-                        .unwrap_or(*source);
+                    // The pointer picks a place in the order it sees, which is the same place in the
+                    // edited one; where the layer itself shows, it stays where it is.
+                    let place = slot_at(app, shown, p).filter(|i| shown.slots.get(*i).is_some_and(|(id, _)| id != source));
+                    let nearest = place.and_then(|i| layout.slots.get(i)).map_or(*source, |(id, _)| *id);
                     let swapping = ctx.input(|i| i.modifiers.command);
                     if drag.moved && (nearest != *target || swapping != *swap) {
                         // Swapping exchanges the dragged layer alone; insertion takes the block.
@@ -472,16 +473,18 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
     if let Some(reorder) = reorder_layout(app, ctx, &ids) {
         for (id, _) in &reorder.slots {
             let shown = super::handle_doc(app).and_then(|doc| doc.world_bounds(*id));
-            if let Some((center, _)) = shown.and_then(|b| ring(app, b)).filter(|(center, r)| center.distance(p) <= *r) {
+            if shown.and_then(|b| ring(app, b)).is_some_and(|(center, r)| center.distance(p) <= r) {
                 ctx.set_cursor_icon(CursorIcon::Grab);
                 if ctx.input(|i| i.pointer.primary_pressed()) {
                     let source = *id;
                     // A marked ring drags every marked layer; an unmarked one drags its layer alone.
                     let marked = marked(app, ctx);
                     let marked = if marked.contains(&source) { marked } else { vec![] };
-                    let live = app.session.doc().ok().and_then(|doc| doc.world_bounds(source)).and_then(|b| ring(app, b));
-                    let ahead = live.map_or(egui::Vec2::ZERO, |(live, _)| live - center);
-                    start_drag(app, ctx, ids, p, Action::Reorder { layout: reorder, source, marked, target: source, swap: false, ahead });
+                    let shown = super::displayed_handle_doc(app)
+                        .and_then(|doc| ReorderLayout::new(doc, &ids))
+                        .filter(|shown| shown.slots.len() == reorder.slots.len())
+                        .map_or_else(|| reorder.clone(), Arc::new);
+                    start_drag(app, ctx, ids, p, Action::Reorder { layout: reorder, source, marked, target: source, swap: false, shown });
                 }
                 return true;
             }

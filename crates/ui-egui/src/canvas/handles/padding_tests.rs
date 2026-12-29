@@ -261,6 +261,8 @@ fn shift_dragging_padding_and_gap_snaps_to_the_big_nudge() {
     type Case = (Pos2, Vec2, fn(&AutoLayout) -> f64);
     let cases: [Case; 2] = [(zones.bands[0].1.center(), vec2(0.0, 7.0), |l| l.padding[0]), (zones.gaps[0].rect.center(), vec2(7.0, 0.0), |l| l.gap)];
     for (from, delta, value) in cases {
+        // The handles are pressed where they show: let the pixels of the last drag arrive.
+        crate::canvas_drag_tests::settle(&mut u);
         let before = layout(&u);
         u.frame(vec![Event::PointerMoved(from)]);
         u.button(from, true);
