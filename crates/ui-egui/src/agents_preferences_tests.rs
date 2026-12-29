@@ -4,11 +4,18 @@
 //! adds the rest.
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::rc::Rc;
+
 use craft_automation::agents::AgentSwitch;
+use craft_host::Files as _;
 use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Shape, TouchPhase, vec2};
 
 use crate::agents::Agents;
 use crate::live_tests::{Harness, has_text, text_center, texts};
+use crate::{DialogFuture, Services};
 
 /// The window's agents link with the suite's flag `mcp_flag`; the launcher lets no agents in, so no
 /// server starts.
@@ -75,6 +82,36 @@ fn a_folder_typed_on_the_agent_settings_is_kept() {
     h.frames(2);
     assert_eq!(h.app.session.prefs.agents.write_root, "C:/work");
     assert!(h.app.session.prefs.agents.read_root.is_empty(), "only the field typed in changed");
+}
+
+/// Folder dialogs that answer in turn; `None` is a cancelled one.
+struct FolderDialogs(Rc<RefCell<VecDeque<Option<PathBuf>>>>);
+
+impl Services for FolderDialogs {
+    fn pick_folder(&mut self, _title: &str) -> DialogFuture {
+        Box::pin(std::future::ready(self.0.borrow_mut().pop_front().flatten()))
+    }
+}
+
+// Browse… beside each folder opens the folder dialog and keeps what is picked; a cancelled one
+// leaves the folder as it was (#3975).
+#[test]
+fn a_folder_picked_with_browse_on_the_agent_settings_is_kept() {
+    let (mut h, _) = Harness::new();
+    with_agents(&mut h, true);
+    let answers = Rc::new(RefCell::new(VecDeque::from([Some("/work/in".into()), Some("/work/out".into()), None])));
+    h.app.services = Box::new(FolderDialogs(Rc::clone(&answers)));
+    let mut shapes = agents_window(&mut h);
+    // Open from comes first, save to second.
+    for row in [0, 1, 0] {
+        let Some((_, p, size)) = texts(&shapes).into_iter().filter(|(t, _, _)| t == "Browse…").nth(row) else { panic!("no Browse…") };
+        h.click(p + size / 2.0);
+        shapes = h.frames(3);
+    }
+    assert!(answers.borrow().is_empty(), "each click opened a dialog, the cancelled one too");
+    assert_eq!(h.app.session.prefs.agents.read_root, "/work/in");
+    assert_eq!(h.app.session.prefs.agents.write_root, "/work/out");
+    assert_eq!(h.app.host_files.last_folder("agents"), Some("/work/out".into()), "the last folder picked, not the cancelled pick");
 }
 
 // A server typed on the page is allowed to agents (`pref.agents` `allowedServers`); a key is refused.

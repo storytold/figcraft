@@ -450,8 +450,11 @@ fn with_bleed(doc: &Document, root: NodeId, b: f64) -> Option<Document> {
         let id = d.create(root, NodeKind::Rectangle, "", 0.0, 0.0, n.width, n.height).ok()?;
         d.reparent(id, root, at).ok()?;
         let parent = d.node(id)?.parent;
+        // The layer just made keeps its own token; the rest is rebuilt from `n` below.
+        let guid = d.node(id)?.guid;
         *d.node_mut(id)? = figcraft_doc::Node {
             id,
+            guid,
             parent,
             children: Vec::new(),
             kind,

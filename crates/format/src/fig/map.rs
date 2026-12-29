@@ -13,8 +13,10 @@ mod board_items;
 mod empty_stickies;
 mod guides;
 mod mind_maps;
+mod run_styles;
 
 pub(crate) use guides::layer_guides;
+pub(crate) use mind_maps::MIND_NODE_STASH;
 
 /// FigCraft's board routing and text measure, for the mapping.
 struct FigGeometry;
@@ -79,20 +81,27 @@ pub(super) fn to_rest(msg: &Kv, name: &str, max_nodes: usize) -> (Value, Vec<Str
 /// Map a FigJam whiteboard's stickies as native board items when `board` is true.
 #[cfg(test)]
 pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -> (Value, Vec<String>, Vec<Option<VectorNetwork>>) {
-    to_rest_with(msg, name, max_nodes, board, [false; 2])
+    to_rest_with(&mut msg.clone(), name, max_nodes, board, [false; 2])
 }
 
 /// [`to_rest_for`] for a file whose schema has the far padding fields `sides` says
 /// ([`far_padding_fields`]): a layer that leaves such a field out has no padding on that side.
 pub(super) fn to_rest_with(
-    msg: &Kv,
+    msg: &mut Kv,
     name: &str,
     max_nodes: usize,
     board: bool,
     sides: [bool; 2],
 ) -> (Value, Vec<String>, Vec<Option<VectorNetwork>>) {
     let options = rest::Options { max_nodes, geometry: &FigGeometry, outlined_stroke: Some(super::export::STASH), board };
+    let run_styles = run_styles::prepare(msg);
+    // Superscript and subscript are `fontVariantPosition` per style, which the shared mapper
+    // leaves out: a raised footnote marker came back on the line. Read before the layers are
+    // mapped, so the extra mapping reading them takes is dropped before theirs is made: a large
+    // file holding both at once took gigabytes more (#3933).
+    let positions = text_positions(msg, name, &options);
     let mut mapped = rest::to_rest(msg, name, &options);
+    run_styles::restore(&mut mapped.json, &run_styles);
     // Before the table cells and label pills below, which set paddings of their own.
     far_padding(msg, &mut mapped.json, sides);
     let unsnapped = snap_table_cells(msg, &mut mapped.json, &mut mapped.warnings);
@@ -107,8 +116,12 @@ pub(super) fn to_rest_with(
         empty_stickies::native_empty_stickies(msg, &mut mapped.json, &mut mapped.warnings);
         board_items::native_board_items(msg, &mut mapped.json, &mut mapped.warnings, max_nodes, &unsnapped);
         // Before the connectors: those between a node and its child give way to its branches.
-        mind_maps::native_mind_maps(msg, &mut mapped.json, &mut mapped.warnings, max_nodes);
-        let native = native_board_connectors(msg, &mut mapped.json, &mut mapped.warnings);
+        let (branches, kept) = mind_maps::native_mind_maps(msg, &mut mapped.json, &mut mapped.warnings, max_nodes);
+        let native = native_board_connectors(msg, &mut mapped.json, &mut mapped.warnings, &branches);
+        // After the connectors: a fold's record names their labels too.
+        if kept {
+            mind_maps::kept_hidden_ids(&mut mapped.json);
+        }
         uncount(&mut mapped.warnings, "connector layers import as vectors", native);
     }
     // A glass effect's light, refraction and bevel live in fields the shared mapper does not copy
@@ -119,9 +132,9 @@ pub(super) fn to_rest_with(
     // keeps the fallback variant (the light one). Its blend then darkens the dark-mode fill into a
     // solid pill, where the dark variant lightens it.
     variant_bindings(msg, &mut mapped.json);
-    // Superscript and subscript are `fontVariantPosition` per style, which the shared mapper
-    // leaves out: a raised footnote marker came back on the line.
-    text_positions(msg, name, &options, &mut mapped.json);
+    if let Some(positions) = positions {
+        put_text_positions(&mut mapped.json, positions);
+    }
     guides::ruler_guides(msg, &mut mapped.json, &mut mapped.warnings);
     (mapped.json, mapped.warnings, networks)
 }
@@ -685,19 +698,28 @@ fn put_position(style: &mut Value, position: &str) {
 /// The field that carries each style's position through the second mapping in
 /// [`text_positions`]: one the shared mapper copies as it is, on the text and on each run.
 const POSITION_CARRIER: &str = "textCase";
+/// The name [`carry_positions`] keeps the carrier's own values under meanwhile: no file's field
+/// has it (the binary schema's names end at a NUL).
+const CARRIER_KEPT: &str = "\u{0}textCase";
 
-/// `msg` with every known `fontVariantPosition` in the carrier field, and the carrier's own values
-/// taken out (an unknown position is left out, as if missing). Walked with an explicit stack.
-fn carried_positions<'s>(msg: &Kv<'s>) -> Kv<'s> {
-    let mut out = msg.clone();
-    let mut pending = vec![&mut out];
+/// Put every known `fontVariantPosition` of `msg` in the carrier field, with the carrier's own
+/// values kept aside (an unknown position is left out, as if missing); with `carry` false, put
+/// `msg` back as it was. In place: a copy of a large file's message takes gigabytes (#3933).
+/// Walked with an explicit stack.
+fn carry_positions(msg: &mut Kv, carry: bool) {
+    let mut pending = vec![msg];
     while let Some(v) = pending.pop() {
         match v {
             Kv::Object(fields) => {
-                let position = known_position(fields.iter().find(|(k, _)| *k == "fontVariantPosition").and_then(|(_, v)| v.str()));
-                fields.retain(|(k, _)| *k != POSITION_CARRIER);
-                if let Some(p) = position {
-                    fields.push((POSITION_CARRIER, Kv::Enum(p)));
+                if carry {
+                    let position = known_position(fields.iter().find(|(k, _)| *k == "fontVariantPosition").and_then(|(_, v)| v.str()));
+                    rename(fields, POSITION_CARRIER, CARRIER_KEPT);
+                    if let Some(p) = position {
+                        fields.push((POSITION_CARRIER, Kv::Enum(p)));
+                    }
+                } else {
+                    fields.retain(|(k, _)| *k != POSITION_CARRIER);
+                    rename(fields, CARRIER_KEPT, POSITION_CARRIER);
                 }
                 pending.extend(fields.iter_mut().map(|(_, v)| v));
             }
@@ -705,7 +727,13 @@ fn carried_positions<'s>(msg: &Kv<'s>) -> Kv<'s> {
             _ => {}
         }
     }
-    out
+}
+
+/// Rename the fields called `from` to `to`, where they are.
+fn rename(fields: &mut [(&str, Kv)], from: &'static str, to: &'static str) {
+    for (k, _) in fields.iter_mut().filter(|(k, _)| *k == from) {
+        *k = to;
+    }
 }
 
 /// Whether any record of `msg` has a `fontVariantPosition`.
@@ -729,18 +757,24 @@ fn has_positions(msg: &Kv) -> bool {
 /// A mapped text's resolved positions: its base style's, and each run style's by `styleID`.
 type TextPositions = (Option<&'static str>, Vec<(String, &'static str)>);
 
-/// Set superscript and subscript on the mapped texts from the file's `fontVariantPosition`, on
-/// the base style and on each style-override row, so the characters each covers are raised or
-/// lowered. Which value a text or an expanded copy of it takes (the layer's, a linked style's, an
-/// instance's override rows, nested and restated levels, derived rows, text property values) is
-/// the shared mapper's own resolution: `msg` is mapped again with each position in a field the
-/// mapper copies as it is, and read back by layer id. Only a file that has positions pays for it.
-fn text_positions(msg: &Kv, name: &str, options: &rest::Options, json: &mut Value) {
+/// The file's positions as [`text_positions`] reads them: each mapped text's by layer id, and each
+/// saved text style's by style id.
+type Positions = (std::collections::BTreeMap<String, TextPositions>, std::collections::BTreeMap<String, &'static str>);
+
+/// The superscript and subscript of the file's texts from its `fontVariantPosition`, on the base
+/// style and on each style-override row, and of its saved text styles. Which value a text or an
+/// expanded copy of it takes (the layer's, a linked style's, an instance's override rows, nested
+/// and restated levels, derived rows, text property values) is the shared mapper's own
+/// resolution: `msg` is mapped with each position in a field the mapper copies as it is, read back
+/// by layer id, and left as it was. `None` when the file has none: only a file that has positions
+/// pays for it.
+fn text_positions(msg: &mut Kv, name: &str, options: &rest::Options) -> Option<Positions> {
     if !has_positions(msg) {
-        return;
+        return None;
     }
-    let carried = carried_positions(msg);
-    let mut probe = rest::to_rest(&carried, name, options).json;
+    carry_positions(msg, true);
+    let mut probe = rest::to_rest(msg, name, options).json;
+    carry_positions(msg, false);
     let carrier = |style: Option<&Value>| known_position(style.and_then(|s| s.get(POSITION_CARRIER)).and_then(Value::as_str));
     let mut by_id: std::collections::BTreeMap<String, TextPositions> = std::collections::BTreeMap::new();
     each_mapped_layer(&mut probe, &mut |layer| {
@@ -761,8 +795,13 @@ fn text_positions(msg: &Kv, name: &str, options: &rest::Options, json: &mut Valu
         }
     });
     // Saved text styles: each definition's sample layer holds the style's values.
-    let styles: std::collections::BTreeMap<String, &'static str> =
-        text_style_samples(&mut probe).filter_map(|(id, sample)| Some((id, carrier(sample.get("style"))?))).collect();
+    let styles = text_style_samples(&mut probe).filter_map(|(id, sample)| Some((id, carrier(sample.get("style"))?))).collect();
+    Some((by_id, styles))
+}
+
+/// Raise or lower the mapped texts and saved text styles of `json` as [`text_positions`] read
+/// them, so the characters each style covers are raised or lowered.
+fn put_text_positions(json: &mut Value, (by_id, styles): Positions) {
     for (id, sample) in text_style_samples(json) {
         if let (Some(position), Some(object)) = (styles.get(&id), sample.as_object_mut()) {
             put_position(object.entry("style").or_insert_with(|| serde_json::json!({})), position);
@@ -1303,11 +1342,13 @@ fn page_transform(records: &std::collections::HashMap<String, &Kv>, id: &str) ->
 /// they move. A free end's point is in the connector's parent's space and becomes a page point;
 /// a labelled connector (a frame holding its line and label) becomes the line and a board label.
 /// Its saved control points go along on the page ([`crate::rest::connector_path`]), so a path
-/// reshaped by hand stays. Returns how many it attached.
-fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) -> usize {
+/// reshaped by hand stays. A connector in `branches` (by its record's GUID) is a native mind map's
+/// branch, hidden when the value says a fold hides it. Returns how many it attached.
+fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>, branches: &std::collections::HashMap<String, bool>) -> usize {
     let Some(changes) = msg.get("nodeChanges") else { return 0 };
     let records: std::collections::HashMap<String, &Kv> = changes.list().iter().filter_map(|n| Some((origin(n.get("guid")?)?, n))).collect();
     let mut connectors = std::collections::HashMap::new();
+    let mut label_shown = std::collections::HashMap::new();
     let mut bowed = 0;
     for node in changes.list() {
         if node.get("type").and_then(Kv::str) != Some("CONNECTOR") {
@@ -1317,6 +1358,11 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
         let parent = node.get("parentIndex").and_then(|p| p.get("guid")).and_then(origin);
         let Some(to_page) = parent.and_then(|p| page_transform(&records, &p)) else { continue };
         let kept = kept_by_figcraft(node);
+        // A branch's label shows as it did with its map unfolded (not as the connector record, which
+        // a fold hides), and is hidden with its branch while a fold hides that.
+        if let Some(shown) = kept.get("labelVisible").and_then(Value::as_bool) {
+            label_shown.insert(id.clone(), shown && branches.get(&id) != Some(&true));
+        }
         let end = |key: &str, side_key: &str| -> Option<Value> {
             let e = node.get(key)?;
             let Some(target) = e.get("endpointNodeID").and_then(origin) else {
@@ -1363,6 +1409,9 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
                 bowed += usize::from(routing == "curved" && points.len() == 1);
                 board["controlPoints"] = Value::Array(points);
             }
+            if branches.contains_key(&id) {
+                board["branch"] = Value::Bool(true);
+            }
             connectors.insert(id, board);
         }
     }
@@ -1374,8 +1423,12 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
         let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) else { return };
         let mut i = 0;
         while i < children.len() {
-            let labelled = layer_origin(&children[i]).is_some_and(|o| connectors.contains_key(o));
-            if let Some([line, label]) = labelled.then(|| split_label(&children[i])).flatten() {
+            let labelled = layer_origin(&children[i]).filter(|o| connectors.contains_key(*o));
+            let shown = labelled.and_then(|o| label_shown.get(o)).copied();
+            if let Some([line, mut label]) = labelled.is_some().then(|| split_label(&children[i])).flatten() {
+                if let Some(shown) = shown {
+                    label["visible"] = Value::Bool(shown);
+                }
                 children.splice(i..=i, [line, label]);
                 i += 1;
             }
@@ -1404,6 +1457,9 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
                 }
             }
         }
+        if layer_origin(layer).and_then(|o| branches.get(o)) == Some(&true) {
+            layer["visible"] = Value::Bool(false);
+        }
         layer["board"] = board;
         attached += 1;
     });
@@ -1412,7 +1468,8 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
 
 /// The plugin id and key under which a connector written by FigCraft keeps what the format has no
 /// field for: `reversedCaps` (`[start, end]`, which of its triangle caps are reversed) and
-/// `fromSide` / `toSide` (the side an end placed on its layer by hand leaves by).
+/// `fromSide` / `toSide` (the side an end placed on its layer by hand leaves by), and `branch` (it
+/// is a mind map's branch, written as its connector because it carries a label).
 pub(crate) const CONNECTOR_STASH: (&str, &str) = ("figcraft", "connector");
 /// Longest such plugin data read.
 const MAX_CONNECTOR_STASH: usize = 1024;
@@ -1420,18 +1477,23 @@ const MAX_CONNECTOR_STASH: usize = 1024;
 /// What connector record `node` keeps for FigCraft ([`CONNECTOR_STASH`]); an empty object when
 /// nothing, or nothing readable.
 fn kept_by_figcraft(node: &Kv) -> Value {
+    figcraft_stash(node, CONNECTOR_STASH, MAX_CONNECTOR_STASH).unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// The object record `node` keeps for FigCraft under plugin id and key `stash`, at most `max`
+/// bytes long; `None` when it keeps none, or none readable.
+fn figcraft_stash(node: &Kv, stash: (&str, &str), max: usize) -> Option<Value> {
     let entry = node
         .get("pluginData")
         .map(Kv::list)
         .unwrap_or_default()
         .iter()
-        .find(|p| p.get("pluginID").and_then(Kv::str) == Some(CONNECTOR_STASH.0) && p.get("key").and_then(Kv::str) == Some(CONNECTOR_STASH.1));
+        .find(|p| p.get("pluginID").and_then(Kv::str) == Some(stash.0) && p.get("key").and_then(Kv::str) == Some(stash.1));
     entry
         .and_then(|p| p.get("value").and_then(Kv::str))
-        .filter(|v| v.len() <= MAX_CONNECTOR_STASH)
+        .filter(|v| v.len() <= max)
         .and_then(|v| serde_json::from_str::<Value>(v).ok())
         .filter(Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}))
 }
 
 /// Connector record `node`'s saved control points (`connectorControlPoints`, in its parent's

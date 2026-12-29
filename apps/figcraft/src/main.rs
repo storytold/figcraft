@@ -38,6 +38,7 @@ mod cursor_theme;
 mod file_watch;
 mod gamepad;
 mod graphics;
+mod kept_ports;
 mod launch_profile;
 mod nightly_session;
 mod process_identity;
@@ -208,6 +209,9 @@ impl eframe::App for App {
         // winit gives an undecorated window its caption back when it changes the window's flags
         // (maximize, restore, ...): take it off again before the frame is laid out (#1343).
         self.window_frame.run();
+        // A window that went in or out of full screen drops or regains the drop shadow that
+        // left a line along the top of the screen (#3769).
+        self.window_frame.sync_shadows(ctx, raw_input);
         #[cfg(target_os = "macos")]
         if let Some(menu) = self.native_menu.as_mut() {
             // Key equivalents go back to egui as key presses; clicks wait for `take_clicks` in
@@ -477,7 +481,9 @@ fn main() -> eframe::Result {
     svc.follow_system_dark(wake(&ctx_slot));
     if let Some(prefs) = svc.prefs.clone() {
         session.prefs = prefs;
+        kept_ports::tell(&mut session);
     }
+    session.template_store = svc.template_store();
     // The project library, or on a first run with it the recent design files to start from. It is
     // in place before the files named on the command line open, so they join it.
     session.projects = svc.projects.take().unwrap_or_else(|| projects_store::seeded(&session.prefs.recent_files));

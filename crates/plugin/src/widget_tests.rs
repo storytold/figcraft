@@ -315,3 +315,22 @@ fn widget_timers_are_checked_kept_once_per_name_and_capped() {
     assert!(tick.after_ms > 1000.0 && tick.while_presenting, "the later request with a name wins");
     assert!(out.timers.iter().any(|t| t.name == "timer" && !t.while_presenting), "a timer without a name gets one");
 }
+
+#[test]
+fn a_description_of_countless_empty_objects_is_refused_before_it_is_built() {
+    // Well within the byte limit, and a million objects.
+    let kids = vec!["{}"; 500_000].join(",");
+    let text = format!("{{\"root\":{{\"type\":\"frame\",\"children\":[{kids}]}}}}");
+    assert!(text.len() < crate::widget::MAX_WIDGET_BYTES);
+    let e = WidgetRender::parse(&text).unwrap_err();
+    assert!(e.contains("objects, lists and values"), "{e}");
+    // So is a state of countless numbers (and an unknown key holding them), which the state's own
+    // limit would only refuse after every one was built.
+    let zeros = vec!["0"; 500_000].join(",");
+    for key in ["state\":{\"a", "root\":{\"type\":\"frame\"},\"other"] {
+        let e = WidgetRender::parse(&format!("{{\"{key}\":[{zeros}]}}")).unwrap_err();
+        assert!(e.contains("objects, lists and values"), "{e}");
+    }
+    // Brackets and commas inside strings are text, not structure.
+    assert_eq!(crate::widget::brackets(r#"{"a":"[[[{{{\"[,,","b":[1]}"#), 3);
+}

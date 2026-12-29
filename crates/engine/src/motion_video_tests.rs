@@ -87,6 +87,26 @@ fn a_layer_in_a_moving_frame_moves_with_it() {
 }
 
 #[test]
+fn a_lower_quality_makes_a_smaller_video_of_the_same_frames_and_a_bad_one_is_refused() {
+    let (mut s, r) = page_with_rect();
+    slide(&mut s, r);
+    for format in ["mp4", "webm"] {
+        let out = |s: &mut Session, quality: Value| ex(s, "motion.export", json!({"format": format, "quality": quality}));
+        let (low, high) = (out(&mut s, json!(10)), out(&mut s, json!("95")));
+        let len = |v: &Value| v["data"].as_str().expect("data").len();
+        assert!(len(&low) < len(&high), "{format}: {} then {}", len(&low), len(&high));
+        let shape = |v: &Value| (v["frames"].clone(), v["width"].clone(), v["height"].clone(), decode(v).timing());
+        assert_eq!(shape(&low), shape(&high), "{format}");
+        let default = ex(&mut s, "motion.export", json!({"format": format}));
+        assert_eq!(default["data"], out(&mut s, json!(80))["data"], "{format}: 80 is the default");
+        for bad in [json!("best"), json!(0), json!(101), json!(50.5)] {
+            let err = s.execute("motion.export", &json!({"format": format, "quality": bad})).expect_err("not a quality");
+            assert!(err.to_string().contains("quality"), "{err}");
+        }
+    }
+}
+
+#[test]
 fn nothing_animated_or_too_much_to_render_is_refused_with_a_reason() {
     let (mut s, r) = page_with_rect();
     let err = s.execute("motion.export", &json!({"format": "mp4"})).expect_err("an empty timeline");

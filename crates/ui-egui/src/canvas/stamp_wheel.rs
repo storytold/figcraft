@@ -1,11 +1,12 @@
 //! The stamp and emote wheel (hold Y over a board: the stamps on an outer ring, the emotes on an
 //! inner one; over a design file in a live session: the emotes alone) and the emote bursts it and
 //! others in the live session start. A stamp goes on through `board.stamp`, as from the Stamp tool;
-//! an emote plays through `board.emote` on a board and `collab.emote` in a design file.
+//! an emote plays through `board.emote` on a board and `collab.emote` in a design file, and one
+//! picked with a click goes on playing at the pointer while the button stays down.
 
 use egui::{Color32, CornerRadius, Event, Key, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use figcraft_doc::{NodeId, Stamp};
-use figcraft_engine::board::{EMOTE_SECS, Emote};
+use figcraft_engine::board::{EMOTE_GAP, EMOTE_SECS, Emote};
 use figcraft_geom::BezPath;
 use serde_json::json;
 
@@ -182,6 +183,7 @@ fn gesture(app: &FigApp, ctx: &egui::Context) -> bool {
 
 /// Each frame: open, follow the pointer and keys, pick or cancel, and draw the wheel.
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
+    stream(app, ctx);
     if app.canvas.wheel.is_none() {
         try_open(app, ctx);
     }
@@ -191,8 +193,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         return;
     }
     ctx.request_repaint();
-    let (now, pointer, down, clicked) =
-        ctx.input(|i| (i.time, i.pointer.hover_pos(), i.key_down(KEY), i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()));
+    let (now, pointer, down, clicked) = ctx.input(|i| (i.time, i.pointer.hover_pos(), i.key_down(KEY), last_press(i).map(|(_, at)| at)));
     if pointer.is_some() && pointer != w.pointer {
         if w.pointer.is_some() {
             w.hi = pointer.and_then(|p| slot_at(p - w.at, w.board));
@@ -236,11 +237,46 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         Some(choice) => {
             close(app, ctx, w.keyed);
             if let Some(i) = choice {
-                place(app, i, w.page, w.board);
+                let played = place(app, i, w.page, w.board).is_some();
+                // An emote clicked streams from the pointer while the button stays down.
+                if played && clicked.is_some() && press_held(ctx) && matches!(slots(w.board).nth(i), Some(Slot::Emote(_))) {
+                    app.canvas.emote_stream = Some(Stream { slot: i, board: w.board, of: w.of, due: now + EMOTE_GAP });
+                }
             }
         }
         None => draw(ctx, &w),
     }
+}
+
+/// A primary-button release, or the window losing focus (a release may then go to another window).
+fn ends_press(e: &Event) -> bool {
+    matches!(e, Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } | Event::WindowFocused(false))
+}
+
+/// This frame's last primary press: its place among the frame's events and where it went down
+/// (later moves in the frame don't change that).
+fn last_press(i: &egui::InputState) -> Option<(usize, Pos2)> {
+    i.events.iter().enumerate().rev().find_map(|(n, e)| match e {
+        Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some((n, *pos)),
+        _ => None,
+    })
+}
+
+/// Whether this frame's last primary press is still held at its end: nothing after it in the frame
+/// let it go or took the focus away.
+fn press_held(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.focused && i.pointer.primary_down() && last_press(i).is_some_and(|(p, _)| !i.events[p + 1..].iter().any(ends_press)))
+}
+
+/// Whether an emote stream is going on. One whose press ended this frame stops here, before the
+/// canvas sees the frame's input, so a new press in the same frame reaches the canvas's tool.
+pub fn streaming(app: &mut FigApp, ctx: &egui::Context) -> bool {
+    let Some(s) = app.canvas.emote_stream else { return false };
+    let ended = ctx.input(|i| !i.pointer.primary_down() || !i.focused || i.events.iter().any(ends_press));
+    if ended || app.session.ds().map(|d| (d.uid, d.page)).ok() != Some(s.of) {
+        app.canvas.emote_stream = None;
+    }
+    app.canvas.emote_stream.is_some()
 }
 
 /// Close the wheel; the canvas takes the keyboard back when one of its segments had it.
@@ -253,13 +289,58 @@ fn close(app: &mut FigApp, ctx: &egui::Context, refocus: bool) {
 
 /// Segment `i`'s stamp at `page`, stuck to the object there (as the Stamp tool places it), or its
 /// emote there: a board's wheel (`board`) or a design file's, whose emotes go to its live session.
-pub fn place(app: &mut FigApp, i: usize, (x, y): (f64, f64), board: bool) {
+/// None when it failed (and said why).
+pub fn place(app: &mut FigApp, i: usize, (x, y): (f64, f64), board: bool) -> Option<serde_json::Value> {
     match slots(board).nth(i) {
         Some(Slot::Stamp(s)) => app.run("board.stamp", json!({"x": x, "y": y, "stamp": s.id()})),
         Some(Slot::Emote(e)) if board => app.run("board.emote", json!({"kind": e.id(), "x": x, "y": y})),
         Some(Slot::Emote(e)) => app.run("collab.emote", json!({"kind": e.id(), "x": x, "y": y})),
         None => None,
+    }
+}
+
+/// An emote picked with a click on the wheel, played again at the pointer while that button stays
+/// down: segment `slot` of a board's wheel (`board`) or a design file's, on the document and page
+/// it was picked on.
+#[derive(Clone, Copy, Debug)]
+pub struct Stream {
+    slot: usize,
+    board: bool,
+    of: (u64, NodeId),
+    /// The input time the next burst is due at.
+    due: f64,
+}
+
+/// Each frame of a stream: when a burst is due ([`EMOTE_GAP`] after the last, so a live session
+/// isn't flooded; the command enforces it too), the emote again at the pointer over the canvas. It
+/// ends when the press that picked it ends (the button let go, even if pressed again in the same
+/// frame), the window loses focus (the release may go to another window), the document or page
+/// changes, or an emote fails.
+fn stream(app: &mut FigApp, ctx: &egui::Context) {
+    if !streaming(app, ctx) {
+        return;
+    }
+    let Some(mut s) = app.canvas.emote_stream else { return };
+    let (time, pointer) = ctx.input(|i| (i.time, i.pointer.hover_pos()));
+    if time < s.due {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(s.due - time));
+        return;
+    }
+    let Some(at) = pointer.filter(|p| app.canvas.rect.contains(*p)) else {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(EMOTE_GAP));
+        return;
     };
+    let p = app.to_page(at);
+    let Some(r) = place(app, s.slot, (p.x, p.y), s.board) else {
+        app.canvas.emote_stream = None;
+        return;
+    };
+    // Played: the next is a gap away. Held back by the command's own cap (its clock ahead of this
+    // frame's): the next try is when the command says one would play.
+    let wait = if r["played"] == false { r["retryIn"].as_f64().unwrap_or(EMOTE_GAP).clamp(0.0, EMOTE_GAP) } else { EMOTE_GAP };
+    s.due = time + wait;
+    app.canvas.emote_stream = Some(s);
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
 }
 
 /// The wheel: a disc with the stamps around its edge (a board's) and the emotes inside, the

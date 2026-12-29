@@ -45,6 +45,28 @@ fn renaming_keeps_the_id_and_refuses_a_name_another_folder_has() {
 }
 
 #[test]
+fn a_folder_colour_is_kept_and_taken_away() {
+    let mut s = kept();
+    let id = run(&mut s, "projects.createFolder", json!({"name": "Lumen"}))["id"].as_str().unwrap().to_string();
+    s.projects.unsaved = false;
+    assert_eq!(run(&mut s, "projects.colorFolder", json!({"id": id, "color": "teal"}))["color"], "teal");
+    assert!(s.projects.unsaved);
+    assert_eq!(restarted(&s.projects).folder(&id).unwrap().color.as_deref(), Some("teal"), "survives a restart");
+    // Only the palette's colours, and only a name or null.
+    for bad in [json!("pink"), json!(3)] {
+        assert!(s.execute("projects.colorFolder", &json!({"id": id, "color": bad})).is_err(), "{bad}");
+    }
+    assert_eq!(s.projects.folder(&id).unwrap().color.as_deref(), Some("teal"), "a refused colour changes nothing");
+    assert_eq!(run(&mut s, "projects.colorFolder", json!({"id": id, "color": null}))["color"], json!(null));
+    assert!(!restarted(&s.projects).to_json().contains("color"), "no colour, nothing written");
+    // A colour this app doesn't know, read from a file, is repaired away.
+    let mut raw: serde_json::Value = serde_json::from_str(&s.projects.to_json()).unwrap();
+    raw["folders"][0]["color"] = json!("chartreuse");
+    let (back, fixes) = Projects::from_json(&raw.to_string()).unwrap();
+    assert_eq!((back.folder(&id).unwrap().color.as_deref(), fixes), (None, 1));
+}
+
+#[test]
 fn the_same_name_twice_gets_a_number() {
     let mut p = Projects::default();
     let a = p.create_folder("Branding", 0).unwrap();
@@ -294,6 +316,7 @@ fn bad_parameters_are_refused_and_change_nothing() {
         ("projects.moveFiles", json!({"paths": "nope"})),
         ("projects.moveFiles", json!({"path": "/a", "folder": "f9"})),
         ("projects.favorite", json!({})),
+        ("projects.colorFolder", json!({"id": "f9", "color": "red"})),
         ("projects.favorite", json!({"folder": "f9"})),
         ("projects.relink", json!({"from": "/a", "to": "/definitely/not/here.figcraft"})),
         ("projects.list", json!({"folder": "f9"})),
@@ -375,6 +398,24 @@ fn a_newer_library_is_refused_not_downgraded() {
     assert_eq!(Projects::from_json(&odd.to_string()), Err(LoadError::Newer(99_999_999_999)));
     let older = json!({"version": 0, "folders": [{"id": "f1", "name": "A"}]});
     assert!(Projects::from_json(&older.to_string()).is_ok());
+}
+
+#[test]
+fn folder_colours_move_the_library_to_a_format_older_builds_refuse() {
+    let version = |p: &Projects| serde_json::from_str::<serde_json::Value>(&p.to_json()).unwrap()["version"].as_u64().unwrap();
+    // A library from before colours reads, and without colours is still written as it was.
+    let old = json!({"version": PLAIN_VERSION, "next_id": 2, "folders": [{"id": "f1", "name": "A", "created": 1}]});
+    let (mut p, _) = Projects::from_json(&old.to_string()).unwrap();
+    assert_eq!(version(&p), u64::from(PLAIN_VERSION));
+    // With a colour it is written in the newer format: a build that would drop the colour on its
+    // next save refuses that file (it reads only formats up to its own).
+    p.set_folder_color("f1", Some("red")).unwrap();
+    assert!(version(&p) > u64::from(PLAIN_VERSION));
+    let (back, _) = Projects::from_json(&p.to_json()).unwrap();
+    assert_eq!(back.folder("f1").unwrap().color.as_deref(), Some("red"));
+    // Taking the last colour away writes the older format again.
+    p.set_folder_color("f1", None).unwrap();
+    assert_eq!(version(&p), u64::from(PLAIN_VERSION));
 }
 
 #[test]

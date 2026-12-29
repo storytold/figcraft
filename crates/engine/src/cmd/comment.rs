@@ -415,15 +415,22 @@ const PROMPT_MAX_MENTIONS: usize = 32;
 /// `comment.people`: everyone who wrote or reacted in a comment, and every name a message
 /// @mentions (as `comment.list` reports it), once each in any case, sorted as
 /// `Document::comment_people` sorts.
-fn people_and_mentioned(doc: &Document, you: &str) -> Vec<String> {
+pub(crate) fn people_and_mentioned(doc: &Document, you: &str) -> Vec<String> {
     let people = doc.comment_people();
     let resolve = mentionable(&people, you);
+    names_once(
+        people
+            .iter()
+            .map(String::as_str)
+            .chain(doc.comments.iter().flat_map(Comment::messages).flat_map(|m| mentioned(&m.text, &resolve).map(|(n, _)| n))),
+    )
+}
+
+/// `names` once each in any case (the first spelling kept), sorted as
+/// `Document::comment_people` sorts.
+pub(crate) fn names_once<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<String> = Vec::new();
-    let names = people
-        .iter()
-        .map(String::as_str)
-        .chain(doc.comments.iter().flat_map(Comment::messages).flat_map(|m| mentioned(&m.text, &resolve).map(|(n, _)| n)));
     for name in names {
         if seen.insert(name.to_lowercase()) {
             out.push(name.to_string());

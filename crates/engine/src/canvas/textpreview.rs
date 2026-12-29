@@ -102,6 +102,9 @@ pub(crate) fn show_change(s: &mut Session, cmd: &str, change: impl FnOnce(&mut f
 pub fn end(s: &mut Session) -> bool {
     let Ok(ds) = s.ds_mut() else { return false };
     let Some(base) = ds.text_preview.take() else { return false };
+    if !Arc::ptr_eq(&ds.doc, &base) {
+        ds.note_source_change();
+    }
     ds.doc = base;
     ds.revision += 1;
     true

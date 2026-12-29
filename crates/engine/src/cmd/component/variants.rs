@@ -67,15 +67,65 @@ pub fn can_add_variant(doc: &Document, id: NodeId) -> bool {
     }
 }
 
-/// Wrap `ids` (z-sorted main components) in a new component set, naming them "Property 1=Default",
-/// "Property 1=VariantN" unless already in prop=value form, each with the component properties
-/// any of them has. Returns the set.
+/// "Property 1", "Property 2", … without the names in `taken`.
+fn free_props(taken: &BTreeSet<String>) -> impl Iterator<Item = String> + '_ {
+    (1..).map(|k| format!("Property {k}")).filter(|p| !taken.contains(p))
+}
+
+/// Split two or more slash-named components ("Chip/Small/Quiet", "Chip/Large/Bold") into the set
+/// name their first segment shares ("Chip", or `None` when they don't share one) and each one's
+/// variant name from the segments after it ("Property 1=Small, Property 2=Quiet"), its property
+/// names skipping those in `taken`. `None` unless every name has a `/` and none holds `=`, or when
+/// the names have different numbers of values or a value would hold `,`.
+fn slash_variants(names: &[String], taken: &BTreeSet<String>) -> Option<(Option<String>, Vec<String>)> {
+    if names.len() < 2 || names.iter().any(|n| !n.contains('/') || n.contains('=')) {
+        return None;
+    }
+    let parts: Vec<Vec<&str>> = names.iter().map(|n| n.split('/').map(str::trim).collect()).collect();
+    let lead = parts.first()?.first().copied()?;
+    let shared = parts.iter().all(|p| p.first() == Some(&lead));
+    let values: Vec<&[&str]> = parts.iter().map(|p| if shared { p.get(1..).unwrap_or_default() } else { p.as_slice() }).collect();
+    let axes = values.first()?.len();
+    // Uneven segment counts would leave a variant without a value some property needs.
+    if axes == 0 || values.iter().any(|v| v.len() != axes) || values.iter().flat_map(|v| v.iter()).any(|v| v.contains(',')) {
+        return None;
+    }
+    let props: Vec<String> = free_props(taken).take(axes).collect();
+    let variants = values.iter().map(|v| props.iter().zip(v.iter()).map(|(p, v)| format!("{p}={v}")).collect::<Vec<_>>().join(", ")).collect();
+    Some(((shared && !lead.is_empty()).then(|| lead.to_string()), variants))
+}
+
+/// Wrap `ids` (z-sorted main components) in a new component set, each with the component
+/// properties any of them has. Slash-named components become the variants of a set named after
+/// their shared first segment ([`slash_variants`]); otherwise names not already in prop=value
+/// form get "Default" or "VariantN" under the first free numbered property. Returns the set.
 fn make_variant_set(cmd: &str, doc: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
+    let names: Vec<String> = ids.iter().map(|i| doc.node(*i).map(|n| n.name.clone()).unwrap_or_default()).collect();
+    // Component properties the variants will share: a variant property can't take their names.
+    let mut taken: BTreeSet<String> = ids
+        .iter()
+        .filter_map(|i| match doc.node(*i).map(|n| &n.kind) {
+            Some(NodeKind::Component { props, .. }) => Some(props.keys().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let slashed = slash_variants(&names, &taken);
     let set = wrap_in_set(cmd, doc, ids)?;
-    for (k, i) in ids.iter().enumerate() {
-        let node = doc.get_mut(*i)?;
-        if !node.name.contains('=') {
-            node.name = format!("Property 1={}", if k == 0 { "Default".to_string() } else { format!("Variant{}", k + 1) });
+    if let Some((set_name, variants)) = slashed {
+        let set_name = set_name.unwrap_or_else(|| doc.next_name("Component"));
+        doc.get_mut(set)?.name = set_name;
+        for (i, name) in ids.iter().zip(variants) {
+            doc.get_mut(*i)?.name = name;
+        }
+    } else {
+        taken.extend(names.iter().flat_map(|name| variant_props(name).into_keys()));
+        let prop = free_props(&taken).next().unwrap_or_default();
+        for (k, i) in ids.iter().enumerate() {
+            let node = doc.get_mut(*i)?;
+            if !node.name.contains('=') {
+                node.name = format!("{prop}={}", if k == 0 { "Default".to_string() } else { format!("Variant{}", k + 1) });
+            }
         }
     }
     super::props::share_props(doc, ids)?;

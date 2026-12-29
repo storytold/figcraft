@@ -76,6 +76,34 @@ fn a_set_link_shows_on_its_variants_instances_and_only_web_links_are_taken() {
 }
 
 #[test]
+fn a_variant_shows_its_sets_guidance_and_its_own_note_each_named() {
+    let mut s = Session::new();
+    let (set, v, inst) = button_set(&mut s);
+    let description = |s: &Session, id| component_docs(s.doc().unwrap(), id).0;
+    assert_eq!(description(&s, inst), "", "neither has one");
+    ok(&mut s, "node.set", json!({"id": v[1], "props": {"description": "Only on hover"}}));
+    assert_eq!(description(&s, inst), "Only on hover", "only the variant's, unlabelled");
+    ok(&mut s, "node.set", json!({"id": set, "props": {"description": " Use one per form "}}));
+    let name = |id| s.doc().unwrap().node(id).unwrap().name.clone();
+    let both = format!("Set {}: Use one per form\n\nVariant {}: Only on hover", name(set), name(v[1]));
+    assert_eq!(description(&s, inst), both, "both, the set's first, each under its source");
+    // A set and its variant can share a name: the role still tells the notes apart.
+    ok(&mut s, "node.set", json!({"id": v[1], "props": {"name": "Button"}}));
+    assert_eq!(description(&s, inst), "Set Button: Use one per form\n\nVariant Button: Only on hover");
+    use crate::components::{NoteSource, component_docs_with_labels};
+    let (localized, _) = component_docs_with_labels(s.doc().unwrap(), inst, |source, name, note| match source {
+        NoteSource::Set => format!("{name} (ensemble) — {note}"),
+        NoteSource::Variant => format!("{name} (variante) — {note}"),
+    });
+    assert_eq!(localized, "Button (ensemble) — Use one per form\n\nButton (variante) — Only on hover");
+    // A variant without its own note shows the set's guidance once.
+    assert_eq!(description(&s, v[0]), "Use one per form");
+    ok(&mut s, "node.set", json!({"id": v[1], "props": {"description": "Use one per form"}}));
+    assert_eq!(description(&s, inst), "Use one per form", "the same note isn't repeated");
+    assert_eq!(description(&s, set), "Use one per form", "a set shows only its own");
+}
+
+#[test]
 fn the_design_context_gives_the_link_the_instance_shows() {
     let mut s = Session::new();
     let (set, v, inst) = button_set(&mut s);

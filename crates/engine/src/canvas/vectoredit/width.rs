@@ -182,7 +182,7 @@ fn scale_at_pointer(st: &Stroked, t: f64, lp: Point, side: Option<WidthSide>) ->
             (along * if s == WidthSide::Right { 1.0 } else { -1.0 }).max(0.0)
         }
     };
-    (d.is_finite() && st.weight > 0.0).then(|| 2.0 * d / st.weight)
+    (d.is_finite() && st.weight > 0.0).then_some(2.0 * d / st.weight)
 }
 
 fn width_point(s: &mut Session, p: &Value) -> Result<Value> {

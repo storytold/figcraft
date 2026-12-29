@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::edit::{roots, z_sorted};
 use super::{CommandSpec, ok};
-use crate::params::{boolean, get, num, num_or, req_id, req_num, req_targets, string};
+use crate::params::{boolean, get, id_of, num, num_or, req_id, req_num, req_targets, string};
 use crate::{Result, Session, bad, spec};
 
 const ALIGN_PARAMS: &str = "{ids?, perParent? (each layer to its own parent frame, as Shift with the align buttons)} (in vector edit mode without ids: the selected points, and nothing moves with none selected)";
@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "arrange.spacing",
             "Spacing",
-            "{ids?, horizontal?, vertical?, fromGesture?} (page units; fromGesture uses the interaction snapshot)",
+            "{ids?, horizontal?, vertical?, between?, fromGesture?} (page units; between [before, after] sets the gap between two neighbouring layers only, keeping the others; fromGesture uses the interaction snapshot)",
             true,
             spacing
         ),
@@ -763,6 +763,23 @@ fn spacing(s: &mut Session, p: &Value) -> Result<Value> {
     let ds = s.ds()?;
     let base = ds.interaction.as_ref().filter(|_| boolean(p, "fromGesture") == Some(true)).map(|i| i.doc.clone()).unwrap_or_else(|| ds.doc.clone());
     let layout = crate::selection_spacing::selection_spacing(&base, &ids);
+    // One gap between two neighbouring layers, the others kept, instead of every gap made one.
+    let between = match get(p, "between") {
+        None => None,
+        Some(v) => {
+            // Exactly two entries, each a layer id: a malformed entry is refused, not skipped.
+            match v.as_array().map(Vec::as_slice) {
+                Some([before, after]) => match (id_of(before), id_of(after)) {
+                    (Some(before), Some(after)) => Some((before, after)),
+                    _ => return Err(bad("arrange.spacing", "`between` takes two layer ids")),
+                },
+                _ => return Err(bad("arrange.spacing", "`between` takes two layer ids")),
+            }
+        }
+    };
+    if between.is_some() && get(p, "horizontal").is_some() == get(p, "vertical").is_some() {
+        return Err(bad("arrange.spacing", "`between` takes one of horizontal or vertical"));
+    }
     let mut offsets = std::collections::BTreeMap::<NodeId, (Option<f64>, Option<f64>)>::new();
     let mut any = false;
     for (key, axis, vertical) in [("horizontal", &layout.horizontal, false), ("vertical", &layout.vertical, true)] {
@@ -773,9 +790,14 @@ fn spacing(s: &mut Session, p: &Value) -> Result<Value> {
         if value.abs() > 1_000_000.0 {
             return Err(bad("arrange.spacing", "spacing out of range"));
         }
-        let axis = axis.as_ref().ok_or_else(|| bad("arrange.spacing", "selection has no spacing on this axis"))?;
+        let moves = match &between {
+            Some((before, after)) => {
+                crate::selection_spacing::gap_offsets(&base, &ids, vertical, *before, *after, value).map_err(|e| bad("arrange.spacing", e))?
+            }
+            None => axis.as_ref().ok_or_else(|| bad("arrange.spacing", "selection has no spacing on this axis"))?.offsets(value),
+        };
         any = true;
-        for (id, delta) in axis.offsets(value) {
+        for (id, delta) in moves {
             if !delta.is_finite() {
                 return Err(bad("arrange.spacing", "non-finite spacing result"));
             }

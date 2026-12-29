@@ -369,10 +369,9 @@ pub(crate) fn snapshot(app: &FigApp) -> SavedSession {
     let window = |id: u64, geo: &Geometry, ui: &UiState, active: Option<u64>| {
         let open: Vec<(u64, SavedTab)> =
             app.session.docs.iter().filter(|d| wins.of(d.uid) == id).filter_map(|d| Some((d.uid, app.session.saved_tab(d)?))).collect();
-        let front = open.iter().find(|(uid, _)| Some(*uid) == active).map(|(_, tab)| tab.clone());
         // Online files still on their way back stay tabs of their windows, in their places (of the
-        // main window, when theirs is gone).
-        let (mut tabs, waiting_front) = app.session.restore.with_joining(open, |k| wins.restored(k) == id);
+        // main window, when theirs is gone), and in their groups.
+        let (mut tabs, front, groups) = app.session.saved_window_tabs(open, active, |k| wins.restored(k) == id);
         tabs.truncate(figcraft_engine::restore::MAX_TABS);
         SavedWindow {
             rect: geo.rect(),
@@ -380,12 +379,13 @@ pub(crate) fn snapshot(app: &FigApp) -> SavedSession {
             fullscreen: geo.left_fullscreen(),
             monitor: geo.monitor(&app.monitors, &app.restore.screens),
             scale: geo.scale.filter(|_| geo.rect().is_some()),
-            front: waiting_front.or_else(|| tabs.iter().position(|t| Some(t) == front.as_ref())).filter(|i| *i < tabs.len()).unwrap_or(0),
+            front: front.filter(|i| *i < tabs.len()).unwrap_or(0),
             tabs,
             left_tab: left_id(ui.left_tab).into(),
             right_tab: right_id(ui.right_tab).into(),
             left_collapsed: ui.left_collapsed,
             panel_widths: Some([ui.left_width, ui.right_width]),
+            groups,
         }
     };
     let main = window(0, &wins.main, &app.ui, app.session.ds().ok().map(|d| d.uid));
@@ -625,7 +625,7 @@ fn apply(app: &mut FigApp, ctx: &Context, placed: Vec<Placed>) {
             crate::windows::take_tabs(app, id, &p.docs, p.front);
         }
     }
-    app.windows.focused = 0;
+    app.windows.set_focused(0);
     // A file opened since (`keep_front`) stays in front of the main window when others arrive.
     app.restore.shown = (0..placed.len())
         .map(|k| (k, app.windows.restored(k)))

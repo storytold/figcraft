@@ -1165,6 +1165,32 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"ok": true}))
         }
         ),
+        spec!("vector.edit.selectIsland", "Select Island", "{} (connected points of the selected points or segments)", false, |s, _| {
+            let sets = point_sets(s, &json!({}), true)?;
+            if sets.is_empty() {
+                return Err(bad("vector.edit.selectIsland", "select a point or segment first"));
+            }
+            let doc = s.doc()?;
+            let mut islands = std::collections::HashMap::new();
+            for (id, points) in sets {
+                if let Some(net) = network(doc, id) {
+                    let vertices = ops::parts(net)
+                        .into_iter()
+                        .filter(|part| part.iter().any(|v| points.binary_search(v).is_ok()))
+                        .flatten()
+                        .collect();
+                    islands.insert(id, vertices);
+                }
+            }
+            set_state(s, |ve| {
+                ve.clear_selection();
+                ve.vertices = islands.remove(&ve.id).unwrap_or_default();
+                for part in &mut ve.others {
+                    part.vertices = islands.remove(&part.id).unwrap_or_default();
+                }
+            })?;
+            Ok(json!({"ok": true}))
+        }),
         spec!("vector.edit.selectAll", "Select all points", "{} (in every edited layer)", false, |s, _| {
             let ve = editing(s)?;
             let doc = s.doc()?;

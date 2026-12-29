@@ -1,13 +1,13 @@
-//! Dev Mode "Compare changes": what changed in a ready-for-dev frame or section since it was
-//! marked, or in any frame or section since a saved version. The document keeps a snapshot of a
-//! ready-for-dev layer from just before its first change ([`figcraft_doc::handoff`]); this compares
+//! Dev Mode "Compare changes": what changed in a ready-for-dev or completed frame or section since
+//! it was marked, or in any frame or section since a saved version. The document keeps a snapshot
+//! of a marked layer from just before its first change ([`figcraft_doc::handoff`]); this compares
 //! it (or the layer in the version) with the layer as it is now, layer by layer
 //! (matched by id): layers added and removed, and for the others their properties formatted the
 //! way Inspect shows them (`width 120 → 136`, `fill #FF0000 → #E03030`).
 
 use std::collections::BTreeSet;
 
-use figcraft_doc::{DevStatus, Document, MAX_SNAPSHOT_NODES, Node, NodeId, NodeKind};
+use figcraft_doc::{Document, MAX_SNAPSHOT_NODES, Node, NodeId, NodeKind};
 use serde::Serialize;
 
 use crate::devinspect::{Prop, Section, properties};
@@ -109,10 +109,10 @@ pub fn empty(doc: &Document, id: NodeId) -> Comparison {
     }
 }
 
-/// The changes to layer `id` since it was marked ready for dev (empty when it hasn't changed).
+/// The changes to layer `id` since it was marked ready for dev or completed (empty when it hasn't changed).
 pub fn compare(doc: &Document, id: NodeId) -> Comparison {
     let mut out = empty(doc, id);
-    out.changed = doc.node(id).is_some_and(|n| n.dev_status == DevStatus::ReadyForDev && n.dev_changed);
+    out.changed = doc.node(id).is_some_and(|n| n.has_dev_change());
     if !out.changed {
         return out;
     }
@@ -121,6 +121,24 @@ pub fn compare(doc: &Document, id: NodeId) -> Comparison {
     let mut w = Walk { before: &before, now: doc, now_ids: bounded_set(doc, id), before_ids: bounded_set(&before, id), out: &mut out };
     w.layer(id, 0);
     out
+}
+
+/// Saved version indices for a layer's history, oldest first. Keep the baseline and both
+/// sides of an unreadable snapshot, where a change cannot be ruled out.
+pub fn focused_versions(versions: &[figcraft_format::Version], id: NodeId) -> impl Iterator<Item = usize> + '_ {
+    let mut previous = None;
+    versions.iter().enumerate().filter_map(move |(i, version)| {
+        let doc = version.document().ok();
+        let changed = previous.as_deref().zip(doc.as_deref()).is_none_or(|(b, a)| subtree_changed(b, a, id));
+        previous = doc;
+        changed.then_some(i)
+    })
+}
+
+fn subtree_changed(before: &Document, now: &Document, id: NodeId) -> bool {
+    before.contains(id) != now.contains(id)
+        || order(before, now, id).is_some()
+        || now.subtree(id).into_iter().any(|layer| !before.node(layer).zip(now.node(layer)).is_some_and(|(old, new)| old.same_design(new)))
 }
 
 /// The changes to layer `id` of `now` since `before` (a saved version of the same file: layers
@@ -134,14 +152,14 @@ pub fn compare_with(before: &Document, now: &Document, id: NodeId) -> Comparison
     } else {
         w.whole(now, id, 0, ChangeKind::Added);
     }
-    out.changed = !out.changes.is_empty();
+    out.changed = !out.changes.is_empty() || subtree_changed(before, now, id);
     out
 }
 
 /// The before and after documents of layer `id` (the snapshot's copy and the document), for
 /// rendering the two side by side.
 pub fn before_doc(doc: &Document, id: NodeId) -> Option<Document> {
-    doc.node(id).filter(|n| n.dev_status == DevStatus::ReadyForDev && n.dev_changed)?;
+    doc.node(id).filter(|n| n.has_dev_change())?;
     doc.with_dev_snapshot(id)
 }
 
@@ -244,8 +262,8 @@ pub fn layer_changes(before: &Document, now: &Document, id: NodeId) -> Vec<PropC
     let parent_name = |d: &Document, n: &Node| n.parent.and_then(|p| d.node(p)).map(|p| p.name.clone()).unwrap_or_default();
     if b.parent != a.parent {
         put("Layer", "parent", parent_name(before, b), parent_name(now, a));
-    } else if let Some((ib, ia)) = order(before, now, id) {
-        put("Layer", "order", ib.to_string(), ia.to_string());
+    } else if let Some((from, to)) = order(before, now, id) {
+        put("Layer", "order", from, to);
     }
     // Unchanged layers (shared with the snapshot, or equal) only move with their parent.
     let same = before.node_arc(id).zip(now.node_arc(id)).is_some_and(|(x, y)| std::sync::Arc::ptr_eq(x, y)) || b.same_design(a);
@@ -283,17 +301,24 @@ pub fn layer_changes(before: &Document, now: &Document, id: NodeId) -> Vec<PropC
     out
 }
 
-/// Layer `id`'s place (1 = top of the layers panel) among the siblings it had in both versions,
-/// when that changed.
-fn order(before: &Document, now: &Document, id: NodeId) -> Option<(usize, usize)> {
+/// A change in rank (1 = top), or a sibling that crossed the layer while its rank stayed the same.
+fn order(before: &Document, now: &Document, id: NodeId) -> Option<(String, String)> {
     let parent = now.node(id)?.parent?;
     let (pb, pa) = (before.node(parent)?, now.node(parent)?);
-    let (in_b, in_a): (std::collections::BTreeSet<NodeId>, std::collections::BTreeSet<NodeId>) =
-        (pb.children.iter().copied().collect(), pa.children.iter().copied().collect());
-    let common_b: Vec<NodeId> = pb.children.iter().rev().copied().filter(|c| in_a.contains(c)).collect();
-    let common_a: Vec<NodeId> = pa.children.iter().rev().copied().filter(|c| in_b.contains(c)).collect();
-    let (ib, ia) = (common_b.iter().position(|c| *c == id)?, common_a.iter().position(|c| *c == id)?);
-    (ib != ia).then_some((ib + 1, ia + 1))
+    if pb.children == pa.children {
+        return None;
+    }
+    let shared_above = |children: &[NodeId], other: &Document| {
+        let index = children.iter().position(|c| *c == id)?;
+        Some(children[index + 1..].iter().copied().filter(|c| other.node(*c).is_some_and(|n| n.parent == Some(parent))).collect::<BTreeSet<_>>())
+    };
+    let from = shared_above(&pb.children, now)?;
+    let to = shared_above(&pa.children, before)?;
+    if from.len() != to.len() {
+        return Some(((from.len() + 1).to_string(), (to.len() + 1).to_string()));
+    }
+    let crossed = *from.difference(&to).next()?;
+    Some((format!("below {}", before.node(crossed)?.name), format!("above {}", now.node(crossed)?.name)))
 }
 
 fn quoted(s: &str) -> String {

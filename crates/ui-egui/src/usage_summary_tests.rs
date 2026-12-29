@@ -76,6 +76,20 @@ fn show_usage_draws_the_totals_the_period_and_the_list_chosen() {
 }
 
 #[test]
+fn unused_inventory_rows_distinguish_zero_from_unavailable_reporting() {
+    for (kind, list) in [(1, "styles"), (2, "variables")] {
+        for (known, count, expected, absent) in
+            [(true, Some(0), "0 layers in 0 files", "Usage unavailable"), (false, None, "Usage unavailable", "0 layers in 0 files")]
+        {
+            let shapes = drawn(&json!({"assetsKnown": known, (list): [{"name": "Muted", "layers": count, "files": count}]}), kind);
+            assert!(has_text(&shapes, "Muted"));
+            assert!(has_text(&shapes, expected));
+            assert!(!has_text(&shapes, absent));
+        }
+    }
+}
+
+#[test]
 fn show_usage_from_an_older_server_says_what_it_doesnt_count() {
     let shapes = drawn(&json!({"files": [{}, {}], "instances": 5, "components": []}), 0);
     for text in [

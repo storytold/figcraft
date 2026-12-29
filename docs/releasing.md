@@ -86,13 +86,15 @@ faces that are. The release workflow leaves it unset.
 
 | Platform | Artifacts | Built on |
 |---|---|---|
-| macOS 11+ (universal) | `figcraft-<v>-macos-universal.dmg`, `figcraft-cli-<v>-macos-universal.zip` | `macos-15-xlarge` |
+| macOS 11+ (Apple silicon, Intel, and universal) | `figcraft-<v>-macos-<arch>.dmg`, `figcraft-cli-<v>-macos-<arch>.zip` | `macos-15-xlarge` |
 | Windows 10+ x64 / x86 / arm64 | `figcraft-<v>-windows-<arch>.msi`, `figcraft-<v>-windows-<arch>-portable.zip` | `windows-latest` (arm64 cross-compiled) |
 | Linux x86_64 / aarch64 | `figcraft-<v>-linux-<arch>.{AppImage,AppImage.zsync,deb,rpm,tar.gz,flatpak}` | `ubuntu-22.04` / `ubuntu-22.04-arm` (Flatpak: 24.04) |
 | Linux riscv64 | `figcraft-<v>-linux-riscv64.tar.gz` (CLI smoke-tested under QEMU; needs glibc ≥ 2.39) | cross-compiled on `ubuntu-24.04` against ports.ubuntu.com riscv64 libraries |
 | FreeBSD 15.1+ x86_64 | `figcraft-<v>-freebsd-x86_64.tar.gz` | FreeBSD 15.1 VM on `ubuntu-latest` |
 | Web | `figcraft-web-<v>.zip` (static site; [`packaging/web/README.md`](../packaging/web/README.md)) | `ubuntu-latest` |
 | Server, Linux x86_64 / aarch64 | `figcraft-server-<v>-linux-<arch>.tar.gz` (the collaboration server; [`server.md`](server.md)) | `ubuntu-22.04` / `ubuntu-22.04-arm` |
+
+For macOS, `<arch>` is `aarch64` for Apple silicon, `x86_64` for Intel, or `universal` during the transition.
 
 `figcraft-cli` ships in every desktop package (and its own macOS zip) when `apps/figcraft-cli`
 is in the workspace: `packaging/env.sh` sets `BINS`/`HAS_CLI` from that, and `package.ps1`,
@@ -163,7 +165,7 @@ Homebrew users install with `brew install --cask figcraft`. The cask lives in th
 [Homebrew/homebrew-cask](https://github.com/Homebrew/homebrew-cask/blob/HEAD/Casks/f/figcraft.rb)
 repository, not here: it installs the universal DMG on macOS and the AppImage on Linux, and
 Homebrew's autobump opens a `figcraft <version>` pull request there when a stable release is
-published, so a release needs no extra step. The cask builds its URLs from the asset names
+published, so the universal DMG must remain available during the transition. The cask builds its URLs from the asset names
 (`figcraft-<version>-macos-universal.dmg`, `figcraft-<version>-linux-<arch>.AppImage`) and finds
 new versions from the `v<version>` tags, so renaming those breaks it; fix the cask upstream in
 the same release.
@@ -216,14 +218,16 @@ tar -xzf figcraft-<v>-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local
 
 `packaging/web/package.sh` runs `trunk build --release` in `apps/figcraft-web` (`Trunk.toml`:
 `public_url = "./"`, output `dist/web`) with `-Zlocation-detail=none` (no file:line in panic
-messages; `RUSTC_BOOTSTRAP=1` for that build only), fails if a `.wasm` exceeds 25 MiB, and zips the site
-with sample `_headers`/`.htaccess` and the hosting guide. The app uses WebGPU with a WebGL2
-fallback; `?webgl` forces WebGL2. 0.1.0: wasm 17.7 MiB raw, 6.7 MiB gzip, 4.4 MiB Brotli.
+messages, `RUSTC_BOOTSTRAP=1` for that build only). In the staging copy, Python 3 compresses
+the module with gzip and updates the preload, integrity digest and startup code. The packaged
+page streams the decompressed response to wasm-bindgen. Packaging fails if any staged file
+exceeds 25 MiB. The ZIP includes sample `_headers`/`.htaccess` and the hosting guide. The app
+uses WebGPU with a WebGL2 fallback. Use `?webgl` to force WebGL2.
 `apps/figcraft-web/.cargo/config.toml` builds it with wasm SIMD (`+simd128`), which keeps the
-glyph rasterizer's scalar fallback out of the module. A plain `trunk build --release` lacks the
-location flag and is over the gate: use it for local testing, and `package.sh` for any site you deploy.
+glyph rasterizer's scalar fallback out of the module. Use `dist/web` for local tests. Deploy
+the site from the ZIP. Run `packaging/web/package.sh --skip-build` to repackage the same output.
 
-The wasm is built with the size-optimised `web-release` Cargo profile (`opt-level = "s"`, fat
+The wasm is built with the size-optimised `web-release` Cargo profile (`opt-level = "z"`, fat
 LTO, one codegen unit; `data-cargo-profile` in `apps/figcraft-web/index.html`) and then
 `wasm-opt -Oz`, which needs the wasm features rustc emits by default passed explicitly
 (`data-wasm-opt-params`). Sizes: 0.2.0 21.1 MiB and 0.3.0 25.8 MiB (failed the gate; the plugin

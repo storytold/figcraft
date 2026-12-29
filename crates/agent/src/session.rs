@@ -32,14 +32,14 @@ const OUTPUT_CAP: u32 = 32_768;
 /// its pixels, about 1,600 tokens at most, however many bytes its encoding takes.
 const IMAGE_CHARS: usize = 1_600 * CHARS_PER_TOKEN;
 /// Tool output longer than this is clipped before the model sees it.
-const TOOL_TEXT_MAX: usize = 60_000;
+pub(crate) const TOOL_TEXT_MAX: usize = 60_000;
 /// Characters of request the panel sizes what it attaches to, so a request also fits a model with
 /// a small context window; a request longer than its model's budget is refused.
 pub const MIN_REQUEST: usize = 60_000;
 /// The name every command runs as in the app (its avatar, its comment signature).
 pub const AGENT_NAME: &str = "FigCraft Agent";
 /// What the agent is told when it is handed the canvas to check its own work.
-const REVIEW_PROMPT: &str = "Automatic self-review: the canvas after your changes is attached. \
+pub(crate) const REVIEW_PROMPT: &str = "Automatic self-review: the canvas after your changes is attached. \
 Compare it with what the user asked for. Fix anything wrong with the tools (overlap, clipping, \
 spacing, hierarchy, contrast, text that does not fit). If it looks right, reply to the user in one \
 or two sentences; do not take another screenshot for review.
@@ -55,6 +55,13 @@ pub enum ChatEvent {
     ToolEnd { id: String, name: String, ok: bool, title: String, text: String },
     /// The agent wants to do something outside the canvas; `reply` takes the person's answer.
     Permission { id: String, name: String, args: Value, reason: String, reply: Sender<bool> },
+    /// The call `id` stopped waiting for its Allow (its run ended, or no answer in time): its card goes.
+    PermissionExpired { id: String },
+    /// Assets the agent offers to export (Developer Mode): written only when the person confirms.
+    ExportOffer(crate::readonly::Offer),
+    /// Code a layer's `inspect.code` returned (Developer Mode), whole: shown as it is, however
+    /// much of it the model was sent.
+    Code { language: String, code: String },
     /// Tokens used so far.
     Usage(Usage),
     /// The request failed (network, provider, a bad answer).
@@ -71,6 +78,9 @@ pub struct Agent {
     backend: crate::bridge::Remote,
     system: String,
     tools: Vec<Value>,
+    /// The instructions and tools of a turn in Developer Mode ([`crate::readonly`]).
+    read_system: String,
+    read_tools: Vec<Value>,
     session: String,
     usage: Usage,
     /// 0: ask before file and network tools, 1: auto. Shared with the panel's toggle, so changing
@@ -78,6 +88,14 @@ pub struct Agent {
     pub permission: Arc<AtomicU8>,
     /// Whether a turn that changed the canvas ends with the agent looking at it once.
     pub review: Arc<AtomicBool>,
+    /// Developer Mode, shared with the panel: a turn started while it is set gets the read-only
+    /// tools, and any other call is refused while it is set or the turn started with it.
+    pub read_only: Arc<AtomicBool>,
+    /// The running turn started in Developer Mode (shared with a command-line agent's endpoint).
+    turn_read_only: Arc<AtomicBool>,
+    /// Developer Mode for the request being made ([`Self::instructions`]): the turn started in it
+    /// or the window is in it now, read once so its budget and body agree.
+    request_read_only: bool,
     did_edit: bool,
     reviewed: bool,
     /// The panel's event stream, for tool calls a command-line agent makes over MCP (they arrive
@@ -85,12 +103,12 @@ pub struct Agent {
     pub sink: Option<Arc<dyn Fn(ChatEvent) + Send + Sync>>,
     /// Where a command-line agent runs (beside the saved chats); a temporary folder without one.
     pub workdir: Option<PathBuf>,
-    /// The command-line agent's conversation to resume, and which program it belongs to.
-    cli_session: Option<(ApiKind, String)>,
-    /// FigCraft's tools served to a command-line agent, started on its first turn.
-    endpoint: Option<crate::mcp_http::Endpoint>,
-    /// Set by the endpoint when the command-line agent changed the document this turn.
-    cli_edited: Arc<AtomicBool>,
+    /// The command-line agents' conversation (craft-agent): the program it runs, its session to
+    /// resume and the endpoint that serves it FigCraft's tools.
+    cli: craft_agent::Agent,
+    /// The UI end of `cli`'s tool calls, until the first command-line turn starts the thread that
+    /// answers them ([`crate::tools::serve`]).
+    tool_bridge: Option<craft_agent::bridge::Bridge>,
     /// The skills `load_skill` answers from.
     pub skills: crate::skills::SkillBook,
     /// The limits the endpoint reports for the selected model, and the connection they were
@@ -132,7 +150,11 @@ impl Agent {
         let mut tools = figcraft_mcp::tool_definitions();
         tools.push(crate::skills::tool_definition());
         tools.push(crate::brief::tool_definition());
+        let read_tools = crate::readonly::tool_definitions(&tools);
         let session = format!("figcraft-{}", now_id());
+        // The thread that answers it waits for the window itself, so the remote needs no wake.
+        let (tool_bridge, tool_remote) = craft_agent::bridge::pair(Arc::new(|| {}));
+        let cli = craft_agent::Agent::new(cli_connection(&provider), Arc::new(crate::tools::FigContext), tool_remote);
         Self {
             provider,
             messages: Vec::new(),
@@ -140,17 +162,21 @@ impl Agent {
             backend,
             system: system_prompt(),
             tools,
+            read_system: format!("{}\n\n---\n{}", system_prompt(), crate::readonly::NOTE),
+            read_tools,
             session,
             usage: Usage::default(),
             permission: Arc::new(AtomicU8::new(0)),
             review: Arc::new(AtomicBool::new(true)),
+            read_only: Arc::new(AtomicBool::new(false)),
+            turn_read_only: Arc::new(AtomicBool::new(false)),
+            request_read_only: false,
             did_edit: false,
             reviewed: false,
             sink: None,
             workdir: None,
-            cli_session: None,
-            endpoint: None,
-            cli_edited: Arc::new(AtomicBool::new(false)),
+            cli,
+            tool_bridge: Some(tool_bridge),
             skills: Arc::new(std::sync::RwLock::new(crate::skills::builtins())),
             limits: None,
             max_steps: max_steps_from_env(),
@@ -160,8 +186,10 @@ impl Agent {
     /// Switch the model or the connection. A command-line agent's conversation lives in that
     /// program, so moving to another one starts a new conversation there.
     pub fn set_provider(&mut self, provider: Provider) {
-        if self.cli_session.as_ref().is_some_and(|(kind, _)| *kind != provider.kind) {
-            self.cli_session = None;
+        if provider.kind.cli_kind().is_some() {
+            self.cli.set_connection(cli_connection(&provider));
+        } else {
+            self.cli.set_resume(None);
         }
         self.provider = provider;
     }
@@ -179,7 +207,7 @@ impl Agent {
     pub fn clear(&mut self) {
         self.messages.clear();
         self.usage = Usage::default();
-        self.cli_session = None;
+        self.cli.clear();
     }
 
     /// Run one request to completion. Reports everything through `out`; returns the error the
@@ -197,7 +225,24 @@ impl Agent {
         out: &dyn Fn(ChatEvent),
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
+        let read_only = self.read_only.load(Ordering::Relaxed);
+        self.run_turn_as(text, context, images, read_only, out, cancel)
+    }
+
+    /// [`run_turn_with`](Self::run_turn_with) for a turn that reads only (`read_only`: sent in
+    /// Developer Mode) or not, as decided when it was sent, not by the live flag now.
+    pub fn run_turn_as(
+        &mut self,
+        text: &str,
+        context: Option<String>,
+        images: Vec<crate::neutral::Image>,
+        read_only: bool,
+        out: &dyn Fn(ChatEvent),
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(), String> {
         let context = context.filter(|c| !c.trim().is_empty());
+        self.turn_read_only.store(read_only, Ordering::Relaxed);
+        self.request_read_only = self.reading_only();
         if self.provider.kind.is_cli() {
             let prompt = context.map_or_else(|| text.to_string(), |c| format!("{c}\n\n{text}"));
             return self.run_cli_turn(&prompt, &images, out, cancel);
@@ -316,8 +361,32 @@ impl Agent {
         Err(format!("the agent stopped after {max_steps} steps without finishing; ask it to continue (set {MAX_STEPS_ENV} for a higher limit)"))
     }
 
-    /// One turn through an installed command-line agent: it runs its own loop and calls
-    /// FigCraft's tools over MCP; the tool cards reach the panel from the MCP side.
+    /// Start the thread that answers the command-line agent's tool calls, once. A failed start
+    /// keeps the bridge, so the next turn tries again.
+    fn serve_tools(&mut self) -> Result<(), String> {
+        if self.tool_bridge.is_none() {
+            return Ok(());
+        }
+        let slot = Arc::new(std::sync::Mutex::new(self.tool_bridge.take()));
+        let (theirs, remote) = (slot.clone(), self.backend.clone());
+        let started = std::thread::Builder::new().name("figcraft-agent-tools".into()).spawn(move || {
+            let bridge = theirs.lock().ok().and_then(|mut b| b.take());
+            if let Some(bridge) = bridge {
+                crate::tools::serve(bridge, remote);
+            }
+        });
+        match started {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                self.tool_bridge = slot.lock().ok().and_then(|mut b| b.take());
+                Err(format!("can't serve FigCraft's tools: {e}"))
+            }
+        }
+    }
+
+    /// One turn through an installed command-line agent: craft-agent starts the program, which
+    /// runs its own loop and calls FigCraft's tools over MCP; the tool cards reach the panel from
+    /// the MCP side.
     fn run_cli_turn(
         &mut self,
         prompt: &str,
@@ -325,101 +394,50 @@ impl Agent {
         out: &dyn Fn(ChatEvent),
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
-        self.cli_edited.store(false, Ordering::Relaxed);
-        if self.cli_pass(prompt, images, out, cancel)? {
-            out(ChatEvent::Done { stopped: true });
-            return Ok(());
-        }
-        // One look at the canvas after a turn that changed it, as the API connections do: the
-        // program gets the picture in the same conversation and fixes what it sees.
-        if self.review.load(Ordering::Relaxed)
-            && self.cli_edited.load(Ordering::Relaxed)
-            && !cancel.load(Ordering::Relaxed)
-            && let Some(image) = self.look(out)
-        {
-            // The request itself is done; a model that can't take the picture leaves it at that.
-            match self.cli_pass(REVIEW_PROMPT, &[image], out, cancel) {
-                Ok(true) => {
-                    out(ChatEvent::Done { stopped: true });
-                    return Ok(());
-                }
-                Ok(false) => {}
-                Err(e) => out(ChatEvent::Text(format!("(The check of the result did not run: {})", crate::neutral::clip(&e, 200)))),
+        let sink = self.sink.clone().ok_or_else(|| "the agent has no panel to report to".to_string())?;
+        self.serve_tools()?;
+        // The panel's switches and skills are the same for both kinds of connection.
+        self.cli.permission = self.permission.clone();
+        self.cli.review = self.review.clone();
+        self.cli.read_only = self.read_only.clone();
+        self.cli.skills = self.skills.clone();
+        self.cli.workdir = self.workdir.clone();
+        self.cli.sink = Some(Arc::new(move |event| {
+            if let Some(event) = from_cli(event) {
+                sink(event);
             }
-        }
-        out(ChatEvent::Done { stopped: false });
+        }));
+        self.cli.set_connection(cli_connection(&self.provider));
+        // One count of tokens for the conversation, whichever connection used them.
+        self.cli.set_usage(craft_agent::Usage { input: self.usage.input, output: self.usage.output });
+        let images: Vec<craft_agent::Image> = images.iter().map(|i| craft_agent::Image { mime: i.mime.clone(), data: i.data.clone() }).collect();
+        let read_only = self.turn_read_only.load(Ordering::Relaxed);
+        let forward = |event| {
+            if let Some(event) = from_cli(event) {
+                out(event);
+            }
+        };
+        let ran = self.cli.run_turn(prompt, None, &images, read_only, &forward, cancel);
+        let used = self.cli.usage();
+        self.usage = Usage { input: used.input, output: used.output };
+        out(ChatEvent::Done { stopped: ran? });
         Ok(())
     }
 
-    /// Run the command-line agent once; `true` when the person stopped it.
-    fn cli_pass(
-        &mut self,
-        prompt: &str,
-        images: &[crate::neutral::Image],
-        out: &dyn Fn(ChatEvent),
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<bool, String> {
-        let kind = self.provider.kind;
-        let program = crate::cli::locate(kind)
-            .ok_or_else(|| format!("{} is not installed on this computer; install it or pick another connection", kind.label()))?;
-        if self.endpoint.is_none() {
-            let sink = self.sink.clone().ok_or_else(|| "the agent has no panel to report to".to_string())?;
-            let gate = crate::mcp_http::Gate {
-                permission: self.permission.clone(),
-                sink,
-                cancel: cancel.clone(),
-                edited: self.cli_edited.clone(),
-                skills: self.skills.clone(),
-            };
-            let endpoint = crate::mcp_http::start(self.backend.clone(), gate).map_err(|e| format!("can't serve FigCraft's tools: {e}"))?;
-            self.endpoint = Some(endpoint);
-        }
-        let endpoint = self.endpoint.as_ref().ok_or_else(|| "can't serve FigCraft's tools".to_string())?;
-        let workdir = self.workdir.clone().unwrap_or_else(|| std::env::temp_dir().join("figcraft-agent"));
-        let session = self.cli_session.as_ref().filter(|(k, _)| *k == kind).map(|(_, s)| s.clone());
-        let system = app_rules();
-        let turn = crate::cli::Turn {
-            kind,
-            program: &program,
-            model: &self.provider.model,
-            session: session.as_deref(),
-            prompt,
-            system: &system,
-            mcp_url: &endpoint.url,
-            mcp_token: &endpoint.token,
-            workdir: &workdir,
-            images,
-        };
-        let mut on_text = |t: &str| out(ChatEvent::Text(t.to_string()));
-        let outcome = crate::cli::run(&turn, &mut on_text, cancel);
-        if let Some(s) = outcome.session {
-            self.cli_session = Some((kind, s));
-        }
-        self.usage.input = self.usage.input.saturating_add(outcome.usage.input);
-        self.usage.output = self.usage.output.saturating_add(outcome.usage.output);
-        out(ChatEvent::Usage(self.usage));
-        if outcome.stopped {
-            return Ok(true);
-        }
-        match outcome.error {
-            Some(e) => Err(e),
-            None => Ok(false),
-        }
-    }
-
     fn stream(&mut self, out: &dyn Fn(ChatEvent), cancel: &Arc<AtomicBool>) -> Result<Step, String> {
+        // One mode for this request's budget, instructions and tools, as the window is now.
+        self.request_read_only = self.reading_only();
         let mut on_text = |t: &str| {
             out(ChatEvent::Text(t.to_string()));
         };
         let messages = self.sendable()?;
         // Sized by the model's own limits where its endpoint reports them.
         let provider = self.sized_provider();
+        let (system, tools) = self.instructions();
         let result = match self.provider.kind {
-            ApiKind::OpenAiCompletions => {
-                crate::openai::stream(&self.http, &provider, &self.system, &messages, &self.tools, &self.session, &mut on_text, cancel)
-            }
+            ApiKind::OpenAiCompletions => crate::openai::stream(&self.http, &provider, system, &messages, tools, &self.session, &mut on_text, cancel),
             ApiKind::AnthropicMessages => {
-                crate::anthropic::stream(&self.http, &provider, &self.system, &messages, &self.tools, &self.session, &mut on_text, cancel)
+                crate::anthropic::stream(&self.http, &provider, system, &messages, tools, &self.session, &mut on_text, cancel)
             }
             ApiKind::ClaudeCode | ApiKind::Codex | ApiKind::OpenCode => Err("a command-line agent runs its own loop".to_string()),
         };
@@ -443,6 +461,33 @@ impl Agent {
         };
         if call.args.is_null() {
             return denied("the model sent arguments that are not valid JSON; try again".into());
+        }
+        if self.reading_only()
+            && let Some(reason) = crate::readonly::refusal(&call.name, &call.args)
+        {
+            out(ChatEvent::ToolEnd {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                ok: false,
+                title: tool_title(&call.name, &call.args),
+                text: summarize(&reason),
+            });
+            return denied(reason);
+        }
+        if call.name == crate::readonly::OFFER_TOOL {
+            let (result, offer) = crate::readonly::offer(&mut self.backend, &call.args);
+            let text = crate::neutral::tool_output(&result).0;
+            out(ChatEvent::ToolEnd {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                ok: !result.is_error,
+                title: tool_title(&call.name, &call.args),
+                text: summarize(&text),
+            });
+            if !offer.assets.is_empty() {
+                out(ChatEvent::ExportOffer(offer));
+            }
+            return Block::ToolResult { id: call.id, name: call.name, ok: !result.is_error, text, images: vec![] };
         }
         if call.name == crate::brief::TOOL_NAME {
             let (text, ok) = crate::brief::call(&mut self.backend, &call.args);
@@ -493,7 +538,11 @@ impl Agent {
         if cancel.load(Ordering::Relaxed) {
             return denied("the user stopped the agent".into());
         }
-        let result = figcraft_mcp::call_tool(&mut self.backend, &call.name, &call.args);
+        let result = if call.name == crate::readonly::READ_TOOL {
+            crate::readonly::read(&mut self.backend, &call.args)
+        } else {
+            figcraft_mcp::call_tool(&mut self.backend, &call.name, &call.args)
+        };
         if !result.is_error && mutating(&call.name, &call.args) {
             self.did_edit = true;
         }
@@ -511,6 +560,10 @@ impl Agent {
             title: tool_title(&call.name, &call.args),
             text: summarize(&text),
         });
+        // The person gets the code whole; the model only what fits.
+        if let Some((language, code)) = crate::readonly::shown_code(&call.name, &call.args, &result) {
+            out(ChatEvent::Code { language, code });
+        }
         Block::ToolResult { id: call.id, name: call.name, ok: !result.is_error, text, images }
     }
 
@@ -548,11 +601,11 @@ impl Agent {
 
     /// Save the model's conversation beside the document's chat.
     pub fn save_history(&self, path: &Path) -> Result<(), String> {
-        let (cli_kind, cli_session) = match &self.cli_session {
-            Some((k, s)) => (Some(*k), Some(s.clone())),
-            None => (None, None),
-        };
-        let file = ContextFile { version: 1, messages: self.messages.clone(), usage: self.usage, cli_kind, cli_session };
+        let resume = self.cli.resume();
+        let cli_kind = resume.as_ref().map(|r| ApiKind::from(r.kind));
+        let cli_read_only = resume.as_ref().and_then(|r| r.read_only);
+        let cli_session = resume.map(|r| r.session);
+        let file = ContextFile { version: 1, messages: self.messages.clone(), usage: self.usage, cli_kind, cli_session, cli_read_only };
         let bytes = serde_json::to_vec(&file).map_err(|e| format!("can't encode the conversation: {e}"))?;
         crate::config::write_private(path, &bytes)
     }
@@ -566,7 +619,8 @@ impl Agent {
         }
         self.messages = file.messages;
         self.usage = file.usage;
-        self.cli_session = file.cli_kind.zip(file.cli_session);
+        let resume = file.cli_kind.and_then(ApiKind::cli_kind).zip(file.cli_session);
+        self.cli.set_resume(resume.map(|(kind, session)| craft_agent::Resume::new(kind, session, file.cli_read_only)));
         // Not trimmed here: the next request trims it once the model's own limits are known, so
         // a conversation the model has room for keeps its older steps.
         Ok(())
@@ -619,10 +673,22 @@ impl Agent {
         budget_chars(self.context_window(), self.output_limit(), self.overhead())
     }
 
+    /// The instructions and tools the next request sends: the read-only ones while Developer Mode
+    /// holds ([`Self::reading_only`], taken once per request).
+    fn instructions(&self) -> (&str, &[Value]) {
+        if self.request_read_only { (self.read_system.as_str(), self.read_tools.as_slice()) } else { (self.system.as_str(), self.tools.as_slice()) }
+    }
+
+    /// Developer Mode holds for this call: the turn started in it, or the person turned it on since.
+    fn reading_only(&self) -> bool {
+        self.turn_read_only.load(Ordering::Relaxed) || self.read_only.load(Ordering::Relaxed)
+    }
+
     /// Characters every API request carries besides the conversation: the instructions and the
     /// tool definitions.
     fn overhead(&self) -> usize {
-        self.system.len() + serde_json::to_string(&self.tools).map_or(0, |t| t.len())
+        let (system, tools) = self.instructions();
+        system.len() + serde_json::to_string(tools).map_or(0, |t| t.len())
     }
 
     /// Ask the endpoint for the selected model's limits, once per connection (dialect, endpoint,
@@ -699,31 +765,45 @@ impl Agent {
     /// never more than half the context window, nor half of what the instructions and tools
     /// leave of it, so the request keeps room.
     fn output_limit(&self) -> u32 {
-        let wanted = match self.reported().max_output {
-            Some(reported) => reported.min(self.provider.max_tokens.max(OUTPUT_CAP)),
-            None => self.provider.max_tokens,
-        };
-        // At most half of what the instructions and tools leave, so a small window keeps room for
-        // the request.
-        let fixed = u32::try_from(self.overhead() / CHARS_PER_TOKEN).unwrap_or(u32::MAX);
-        let window = self.context_window();
-        wanted.min(window / 2).min(window.saturating_sub(fixed) / 2).max(1)
+        output_limit(&self.provider, self.reported(), self.overhead())
     }
 
     /// The connection with the limits a request is sized by.
     fn sized_provider(&self) -> Provider {
-        let mut provider = self.provider.clone();
-        provider.context_window = self.context_window();
-        provider.max_tokens = self.output_limit();
-        provider.output_limit = self.reported().max_output.map(|_| provider.max_tokens);
-        provider
+        sized(&self.provider, self.reported(), self.overhead())
     }
+}
+
+/// The most output tokens a request on `provider` asks for, with `reported` the limits its
+/// endpoint gave for the model and `overhead` the characters every request carries besides its
+/// messages: see [`Agent::output_limit`].
+fn output_limit(provider: &Provider, reported: ModelLimits, overhead: usize) -> u32 {
+    let wanted = match reported.max_output {
+        Some(reported) => reported.min(provider.max_tokens.max(OUTPUT_CAP)),
+        None => provider.max_tokens,
+    };
+    // At most half of what the instructions and tools leave, so a small window keeps room for
+    // the request.
+    let fixed = u32::try_from(overhead / CHARS_PER_TOKEN).unwrap_or(u32::MAX);
+    let window = reported.context_window.unwrap_or(provider.context_window);
+    wanted.min(window / 2).min(window.saturating_sub(fixed) / 2).max(1)
+}
+
+/// `provider` with the limits a request is sized by: the context window its endpoint reported
+/// for the model (else the connection's) and the output limit [`output_limit`] gives, which the
+/// request also asks for where the endpoint reported one.
+pub(crate) fn sized(provider: &Provider, reported: ModelLimits, overhead: usize) -> Provider {
+    let mut sized = provider.clone();
+    sized.context_window = reported.context_window.unwrap_or(provider.context_window);
+    sized.max_tokens = output_limit(provider, reported, overhead);
+    sized.output_limit = reported.max_output.map(|_| sized.max_tokens);
+    sized
 }
 
 /// How long a failed lookup of the model's limits stands before the next request tries again.
 const LIMITS_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long a request waits for the model's limits before going on with the connection's.
-const LIMITS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const LIMITS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What the endpoint reported for one connection, or when asking it failed.
 struct LimitsLookup {
@@ -835,6 +915,30 @@ fn trim_messages(messages: &mut [Message], budget: usize) {
     }
 }
 
+/// The program and model a command-line connection runs (Claude Code for an API connection, which
+/// runs no program).
+fn cli_connection(provider: &Provider) -> craft_agent::Connection {
+    craft_agent::Connection::new(provider.kind.cli_kind().unwrap_or_default(), provider.model.clone())
+}
+
+/// A craft-agent event as the panel takes it.
+pub(crate) fn from_cli(event: craft_agent::ChatEvent) -> Option<ChatEvent> {
+    use craft_agent::ChatEvent as Cli;
+    Some(match event {
+        Cli::Text(t) => ChatEvent::Text(t),
+        Cli::ToolStart { id, name, args } => ChatEvent::ToolStart { id, name, args },
+        Cli::ToolEnd { id, name, ok, title, text } => ChatEvent::ToolEnd { id, name, ok, title, text },
+        Cli::Permission { id, name, args, reason, reply } => ChatEvent::Permission { id, name, args, reason, reply },
+        Cli::PermissionExpired { id } => ChatEvent::PermissionExpired { id },
+        Cli::Shown(craft_agent::Shown::Code { language, code }) => ChatEvent::Code { language, code },
+        Cli::Shown(craft_agent::Shown::App(card)) => ChatEvent::ExportOffer(serde_json::from_value(card).ok()?),
+        Cli::Usage(u) => ChatEvent::Usage(Usage { input: u.input, output: u.output }),
+        Cli::Error(e) => ChatEvent::Error(e),
+        Cli::Done { stopped } => ChatEvent::Done { stopped },
+        _ => return None,
+    })
+}
+
 /// What attached context becomes when there is no room left for any of it.
 const CONTEXT_LEFT_OUT: &str = "[design context left out: no room]";
 
@@ -848,6 +952,9 @@ struct ContextFile {
     cli_kind: Option<ApiKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cli_session: Option<String>,
+    /// Whether its last turn read only (Developer Mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cli_read_only: Option<bool>,
 }
 
 /// Whether a tool call can change what the canvas looks like (so a look at it is worth a review).
@@ -902,13 +1009,15 @@ pub(crate) fn tool_title(name: &str, args: &Value) -> String {
         return format!("Skill: {}", args.get("name").and_then(Value::as_str).unwrap_or(""));
     }
     if name == crate::brief::TOOL_NAME {
-        return if args.get("spec").is_some() || args.get("brief").is_some() {
+        return if args.get("skip").is_some() {
+            "Design system: keep whether this file goes without one".into()
+        } else if args.get("spec").is_some() || args.get("brief").is_some() {
             "Design system: make the 00 · Design System page".into()
         } else {
             "Design system: read the 00 · Design System page".into()
         };
     }
-    if name == "run_command"
+    if (name == "run_command" || name == crate::readonly::READ_TOOL)
         && let Some(cmd) = args.get("command").and_then(Value::as_str)
     {
         return cmd.to_string();
@@ -963,6 +1072,7 @@ fn command_reason(cmd: &str) -> Option<String> {
         "file.exportSvg",
         "file.exportLayers",
         "file.exportFramesPdf",
+        "motion.export",
         "file.openRecent",
         "file.reopenClosed",
     ];
@@ -1016,10 +1126,11 @@ means the frames on it.\n\
 - If a tool is denied or fails, say so plainly and continue with what you can do.\n\
 \n\
 How you work on a design request (new screens, pages, flows or components; not small edits to existing layers):\n\
-1. Foundations first. The file must have the page '00 · Design System'. If the request's page list has none, call `design_system` (no arguments) to check, \
-then propose a design system from what the user said: product and platform, primary colour (and secondary or accent if it helps), greys, light/dark, \
+1. Foundations first. The file must have the page '00 · Design System'. If the request's page list has none, call `design_system` (no arguments) to check; \
+when it says the user chose to go without one, skip this step and design with what the file has. Otherwise propose a design system from what the user said: product and platform, primary colour (and secondary or accent if it helps), greys, light/dark, \
 heading and body fonts, corners, shadows, an open-source icon set and its style, tone and copy language. Give it in a few short lines and ask the user \
-to confirm or change it; stop there. When the user confirms (or asked you to go ahead without asking), call `design_system` with the spec: it makes \
+to confirm or change it, or to say this file needs none; stop there. When the user declines it (or says to stop asking in this file), call \
+`design_system` with skip: true so later conversations don't ask again, and go on with the request without one. When the user confirms (or asked you to go ahead without asking), call `design_system` with the spec: it makes \
 the page, the variables, the styles and the guidelines. Then lay out the foundations and base components on that page (the `Design system setup` skill). \
 When the page exists, read it first (`design_system` with no arguments for its guidelines, design_context for its frames).\n\
 2. Design with the system: Theme colours as {$var: name}, Sizes for spacing and corners, the text and shadow styles, existing components; \
@@ -1649,5 +1760,240 @@ mod tests {
     fn a_card_title_names_the_command() {
         assert_eq!(tool_title("run_command", &json!({"command": "frame.create"})), "frame.create");
         assert_eq!(tool_title("screenshot", &json!({})), "screenshot");
+    }
+
+    /// The names of the tools a chat request `body` offers the model.
+    fn offered_tools(body: &str) -> Vec<String> {
+        let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        v["tools"].as_array().into_iter().flatten().filter_map(|t| t.pointer("/function/name").and_then(Value::as_str).map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn a_mode_switch_mid_turn_reaches_the_next_request_and_a_developer_mode_turn_stays_read_only() {
+        for started_reading in [false, true] {
+            let live = Arc::new(AtomicBool::new(started_reading));
+            let switch = live.clone();
+            // The window switches mode while the first answer's tool call runs.
+            let (base, bodies) = stand_in(json!({"data": []}), move |n| {
+                if n == 1 {
+                    switch.store(!started_reading, Ordering::Relaxed);
+                    json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1",
+                        "function": {"name": crate::skills::TOOL_NAME, "arguments": "{\"name\":\"none\"}"}}]}, "finish_reason": "tool_calls"}]})
+                } else {
+                    json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]})
+                }
+            });
+            let mut agent = stand_in_agent(&base, "m");
+            agent.read_only = live;
+            let cancel = Arc::new(AtomicBool::new(false));
+            agent.run_turn("what is this?", None, &|_| {}, &cancel).expect("a turn");
+            let bodies: Vec<String> = bodies.try_iter().collect();
+            assert_eq!(bodies.len(), 2, "two requests");
+            let edits = |body: &str| offered_tools(body).iter().any(|t| mutating(t, &json!({})));
+            assert_eq!(edits(&bodies[0]), !started_reading, "the first request has the mode the turn was sent in");
+            // Started in Design: the switch reaches the next request. Started in Developer Mode: it holds.
+            assert!(!edits(&bodies[1]), "{started_reading}: the next request reads only: {:?}", offered_tools(&bodies[1]));
+            assert!(bodies[1].contains("Developer Mode is on"), "{started_reading}: and its instructions say so");
+        }
+    }
+
+    #[test]
+    fn developer_mode_sends_no_tool_that_edits_and_leaving_it_gives_them_back() {
+        let (base, bodies) = stand_in(json!({"data": []}), |_| json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
+        let mut agent = stand_in_agent(&base, "m");
+        let cancel = Arc::new(AtomicBool::new(false));
+        agent.read_only.store(true, Ordering::Relaxed);
+        agent.run_turn("what is this?", None, &|_| {}, &cancel).expect("a turn");
+        let body = bodies.try_recv().expect("the request reached the model");
+        let tools = offered_tools(&body);
+        assert!(tools.iter().any(|t| t == crate::readonly::READ_TOOL), "{tools:?}");
+        for t in &tools {
+            // Every tool offered is one Developer Mode runs, and none of them changes the canvas.
+            assert_eq!(crate::readonly::refusal(t, &json!({"command": "inspect.code"})), None, "{t} is offered in Developer Mode");
+            assert!(!mutating(t, &json!({})), "{t}");
+        }
+        assert!(body.contains("Developer Mode is on"), "the instructions say so");
+
+        agent.read_only.store(false, Ordering::Relaxed);
+        agent.run_turn("make a card", None, &|_| {}, &cancel).expect("a turn");
+        let body = bodies.try_recv().expect("the request reached the model");
+        let tools = offered_tools(&body);
+        for t in ["run_command", "create_node", "set_properties", "batch"] {
+            assert!(tools.iter().any(|x| x == t), "{t} is back: {tools:?}");
+        }
+        assert!(!body.contains("Developer Mode is on"), "and the note is gone");
+    }
+
+    #[test]
+    fn a_saved_chat_resumes_the_command_line_conversation_in_its_mode() {
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-resume-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("chat.context.json");
+        for kind in [ApiKind::Codex, ApiKind::ClaudeCode, ApiKind::OpenCode] {
+            let cli = kind.cli_kind().expect("a command-line agent");
+            let mut agent = agent_for("https://api.example.com/v1", "m");
+            agent.set_provider(Provider::new("Agent", kind, ""));
+            // Its last turn ran in Developer Mode, in Design, or was interrupted while the mode changed.
+            for mode in [Some(true), Some(false), None] {
+                agent.cli.set_resume(Some(craft_agent::Resume::new(cli, "s-1", mode)));
+                agent.save_history(&path).expect("saved");
+                let mut back = agent_for("https://api.example.com/v1", "m");
+                back.set_provider(Provider::new("Agent", kind, ""));
+                back.load_history(&path).expect("loaded");
+                assert_eq!(back.cli.resume(), Some(craft_agent::Resume::new(cli, "s-1", mode)), "{kind:?} {mode:?}");
+            }
+            let mut back = agent_for("https://api.example.com/v1", "m");
+            back.set_provider(Provider::new("Agent", kind, ""));
+            back.load_history(&path).expect("loaded");
+            // An API connection runs no program: its conversation starts over there.
+            back.set_provider(Provider::new("DeepSeek", ApiKind::OpenAiCompletions, "https://api.example.com/v1"));
+            assert_eq!(back.cli.resume(), None, "{kind:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_turn_sent_in_developer_mode_reads_only_whatever_the_live_flag_says_when_it_runs() {
+        let (base, bodies) = stand_in(json!({"data": []}), |_| json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
+        let mut agent = stand_in_agent(&base, "m");
+        let cancel = Arc::new(AtomicBool::new(false));
+        // The flag was set back (another window designs) before the thread took the turn up.
+        agent.read_only.store(false, Ordering::Relaxed);
+        agent.run_turn_as("what is this?", None, Vec::new(), true, &|_| {}, &cancel).expect("a turn");
+        let body = bodies.try_recv().expect("the request reached the model");
+        let tools = offered_tools(&body);
+        assert!(tools.iter().all(|t| !mutating(t, &json!({}))), "{tools:?}");
+        assert!(body.contains("Developer Mode is on"), "the instructions say so");
+    }
+
+    #[test]
+    fn developer_mode_gives_code_and_changes_offers_assets_and_refuses_edits() {
+        use figcraft_engine::Session;
+        let mut s = Session::new();
+        let made = s.execute("node.create", &json!({"type": "frame", "name": "Card", "width": 200, "height": 120})).expect("a frame");
+        let f = made["id"].as_u64().expect("its id");
+        s.execute("export.add", &json!({"ids": [f]})).expect("an export setting");
+        let version =
+            s.execute("file.saveVersion", &json!({"name": "Handoff"})).expect("a version")["id"].as_str().map(str::to_string).expect("its id");
+        s.execute("node.set", &json!({"id": f, "props": {"name": "Card large", "width": 240}})).expect("an edit since");
+        let code = s.execute("inspect.code", &json!({"id": f, "language": "react"})).expect("code");
+        let changes = s.execute("version.compare", &json!({"from": version})).expect("changes");
+        let depth = s.undo_depth();
+
+        let calls = [
+            json!({"name": crate::readonly::READ_TOOL, "arguments": json!({"command": "inspect.code", "params": {"id": f, "language": "react"}}).to_string()}),
+            json!({"name": crate::readonly::READ_TOOL, "arguments": json!({"command": "version.compare", "params": {"from": version}}).to_string()}),
+            json!({"name": crate::readonly::OFFER_TOOL, "arguments": json!({"ids": [f]}).to_string()}),
+            json!({"name": "create_node", "arguments": json!({"type": "frame"}).to_string()}),
+            json!({"name": "run_command", "arguments": json!({"command": "file.exportLayers", "params": {"assets": true, "dir": "."}}).to_string()}),
+        ];
+        let (base, bodies) = stand_in(json!({"data": []}), move |n| match calls.get(n - 1) {
+            Some(call) => {
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": format!("c{n}"), "function": call}]}, "finish_reason": "tool_calls"}]})
+            }
+            None => json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}),
+        });
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        let offered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = offered.clone();
+        let turn = std::thread::spawn(move || {
+            let mut p = Provider::new("Stand-in", ApiKind::OpenAiCompletions, &base);
+            p.model = "m".into();
+            p.api_key = "k".into();
+            let mut agent = Agent::new(p, remote);
+            agent.read_only.store(true, Ordering::Relaxed);
+            let out = move |e: ChatEvent| {
+                if let ChatEvent::ExportOffer(a) = e
+                    && let Ok(mut o) = seen.lock()
+                {
+                    o.extend(a.assets);
+                }
+            };
+            agent.run_turn("code, changes and the assets", None, &out, &Arc::new(AtomicBool::new(false)))
+        });
+        // The window: every call the agent makes runs on the session, as the app runs it.
+        let mut commands = Vec::new();
+        while !turn.is_finished() {
+            let Ok(call) = bridge.calls.recv_timeout(std::time::Duration::from_millis(20)) else { continue };
+            let command = call.params["command"].as_str().unwrap_or_default().to_string();
+            let answer = s.execute(&command, &call.params["params"]).map_err(|e| e.to_string());
+            commands.push(command);
+            let _ = call.reply.send(answer);
+        }
+        turn.join().expect("the turn ends").expect("and succeeds");
+
+        // The tool's answer, as the next request hands it back to the model.
+        let bodies: Vec<String> = bodies.try_iter().collect();
+        assert_eq!(bodies.len(), 6, "one request per step");
+        let result = |i: usize| -> String {
+            let v: Value = serde_json::from_str(&bodies[i]).unwrap_or(Value::Null);
+            let last = v["messages"].as_array().and_then(|m| m.last()).cloned().unwrap_or(Value::Null);
+            assert_eq!(last["role"], "tool", "{last}");
+            last["content"].as_str().unwrap_or_default().to_string()
+        };
+        assert_eq!(serde_json::from_str::<Value>(&result(1)).ok(), Some(code), "the code is inspect.code's");
+        assert_eq!(serde_json::from_str::<Value>(&result(2)).ok(), Some(changes), "the changes are the comparison's");
+        let assets = offered.lock().map(|o| o.clone()).unwrap_or_default();
+        assert_eq!(assets.iter().map(|a| a.id).collect::<Vec<_>>(), vec![f], "the frame is offered for export");
+        assert!(result(4).contains("Developer Mode only inspects") && result(5).contains("Developer Mode only inspects"), "edits are refused");
+        assert!(commands.iter().all(|c| c.starts_with("inspect.") || c == "version.compare"), "nothing was written: {commands:?}");
+        assert_eq!(s.undo_depth(), depth, "and the file is unchanged");
+    }
+
+    #[test]
+    fn code_longer_than_the_model_is_sent_reaches_the_conversation_whole() {
+        use figcraft_engine::Session;
+        let mut s = Session::new();
+        let f = s.execute("node.create", &json!({"type": "frame", "name": "Long page", "width": 400, "height": 400})).expect("a frame")["id"]
+            .as_u64()
+            .expect("its id");
+        let words = "A paragraph long enough that a few hundred of them make more code than one tool result carries. ".repeat(3);
+        for i in 0..300 {
+            s.execute("node.create", &json!({"type": "text", "parent": f, "y": i * 20, "text": format!("{i} {words}")})).expect("a text");
+        }
+        let code = s.execute("inspect.code", &json!({"id": f, "language": "react"})).expect("code")["code"].as_str().expect("text").to_string();
+        assert!(code.len() > TOOL_TEXT_MAX, "longer than the model is sent: {}", code.len());
+
+        let call = json!({"name": crate::readonly::READ_TOOL, "arguments": json!({"command": "inspect.code", "params": {"id": f, "language": "react"}}).to_string()});
+        let (base, bodies) = stand_in(json!({"data": [{"id": "m", "context_window": 1_000_000, "max_output_tokens": 8_192}]}), move |n| {
+            if n == 1 {
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": call}]}, "finish_reason": "tool_calls"}]})
+            } else {
+                json!({"choices": [{"delta": {"content": "Here it is."}, "finish_reason": "stop"}]})
+            }
+        });
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        let shown = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = shown.clone();
+        let turn = std::thread::spawn(move || {
+            let mut p = Provider::new("Stand-in", ApiKind::OpenAiCompletions, &base);
+            p.model = "m".into();
+            p.api_key = "k".into();
+            let mut agent = Agent::new(p, remote);
+            agent.read_only.store(true, Ordering::Relaxed);
+            let out = move |e: ChatEvent| {
+                if let ChatEvent::Code { language, code } = e
+                    && let Ok(mut o) = seen.lock()
+                {
+                    o.push((language, code));
+                }
+            };
+            agent.run_turn("the React code of the page", None, &out, &Arc::new(AtomicBool::new(false)))
+        });
+        while !turn.is_finished() {
+            let Ok(call) = bridge.calls.recv_timeout(std::time::Duration::from_millis(20)) else { continue };
+            let command = call.params["command"].as_str().unwrap_or_default().to_string();
+            let _ = call.reply.send(s.execute(&command, &call.params["params"]).map_err(|e| e.to_string()));
+        }
+        turn.join().expect("the turn ends").expect("and succeeds");
+
+        let shown = shown.lock().map(|o| o.clone()).unwrap_or_default();
+        assert_eq!(shown.len(), 1, "one block of code");
+        assert_eq!(shown[0].0, "react");
+        assert!(shown[0].1 == code, "the conversation shows inspect.code's text whole");
+        let sent: Vec<String> = bodies.try_iter().collect();
+        let v: Value = serde_json::from_str(sent.last().map_or("", String::as_str)).unwrap_or(Value::Null);
+        let to_model = v["messages"].as_array().and_then(|m| m.iter().rev().find(|x| x["role"] == "tool")).cloned().unwrap_or(Value::Null);
+        assert!(to_model["content"].as_str().is_some_and(|t| t.len() < code.len()), "while the model gets a clipped copy");
     }
 }

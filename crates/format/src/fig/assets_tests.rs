@@ -1190,6 +1190,7 @@ fn the_schema_numbers_variables_styles_and_instance_data_as_the_format_does() {
     assert_eq!((node("variableConsumptionMap"), node("variableModeBySetMap"), node("variableSetModes")), (307, 316, 312));
     assert_eq!((node("variableSetID"), node("variableResolvedType"), node("variableDataValues"), node("variableScopes")), (313, 314, 315, 353));
     assert_eq!((node("styleType"), node("sortPosition"), node("description")), (163, 320, 318));
+    assert_eq!((node("isSymbolPublishable"), node("isPublishable")), (123, 174));
     assert_eq!(
         (node("styleIdForFill"), node("styleIdForStrokeFill"), node("styleIdForText"), node("styleIdForEffect"), node("styleIdForGrid")),
         (332, 333, 334, 335, 336)

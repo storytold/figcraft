@@ -18,7 +18,11 @@ fn finite(v: f64) -> f64 {
 
 /// Apply a style change to the edited range, or to whole text layers in the selection.
 fn style(s: &mut Session, p: &Value, f: impl Fn(&mut TextStyle)) -> Result<Value> {
-    if let Some((id, a, b)) = textedit::selected_range(s) {
+    style_range(s, p, textedit::selected_range(s), f)
+}
+
+fn style_range(s: &mut Session, p: &Value, range: Option<(NodeId, usize, usize)>, f: impl Fn(&mut TextStyle)) -> Result<Value> {
+    if let Some((id, a, b)) = range {
         let ds = s.ds_mut()?;
         let before = ds.doc.clone();
         let doc = ds.doc_mut();
@@ -643,12 +647,12 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "text.setVariations",
             "Variable font axes",
-            "{variations: {axis: number | null (style default)}, replace? (clear others first), id?/ids?}; while editing: the selected range",
+            "{variations: {axis: number | null (style default)}, replace? (clear others first), id?/ids?}; while editing: the selected characters or the caret's style run",
             true,
             |s, p| {
                 let vars = super::props::variations_of("text.setVariations", get(p, "variations").unwrap_or(&Value::Bool(false)))?;
                 let replace = boolean(p, "replace").unwrap_or(false);
-                style(s, p, |st| {
+                style_range(s, p, textedit::styling_range(s), |st| {
                     if replace {
                         st.variations.clear();
                     }
@@ -727,10 +731,17 @@ pub fn specs() -> Vec<CommandSpec> {
                 ok()
             }
         ),
-        spec!("text.edit.begin", "Edit text", "{id, caret? (char index; default select all)}", false, |s, p| {
+        spec!("text.edit.begin", "Edit text", "{id, caret? (char index; default select all)} (shows the text's page)", false, |s, p| {
             let id = req_id("text.edit.begin", p, "id")?;
             let caret = num(p, "caret").map(|c| c.max(0.0) as usize);
+            // A text is edited where it shows: editing ends when another page does. A text with no
+            // page to show (in the library store) is refused before editing changes anything.
+            let doc = s.doc()?;
+            doc.get(id)?;
+            let page =
+                doc.page_of(id).filter(|p| doc.pages.contains(p)).ok_or_else(|| bad("text.edit.begin", format!("layer {id} is on no page")))?;
             textedit::begin(s, id, caret, false)?;
+            s.ds_mut()?.open_page(page);
             ok()
         }),
         spec!("text.edit.insert", "Type text", "{text}", true, |s, p| {

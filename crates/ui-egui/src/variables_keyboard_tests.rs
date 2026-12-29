@@ -103,6 +103,33 @@ fn a_rows_menu_opens_from_the_keyboard_and_gives_it_back() {
 }
 
 #[test]
+fn extended_mode_menu_opens_the_import_picker_from_the_keyboard() {
+    struct Picker;
+    impl crate::Services for Picker {
+        fn pick_open(&mut self, title: &str, exts: &[&str]) -> crate::DialogFuture {
+            assert_eq!(title, "Import variables");
+            assert_eq!(exts, ["json"]);
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let mut u = window();
+    u.app.services = Box::new(Picker);
+    u.app.run("variable.addMode", json!({"collection": "Theme", "name": "Dark"})).unwrap();
+    u.app.run("variable.extendCollection", json!({"collection": "Theme"})).unwrap();
+    tab_to(&mut u, "Theme (extended)");
+    keys(&mut u, &[Key::Enter]);
+    tab_to(&mut u, "Dark");
+    menu(&mut u);
+    assert_eq!(focused(&u), "Import into this mode…");
+    keys(&mut u, &[Key::Escape]);
+    assert_eq!(focused(&u), "Dark");
+    menu(&mut u);
+    keys(&mut u, &[Key::Enter]);
+    assert!(u.app.pending_dialog.is_some());
+}
+
+#[test]
 fn a_collection_moves_one_place_and_keeps_the_keyboard() {
     let mut u = window();
     tab_to(&mut u, "Second");

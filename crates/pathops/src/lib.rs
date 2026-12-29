@@ -1066,4 +1066,14 @@ mod tests {
         let (tip, dir) = path_end(&q, false).expect("start direction");
         assert_eq!((tip, dir), (Point::new(0.0, 0.0), Vec2::new(-1.0, 0.0)));
     }
+
+    /// The sweep never returned on this path with the crates.io linesweeper (#3978).
+    #[test]
+    fn union_of_a_near_degenerate_path_returns() {
+        let data = "M100,400 Q150,300,200,200 Q150,300,100,400 L200,400 Q0,400,400,0 Z M0,0 C400,400,100,0,100,400 L200,400 Z";
+        let path = BezPath::from_svg(data).expect("path data");
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(simplify(&path).is_ok()));
+        assert!(result.recv_timeout(std::time::Duration::from_secs(60)).is_ok(), "the union did not return");
+    }
 }

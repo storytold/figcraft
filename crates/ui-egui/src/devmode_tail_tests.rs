@@ -39,6 +39,105 @@ fn compare_view_compares_with_a_saved_version() {
     assert!(u.app.ui.dev.compare.is_some());
 }
 
+/// A reopened file holding a completed "Login" frame whose title changed from "Welcome" and a
+/// ready-for-dev "Signup" frame that changed too; with a saved version taken after the edit when
+/// `version`.
+fn changed_completed_frame(version: bool) -> (Ui, figcraft_doc::NodeId, figcraft_doc::NodeId) {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400, "name": "Login"})).unwrap());
+    let title = id(&s.execute("text.create", &json!({"text": "Welcome", "x": 20, "y": 20, "parent": f, "props": {"name": "Login title"}})).unwrap());
+    let g = id(&s.execute("frame.create", &json!({"x": 400, "y": 0, "width": 300, "height": 400, "name": "Signup"})).unwrap());
+    let r = id(&s.execute("shape.rectangle", &json!({"x": 420, "y": 30, "width": 120, "height": 40, "parent": g})).unwrap());
+    s.execute("node.set", &json!({"id": f, "props": {"devStatus": "completed"}})).unwrap();
+    s.execute("node.set", &json!({"id": g, "props": {"devStatus": "readyForDev"}})).unwrap();
+    s.execute("text.set", &json!({"id": title, "characters": "Hello"})).unwrap();
+    s.execute("node.set", &json!({"id": r, "props": {"width": 160}})).unwrap();
+    let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+    *s.doc_mut().unwrap() = figcraft_format::load_bytes(&bytes).unwrap().0;
+    if version {
+        s.execute("file.saveVersion", &json!({"name": "After the edit"})).unwrap();
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    u.frame(vec![]);
+    (u, f, g)
+}
+
+/// Clicks the button labelled `label` (from the AccessKit tree).
+fn click_button(u: &mut Ui, label: &str) {
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("accesskit is on").nodes;
+    let b = nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.starts_with(label)))
+        .and_then(|(_, n)| n.bounds())
+        .unwrap_or_else(|| panic!("no {label} button"));
+    let at = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+    u.button(at, true);
+    u.button(at, false);
+}
+
+/// Every text painted in one frame.
+fn painted(u: &mut Ui) -> String {
+    fn texts(s: &egui::Shape, out: &mut String) {
+        match s {
+            egui::Shape::Text(t) => out.push_str(&t.galley.job.text),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    u.frame_output(vec![]).shapes.iter().for_each(|c| texts(&c.shape, &mut out));
+    out
+}
+
+#[test]
+fn a_changed_completed_frame_compares_with_its_handoff_snapshot_and_resolves() {
+    for version in [false, true] {
+        let (mut u, f, _) = changed_completed_frame(version);
+        u.ctx.enable_accesskit();
+        u.run("select.set", json!({"ids": [f]}));
+        assert!(painted(&mut u).contains("Completed, changed"), "the Inspector shows the change (saved version: {version})");
+        click_button(&mut u, "Compare changes");
+        u.frames(2, Vec::new);
+        // The snapshot from before the edit, not the newest version (which already has it).
+        assert!(u.app.ui.dev.compare.is_some(), "the view opens (saved version: {version})");
+        assert_eq!(u.app.inspect()["devCompare"]["version"], json!(null));
+        assert!(painted(&mut u).contains("text “Welcome” → “Hello”"), "the view shows the text diff (saved version: {version})");
+        click_button(&mut u, "Resolve change");
+        u.frames(2, Vec::new);
+        let n = u.app.session.doc().unwrap().node(f).cloned().unwrap();
+        assert!(n.dev_status == figcraft_doc::DevStatus::Completed && !n.dev_changed, "resolved and still completed");
+        let shown = painted(&mut u);
+        assert!(
+            shown.contains("Completed") && !shown.contains("Completed, changed"),
+            "the Inspector shows plain Completed (saved version: {version})"
+        );
+    }
+}
+
+#[test]
+fn resolving_a_mixed_selection_keeps_each_status() {
+    let (mut u, f, g) = changed_completed_frame(false);
+    u.run("dev.resolveChange", json!({"ids": [f, g]}));
+    let doc = u.app.session.doc().unwrap();
+    let status = |id| doc.node(id).map(|n| (n.dev_status, n.dev_changed));
+    assert_eq!(status(f), Some((figcraft_doc::DevStatus::Completed, false)));
+    assert_eq!(status(g), Some((figcraft_doc::DevStatus::ReadyForDev, false)));
+}
+
+#[test]
+fn the_changed_filter_lists_changed_frames_of_either_status() {
+    let (mut u, f, g) = changed_completed_frame(false);
+    u.app.ui.dev.filter = 1;
+    u.frame(vec![]);
+    let listed = |u: &Ui| u.app.ui.dev.ready.iter().map(|i| i.id).collect::<Vec<_>>();
+    assert_eq!(listed(&u), vec![f, g]);
+    u.run("dev.resolveChange", json!({"ids": [f]}));
+    u.frame(vec![]);
+    assert_eq!(listed(&u), vec![g], "resolved, the completed frame leaves the list");
+}
+
 #[test]
 fn dev_mode_keys_refuse_design_edits_and_say_why() {
     let mut s = Session::new();
@@ -398,39 +497,112 @@ fn dev_mode_assets_panel_places_and_applies_nothing() {
 fn dev_mode_assets_panel_accepts_no_library_updates() {
     let dir = std::env::temp_dir().join(format!("figcraft-dev-mode-updates-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("Library.figcraft");
-    let mut lib = Session::new();
-    lib.execute("style.create", &json!({"type": "paint", "name": "Brand", "value": [{"type": "solid", "color": "#0000FF"}]})).unwrap();
-    lib.execute("library.publish", &json!({})).unwrap();
-    lib.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
     let mut s = Session::new();
-    let added = s.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
-    let r = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap());
-    s.execute("select.set", &json!({"ids": [r]})).unwrap();
-    s.execute("library.applyStyle", &json!({"library": added["id"], "style": "Brand"})).unwrap();
-    lib.execute("style.update", &json!({"style": "Brand", "value": "#00FF00"})).unwrap();
-    lib.execute("library.publish", &json!({})).unwrap();
-    lib.execute("file.save", &json!({})).unwrap();
+    let accents = "New accent colors. ".repeat(14);
+    let strokes = "Brighter icon strokes. ".repeat(14);
+    let releases = [("Brand", accents.as_str()), ("Icons", strokes.as_str())];
+    let mut brand = None;
+    for (name, note) in releases {
+        let folder = dir.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("Kit.figcraft");
+        let mut lib = Session::new();
+        lib.execute("file.rename", &json!({"name": "Kit"})).unwrap();
+        lib.execute("style.create", &json!({"type": "paint", "name": name, "value": [{"type": "solid", "color": "#0000FF"}]})).unwrap();
+        lib.execute("library.publish", &json!({})).unwrap();
+        lib.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+        let added = s.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
+        let r = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap());
+        s.execute("select.set", &json!({"ids": [r]})).unwrap();
+        s.execute("library.applyStyle", &json!({"library": added["id"], "style": name})).unwrap();
+        lib.execute("style.update", &json!({"style": name, "value": "#00FF00"})).unwrap();
+        lib.execute("library.publish", &json!({"description": note})).unwrap();
+        lib.execute("file.save", &json!({})).unwrap();
+        if name == "Brand" {
+            brand = Some(lib);
+        }
+    }
     let mut u = crate::layers_drag_tests::Ui::new(s);
     u.app.ui.left_tab = crate::LeftTab::Assets;
-    u.app.ui.right_tab = crate::RightTab::Inspect;
     let updates = |u: &mut crate::layers_drag_tests::Ui| u.app.session.execute("library.updates", &json!({})).unwrap()["count"].as_u64();
-    let update = |u: &mut crate::layers_drag_tests::Ui| {
-        let s = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
-        let at = crate::live_tests::text_center(&s, "Update");
+    let press = |u: &mut crate::layers_drag_tests::Ui, label: &str| {
+        let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+        let at = crate::live_tests::text_center(&shapes, label);
         u.button(at, true);
         u.button(at, false);
         u.frame(vec![]);
     };
-    assert_eq!(updates(&mut u), Some(1));
-    update(&mut u);
-    assert_eq!(updates(&mut u), Some(1), "Update in Dev Mode pulls nothing in");
+    assert_eq!(updates(&mut u), Some(2));
+    press(&mut u, "Review");
+    press(&mut u, "Close");
+    u.app.ui.left_tab = crate::LeftTab::File;
+    u.app.ui.libraries = true;
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.app.ui.palette = Some("Accept library updates".into());
+    u.frame(vec![]);
+    u.frame(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    let rows = crate::live_tests::texts(&shapes);
+    for (name, note) in releases {
+        let heading = format!("Kit ({name}/Kit.figcraft) v2");
+        let i = rows.iter().position(|(t, _, _)| *t == heading).expect("library and version");
+        assert_eq!(rows[i + 1].0, note.trim_end());
+    }
+    assert_eq!(updates(&mut u), Some(2), "opening the review accepts neither release");
+    assert!(u.app.session.doc().unwrap().libraries.enabled.iter().all(|link| link.version == 1));
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    press(&mut u, "Update");
+    assert_eq!(updates(&mut u), Some(2), "Update in Dev Mode pulls nothing in");
     assert!(u.app.ui.toast.as_ref().is_some_and(|(m, _)| m.contains("Shift+D")));
     u.app.ui.right_tab = crate::RightTab::Design;
-    update(&mut u);
-    assert_eq!(updates(&mut u), Some(0), "in the design it does");
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_dir(&dir);
+    // Make the review shorter than the two notes and scroll down to confirm.
+    u.screen.y = 350.0;
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    let first = crate::live_tests::text_center(&shapes, "Kit (Brand/Kit.figcraft) v2");
+    let scroll_to_update = |u: &mut crate::layers_drag_tests::Ui| {
+        for _ in 0..20 {
+            u.frame(vec![
+                egui::Event::PointerMoved(first),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Unknown,
+                    delta: egui::vec2(0.0, -80.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+        u.frame(vec![]);
+    };
+    scroll_to_update(&mut u);
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    assert!(!crate::live_tests::has_text(&shapes, "Kit (Brand/Kit.figcraft) v2"));
+    let mut publisher = brand.unwrap();
+    publisher.undo().unwrap();
+    publisher.execute("style.update", &json!({"style": "Brand", "value": "#FF0000"})).unwrap();
+    let new_note = "Red accent colors. ".repeat(14);
+    publisher.execute("library.publish", &json!({"description": new_note})).unwrap();
+    publisher.execute("file.save", &json!({})).unwrap();
+    press(&mut u, "Update");
+    assert!(u.app.session.doc().unwrap().libraries.enabled.iter().all(|link| link.version == 1), "a stale review accepts neither release");
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    let rows = crate::live_tests::texts(&shapes);
+    let i = rows.iter().position(|(t, _, _)| *t == "Kit (Brand/Kit.figcraft) v2").expect("review refreshes after a stale confirmation");
+    assert_eq!(rows[i + 1].0, new_note.trim_end());
+    assert!(rows[i + 1].1.y >= first.y && rows[i + 1].1.y < u.screen.y);
+    assert!(rows.iter().all(|(label, pos, _)| label != "Update" || pos.y > u.screen.y));
+    scroll_to_update(&mut u);
+    press(&mut u, "Update");
+    assert_eq!(updates(&mut u), Some(0), "in the design it accepts both");
+    publisher.execute("style.update", &json!({"style": "Brand", "value": "#000000"})).unwrap();
+    publisher.execute("library.publish", &json!({"description": "Black accents"})).unwrap();
+    publisher.execute("file.save", &json!({})).unwrap();
+    assert_eq!(updates(&mut u), Some(1));
+    press(&mut u, "Review");
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    assert!(crate::live_tests::has_text(&shapes, "Kit (Brand/Kit.figcraft) v3"));
+    assert!(!crate::live_tests::has_text(&shapes, "Kit (Icons/Kit.figcraft) v2"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

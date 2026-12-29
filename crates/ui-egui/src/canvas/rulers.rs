@@ -26,12 +26,13 @@ pub(super) fn boards(doc: &Document, page: NodeId) -> Vec<NodeId> {
 }
 
 /// A frame's or section's handoff status as its badge says it, with the badge colour ("Changed"
-/// once a ready-for-dev layer was edited; `None` without a status).
+/// once a ready-for-dev or completed layer was edited; `None` without a status).
 pub(crate) fn status_label(n: &figcraft_doc::Node) -> Option<(&'static str, Color32)> {
     match n.dev_status {
         figcraft_doc::DevStatus::None => None,
         figcraft_doc::DevStatus::ReadyForDev if n.dev_changed => Some((tr("Changed"), crate::theme::DEV_CHANGED)),
         figcraft_doc::DevStatus::ReadyForDev => Some((tr("Ready for dev"), crate::theme::DEV_READY)),
+        figcraft_doc::DevStatus::Completed if n.dev_changed => Some((tr("Completed, changed"), crate::theme::DEV_CHANGED)),
         figcraft_doc::DevStatus::Completed => Some((tr("Completed"), crate::theme::DEV_COMPLETED)),
     }
 }

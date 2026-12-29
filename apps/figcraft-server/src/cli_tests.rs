@@ -2,7 +2,7 @@
 //! on its own and through the server running on it.
 
 use figcraft_collab::Replica;
-use figcraft_collab::message::Access;
+use figcraft_collab::message::{Access, ServerReads};
 use figcraft_doc::Document;
 
 use crate::cli::{self, Cli, Command, Sort, date, parse, parse_env};
@@ -188,6 +188,43 @@ fn the_environment_overrides_the_config_file_and_flags_override_it() {
     // Help and version still answer.
     assert_eq!(parse_env(&args(&["--help"]), bad).unwrap().command, Command::Help);
     assert_eq!(parse_env(&args(&["--version"]), bad).unwrap().command, Command::Version);
+}
+
+/// The CLI publish request strips token properties unless the daemon proved it reads them
+/// (its `ReadyGuid` handshake answer): a pre-token daemon receives a snapshot it can decode,
+/// a capable one receives the publisher's tokens untouched.
+#[test]
+fn a_publish_request_strips_tokens_unless_the_daemon_proved_it_reads_them() {
+    use figcraft_collab::change::Prop;
+    use figcraft_collab::message::Admin;
+    let mut doc = Document::new("Up");
+    let page = doc.first_page().unwrap();
+    doc.create(page, figcraft_doc::NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let snapshot = || Replica::new(doc.clone()).snapshot().unwrap();
+    let has_guid = |admin: &Admin| match admin {
+        Admin::Publish { snapshot, .. } => snapshot.iter().any(|c| match c {
+            figcraft_collab::Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Guid),
+            figcraft_collab::Change::Set { prop, .. } => *prop == Prop::Guid,
+            _ => false,
+        }),
+        _ => false,
+    };
+    let tokens = ServerReads { node_guid: true, repeat: false };
+    assert!(!has_guid(&cli::publish_request("Up", snapshot(), ServerReads::default()).unwrap()), "unproven daemon: stripped");
+    assert!(has_guid(&cli::publish_request("Up", snapshot(), tokens).unwrap()), "proven daemon: tokens ride along");
+}
+
+/// A daemon that didn't say it reads repeats isn't sent a repeated group: it couldn't decode the
+/// property, and dropping it would publish another drawing.
+#[test]
+fn a_publish_request_with_a_repeat_needs_a_daemon_that_reads_repeats() {
+    let mut doc = Document::new("Up");
+    let page = doc.first_page().unwrap();
+    let g = doc.create(page, figcraft_doc::NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    doc.node_mut(g).unwrap().repeat = Some(Box::new(figcraft_doc::Repeat { kind: figcraft_doc::RepeatKind::Radial, count: 8, offset: 20.0 }));
+    let snapshot = || Replica::new(doc.clone()).snapshot().unwrap();
+    assert!(cli::publish_request("Up", snapshot(), ServerReads { node_guid: true, repeat: false }).is_err(), "an older daemon is refused");
+    assert!(cli::publish_request("Up", snapshot(), ServerReads::ALL).is_ok(), "a daemon that reads repeats takes it");
 }
 
 #[test]

@@ -2,8 +2,8 @@ use super::cycles::{contains_itself_error, would_contain_itself};
 use super::diff::{VALUE_FIELDS, binding_group, bindings_of, own_layers, shown_value};
 use super::sync::{insert_linked, sync_instance_depth};
 use super::{
-    Affine, BTreeMap, ChildLayout, DocError, Document, Node, NodeId, NodeKind, Sizing, Value, default_instance_name, default_props, holds_content,
-    is_slot, slot_edited,
+    Affine, BTreeMap, ChildLayout, DocError, Document, Node, NodeGuid, NodeId, NodeKind, Sizing, Value, default_instance_name, default_props,
+    holds_content, is_slot, slot_edited,
 };
 
 /// Create an instance of `component` under `parent` at `(x, y)` (parent space).
@@ -23,6 +23,8 @@ pub fn create_instance_at(doc: &mut Document, component: NodeId, parent: NodeId,
     let id = doc.alloc_id();
     let mut root = comp.clone();
     root.id = id;
+    // A new instance is a new layer, not the main: it gets a token of its own (see `NodeGuid`).
+    root.guid = NodeGuid::fresh();
     root.name = default_instance_name(doc, component);
     root.kind = NodeKind::Instance { component, props: start_props(doc, &comp) };
     root.children.clear();
@@ -216,7 +218,14 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
         }
         "visible" => to.visible = from.visible,
         "locked" => to.locked = from.locked,
-        "name" => to.name = from.name.clone(),
+        "name" => {
+            to.name = from.name.clone();
+            // Whether the name was given by hand goes with it.
+            match from.plugin_data.get(figcraft_doc::NAMED_BY_HAND_KEY) {
+                Some(v) => to.plugin_data.insert(figcraft_doc::NAMED_BY_HAND_KEY.into(), v.clone()),
+                None => to.plugin_data.remove(figcraft_doc::NAMED_BY_HAND_KEY),
+            };
+        }
         "corners" => to.corners = from.corners,
         "characters" => {
             if let (NodeKind::Text(a), NodeKind::Text(b)) = (&from.kind, &mut to.kind) {

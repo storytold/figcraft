@@ -249,6 +249,42 @@ fn junk_paths_never_panic() {
     }
 }
 
+/// Each split piece is a new layer with a token of its own — not the source vector's, shared by
+/// every piece — and an undo+repeat (whose allocator hands the same ids out again) mints fresh
+/// tokens again rather than reviving the previous round's.
+#[test]
+fn split_pieces_get_fresh_tokens_each_round() {
+    let mut s = Session::new();
+    let v =
+        vector(&mut s, json!({"name": "Two squares", "path": "M0 0 L20 0 L20 20 L0 20 Z M40 0 L60 0 L60 20 L40 20 Z", "width": 60, "height": 20}));
+    let original = s.doc().unwrap().node(v).unwrap().guid;
+    let guids = |s: &Session, ids: &[NodeId]| ids.iter().map(|id| s.doc().unwrap().node(*id).unwrap().guid).collect::<Vec<_>>();
+    let split = |s: &mut Session| {
+        ex(s, "vector.split", json!({"ids": [v]}))["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| crate::params::id_of(i).unwrap())
+            .collect::<Vec<NodeId>>()
+    };
+
+    let first = split(&mut s);
+    assert!(first.len() > 1, "both islands split out: {first:?}");
+    let first_guids = guids(&s, &first);
+    assert!(first_guids.iter().all(|g| !g.is_zero() && *g != original), "pieces are new layers: {first_guids:?}");
+    assert_eq!(std::collections::BTreeSet::from_iter(first_guids.iter()).len(), first_guids.len(), "no two pieces share a token");
+
+    ex(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().contains(v), "undo brings the whole vector back");
+    let second = split(&mut s);
+    assert_eq!(second.len(), first.len());
+    let second_guids = guids(&s, &second);
+    assert!(
+        second_guids.iter().all(|g| !first_guids.contains(g)),
+        "repeat split mints fresh tokens even if ids are reused: {second_guids:?} vs {first_guids:?}"
+    );
+}
+
 #[test]
 fn a_new_path_while_editing_drops_points_that_are_gone() {
     let mut s = Session::new();

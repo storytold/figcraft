@@ -92,8 +92,8 @@ impl Session {
             }
             ToolId::Stamp => {
                 // Stamps (or the sticker picked) go on one after another: the tool stays.
-                match self.tool.board.sticker {
-                    Some(k) => self.execute("board.sticker", &json!({"name": k.id(), "x": ev.x, "y": ev.y}))?,
+                match super::sticker::picked_sticker(self) {
+                    Some(k) => self.execute("board.sticker", &super::sticker::place_params(&k, ev.x, ev.y))?,
                     None => self.execute("board.stamp", &json!({"x": ev.x, "y": ev.y}))?,
                 };
                 Ok(())

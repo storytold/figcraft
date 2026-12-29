@@ -165,8 +165,10 @@ impl Raw {
     pub fn next(&mut self) -> ServerMsg {
         loop {
             if let Message::Binary(b) = self.0.read().unwrap() {
-                // As the app's clients do: a packed welcome is read before anything sees it.
-                let mut m = message::decode(&b, usize::MAX).unwrap();
+                // As the app's clients do: a packed welcome is read before anything sees it, through
+                // the compat decoder (a welcome without the token-capability field is skipped in
+                // serialization and strict postcard would EOF on it).
+                let mut m = message::decode_server(&b, usize::MAX).unwrap();
                 message::unpack(&mut m, usize::MAX).unwrap();
                 return m;
             }

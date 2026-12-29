@@ -761,6 +761,150 @@ fn name_path(doc: &Document, root: NodeId, id: NodeId) -> Option<Vec<(String, us
     Some(out)
 }
 
+/// The variant layer `id` is inside: its closest ancestor that is a variant of a set, through a
+/// main component made inside the variant. `None` for a variant itself and for any layer outside
+/// variants.
+fn enclosing_variant(doc: &Document, id: NodeId) -> Option<NodeId> {
+    doc.ancestors(id)
+        .into_iter()
+        .find(|a| doc.node(*a).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. })) && variant_set(doc, *a).is_some())
+}
+
+/// Whether `id` is a layer inside a variant of a set (not the variant itself).
+pub fn in_variant(doc: &Document, id: NodeId) -> bool {
+    enclosing_variant(doc, id).is_some()
+}
+
+/// The text of an unnamed text layer, `None` for any other layer. Its name is the one its
+/// characters give it, so it changes as each variant's text does: such a layer is matched by its
+/// style and place instead of its name.
+fn unnamed_text(n: &Node) -> Option<&TextData> {
+    let t = n.kind.text()?;
+    let derived = crate::cmd::props::text_layer_name(&t.characters);
+    crate::cmd::props::text_name_is_derived(&n.name, derived.as_ref()).then_some(t)
+}
+
+/// Whether two texts show the same text style: the same text style link and every field a text
+/// style sets (font, size, line height, letter spacing, decoration, case, position, axes).
+fn same_text_style(a: &Node, b: &Node, ta: &TextData, tb: &TextData) -> bool {
+    a.styles.text == b.styles.text
+        && ta.style.style_id == tb.style.style_id
+        && ta.style.shows_text_style(&tb.style)
+        && tb.style.shows_text_style(&ta.style)
+}
+
+/// Where layer `n` sits in its parent: its x and y there (its origin, whatever its text makes its
+/// size).
+fn origin(n: &Node) -> Point {
+    n.transform * Point::ORIGIN
+}
+
+/// The layer of `theirs` that `id` (one of `mine`) pairs with: each layer of one list pairs with
+/// at most one of the other, as many pairs as the shorter list has layers, and of those pairings
+/// the one that moves the layers least in all (the least sum of squared distances between where
+/// they sit). Rows a variant shifts together keep their order, and a layer a variant leaves out
+/// leaves the layer nearest its place unpaired rather than taking it.
+fn paired(mine: &[&Node], theirs: &[&Node], id: NodeId) -> Option<NodeId> {
+    let k = mine.iter().position(|n| n.id == id)?;
+    let cost = |i: usize, j: usize| (origin(mine[i]) - origin(theirs[j])).hypot2();
+    if mine.len() <= theirs.len() {
+        let to = least_moving(mine.len(), theirs.len(), cost)?;
+        to.get(k).map(|j| theirs[*j].id)
+    } else {
+        let to = least_moving(theirs.len(), mine.len(), |j, i| cost(i, j))?;
+        to.iter().position(|i| *i == k).map(|j| theirs[j].id)
+    }
+}
+
+/// The pairing of `rows` rows with as many of `cols` columns (`rows <= cols`) whose summed `cost`
+/// is least: the column of each row. The Hungarian method with potentials, `O(rows² · cols)`.
+fn least_moving(rows: usize, cols: usize, cost: impl Fn(usize, usize) -> f64) -> Option<Vec<usize>> {
+    // 1-based, as the method is written: row and column 0 stand for "none yet".
+    let (mut u, mut v) = (vec![0.0; rows + 1], vec![0.0; cols + 1]);
+    let (mut row_of, mut way) = (vec![0usize; cols + 1], vec![0usize; cols + 1]);
+    for r in 1..=rows {
+        row_of[0] = r;
+        let mut col = 0;
+        let (mut least, mut seen) = (vec![f64::INFINITY; cols + 1], vec![false; cols + 1]);
+        loop {
+            seen[col] = true;
+            let row = row_of[col];
+            let (mut delta, mut next) = (f64::INFINITY, 0);
+            for c in 1..=cols {
+                if seen[c] {
+                    continue;
+                }
+                let reduced = cost(row - 1, c - 1) - u[row] - v[c];
+                if reduced < least[c] {
+                    (least[c], way[c]) = (reduced, col);
+                }
+                if least[c] < delta {
+                    (delta, next) = (least[c], c);
+                }
+            }
+            // No column left to reach (more rows than columns, or a cost that isn't a number).
+            if next == 0 {
+                return None;
+            }
+            for c in 0..=cols {
+                if seen[c] {
+                    u[row_of[c]] += delta;
+                    v[c] -= delta;
+                } else {
+                    least[c] -= delta;
+                }
+            }
+            col = next;
+            if row_of[col] == 0 {
+                break;
+            }
+        }
+        while col != 0 {
+            let prev = way[col];
+            row_of[col] = row_of[prev];
+            col = prev;
+        }
+    }
+    let mut to = vec![0; rows];
+    for c in 1..=cols {
+        if row_of[c] != 0 {
+            to[row_of[c] - 1] = c - 1;
+        }
+    }
+    Some(to)
+}
+
+/// The layers Select matching layers in all variants pairs with layer `id` inside a variant, in
+/// the set's other variants, in the set's order: the layer of the same type at its name path
+/// ([`name_path`]); for an unnamed text, the unnamed text of the same style in the parent at the
+/// same name path that it pairs with by where they sit ([`paired`]), whatever it reads and however
+/// they are stacked; none in a variant that has no such text left for it. None when `id` isn't a
+/// layer inside a variant of a set.
+pub fn variant_counterparts(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    let Some(n) = doc.node(id) else { return Vec::new() };
+    let Some(variant) = enclosing_variant(doc, id) else { return Vec::new() };
+    let Some(set) = variant_set(doc, variant) else { return Vec::new() };
+    let others = doc.node(set).map(|s| s.children.as_slice()).unwrap_or_default();
+    let others = others.iter().copied().filter(|o| *o != variant && owning_component(doc, *o) == Some(*o));
+    match (unnamed_text(n), n.parent) {
+        (Some(text), Some(parent)) => {
+            let Some(path) = name_path(doc, variant, parent) else { return Vec::new() };
+            // A parent's unnamed texts of this one's style.
+            let alike = |p: NodeId| -> Vec<&Node> {
+                let kids = doc.node(p).map(|pn| pn.children.as_slice()).unwrap_or_default();
+                kids.iter().filter_map(|c| doc.node(*c)).filter(|c| unnamed_text(c).is_some_and(|t| same_text_style(n, c, text, t))).collect()
+            };
+            let mine = alike(parent);
+            others.filter_map(|o| find(doc, o, &path).and_then(|p| paired(&mine, &alike(p), id))).collect()
+        }
+        _ => {
+            let Some(path) = name_path(doc, variant, id) else { return Vec::new() };
+            let ty = n.kind.type_name();
+            others.filter_map(|o| find(doc, o, &path)).filter(|t| doc.node(*t).is_some_and(|m| m.kind.type_name() == ty)).collect()
+        }
+    }
+}
+
 /// The layer at `path` ([`name_path`]) below `root`.
 fn find(doc: &Document, root: NodeId, path: &[(String, usize)]) -> Option<NodeId> {
     path.iter()

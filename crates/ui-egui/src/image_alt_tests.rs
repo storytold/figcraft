@@ -113,6 +113,34 @@ fn a_board_image_is_named_by_its_alt_text_on_the_canvas() {
     assert!(labels.contains(&"A whiteboard sketch"), "a board can't be presented, so its canvas reads the image: {labels:?}");
 }
 
+/// On the very pass that hides or shows the interface, the board image is read where it shows:
+/// the page doesn't move with the panels, so neither does the image's place.
+#[test]
+fn a_board_image_keeps_its_place_on_the_pass_the_panels_change() {
+    use crate::layers_drag_tests::Ui;
+    let mut s = Session::new();
+    ex(&mut s, "file.newBoard", json!({"name": "Ideas"}));
+    let page = s.ds().unwrap().page;
+    let n = image_layer(&mut s, Some(page), 0.0);
+    set_alt(&mut s, n, 0, "A whiteboard sketch");
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let place = |out| {
+        let tree = nodes(out);
+        let b = tree.iter().find(|n| n.role() == Role::Image && n.label() == Some("A whiteboard sketch")).and_then(|n| n.bounds());
+        b.map(|b| (b.x0.round(), b.y0.round(), b.x1.round(), b.y1.round())).expect("the image is read")
+    };
+    let shown = place(u.frame_output(vec![]));
+    for on in [true, false] {
+        let rect = u.app.canvas.rect;
+        u.app.run("view.toggleUi", json!({"on": on}));
+        let now = place(u.frame_output(vec![]));
+        assert_ne!(u.app.canvas.rect, rect, "the canvas changed on this pass");
+        assert_eq!(now, shown, "hidden: {on}");
+    }
+}
+
 fn set_alt(s: &mut Session, n: NodeId, index: usize, alt: &str) {
     ex(s, "image.altText", json!({"ids": [n], "index": index, "alt": alt}));
 }

@@ -8,7 +8,7 @@ embeds, invite links, document sync end to end (several apps edit one file), liv
 selections, avatars and follow. **Step 3 is implemented**: per-user undo and redo, rejection
 handling and offline queueing with reconnect (`crates/collab`, wired into the engine's live
 session and the transport). **Step 4 is implemented**: the browser build joins sessions a desktop
-app hosts and publishes files to a server, and `figcraft://` invite links open the app and join. Styles, variables, collections,
+app hosts and publishes files to a server, and `figcraft://` invite links open the app's Join dialog. Styles, variables, collections,
 modes and comments created in a session take ids from their creator's id space, and others' text
 carets, cursor chat and spotlights show live (see Presence). **Step 5 is implemented**: the
 standalone `figcraft-server` (`apps/figcraft-server`, running it: [`server.md`](server.md)) keeps
@@ -354,6 +354,7 @@ Client → server:
 | `Admin {rename {file, name} \| listing \| reports \| block {ip} \| unblock {ip} \| blocked}` | Later managing requests: rename a file on the server, the files with what the operator moderates by, the reports, blocking addresses (an IPv6 address: its /64). Owner tokens may only rename their file. |
 | `Report {reason}` | On a joined connection, only to a server that sent `Hosting`: report the file to the operator (at most 500 characters kept; ten an hour per address). |
 | `Plugins {list {query} \| fetch {id, version?} \| publish {bundle} \| unpublish {id, version?}}` | A request on a plugin directory connection; each gets one `Plugins` reply, in order. `bundle` is a plugin bundle's bytes (`figcraft_plugin::bundle`). |
+| `Plugins {received {id}}` | Newer: sent only after a `bundleWithInstalls` reply, to say that bundle of plugin `id` arrived in full, which counts it as an install once the server has also written all of it out (once; nothing for a plugin other than the one sent last). Answered, once counted, with `Plugins noted {installs}`, the plugin's count then (null when the claim matched no bundle sent). A client that doesn't send it (one from before the counts) has its download counted once the server has written it all out. |
 | `Plugins {publishWithHosts {bundle}}` | Newer: publish a bundle whose plugin reads from the web (`permissions.network`). A client sends it only to a server that opened with `readyWithHosts`; against an older one it refuses to publish the plugin itself. |
 | `Resolve {protocol, client_version, code}` | Instead of `Hello`: ask which file a join code opens (the code's nine symbols). Answered with `Resolved`, then the server closes the connection; a code it doesn't know, too many wrong ones from the address, or a session hosted by an app is `Refused` with the reason. |
 | `Images {keys}` | Only to a server that sent a `CatchUp::Lean` welcome: the bytes of these images of the file (content-hash keys, at most 1,024; other keys are ignored). Answered with `Images`. |
@@ -378,6 +379,7 @@ Server → client:
 | `Reported {error?}` | The answer to `Report`: kept, or why not. |
 | `Plugins {ready {publisher} \| list [entry] \| bundle {entry, bundle} \| published entry \| removed [version] \| failed {reason}}` | A plugin directory connection's answer: opened (with the key or not), the latest version of each plugin with the versions kept, a bundle and its entry (its SHA-256 among them), kept, unpublished, or why not. |
 | `Plugins {readyWithHosts {publisher} \| listWithHosts [entry] \| bundleWithHosts {entry, bundle} \| publishedWithHosts entry}` | Newer, sent only to a client whose `OpenPlugins` `client_version` announces `plugin-hosts`: the same answers, each entry with `hosts`, the hosts its plugin reads from the web (empty when it doesn't). The older answers carry entries without `hosts`, as an older server sends them, so an older client reads them as before (and refuses to install a plugin that reads the web). |
+| `Plugins {listWithInstalls [(entry, rating, installs)] \| bundleWithInstalls {entry, installs, bundle}}` | Newer still, sent only to a client whose `client_version` announces `plugin-installs` beside `plugin-ratings` (and `plugin-team-libraries`): the listing with each plugin's ratings and `installs`, how many times it was installed (each completed download, at most once a day per address), and a bundle with the count as it would be with that download (`noted` gives the count once it is counted). The count goes beside the entry, never in it, so every other answer's bytes stay as they were; a client that doesn't read counts gets the answers it reads, and reads a missing count as unknown, as from an older server. |
 | `Resolved {file, token}` | The answer to `Resolve`: the file the code opens and its link's token, which the client then joins with in an ordinary `Hello` on a new connection (so reconnects, access and revocation are the link's). |
 | `Images {images: [{key, width, height, bytes}], missing, done}` | The answer to `Images`, in one or more messages within the size limit (the last `done`): the images' raw bytes, and the keys the file no longer holds. |
 | `Admin {code {code}}` | The answer to `Admin code`: the link's new join code, shown this once (the server keeps only what it needs to recognise it). |
@@ -543,7 +545,7 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   With another document in front (or before the welcome arrives), cursors show in page
   coordinates on whatever page you look at and nothing is outlined.
 - Colours and names: the host hands out the first free colour of an eight-colour palette and
-  "Guest N" to people without a name (Preferences ▸ Your name, `pref.userName`; also in the Share
+  "Guest N" to people without a name (Preferences ▸ Collaboration ▸ Your name, `pref.userName`; also in the Share
   popover and the Join dialog; a desktop start arrives named unless you have set one, because it
   takes the system account's name into that preference). Clearing it goes back to "Guest N" as
   before, with one exception worth knowing: clearing is not a lasting choice - the next desktop
@@ -781,6 +783,82 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   the ones that go with the code shown, so a view-only or comment share never hands out the edit
   secret); picking one later changes nothing for who already joined. A host without an IPv4
   address gets no codes and shares its links.
+- **Private session** (`collab.share {via: "private"}`, Share ▸ Private): the app hosts the session
+  itself for people it lets in one by one, with no server in between.
+  - Always over TLS with the session's own certificate, on this machine too, and never with a join
+    code: a code has no room for the pin, so a code's join would not be encrypted.
+  - Each person gets an invite of their own (`collab.invite {access}`: edit, comment or view): an ordinary
+    pinned `wss://` invite link with a 128-bit secret that works for one person, once. The session
+    has no link of its own, and its other tokens let nobody in (nor a library connection).
+  - A hello with an unused invite **waits**: it is not answered, and nothing of the file is sent.
+    The person hosting sees the name given, the address and what the invite allows, and lets them
+    in (`collab.admit {request}`) or turns them away (`collab.decline {request}`, which also ends
+    the invite). At most 16 people wait at once, two per invite, ten minutes each. Letting one in
+    turns away whoever else waits with the same invite. Someone waiting from an address the host
+    removed meanwhile is refused instead. A session keeps 256 invites; past that `collab.invite`
+    fails. An invite or an answer the session doesn't get to within two seconds fails and is never
+    acted on later. A name is shown without the characters that can't be seen, or that turn the
+    text around them the other way.
+  - **Code to compare.** Both ends of a TLS connection work out the same eight digits from it (the
+    exporter, label `EXPORTER-figcraft-session-code`). The host sees the code of who waits; their
+    app shows them theirs to read out. Someone who got hold of a leaked link has another connection,
+    so another code. A client that shows it says so (`session-code` in its `client_version`), so
+    the host isn't told to expect one from an app that can't.
+  - **Coming back.** A used invite only brings back the client that came in with it, proven by the
+    reconnect secret of its welcome (an id whose secret was forgotten doesn't pass). Removing someone
+    ends their invite as well as barring their address.
+  - **Older apps.** Nothing here is new on the wire. A client that waits hears a `Pong` every few
+    seconds, which every version ignores, so it doesn't count the host as gone (45 s). So 0.19.0 and
+    later, which read pinned links, join a private session by pasting its invite where they join a
+    network share; they show no code. Earlier versions can't read a pinned link and can't join.
+  - **Other networks** (`collab.outside {on}`, Share ▸ Private ▸ Let people on other networks join):
+    off until the person hosting turns it on. The app asks the home router (UPnP IGD) to forward one
+    TCP port to it, and the unused invites name the router's public address while it does; the
+    same invites with the host's own address (`near`) are for people on its network, whom many
+    routers don't lead back in from outside. The
+    certificate pin, the invite's secret and the lobby hold as before: the router only lets
+    connections arrive. The mapping is a 20-minute lease renewed at half of it, and is removed when
+    sharing stops or this is turned off; a router that only allows permanent ones gets one, which a
+    crash leaves behind. It fails, and says why, when no router answers, the router refuses, or the
+    router itself has no public address (the provider shares one between customers).
+    Only a router that answers from a local address and describes itself at that same address is
+    asked. When two answer and name different public addresses, neither is asked, and the host is
+    told which two: any device can claim to be the router. One that is alone in answering can't be
+    told apart; it could keep people out, and not read the session or stand in for the host, whose
+    certificate the invite pins. Guests need nothing new. Turned off and on again, or sharing stopped and started again
+    on the same port, the new request waits until the old one has finished with the router (at
+    most 30 seconds; whether or not the router removed the mapping), and news of an earlier request
+    is ignored (each is numbered). The address is given out only while the router confirms both the
+    mapping and a public address. Once it is lost, the invites name it no longer, before the router is
+    asked to close what is left (`private.outside.status` is `asking` until that is done, then
+    `failed`). Removal names only the outside port, so the router is asked first
+    where that port leads: one that leads to another device by then is left alone. A router
+    did what it was asked only when a whole SOAP answer to that request says so, whatever its HTTP
+    status. An opening without that word isn't given out and is undone; after a removal without it
+    the router is asked whose the port is now. A port is asked for only once the router says that
+    nobody has it, and renewed only while it leads nowhere else: some routers let a computer's new
+    mapping replace one it had for another program, or one made by hand. A port that a crash left
+    open is therefore not used again while it is there; the session gets another one. A router
+    that doesn't remove the mapping when asked, or doesn't say whose it is, or never answered the
+    request to open it, is reported
+    (`private.outside.status` `kept`, with the router's address and the port): the
+    port may still be open there, though an invite and the host are still needed to get in.
+    Stopping doesn't wait for the router; quitting the app does, at most 8.5 seconds, also for a
+    port turned off just before. One it still kept, or gave no word on by then, is told at the
+    next start. A router is asked only for ports 47901 to 47916, and no session on the network
+    listens on one of those, private or not: it is refused when `port` names one. While other networks
+    are let in, a private session has a second listener, on the first of them that is free, beside its
+    own port, and only at the address the router leads to. It closes when this is turned off, when sharing stops, and when the router says the port
+    isn't open. So a port left open by this session, an earlier one, a crash or another window leads
+    to nobody, or to a session that is open to other networks itself. When it closes, whoever came
+    in that way and was let in stays in the session; whoever still waits, or hasn't said hello yet,
+    is turned away, and their invite stays valid. When a renewal fails, the mapping is removed
+    before the listener closes: its port may be another session's a moment later. Which ports
+    routers kept is one list for all sessions: a port that another session opens again is no
+    longer reported.
+  - Not there: hole punching or a relay for hosts whose router can't do that (a VPN or a port
+    forwarded by hand still works), and PCP or NAT-PMP. The browser can't join (it can't pin a
+    certificate).
 - **In the browser** a code joins like a link (the page asks the server over its own WebSocket,
   then opens the session's); it shares online through the server in Preferences as the desktop
   app does, and not on the local network (a page can't listen).
@@ -1015,8 +1093,9 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   After the fetch, a file that has detached instances of the library's components sends
   `reportDetached` with its counts; the server keeps them beside the file's usage report (in the
   same `usage.json` entry, capped the same way) and answers `detached` with them. It sends
-  `reportInserted` the same way with the instances it has inserted (placed, pasted or duplicated;
-  not those nested in another instance). What either total grows past that file's highest counts
+  `reportInserted` the same way with the instances it has inserted (placed, pasted or duplicated,
+  not those nested in another instance; an instance swapped to a component, or one added to an
+  instance's slot, which counts the added component and not the one holding the slot). What either total grows past that file's highest counts
   in the current week, a Monday at 00:00 UTC, over all files (`actions.json`, a year of weeks,
   capped), and `actions` answers with those weeks. A file that holds copies of the library's
   styles or variables sends `reportAssets` with how many of its layers use each (at most 250 of
@@ -1053,7 +1132,8 @@ installing: [`plugins.md`](plugins.md#plugin-directories)):
 - **Who the client is.** The hub knows each connection by its client's address: the socket's peer,
   or behind the configured reverse proxy (`trusted_proxy`) the last address of its
   `X-Forwarded-For`; an IPv6 address counts by its /64. The transport caps connections per address
-  (counted once the WebSocket handshake names the client); the server's backend refuses blocked
+  (counted once the WebSocket handshake names the client, and a direct client's connections still
+  in their handshakes, with the same cap); the server's backend refuses blocked
   addresses and limits new connections, messages and publishes per address with token buckets in a
   table of at most 10,000 addresses. A connection opened with the server key is exempt.
 - **Publishing without the key.** `OpenHosting` then `Admin publish`: the server checks the
@@ -1084,21 +1164,24 @@ installing: [`plugins.md`](plugins.md#plugin-directories)):
 *Built* (opening invite links):
 
 - The desktop app takes an invite link on its command line (`figcraft "figcraft://join?…"`): once
-  the window is up it joins (`collab.join`); a link it can't use opens the Join dialog with the
-  link and the reason. Other arguments are files, as paths or `file://` URLs.
+  the window is up the Join dialog opens with the link filled in, and the app joins
+  (`collab.join`) only when the person confirms with Join or Enter, since a page or a message can
+  also open such a link. Other arguments are files, as paths or `file://` URLs.
 - **Windows**: the app registers itself per user as the opener of `figcraft://` under
   `HKEY_CURRENT_USER\Software\Classes\figcraft` (no administrator rights): the scheme, its icon
-  and `"<figcraft.exe>" "%1"`. Preferences ▸ **Open invite links in FigCraft** (and
+  and `"<figcraft.exe>" "%1"`. Preferences ▸ Collaboration ▸ **Open invite links in FigCraft** (and
   `collab.registerLinks {on?}`) turns it on or off; it defaults to on for installed builds, which
   register on first run, and off for builds from source (inside a Cargo build directory, or debug
   builds), which leave any registration alone. Turning it off removes only this copy's
   registration. The registry sits behind a trait, so tests use a fake.
-- **macOS**: the bundle declares the scheme (`CFBundleURLTypes`), so links open FigCraft; the
-  link itself arrives as an Apple Event, which the windowing layer doesn't pass on yet, so the app
-  opens without joining (paste the link) until it does.
+- **macOS**: the bundle declares the scheme (`CFBundleURLTypes`), so links open FigCraft. The
+  link arrives as a GetURL ('GURL') Apple event rather than on the command line, both at launch
+  and to the app already running; `fmv-macos-events` (0.2) hands it over and the link goes where
+  a link on the command line goes (#960).
 - **Linux and FreeBSD**: the desktop entry declares `x-scheme-handler/figcraft` and passes URLs
-  (`%U`); the app joins from its command line.
-- An app that is already running doesn't receive the link: a second window starts and joins.
+  (`%U`); the app takes the link from its command line.
+- On Windows and Linux an app that is already running doesn't receive the link: a second window
+  starts and shows the Join dialog. On macOS the running app receives it and shows the dialog.
 
 ## Offline and reconnect
 
@@ -1190,7 +1273,8 @@ chooses to share on the network; the default is the invite link with a random to
   can join until the session stops: share it like a password. It never travels in the WebSocket
   request (the path is `/`), so proxies don't log it; FigCraft never logs it (logs name addresses
   and ports only), and errors about links never echo the link. A host reachable from other
-  machines serves pinned TLS (above). A share with a join code, and a host on this machine only,
+  machines serves pinned TLS (above), and so does a private session, whose invites alone let nobody
+  in: the person hosting does. A share with a join code, and a host on this machine only,
   are not encrypted (`ws://`): on a shared network, others on the path could read a code share's
   presence and token, so use a trusted LAN or a VPN for those; TLS for a `figcraft-server` comes
   from a reverse proxy in front of it.
@@ -1274,7 +1358,7 @@ chooses to share on the network; the default is the invite link with a random to
    resuming connection), followed by client-scoped ids for document-level objects and remote text
    carets on the canvas.
 4. **Browser client** (WebSocket through `web-sys`). **Done** (the web build joins
-   desktop-hosted sessions and publishes files to a server, #917; `figcraft://` links open the desktop app and join).
+   desktop-hosted sessions and publishes files to a server, #917; `figcraft://` links open the desktop app's Join dialog).
 5. **Standalone `figcraft-server`** with persistence, compaction, share links and permissions.
    **Done** (`apps/figcraft-server` on the shared hub; edit and view links, the server key,
    publishing from the app; see [`server.md`](server.md)), followed by open hosting for a public
