@@ -639,7 +639,8 @@ fn option_2_in_palette_switches_to_assets_without_typing_tm() {
     assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::Assets, "switches to Assets tab");
     assert_eq!(u.app.ui.palette.as_deref(), Some("btn"), "query preserved without '™'");
 
-    // Unrelated text batched in the same frame as Option+2 is preserved while '™' is dropped.
+    // Unrelated text both before and after Option+2 in the same frame is preserved while only
+    // Option+2's own generated '™' is dropped.
     u.app.ui.palette_tab = crate::menus::PaletteTab::All;
     u.frame_with(
         vec![
@@ -647,11 +648,25 @@ fn option_2_in_palette_switches_to_assets_without_typing_tm() {
             Event::Key { key: Key::Num2, physical_key: Some(Key::Num2), pressed: true, repeat: false, modifiers: Modifiers::ALT },
             Event::Text("™".into()),
             Event::Key { key: Key::Num2, physical_key: Some(Key::Num2), pressed: false, repeat: false, modifiers: Modifiers::ALT },
+            Event::Text(" suffix".into()),
         ],
         Modifiers::ALT,
     );
     assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::Assets, "batched Option+2 still switches to Assets");
-    assert_eq!(u.app.ui.palette.as_deref(), Some("btn card"), "unrelated text in same frame is preserved");
+    assert_eq!(u.app.ui.palette.as_deref(), Some("btn card suffix"), "preceding and trailing text in same frame are both preserved");
+
+    // An unrelated user-typed/pasted '™' preceding Option+2 is preserved when Option+2 emits no text.
+    u.app.ui.palette_tab = crate::menus::PaletteTab::All;
+    u.frame_with(
+        vec![
+            Event::Text("™".into()),
+            Event::Key { key: Key::Num2, physical_key: Some(Key::Num2), pressed: true, repeat: false, modifiers: Modifiers::ALT },
+            Event::Key { key: Key::Num2, physical_key: Some(Key::Num2), pressed: false, repeat: false, modifiers: Modifiers::ALT },
+        ],
+        Modifiers::ALT,
+    );
+    assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::Assets, "Option+2 after unrelated '™' still switches to Assets");
+    assert_eq!(u.app.ui.palette.as_deref(), Some("btn card suffix™"), "unrelated preceding '™' is preserved");
 }
 
 /// On the default All tab (Variation 1), published library components, colour styles and text
@@ -761,6 +776,27 @@ fn all_tab_finds_draws_previews_and_applies_published_library_assets_and_styles(
             "{name} row draws a preview texture or fallback icon"
         );
     }
+
+    // Developer Mode (Inspect tab) refuses component placement from the palette without inserting.
+    let local_frame = u.app.session.execute("frame.create", &json!({"x": 200, "y": 0, "width": 40, "height": 40, "name": "Local Comp"})).unwrap();
+    let local_comp = u.app.session.execute("component.create", &json!({"ids": [local_frame["id"]]})).unwrap()["id"].as_u64().unwrap();
+    let lib_comp_key = hits(&u, "brand card").into_iter().find(|(_, k)| k.starts_with("library:")).unwrap().1;
+    let count_instances = |u: &Ui| {
+        let doc = u.app.session.doc().unwrap();
+        doc.subtree(u.app.session.page().unwrap())
+            .into_iter()
+            .filter(|&id| matches!(doc.node(id).map(|n| &n.kind), Some(NodeKind::Instance { .. })))
+            .count()
+    };
+    let before_instances = count_instances(&u);
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    for key in [lib_comp_key, format!("component:{local_comp}")] {
+        u.app.ui.toast = None;
+        crate::menus::run_action(&mut u.app, &key);
+        assert_eq!(count_instances(&u), before_instances, "{key} must not place an instance in Developer Mode");
+        assert!(u.app.ui.toast.as_ref().is_some_and(|(m, _)| m.contains("Shift+D")), "{key} shows Dev Mode notice");
+    }
+    u.app.ui.right_tab = crate::RightTab::Design;
 
     // Confirming with Enter on All places the component.
     u.app.ui.palette = Some("brand card".into());

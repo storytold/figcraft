@@ -474,13 +474,12 @@ fn is_alt_2_press(e: &egui::Event) -> bool {
     )
 }
 
-/// Consume `Alt+2` (`Option+2` on macOS) and its own generated text (`™` or a trailing `2`) while
-/// preserving unrelated `Event::Text` events in the same frame and reporting whether text preceded
-/// or followed the shortcut.
-fn consume_alt_2_for_search(i: &mut egui::InputState) -> Alt2Events {
+/// Consume `Alt+2` (`Option+2` on macOS) and only the `™`/`2` text generated immediately after it,
+/// preserving all unrelated `Event::Text` events (including any preceding `™`) and returning the
+/// index in the retained event stream where `Alt+2` occurred.
+fn consume_alt_2_pos(i: &mut egui::InputState) -> Option<usize> {
     let mut alt_pos: Option<usize> = None;
     let mut expect_text = false;
-    let mut consumed_text = false;
     let mut kept = Vec::with_capacity(i.events.len());
     for e in i.events.drain(..) {
         if is_alt_2_press(&e) {
@@ -493,7 +492,6 @@ fn consume_alt_2_for_search(i: &mut egui::InputState) -> Alt2Events {
             && (s == "™" || s == "2")
         {
             expect_text = false;
-            consumed_text = true;
             continue;
         }
         if !matches!(e, egui::Event::Key { pressed: false, .. }) {
@@ -501,40 +499,35 @@ fn consume_alt_2_for_search(i: &mut egui::InputState) -> Alt2Events {
         }
         kept.push(e);
     }
-    if let Some(pos) = alt_pos.as_mut()
-        && !consumed_text
-        && let Some(tm_idx) = kept.iter().position(|e| matches!(e, egui::Event::Text(s) if s == "™"))
-    {
-        kept.remove(tm_idx);
-        if tm_idx < *pos {
-            *pos -= 1;
-        }
-    }
-    let Some(pos) = alt_pos else {
-        i.events = kept;
+    i.events = kept;
+    alt_pos
+}
+
+/// Assets-search variant of [`consume_alt_2`]: also reports whether unrelated text preceded or
+/// followed `Alt+2` so the search field preserves event order when `Alt+2` selects all.
+fn consume_alt_2_for_search(i: &mut egui::InputState) -> Alt2Events {
+    let Some(pos) = consume_alt_2_pos(i) else {
         return Alt2Events::default();
     };
-    let text_before = kept[..pos].iter().any(|e| matches!(e, egui::Event::Text(_)));
-    let text_after = kept[pos..].iter().any(|e| matches!(e, egui::Event::Text(_)));
+    let text_before = i.events[..pos].iter().any(|e| matches!(e, egui::Event::Text(_)));
+    let text_after = i.events[pos..].iter().any(|e| matches!(e, egui::Event::Text(_)));
     if text_before && text_after {
         // Alt+2 selects all text typed before it, so trailing text replaces the entire field.
         let mut idx = 0;
-        kept.retain(|e| {
+        i.events.retain(|e| {
             let keep = idx >= pos || !matches!(e, egui::Event::Text(_));
             idx += 1;
             keep
         });
-        i.events = kept;
         return Alt2Events { pressed: true, text_before: false, text_after: true };
     }
-    i.events = kept;
     Alt2Events { pressed: true, text_before, text_after }
 }
 
 /// Consume `Alt+2` (`Option+2` on macOS) and its own generated text (`™` or a trailing `2`) while
-/// preserving unrelated `Event::Text` events in the same frame.
+/// preserving all unrelated `Event::Text` events in the same frame.
 pub(crate) fn consume_alt_2(i: &mut egui::InputState) -> bool {
-    consume_alt_2_for_search(i).pressed
+    consume_alt_2_pos(i).is_some()
 }
 
 /// What the panel lists for search `q`, from every source or, with `only`, from that one alone

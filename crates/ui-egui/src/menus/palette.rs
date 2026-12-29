@@ -415,11 +415,14 @@ pub(crate) fn run_action(app: &mut FigApp, key: &str) {
     {
         // One instance at the view's centre; a library's component comes linked to its library.
         if let Ok(n) = node.parse::<u64>() {
-            let (cx, cy) = app.session.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
-            match lib {
-                None => app.run("instance.place", json!({ "component": n, "x": cx, "y": cy })),
-                Some(lib) => app.run("library.place", json!({ "library": lib, "component": n, "x": cx, "y": cy })),
-            };
+            let cmd = if lib.is_some() { "library.place" } else { "instance.place" };
+            if !super::dev_mode_refuses(app, cmd) {
+                let (cx, cy) = app.session.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
+                match lib {
+                    None => app.run("instance.place", json!({ "component": n, "x": cx, "y": cy })),
+                    Some(lib) => app.run("library.place", json!({ "library": lib, "component": n, "x": cx, "y": cy })),
+                };
+            }
         }
     } else if let Some(style) = key.strip_prefix("style:") {
         if super::dev_mode_refuses(app, "style.apply") {
