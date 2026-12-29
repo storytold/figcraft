@@ -274,7 +274,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   covers 98.8%; Indonesian and Czech drafts, a Turkish catalog whose header says a native speaker
   reviewed it, and a Swedish catalog (with its command labels since 2026-10-17) cover 98.7–99.6% ([localization-parity](localization-parity.md#languages)).
   Hindi and Vietnamese drafts exist (100%); Persian (`fa`) is a complete machine draft
-  (3,243 UI strings, 835 command labels, 35 menu wordings, added 2026-12-28, native review pending);
+  (3,248 UI strings, 835 command labels, 35 menu wordings, added 2026-12-28, native review pending);
   catalogs for Italian, Dutch, Polish, Finnish, Hebrew,
   Georgian, Tamil, Bengali, Thai and Bosnian are in `crates/ui-egui/locales/` too, and the
   localization table doesn't list all of them yet. The reference tool ships English, Japanese,

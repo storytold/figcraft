@@ -122,6 +122,12 @@ pub fn can_show(code: &str) -> bool {
     shows(code, cfg!(target_arch = "wasm32"))
 }
 
+/// Whether the build embeds `family`'s Regular face from craft-fonts, the test [`shows`] uses
+/// for the Arabic-script faces: a browser-local font is not installed as a fallback on the web.
+fn embedded(family: &str) -> bool {
+    figcraft_text::CRAFT_FONTS.iter().any(|f| f.family == family && f.style == "Regular")
+}
+
 /// [`can_show`] in a desktop or (`web`) a web build.
 fn shows(code: &str, web: bool) -> bool {
     if !web {
@@ -131,10 +137,11 @@ fn shows(code: &str, web: bool) -> bool {
         return figcraft_text::face_with_char('ა', &["Noto Sans Georgian"]).is_some();
     }
     if code.split('-').next().is_some_and(|b| b == "ar" || b == "fa") {
-        // Web cannot borrow the desktop's Arabic faces. Its current font budget excludes
-        // Arabic; keep the catalog out until an embedded Arabic fallback is supplied. Persian
+        // Web cannot borrow the desktop's Arabic faces, and the shared font database can hold a
+        // browser-local face the web UI never installs as a fallback; only the face embedded in
+        // the build (what `theme::install_fonts` adds) lets the web draw Arabic script. Persian
         // (فارسی) is written in the same script and uses the same face.
-        return figcraft_text::face_with_char('ع', &["Noto Sans Arabic"]).is_some();
+        return embedded("Noto Sans Arabic");
     }
     if code.split(['-', '_']).next().is_some_and(|b| b.eq_ignore_ascii_case("he") || b.eq_ignore_ascii_case("iw")) {
         // Desktop draws Hebrew with a system face (or bundled craft-fonts); the web leaves it out
@@ -258,7 +265,7 @@ mod tests {
     #[test]
     fn the_web_offers_arabic_only_with_its_face() {
         assert!(shows("ar", false));
-        let face = figcraft_text::face_with_char('ع', &["Noto Sans Arabic"]).is_some();
+        let face = embedded("Noto Sans Arabic");
         assert_eq!(shows("ar", true), face);
         assert_eq!(shows("ar-SA", true), face);
     }
@@ -266,7 +273,7 @@ mod tests {
     #[test]
     fn the_web_offers_persian_only_with_its_face() {
         assert!(shows("fa", false), "desktop always lists Persian");
-        let face = figcraft_text::face_with_char('ع', &["Noto Sans Arabic"]).is_some();
+        let face = embedded("Noto Sans Arabic");
         assert_eq!(shows("fa", true), face);
         assert_eq!(shows("fa-IR", true), face);
     }

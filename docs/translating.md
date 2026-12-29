@@ -147,8 +147,8 @@ and representative in-app checks remain required.
 
 ## Persian draft
 
-`fa.toml` adds فارسی as a draft: 3,243 UI entries, 835 command labels and 35 menu wordings
-(4,113 entries, counted 2026-12-28), covering every key in `en.toml` and every command id.
+`fa.toml` adds فارسی as a draft: 3,248 UI entries, 835 command labels and 35 menu wordings
+(4,118 entries, counted 2026-12-29), covering every key in `en.toml` and every command id.
 Written clean-room from the English catalog and command labels with AI assistance; not yet
 reviewed by a native speaker, and no proprietary localisation tables or other product's Persian
 interface were consulted.
