@@ -1,13 +1,13 @@
 //! Workspace mode: a page served beside its own `figcraft-server` that says
 //! `<meta name="figcraft-workspace" content="on">` keeps every file on that server. Each open
-//! document that isn't on a server already (a new design, a file opened from the computer, each one
+//! standalone document not already on a server (new, opened from the computer or
 //! kept from a stopped page, in front or not) is published there once, as File ▸ Publish to
 //! server… does, so it joins the team list and every edit is kept as it happens. Testable without a
 //! browser (like [`crate::host_publish`]).
 
 use std::collections::BTreeSet;
 
-use figcraft_engine::live::Live;
+use figcraft_engine::{Session, live::Live};
 use serde_json::{Value, json};
 
 /// The page's server and the documents already decided on.
@@ -23,9 +23,16 @@ impl Workspace {
         Workspace { server, seen: BTreeSet::new() }
     }
 
+    /// A branch tab has a fresh UID each time it opens, but its parent already
+    /// carries the branch. Publishing the tab would create a separate team file.
+    pub fn next_publish(&mut self, session: &Session) -> Option<(u64, Value)> {
+        let files = session.docs.iter().filter(|d| d.branch_of.is_none()).map(|d| d.uid);
+        self.step(files, session.live.iter())
+    }
+
     /// After a frame: the next open document (`docs`, their `DocState::uid`s) new to the workspace
     /// that no session syncs (`sessions`), and the `collab.publish` parameters for it. One a frame.
-    pub fn step<'a>(&mut self, docs: impl IntoIterator<Item = u64>, sessions: impl IntoIterator<Item = &'a Live>) -> Option<(u64, Value)> {
+    fn step<'a>(&mut self, docs: impl IntoIterator<Item = u64>, sessions: impl IntoIterator<Item = &'a Live>) -> Option<(u64, Value)> {
         let synced: BTreeSet<u64> = sessions.into_iter().filter_map(|l| l.doc_uid).collect();
         let uid = docs.into_iter().find(|&uid| self.seen.insert(uid) && !synced.contains(&uid))?;
         Some((uid, json!({ "server": self.server })))
@@ -34,7 +41,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use figcraft_engine::live::Live;
+    use figcraft_engine::{Session, live::Live};
     use serde_json::json;
 
     use super::Workspace;
@@ -49,6 +56,22 @@ mod tests {
 
     fn published(uid: u64) -> Option<(u64, serde_json::Value)> {
         Some((uid, json!({"server": SERVER})))
+    }
+
+    #[test]
+    fn opening_and_reopening_a_branch_never_publishes_a_copy() {
+        let mut w = Workspace::new(SERVER.into());
+        let mut s = Session::new();
+        assert_eq!(w.next_publish(&s), published(s.docs[s.active].uid));
+
+        let branch = s.execute("branch.create", &json!({"name": "Explore"})).unwrap();
+        assert_eq!(w.next_publish(&s), None);
+        s.execute("file.close", &json!({"index": branch["index"], "force": true})).unwrap();
+        s.execute("branch.open", &json!({"id": branch["id"]})).unwrap();
+        assert_eq!(w.next_publish(&s), None);
+
+        s.execute("file.new", &json!({"name": "Explore"})).unwrap();
+        assert_eq!(w.next_publish(&s), published(s.docs[s.active].uid));
     }
 
     #[test]

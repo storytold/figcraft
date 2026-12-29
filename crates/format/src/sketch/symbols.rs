@@ -210,7 +210,7 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
     super::tree::extras(cx, l, h, &mut node);
     // An instance shows its master's grids (else they'd differ, and count as an override).
     super::proto::layout_grids(&m, h, &mut node);
-    let overrides = overrides(l);
+    let overrides = overrides(l, &m);
     let nested = nested(&overrides);
     let mut copy = m;
     let mut budget = cx.work_left();
@@ -319,13 +319,27 @@ fn resize_axis(pos: f64, size: f64, old: f64, new: f64, (start, fixed, end): (bo
     (if p.is_finite() { p } else { pos }, if s.is_finite() { s.max(0.0) } else { size })
 }
 
-/// An instance's overrides by name (`<path>_<property>` → value).
-fn overrides(l: &Value) -> BTreeMap<String, Value> {
+/// An instance's overrides by name (`<path>_<property>` → value), without those its symbol `master` has turned off: they
+/// stay in the file and do nothing. One that allows none (`allowsOverrides`) has them all off, whatever it lists.
+fn overrides(l: &Value, master: &Value) -> BTreeMap<String, Value> {
+    if bool_field(master, "allowsOverrides") == Some(false) {
+        return BTreeMap::new();
+    }
+    let off: std::collections::BTreeSet<&str> = master
+        .get("overrideProperties")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|p| bool_field(p, "canOverride") == Some(false))
+        .filter_map(|p| str_field(p, "overrideName"))
+        .collect();
     l.get("overrideValues")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
+        .filter(|o| str_field(o, "overrideName").is_none_or(|n| !off.contains(n)))
         .take(100_000)
         .filter_map(|o| Some((str_field(o, "overrideName")?.to_string(), o.get("value")?.clone())))
         .collect()

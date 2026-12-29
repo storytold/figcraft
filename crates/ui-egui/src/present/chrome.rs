@@ -1,6 +1,5 @@
 use super::layout::{Chrome, FULL, Place};
 use super::player::player;
-use super::scroll::page_settings;
 use super::{
     Align2, Color32, CornerRadius, Document, Easing, FigApp, HashSet, Icon, Id, NodeId, Pos2, PresentScale, Presenter, PrototypeSettings, Rect,
     Sense, Stroke, Tokens, Transition, Ui, icons, json, pos2, regular, tr, vec2, widgets,
@@ -399,12 +398,11 @@ fn choose_device_in(app: &mut FigApp, owner: Option<u64>, p: &mut Presenter, dev
 /// open file `owner` and the page `p` plays, without the editor's tab or page changing on screen.
 /// Whether it was saved; a refusal shows as a toast.
 fn settings_for(app: &mut FigApp, owner: Option<u64>, p: &Presenter, mut params: serde_json::Value) -> bool {
+    // Tabs and windows both edit the page that owns the flow, independently of the editor.
+    let Some(page) = p.settings_page else { return false };
+    params["page"] = json!(page);
     let Some(uid) = owner else { return app.run("proto.settings", params).is_some() };
     let Ok(forward) = app.session.bring_forward(&json!(uid)) else { return false };
-    // The presented page by id: the editor's page, selection and undo stay as they are.
-    if let Some(page) = p.doc.as_ref().and_then(|d| d.page_of(p.current)) {
-        params["page"] = json!(page);
-    }
     let result = app.session.execute("proto.settings", &params);
     app.session.put_back(forward);
     match result {
@@ -425,7 +423,7 @@ fn navigation_bar(p: &mut Presenter, ctx: &egui::Context, now: f64, devices: boo
     let doc = p.doc.as_ref()?;
     let frames = doc.top_frames(doc.page_of(p.current).unwrap_or(p.current));
     let index = frames.iter().position(|id| *id == p.current);
-    let settings = page_settings(doc, p.current);
+    let settings = p.settings(doc);
     let mut navigate = None;
     let mut device_choice = None;
     egui::Area::new(Id::unique("present_navigation")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -18.0)).order(egui::Order::Foreground).show(

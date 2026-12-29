@@ -52,7 +52,7 @@ pub struct Library {
 const PHOSPHOR_WEIGHTS: [&str; 6] = ["regular", "thin", "light", "bold", "fill", "duotone"];
 
 /// The libraries the Icons tab offers.
-pub const LIBRARIES: [Library; 3] = [
+pub const LIBRARIES: [Library; 5] = [
     Library {
         id: "phosphor",
         name: "Phosphor Icons",
@@ -86,6 +86,28 @@ pub const LIBRARIES: [Library; 3] = [
         place: hugeicons::place,
         to_svg: Some(hugeicons::svg),
     },
+    Library {
+        id: "tabler",
+        name: "Tabler Icons",
+        licence: "MIT",
+        variants: &["regular", "fill"],
+        url: "https://registry.npmjs.org/@tabler/icons/-/icons-3.62.0.tgz",
+        size: 1_431_592,
+        sha256: "f29993e2339f7ab57936494bcd9b9c498e00d5a81936f17e51c42cde1c542016",
+        place: place_tabler,
+        to_svg: None,
+    },
+    Library {
+        id: "lucide",
+        name: "Lucide",
+        licence: "ISC, MIT",
+        variants: &["regular"],
+        url: "https://registry.npmjs.org/lucide-static/-/lucide-static-1.96.0.tgz",
+        size: 8_365_302,
+        sha256: "55faf332b704730797ac13af8158324f35ac6e700076f9850c537d342a21ee58",
+        place: place_lucide,
+        to_svg: None,
+    },
 ];
 
 /// `package/assets/<weight>/<name>-<weight>.svg` (`<name>.svg` for regular).
@@ -101,6 +123,24 @@ fn place_bootstrap(path: &str) -> Option<String> {
     let stem = path.strip_prefix("package/icons/")?.strip_suffix(".svg")?;
     let (variant, name) = stem.strip_suffix("-fill").map_or(("regular", stem), |base| ("fill", base));
     is_name(name).then(|| format!("{variant}/{name}.svg"))
+}
+
+/// The copies grouped by category aren't separate icons.
+fn place_tabler(path: &str) -> Option<String> {
+    let (style, file) = path.strip_prefix("package/icons/")?.split_once('/')?;
+    let variant = match style {
+        "outline" => "regular",
+        "filled" => "fill",
+        _ => return None,
+    };
+    let name = file.strip_suffix(".svg")?;
+    is_name(name).then(|| format!("{variant}/{name}.svg"))
+}
+
+/// One flat folder. Unlike Bootstrap, keep every suffix as part of the name.
+fn place_lucide(path: &str) -> Option<String> {
+    let name = path.strip_prefix("package/icons/")?.strip_suffix(".svg")?;
+    is_name(name).then(|| format!("regular/{name}.svg"))
 }
 
 /// An icon name as the libraries spell them; nothing else reaches a path.
@@ -411,7 +451,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "icons.libraries",
             "Icon libraries",
-            "{}  the icon libraries (Phosphor Icons, Bootstrap Icons, Hugeicons Free), whether each is downloaded, and whether downloading them is turned on → {allowed, libraries: [{id, name, licence, variants, installed, state?: downloading|failed, done?, total?, error?}]}",
+            "{}  the icon libraries (Phosphor Icons, Bootstrap Icons, Hugeicons Free, Tabler Icons, Lucide), whether each is downloaded, and whether downloading them is turned on → {allowed, libraries: [{id, name, licence, variants, installed, state?: downloading|failed, done?, total?, error?}]}",
             false,
             |_, _| Ok(json!({"allowed": downloads_allowed(), "libraries": LIBRARIES.iter().map(state_json).collect::<Vec<_>>()}))
         ),
@@ -432,7 +472,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "icons.insert",
             "Insert icon",
-            "{library, name, variant? (Phosphor: regular|thin|light|bold|fill|duotone; Bootstrap: regular|fill; Hugeicons Free: regular), size? (px, 1–4096, default 24), color? (hex or CSS name, default black), x?, y? (its centre; default: the middle of the view)}  places a downloaded icon as a frame of vector layers on the current page and selects it → {id}",
+            "{library, name, variant? (Phosphor: regular|thin|light|bold|fill|duotone; Bootstrap and Tabler: regular|fill; Hugeicons Free and Lucide: regular), size? (px, 1–4096, default 24), color? (hex or CSS name, default black), x?, y? (its centre; default: the middle of the view)}  places a downloaded icon as a frame of vector layers on the current page and selects it → {id}",
             true,
             insert
         ),

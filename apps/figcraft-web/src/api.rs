@@ -73,6 +73,11 @@ pub fn capture(name: &str, bytes: &[u8]) -> bool {
     true
 }
 
+/// The file `name` was saved elsewhere: a copy kept of it before is out of date.
+pub fn forget(name: &str) {
+    SAVED.with(|s| s.borrow_mut().forget(name));
+}
+
 fn to_js(v: &Value) -> JsValue {
     js_sys::JSON::parse(&v.to_string()).unwrap_or(JsValue::NULL)
 }

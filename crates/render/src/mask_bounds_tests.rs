@@ -160,3 +160,52 @@ fn masks_nested_inside_masks_stop_at_the_nesting_limit() {
     let pix = render(&d, p, &v, false);
     assert_eq!(pix.width(), 50);
 }
+
+/// Red over the whole of a 200 × 100 page, masked by a blurred rectangle. Returns the mask too.
+fn blurred_mask(rect: (f64, f64, f64, f64), radius: f64) -> (Document, NodeId, NodeId) {
+    let mut d = Document::new("blurred mask");
+    let page = d.first_page().unwrap();
+    let (g, m) = mask_group(&mut d, page, NodeKind::Rectangle, rect, MaskType::Alpha);
+    d.get_mut(m).unwrap().effects = vec![Effect { kind: EffectKind::LayerBlur(figcraft_doc::Blur::uniform(radius)), visible: true }];
+    shape(&mut d, g, NodeKind::Rectangle, (0.0, 0.0, 200.0, 100.0), "FF0000");
+    (d, page, m)
+}
+
+const PAGE: View = View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 100 };
+
+/// A mask masks by what the layer looks like, its blur with it: soft where that is, inside and past its box.
+#[test]
+fn a_blurred_mask_fades_what_it_masks() {
+    let shown = |radius: f64, whole: bool| {
+        let (d, page, _) = blurred_mask((40.0, 20.0, 80.0, 60.0), radius);
+        let p = render(&d, page, &PAGE, whole);
+        [30, 39, 42, 80].map(|x| p.pixel(x, 50).unwrap().green())
+    };
+    let sharp = shown(0.0, false);
+    assert!(sharp[0] == sharp[1] && sharp[1] > sharp[2] && sharp[2] == sharp[3], "{sharp:?}");
+    let soft = shown(12.0, false);
+    assert!(sharp[0] > soft[0] && soft[0] > soft[1] && soft[1] > soft[2] && soft[2] > soft[3], "{soft:?}");
+    assert_eq!(soft[3], sharp[3], "whole well inside");
+    assert_eq!(soft, shown(12.0, true));
+}
+
+/// It does so too while it is selected with outlines on, or an editor draws it.
+#[test]
+fn a_blurred_mask_masks_the_same_while_it_is_worked_on() {
+    let (d, page, m) = blurred_mask((40.0, 20.0, 80.0, 60.0), 12.0);
+    let shown = |options: Options| render_view_single(&d, page, &PAGE, &Options { background: Some(Color::WHITE), ..options }).unwrap();
+    let plain = shown(Options::default());
+    assert!(shown(Options { outlined: vec![m], ..Default::default() }).data() == plain.data(), "outlined");
+    assert!(shown(Options { skip: vec![m], ..Default::default() }).data() == plain.data(), "edited");
+}
+
+/// The layer a blurred mask is drawn in is counted once: one larger than the view fits where a sharp one does, but for the
+/// little that its blur reaches past that.
+#[test]
+fn a_blurred_mask_holds_its_layer_once() {
+    let (d, page, _) = blurred_mask((-50.0, -50.0, 300.0, 200.0), 4.0);
+    let four = 4 * 4 * u64::from(PAGE.width) * u64::from(PAGE.height);
+    let (pix, held) = within(four, || render(&d, page, &PAGE, false));
+    assert!(held <= four, "{held} of {four}");
+    assert_eq!(pix.pixel(100, 50).unwrap().green(), 0);
+}

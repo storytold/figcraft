@@ -150,6 +150,9 @@ fn confined_headless_session_may_reach_only_an_explicitly_allowed_server() {
         assert!(s.execute("collab.share", &json!({"via": "online", "server": "wss://figcraft.example.com/"})).is_ok());
         assert!(s.execute("collab.host", &json!({})).is_err());
         assert!(s.execute("collab.share", &json!({"via": "local"})).is_err());
+        // An allowed server is leave to reach that server, never to change the home router.
+        let router = s.execute("collab.outside", &json!({})).unwrap_err().to_string();
+        assert!(router.contains(crate::file_access::NETWORK_REFUSED), "{router}");
         assert!(s.execute("plugin.directory.list", &json!({"server": "wss://figcraft.example.com/"})).is_err());
     });
     assert_eq!(script.lock().unwrap().joined.len(), 1);
