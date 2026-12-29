@@ -1,4 +1,6 @@
-# Build with: trunk build --release   (from apps/figcraft-web)
+# Build with: trunk build --release   (from apps/figcraft-web) for local testing only.
+# Deployable builds go through packaging/web/package.sh for -Zlocation-detail=none,
+# gzip packaging and the 25 MiB per-file check (#2720).
 [build]
 target = "index.html"
 dist = "../../dist/web"

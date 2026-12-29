@@ -112,6 +112,46 @@ fn layers_in_a_rotated_frame_snap_to_its_guides_along_its_axes() {
 }
 
 #[test]
+fn a_rotated_snap_space_respects_the_page_viewport() {
+    use figcraft_geom::Rect;
+
+    let mut targets = Targets { space: Affine::rotate(std::f64::consts::FRAC_PI_4), ..Default::default() };
+    // Both points are in the bounding box of the viewport in frame coordinates.
+    // Only the first is also on screen after the frame's rotation.
+    let visible = Point::new(5.0, 0.0);
+    let hidden = Point::new(10.0, 10.0);
+    targets.add_point(visible);
+    targets.add_point(hidden);
+    let targets = targets.in_view(Rect::new(-10.0, -10.0, 10.0, 10.0));
+    assert_eq!(targets.points, [visible]);
+    assert!(targets.snap_points(&[hidden], 1.0).2.is_empty());
+}
+
+#[test]
+fn a_layer_out_of_view_drops_only_its_own_share_of_lines_it_shares() {
+    use crate::snap::Outline;
+    use figcraft_geom::Rect;
+
+    // A square and a diamond with the same box at the view's corner: only the square shows.
+    let b = Rect::new(96.0, 96.0, 126.0, 126.0);
+    let square = [Point::new(96.0, 96.0), Point::new(126.0, 96.0), Point::new(126.0, 126.0), Point::new(96.0, 126.0)];
+    let diamond = [Point::new(111.0, 96.0), Point::new(126.0, 111.0), Point::new(111.0, 126.0), Point::new(96.0, 111.0)];
+    let view = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut t = Targets::default();
+    let mut alone = Targets::default();
+    for corners in [square, diamond] {
+        t.add_box(b);
+        t.outlines.push(Outline { rect: b, corners, xs: true, ys: true, boxed: true });
+        if corners == square {
+            alone = t.in_view(view);
+        }
+    }
+    let shown = t.in_view(view);
+    assert!(!shown.xs.is_empty(), "the square's lines in view stay");
+    assert_eq!((shown.xs, shown.ys, shown.boxes), (alone.xs, alone.ys, alone.boxes));
+}
+
+#[test]
 fn moving_a_layer_in_a_rotated_frame_snaps_and_keeps_whole_pixels_there() {
     let (mut s, frame, rect) = setup(30.0);
     s.execute("select.set", &json!({"ids": [rect]})).unwrap();

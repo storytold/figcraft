@@ -61,7 +61,8 @@ impl Headless {
     /// A command for `agent` (an AI agent's name, `engine.execute {agent}`) or for the user.
     fn execute_as(&mut self, agent: Option<&str>, cmd: &str, params: &Value) -> Result<Value, String> {
         // What happened in a live session since the last call (latest presence only).
-        self.session.live_poll();
+        // No frames to spread a burst over: take all of it before the command.
+        while self.session.live_poll() && self.session.live_backlog() {}
         let r = self.session.execute_as(agent, cmd, params).map_err(|e| e.to_string());
         self.session.live_sync();
         // No UI: dialogs and panels requested by commands are dropped.
@@ -88,6 +89,7 @@ impl Headless {
             alt: b(p, "alt"),
             cmd: b(p, "cmd"),
             ctrl: b(p, "ctrl"),
+            space: b(p, "space"),
             zoom,
             pressure: pressure(p, "pressure"),
         };
@@ -131,14 +133,18 @@ impl Headless {
     }
 
     fn key(&mut self, p: &Value) -> Result<Value, String> {
-        use figcraft_engine::keymap::{Context, Mods, Platform, lookup, normalize};
+        use figcraft_engine::keymap::{Context, Mods, Platform, normalize};
         let key = p.get("key").and_then(Value::as_str).ok_or("`key` required")?;
         let m = Mods { shift: b(p, "shift"), alt: b(p, "alt"), cmd: b(p, "cmd"), ctrl: b(p, "ctrl") };
         let platform = Platform::current();
+        // A board's keys on a board, a design file's elsewhere (Q: the sticky, or Select matching
+        // layers in all variants).
+        let board = self.session.doc().is_ok_and(figcraft_engine::board::is_board);
+        let lookup = |context, key: &str, m| figcraft_engine::keymap::lookup_in(platform, context, board, key, m);
         // Text editing keys go to the editor, after the shortcuts live while editing; other
         // Cmd+letter shortcuts (undo…) still reach the canvas.
         if self.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false) {
-            if let Some(bd) = lookup(platform, Context::Text, key, m).filter(|_| m.cmd || m.alt || m.ctrl) {
+            if let Some(bd) = lookup(Context::Text, key, m).filter(|_| m.cmd || m.alt || m.ctrl) {
                 self.execute(bd.id, &json!({}))?;
                 return Ok(json!({"command": bd.id}));
             }
@@ -153,7 +159,7 @@ impl Headless {
         if self.session.tool_key(key, m.shift, m.alt, m.cmd).map_err(|e| e.to_string())? {
             return Ok(json!({"ok": true}));
         }
-        if let Some(bd) = lookup(platform, Context::Canvas, key, m) {
+        if let Some(bd) = lookup(Context::Canvas, key, m) {
             match bd.id {
                 "select.none" => self.session.escape().map_err(|e| e.to_string())?,
                 // Enter with a shape or frame tool chosen places one in the middle of the view.
@@ -321,6 +327,10 @@ impl Backend for Headless {
         "headless (in-process engine session; no window)".into()
     }
 
+    fn agent_folders(&mut self) -> Result<Value, String> {
+        Ok(figcraft_engine::file_access::folders_answer(figcraft_engine::file_access::current().as_deref()))
+    }
+
     fn render_png(&mut self, ids: &[u64], scale: f64) -> Result<Vec<u8>, String> {
         let scale = if scale.is_finite() && scale > 0.0 { scale.min(64.0) } else { 1.0 };
         let page = self.session.page().map_err(|e| e.to_string())?;
@@ -332,7 +342,7 @@ impl Backend for Headless {
                     return Err(format!("no such node {i}"));
                 }
             }
-            return figcraft_engine::cmd::file::export_bytes(doc, &ids, ExportFormat::Png, scale).map_err(|e| e.to_string());
+            return figcraft_engine::cmd::file::design_bytes(doc, &ids, ExportFormat::Png, scale).map_err(|e| e.to_string());
         }
         let bounds = doc.page_content_bounds(page).ok_or("the current page is empty: nothing to render")?;
         let side = bounds.width().max(bounds.height()).max(1.0);
@@ -362,5 +372,44 @@ impl Backend for Headless {
         };
         let pix = figcraft_render::render_view(doc, page, &view, &Default::default()).ok_or("render failed")?;
         figcraft_render::encode_png(&pix)
+    }
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::{Backend, Headless};
+    use serde_json::json;
+
+    #[test]
+    fn explicit_switch_survives_document_routing_but_edits_and_errors_do_not_switch() {
+        // Headless routing preserves the same file-selection behavior as an attached app.
+        let mut backend = Headless::default();
+        let back = backend.session.docs[0].uid;
+        backend.call("engine.execute", json!({"command": "file.new", "params": {}})).unwrap();
+        backend.call("engine.execute", json!({"command": "frame.create", "document": back, "params": {"width": 200, "height": 200}})).unwrap();
+        assert_eq!(backend.session.active, 1);
+        assert!(backend.call("engine.execute", json!({"command": "doc.switch", "document": back, "params": {"index": 999}})).is_err());
+        assert_eq!(backend.session.active, 1);
+        backend.call("engine.execute", json!({"command": "doc.switch", "document": back, "params": {"index": 0}})).unwrap();
+        assert_eq!(backend.session.active, 0);
+    }
+
+    #[test]
+    fn nested_batches_track_only_successful_document_switches() {
+        // Nested commands use the same selection tracking as a direct call.
+        let switch = json!({"command": "doc.switch", "params": {"index": 0}});
+        let failed = json!({"command": "command.batch", "params": {"commands": [switch, {"command": "does.not.exist"}]}});
+        for (params, expected) in [
+            (json!({"commands": [switch]}), 0usize),
+            (json!({"commands": [{"command": "command.batch", "params": {"commands": [switch]}}]}), 0),
+            (json!({"onError": "continue", "commands": [failed]}), 1),
+            (json!({"onError": "continue", "commands": [{"command": "doc.switch", "params": {"index": 999}}]}), 1),
+        ] {
+            let mut backend = Headless::default();
+            let back = backend.session.docs[0].uid;
+            backend.call("engine.execute", json!({"command": "file.new", "params": {}})).unwrap();
+            backend.call("engine.execute", json!({"document": back, "command": "command.batch", "params": params})).unwrap();
+            assert_eq!(backend.session.active, expected);
+        }
     }
 }

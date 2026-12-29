@@ -231,6 +231,21 @@ fn variables_export_and_import_round_trip() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Easing variables have no form outside FigCraft files: every export that leaves one out says so.
+#[test]
+fn exports_name_the_easing_variables_they_leave_out() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Motion"}));
+    ex(&mut s, "variable.create", json!({"collection": "Motion", "name": "curve", "type": "easing", "value": "linear"}));
+    ex(&mut s, "variable.create", json!({"collection": "Motion", "name": "speed", "type": "number", "value": 300}));
+    for format in ["json", "css", "tailwind", "dart", "uno", "dtcg"] {
+        let r = ex(&mut s, "variable.export", json!({"format": format}));
+        assert!(r["text"].as_str().unwrap().to_lowercase().contains("speed"), "{format}: the rest is written");
+        let warnings = r["warnings"].as_array().map(|w| w.iter().filter(|w| w.as_str().unwrap_or_default().contains("`curve`")).count());
+        assert_eq!(warnings, Some(1), "{format}: {r}");
+    }
+}
+
 #[test]
 fn stored_variable_ids_keep_remapped_import_aliases() {
     let mut s = Session::new();
@@ -302,6 +317,166 @@ fn variables_import_checks_what_it_reads() {
     let (a, b) = (vars.get("a").unwrap(), vars.get("b").unwrap());
     assert!(!a.values.values().chain(b.values.values()).all(|v| matches!(v, VariableValue::Alias(_))), "no loop");
     healthy(&s);
+}
+
+#[test]
+fn text_styles_in_a_variables_json_are_checked_and_capped() {
+    let mut s = Session::new();
+    let mode = json!([{"modeId": "m", "name": "Mode 1"}]);
+    // Junk `textStyles` entries are skipped with a warning, never an internal error.
+    let empty = json!({"variableCollections": {}, "variables": {}});
+    for junk in
+        [json!(5), json!([3]), json!([{"name": 3}]), json!([{"name": "x", "style": "nope"}]), json!([{"name": "x", "style": {"font_size": "big"}}])]
+    {
+        let mut file = empty.clone();
+        file["textStyles"] = junk.clone();
+        match s.execute("variable.import", &json!({"variables": file})) {
+            Ok(r) => assert!(r["warnings"].to_string().contains("text style") || r["warnings"].to_string().contains("textStyles"), "{junk}: {r}"),
+            Err(e) => assert!(!matches!(e, crate::EngineError::Internal { .. }), "{junk}: {e}"),
+        }
+    }
+    let mut file = empty.clone();
+    file["textStyles"] = json!([{"name": "x", "style": {"font_size": "big"}}]);
+    let r = ex(&mut s, "variable.import", json!({"variables": file}));
+    assert!(r["warnings"].to_string().contains("text style `x`"), "{r}");
+    assert!(s.doc().unwrap().styles.is_empty(), "no junk style got in");
+    // A name is cut to 500 chars, a description to 10,000, and only the first 10,000 entries are read.
+    let mut file = empty.clone();
+    file["textStyles"] = json!([{"name": "n".repeat(100_000), "description": "d".repeat(100_000), "style": {}}]);
+    ex(&mut s, "variable.import", json!({"variables": file}));
+    let styles = &s.doc().unwrap().styles;
+    assert_eq!(styles.len(), 1);
+    assert!(styles[0].name.chars().count() <= 500 && styles[0].description.chars().count() <= 10_000, "{}", styles[0].name.len());
+    let mut file = empty.clone();
+    file["textStyles"] = Value::Array((0..10_050).map(|i| json!({"name": format!("s{i}"), "style": {}})).collect());
+    let r = ex(&mut s, "variable.import", json!({"variables": file}));
+    assert_eq!(r["styles"]["added"], 10_000, "{}", r["styles"]);
+    assert!(r["warnings"].to_string().contains("10000") || r["warnings"].to_string().contains("10,000"), "{}", r["warnings"]);
+    // A binding to a field the style lacks, or to a variable of another type, is dropped with a warning.
+    let mut t = Session::new();
+    let file = json!({
+        "meta": {"variableCollections": {"c": {"id": "c", "name": "T", "modes": mode}},
+                 "variables": {"s": {"id": "s", "name": "s", "variableCollectionId": "c", "resolvedType": "STRING", "valuesByMode": {"m": "x"}}}},
+        "textStyles": [{"name": "t", "style": {}, "bound": {"fontSize": "s", "nope": "s"}}]
+    });
+    let r = ex(&mut t, "variable.import", json!({"variables": file}));
+    assert_eq!(r["styles"]["added"], 1, "{r}");
+    assert!(t.doc().unwrap().styles[0].bound.is_empty(), "{r}");
+    let w = r["warnings"].as_array().unwrap().iter().filter_map(|x| x.as_str()).filter(|x| x.contains("text style `t`")).collect::<Vec<_>>();
+    assert!(w.len() == 2 && w.iter().any(|x| x.contains("fontSize")) && w.iter().any(|x| x.contains("nope")), "{r}");
+}
+
+/// A file with a "Body" text style whose size, line height and style name follow variables.
+fn body_session() -> Session {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Type", "modes": ["Base"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Type", "name": "size", "type": "number", "value": 16}));
+    ex(&mut s, "variable.create", json!({"collection": "Type", "name": "lh", "type": "number", "value": 24}));
+    ex(&mut s, "variable.create", json!({"collection": "Type", "name": "face", "type": "string", "value": "Bold"}));
+    ex(
+        &mut s,
+        "style.create",
+        json!({"type": "text", "name": "Body", "value": {"fontFamily": "Inter", "fontSize": 12, "lineHeight": "150%", "paragraphSpacing": 8, "listStyle": "bulleted"}}),
+    );
+    for (field, v) in [("fontSize", "size"), ("lineHeight", "lh"), ("fontStyle", "face")] {
+        ex(&mut s, "style.bind", json!({"style": "Body", "field": field, "variable": v}));
+    }
+    s
+}
+
+#[test]
+fn variables_export_carries_text_styles_with_their_bindings() {
+    let mut s = body_session();
+    let out = ex(&mut s, "variable.export", json!({}));
+    let file: Value = serde_json::from_str(out["text"].as_str().unwrap()).unwrap();
+    let styles = file["textStyles"].as_array().unwrap();
+    assert_eq!(styles.len(), 1, "{file}");
+    assert_eq!(styles[0]["name"], "Body");
+    assert_eq!(styles[0]["style"]["font_size"], 16.0);
+    assert_eq!(styles[0]["style"]["font_style"], "Bold");
+    assert_eq!(styles[0]["paragraph"]["paragraph_spacing"], 8.0, "{file}");
+    assert_eq!(styles[0]["paragraph"]["list"], "bulleted", "{file}");
+    let mut keys: Vec<&str> = styles[0].as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["bound", "description", "id", "name", "paragraph", "style", "type"], "the entry's shape is public: {file}");
+    assert_eq!(styles[0], ex(&mut s, "style.list", json!({"type": "text"}))[0], "what style.list returns");
+    for field in ["fontSize", "lineHeight", "fontStyle"] {
+        let id = styles[0]["bound"][field].as_str().unwrap();
+        assert!(file["meta"]["variables"].get(id).is_some(), "{field} -> {id}");
+    }
+    let css = ex(&mut s, "variable.export", json!({"format": "css"}));
+    assert!(!css["text"].as_str().unwrap().contains("Body"), "{css}");
+}
+
+#[test]
+fn text_styles_round_trip_through_variables_import() {
+    let mut s = body_session();
+    let out = ex(&mut s, "variable.export", json!({}));
+    let file: Value = serde_json::from_str(out["text"].as_str().unwrap()).unwrap();
+    let mut t = Session::new();
+    ex(&mut t, "variable.createCollection", json!({"name": "Type", "modes": ["Base"]}));
+    for (name, v) in [("gap", 4), ("pad", 6), ("lh", 30)] {
+        ex(&mut t, "variable.create", json!({"collection": "Type", "name": name, "type": "number", "value": v}));
+    }
+    let r = ex(&mut t, "variable.import", json!({"variables": file}));
+    assert_eq!(r["styles"], json!({"added": 1, "updated": 0}), "{r}");
+    assert!(r["warnings"].as_array().unwrap().is_empty(), "{r}");
+    let doc = t.doc().unwrap();
+    let body = doc.styles.iter().find(|x| x.name == "Body").unwrap();
+    let ids: Vec<&str> = body.bound.values().map(|v| v.as_str()).collect();
+    assert_eq!(body.bound.len(), 3, "{body:?}");
+    assert!(ids.iter().all(|i| doc.variables.get(i).is_some()), "bindings point at this file's variables");
+    for (field, name) in [("fontSize", "size"), ("lineHeight", "lh"), ("fontStyle", "face")] {
+        assert_eq!(doc.variables.get(&body.bound[field]).unwrap().name, name, "{field}");
+    }
+    let StyleKind::Text { paragraph, .. } = &body.kind else { panic!("{body:?}") };
+    assert_eq!((paragraph.paragraph_spacing, paragraph.list), (8.0, ListStyle::Bulleted));
+    let StyleKind::Text { style, .. } = &body.kind else { panic!("{body:?}") };
+    assert_eq!((style.font_style.as_str(), style.font_size), ("Bold", 16.0));
+    // Again: the style is updated, not duplicated.
+    let r = ex(&mut t, "variable.import", json!({"variables": file}));
+    assert_eq!(r["styles"], json!({"added": 0, "updated": 1}), "{r}");
+    assert_eq!(t.doc().unwrap().styles.len(), 1);
+    assert!(r["warnings"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(t.doc().unwrap().styles[0].bound.len(), 3);
+    // A binding to a variable the JSON lacks is dropped with a warning naming the style.
+    let mut u = Session::new();
+    let mut lone = file.clone();
+    lone["meta"] = json!({"variableCollections": {}, "variables": {}});
+    let r = ex(&mut u, "variable.import", json!({"variables": lone}));
+    assert_eq!(r["styles"]["added"], 1, "{r}");
+    assert!(u.doc().unwrap().styles[0].bound.is_empty());
+    assert!(r["warnings"].to_string().contains("Body"), "{r}");
+}
+
+#[test]
+fn a_files_own_export_leaves_its_text_styles_alone() {
+    let mut s = body_session();
+    ex(&mut s, "style.create", json!({"type": "text", "name": "Body", "value": {"fontFamily": "Inter", "fontSize": 20}}));
+    ex(&mut s, "variable.createCollection", json!({"name": "Other", "modes": ["Base"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Other", "name": "o", "type": "number", "value": 1}));
+    let out = ex(&mut s, "variable.export", json!({"collections": ["Other"]}));
+    let file: Value = serde_json::from_str(out["text"].as_str().unwrap()).unwrap();
+    let before = s.doc().unwrap().styles.clone();
+    assert_eq!(before.len(), 2);
+    let r = ex(&mut s, "variable.import", json!({"variables": file}));
+    assert_eq!(s.doc().unwrap().styles, before, "{r}");
+    assert_eq!(r["styles"], json!({"added": 0, "updated": 2}), "{r}");
+    assert!(!r["warnings"].to_string().contains("left unbound"), "{r}");
+}
+
+/// Two text styles share a name and are reordered after the export: re-importing it gives each
+/// style its own values back (matched by the exported id), not its namesake's.
+#[test]
+fn a_files_own_export_keeps_each_same_named_style_after_a_reorder() {
+    let mut s = body_session();
+    ex(&mut s, "style.create", json!({"type": "text", "name": "Body", "value": {"fontFamily": "Inter", "fontSize": 20}}));
+    let out = ex(&mut s, "variable.export", json!({}));
+    let file: Value = serde_json::from_str(out["text"].as_str().unwrap()).unwrap();
+    s.doc_mut().unwrap().styles.reverse();
+    let before = s.doc().unwrap().styles.clone();
+    let r = ex(&mut s, "variable.import", json!({"variables": file}));
+    assert_eq!(s.doc().unwrap().styles, before, "{r}");
 }
 
 #[test]
@@ -423,7 +598,9 @@ fn variant_properties_follow_string_variables() {
         NodeKind::Instance { component, .. } => component,
         _ => panic!(),
     };
-    assert!(s.execute("variable.bind", &json!({"ids": [i], "field": "componentProperties/State", "variable": "count"})).is_err());
+    // A number naming no variant (`1`) binds and leaves the variant as it is.
+    ex(&mut s, "variable.bind", json!({"ids": [i], "field": "componentProperties/State", "variable": "count"}));
+    assert_eq!(main(&s), variants[0]);
     ex(&mut s, "variable.bind", json!({"ids": [i], "field": "componentProperties/State", "variable": "state"}));
     assert_eq!(main(&s), variants[0]);
     ex(&mut s, "variable.setMode", json!({"ids": [i], "collection": "UI", "mode": "Busy"}));
@@ -458,6 +635,78 @@ fn variables_export_as_dart_constants_for_flutter() {
     }
     // Every class lists every variable once.
     assert_eq!(dart.matches("static const").count(), 10, "{dart}");
+}
+
+#[test]
+fn variables_export_as_uno_theme_resources() {
+    let mut s = Session::new();
+    theme(&mut s);
+    // Dark listed first and a third mode: the modes go by name, the third is left out.
+    ex(&mut s, "variable.createCollection", json!({"name": "Brand", "modes": ["Dark", "Light", "Contrast"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Brand", "name": "ink", "type": "color", "value": {"alias": "color/primary"}}));
+    ex(&mut s, "variable.createCollection", json!({"name": "Spacing"}));
+    ex(&mut s, "variable.create", json!({"collection": "Spacing", "name": "gap", "type": "number", "value": 8}));
+    ex(&mut s, "variable.create", json!({"collection": "Spacing", "name": "tint", "type": "color", "value": {"alias": "color/primary"}}));
+    ex(&mut s, "variable.create", json!({"collection": "Spacing", "name": "long", "type": "string", "value": "x".repeat(10_001)}));
+    let r = ex(&mut s, "variable.export", json!({"format": "uno"}));
+    let cs = r["text"].as_str().unwrap();
+    let (base, themes) = cs.split_once("var light").unwrap();
+    let (light, dark) = themes.split_once("var dark").unwrap();
+    // A collection of one mode is in the dictionary itself, the others in each theme.
+    assert!(base.contains("this[\"Gap\"] = 8d;"), "{cs}");
+    // A one-mode variable that reads a themed one differs by theme, so it is in each theme.
+    assert!(!base.contains("[\"Tint\"]") && dark.contains("dark[\"Tint\"] = new SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));"), "{cs}");
+    assert!(light.contains("light[\"Tint\"] = new SolidColorBrush(Color.FromArgb(0x80, 0x00, 0x00, 0xFF));"), "{cs}");
+    for want in [
+        "[\"ColorPrimary\"] = new SolidColorBrush(Color.FromArgb(0x80, 0x00, 0x00, 0xFF));",
+        "[\"Radius\"] = new CornerRadius(4d);",
+        "[\"Label\"] = \"Say \\\"hi\\\"\";",
+        "[\"On\"] = false;",
+        "[\"Accent\"] = new SolidColorBrush(Color.FromArgb(0xFF, 0x00, 0x00, 0x00));",
+        // An alias into another collection reads it in the same theme.
+        "[\"Ink\"] = new SolidColorBrush(Color.FromArgb(0x80, 0x00, 0x00, 0xFF));",
+        "ThemeDictionaries[\"Light\"] = light;",
+    ] {
+        assert!(light.contains(want), "{want:?} in\n{light}");
+    }
+    for want in [
+        "dark[\"Radius\"] = new CornerRadius(6.5d);",
+        "dark[\"Accent\"] = new SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));",
+        "dark[\"Ink\"] = new SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));",
+    ] {
+        assert!(dark.contains(want), "{want:?} in\n{dark}");
+    }
+    let warned = |what: &str| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(what));
+    // A third mode and a string longer than C# literals are written are both reported.
+    assert!(warned("Contrast") && warned("`long`: cut"), "{r}");
+    // Keys stay the same when only some collections are exported; an alias still reads its theme.
+    let only = ex(&mut s, "variable.export", json!({"format": "uno", "collections": ["Spacing"]}))["text"].as_str().unwrap().to_string();
+    assert!(only.contains("this[\"Gap\"] = 8d;") && only.contains("dark[\"Tint\"]") && !only.contains("Radius"), "{only}");
+    // A Display P3 file's colours are written as the sRGB that `Color.FromArgb` reads.
+    ex(&mut s, "variable.create", json!({"collection": "Spacing", "name": "tone", "type": "color", "value": "#cc6633"}));
+    let spacing =
+        |s: &mut Session| ex(s, "variable.export", json!({"format": "uno", "collections": ["Spacing"]}))["text"].as_str().unwrap().to_string();
+    let tone = |cs: &str| cs.lines().find(|l| l.contains("\"Tone\"")).unwrap_or_default().to_string();
+    let srgb = spacing(&mut s);
+    ex(&mut s, "file.colorProfile", json!({"profile": "displayP3", "convert": false}));
+    let p3 = spacing(&mut s);
+    assert!(!tone(&srgb).is_empty() && tone(&srgb) != tone(&p3), "{srgb}\n{p3}");
+}
+
+#[test]
+fn uno_keys_of_names_that_collide_survive_a_reorder() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Size"}));
+    ex(&mut s, "variable.create", json!({"collection": "Size", "name": "a b", "type": "number", "value": 1}));
+    ex(&mut s, "variable.create", json!({"collection": "Size", "name": "a-b", "type": "number", "value": 2}));
+    let export = |s: &mut Session| ex(s, "variable.export", json!({"format": "uno"}))["text"].as_str().unwrap().to_string();
+    let before = export(&mut s);
+    ex(&mut s, "variable.move", json!({"variables": ["a-b"], "before": "a b"}));
+    let after = export(&mut s);
+    // Each value keeps its key; only the line order may change.
+    for line in before.lines().filter(|l| l.contains("this[")) {
+        assert!(after.contains(line), "{line:?} in\n{after}");
+    }
 }
 
 #[test]
@@ -563,6 +812,19 @@ fn css_export_gives_lengths_a_unit_and_keeps_opacity_bare() {
 }
 
 #[test]
+fn css_export_keeps_a_style_weight_bare() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Brand"}));
+    ex(&mut s, "variable.create", json!({"collection": "Brand", "name": "weight", "type": "number", "value": 700}));
+    let t = idv(&ex(&mut s, "text.create", json!({"text": "Hi", "x": 0, "y": 0})));
+    let st = ex(&mut s, "style.create", json!({"type": "text", "name": "Body", "from": t}))["id"].as_str().unwrap_or_default().to_string();
+    ex(&mut s, "style.bind", json!({"style": st, "field": "fontWeight", "variable": "weight"}));
+    let css = ex(&mut s, "variable.export", json!({"format": "css"}))["text"].as_str().unwrap_or_default().to_string();
+    // A weight bound only to a text style is still a bare number, not a length.
+    assert!(css.contains("--weight: 700;") && !css.contains("700px"), "{css}");
+}
+
+#[test]
 fn review_a_long_alias_chain_keeps_its_role_to_the_end() {
     let mut s = Session::new();
     ex(&mut s, "variable.createCollection", json!({"name": "Brand"}));
@@ -661,4 +923,135 @@ fn css_export_gives_clashing_variable_names_their_own_property() {
     let blue = blue.unwrap_or_default();
     assert_ne!(blue, "brand-primary", "{css}");
     assert!(css.contains(&format!("--link: var(--{blue});")), "{css}");
+}
+
+// Design tokens (#1687): the DTCG file variable.export writes reads back as the same variables,
+// modes, aliases and scopes, and a mode picked for `$value` changes what tools without our
+// extensions see.
+#[test]
+fn design_tokens_export_and_import_round_trip() {
+    let mut s = Session::new();
+    theme(&mut s);
+    let out = ex(&mut s, "variable.export", json!({"format": "dtcg"}));
+    assert!(out.get("warnings").is_none(), "{out}");
+    let text = out["text"].as_str().unwrap().to_string();
+    let file: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(file["Theme"]["color"]["primary"]["$type"], "color", "a group per collection, a token per variable by its path");
+    assert_eq!(file["Theme"]["radius"]["$value"]["unit"], "px", "a corner radius is a length");
+
+    let mut t = Session::new();
+    let r = ex(&mut t, "variable.import", json!({"variables": text}));
+    assert_eq!((r["collections"].as_u64(), r["variables"].as_u64()), (Some(1), Some(5)), "{r}");
+    assert_eq!(by_name(&t), by_name(&s));
+    assert_eq!(t.doc().unwrap().variables.get("radius").unwrap().description, "Corners");
+    // Back into the same file: nothing new, nothing changed.
+    let before = s.doc().unwrap().variables.clone();
+    let r = ex(&mut s, "variable.import", json!({"variables": file}));
+    assert_eq!((r["variables"].as_u64(), r["updated"].as_u64()), (Some(0), Some(5)), "{r}");
+    assert_eq!(s.doc().unwrap().variables, before);
+
+    let dark: Value =
+        serde_json::from_str(ex(&mut s, "variable.export", json!({"format": "dtcg", "mode": "Dark"}))["text"].as_str().unwrap()).unwrap();
+    assert_ne!(dark["Theme"]["radius"]["$value"], file["Theme"]["radius"]["$value"], "`mode` picks the values tools read");
+    assert_eq!(dark["Theme"]["accent"]["$value"], "{Theme.color.primary}", "an alias in that mode is a reference");
+}
+
+// A tokens file without our extensions fills the default mode of this file's collection of the
+// same name, instead of adding a mode.
+#[test]
+fn plain_design_tokens_update_the_default_mode() {
+    let mut s = Session::new();
+    theme(&mut s);
+    let file = json!({"Theme": {"radius": {"$type": "dimension", "$value": {"value": 10, "unit": "px"}}}});
+    let r = ex(&mut s, "variable.import", json!({"variables": file}));
+    assert_eq!(r["updated"].as_u64(), Some(1), "{r}");
+    let coll = s.doc().unwrap().variables.collection("Theme").unwrap().clone();
+    assert_eq!(coll.modes.len(), 2, "no mode added");
+    let radius = s.doc().unwrap().variables.get("radius").unwrap().clone();
+    assert_eq!(radius.values.get(&coll.modes[0].id), Some(&VariableValue::Number(10.0)));
+    assert_eq!(radius.values.get(&coll.modes[1].id), Some(&VariableValue::Number(6.5)), "the other mode keeps its value");
+}
+
+// Brand tokens imported over one mode of an extended collection: only what differs from the
+// collection it extends becomes an override, which reset takes back; the other mode keeps its values.
+#[test]
+fn tokens_imported_into_an_extended_mode_override_only_what_differs() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Brand", "modes": ["Light", "Dark"]}));
+    for (name, light, dark) in [("primary", "#ff0000", "#110000"), ("secondary", "#00ff00", "#001100")] {
+        ex(&mut s, "variable.create", json!({"collection": "Brand", "name": name, "type": "color", "values": {"Light": light, "Dark": dark}}));
+    }
+    let ext = ex(&mut s, "variable.extendCollection", json!({"collection": "Brand"}))["id"].as_str().unwrap().to_string();
+    let (light, dark) = {
+        let c = s.doc().unwrap().variables.collection(&ext).unwrap();
+        (c.modes[0].id.clone(), c.modes[1].id.clone())
+    };
+    // An override from before, which the parent's value in the file takes back.
+    let primary = var(&s, &ext, "primary").id.clone();
+    ex(&mut s, "variable.set", json!({"variable": primary, "mode": "Light", "value": "#0000ff"}));
+    let file = json!({"Acme": {"primary": {"$type": "color", "$value": "#ff0000"}, "secondary": {"$type": "color", "$value": "#123456"}}});
+    for bad in [json!({"variables": file, "mode": "Light"}), json!({"variables": file, "collection": ext, "mode": "Dim"})] {
+        assert!(s.execute("variable.import", &bad).is_err(), "{bad}");
+    }
+    let r = ex(&mut s, "variable.import", json!({"variables": file, "collection": ext, "mode": "Light"}));
+    assert_eq!((r["collections"].as_u64(), r["variables"].as_u64(), r["updated"].as_u64()), (Some(0), Some(0), Some(2)), "{r}");
+    let (p, sec) = (var(&s, &ext, "primary").clone(), var(&s, &ext, "secondary").clone());
+    assert!(p.overrides.is_empty(), "the parent's value is no override");
+    assert_eq!(hex(p.values.get(&light)), "FF0000");
+    assert_eq!(sec.overrides.iter().collect::<Vec<_>>(), [&light], "only the difference is an override");
+    assert_eq!(hex(sec.values.get(&light)), "123456");
+    assert_eq!((hex(p.values.get(&dark)), hex(sec.values.get(&dark))), ("110000".into(), "001100".into()), "the other mode keeps its values");
+    let brand = s.doc().unwrap().variables.collection("Brand").unwrap().id.clone();
+    assert_eq!(hex(var(&s, &brand, "secondary").values.get(&light)), "00FF00", "the parent keeps its value");
+
+    ex(&mut s, "variable.resetOverride", json!({"variable": sec.id, "mode": "Light"}));
+    let sec = var(&s, &ext, "secondary");
+    assert!(sec.overrides.is_empty());
+    assert_eq!(hex(sec.values.get(&light)), "00FF00", "reset brings back the parent's value");
+    healthy(&s);
+}
+
+#[test]
+fn ambiguous_mode_import_preserves_variables_and_aliases() {
+    let mut s = Session::new();
+    let file = json!({
+        "Brand": {"primary": {"$type": "color", "$value": "#ff0000"}, "foreground": {"$value": "{Brand.primary}"}},
+        "Accent": {"primary": {"$type": "color", "$value": "#0000ff"}, "background": {"$value": "{Accent.primary}"}}
+    });
+    let r = ex(&mut s, "variable.import", json!({"variables": file}));
+    assert_eq!(r["variables"], 4);
+    assert_eq!(r["updated"], 0);
+    let mode = s.doc().unwrap().variables.collection("Brand").unwrap().modes[0].id.clone();
+    let before = ex(&mut s, "variable.export", json!({}));
+    let err = s.execute("variable.import", &json!({"variables": file, "collection": "Brand", "mode": mode})).unwrap_err().to_string();
+    assert!(err.contains("ambiguous") && err.contains("primary"), "{err}");
+    assert_eq!(ex(&mut s, "variable.export", json!({})), before, "both colors and alias targets survive");
+}
+
+#[test]
+fn malformed_import_target_cannot_fall_back_to_importing_the_file() {
+    let mut s = Session::new();
+    let file = json!({"variableCollections": {}, "variables": {}, "textStyles": [{"name": "Body", "style": {}}]});
+    let before = ex(&mut s, "variable.export", json!({}));
+    for target in [json!({"collection": ["Brand"]}), json!({"collection": {}}), json!({"collection": null}), json!({"mode": null})] {
+        let mut params = target;
+        params["variables"] = file.clone();
+        assert!(s.execute("variable.import", &params).is_err(), "{params}");
+        assert_eq!(ex(&mut s, "variable.export", json!({})), before);
+    }
+}
+
+// A tokens file of only an empty collection (#3499) reads back: it has no `$value` anywhere, only
+// the modes our extension lists.
+#[test]
+fn design_tokens_of_an_empty_collection_round_trip() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Empty", "modes": ["Light", "Dark"]}));
+    let text = ex(&mut s, "variable.export", json!({"format": "dtcg"}))["text"].as_str().unwrap().to_string();
+
+    let mut t = Session::new();
+    ex(&mut t, "variable.import", json!({"variables": text}));
+    let coll = t.doc().unwrap().variables.collection("Empty").expect("the empty collection reads back").clone();
+    let modes: Vec<&str> = coll.modes.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(modes, ["Light", "Dark"]);
 }

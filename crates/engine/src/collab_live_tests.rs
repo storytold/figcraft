@@ -36,6 +36,8 @@ pub(crate) struct Room {
     pub(crate) server: Server,
     people: Vec<Person>,
     rng: Rng,
+    /// What the server runs with (a [`restart`](Self::restart) takes changes to it).
+    pub(crate) limits: Limits,
 }
 
 fn welcome_of(out: &[Outgoing], id: u32) -> ServerMsg {
@@ -44,7 +46,11 @@ fn welcome_of(out: &[Outgoing], id: u32) -> ServerMsg {
 
 impl Room {
     pub(crate) fn new(doc: Document, n: usize, seed: u64) -> Room {
-        let mut room = Room { server: Server::new(doc, "t", Limits::default()), people: Vec::new(), rng: Rng::new(seed) };
+        Self::new_with_limits(doc, n, seed, Limits::default())
+    }
+
+    pub(crate) fn new_with_limits(doc: Document, n: usize, seed: u64, limits: Limits) -> Room {
+        let mut room = Room { server: Server::new(doc, "t", limits), people: Vec::new(), rng: Rng::new(seed), limits };
         for _ in 0..n {
             let mut s = Session::new();
             let script = Arc::new(Mutex::new(Script::default()));
@@ -73,7 +79,15 @@ impl Room {
                 Outgoing::All(m) => (m, (0..self.people.len()).collect()),
                 Outgoing::Others(id, m) => (m, (0..self.people.len()).filter(|i| self.people[*i].id != id).collect()),
             };
-            if !matches!(msg, ServerMsg::Changes(_) | ServerMsg::Reject { .. } | ServerMsg::Welcome { .. }) {
+            if !matches!(
+                msg,
+                ServerMsg::Changes(_)
+                    | ServerMsg::Reject { .. }
+                    | ServerMsg::Welcome { .. }
+                    | ServerMsg::Branches(_)
+                    | ServerMsg::Branch(_)
+                    | ServerMsg::BranchVersion(_)
+            ) {
                 continue;
             }
             let to: Vec<usize> = to.into_iter().filter(|i| self.people[*i].online).collect();
@@ -127,7 +141,7 @@ impl Room {
     }
 
     /// Person `i`'s connection drops: what is in flight is lost; the link says it's reconnecting.
-    fn disconnect(&mut self, i: usize) {
+    pub(crate) fn disconnect(&mut self, i: usize) {
         let p = &mut self.people[i];
         p.up.clear();
         p.down.clear();
@@ -139,15 +153,38 @@ impl Room {
     }
 
     /// Person `i` is back: the link says hello with the client's id and last sequence number.
-    fn reconnect(&mut self, i: usize) {
+    pub(crate) fn reconnect(&mut self, i: usize) {
         let p = &mut self.people[i];
         let ClientMsg::Hello(mut h) = Client::hello("f", "t", "Person", "") else { panic!("not a hello") };
-        h.resume = p.s.live().client().map(Client::resume);
+        let main_uid = p.s.docs[crate::branches::file_tab(&p.s)].uid;
+        h.resume = p.s.live_of(main_uid).client().map(Client::resume);
         let (id, out) = self.server.join(h).unwrap();
         assert_eq!(id, p.id, "the same client");
         p.online = true;
         p.down.push_back(Event::Welcome { info: info(Role::Guest, id), peers: vec![] });
         self.route(out);
+    }
+
+    /// The server takes everything person `i` sent so far (what it answers waits to be delivered).
+    pub(crate) fn send_up(&mut self, i: usize) {
+        self.pump();
+        while let Some(msg) = self.people[i].up.pop_front() {
+            let out = self.server.receive(self.people[i].id, msg);
+            self.route(out);
+        }
+    }
+
+    /// The server restarts from its saved state (what is in flight is lost) and everyone comes
+    /// back.
+    pub(crate) fn restart(&mut self) {
+        for i in 0..self.people.len() {
+            self.disconnect(i);
+        }
+        let state = self.server.state().unwrap();
+        self.server = Server::restore(state, "t", self.limits).unwrap();
+        for i in 0..self.people.len() {
+            self.reconnect(i);
+        }
     }
 
     /// Everyone holds the server's document, in the session and on the canvas.
@@ -262,6 +299,157 @@ fn a_group_of_commands_syncs_as_one_step() {
     assert!(room.server.replica() == &start, "all three are taken back");
 }
 
+/// Typing ended by deleting its text syncs as a step of its own before the delete (#3925).
+#[test]
+fn typing_ended_by_deleting_its_text_is_a_step_of_its_own() {
+    let mut room = Room::new(base(), 2, 7);
+    let t = crate::params::id_of(&room.s(0).execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap()["id"]).unwrap();
+    room.settle();
+    let s = room.s(0);
+    crate::textedit::begin(s, t, Some(5), false).unwrap();
+    crate::textedit::insert(s, "!").unwrap();
+    s.execute("edit.delete", &json!({"ids": [t]})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(room.s(0).status()["undo"], 3, "the text, the typing and the delete");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    let text = room.server.document().node(t).and_then(|n| n.kind.text().map(|d| d.characters.clone()));
+    assert_eq!(text.as_deref(), Some("Hello!"), "the delete alone is taken back");
+}
+
+/// Typing, then a batch that deletes its text and goes on editing another: the typing and the batch
+/// reach collaborators at once, each a step of its own, before any typing in the other (#3925).
+#[test]
+fn a_batch_that_deletes_the_text_being_edited_and_edits_another_syncs_both_steps() {
+    let mut room = Room::new(base(), 2, 7);
+    let a = crate::params::id_of(&room.s(0).execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap()["id"]).unwrap();
+    let b = crate::params::id_of(&room.s(0).execute("text.create", &json!({"text": "Other", "x": 0, "y": 100})).unwrap()["id"]).unwrap();
+    room.settle();
+    let steps = room.s(0).status()["undo"].as_u64().unwrap();
+    let s = room.s(0);
+    crate::textedit::begin(s, a, Some(5), false).unwrap();
+    crate::textedit::insert(s, "!").unwrap();
+    let batch =
+        json!({"commands": [{"command": "edit.delete", "params": {"ids": [a]}}, {"command": "text.edit.begin", "params": {"id": b, "caret": 5}}]});
+    s.execute("command.batch", &batch).unwrap();
+    assert_eq!(s.ds().unwrap().text_edit.as_ref().map(|te| te.id), Some(b), "editing goes on in the other text");
+    room.settle();
+    // What comes back waits for the editing in the other text; the server has both already.
+    assert!(room.server.document().node(a).is_none(), "the batch went out");
+    assert_eq!(room.s(0).status()["undo"].as_u64(), Some(steps + 2), "the typing and the batch");
+    let text = |room: &Room| room.server.document().node(a).and_then(|n| n.kind.text().map(|d| d.characters.clone()));
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(text(&room).as_deref(), Some("Hello!"), "the batch alone is taken back");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(text(&room).as_deref(), Some("Hello"), "then the typing");
+}
+
+/// An agent's rename of the text being typed reaches collaborators after the typing so far, each a
+/// step of its own: undoing the rename leaves the typing, and undoing again takes that back (#3925).
+#[test]
+fn an_agents_rename_of_the_text_being_typed_syncs_after_the_typing() {
+    let mut room = Room::new(base(), 2, 7);
+    let t = crate::params::id_of(&room.s(0).execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap()["id"]).unwrap();
+    room.settle();
+    let steps = room.s(0).status()["undo"].as_u64().unwrap();
+    let s = room.s(0);
+    crate::textedit::begin(s, t, Some(5), false).unwrap();
+    crate::textedit::insert(s, "!").unwrap();
+    s.execute_as(Some("Claude"), "node.set", &json!({"id": t, "props": {"name": "Agent's"}})).unwrap();
+    crate::textedit::end(s).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(room.s(0).status()["undo"].as_u64(), Some(steps + 2), "the typing and the rename");
+    let state = |room: &Room| room.server.document().node(t).map(|n| (n.name.clone(), n.kind.text().map(|d| d.characters.clone())));
+    assert_eq!(state(&room), Some(("Agent's".into(), Some("Hello!".into()))));
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    let (name, text) = state(&room).unwrap();
+    assert!(name != "Agent's" && text.as_deref() == Some("Hello!"), "the rename alone is taken back");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(state(&room).and_then(|s| s.1).as_deref(), Some("Hello"), "then the typing");
+}
+
+/// An agent sets the text of new text being put on a path, then the typing is dropped (entering
+/// Dev Mode): the agent's text reaches collaborators and stays, and undo takes it back, then the
+/// text on the path (#3925).
+#[test]
+fn an_agents_text_in_new_text_on_a_path_syncs_and_stays_when_the_typing_is_dropped() {
+    let mut room = Room::new(base(), 2, 7);
+    let v = crate::params::id_of(&room.s(0).execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 700})).unwrap()["id"]).unwrap();
+    room.settle();
+    let s = room.s(0);
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    for kind in [crate::tools::PointerKind::Down, crate::tools::PointerKind::Up] {
+        s.pointer(&crate::tools::PointerEvent::at(kind, 90.0, 703.0, 1.0)).unwrap();
+    }
+    let t = s.ds().unwrap().text_edit.as_ref().map(|te| te.id).expect("typing starts on the path");
+    s.execute_as(Some("Claude"), "text.set", &json!({"id": t, "characters": "Agent's"})).unwrap();
+    s.drop_gesture().unwrap();
+    crate::textedit::end(s).unwrap();
+    room.settle();
+    room.check();
+    let state = |room: &Room| {
+        let doc = room.server.document();
+        (doc.node(v).is_some(), doc.node(t).and_then(|n| n.kind.text().map(|d| d.characters.clone())))
+    };
+    assert_eq!(state(&room), (false, Some("Agent's".into())), "the agent's text stays");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(state(&room), (false, Some(String::new())), "undo takes the agent's text back");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(state(&room), (true, None), "then the text on the path");
+}
+
+/// An agent renames new text being put on a path, then the text is left empty, also with the
+/// typing dropped first (entering Dev Mode): the path comes back for collaborators too, and undo
+/// and redo keep every copy sound (#3925).
+#[test]
+fn an_agents_rename_of_empty_text_on_a_path_gives_the_path_back_to_collaborators() {
+    for drop in [false, true] {
+        let mut room = Room::new(base(), 2, 7);
+        let v = crate::params::id_of(&room.s(0).execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 700})).unwrap()["id"]).unwrap();
+        room.settle();
+        let s = room.s(0);
+        s.set_tool(crate::tools::ToolId::TextOnPath);
+        for kind in [crate::tools::PointerKind::Down, crate::tools::PointerKind::Up] {
+            s.pointer(&crate::tools::PointerEvent::at(kind, 90.0, 703.0, 1.0)).unwrap();
+        }
+        let t = s.ds().unwrap().text_edit.as_ref().map(|te| te.id).expect("typing starts on the path");
+        s.execute_as(Some("Claude"), "node.set", &json!({"id": t, "props": {"name": "Agent's"}})).unwrap();
+        if drop {
+            s.drop_gesture().unwrap();
+        }
+        s.execute("text.edit.end", &json!({})).unwrap();
+        room.settle();
+        room.check();
+        let state = |room: &Room| {
+            let doc = room.server.document();
+            assert_eq!(doc.validate(), Vec::<String>::new(), "{drop}");
+            (doc.node(v).is_some(), doc.node(t).is_some())
+        };
+        assert_eq!(state(&room), (true, false), "{drop}: the path comes back");
+        for (cmd, want) in [("edit.undo", (false, true)), ("edit.undo", (false, true)), ("edit.undo", (true, false)), ("edit.redo", (false, true))] {
+            room.s(0).execute(cmd, &json!({})).unwrap();
+            room.settle();
+            room.check();
+            assert_eq!(state(&room), want, "{drop}: {cmd}");
+        }
+    }
+}
+
 #[test]
 fn an_undo_waits_for_its_edit_and_shows_at_once() {
     let mut room = Room::new(base(), 2, 6);
@@ -318,6 +506,272 @@ fn a_dropped_connection_keeps_editing_and_catches_up() {
     assert_eq!((doc.node(r).unwrap().name.as_str(), doc.node(f).unwrap().name.as_str()), ("Sent", "Offline"));
 }
 
+impl Room {
+    /// Person `i` has been told to join again: the server takes them as `resume` says.
+    fn welcome_as(&mut self, i: usize, resume: Option<figcraft_collab::Resume>) {
+        let ClientMsg::Hello(mut h) = Client::hello("f", "t", "Person", "") else { panic!("not a hello") };
+        h.resume = resume;
+        let (id, out) = self.server.join(h).unwrap();
+        let w = welcome_of(&out, id);
+        let p = &mut self.people[i];
+        p.id = id;
+        p.online = true;
+        p.script.lock().unwrap().events.extend([Event::Welcome { info: info(Role::Guest, id), peers: vec![] }, Event::Sync(w)]);
+        p.s.live_poll();
+    }
+
+    fn event(&mut self, i: usize, e: Event) {
+        let p = &mut self.people[i];
+        p.script.lock().unwrap().events.push(e);
+        p.s.live_poll();
+    }
+}
+
+#[test]
+fn reconnecting_can_be_told_to_try_now_and_shows_as_disconnected() {
+    let mut room = Room::new(base(), 1, 7);
+    assert!(!room.s(0).live().disconnected());
+    assert!(room.s(0).execute("collab.reconnect", &json!({})).is_err(), "nothing was lost");
+    room.disconnect(0);
+    assert!(room.s(0).live().disconnected());
+    assert_eq!(room.s(0).execute("collab.reconnect", &json!({})).unwrap()["status"], "reconnecting");
+    let session = room.s(0).live().id;
+    assert_eq!(room.people[0].script.lock().unwrap().retried, [session]);
+}
+
+#[test]
+fn confined_reconnect_reaches_only_an_allowed_server() {
+    let dir = std::env::temp_dir().join(format!("figcraft-reconnect-allow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let roots = |server: &str| {
+        Arc::new(crate::file_access::Roots::new(&[], &[dir.to_string_lossy().into_owned()]).unwrap().with_allowed_servers(vec![server.into()]))
+    };
+    let (allowed, other) = (roots("127.0.0.1:47900"), roots("figcraft.example.com"));
+    let mut room = Room::new(base(), 1, 7);
+    room.people[0].script.lock().unwrap().automation_join_allowed = true;
+    room.disconnect(0);
+    let session = room.s(0).live().id;
+    crate::file_access::confined(Some(&other), || assert!(room.s(0).execute("collab.reconnect", &json!({})).is_err()));
+    crate::file_access::confined(Some(&allowed), || assert!(room.s(0).execute("collab.reconnect", &json!({})).is_ok()));
+    assert_eq!(room.people[0].script.lock().unwrap().retried, [session]);
+    // A session that couldn't go on is joined again only on an allowed server too.
+    room.event(0, Event::Status(Status::Failed { reason: "no answer".into() }));
+    crate::file_access::confined(Some(&other), || assert!(room.s(0).execute("collab.reconnect", &json!({})).is_err()));
+    let joined = room.people[0].script.lock().unwrap().joined.len();
+    crate::file_access::confined(Some(&allowed), || assert!(room.s(0).execute("collab.reconnect", &json!({})).is_ok()));
+    assert!(room.people[0].script.lock().unwrap().joined.len() > joined);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_session_that_cant_go_on_stays_on_its_tab_and_merges_when_it_joins_again() {
+    let mut room = Room::new(base(), 2, 7);
+    let (f, r) = frame_and_rect(room.server.document());
+    let uid = room.s(0).ds().unwrap().uid;
+    let tabs = room.s(0).docs.len();
+    room.disconnect(0);
+    room.s(0).execute("node.set", &json!({"id": r, "props": {"name": "Offline"}})).unwrap();
+    room.event(0, Event::Status(Status::Failed { reason: "The host refused: this link isn't valid".into() }));
+    // The tab says so, and is yours to go on working in.
+    let live = room.s(0).live();
+    assert!(live.disconnected() && live.rejoinable() && live.doc_uid == Some(uid));
+    assert!(room.s(0).live_read_only(uid).is_none());
+    let made = room.s(0).execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    let made = NodeId(made["id"].as_u64().unwrap());
+    // A try that fails leaves it just as it was.
+    assert_eq!(room.s(0).execute("collab.reconnect", &json!({})).unwrap()["status"], "connecting");
+    assert!(room.s(0).live().disconnected() && !room.s(0).live().rejoinable());
+    assert!(room.s(0).live_read_only(uid).is_none(), "it can still be edited while it tries");
+    room.event(0, Event::Status(Status::Failed { reason: "Couldn't join the live session: no answer".into() }));
+    assert!(room.s(0).live().rejoinable());
+    // Someone else's edit lands meanwhile.
+    room.s(1).execute("transform.move", &json!({"ids": [f], "dx": 5, "dy": 5})).unwrap();
+    let theirs = |d: &Document| d.node(f).unwrap().transform;
+    room.settle();
+    let moved = theirs(room.server.document());
+    // The next try joins in the same tab, as the same client, and everything goes on top.
+    room.s(0).execute("collab.reconnect", &json!({})).unwrap();
+    let resumed = room.people[0].script.lock().unwrap().resumed.expect("as who you were");
+    assert_eq!((resumed.client_id, resumed.seq), (room.people[0].id, u64::MAX));
+    room.welcome_as(0, Some(resumed));
+    room.settle();
+    room.check();
+    let s = room.s(0);
+    assert_eq!(s.live().status, Status::Live);
+    assert!(!s.live().disconnected());
+    assert_eq!(s.docs.len(), tabs, "no copy: it all went in");
+    let doc = room.server.document();
+    assert_eq!(doc.node(r).unwrap().name, "Offline");
+    assert!(doc.contains(made), "layers you made too");
+    assert_eq!(theirs(doc), moved, "and the other edit is still there");
+    assert!(room.s(0).message.as_deref().is_some_and(|m| m.contains("is in the file")));
+}
+
+#[test]
+fn the_same_thing_changed_both_ways_keeps_the_others_and_opens_your_version_beside_it() {
+    let mut room = Room::new(base(), 2, 7);
+    let (f, r) = frame_and_rect(room.server.document());
+    let tabs = room.s(0).docs.len();
+    room.disconnect(0);
+    room.s(0).execute("node.set", &json!({"id": r, "props": {"name": "Mine"}})).unwrap();
+    room.s(0).execute("node.set", &json!({"id": f, "props": {"name": "Only mine"}})).unwrap();
+    room.event(0, Event::Status(Status::Failed { reason: "gone".into() }));
+    room.s(1).execute("node.set", &json!({"id": r, "props": {"name": "Theirs"}})).unwrap();
+    room.settle();
+    room.s(0).execute("collab.reconnect", &json!({})).unwrap();
+    let resumed = room.people[0].script.lock().unwrap().resumed;
+    room.welcome_as(0, resumed);
+    room.settle();
+    room.check();
+    let doc = room.server.document();
+    assert_eq!(doc.node(r).unwrap().name, "Theirs", "what conflicts isn't written over");
+    assert_eq!(doc.node(f).unwrap().name, "Only mine", "what doesn't goes in");
+    let s = room.s(0);
+    assert_eq!(s.docs.len(), tabs + 1);
+    let copy = s.docs.last().unwrap();
+    assert!(copy.doc.name.ends_with("(offline copy)") && copy.is_dirty(), "closing the copy asks first");
+    assert_eq!(copy.doc.node(r).unwrap().name, "Mine");
+}
+
+#[test]
+fn layers_the_new_client_cant_make_open_beside_the_file() {
+    let mut room = Room::new(base(), 1, 7);
+    let tabs = room.s(0).docs.len();
+    room.disconnect(0);
+    let made = room.s(0).execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    let made = NodeId(made["id"].as_u64().unwrap());
+    room.event(0, Event::Status(Status::Failed { reason: "gone".into() }));
+    room.s(0).execute("collab.reconnect", &json!({})).unwrap();
+    // The server takes you as someone new.
+    room.welcome_as(0, None);
+    room.settle();
+    room.check();
+    assert!(!room.server.document().contains(made));
+    let s = room.s(0);
+    assert_eq!(s.docs.len(), tabs + 1);
+    assert!(s.docs.last().unwrap().doc.contains(made), "it isn't lost");
+}
+
+#[test]
+fn a_server_that_forgot_you_keeps_your_offline_edits() {
+    let mut room = Room::new(base(), 1, 7);
+    let (_, r) = frame_and_rect(room.server.document());
+    room.disconnect(0);
+    room.s(0).execute("node.set", &json!({"id": r, "props": {"name": "Offline"}})).unwrap();
+    // The same file under a new session: it knows no one.
+    room.server = Server::new(room.server.document().clone(), "t", Limits::default());
+    room.welcome_as(0, None);
+    room.settle();
+    assert_eq!(room.server.document().node(r).unwrap().name, "Offline");
+    assert_eq!(room.s(0).live().status, Status::Live);
+}
+
+/// Offline work merged on reconnect goes out through the fresh client: the welcome itself
+/// carries this connection's token capability, so the merge upload carries the layer's token
+/// even though no readiness signal ever arrives on this connection — and the ack must not swap
+/// it for a derived one.
+#[test]
+fn offline_work_keeps_its_token_when_the_host_reads_tokens() {
+    let mut room = Room::new(base(), 1, 11);
+    room.disconnect(0);
+    let made = room.s(0).execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    let made = NodeId(made["id"].as_u64().unwrap());
+    let optimistic = room.s(0).doc().unwrap().node(made).unwrap().guid;
+    assert!(!optimistic.is_zero());
+    room.event(0, Event::Status(Status::Failed { reason: "The host refused: this link isn't valid".into() }));
+    room.s(0).execute("collab.reconnect", &json!({})).unwrap();
+    let resumed = room.people[0].script.lock().unwrap().resumed.expect("as who you were");
+    // Join again as the transport delivers it: welcome first, the server's signals after it in
+    // the same poll batch.
+    let ClientMsg::Hello(mut h) = Client::hello("f", "t", "Person", "") else { panic!("hello") };
+    h.resume = Some(resumed);
+    let (id, out) = room.server.join(h).unwrap();
+    room.people[0].id = id;
+    room.people[0].online = true;
+    let w = welcome_of(&out, id);
+    // No readiness signal at all in this poll (or any later one): the welcome's own capability
+    // bit is the only proof, and it must be enough for the merge flush below.
+    let events = vec![Event::Welcome { info: info(Role::Guest, id), peers: vec![] }, Event::Sync(w)];
+    room.people[0].script.lock().unwrap().events.extend(events);
+    room.s(0).live_poll();
+    room.settle();
+    room.check();
+    assert_eq!(room.server.document().node(made).unwrap().guid, optimistic, "the merge upload carried the token");
+    assert_eq!(room.s(0).doc().unwrap().node(made).unwrap().guid, optimistic, "the ack did not change it");
+}
+
+/// The same-session resume path (no client replacement): the client's own `receive` of the
+/// resumed welcome applies the welcome's capability before `rejoin` flushes the edits made
+/// offline — with no readiness signal anywhere in this flow (the room's route drops signals),
+/// the welcome's bit alone must carry the queued creation's token.
+#[test]
+fn a_resumed_client_keeps_its_offline_tokens_from_the_welcome_alone() {
+    let mut room = Room::new(base(), 1, 13);
+    room.disconnect(0);
+    let made = room.s(0).execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    let made = NodeId(made["id"].as_u64().unwrap());
+    let optimistic = room.s(0).doc().unwrap().node(made).unwrap().guid;
+    assert!(!optimistic.is_zero());
+    room.reconnect(0);
+    room.settle();
+    room.check();
+    assert_eq!(room.server.document().node(made).unwrap().guid, optimistic, "the queued creation kept its token through the resume");
+    assert_eq!(room.s(0).doc().unwrap().node(made).unwrap().guid, optimistic, "and the ack did not change it");
+}
+
+#[test]
+fn joining_again_with_nothing_changed_opens_no_copy() {
+    let mut room = Room::new(base(), 1, 7);
+    let tabs = room.s(0).docs.len();
+    room.disconnect(0);
+    room.event(0, Event::Ended { reason: "Sharing was stopped".into() });
+    assert!(room.s(0).live().rejoinable(), "the end of a session you were in shows on its tab too");
+    assert_eq!(room.s(0).message.as_deref(), Some("Sharing was stopped"));
+    room.s(0).execute("collab.reconnect", &json!({})).unwrap();
+    let resumed = room.people[0].script.lock().unwrap().resumed;
+    room.welcome_as(0, resumed);
+    assert_eq!(room.s(0).docs.len(), tabs);
+    assert_eq!(room.s(0).live().status, Status::Live);
+}
+
+#[test]
+fn a_session_out_of_step_joins_again_by_itself() {
+    let mut room = Room::new(base(), 1, 7);
+    let joins = room.people[0].script.lock().unwrap().joined.len();
+    let tabs = room.s(0).docs.len();
+    // A batch from far in the future: it can't be applied.
+    room.event(0, Event::Sync(ServerMsg::Changes(figcraft_collab::Accepted { seq: 999, author: 42, batch_id: 1, changes: vec![] })));
+    assert_eq!(room.s(0).live().status, Status::Connecting);
+    assert!(room.s(0).live().disconnected());
+    assert_eq!(room.people[0].script.lock().unwrap().joined.len(), joins + 1);
+    let resumed = room.people[0].script.lock().unwrap().resumed;
+    room.welcome_as(0, resumed);
+    assert_eq!(room.s(0).live().status, Status::Live);
+    assert_eq!(room.s(0).docs.len(), tabs);
+}
+
+#[test]
+fn leaving_with_changes_unconfirmed_says_so() {
+    let mut room = Room::new(base(), 1, 7);
+    let (_, r) = frame_and_rect(room.server.document());
+    room.s(0).execute("collab.leave", &json!({})).unwrap();
+    assert_eq!(room.s(0).message.as_deref(), Some("You left the session; your copy stays open here"));
+    let mut room = Room::new(base(), 1, 7);
+    room.s(0).execute("node.set", &json!({"id": r, "props": {"name": "Unconfirmed"}})).unwrap();
+    room.s(0).execute("collab.leave", &json!({})).unwrap();
+    assert!(room.s(0).message.as_deref().is_some_and(|m| m.contains("before your last changes were confirmed")));
+}
+
+#[test]
+fn leaving_a_lost_session_makes_the_tab_a_plain_copy() {
+    let mut room = Room::new(base(), 1, 7);
+    room.disconnect(0);
+    room.event(0, Event::Status(Status::Failed { reason: "gone".into() }));
+    room.s(0).execute("collab.leave", &json!({})).unwrap();
+    assert_eq!(room.s(0).live().status, Status::Off);
+    assert!(!room.s(0).live().disconnected());
+}
+
 #[test]
 fn random_commands_with_undo_and_drops_converge_through_the_engine() {
     for seed in 0..6 {
@@ -362,4 +816,32 @@ fn leaving_the_session_goes_back_to_snapshot_undo() {
     assert_eq!(s.status()["undo"], 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().node(r).unwrap().name, "Live");
+}
+
+/// #1817: the page a file opens on is a document property: setting it syncs to the server, so
+/// everyone who joins afterwards lands on it, and moves nobody's own view.
+#[test]
+fn the_opening_page_syncs_and_moves_no_ones_view() {
+    let mut room = Room::new(base(), 2, 7);
+    let first = room.server.document().first_page().unwrap();
+    let cover = NodeId(room.s(0).execute("page.add", &json!({"name": "Cover"})).unwrap()["id"].as_u64().unwrap());
+    room.settle();
+    room.check();
+    assert_eq!(room.s(1).page().unwrap(), first, "another person's page is their own");
+    room.s(0).execute("page.setOpening", &json!({"id": cover})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(room.server.document().current_page, Some(cover), "the server's file opens on it now");
+    assert_eq!(room.s(1).page().unwrap(), first, "nobody's view moved");
+    assert_eq!(Session::with_document(room.server.document().clone()).page().unwrap(), cover, "whoever joins next lands on it");
+    // One undo step, the setter's.
+    assert_eq!(room.s(0).execute("edit.undo", &json!({})).unwrap()["undone"], true);
+    room.settle();
+    room.check();
+    assert_ne!(room.server.document().current_page, Some(cover), "undone for everyone");
+    assert_eq!(
+        Session::with_document(room.server.document().clone()).page().unwrap(),
+        first,
+        "whoever joins after the undo lands on the restored page"
+    );
 }

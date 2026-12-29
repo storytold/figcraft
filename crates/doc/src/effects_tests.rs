@@ -29,7 +29,7 @@ fn old_noise_and_texture_files_still_open() {
     let e: Effect = serde_json::from_str(r#"{"type":"glass","lightAngle":30,"lightIntensity":0.5,"depth":12}"#).unwrap();
     let EffectKind::Glass(g) = &e.kind else { panic!("{e:?}") };
     assert_eq!((g.light_angle, g.light_intensity, g.depth, g.refraction), (30.0, 0.5, 12.0, Glass::default().refraction));
-    for e in [Effect::noise(), Effect::texture(), Effect::glass()] {
+    for e in [Effect::noise(), Effect::texture(), Effect::glass(), Effect::shader()] {
         let back: Effect = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
         assert_eq!(back, e);
     }
@@ -50,6 +50,65 @@ fn glass_values_are_clamped_and_reach_their_backdrop() {
 }
 
 #[test]
+fn glass_frost_stays_within_the_reference_range() {
+    // A file from before the 0–100 range draws its frost at 100, and reaches no further.
+    let g = Glass { frost: 150.0, ..Glass::default() };
+    assert_eq!(g.sanitized().frost, Glass::MAX_FROST);
+    let e = Effect { kind: EffectKind::Glass(g), visible: true };
+    let capped = Effect { kind: EffectKind::Glass(Glass { frost: Glass::MAX_FROST, ..Glass::default() }), visible: true };
+    assert_eq!(e.backdrop_radius(), capped.backdrop_radius());
+}
+
+#[test]
+fn glass_fields_take_bound_numbers_as_the_panel_shows_them() {
+    let mut g = Glass::default();
+    for (field, x) in [
+        ("lightAngle", 30.0),
+        ("lightIntensity", 25.0),
+        ("refraction", 40.0),
+        ("depth", 12.0),
+        ("dispersion", 10.0),
+        ("radius", 8.0),
+        ("splay", 50.0),
+    ] {
+        assert!(g.set_bound(field, x), "{field}");
+    }
+    assert_eq!((g.light_angle, g.light_intensity, g.refraction, g.depth, g.dispersion, g.frost, g.splay), (30.0, 0.25, 0.4, 12.0, 0.1, 8.0, 0.5));
+    // Out of range: clamped to the field's range.
+    for (field, x) in [("lightIntensity", 250.0), ("depth", 0.0), ("radius", 150.0), ("splay", -5.0)] {
+        assert!(g.set_bound(field, x), "{field}");
+    }
+    assert_eq!((g.light_intensity, g.depth, g.frost, g.splay), (1.0, 1.0, Glass::MAX_FROST, 0.0));
+    // A field glass doesn't have, or a value that isn't a number, changes nothing.
+    let before = g.clone();
+    assert!(!g.set_bound("spread", 3.0));
+    assert!(!g.set_bound("splay", f64::NAN));
+    assert!(!g.set_bound("depth", f64::INFINITY));
+    assert_eq!(g, before);
+    for field in Glass::BOUND_FIELDS {
+        assert!(Glass::default().set_bound(field, 1.0), "{field}");
+    }
+}
+
+#[test]
+fn a_bound_light_angle_turns_round_instead_of_stopping() {
+    // An angle past ±180 is the same direction a turn away (270 is -90), not the end of the range.
+    for (x, want) in [(270.0, -90.0), (-270.0, 90.0), (540.0, 180.0), (-180.0, 180.0), (180.0, 180.0), (720.5, 0.5), (-360.0, 0.0), (-45.0, -45.0)] {
+        let mut g = Glass::default();
+        assert!(g.set_bound("lightAngle", x), "{x}");
+        assert_eq!(g.light_angle, want, "{x}");
+    }
+    // A whole turn back is 0, not -0, so a saved file says 0.
+    let mut g = Glass::default();
+    assert!(g.set_bound("lightAngle", -360.0));
+    assert!(g.light_angle == 0.0 && g.light_angle.is_sign_positive());
+    // A huge angle still lands in range.
+    let mut g = Glass::default();
+    assert!(g.set_bound("lightAngle", 1e300));
+    assert!((-180.0..=180.0).contains(&g.light_angle) && g.light_angle != -180.0);
+}
+
+#[test]
 fn effect_colours() {
     let mut e = Effect::noise();
     assert!(e.color(true).is_some());
@@ -62,6 +121,32 @@ fn effect_colours() {
     let mut seen = 0;
     e.for_each_color_mut(&mut |_| seen += 1);
     assert_eq!(seen, 2);
+    // A shader's two colours too.
+    let mut e = Effect::shader();
+    *e.color_mut(true).unwrap() = color::Color::WHITE;
+    let EffectKind::Shader(s) = &e.kind else { panic!("{e:?}") };
+    assert_eq!(s.secondary, color::Color::WHITE);
+    assert_ne!(e.color(false), e.color(true));
+    let mut seen = 0;
+    e.for_each_color_mut(&mut |_| seen += 1);
+    assert_eq!(seen, 2);
+}
+
+#[test]
+fn shader_values_are_made_safe_to_draw() {
+    let (lo, hi) = Shader::SCALE_RANGE;
+    for (scale, angle) in [(0.0, 540.0), (-3.0, -1e300), (1e300, f64::NAN), (f64::NAN, f64::INFINITY)] {
+        let s = Shader { scale, angle, ..Shader::default() }.sanitized();
+        assert!((lo..=hi).contains(&s.scale), "{scale}: {}", s.scale);
+        assert!((-180.0..=180.0).contains(&s.angle), "{angle}: {}", s.angle);
+    }
+    // In-range values stay as they are.
+    let s = Shader { scale: 12.0, angle: -45.0, ..Shader::default() };
+    assert_eq!(s.sanitized(), s);
+    // A file names its pattern in camelCase.
+    let e: Effect = serde_json::from_str(r#"{"type":"shader","pattern":"rings","scale":8}"#).unwrap();
+    let EffectKind::Shader(s) = &e.kind else { panic!("{e:?}") };
+    assert_eq!((s.pattern, s.scale, s.angle), (ShaderPattern::Rings, 8.0, Shader::default().angle));
 }
 
 #[test]

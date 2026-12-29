@@ -1,4 +1,5 @@
-//! Widgets (ABI v3; editable text fields and a property menu since v4): a plugin draws a layer on
+//! Widgets (ABI v3; editable text fields and a property menu since v4, timers since v13, the
+//! fields' placeholder, length and single-line settings since v14): a plugin draws a layer on
 //! the canvas by describing it, and FigCraft builds the layers. The description comes from the plugin, so it is untrusted: [`WidgetRender::parse`]
 //! checks its size, node count, depth, numbers, strings, colours and image sizes before the engine
 //! sees it. The engine decides where the layers go (only inside the widget's own layer).
@@ -79,6 +80,9 @@ pub struct WidgetNode {
     /// back with the field and its new value, which is also kept in the state under this name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub field: String,
+    /// API 14, editable fields: a placeholder, a length limit and single-line typing.
+    #[serde(flatten)]
+    pub options: FieldOptions,
     /// Position in the parent frame (ignored inside auto layout and for the widget itself).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<f64>,
@@ -135,6 +139,70 @@ pub struct WidgetNode {
     pub hover: Option<WidgetHover>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<WidgetNode>,
+}
+
+/// API 14: how an editable field takes its value. Left out, a field is as it was in API 4: plain
+/// text of up to [`MAX_FIELD_CHARS`] characters, line breaks kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldOptions {
+    /// Shown, dimmer, while the field is empty; never its value.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub placeholder: String,
+    /// Typing and pasting stop at this many characters, and a longer value is refused.
+    #[serde(rename = "maxLength", default, skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<usize>,
+    /// Enter ends the edit instead of starting a line, and line breaks become spaces.
+    #[serde(rename = "singleLine", default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_line: bool,
+}
+
+impl FieldOptions {
+    /// Whether any setting is given (the field then needs plugin API 14).
+    pub fn is_set(&self) -> bool {
+        *self != FieldOptions::default()
+    }
+
+    /// The most characters the field takes.
+    pub fn max_chars(&self) -> usize {
+        self.max_length.unwrap_or(MAX_FIELD_CHARS).min(MAX_FIELD_CHARS)
+    }
+
+    /// Check the settings: a placeholder of at most [`MAX_TEXT`] characters without control
+    /// characters (a line break only in a multi-line field), a length from 1 to
+    /// [`MAX_FIELD_CHARS`].
+    pub fn check(&self) -> Result<(), String> {
+        if self.placeholder.chars().count() > MAX_TEXT {
+            return Err(format!("a placeholder is longer than {MAX_TEXT} characters"));
+        }
+        if self.placeholder.chars().any(|c| c.is_control() && (c != '\n' || self.single_line)) {
+            return Err("a placeholder contains control characters (or a line break in a single-line field)".into());
+        }
+        if self.max_length.is_some_and(|n| n == 0 || n > MAX_FIELD_CHARS) {
+            return Err(format!("`maxLength` must be from 1 to {MAX_FIELD_CHARS}"));
+        }
+        Ok(())
+    }
+
+    /// A field's new value, cleaned as [`clean_field`] does; in a single-line field line breaks
+    /// become spaces. Refused when longer than the field takes.
+    pub fn clean(&self, value: &str) -> Result<String, String> {
+        let mut v = clean_field(value)?;
+        if self.single_line {
+            v = v.replace('\n', " ");
+        }
+        let max = self.max_chars();
+        if v.chars().count() > max {
+            return Err(format!("a field's value is longer than {max} characters"));
+        }
+        Ok(v)
+    }
+
+    /// Typed or pasted `text` as it goes into the field: line breaks become spaces in a
+    /// single-line field, and with a `maxLength` no more than `room` characters are kept.
+    pub fn fit(&self, text: &str, room: usize) -> String {
+        let text = if self.single_line { text.replace("\r\n", " ").replace(['\r', '\n'], " ") } else { text.to_string() };
+        if self.max_length.is_some() { text.chars().take(room).collect() } else { text }
+    }
 }
 
 /// A widget layer's look while the pointer is over it: what it gives replaces the layer's own
@@ -241,6 +309,7 @@ impl WidgetRender {
             return Err("widget: the root must be a frame".into());
         }
         w.root.check(0, &mut Budget { nodes: 0, image_bytes: 0 }).map_err(|e| format!("widget: {e}"))?;
+        check_shared_fields(&w.root).map_err(|e| format!("widget: {e}"))?;
         check_menu(&mut w.menu).map_err(|e| format!("widget: {e}"))?;
         Ok(w)
     }
@@ -253,6 +322,70 @@ impl WidgetRender {
     /// Whether it uses what plugin API 6 added (lines or SVG).
     pub fn uses_api_6(&self) -> bool {
         self.root.any(&|n| matches!(n.kind, WidgetKind::Line | WidgetKind::Svg))
+    }
+
+    /// Whether it uses what plugin API 14 added (a field's placeholder, length or single line).
+    pub fn uses_api_14(&self) -> bool {
+        self.root.any(&|n| n.options.is_set())
+    }
+}
+
+/// Layers showing the same field take the same values: they must share its `maxLength` and
+/// `singleLine` (each may have its own placeholder).
+fn check_shared_fields(root: &WidgetNode) -> Result<(), String> {
+    let mut seen: std::collections::BTreeMap<&str, (Option<usize>, bool)> = std::collections::BTreeMap::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        stack.extend(n.children.iter());
+        if n.field.is_empty() {
+            continue;
+        }
+        let limits = (n.options.max_length, n.options.single_line);
+        if *seen.entry(n.field.as_str()).or_insert(limits) != limits {
+            return Err(format!("the layers of field `{}` have different `maxLength` or `singleLine`", n.field));
+        }
+    }
+    Ok(())
+}
+
+/// API 13: the shortest delay a widget timer may ask for, in milliseconds.
+pub const MIN_TIMER_MS: f64 = 100.0;
+/// API 13: the longest delay a widget timer may ask for (a day), in milliseconds.
+pub const MAX_TIMER_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+/// API 13: most timers one widget may have pending (and ask for in one call).
+pub const MAX_TIMERS: usize = 8;
+/// The name of a timer that gives none.
+const DEFAULT_TIMER: &str = "timer";
+
+/// API 13: what a widget callback asks for with `widget_timer`: to be called back once, `after_ms`
+/// from now, with `name`. A pending timer with the same name is replaced.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WidgetTimer {
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "afterMs")]
+    pub after_ms: f64,
+    /// Also fire while a prototype is being presented (by default the timer waits until it ends).
+    #[serde(rename = "whilePresenting", default, skip_serializing_if = "std::ops::Not::not")]
+    pub while_presenting: bool,
+}
+
+impl WidgetTimer {
+    /// Parse and validate a timer request: a name like a target's (default `timer`) and a delay
+    /// from [`MIN_TIMER_MS`] to [`MAX_TIMER_MS`].
+    pub fn parse(text: &str) -> Result<WidgetTimer, String> {
+        if text.len() > 1024 {
+            return Err("a timer request is larger than 1 KB".into());
+        }
+        let mut t: WidgetTimer = serde_json::from_str(text).map_err(|e| format!("timer: {e}"))?;
+        if t.name.is_empty() {
+            t.name = DEFAULT_TIMER.into();
+        }
+        check_id("timer", &t.name, MAX_NAME)?;
+        if !t.after_ms.is_finite() || t.after_ms < MIN_TIMER_MS || t.after_ms > MAX_TIMER_MS {
+            return Err(format!("a timer's `afterMs` must be from {MIN_TIMER_MS} to {MAX_TIMER_MS} (a day)"));
+        }
+        Ok(t)
     }
 }
 
@@ -362,6 +495,9 @@ impl WidgetNode {
         only("text", !self.text.is_empty() || self.size.is_some() || self.color.is_some() || self.bold, kind == WidgetKind::Text)?;
         only("data", !self.data.is_empty(), kind == WidgetKind::Image)?;
         only("field", !self.field.is_empty(), kind == WidgetKind::Text)?;
+        if self.options.is_set() && self.field.is_empty() {
+            return Err("`placeholder`, `maxLength` and `singleLine` are for editable fields (a text with a `field`)".into());
+        }
         only("src", !self.src.is_empty(), kind == WidgetKind::Svg)?;
         only("rotation", self.rotation.is_some(), matches!(kind, WidgetKind::Line | WidgetKind::Svg))?;
         only("height", self.height.is_some(), kind != WidgetKind::Line)?;
@@ -432,6 +568,12 @@ impl WidgetNode {
         }
         if self.text.chars().any(|c| c.is_control() && c != '\n') {
             return Err("a text contains control characters".into());
+        }
+        if self.options.is_set() {
+            self.options.check()?;
+            if self.options.clean(&self.text).ok().as_ref() != Some(&self.text) {
+                return Err("a field's text doesn't fit its `maxLength` or `singleLine`".into());
+            }
         }
         self.check_bytes(budget)?;
         self.children.iter_mut().try_for_each(|c| c.check(depth + 1, budget))

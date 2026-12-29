@@ -1,9 +1,9 @@
 //! The server's ordering and validation, and the client's reconciliation, message by message.
 
-use figcraft_doc::{Document, Node, NodeId, NodeKind};
+use figcraft_doc::{Document, Node, NodeGuid, NodeId, NodeKind};
 
-use crate::change::{Change, Entry, Json, Prop};
-use crate::message::{ClientMsg, Hello, PROTOCOL, Presence, ServerMsg};
+use crate::change::{Change, DocProp, Entry, Json, Prop};
+use crate::message::{CatchUp, ClientMsg, Hello, PROTOCOL, Presence, ServerMsg, Signal, client_version, reads_design_review, reads_node_guid};
 use crate::replica::Mode;
 use crate::{Client, Limits, NoRecompute, Outgoing, Server};
 
@@ -19,12 +19,22 @@ fn doc() -> (Document, NodeId, NodeId) {
     (d, page, frame)
 }
 
-/// Join and return the client built from its welcome.
+/// Join and return the client built from its welcome, told what the server reads (its own
+/// signals after the welcome).
 fn join(server: &mut Server) -> Client {
     let (id, out) = server.join(hello("tok")).unwrap();
-    let Some(Outgoing::To(to, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut out = out.into_iter();
+    let Some(Outgoing::To(to, welcome)) = out.next() else { panic!("no welcome") };
     assert_eq!(to, id);
-    Client::join(welcome).unwrap()
+    let mut c = Client::join(welcome).unwrap();
+    for o in out {
+        if let Outgoing::To(to, m @ ServerMsg::Signal { .. }) = o
+            && to == id
+        {
+            c.receive(m, &NoRecompute).unwrap();
+        }
+    }
+    c
 }
 
 /// The message the server sends `to` among `out`.
@@ -36,6 +46,22 @@ fn for_client(out: &[Outgoing], to: u32) -> Vec<ServerMsg> {
             Outgoing::Others(not, m) if *not != to => Some(m.clone()),
             _ => None,
         })
+        .collect()
+}
+
+/// A hello whose `client_version` says exactly `version` (what an older or newer build announces).
+fn hello_of(version: &str) -> Hello {
+    Hello { client_version: version.to_string(), ..hello("tok") }
+}
+
+/// The changes an `Accepted` relay or catch-up carries, or none.
+fn accepted_changes(msgs: &[ServerMsg]) -> Vec<&Change> {
+    msgs.iter()
+        .filter_map(|m| match m {
+            ServerMsg::Changes(a) => Some(a.changes.iter().collect::<Vec<_>>()),
+            _ => None,
+        })
+        .flatten()
         .collect()
 }
 
@@ -180,6 +206,26 @@ fn deleted_nodes_can_come_back_but_ids_are_never_handed_out_twice() {
     let out = s.receive(a.id(), ClientMsg::Changes { base_seq: 1, batch_id: 1, changes: vec![snap.clone()] });
     assert!(matches!(out.as_slice(), [Outgoing::All(ServerMsg::Changes(..))]), "{out:?}");
     assert_eq!(s.document(), gone.document());
+}
+
+#[test]
+fn a_viewers_refused_deletion_gets_no_repair() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let (id, out) = s.join_as(hello("tok"), crate::message::Access::View).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!() };
+    let mut v = Client::join(welcome).unwrap();
+    let del = edit(&mut v, |d| d.remove(frame).unwrap());
+    let (reason, fixes) = rejected(
+        &mut s,
+        id,
+        match del {
+            ClientMsg::Changes { changes, .. } => changes,
+            _ => panic!(),
+        },
+    );
+    assert_eq!(reason, crate::VIEW_ONLY);
+    assert!(fixes.is_empty(), "{fixes:?}");
 }
 
 #[test]
@@ -343,4 +389,772 @@ fn junk_batches_never_panic_and_never_corrupt_the_document() {
         let _ = s.receive(a.id(), ClientMsg::Changes { base_seq: s.seq(), batch_id: round + 1, changes });
         assert!(s.document().validate().is_empty(), "{:?}", s.document().validate());
     }
+}
+
+#[test]
+fn the_client_version_announces_the_design_review() {
+    assert!(reads_design_review(&client_version()));
+    assert!(!reads_design_review("0.18.0 signals hosting comments packed"));
+}
+
+/// A capable editor, a peer built before the review existed, and a mixed batch: the old peer
+/// hears the same batch without the review-setting edit, the new peer hears it whole.
+#[test]
+fn a_review_edit_reaches_only_the_peers_that_read_it() {
+    let (d, _, _) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let capable = join(&mut s);
+    let (old_id, out) = s.join(hello_of("0.18.0 signals hosting comments packed")).unwrap();
+    let old = {
+        let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+        Client::join(welcome).unwrap()
+    };
+    assert_eq!(old.id(), old_id);
+
+    // One batch: rename the document (everyone) and set the review grid (capable peers only).
+    let batch = vec![
+        Change::SetDoc { prop: DocProp::Name, value: Json::of("Renamed").unwrap() },
+        Change::SetDoc { prop: DocProp::DesignReview, value: Json(serde_json::json!({"preset": "strict", "grid": 8.0})) },
+    ];
+    let out = s.receive(capable.id(), ClientMsg::Changes { base_seq: s.seq(), batch_id: 1, changes: batch });
+    let for_old = for_client(&out, old.id());
+    assert!(accepted_changes(&for_old).iter().all(|c| !c.is_design_review()), "the old peer's copy carries no review edit: {:?}", for_old);
+    assert!(
+        accepted_changes(&for_old).iter().any(|c| matches!(c, Change::SetDoc { prop: DocProp::Name, .. })),
+        "the old peer still hears the rename: {:?}",
+        for_old
+    );
+    let for_new = for_client(&out, capable.id());
+    assert_eq!(accepted_changes(&for_new).len(), 2, "the capable peer hears both: {for_new:?}");
+
+    // A capable newcomer's catch-up (a fresh join, so a delta snapshot) carries the settings.
+    let (_, out) = s.join(hello("tok")).unwrap();
+    let Some(Outgoing::To(_, welcome @ ServerMsg::Welcome { .. })) =
+        out.into_iter().find(|o| matches!(o, Outgoing::To(_, ServerMsg::Welcome { .. })))
+    else {
+        panic!("no welcome");
+    };
+    let joined = Client::join(welcome).unwrap();
+    assert!(!joined.document().design_review.is_default(), "capable newcomer carries design review settings");
+
+    // An old newcomer's catch-up carries none, and still has the rename.
+    let (_, out) = s.join(hello_of("0.18.0 signals hosting comments packed")).unwrap();
+    let Some(Outgoing::To(_, ServerMsg::Welcome { catch_up, .. })) =
+        out.into_iter().find(|o| matches!(o, Outgoing::To(_, ServerMsg::Welcome { .. })))
+    else {
+        panic!("no welcome");
+    };
+    let crate::message::CatchUp::Snapshot(changes) = catch_up else { panic!("not a snapshot") };
+    assert!(changes.iter().all(|c| !c.is_design_review()), "{changes:?}");
+    assert!(changes.iter().any(|c| matches!(c, Change::SetDoc { prop: DocProp::Name, .. })), "{changes:?}");
+}
+
+/// The token equivalent of [`a_review_edit_reaches_only_the_peers_that_read_it`]: a capable
+/// peer's creations and token edits reach a peer built before tokens existed with the token left
+/// out (the creation itself still arrives), and a newcomer that doesn't announce `node-guid`
+/// catches up with a filtered snapshot instead of the cached delta snapshot (whose guid deltas
+/// it couldn't decode).
+#[test]
+fn a_capable_peers_tokens_reach_only_peers_that_read_them() {
+    assert!(reads_node_guid(&client_version()));
+    // An otherwise current peer that just doesn't announce the token word.
+    let old_version = client_version().replace(" node-guid", "");
+    assert!(!reads_node_guid(&old_version));
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    // `join` dropped the server's ready_for signals; deliver the token one a real join receives,
+    // so this client's batches carry tokens (until then it strips them, see the client-side test).
+    capable.receive(ServerMsg::Signal { client_id: capable.id(), signal: Signal::ready_for(Signal::NODE_GUID) }, &NoRecompute).unwrap();
+    let (old_id, out) = s.join(hello_of(&old_version)).unwrap();
+    let old = {
+        let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+        Client::join(welcome).unwrap()
+    };
+    assert_eq!(old.id(), old_id);
+    let carries_guid = |ms: &[ServerMsg]| {
+        accepted_changes(ms).iter().any(|c| match c {
+            Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Guid),
+            Change::Set { prop: Prop::Guid, .. } => true,
+            _ => false,
+        })
+    };
+
+    // The capable peer makes a layer: its batch carries the token property.
+    let msg = edit(&mut capable, |d| {
+        d.create(frame, NodeKind::Rectangle, "Made", 0.0, 0.0, 10.0, 10.0).unwrap();
+    });
+    let ClientMsg::Changes { changes, .. } = &msg else { panic!("not a batch") };
+    assert!(
+        changes.iter().any(|c| matches!(c, Change::Create { props, .. } if props.iter().any(|(p, _)| *p == Prop::Guid))),
+        "the author's batch carries the token: {changes:?}"
+    );
+    let made = changes.iter().find_map(|c| c.node()).expect("the creation");
+    let out = s.receive(capable.id(), msg);
+    let for_old = for_client(&out, old.id());
+    assert!(!carries_guid(&for_old), "no token reaches the old peer: {for_old:?}");
+    assert!(
+        accepted_changes(&for_old).iter().any(|c| matches!(c, Change::Create { id, .. } if *id == made)),
+        "the layer itself still arrives: {for_old:?}"
+    );
+    let for_new = for_client(&out, capable.id());
+    assert!(carries_guid(&for_new), "the capable peer hears the token whole: {for_new:?}");
+
+    // A token-only edit is left out entirely for the old peer (an empty batch, still sequenced).
+    let msg = edit(&mut capable, |d| d.get_mut(made).unwrap().guid = NodeGuid::fresh());
+    let out = s.receive(capable.id(), msg);
+    let for_old = for_client(&out, old.id());
+    assert!(accepted_changes(&for_old).is_empty(), "nothing readable in a token-only batch: {for_old:?}");
+    assert!(for_old.iter().any(|m| matches!(m, ServerMsg::Changes(_))), "the old peer still takes the sequence step: {for_old:?}");
+
+    // A newcomer that doesn't announce the token catches up with a snapshot (never the cached
+    // delta snapshot), with no token property anywhere and the layer itself present.
+    let (_, out) = s.join(hello_of(&old_version)).unwrap();
+    let Some(Outgoing::To(_, ServerMsg::Welcome { catch_up, .. })) =
+        out.into_iter().find(|o| matches!(o, Outgoing::To(_, ServerMsg::Welcome { .. })))
+    else {
+        panic!("no welcome");
+    };
+    let CatchUp::Snapshot(changes) = catch_up else { panic!("not a snapshot") };
+    assert!(
+        changes.iter().all(|c| match c {
+            Change::Create { props, .. } => props.iter().all(|(p, _)| *p != Prop::Guid),
+            Change::Set { prop: Prop::Guid, .. } => false,
+            _ => true,
+        }),
+        "{changes:?}"
+    );
+    assert!(changes.iter().any(|c| matches!(c, Change::Create { id, .. } if *id == made)), "{changes:?}");
+
+    // A capable newcomer still gets the delta snapshot, token included.
+    let (_, out) = s.join(hello("tok")).unwrap();
+    let Some(Outgoing::To(_, welcome @ ServerMsg::Welcome { .. })) =
+        out.into_iter().find(|o| matches!(o, Outgoing::To(_, ServerMsg::Welcome { .. })))
+    else {
+        panic!("no welcome");
+    };
+    let joined = Client::join(welcome).unwrap();
+    assert_eq!(joined.document().node(made).unwrap().guid, s.document().node(made).unwrap().guid);
+}
+
+/// Tokens are captured as each delete lands, not from the pre-batch tree: a layer moved into a
+/// subtree this same batch deletes (or created inside it) is tombstoned with its token too, and
+/// a tokenless restoration of it rejoins that identity.
+#[test]
+fn a_layer_moved_into_a_deleted_subtree_keeps_its_token_in_the_tombstone() {
+    let (mut d, page, frame) = doc();
+    let x = d.create(page, NodeKind::Rectangle, "X", 50.0, 0.0, 10.0, 10.0).unwrap();
+    let x_guid = d.node(x).unwrap().guid;
+    let mut s = Server::new(d, "tok", Limits::default());
+    let a = join(&mut s);
+    let y = NodeId((u64::from(a.id()) << 32) | 77);
+    let batch = vec![
+        Change::Create {
+            id: y,
+            kind: Json::of(&NodeKind::Rectangle).unwrap(),
+            parent: Some(frame),
+            position: "a0".into(),
+            props: vec![(Prop::Name, Json::of("Y").unwrap())],
+        },
+        Change::Set { id: x, prop: Prop::Parent, value: Json::of(&Some(frame)).unwrap() },
+        Change::Delete { id: frame },
+    ];
+    let out = s.receive(a.id(), ClientMsg::Changes { base_seq: 0, batch_id: 1, changes: batch });
+    assert!(out.iter().all(|o| !matches!(o, Outgoing::To(_, ServerMsg::Refused { .. }))), "accepted: {out:?}");
+    assert!(!s.document().contains(x) && !s.document().contains(y) && !s.document().contains(frame));
+    let tombstones = &s.state().unwrap().deleted_guids;
+    assert_eq!(tombstones.get(&x), Some(&x_guid), "moved-in layer tombstoned with its token");
+    let y_guid = tombstones.get(&y).copied().expect("created-in-batch layer tombstoned too");
+    assert!(!y_guid.is_zero());
+
+    // A tokenless restoration of the moved-in layer rejoins its token.
+    let restore = Change::Create {
+        id: x,
+        kind: Json::of(&NodeKind::Rectangle).unwrap(),
+        parent: Some(page),
+        position: "a0".into(),
+        props: vec![(Prop::Name, Json::of("X").unwrap())],
+    };
+    let out = s.receive(a.id(), ClientMsg::Changes { base_seq: 1, batch_id: 2, changes: vec![restore] });
+    assert!(out.iter().all(|o| !matches!(o, Outgoing::To(_, ServerMsg::Refused { .. }))), "restoration accepted: {out:?}");
+    assert_eq!(s.document().node(x).unwrap().guid, x_guid, "restoration kept the moved-in layer's token");
+}
+
+/// The other direction of the same negotiation: a client doesn't know the server reads layer
+/// tokens until the server says so (a `ready_for(nodeGuid)` signal after the welcome). Until
+/// then its batches leave the token properties out — an older server couldn't decode them at
+/// all — and once told, they ride along.
+#[test]
+fn a_client_strips_tokens_until_the_server_says_it_reads_them() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    // A welcome that carries no token capability (the hello never announced node-guid), and no
+    // signals delivered after it: this client is exactly as informed as one talking to a
+    // server from before tokens existed.
+    let old_version = client_version().replace(" node-guid", "");
+    let (_, out) = s.join(hello_of(&old_version)).unwrap();
+    let welcome = out
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::To(_, w @ ServerMsg::Welcome { .. }) => Some(w),
+            _ => None,
+        })
+        .unwrap();
+    let mut c = Client::join(welcome).unwrap();
+    let carries_guid = |changes: &[Change]| {
+        changes.iter().any(|ch| match ch {
+            Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Guid),
+            Change::Set { prop: Prop::Guid, .. } => true,
+            _ => false,
+        })
+    };
+    let msg = edit(&mut c, |d| {
+        d.create(frame, NodeKind::Rectangle, "Made", 0.0, 0.0, 10.0, 10.0).unwrap();
+    });
+    let ClientMsg::Changes { changes, .. } = &msg else { panic!("not a batch") };
+    assert!(!carries_guid(changes), "no token rides before the server says it reads them: {changes:?}");
+    let seq = s.seq();
+    let _ = s.receive(c.id(), msg);
+    assert_eq!(s.seq(), seq + 1, "the stripped batch still takes its sequence step");
+
+    // The server says it reads tokens.
+    c.receive(ServerMsg::Signal { client_id: c.id(), signal: Signal::ready_for(Signal::NODE_GUID) }, &NoRecompute).unwrap();
+    let msg = edit(&mut c, |d| {
+        d.create(frame, NodeKind::Rectangle, "Made2", 20.0, 0.0, 10.0, 10.0).unwrap();
+    });
+    let ClientMsg::Changes { changes, .. } = &msg else { panic!("not a batch") };
+    assert!(carries_guid(changes), "tokens ride along once the server said so: {changes:?}");
+
+    // And a fresh join's answers really carry the announcement.
+    let (_, out) = s.join(hello("tok")).unwrap();
+    assert!(
+        out.iter().any(
+            |o| matches!(o, Outgoing::To(_, ServerMsg::Signal { signal, .. }) if signal.kind == Signal::READY && signal.text == Signal::NODE_GUID)
+        ),
+        "join announces node-guid: {out:?}"
+    );
+}
+
+/// A repeat edit the server missed before a disconnect goes out whole on the reconnect: the
+/// welcome itself says the server reads repeats, so the replay right after it (before the
+/// separate `ready_for(repeat)` signal arrives) doesn't strip the repeat.
+#[test]
+fn a_repeat_edit_queued_over_a_reconnect_is_replayed_whole() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut c = join(&mut s);
+    assert!(c.server_reads_repeat());
+    let mut group = None;
+    let _lost = edit(&mut c, |d| {
+        let g = d.create(frame, NodeKind::Group, "Ring", 0.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(g).unwrap().repeat = Some(Box::new(figcraft_doc::Repeat { kind: figcraft_doc::RepeatKind::Radial, count: 8, offset: 20.0 }));
+        group = Some(g);
+    });
+    let group = group.unwrap();
+    c.disconnect();
+    s.leave(c.id());
+    let ClientMsg::Hello(h) = c.reconnect(hello("tok")) else { panic!("not a hello") };
+    let (id, out) = s.join(h).unwrap();
+    // Only the welcome, as a poll that ends before the signals after it.
+    let Some(Outgoing::To(to, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    assert_eq!(to, id);
+    for m in c.receive(welcome, &NoRecompute).unwrap() {
+        let _ = s.receive(id, m);
+    }
+    assert!(s.document().node(group).is_some_and(|n| n.repeat.as_ref().is_some_and(|r| r.count == 8)), "the server got the repeat");
+}
+
+/// Repeats are negotiated the same way: a client doesn't send a group's repeat (nor lets the app
+/// edit one, see `server_reads_repeat`) until the server says it reads them, and a server of this
+/// build says so to a client that announces repeats.
+#[test]
+fn a_client_strips_repeats_until_the_server_says_it_reads_them() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let old_version = client_version().replace(" repeat", "");
+    let (_, out) = s.join(hello_of(&old_version)).unwrap();
+    assert!(
+        !out.iter().any(|o| matches!(o, Outgoing::To(_, ServerMsg::Signal { signal, .. }) if signal.text == Signal::REPEAT)),
+        "no repeat announcement to a client that doesn't know them: {out:?}"
+    );
+    let welcome = out
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::To(_, w @ ServerMsg::Welcome { .. }) => Some(w),
+            _ => None,
+        })
+        .unwrap();
+    let mut c = Client::join(welcome).unwrap();
+    let carries_repeat = |msg: &ClientMsg| match msg {
+        ClientMsg::Changes { changes, .. } => changes.iter().any(|ch| match ch {
+            Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Repeat),
+            Change::Set { prop: Prop::Repeat, .. } => true,
+            _ => false,
+        }),
+        _ => panic!("not a batch"),
+    };
+    let repeat = |count| Some(Box::new(figcraft_doc::Repeat { kind: figcraft_doc::RepeatKind::Radial, count, offset: 20.0 }));
+    let msg = edit(&mut c, |d| {
+        let g = d.create(frame, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(g).unwrap().repeat = repeat(8);
+    });
+    assert!(!c.server_reads_repeat());
+    assert!(!carries_repeat(&msg), "no repeat rides before the server says it reads them: {msg:?}");
+
+    c.receive(ServerMsg::Signal { client_id: c.id(), signal: Signal::ready_for(Signal::REPEAT) }, &NoRecompute).unwrap();
+    assert!(c.server_reads_repeat());
+    let msg = edit(&mut c, |d| {
+        let g = d.create(frame, NodeKind::Group, "G2", 20.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(g).unwrap().repeat = repeat(4);
+    });
+    assert!(carries_repeat(&msg), "repeats ride along once the server said so: {msg:?}");
+
+    let (_, out) = s.join(hello_of(&client_version())).unwrap();
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Outgoing::To(_, ServerMsg::Signal { signal, .. }) if signal.kind == Signal::READY && signal.text == Signal::REPEAT)),
+        "join announces repeat: {out:?}"
+    );
+}
+
+/// A legacy peer deletes a layer and undoes the deletion: its restoration goes out tokenless
+/// (stripped for a server it believes older), but the server's tombstone rejoins the deleted
+/// layer's token before applying and relaying, so capable peers keep the identity instead of
+/// deriving a new one.
+#[test]
+fn a_tokenless_restoration_rejoins_the_deleted_layers_token() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    // The legacy peer joins with a hello that never announced tokens (its welcome carries no
+    // capability, and no signals are delivered to it here): its sends strip, its receipts strip.
+    let old_version = client_version().replace(" node-guid", "");
+    let (_, out) = s.join(hello_of(&old_version)).unwrap();
+    let welcome = out
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::To(_, w @ ServerMsg::Welcome { .. }) => Some(w),
+            _ => None,
+        })
+        .unwrap();
+    let mut legacy = Client::join(welcome).unwrap();
+    let deliver = |c: &mut Client, out: &[Outgoing]| {
+        for m in for_client(out, c.id()) {
+            c.receive(m, &NoRecompute).unwrap();
+        }
+    };
+
+    let msg = edit(&mut capable, |d| {
+        d.create(frame, NodeKind::Rectangle, "Made", 0.0, 0.0, 10.0, 10.0).unwrap();
+    });
+    let ClientMsg::Changes { changes, .. } = &msg else { panic!("not a batch") };
+    let made = changes.iter().find_map(|c| c.node()).expect("the creation");
+    let out = s.receive(capable.id(), msg);
+    deliver(&mut capable, &out);
+    deliver(&mut legacy, &out);
+    let guid = s.document().node(made).unwrap().guid;
+    assert!(!guid.is_zero(), "the server holds a real token for the layer");
+
+    let msg = edit(&mut legacy, |d| {
+        d.remove(made).unwrap();
+    });
+    let out = s.receive(legacy.id(), msg);
+    deliver(&mut capable, &out);
+    deliver(&mut legacy, &out);
+    assert!(s.document().node(made).is_none());
+    assert_eq!(s.state().unwrap().deleted_guids.get(&made), Some(&guid), "the tombstone remembers the token");
+
+    let msgs = legacy.undo(&NoRecompute).unwrap();
+    let undo_msg = msgs.into_iter().find(|m| matches!(m, ClientMsg::Changes { .. })).expect("the undo batch");
+    let ClientMsg::Changes { changes, .. } = &undo_msg else { panic!("not a batch") };
+    assert!(
+        changes.iter().all(|c| !matches!(c, Change::Create { props, .. } if props.iter().any(|(p, _)| *p == Prop::Guid))),
+        "tokenless on the wire: {changes:?}"
+    );
+    let out = s.receive(legacy.id(), undo_msg);
+    assert_eq!(s.document().node(made).unwrap().guid, guid, "the server rejoins the tombstone identity");
+    deliver(&mut capable, &out);
+    assert_eq!(capable.document().node(made).unwrap().guid, guid, "capable peer keeps the same token");
+}
+
+/// A review-only batch advances the server sequence for every peer. An older peer must still be
+/// sent the accepted batch, empty as it is, or it falls a sequence behind and refuses what
+/// follows.
+#[test]
+fn a_review_only_batch_keeps_an_older_peer_in_step() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let (old_id, out) = s.join(hello_of("0.18.0 signals hosting comments packed")).unwrap();
+    let mut old = {
+        let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+        Client::join(welcome).unwrap()
+    };
+    assert_eq!(old.id(), old_id);
+
+    // Only the review settings change, so this batch has nothing for the older peer.
+    let msg = edit(&mut capable, |d| d.design_review.grid = 8.0);
+    let ClientMsg::Changes { changes, .. } = &msg else { panic!("not a batch") };
+    assert!(!changes.is_empty() && changes.iter().all(Change::is_design_review), "review only: {changes:?}");
+    let out = s.receive(capable.id(), msg);
+    assert_eq!(s.seq(), 1);
+    let to_old = for_client(&out, old.id());
+    let empty = to_old.iter().any(|m| matches!(m, ServerMsg::Changes(a) if a.changes.is_empty()));
+    assert!(empty, "the older peer is told the batch happened: {to_old:?}");
+    for m in for_client(&out, capable.id()) {
+        capable.receive(m, &NoRecompute).unwrap();
+    }
+    for m in to_old {
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    assert_eq!(old.seq(), s.seq());
+
+    // The next ordinary edit still lands for it.
+    let msg = edit(&mut capable, |d| {
+        d.create(frame, NodeKind::Rectangle, "After", 0.0, 0.0, 10.0, 10.0).unwrap();
+    });
+    let out = s.receive(capable.id(), msg);
+    for m in for_client(&out, capable.id()) {
+        capable.receive(m, &NoRecompute).unwrap();
+    }
+    for m in for_client(&out, old.id()) {
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    assert_eq!(old.seq(), s.seq());
+    assert_eq!(old.document().node(frame).map(|n| n.children.len()), Some(1), "the new node is there");
+}
+
+/// The same batch through the other catch-up path: a peer that was away comes back with a delta,
+/// and the review-only batch is there as an accepted batch with nothing in it for it, so its
+/// sequence carries on and the edits after it apply.
+#[test]
+fn a_review_only_batch_is_an_empty_delta_for_a_peer_that_was_away() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let (old_id, out) = s.join(hello_of("0.18.0 signals hosting comments packed")).unwrap();
+    let mut old = {
+        let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+        Client::join(welcome).unwrap()
+    };
+    assert_eq!(old.id(), old_id);
+
+    // One ordinary edit, so the peer's resume point sits before the review-only batch.
+    let msg = edit(&mut capable, |d| {
+        d.create(frame, NodeKind::Rectangle, "Before", 0.0, 0.0, 10.0, 10.0).unwrap();
+    });
+    let out = s.receive(capable.id(), msg);
+    for m in for_client(&out, capable.id()) {
+        capable.receive(m, &NoRecompute).unwrap();
+    }
+    for m in for_client(&out, old.id()) {
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    assert_eq!(old.seq(), 1);
+
+    // It drops; only the review settings change while it is away.
+    old.disconnect();
+    let msg = edit(&mut capable, |d| d.design_review.grid = 8.0);
+    let out = s.receive(capable.id(), msg);
+    for m in for_client(&out, capable.id()) {
+        capable.receive(m, &NoRecompute).unwrap();
+    }
+    assert_eq!(s.seq(), 2);
+
+    // It comes back: the delta holds the batch, empty, and its sequence carries on.
+    let ClientMsg::Hello(h) = old.reconnect(hello_of("0.18.0 signals hosting comments packed")) else {
+        panic!("not a hello");
+    };
+    let (id, out) = s.join(h).unwrap();
+    assert_eq!(id, old.id());
+    let welcome = out
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::To(to, w @ ServerMsg::Welcome { .. }) if to == id => Some(w),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no welcome"));
+    assert!(
+        matches!(&welcome, ServerMsg::Welcome { catch_up: CatchUp::Delta(list), .. } if list.len() == 1 && list[0].changes.is_empty()),
+        "{welcome:?}"
+    );
+    old.receive(welcome, &NoRecompute).unwrap();
+    assert_eq!(old.seq(), s.seq());
+
+    // And the next ordinary edit still applies.
+    let msg = edit(&mut capable, |d| {
+        d.create(frame, NodeKind::Rectangle, "After", 0.0, 20.0, 10.0, 10.0).unwrap();
+    });
+    let out = s.receive(capable.id(), msg);
+    for m in for_client(&out, old.id()) {
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    assert_eq!(old.seq(), s.seq());
+    assert_eq!(old.document().node(frame).map(|n| n.children.len()), Some(2), "both nodes are there");
+}
+
+/// Document plugin data reaches the peers that read it, never one built before it (which gets the
+/// same batch without it, still in step), and a store past the limits is refused.
+#[test]
+fn plugin_data_reaches_only_the_peers_that_read_it() {
+    let (d, _, _) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let older = client_version().replace(" plugin-data", "");
+    assert!(!crate::message::reads_plugin_data(&older) && crate::message::reads_plugin_data(&client_version()));
+    let (_, out) = s.join(hello_of(&older)).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut old = Client::join(welcome).unwrap();
+
+    let msg = edit(&mut capable, |d| {
+        d.name = "Renamed".into();
+        d.plugin_data.entry("org.example.sync".into()).or_default().insert("k".into(), "v".into());
+    });
+    let out = s.receive(capable.id(), msg);
+    let to_old = for_client(&out, old.id());
+    let is_plugin_data = |c: &&Change| matches!(c, Change::Put { entry: Entry::PluginData(..), .. });
+    assert!(!accepted_changes(&to_old).iter().any(is_plugin_data), "{to_old:?}");
+    assert_eq!(accepted_changes(&to_old).len(), 1, "the older peer still hears the rename");
+    for m in to_old {
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    assert_eq!((old.seq(), old.document().name.as_str()), (s.seq(), "Renamed"));
+    assert!(old.document().plugin_data.is_empty());
+    assert_eq!(s.document().plugin_data["org.example.sync"]["k"], "v");
+
+    // A newcomer of this build gets it in its catch-up; an older one doesn't.
+    let joined = join(&mut s);
+    assert_eq!(joined.document().plugin_data, s.document().plugin_data);
+    let (_, out) = s.join(hello_of(&older.replace(" delta-snapshot", ""))).unwrap();
+    let Some(Outgoing::To(_, ServerMsg::Welcome { catch_up: CatchUp::Snapshot(changes), .. })) = out.into_iter().next() else {
+        panic!("no snapshot")
+    };
+    assert!(!changes.iter().any(|c| is_plugin_data(&c)), "{changes:?}");
+
+    // Two people writing other keys of the same plugin at once both keep their write.
+    let mut other = joined;
+    let mine = edit(&mut capable, |d| _ = d.plugin_data.get_mut("org.example.sync").unwrap().insert("mine".into(), "1".into()));
+    let theirs = edit(&mut other, |d| _ = d.plugin_data.get_mut("org.example.sync").unwrap().insert("theirs".into(), "2".into()));
+    s.receive(capable.id(), mine);
+    s.receive(other.id(), theirs);
+    assert_eq!(s.document().plugin_data["org.example.sync"].len(), 3, "{:?}", s.document().plugin_data);
+
+    // Junk is refused: a key with a control character, a value past the limit.
+    let id = "org.example.sync".to_string();
+    for (batch_id, key, value) in [(9, "bad\u{7}", "v".to_string()), (10, "big", "x".repeat(figcraft_doc::plugin_store::MAX_PLUGIN_VALUE + 1))] {
+        let changes = vec![Change::Put { entry: Entry::PluginData(id.clone(), key.into()), value: Json::of(&value).unwrap() }];
+        let out = s.receive(capable.id(), ClientMsg::Changes { base_seq: s.seq(), batch_id, changes });
+        assert!(for_client(&out, capable.id()).iter().any(|m| matches!(m, ServerMsg::Reject { .. })), "{key}");
+    }
+    // So is a batch whose keys together pass what one plugin may keep.
+    let full = "x".repeat(figcraft_doc::plugin_store::MAX_PLUGIN_VALUE);
+    let put = |k: usize| Change::Put { entry: Entry::PluginData("org.example.full".into(), format!("k{k}")), value: Json::of(&full).unwrap() };
+    let out = s.receive(capable.id(), ClientMsg::Changes { base_seq: s.seq(), batch_id: 11, changes: (0..4).map(put).collect() });
+    assert!(for_client(&out, capable.id()).iter().any(|m| matches!(m, ServerMsg::Reject { .. })));
+    let out = s.receive(capable.id(), ClientMsg::Changes { base_seq: s.seq(), batch_id: 12, changes: (0..3).map(put).collect() });
+    assert!(!for_client(&out, capable.id()).iter().any(|m| matches!(m, ServerMsg::Reject { .. })), "three fit");
+    assert_eq!(s.document().plugin_data["org.example.sync"].len(), 3);
+    assert_eq!(s.document().plugin_data["org.example.full"].len(), 3);
+}
+
+/// A group's repeat reaches the peers that read it. One built before it gets the same batches
+/// without the repeat (still in step), and a catch-up it can decode: never a delta snapshot.
+#[test]
+fn a_repeat_reaches_only_the_peers_that_read_it() {
+    use figcraft_doc::{Repeat, RepeatKind};
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let older = client_version().replace(" repeat", "");
+    assert!(!crate::message::reads_repeat(&older) && crate::message::reads_repeat(&client_version()));
+    let (_, out) = s.join(hello_of(&older)).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut old = Client::join(welcome).unwrap();
+    let is_repeat = |c: &&Change| match c {
+        Change::Set { prop, .. } => *prop == Prop::Repeat,
+        Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Repeat),
+        _ => false,
+    };
+    let rep = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 8, offset: 30.0 }));
+
+    // A new repeated group, then a repeat put on a layer that is already there.
+    let mut group = None;
+    let msg = edit(&mut capable, |d| {
+        let g = d.create(frame, NodeKind::Group, "Ring", 0.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(g).unwrap().repeat = rep.clone();
+        group = Some(g);
+    });
+    let group = group.unwrap();
+    for m in for_client(&s.receive(capable.id(), msg), old.id()) {
+        assert!(!accepted_changes(std::slice::from_ref(&m)).iter().any(is_repeat), "{m:?}");
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    let msg = edit(&mut capable, |d| d.get_mut(frame).unwrap().repeat = rep.clone());
+    for m in for_client(&s.receive(capable.id(), msg), old.id()) {
+        assert!(!accepted_changes(std::slice::from_ref(&m)).iter().any(is_repeat), "{m:?}");
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    assert_eq!(old.seq(), s.seq());
+    assert!(old.document().node(group).is_some_and(|n| n.repeat.is_none()), "the group arrives, without its repeat");
+    assert!(s.document().node(group).is_some_and(|n| n.repeat == rep));
+
+    // A newcomer of this build gets the repeats; an older one gets a catch-up without them,
+    // and no delta snapshot even though it announces reading those.
+    let joined = join(&mut s);
+    assert!(joined.document().node(frame).is_some_and(|n| n.repeat == rep));
+    assert!(crate::message::reads_delta_snapshot(&older));
+    let (_, out) = s.join(hello_of(&older)).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let ServerMsg::Welcome { catch_up, .. } = &welcome else { panic!("not a welcome") };
+    let base = match catch_up {
+        CatchUp::Lean { base, .. } => base.as_ref(),
+        c => c,
+    };
+    assert!(!matches!(base, CatchUp::DeltaSnapshot(_)), "{base:?}");
+    let late = Client::join(welcome).unwrap();
+    assert!(late.document().node(group).is_some_and(|n| n.repeat.is_none()));
+    assert!(late.document().node(frame).is_some_and(|n| n.repeat.is_none()));
+}
+
+/// A refused batch's repair reaches a peer built before repeats in a form it reads: a repeated
+/// group its refused deletion brings back comes without its repeat, and the peer applies it.
+#[test]
+fn a_repair_for_an_older_peer_leaves_out_the_repeat() {
+    use figcraft_doc::{Repeat, RepeatKind};
+    let (mut d, page, frame) = doc();
+    let group = d.create(page, NodeKind::Group, "Ring", 200.0, 0.0, 10.0, 10.0).unwrap();
+    d.create(group, NodeKind::Rectangle, "Petal", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(group).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 8, offset: 30.0 }));
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let older = client_version().replace(" repeat", "");
+    let (_, out) = s.join(hello_of(&older)).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut old = Client::join(welcome).unwrap();
+
+    // The frame goes; meanwhile the older peer deletes the repeated group and adds a layer to the
+    // frame, so its whole batch is refused and the group has to come back.
+    let del = edit(&mut capable, |d| d.remove(frame).unwrap());
+    let mine = edit(&mut old, |d| {
+        d.remove(group).unwrap();
+        d.create(frame, NodeKind::Rectangle, "R", 0.0, 0.0, 5.0, 5.0).unwrap();
+    });
+    let out_del = s.receive(capable.id(), del);
+    let out_old = s.receive(old.id(), mine);
+    let [Outgoing::To(_, ServerMsg::Reject { fixes, .. })] = out_old.as_slice() else { panic!("{out_old:?}") };
+    let has_repeat = |c: &Change| match c {
+        Change::Set { prop, .. } => *prop == Prop::Repeat,
+        Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Repeat),
+        _ => false,
+    };
+    assert!(fixes.iter().any(|c| matches!(c, Change::Create { id, .. } if *id == group)), "the group comes back: {fixes:?}");
+    assert!(!fixes.iter().any(has_repeat), "{fixes:?}");
+    for m in for_client(&out_del, old.id()).into_iter().chain(for_client(&out_old, old.id())) {
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    assert_eq!(old.pending(), 0);
+    assert!(old.document().node(group).is_some_and(|n| n.repeat.is_none()), "back, without its repeat");
+}
+
+/// A peer built before repeats deletes a repeated group and undoes it: its restoration can't carry
+/// the repeat, so the server gives it back from the deleted group, and the group returns repeated
+/// for everyone who reads repeats (a restart in between included).
+#[test]
+fn an_older_peers_undo_brings_a_repeated_group_back_repeated() {
+    use figcraft_doc::{Repeat, RepeatKind};
+    let (mut d, page, _) = doc();
+    let group = d.create(page, NodeKind::Group, "Ring", 200.0, 0.0, 10.0, 10.0).unwrap();
+    d.create(group, NodeKind::Rectangle, "Petal", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let rep = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 8, offset: 30.0 }));
+    d.get_mut(group).unwrap().repeat = rep.clone();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let older = client_version().replace(" repeat", "");
+    let (_, out) = s.join(hello_of(&older)).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut old = Client::join(welcome).unwrap();
+    let deliver = |c: &mut Client, out: &[Outgoing]| {
+        for m in for_client(out, c.id()) {
+            c.receive(m, &NoRecompute).unwrap();
+        }
+    };
+
+    let msg = edit(&mut old, |d| d.remove(group).unwrap());
+    let out = s.receive(old.id(), msg);
+    deliver(&mut capable, &out);
+    deliver(&mut old, &out);
+    assert!(s.document().node(group).is_none());
+    // Saved and restored meanwhile: the deleted group's repeat is kept with the session.
+    let mut s = Server::restore(s.state().unwrap(), "tok", Limits::default()).unwrap();
+    for c in [&capable, &old] {
+        let version = if c.id() == old.id() { older.clone() } else { client_version() };
+        s.join(Hello { resume: Some(c.resume()), ..hello_of(&version) }).unwrap();
+    }
+
+    let msgs = old.undo(&NoRecompute).unwrap();
+    let undo = msgs.into_iter().find(|m| matches!(m, ClientMsg::Changes { .. })).expect("the undo batch");
+    let out = s.receive(old.id(), undo);
+    assert_eq!(s.document().node(group).map(|n| n.repeat.clone()), Some(rep.clone()), "back with its repeat");
+    deliver(&mut capable, &out);
+    assert_eq!(capable.document().node(group).map(|n| n.repeat.clone()), Some(rep), "for the peers that read it too");
+}
+
+/// The shared-branch counterpart: an older peer deletes a repeated group on a branch and undoes
+/// it with a restoration that can't carry the repeat; the branch's tombstone gives it back, after
+/// a save and restore too.
+#[test]
+fn an_older_peers_branch_undo_brings_a_repeated_group_back_repeated() {
+    use crate::message::{BranchEvent, BranchReq};
+    use figcraft_doc::{Repeat, RepeatKind};
+    let (d, page, _) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let capable = join(&mut s);
+    let branch = |changes: Vec<Change>| ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes }));
+    let create_branch = ClientMsg::Branch(Box::new(BranchReq::Create {
+        id: "b1".into(),
+        name: "B".into(),
+        time: 1_700_000_000,
+        base_seq: s.seq(),
+        base_diff: Vec::new(),
+        head_diff: Vec::new(),
+    }));
+    s.receive(capable.id(), create_branch);
+    let rep = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 8, offset: 30.0 }));
+    let group = NodeId((u64::from(capable.id()) << 32) | 500);
+    let create = |repeat: bool| {
+        let mut props =
+            vec![(Prop::Name, Json::of("Ring").unwrap()), (Prop::Width, Json::of(&10.0f64).unwrap()), (Prop::Height, Json::of(&10.0f64).unwrap())];
+        if repeat {
+            props.push((Prop::Repeat, Json::of(&rep).unwrap()));
+        }
+        Change::Create { id: group, kind: Json::of(&NodeKind::Group).unwrap(), parent: Some(page), position: "a0".into(), props }
+    };
+    s.receive(capable.id(), branch(vec![create(true)]));
+    let older = client_version().replace(" repeat", "");
+    let (old, _) = s.join(hello_of(&older)).unwrap();
+    s.receive(old, branch(vec![Change::Delete { id: group }]));
+
+    // Saved and restored meanwhile: the branch's repeat tombstone is kept with the session.
+    let mut s = Server::restore(s.state().unwrap(), "tok", Limits::default()).unwrap();
+    let capable = join(&mut s);
+    let (old, _) = s.join(hello_of(&older)).unwrap();
+
+    let out = s.receive(old, branch(vec![create(false)]));
+    let has_repeat = |changes: &[Change]| {
+        changes.iter().any(|c| matches!(c, Change::Create { id, props, .. } if *id == group && props.iter().any(|(p, v)| *p == Prop::Repeat && *v == Json::of(&rep).unwrap())))
+    };
+    let for_capable: Vec<Change> = for_client(&out, capable.id())
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMsg::Branch(ev) => match *ev {
+                BranchEvent::Edited { changes, .. } => Some(changes),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(has_repeat(&for_capable), "the branch's peers get the group back repeated: {out:?}");
+    let saved = s.state().unwrap();
+    assert!(has_repeat(&saved.branches[0].head_diff), "and so does the branch's head: {:?}", saved.branches[0].head_diff);
 }

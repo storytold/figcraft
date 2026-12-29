@@ -18,7 +18,7 @@ use crate::{Options, Retained, View, Work, render_view, render_view_single};
 const RUNS: u32 = 8;
 
 /// Stripes, a card under the pane and the glass pane: (document, page, pane, card).
-fn scene() -> (Document, NodeId, NodeId, NodeId) {
+pub(crate) fn scene() -> (Document, NodeId, NodeId, NodeId) {
     let mut d = Document::new("glass bench");
     let p = d.first_page().unwrap();
     let colours = ["E03030", "2040E0", "20C060", "F0C830"].map(|h| Color::from_hex(h).unwrap());

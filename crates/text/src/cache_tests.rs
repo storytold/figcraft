@@ -34,3 +34,15 @@ fn clearing_bumps_the_generation() {
     clear_layout_cache();
     assert!(layout_generation() > g);
 }
+
+#[test]
+fn a_layout_begun_before_the_fonts_changed_is_not_kept() {
+    let t = TextData::new("Laid out with the fonts of before");
+    let started = layout_generation();
+    let stale = Arc::new(crate::layout(&t, None, None));
+    // Fonts change (and the cache clears) while that layout was being made.
+    clear_layout_cache();
+    let kept = crate::store_layout(crate::fingerprint(&t, None, None), &t, (None, None), stale.clone(), started);
+    assert!(Arc::ptr_eq(&stale, &kept), "the caller still gets its layout");
+    assert!(!Arc::ptr_eq(&stale, &layout_cached(&t, None, None)), "but later lookups don't");
+}

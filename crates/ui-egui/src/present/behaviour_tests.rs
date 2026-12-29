@@ -122,6 +122,22 @@ fn one_interaction(trigger: Value, transition: Value, ms: u32) -> (Harness, Node
 }
 
 #[test]
+fn arrow_key_triggers_override_default_frame_navigation() {
+    // Skipping a frame distinguishes the configured action from default frame navigation.
+    for (name, key) in [("ArrowRight", Key::ArrowRight), ("ArrowLeft", Key::ArrowLeft), ("ArrowUp", Key::ArrowUp), ("ArrowDown", Key::ArrowDown)] {
+        let mut s = Session::new();
+        let a = frame(&mut s, "A", 0.0, 300.0, 400.0);
+        frame(&mut s, "B", 400.0, 300.0, 400.0);
+        let c = frame(&mut s, "C", 800.0, 300.0, 400.0);
+        on(&mut s, a, json!({"type": "keyPress", "key": name}), json!({"type": "navigate", "dest": c}), json!({"type": "instant"}), 0);
+        let mut u = Harness::new(s);
+        u.run("proto.present", json!({"start": a}));
+        u.key(pos2(720.0, 470.0), key);
+        assert_eq!(presenter(&u)["current"], json!(c), "{name}");
+    }
+}
+
+#[test]
 fn triggers_fire_on_their_gesture() {
     let instant = json!({"type": "instant"});
     let push_left = json!({"type": "push", "direction": "left"});
@@ -301,6 +317,25 @@ fn an_overlays_after_delay_counts_from_when_it_opens() {
     // Each time it opens its timer starts again.
     assert!(act(&mut p, open(toast, true), 10.0));
     assert_eq!(due(&p, 10.5).map(|x| x.1), Some(0.3));
+}
+
+#[test]
+fn frame_steps_and_history_share_the_prototypes_start() {
+    let (doc, [a, b, c, _, last]) = screens();
+    let mut p = player(doc, b);
+    assert!(p.step_frame(true, 1.0));
+    assert_eq!(p.current, c);
+    // A hotspot skips back to A. Back should return to C, not the adjacent frame.
+    assert!(act(&mut p, Action::Navigate { dest: a, preserve_scroll: false }, 2.0));
+    p.back(3.0);
+    assert_eq!(p.current, c);
+    p.restart(p.start(), 4.0);
+    p.back(5.0);
+    assert_eq!(p.current, b);
+    assert!(act(&mut p, Action::Navigate { dest: last, preserve_scroll: false }, 6.0));
+    assert!(!p.step_frame(true, 7.0));
+    p.back(8.0);
+    assert_eq!(p.current, b);
 }
 
 #[test]
@@ -571,4 +606,343 @@ fn a_drag_started_transition_follows_the_pointer() {
     u.frame(vec![button(at - vec2(150.0, 0.0), false, Modifiers::NONE)]);
     u.frames(30, Vec::new);
     assert_eq!(progress(&u), None, "finished");
+}
+
+/// A Button set (Default ↔ a wider Focus on mouse enter/leave) inside an auto layout Wrapper main,
+/// placed on Screen; `delete_main` deletes the Wrapper main first. Fires enter then leave on the
+/// nested copy: it shows each variant and the placed Wrapper follows its width.
+fn nested_change_to_and_back(delete_main: bool) {
+    let mut s = Session::new();
+    let variants: Vec<NodeId> = [("Default", "#000000", 100), ("Focus", "#FF0000", 160)]
+        .iter()
+        .enumerate()
+        .map(|(k, (state, stroke, width))| {
+            let f = id(&ex(
+                &mut s,
+                "frame.create",
+                json!({"x": k as f64 * 200.0, "y": 600, "width": width, "height": 40, "name": format!("State={state}")}),
+            ));
+            ex(&mut s, "node.set", json!({"id": f, "props": {"stroke": stroke, "strokeWeight": 3}}));
+            id(&ex(&mut s, "component.create", json!({"ids": [f]})))
+        })
+        .collect();
+    let set = id(&ex(&mut s, "component.combineVariants", json!({"ids": variants.clone()})));
+    let instant = json!({"type": "instant"});
+    on(&mut s, variants[0], json!({"type": "mouseEnter"}), json!({"type": "changeTo", "dest": variants[1]}), instant.clone(), 0);
+    on(&mut s, variants[1], json!({"type": "mouseLeave"}), json!({"type": "changeTo", "dest": variants[0]}), instant, 0);
+    // Inside another main, so the placed copy's source is a layer, not a variant.
+    let wrapper = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 800, "width": 200, "height": 100, "name": "Wrapper"})));
+    ex(&mut s, "instance.create", json!({"component": set, "x": 20, "y": 20, "parent": wrapper}));
+    ex(&mut s, "layout.add", json!({"ids": [wrapper]}));
+    let wrapper = id(&ex(&mut s, "component.create", json!({"ids": [wrapper]})));
+    let screen = frame(&mut s, "Screen", 0.0, 400.0, 300.0);
+    let placed = id(&ex(&mut s, "instance.create", json!({"component": wrapper, "x": 20, "y": 20, "parent": screen})));
+    let copy = s.doc().unwrap().node(placed).unwrap().children[0];
+    if delete_main {
+        ex(&mut s, "edit.delete", json!({"ids": [wrapper]}));
+    }
+    let mut p = player(s.doc().unwrap().clone(), screen);
+    let strokes = |p: &Presenter, n: NodeId| p.doc.as_ref().and_then(|d| d.node(n)).map(|n| n.strokes.clone());
+    let width = |p: &Presenter| p.doc.as_ref().and_then(|d| d.node(placed)).map_or(0.0, |n| n.width);
+    let narrow = width(&p);
+    assert!(p.fire(copy, 0, None, 1.0), "enter");
+    assert_eq!(strokes(&p, copy), strokes(&p, variants[1]), "entered: Focus");
+    assert!(width(&p) > narrow, "the wrapper hugs the wider Focus");
+    assert!(p.fire(copy, 0, None, 2.0), "leave");
+    assert_eq!(strokes(&p, copy), strokes(&p, variants[0]), "left: Default again");
+    assert!((width(&p) - narrow).abs() < 1e-6, "the wrapper hugs Default again");
+}
+
+#[test]
+fn a_nested_instance_changed_back_shows_its_variant() {
+    nested_change_to_and_back(false);
+}
+
+#[test]
+fn a_nested_instance_whose_outer_main_is_deleted_still_changes_and_back() {
+    nested_change_to_and_back(true);
+}
+
+fn press(u: &mut Harness, key: Key) {
+    let k = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    u.frame(vec![k(true), k(false)]);
+}
+
+/// The AccessKit tree the next frame writes.
+fn ax_tree(u: &mut Harness) -> Vec<(egui::accesskit::NodeId, egui::accesskit::Node)> {
+    u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes
+}
+
+/// The controls `labels` name, and the order the screen reader reads them in: as children of the
+/// player's part of the tree.
+fn read_order(u: &mut Harness, labels: &[&str]) -> (Vec<egui::accesskit::NodeId>, Vec<String>) {
+    let nodes = ax_tree(u);
+    let find = |label: &&str| nodes.iter().find(|(_, n)| n.label() == Some(*label)).unwrap_or_else(|| panic!("{label:?} is read")).0;
+    let controls: Vec<_> = labels.iter().map(find).collect();
+    let label_of = |id: &egui::accesskit::NodeId| nodes.iter().find(|(n, _)| n == id).and_then(|(_, n)| n.label()).unwrap_or_default().to_string();
+    let siblings = nodes.iter().find(|(_, n)| n.children().contains(&controls[0])).map(|(_, n)| n.children().to_vec()).expect("a parent");
+    (controls, siblings.iter().map(label_of).filter(|l| labels.contains(&l.as_str())).collect())
+}
+
+fn focused_node(u: &Harness) -> Option<egui::accesskit::NodeId> {
+    u.ctx.memory(|m| m.focused()).map(|f| egui::accesskit::NodeId::from(f.value()))
+}
+
+/// Tab until each of `controls` had the keyboard, and the order they had it in (the window's tab
+/// bar and the player's own bar come first).
+fn tab_through(u: &mut Harness, controls: &[egui::accesskit::NodeId]) -> Vec<egui::accesskit::NodeId> {
+    let mut order = vec![];
+    for _ in 0..50 {
+        if order.len() == controls.len() {
+            break;
+        }
+        press(u, Key::Tab);
+        u.frame(vec![]);
+        if let Some(f) = focused_node(u).filter(|f| controls.contains(f) && !order.contains(f)) {
+            order.push(f);
+        }
+    }
+    order
+}
+
+/// Accessible prototypes: the screen's click hotspots are controls in layer order (as the Layers
+/// panel lists them, top first, and an auto-layout frame's in its layout order; a fixed layer where
+/// the designer put it, not where the player raises it), a click that navigates (or opens a link) a
+/// link and any other a button, named by their layers. Hidden layers and other triggers aren't.
+/// Tab reaches them, Enter or Space activates the focused one, and a screen reader's click
+/// activates any. The prototype keeps its keys while one has the keyboard.
+#[test]
+fn click_hotspots_are_links_and_buttons_the_keyboard_and_screen_readers_activate() {
+    use egui::accesskit::{Action as AxAction, ActionRequest, Role, TreeId};
+    let mut s = Session::new();
+    let (a, b) = (frame(&mut s, "A", 0.0, 400.0, 300.0), frame(&mut s, "B", 500.0, 400.0, 300.0));
+    let menu = frame(&mut s, "Menu", 1000.0, 100.0, 100.0);
+    let instant = json!({"type": "instant"});
+    // Arrow down is the prototype's; arrow right steps to the next frame (B).
+    on(&mut s, a, json!({"type": "keyPress", "key": "ArrowDown"}), json!({"type": "navigate", "dest": menu}), instant.clone(), 0);
+    let click = |s: &mut Session, layer: NodeId, action: Value| on(s, layer, json!({"type": "onClick"}), action, instant.clone(), 0);
+    let go = rect(&mut s, "Go to B", a, [20.0, 20.0, 80.0, 40.0]);
+    click(&mut s, go, json!({"type": "navigate", "dest": b}));
+    let open = rect(&mut s, "Open menu", a, [20.0, 100.0, 80.0, 40.0]);
+    click(&mut s, open, json!({"type": "openOverlay", "dest": menu}));
+    let pinned = rect(&mut s, "Pinned", a, [20.0, 240.0, 80.0, 40.0]);
+    click(&mut s, pinned, json!({"type": "back"}));
+    ex(&mut s, "node.set", json!({"id": pinned, "props": {"scrollPosition": "fixed"}}));
+    let list = id(&ex(&mut s, "frame.create", json!({"x": 200, "y": 100, "width": 150, "height": 100, "parent": a, "name": "List"})));
+    for (name, y) in [("First", 10.0), ("Second", 50.0)] {
+        let item = rect(&mut s, name, list, [10.0, y, 80.0, 30.0]);
+        click(&mut s, item, json!({"type": "navigate", "dest": b}));
+    }
+    ex(&mut s, "layout.add", json!({"ids": [list], "direction": "vertical"}));
+    let hidden = rect(&mut s, "Hidden", a, [120.0, 20.0, 60.0, 40.0]);
+    click(&mut s, hidden, json!({"type": "navigate", "dest": b}));
+    ex(&mut s, "object.toggleVisible", json!({"ids": [hidden]}));
+    let hover = rect(&mut s, "Hover only", a, [200.0, 20.0, 80.0, 40.0]);
+    on(&mut s, hover, json!({"type": "onHover"}), json!({"type": "navigate", "dest": b}), instant.clone(), 0);
+    // Brought from the bottom of the stack to its top: first in the Layers panel.
+    ex(&mut s, "arrange.front", json!({"ids": [go]}));
+    let expected = ["Go to B", "First", "Second", "Pinned", "Open menu"];
+
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let nodes = ax_tree(&mut u);
+    let find = |label: &str| nodes.iter().find(|(_, n)| n.label() == Some(label)).map(|(_, n)| n);
+    let l = find("Go to B").expect("the navigation hotspot is read");
+    let o = find("Open menu").expect("the overlay opener is read");
+    assert_eq!((l.role(), o.role()), (Role::Link, Role::Button));
+    assert!(l.supports_action(AxAction::Click) && o.supports_action(AxAction::Click), "both can be clicked by a screen reader");
+    assert!(find("Hidden").is_none() && find("Hover only").is_none(), "hidden layers and other triggers aren't controls");
+    let (controls, read) = read_order(&mut u, &expected);
+    assert_eq!(read, expected, "read in layer order");
+    assert_eq!(tab_through(&mut u, &controls), controls, "Tab reaches them all, in layer order");
+
+    // With a hotspot holding the keyboard, the prototype's arrow key plays, and so does stepping
+    // with an arrow it doesn't use; R restarts.
+    press(&mut u, Key::ArrowDown);
+    u.frame(vec![]);
+    assert_eq!(screen_name(&u), "Menu", "the prototype's arrow key plays");
+    press(&mut u, Key::R);
+    u.frame(vec![]);
+    assert_eq!(screen_name(&u), "A");
+    tab_through(&mut u, &controls[..1]);
+    assert_eq!(focused_node(&u), Some(controls[0]));
+    press(&mut u, Key::ArrowRight);
+    u.frame(vec![]);
+    assert_eq!(screen_name(&u), "B", "an arrow the prototype doesn't use steps to the next frame");
+    press(&mut u, Key::R);
+    u.frame(vec![]);
+    assert_eq!(screen_name(&u), "A", "R restarts");
+
+    // Enter on the last, the overlay opener, opens its overlay.
+    let opener = controls[controls.len() - 1];
+    tab_through(&mut u, &[opener]);
+    assert_eq!(focused_node(&u), Some(opener));
+    press(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert_eq!(presenter(&u)["overlays"], json!([menu]), "Enter opens the overlay");
+    assert_eq!(screen_name(&u), "A");
+
+    // After a restart, a screen reader's click on the link follows it.
+    press(&mut u, Key::R);
+    u.frame(vec![]);
+    assert_eq!(presenter(&u)["overlays"], json!([]));
+    let link = ax_tree(&mut u).into_iter().find(|(_, n)| n.label() == Some("Go to B")).expect("the link").0;
+    u.frame(vec![Event::AccessKitActionRequest(ActionRequest { action: AxAction::Click, target_tree: TreeId::ROOT, target_node: link, data: None })]);
+    u.frame(vec![]);
+    assert_eq!(screen_name(&u), "B", "the screen reader's click navigates");
+}
+
+/// A grid's hotspots are read and tabbed through by the cells they take, row by row, whatever
+/// their order in the layer list; a layer without a name is named by its kind.
+#[test]
+fn grid_hotspots_follow_their_cells_and_unnamed_ones_are_named_by_kind() {
+    let mut s = Session::new();
+    let (a, b) = (frame(&mut s, "A", 0.0, 400.0, 300.0), frame(&mut s, "B", 500.0, 400.0, 300.0));
+    let click = |s: &mut Session, layer: NodeId| {
+        on(s, layer, json!({"type": "onClick"}), json!({"type": "navigate", "dest": b}), json!({"type": "instant"}), 0);
+    };
+    let grid = id(&ex(&mut s, "frame.create", json!({"x": 20, "y": 20, "width": 300, "height": 100, "parent": a, "name": "Grid"})));
+    let right = rect(&mut s, "Right", grid, [10.0, 10.0, 80.0, 40.0]);
+    let left = rect(&mut s, "Left", grid, [150.0, 10.0, 80.0, 40.0]);
+    ex(&mut s, "layout.add", json!({"ids": [grid], "direction": "grid"}));
+    ex(&mut s, "node.set", json!({"id": grid, "props": {"gridColumns": 2, "gridRows": 1}}));
+    for (layer, column) in [(right, 1), (left, 0)] {
+        click(&mut s, layer);
+        ex(&mut s, "node.set", json!({"id": layer, "props": {"gridColumn": column, "gridRow": 0}}));
+    }
+    assert_eq!(s.doc().unwrap().node(grid).unwrap().children, [right, left], "listed against their cells");
+    // Above the grid in the stack: read first.
+    let unnamed = rect(&mut s, "Unnamed", a, [20.0, 200.0, 80.0, 40.0]);
+    click(&mut s, unnamed);
+    ex(&mut s, "node.set", json!({"id": unnamed, "props": {"name": ""}}));
+    assert_eq!(s.doc().unwrap().node(unnamed).unwrap().name, "");
+
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let expected = ["Rectangle", "Left", "Right"];
+    let (controls, read) = read_order(&mut u, &expected);
+    assert_eq!(read, expected, "the unnamed layer is named by its kind; the grid's by their cells");
+    assert_eq!(tab_through(&mut u, &controls), controls, "Tab follows the same order");
+}
+
+/// A sidebar on Utilities contains a button instance. Even on the second destination its
+/// variant's artwork is drawn and its inherited action responds to an actual pointer click.
+#[test]
+fn cross_page_nested_sidebar_renders_and_navigates_from_each_screen() {
+    let mut s = Session::new();
+    let materials = frame(&mut s, "List", 0.0, 300.0, 220.0);
+    let details = frame(&mut s, "Details", 350.0, 300.0, 220.0);
+    let open = rect(&mut s, "Open", materials, [140.0, 40.0, 60.0, 30.0]);
+    ex(&mut s, "proto.interaction.add", json!({"id":open, "dest":details}));
+    ex(&mut s, "page.add", json!({"name":"Locations"}));
+    let locations = frame(&mut s, "List", 500.0, 300.0, 220.0);
+    ex(&mut s, "page.add", json!({"name":"Utilities"}));
+    let mut variant = |state, x| {
+        let f = frame(&mut s, state, x, 80.0, 30.0);
+        ex(&mut s, "node.set", json!({"id":f, "props":{"fills":[{"type":"solid","color":"#FF0000"}]}}));
+        id(&ex(&mut s, "component.create", json!({"ids":[f]})))
+    };
+    let normal = variant("State=Normal", 0.0);
+    let active = variant("State=Active", 100.0);
+    let set = id(&ex(&mut s, "component.combineVariants", json!({"ids":[normal,active]})));
+    let side = frame(&mut s, "Sidebar", 500.0, 100.0, 220.0);
+    ex(&mut s, "instance.create", json!({"component":set,"parent":side,"x":8,"y":12}));
+    let main = id(&ex(&mut s, "component.create", json!({"ids":[side]})));
+    let mut place = |screen| id(&ex(&mut s, "instance.create", json!({"component":main,"parent":screen,"x":0,"y":0})));
+    place(materials);
+    let panel = place(details);
+    let away = place(locations);
+    // Wire the mains after placement. The nested button wins over the sidebar underneath it.
+    ex(&mut s, "proto.interaction.add", json!({"id":normal,"dest":locations}));
+    ex(&mut s, "proto.interaction.add", json!({"id":main,"dest":materials}));
+    let nested = s.doc().unwrap().node(panel).unwrap().children[0];
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start":materials}));
+    let click = |u: &mut Harness, layer| {
+        let at = hotspot(u, layer);
+        Gesture::Click.play(u, at);
+        u.frames(2, Vec::new);
+    };
+    for (button, screen) in [(open, details), (nested, locations)] {
+        click(&mut u, button);
+        assert_eq!(presenter(&u)["current"], json!(screen));
+        let p = u.app.ui.present.as_ref().unwrap();
+        let img = &p.uploaded.iter().find(|(id, _)| *id == Some(screen)).expect("destination rendered").1;
+        assert!(img.pixels.iter().any(|c| c.r() > 200 && c.g() < 60 && c.b() < 60), "the nested red button is visible");
+    }
+    click(&mut u, away);
+    assert_eq!(presenter(&u)["current"], json!(materials));
+}
+
+#[test]
+fn cross_page_fullscreen_keeps_the_flow_device_variables_and_back_stack() {
+    let mut s = Session::new();
+    let owner = s.page().unwrap();
+    ex(&mut s, "proto.settings", json!({"width":280,"height":200,"responsive":true}));
+    let a = frame(&mut s, "Materials", 0.0, 300.0, 220.0);
+    ex(&mut s, "page.add", json!({"name":"Locations"}));
+    let b = frame(&mut s, "Locations", 0.0, 400.0, 320.0);
+    let back = rect(&mut s, "Back", b, [140.0, 20.0, 40.0, 40.0]);
+    let edit_page = id(&ex(&mut s, "page.add", json!({"name":"Dashboard"})));
+    let c = frame(&mut s, "Dashboard", 0.0, 320.0, 240.0);
+    ex(&mut s, "variable.createCollection", json!({"name":"Session","modes":["Default"]}));
+    ex(&mut s, "variable.create", json!({"collection":"Session","name":"count","type":"number","value":0}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id":a,"actions":[{"type":"setVariable","variable":"count","value":1},{"type":"navigate","dest":b}],
+        "transition":{"type":"dissolve"},"durationMs":200}),
+    );
+    ex(&mut s, "proto.interaction.add", json!({"id":b,"dest":c}));
+    for layer in [back, c] {
+        ex(&mut s, "proto.interaction.add", json!({"id":layer,"action":{"type":"back"}}));
+    }
+    s.set_selection(vec![c]);
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start":a}));
+    u.run("proto.presentOptions", json!({"scale":"actual","hotspotHints":false}));
+    let start = presenter(&u);
+    let tab = u.app.ui.present_active;
+    let fullscreen = |out: &egui::FullOutput| {
+        out.viewport_output.values().flat_map(|v| &v.commands).find_map(|c| match c {
+            egui::ViewportCommand::Fullscreen(on) => Some(*on),
+            _ => None,
+        })
+    };
+    let toggle = Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    assert_eq!(fullscreen(&u.frame_output(vec![toggle])), Some(true));
+    u.fullscreen = Some(true);
+    for (hot, dest, history) in [(a, b, vec![a]), (b, c, vec![a, b]), (c, b, vec![a]), (back, a, vec![])] {
+        let at = hotspot(&u, hot);
+        for events in [vec![Event::PointerMoved(at)], vec![button(at, true, Modifiers::NONE)], vec![button(at, false, Modifiers::NONE)], vec![]] {
+            let out = u.frame_output(events);
+            assert_eq!(fullscreen(&out), None, "no fullscreen change during navigation");
+        }
+        let p = u.app.ui.present.as_ref().unwrap();
+        if hot == a || hot == back {
+            assert!(p.anim.as_ref().is_some_and(|anim| anim.transition == Transition::Dissolve));
+        }
+        let doc = p.doc.as_ref().unwrap();
+        let count = &doc.variables.get("count").unwrap().id;
+        assert_eq!(doc.variables.resolve(count, &Default::default()), Some(figcraft_doc::VariableValue::Number(1.0)));
+        u.time += 1.0;
+        u.frames(2, Vec::new);
+        let shown = presenter(&u);
+        assert_eq!(shown["current"], json!(dest));
+        assert_eq!(shown["history"], json!(history));
+        for field in ["device", "viewport", "scale", "zoom", "responsive", "frameSize", "hotspotHints"] {
+            assert_eq!(shown[field], start[field], "{field}");
+        }
+        assert_eq!(u.app.ui.present_active, tab);
+        assert_eq!(u.app.session.page().unwrap(), edit_page);
+        assert_eq!(u.app.session.selection(), [c]);
+    }
+    let mut p = u.app.ui.present.take().unwrap();
+    super::choose_device(&mut u.app, &mut p, "None");
+    assert!(super::page_settings(u.app.session.doc().unwrap(), owner).device().is_none());
+    assert_eq!(u.app.session.page().unwrap(), edit_page);
 }

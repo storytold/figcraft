@@ -1,0 +1,114 @@
+//! `file.exportLayers {layout}` (#1689): PNGs in the folders Flutter, iOS and Android projects read.
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+
+use crate::Session;
+use crate::params::id_of;
+use figcraft_doc::NodeId;
+
+fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
+    s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
+}
+
+/// A 24 × 16 rectangle named `name`.
+fn layer(s: &mut Session, name: &str) -> NodeId {
+    let r = ex(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 24, "height": 16}));
+    let id = id_of(&r["id"]).unwrap();
+    ex(s, "node.set", json!({"id": id, "props": {"name": name}}));
+    id
+}
+
+fn names(r: &Value) -> Vec<&str> {
+    r["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect()
+}
+
+fn data(r: &Value, name: &str) -> Vec<u8> {
+    let f = r["files"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("{name} in {r}"));
+    base64::engine::general_purpose::STANDARD.decode(f["data"].as_str().unwrap()).unwrap()
+}
+
+fn png_width(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[16], b[17], b[18], b[19]])
+}
+
+/// The widths of `files` in order, each wider than the one before.
+fn assert_wider(r: &Value, files: &[&str]) {
+    let widths: Vec<u32> = files.iter().map(|f| png_width(&data(r, f))).collect();
+    assert!(widths.windows(2).all(|w| w[0] < w[1]), "{files:?} grow with the scale: {widths:?}");
+}
+
+#[test]
+fn flutter_puts_the_larger_scales_in_folders_beside_the_1x_file() {
+    let mut s = Session::new();
+    let id = layer(&mut s, "icons/Home Icon");
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [id], "layout": "flutter"}));
+    let files = ["icons/home_icon.png", "icons/2.0x/home_icon.png", "icons/3.0x/home_icon.png"];
+    assert_eq!(names(&r), files);
+    assert_wider(&r, &files);
+}
+
+#[test]
+fn ios_writes_an_image_set_with_its_contents_list() {
+    let mut s = Session::new();
+    let id = layer(&mut s, "HomeIcon");
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [id], "layout": "ios"}));
+    let set = "home_icon.imageset";
+    let files = [format!("{set}/home_icon.png"), format!("{set}/home_icon@2x.png"), format!("{set}/home_icon@3x.png")];
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    assert_wider(&r, &files);
+    let contents: Value = serde_json::from_slice(&data(&r, &format!("{set}/Contents.json"))).unwrap();
+    let listed: Vec<String> = contents["images"].as_array().unwrap().iter().map(|i| format!("{set}/{}", i["filename"].as_str().unwrap())).collect();
+    assert_eq!(listed, files, "Contents.json lists every image of the set");
+    assert!(contents["images"].as_array().unwrap().iter().all(|i| i["idiom"] == "universal"));
+}
+
+#[test]
+fn android_writes_one_density_folder_each_and_names_resources_it_accepts() {
+    let mut s = Session::new();
+    let a = layer(&mut s, "Home / Icon");
+    let b = layer(&mut s, "Home Icon");
+    let digits = layer(&mut s, "2x Badge!");
+    let none = layer(&mut s, "ホーム");
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [a, b, digits, none], "layout": "android"}));
+    let densities = ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"];
+    let first: Vec<String> = densities.iter().map(|d| format!("drawable-{d}/home_icon.png")).collect();
+    assert_wider(&r, &first.iter().map(String::as_str).collect::<Vec<_>>());
+    let resources: std::collections::BTreeSet<&str> = names(&r).iter().map(|n| n.rsplit('/').next().unwrap().trim_end_matches(".png")).collect();
+    assert_eq!(resources.len(), 4, "a repeated name gets a number, so no file is overwritten: {resources:?}");
+    for name in resources {
+        assert!(name.starts_with(|c: char| c.is_ascii_lowercase()), "{name} starts with a letter");
+        assert!(name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'), "{name}");
+    }
+}
+
+#[test]
+fn a_layout_zips_like_the_flat_export() {
+    let mut s = Session::new();
+    let id = layer(&mut s, "Logo");
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [id], "layout": "ios", "zip": true}));
+    assert!(r["data"].as_str().is_some_and(|d| !d.is_empty()));
+    assert!(names(&r).contains(&"logo.imageset/Contents.json"));
+}
+
+#[test]
+fn an_unknown_layout_or_one_with_assets_is_refused() {
+    let mut s = Session::new();
+    let id = layer(&mut s, "Logo");
+    assert!(s.execute("file.exportLayers", &json!({"ids": [id], "layout": "windows"})).is_err());
+    assert!(s.execute("file.exportLayers", &json!({"ids": [id], "layout": "ios", "assets": true})).is_err());
+    // `flat` is the layers' own settings, as before: none here.
+    assert!(s.execute("file.exportLayers", &json!({"ids": [id], "layout": "flat"})).is_err());
+}
+
+#[test]
+fn an_ios_image_sets_contents_list_counts_toward_the_file_limit() {
+    // 251 image sets of four files each pass the 1000-file limit only with their Contents.json.
+    let mut s = Session::new();
+    let ids: Vec<NodeId> =
+        (0..251).map(|i| id_of(&ex(&mut s, "shape.rectangle", json!({"x": i * 12, "y": 0, "width": 10, "height": 10}))["id"]).unwrap()).collect();
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": ids, "layout": "ios", "zip": true}));
+    let (files, skipped) = (names(&r).len(), r["skipped"].as_u64().unwrap() as usize);
+    assert!(skipped > 0 && files <= 1000, "{files} files, {skipped} layers left out");
+    assert_eq!(files, 4 * (ids.len() - skipped), "every image set written is whole");
+}

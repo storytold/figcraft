@@ -153,6 +153,26 @@ fn a_vector_mask_clips_the_layers_above_it_and_isnt_drawn() {
 }
 
 #[test]
+fn a_shown_mask_draws_under_the_layers_it_clips() {
+    let (mut d, p) = doc();
+    let g = d.create(p, NodeKind::Group, "G", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let m = d.create(g, ellipse(), "Mask", 10.0, 10.0, 80.0, 80.0).unwrap();
+    {
+        let n = d.get_mut(m).unwrap();
+        n.is_mask = true;
+        n.show_mask = true;
+        n.mask_type = figcraft_doc::MaskType::Vector;
+        n.fills = vec![Paint::solid(hex("00FF00"))];
+    }
+    rect(&mut d, g, "Content", 0.0, 0.0, 100.0, 100.0, "2255FF");
+    let out = export(&d, &[g], Compat::Exact);
+    let tags: Vec<String> = elements(&out.xml).into_iter().map(|e| e.tag).collect();
+    // The mask's own path comes first, then the group it clips.
+    assert_eq!(tags, ["vector", "path", "group", "clip-path", "path"], "{}", out.xml);
+    assert!(out.xml.contains("#00FF00"), "{}", out.xml);
+}
+
+#[test]
 fn text_is_glyph_outlines_one_path_per_styled_run() {
     use figcraft_doc::{StyleRun, TextData};
     figcraft_text::scan_system_fonts();
@@ -163,7 +183,7 @@ fn text_is_glyph_outlines_one_path_per_styled_run() {
     style.fills = Some(vec![Paint::solid(hex("00FF00"))]);
     text.runs.push(StyleRun { start: 1, end: 2, style });
     text.normalize();
-    let t = d.create(p, NodeKind::Text(text), "Text", 0.0, 0.0, 100.0, 40.0).unwrap();
+    let t = d.create(p, NodeKind::Text(text.into()), "Text", 0.0, 0.0, 100.0, 40.0).unwrap();
     d.get_mut(t).unwrap().fills = vec![Paint::solid(Color::BLACK)];
     let out = export(&d, &[t], Compat::BestEffort);
     let fills: Vec<_> = paths_of(&out.xml).iter().map(|e| e.get("fillColor").unwrap().to_string()).collect();

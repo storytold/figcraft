@@ -48,14 +48,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.vote",
             "Voting session",
-            "{action: start|cast|retract|end|clear|delete, votes? (start: per person, 1–99, default 3), on? (start: all|stickies|selection; default all), ids? (start with on: selection; default the selection), id (cast, retract: the object), index (delete: which kept results, 0 the oldest), voter? (default you)} → the vote's state (as board.voteResults)  one vote at a time; others' votes show once it ends, and its results are kept in the file (the last 20 votes'); clear takes the results off the board, delete removes kept ones",
+            "{action: start|cast|retract|end|clear|delete, votes? (start: per person, 1–99, default 3), on? (start: all|stickies|selection; default all), ids? (start with on: selection; default the selection), prompt? (start: the question it asks, one line of up to 200 characters), id (cast, retract: the object), index (delete: which kept results, 0 the oldest), voter? (default you)} → the vote's state (as board.voteResults)  one vote at a time; others' votes show once it ends, and its results are kept in the file (the last 20 votes'); clear takes the results off the board, delete removes kept ones",
             false,
             vote_cmd
         ),
         spec!(
             "board.voteResults",
             "Voting results",
-            "{voter?} → {state: off|running|ended, votesPerPerson, on, by, left (your votes left), mine [{id, votes}], voters, results? [{id, name, votes, rank, voters: [{voter, name (null: someone who left the live session), votes}]}] (once ended, most votes first, with who voted for each), sessions [{index (in the kept results, 0 the oldest; null for one not kept), onBoard, ended (ms since 1970), votesPerPerson, on, by, results}] (every ended vote's results, newest first)}",
+            "{voter?} → {state: off|running|ended, votesPerPerson, on, by, prompt (null: none), left (your votes left), mine [{id, votes}], voters, results? [{id, name, votes, rank, voters: [{voter, name (null: someone who left the live session), votes}]}] (once ended, most votes first, with who voted for each), sessions [{index (in the kept results, 0 the oldest; null for one not kept), onBoard, ended (ms since 1970), votesPerPerson, on, by, prompt, results}] (every ended vote's results, newest first)}",
             false,
             |s, p| {
                 require(s, "board.voteResults")?;
@@ -256,10 +256,15 @@ fn start_vote(s: &mut Session, p: &Value, cmd: &str) -> Result<()> {
         }
         other => return Err(bad(cmd, format!("unknown `on` `{other}` (all|stickies|selection)"))),
     };
+    let prompt = match p.get("prompt") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(t)) => Vote::clean_prompt(t),
+        Some(_) => return Err(bad(cmd, "`prompt` must be text")),
+    };
     let by = crate::board::author(s);
     let doc = s.doc_mut()?;
     doc.votes.clear();
-    doc.vote = Some(Vote { per_person: per, scope, ended: false, by });
+    doc.vote = Some(Vote { per_person: per, scope, ended: false, by, prompt });
     Ok(())
 }
 
@@ -413,6 +418,11 @@ fn scope_json(scope: &VoteScope) -> Value {
     }
 }
 
+/// A vote's prompt, `null` for one without.
+fn prompt_json(vote: &Vote) -> Value {
+    if vote.prompt.is_empty() { Value::Null } else { json!(vote.prompt) }
+}
+
 fn rows_json(rows: &[ResultRow]) -> Value {
     let voters = |r: &ResultRow| r.voters.iter().map(|(key, name, n)| json!({"voter": key, "name": name, "votes": n})).collect::<Vec<_>>();
     json!(rows.iter().map(|r| json!({"id": r.id, "name": r.name, "votes": r.votes, "rank": r.rank, "voters": voters(r)})).collect::<Vec<_>>())
@@ -424,7 +434,7 @@ fn vote_json(s: &Session, who: &str) -> Result<Value> {
         .iter()
         .map(|x| {
             json!({"index": x.index, "onBoard": x.on_board, "ended": x.ended, "votesPerPerson": x.vote.per_person,
-                   "on": scope_json(&x.vote.scope), "by": x.vote.by, "results": rows_json(&x.rows)})
+                   "on": scope_json(&x.vote.scope), "by": x.vote.by, "prompt": prompt_json(&x.vote), "results": rows_json(&x.rows)})
         })
         .collect();
     let doc = s.doc()?;
@@ -438,6 +448,7 @@ fn vote_json(s: &Session, who: &str) -> Result<Value> {
         "votesPerPerson": vote.per_person,
         "on": on,
         "by": vote.by,
+        "prompt": prompt_json(vote),
         "left": vote.per_person.saturating_sub(used),
         "mine": mine.iter().map(|(id, n)| json!({"id": id, "votes": n})).collect::<Vec<_>>(),
         "voters": voters,

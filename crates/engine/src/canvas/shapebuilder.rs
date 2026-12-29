@@ -109,7 +109,9 @@ pub fn eligible(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
             out.push(id);
         }
     }
-    let ids: Vec<NodeId> = ids.iter().copied().filter(|i| doc.contains(*i)).collect();
+    // Each id counts once: a repeated group must not be walked once per repeat.
+    let mut seen = std::collections::BTreeSet::new();
+    let ids: Vec<NodeId> = ids.iter().copied().filter(|i| doc.contains(*i) && seen.insert(*i)).collect();
     let mut out = Vec::new();
     for id in roots(doc, &ids) {
         walk(doc, id, 0, &mut out);
@@ -132,8 +134,8 @@ fn world_area(doc: &Document, part: Part) -> Option<(BezPath, bool)> {
         }
         match (&n.kind, part.region) {
             (NodeKind::Vector { network }, Some(i)) => {
-                let rounded = network.rounded();
-                let net = rounded.as_ref().unwrap_or(network);
+                let drawn = figcraft_doc::geometry::drawn_network(network, n.corners.smoothing);
+                let net = drawn.as_ref();
                 let region = net.regions.get(i)?;
                 let path = net.region_path(i)?;
                 (path, if region.winding == WindingRule::EvenOdd { figcraft_render::FillRule::EvenOdd } else { figcraft_render::FillRule::Winding })
@@ -314,19 +316,19 @@ fn reshape_vector_regions(doc: &mut Document, id: NodeId, areas: &[(usize, BezPa
         }
         let (width, height, frame) = paint_frame(Some(source), &old);
         for region in &mut part.regions {
-            region.fills = source.fills.clone();
+            region.take_fills_of(source);
             region.paint_space = Some(figcraft_doc::RegionPaintSpace { width, height, transform: frame });
         }
         append_network(&mut rebuilt, part);
     }
     let Some(bounds) = rebuilt.bounds() else {
         let n = doc.get_mut(id)?;
-        n.kind = NodeKind::Vector { network: rebuilt };
+        n.kind = NodeKind::Vector { network: rebuilt.into() };
         return Ok(());
     };
     rebuilt.translate(-bounds.x0, -bounds.y0);
     let n = doc.get_mut(id)?;
-    n.kind = NodeKind::Vector { network: rebuilt };
+    n.kind = NodeKind::Vector { network: rebuilt.into() };
     n.children.clear();
     n.corners = Corners::default();
     n.transform *= Affine::translate((bounds.x0, bounds.y0));
@@ -349,7 +351,7 @@ fn reshape(doc: &mut Document, id: NodeId, area: &BezPath) -> Result<()> {
         }
     }
     let n = doc.get_mut(id)?;
-    n.kind = NodeKind::Vector { network: net };
+    n.kind = NodeKind::Vector { network: net.into() };
     n.children.clear();
     n.corners = Corners::default();
     crate::vectoredit::refit(doc, id)
@@ -364,7 +366,7 @@ fn create_merged(doc: &mut Document, style: Part, area: &BezPath) -> Result<Node
         _ => None,
     };
     let (paint_width, paint_height, source_paint_frame) = paint_frame(source_region, &src);
-    let region_fills = source_region.and_then(|r| r.fills.clone());
+    let region_fills = source_region.cloned().unwrap_or_default();
     if style.stroke {
         src.fills = std::mem::take(&mut src.strokes);
         src.stroke = StrokeProps::default();
@@ -382,18 +384,18 @@ fn create_merged(doc: &mut Document, style: Part, area: &BezPath) -> Result<Node
     let to_world = pw * Affine::translate((bb.x0, bb.y0));
     let paint_transform = to_world.inverse() * doc.world_transform(style) * source_paint_frame;
     for region in &mut net.regions {
-        region.fills = region_fills.clone();
+        region.take_fills_of(&region_fills);
         region.paint_space = Some(figcraft_doc::RegionPaintSpace { width: paint_width, height: paint_height, transform: paint_transform });
     }
     let id = doc.alloc_id();
-    let mut v = Node::new(id, NodeKind::Vector { network: net }, src.name.clone(), bb.width(), bb.height());
+    let mut v = Node::new(id, NodeKind::Vector { network: net.into() }, src.name.clone(), bb.width(), bb.height());
     v.transform = Affine::translate((bb.x0, bb.y0));
     v.fills = src.fills;
     v.strokes = src.strokes;
     v.stroke = src.stroke;
     v.effects = src.effects;
     v.opacity = src.opacity;
-    v.blend = if matches!(src.blend, figcraft_color::BlendMode::PassThrough) { figcraft_color::BlendMode::Normal } else { src.blend };
+    v.blend = src.blend;
     // In an auto layout frame the new shape stays over its region instead of joining the flow.
     v.child_layout.absolute = doc.get(parent)?.layout.is_some();
     let index = doc.index_in_parent(style).map(|i| i + 1);
@@ -654,7 +656,7 @@ impl Session {
     fn builder_select(&mut self, ev: &PointerEvent) {
         let Ok(ds) = self.ds() else { return };
         let (doc, page, mut sel) = (ds.doc.clone(), ds.page, ds.selection.clone());
-        let Some(leaf) = self.hit(&doc, page, ev.p(), 2.0 / ev.zoom.max(1e-6)) else { return };
+        let Some(leaf) = self.hit_pick(&doc, page, ev.p(), 2.0 / ev.zoom.max(1e-6), ev.cmd) else { return };
         let t = figcraft_doc::geometry::select_target(&doc, leaf, &sel, ev.cmd);
         if ev.shift {
             if let Some(i) = sel.iter().position(|x| *x == t) {

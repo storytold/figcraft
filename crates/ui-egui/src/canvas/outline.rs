@@ -68,15 +68,16 @@ pub(super) fn quad(painter: &egui::Painter, q: [Pos2; 4], s: Stroke) {
     painter.add(Shape::closed_line(q.to_vec(), s));
 }
 
-/// The slots of the selected components and instances (and a slot being dropped onto): a dashed
-/// outline and the slot's name above its top-left corner, like a frame label (never over the
-/// content).
+/// The slots of the selected components and instances (and a slot being dropped onto, and the
+/// page's empty instance slots set to be outlined): a dashed outline and the slot's name above its
+/// top-left corner, like a frame label (never over the content).
 pub(super) fn slot_badges(app: &FigApp, painter: &egui::Painter, doc: &Arc<Document>, sel: &[NodeId], drop: Option<NodeId>) {
-    let key = [drop.map_or(0, |d| d.0.wrapping_add(1))];
+    let page = app.session.ds().map(|d| d.page).ok();
+    let key = [drop.map_or(0, |d| d.0.wrapping_add(1)), page.map_or(0, |p| p.0)];
     // Which slots show doesn't change while the selection is only moved: the gesture's start keeps it.
     let base = app.session.ds().ok().and_then(crate::selection_cache::moved).map(|(b, _)| b);
     let from = base.as_ref().unwrap_or(doc);
-    let slots = crate::selection_cache::cached(painter.ctx(), "slots", from, sel, &key, || slots_shown(from, sel, drop));
+    let slots = crate::selection_cache::cached(painter.ctx(), "slots", from, sel, &key, || slots_shown(from, sel, drop, page));
     for (id, name) in slots {
         let Some(q) = node_quad(app, doc, id) else { continue };
         if !Rect::from_points(&q).intersects(app.canvas.rect) {
@@ -96,9 +97,10 @@ pub(super) fn slot_badges(app: &FigApp, painter: &egui::Painter, doc: &Arc<Docum
 }
 
 /// The slots [`slot_badges`] shows, with their names: those of the selected components and
-/// instances (and of the ones the selected layers are in), and the slot being dropped onto.
-fn slots_shown(doc: &Document, sel: &[NodeId], drop: Option<NodeId>) -> Vec<(NodeId, String)> {
-    use figcraft_engine::components::{owning_component, owning_instance, slot_name, slots_of};
+/// instances (and of the ones the selected layers are in), the slot being dropped onto, and the
+/// empty instance slots on `page` whose settings outline them.
+fn slots_shown(doc: &Document, sel: &[NodeId], drop: Option<NodeId>, page: Option<NodeId>) -> Vec<(NodeId, String)> {
+    use figcraft_engine::components::{owning_component, owning_instance, slot_def, slot_name, slots_of};
     let mut roots: Vec<NodeId> = Vec::new();
     for id in sel {
         let root = match doc.node(*id).map(|n| &n.kind) {
@@ -115,6 +117,24 @@ fn slots_shown(doc: &Document, sel: &[NodeId], drop: Option<NodeId>) -> Vec<(Nod
         && let Some(name) = slot_name(doc, d)
     {
         slots.push((d, name));
+    }
+    // What shows on the page: hidden layers and the contents of sections that hide them are passed
+    // over with everything in them. Only an instance's copy of a slot has a source; cheap tests
+    // first, the walk is per edit.
+    let mut stack: Vec<NodeId> = page.and_then(|p| doc.node(p)).map(|p| p.children.clone()).unwrap_or_default();
+    while let Some(d) = stack.pop() {
+        let Some(n) = doc.node(d).filter(|n| n.visible) else { continue };
+        if !n.hides_contents() {
+            stack.extend(n.children.iter().copied());
+        }
+        if !matches!(n.kind, NodeKind::Frame) || !n.children.is_empty() || n.source.is_none() || slots.iter().any(|(s, _)| *s == d) {
+            continue;
+        }
+        if let Some((name, ..)) = slot_def(doc, d).filter(|(_, _, s)| s.show_empty)
+            && owning_instance(doc, d).is_some()
+        {
+            slots.push((d, name.to_string()));
+        }
     }
     slots
 }
@@ -170,14 +190,29 @@ pub(super) fn outline_path(doc: &Document, n: &figcraft_doc::Node) -> Option<fig
     figcraft_render::node_outline(doc, n).map(|(p, _)| p)
 }
 
+/// How far, in screen points, the flattened outline of a path with `curves` curved segments may
+/// stray from it. Up to [`SMOOTH_CURVES`] curves it is 0.02, so the outline bends smoothly. Above
+/// that it grows with the count, up to 0.5 at 25 times as many. The outline is flattened again each
+/// frame the view moves or the layer is hovered, and egui tessellates every point each frame, so a
+/// heavy vector keeps about as many points as at 0.5.
+pub(super) fn outline_tolerance(curves: usize) -> f64 {
+    (0.02 * curves as f64 / SMOOTH_CURVES as f64).clamp(0.02, 0.5)
+}
+
+/// The most curved segments an outline flattens at the smooth 0.02 pt ([`outline_tolerance`]).
+pub(super) const SMOOTH_CURVES: usize = 200;
+
 /// [`outline_path`] on screen, flattened into polylines.
 fn outline_shape(app: &FigApp, doc: &Document, id: NodeId) -> Option<Vec<Vec<Pos2>>> {
+    use figcraft_geom::kurbo::PathEl;
     let n = doc.node(id)?;
     let path = outline_path(doc, n)?;
     let w = doc.world_transform(id);
     let mut out = Vec::new();
     let mut cur: Vec<Pos2> = Vec::new();
-    figcraft_geom::kurbo::flatten(path.iter(), 0.5 / app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0), |el| {
+    let curves = path.elements().iter().filter(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..))).count();
+    let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0);
+    figcraft_geom::kurbo::flatten(path.iter(), outline_tolerance(curves) / zoom, |el| {
         use figcraft_geom::kurbo::PathEl::*;
         match el {
             MoveTo(p) => {
@@ -216,5 +251,46 @@ pub(super) fn outline_shapes(app: &FigApp, doc: &Document, id: NodeId, s: Stroke
     match outline_shape(app, doc, id) {
         Some(lines) => lines.into_iter().map(|l| Shape::line(l, s)).collect(),
         None => node_quad(app, doc, id).map(|q| Shape::closed_line(q.to_vec(), s)).into_iter().collect(),
+    }
+}
+
+#[cfg(test)]
+mod slot_outline_tests {
+    use super::slots_shown;
+    use figcraft_doc::NodeId;
+    use figcraft_engine::Session;
+    use serde_json::{Value, json};
+
+    fn id(v: &Value) -> NodeId {
+        NodeId(v["id"].as_u64().unwrap())
+    }
+
+    /// An empty instance slot shows without a selection once its settings ask for it, and stops
+    /// showing when it holds a layer.
+    #[test]
+    fn empty_slots_set_to_show_are_outlined_without_a_selection() {
+        let mut s = Session::new();
+        let mut ex = |cmd: &str, p: Value| s.execute(cmd, &p).unwrap();
+        let card = id(&ex("frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 100, "name": "Card"})));
+        let slot = id(&ex("frame.create", json!({"x": 10, "y": 10, "width": 180, "height": 80, "parent": card, "name": "Content"})));
+        let c = id(&ex("component.create", json!({"ids": [card]})));
+        ex("component.makeSlot", json!({"id": slot}));
+        let i = id(&ex("instance.create", json!({"component": c, "x": 300, "y": 0})));
+        let shown = |s: &Session| {
+            let doc = s.doc().unwrap();
+            let islot = doc.node(i).unwrap().children[0];
+            (islot, slots_shown(doc, &[], None, s.page().ok()).into_iter().map(|(d, _)| d).collect::<Vec<_>>())
+        };
+        assert!(shown(&s).1.is_empty(), "only selected slots show by default");
+        s.execute("component.editProperty", &json!({"id": c, "name": "Content", "showEmpty": true})).unwrap();
+        let (islot, on) = shown(&s);
+        assert_eq!(on, vec![islot], "the instance's empty slot, not the main's");
+        // Hiding the instance hides its slot's outline, though the slot itself stays visible.
+        s.execute("node.set", &json!({"id": i, "props": {"visible": false}})).unwrap();
+        assert!(s.doc().unwrap().node(islot).unwrap().visible);
+        assert!(shown(&s).1.is_empty(), "nothing shows for a hidden instance");
+        s.execute("node.set", &json!({"id": i, "props": {"visible": true}})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10, "parent": islot})).unwrap();
+        assert!(shown(&s).1.is_empty(), "a slot holding a layer isn't empty");
     }
 }

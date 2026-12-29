@@ -21,10 +21,10 @@ fn hosts(doc: &Document, id: NodeId) -> BTreeSet<NodeId> {
     std::iter::once(id).chain(doc.ancestors(id)).filter(|a| is_component(doc, *a)).collect()
 }
 
-/// The components instance `id` shows: its main, and those its instance swap properties pick
+/// The components an instance shows: its main, and those its instance swap properties pick
 /// (they swap a layer inside it when it's rebuilt).
-fn shown(doc: &Document, id: NodeId) -> Vec<NodeId> {
-    let Some(NodeKind::Instance { component, props }) = doc.node(id).map(|n| &n.kind) else { return Vec::new() };
+fn shown(doc: &Document, kind: &NodeKind) -> Vec<NodeId> {
+    let NodeKind::Instance { component, props } = kind else { return Vec::new() };
     let Some(NodeKind::Component { props: defs, .. }) = doc.node(*component).map(|n| &n.kind) else { return Vec::new() };
     let swaps =
         defs.iter().filter(|(_, d)| matches!(d, PropDef::InstanceSwap { .. })).filter_map(|(k, _)| props.get(k).and_then(crate::params::id_of));
@@ -32,9 +32,13 @@ fn shown(doc: &Document, id: NodeId) -> Vec<NodeId> {
 }
 
 fn graph(doc: &Document) -> Graph {
+    graph_without(doc, &BTreeSet::new())
+}
+
+fn graph_without(doc: &Document, excluded: &BTreeSet<NodeId>) -> Graph {
     let mut g = Graph::new();
-    for n in doc.nodes().filter(|n| matches!(n.kind, NodeKind::Instance { .. })) {
-        let shown = shown(doc, n.id);
+    for n in doc.nodes().filter(|n| matches!(n.kind, NodeKind::Instance { .. }) && !excluded.contains(&n.id)) {
+        let shown = shown(doc, &n.kind);
         for h in hosts(doc, n.id) {
             g.entry(h).or_default().extend(shown.iter().copied());
         }
@@ -93,7 +97,10 @@ pub fn would_contain_itself(doc: &Document, component: NodeId, parent: NodeId) -
     if hosts.is_empty() {
         return false;
     }
-    let g = graph(doc);
+    reachable_host(&graph(doc), component, &hosts)
+}
+
+fn reachable_host(g: &Graph, component: NodeId, hosts: &BTreeSet<NodeId>) -> bool {
     let mut seen = BTreeSet::new();
     let mut todo = vec![component];
     while let Some(u) = todo.pop() {
@@ -105,6 +112,70 @@ pub fn would_contain_itself(doc: &Document, component: NodeId, parent: NodeId) -
         }
     }
     false
+}
+
+/// Test replacements for the same selection against one graph. Only edges contributed by the
+/// swapped instances change between candidates. Page instances have no host and contribute none.
+pub fn swap_cycle_filter<'a>(doc: &'a Document, ids: &[NodeId]) -> impl FnMut(NodeId) -> bool + use<'a> {
+    let nested: Vec<_> = ids.iter().map(|&i| (i, hosts(doc, i))).filter(|(_, hosts)| !hosts.is_empty()).collect();
+    let mut base = None;
+    move |candidate| {
+        let Some(main) = crate::cmd::component::main_of(doc, candidate) else { return false };
+        if nested.is_empty() {
+            return true;
+        }
+        let g = base.get_or_insert_with(|| graph_without(doc, &nested.iter().map(|(i, _)| *i).collect()));
+        let mut added = Vec::new();
+        let allowed = nested.iter().all(|(i, hosts)| {
+            let Some(kind) = super::swapped_kind(doc, *i, main) else { return false };
+            for dep in shown(doc, &kind) {
+                if reachable_host(g, dep, hosts) {
+                    return false;
+                }
+                for &host in hosts {
+                    if g.entry(host).or_default().insert(dep) {
+                        added.push((host, dep));
+                    }
+                }
+            }
+            true
+        });
+        for (host, dep) in added {
+            if let Some(edges) = g.get_mut(&host) {
+                edges.remove(&dep);
+            }
+        }
+        allowed
+    }
+}
+
+/// Tracks dependencies as unresolved frames become instances during one relink operation.
+#[derive(Default)]
+pub(crate) struct RelinkGraph(Option<Graph>);
+
+impl RelinkGraph {
+    pub(crate) fn accept(&mut self, doc: &Document, frame: NodeId, main: NodeId, props: &BTreeMap<String, serde_json::Value>) -> bool {
+        let hosts = hosts(doc, frame);
+        if hosts.is_empty() {
+            return true;
+        }
+        let mut shown = vec![main];
+        if let Some(NodeKind::Component { props: defs, .. }) = doc.node(main).map(|n| &n.kind) {
+            shown.extend(
+                defs.iter()
+                    .filter(|(_, d)| matches!(d, PropDef::InstanceSwap { .. }))
+                    .filter_map(|(k, _)| props.get(k).and_then(crate::params::id_of)),
+            );
+        }
+        let g = self.0.get_or_insert_with(|| graph(doc));
+        if shown.iter().any(|m| reachable_host(g, *m, &hosts)) {
+            return false;
+        }
+        for host in hosts {
+            g.entry(host).or_default().extend(shown.iter().copied());
+        }
+        true
+    }
 }
 
 /// Why an instance of `component` can't go where it would contain itself.
@@ -143,8 +214,8 @@ fn cut_point(doc: &Document, from: NodeId, to: NodeId) -> Option<NodeId> {
     let found: Vec<NodeId> = doc
         .nodes()
         .filter(|n| matches!(n.kind, NodeKind::Instance { .. }))
+        .filter(|n| shown(doc, &n.kind).contains(&to) && hosts(doc, n.id).contains(&from))
         .map(|n| n.id)
-        .filter(|i| shown(doc, *i).contains(&to) && hosts(doc, *i).contains(&from))
         .collect();
     found.iter().copied().find(|i| !inside_instance(doc, *i)).or_else(|| found.first().and_then(|i| root_instance(doc, *i)))
 }
@@ -154,12 +225,13 @@ fn cut_point(doc: &Document, from: NodeId, to: NodeId) -> Option<NodeId> {
 fn detach_all(doc: &mut Document, top: NodeId) {
     for d in doc.subtree(top) {
         let modes = match doc.node(d).map(|n| &n.kind) {
-            Some(NodeKind::Instance { component, .. }) => doc.node(*component).map(|m| m.var_modes.clone()),
+            Some(NodeKind::Instance { component, .. }) => Some(doc.node(*component).map(|m| m.var_modes.clone()).unwrap_or_default()),
             _ => None,
         };
         let Some(n) = doc.node_mut(d) else { continue };
         if let Some(modes) = modes {
             n.kind = NodeKind::Frame;
+            super::forget_pasted_main(n);
             n.bound.retain(|k, _| !k.starts_with(PROP_BINDING));
             for (c, m) in modes {
                 n.var_modes.entry(c).or_insert(m);
@@ -169,6 +241,7 @@ fn detach_all(doc: &mut Document, top: NodeId) {
         n.overrides.clear();
         n.prop_refs.clear();
     }
+    crate::cmd::styles::bake_stale_scales(doc, top);
 }
 
 /// Break every loop of components containing each other's instances (a file from elsewhere, or
@@ -183,7 +256,7 @@ pub fn break_component_cycles(doc: &mut Document) -> Vec<String> {
         let Some(cut) = cut_point(doc, from, to) else { break };
         let name = doc.node(cut).map(|n| n.name.clone()).unwrap_or_default();
         detach_all(doc, cut);
-        rebuild_instances(doc, &BTreeSet::from([from]));
+        rebuild_instances(doc, &BTreeSet::from([from]), None);
         notes.push(format!("\"{name}\" was detached: components can't contain their own instances ({})", cycle_names(doc, &cycle)));
     }
     notes

@@ -18,7 +18,7 @@ fn a_boards_kind_and_its_objects_metadata_sync() {
     // A joiner's copy, built from the snapshot, is a board with the sticky's metadata.
     let snap = host.snapshot().unwrap();
     assert!(snap.iter().any(|c| matches!(c, Change::SetDoc { prop: DocProp::Kind, .. })));
-    let joiner = Replica::from_snapshot(&snap).unwrap();
+    let joiner = Replica::from_snapshot(snap).unwrap();
     assert_eq!(joiner.document().kind, FileKind::Board);
     assert_eq!(joiner.document().node(a).unwrap().board, host.document().node(a).unwrap().board);
     // Re-attaching a connector's end is one property write, the same after the wire.
@@ -29,6 +29,7 @@ fn a_boards_kind_and_its_objects_metadata_sync() {
         to: End::Point { x: 5.0, y: 5.0 },
         routing: Routing::Elbow,
         path: None,
+        branch: false,
     }));
     let mut r = host.clone();
     r.apply(&diff(&host, &edited).unwrap().changes, Mode::Strict).unwrap();
@@ -38,6 +39,7 @@ fn a_boards_kind_and_its_objects_metadata_sync() {
         to: End::Point { x: 9.0, y: 1.0 },
         routing: Routing::Straight,
         path: None,
+        branch: false,
     }));
     let d = diff(&r, &moved).unwrap();
     assert!(matches!(d.changes.as_slice(), [Change::Set { prop: Prop::Board, .. }]), "{:?}", d.changes);

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Prototype message test</title>
+<form>
+  <label>Prototype embed URL <input type="url" required size="60"></label>
+  <button>Test navigation</button>
+</form>
+<p role="status">Waiting for a prototype.</p>
+<iframe title="Prototype under test" referrerpolicy="origin" width="800" height="450"></iframe>
+<script>
+  const status = document.querySelector('[role="status"]');
+  let iframe = document.querySelector('iframe');
+  let timer, origin, frames;
+  const commands = ['next', 'back', 'next', 'restart'];
+
+  function finish(message) {
+    clearTimeout(timer);
+    frames = null;
+    status.textContent = message;
+  }
+
+  function waitFor(label) {
+    clearTimeout(timer);
+    status.textContent = 'Waiting for ' + label;
+    timer = setTimeout(() => finish('Timed out waiting for ' + label), 30000);
+  }
+
+  document.querySelector('form').addEventListener('submit', event => {
+    event.preventDefault();
+    const url = new URL(document.querySelector('input').value);
+    if (!['http:', 'https:'].includes(url.protocol)) {
+      finish('Enter an HTTP or HTTPS embed URL.');
+      return;
+    }
+    origin = url.origin;
+    frames = [];
+    const fresh = iframe.cloneNode(false);
+    fresh.src = url.href;
+    iframe.replaceWith(fresh);
+    iframe = fresh;
+    waitFor('the starting frame');
+  });
+
+  window.addEventListener('message', event => {
+    if (!frames || event.source !== iframe.contentWindow || event.origin !== origin ||
+        event.data?.type !== 'figcraft:prototype-frame-change') return;
+    const id = event.data.frameId;
+    const step = frames.length;
+    if (typeof id !== 'string' || !/^\d+$/.test(id) ||
+        (step === 1 && id === frames[0]) || (step >= 2 && id !== frames[step % 2])) {
+      finish('Unexpected frame after ' + (commands[step - 1] || 'start'));
+      return;
+    }
+    frames.push(id);
+    if (step === commands.length) {
+      finish('Passed. Frames shown: ' + frames.join(' → '));
+      return;
+    }
+    const command = commands[step];
+    waitFor(command + ' to change the frame');
+    iframe.contentWindow.postMessage({ type: 'figcraft:prototype-' + command }, origin);
+  });
+</script>
+</html>

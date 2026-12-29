@@ -30,7 +30,7 @@ impl Harness {
         // again: scanned here, before the first frame, rather than by whichever test happens to
         // run first while this one waits for idle (#333).
         figcraft_text::scan_system_fonts();
-        Self { ctx: egui::Context::default(), app: FigApp::new(s, Box::new(NoServices)), time: 0.0 }
+        Self { ctx: crate::framework::headless_context(), app: FigApp::new(s, Box::new(NoServices)), time: 0.0 }
     }
 
     /// One frame with `events`, 1/60 s after the last; returns the repaint delay it asked for.
@@ -40,6 +40,7 @@ impl Harness {
         let input =
             RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(self.time), events, ..Default::default() };
         let app = &mut self.app;
+        app.before_input(&self.ctx);
         let mut out = self.ctx.run_ui(input, |ui| app.ui(ui));
         out.textures_delta.clear();
         out.viewport_output.get(&ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay)
@@ -227,6 +228,7 @@ fn a_finished_background_render_wakes_the_ui() {
     let ds = s.ds().unwrap();
     let mut worker = crate::render_worker::Worker::new(ctx.clone());
     worker.submit(crate::render_worker::Job {
+        scale_hint: None,
         doc: ds.doc.clone(),
         page: ds.page,
         view: figcraft_render::View { origin: (0.0, 0.0), scale: 1.0, width: 120, height: 120 },
@@ -237,7 +239,10 @@ fn a_finished_background_render_wakes_the_ui() {
         solo: None,
         proof: false,
         dots: None,
+        dark_sections: false,
         uid: 0,
+        highlighter_generation: None,
+        live: Default::default(),
         zoom_preview: false,
         at: web_time::Instant::now(),
     });
@@ -258,6 +263,7 @@ fn control_requests_and_screenshots_wake_an_idle_ui() {
     // A request is answered in the next frame, which asks for one more to show its effect.
     let (tx, rx) = std::sync::mpsc::channel();
     h.app.control_queue.push(ControlRequest {
+        roots: None,
         id: json!(1),
         method: "ui.inspect".into(),
         params: json!({}),
@@ -270,7 +276,14 @@ fn control_requests_and_screenshots_wake_an_idle_ui() {
     // A screenshot keeps frames coming until the window delivers it, then the UI rests again.
     let path = std::env::temp_dir().join(format!("figcraft-idle-shot-{}.png", std::process::id()));
     let params = json!({"path": path.to_string_lossy()});
-    h.app.control_queue.push(ControlRequest { id: json!(2), method: "ui.screenshot".into(), params, reply: tx, state: Default::default() });
+    h.app.control_queue.push(ControlRequest {
+        roots: None,
+        id: json!(2),
+        method: "ui.screenshot".into(),
+        params,
+        reply: tx,
+        state: Default::default(),
+    });
     for _ in 0..5 {
         let delay = h.frame(vec![]);
         assert!(delay <= Duration::from_secs_f64(crate::control::SHOT_TIMEOUT), "waiting for the screenshot");
@@ -289,7 +302,7 @@ fn control_requests_and_screenshots_wake_an_idle_ui() {
 }
 
 /// A synthetic animated GIF: red, then green, 100 ms each.
-fn animated_gif() -> String {
+pub(crate) fn animated_gif() -> String {
     use base64::Engine as _;
     use image::codecs::gif::{GifEncoder, Repeat};
     let mut out = Vec::new();
@@ -353,6 +366,7 @@ fn a_request_the_transport_gave_up_on_is_never_applied() {
     h.settle();
     let (tx, rx) = std::sync::mpsc::channel();
     let rename = |id: u64, name: &str| ControlRequest {
+        roots: None,
         id: json!(id),
         method: "engine.execute".into(),
         params: json!({"command": "node.set", "params": {"ids": [text.clone()], "props": {"name": name}}}),
@@ -402,26 +416,38 @@ fn a_hidden_window_answers_at_once() {
     h.app.clock.set_test_now(Some(h.time));
     let (tx, rx) = std::sync::mpsc::channel();
     let request = |id: u64, method: &str, params: Value| ControlRequest {
+        roots: None,
         id: json!(id),
         method: method.into(),
         params,
         reply: tx.clone(),
         state: Default::default(),
     };
-    h.app.control_queue.push(request(1, "engine.execute", json!({"command": "file.save", "params": {"path": path.to_string_lossy()}})));
+    h.app.control_queue.push(request(
+        1,
+        "engine.execute",
+        json!({"command": "file.save", "params": {"path": path.to_string_lossy()}, "ticket": "mine"}),
+    ));
     h.app.control_queue.push(request(2, "ui.inspect", json!({})));
     h.app.control_queue.push(request(3, "ui.screenshot", json!({"path": dir.join("shot.png").to_string_lossy()})));
     let mut hidden = RawInput::default();
     hidden.viewports.insert(ViewportId::ROOT, egui::ViewportInfo { minimized: Some(true), ..Default::default() });
     let ctx = h.ctx.clone();
     let _ = ctx.run_logic(&hidden, |ctx| crate::control::background(&mut h.app, ctx));
-    let saved = rx.try_recv().unwrap();
-    assert_eq!(saved.id, json!(1));
-    assert!(saved.result.is_ok() && path.exists(), "saved while hidden: {:?}", saved.result);
+    // #3926: the save is written on a worker, so the pass answers what comes after it meanwhile.
     let inspected = rx.try_recv().unwrap();
     assert_eq!(inspected.id, json!(2));
     assert!(inspected.result.is_ok(), "the interface's state: {:?}", inspected.result);
-    assert!(rx.try_recv().is_err(), "a capture queues for a forced hidden paint");
+    assert!(rx.try_recv().is_err(), "the save is still being written, and a capture queues for a forced hidden paint");
+    let mut status = |ticket: &str| crate::control::handle(&mut h.app, &ctx, "save.status", &json!({"ticket": ticket})).unwrap();
+    assert_eq!(status("mine")["state"], "saving");
+    assert_eq!(status("theirs")["state"], "unknown", "another client's ticket isn't this save");
+    crate::control_async::finish_saves(&mut h.app);
+    let saved = rx.try_recv().unwrap();
+    assert_eq!(saved.id, json!(1));
+    assert!(saved.result.is_ok() && path.exists(), "saved while hidden: {:?}", saved.result);
+    let done = crate::control::handle(&mut h.app, &ctx, "save.status", &json!({"ticket": "mine"})).unwrap();
+    assert_eq!((&done["state"], &done["ok"], &done["result"]), (&json!("done"), &json!(true), &saved.result.unwrap()), "how it ended: {done}");
     assert_eq!(h.app.capture.shots.len(), 1, "one admitted capture");
     assert!(h.app.control_queue.is_empty(), "nothing waits for the window");
     // Its deadline expires it once, with the same error the transport used to get.
@@ -432,6 +458,108 @@ fn a_hidden_window_answers_at_once() {
     assert!(shot.result.unwrap_err().contains("didn't deliver a screenshot"), "a capture needs paint");
     assert!(h.app.capture.shots.is_empty(), "released after its deadline");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3926: saves sent by two clients each keep their own outcome under their own ticket; a third,
+/// given up on while it waited in the queue behind them, never starts.
+#[test]
+fn each_queued_save_answers_for_its_own_ticket() {
+    let dir = std::env::temp_dir().join(format!("figcraft-ticket-saves-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(format!("{name}.figcraft"));
+    let (mut h, _) = document();
+    h.settle();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let save = |id: u64, name: &str| ControlRequest {
+        roots: None,
+        id: json!(id),
+        method: "engine.execute".into(),
+        params: json!({"command": "file.save", "params": {"path": file(name).to_string_lossy()}, "ticket": name}),
+        reply: tx.clone(),
+        state: Default::default(),
+    };
+    let given_up = save(3, "c");
+    let gate = given_up.state.clone();
+    h.app.control_queue.extend([save(1, "a"), save(2, "b"), given_up]);
+    let mut hidden = RawInput::default();
+    hidden.viewports.insert(ViewportId::ROOT, egui::ViewportInfo { minimized: Some(true), ..Default::default() });
+    let ctx = h.ctx.clone();
+    let _ = ctx.run_logic(&hidden, |ctx| crate::control::background(&mut h.app, ctx));
+    assert_eq!(h.app.control_queue.len(), 2, "the later saves wait for the one being written");
+    // The client stopped waiting for its reply (the transport's timeout).
+    gate.cancel_if_open();
+    // Each save finishes, and the next logic pass starts what waited behind it.
+    for _ in 0..2 {
+        crate::control_async::finish_saves(&mut h.app);
+        let _ = ctx.run_logic(&hidden, |ctx| crate::control::background(&mut h.app, ctx));
+    }
+    crate::control_async::finish_saves(&mut h.app);
+    assert!(h.app.control_queue.is_empty(), "nothing still waits");
+    let replies: Vec<_> = rx.try_iter().collect();
+    assert_eq!(replies.iter().map(|r| r.id.clone()).collect::<Vec<_>>(), [json!(1), json!(2)], "the given-up save is not answered");
+    let mut status = |ticket: &str| crate::control::handle(&mut h.app, &ctx, "save.status", &json!({"ticket": ticket})).unwrap();
+    for (ticket, reply) in ["a", "b"].into_iter().zip(&replies) {
+        let done = status(ticket);
+        assert_eq!((&done["state"], &done["ok"]), (&json!("done"), &json!(true)), "{ticket}: {done}");
+        assert_eq!(Some(&done["result"]), reply.result.as_ref().ok(), "{ticket} keeps its own outcome");
+        assert!(file(ticket).exists());
+    }
+    assert_ne!(status("a")["result"], status("b")["result"], "each its own file");
+    assert_eq!(status("c")["state"], "unknown", "never started");
+    assert!(!file("c").exists(), "a save given up on before it started writes nothing");
+    // Answers are kept a while, then forgotten without another save.
+    crate::control_async::age_tickets(&mut h.app, Duration::from_secs(16 * 60));
+    let aged = crate::control::handle(&mut h.app, &ctx, "save.status", &json!({"ticket": "a"})).unwrap();
+    assert_eq!(aged["state"], "unknown", "too long ago");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #1906: under Wayland a minimised window still reports itself visible (no `minimized`, no
+/// `occluded`) and draws no frames; eframe runs only its logic. A request waiting for that
+/// window's frame is answered from the logic passes once the window has drawn nothing for
+/// [`crate::control::NOT_DRAWING_AFTER`], instead of timing out after 60 s. A window that draws
+/// keeps answering from its frame.
+#[test]
+fn a_window_that_stopped_drawing_answers_from_its_logic_passes() {
+    let (mut h, text) = document();
+    h.settle();
+    h.time += 120.0;
+    h.app.clock.set_test_now(Some(h.time));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rename = |id: u64, name: &str| ControlRequest {
+        roots: None,
+        id: json!(id),
+        method: "engine.execute".into(),
+        params: json!({"command": "node.set", "params": {"ids": [text.clone()], "props": {"name": name}}}),
+        reply: tx.clone(),
+        state: Default::default(),
+    };
+    let node = figcraft_doc::NodeId(text.as_u64().unwrap());
+    let name = |h: &Harness| h.app.session.doc().unwrap().node(node).unwrap().name.clone();
+    // What Wayland reports for a minimised window: nothing about its visibility.
+    let unknown = RawInput::default();
+    let ctx = h.ctx.clone();
+    h.app.control_queue.push(rename(1, "while minimised"));
+    let _ = ctx.run_logic(&unknown, |ctx| crate::control::background(&mut h.app, ctx));
+    assert!(rx.try_recv().is_err(), "a window that may still draw answers from its frame");
+    assert_eq!(h.app.control_queue.len(), 1);
+    // No frame comes: the next logic pass answers.
+    h.app.clock.set_test_now(Some(h.time + crate::control::NOT_DRAWING_AFTER + 0.05));
+    let _ = ctx.run_logic(&unknown, |ctx| crate::control::background(&mut h.app, ctx));
+    let reply = rx.try_recv().expect("answered while the window draws nothing");
+    assert_eq!(reply.id, json!(1));
+    assert!(reply.result.is_ok(), "{:?}", reply.result);
+    assert_eq!(name(&h), "while minimised");
+    assert!(h.app.control_queue.is_empty(), "nothing waits for the window");
+    // Back on screen: a frame drawn after the wait began starts it again, and the frame answers.
+    h.time += 1.0;
+    h.app.clock.set_test_now(Some(h.time));
+    h.app.control_queue.push(rename(2, "on screen"));
+    let _ = ctx.run_logic(&unknown, |ctx| crate::control::background(&mut h.app, ctx));
+    h.app.clock.set_test_now(Some(h.time + crate::control::NOT_DRAWING_AFTER + 0.05));
+    h.frame(vec![]);
+    let reply = rx.try_recv().expect("the frame answers");
+    assert_eq!((reply.id, name(&h)), (json!(2), "on screen".to_string()));
 }
 
 #[test]
@@ -502,6 +630,7 @@ fn a_discarded_sizing_pass_sets_up_and_counts_one_frame_only() {
         RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(h.time + 1.0 / 60.0), ..Default::default() };
     let mut passes = 0;
     let app = &mut h.app;
+    app.before_input(&h.ctx);
     let mut out = h.ctx.run_ui(input, |ui| {
         passes += 1;
         app.ui(ui);
@@ -529,4 +658,38 @@ fn a_rename_started_while_minimized_waits_for_the_layers_panel_quietly() {
         h.frame(vec![]);
     }
     assert!(h.app.ui.rename.is_some_and(|r| !r.start), "the field opened once the interface expanded");
+}
+
+/// An auto-save whose file may not record every font its text uses says so, as a Save does (#1025).
+#[test]
+fn auto_save_says_when_the_font_record_may_be_incomplete() {
+    let dir = std::env::temp_dir().join(format!("figcraft-auto-save-fonts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("fonts.figcraft").to_string_lossy().to_string();
+    let mut s = Session::new();
+    let layer = figcraft_engine::params::id_of(&s.execute("text.create", &json!({"x": 0, "y": 0, "text": "Bound"})).unwrap()["id"]).unwrap();
+    // Two collections of 65 modes each: more combinations than a save checks.
+    for (collection, var, key) in [("Families", "Family", "fontFamily"), ("Styles", "Style", "fontStyle")] {
+        let modes: Vec<String> = (0..65).map(|i| format!("M{i}")).collect();
+        s.execute("variable.createCollection", &json!({"name": collection, "modes": modes})).unwrap();
+        s.execute("variable.create", &json!({"collection": collection, "name": var, "type": "string", "value": var})).unwrap();
+        let id = s.doc().unwrap().variables.get(var).unwrap().id.clone();
+        s.doc_mut().unwrap().get_mut(layer).unwrap().bound.insert(key.into(), id);
+    }
+    let mut h = Harness::new(s);
+    h.run("file.save", json!({"path": path}));
+    h.run("pref.autoSave", json!({"on": true}));
+    h.app.ui.toast = None;
+    h.run("shape.rectangle", json!({"x": 500, "y": 300, "width": 40, "height": 40}));
+    h.frame(vec![]);
+    h.time += crate::AUTO_SAVE_SECS + 1.0;
+    let start = Instant::now();
+    while h.app.session.ds().unwrap().is_dirty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "saved");
+        h.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let toast = h.app.ui.toast.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
+    assert!(toast.contains("font record"), "{toast:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

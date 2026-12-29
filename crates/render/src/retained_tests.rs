@@ -53,7 +53,7 @@ fn scene(cut_sensitive: bool) -> Scene {
     let mut td = TextData::new("A line of text that overflows its box");
     td.auto_resize = TextAutoResize::None;
     td.style.font_size = 14.0;
-    let text = d.create(page, NodeKind::Text(td), "T", 20.0, 270.0, 60.0, 20.0).unwrap();
+    let text = d.create(page, NodeKind::Text(td.into()), "T", 20.0, 270.0, 60.0, 20.0).unwrap();
     if cut_sensitive {
         let inner = d.create(page, NodeKind::Rectangle, "Inner", 180.0, 150.0, 70.0, 50.0).unwrap();
         solid(d.get_mut(inner).unwrap(), "FFFFFF");
@@ -277,7 +277,7 @@ fn overflowing_text_is_drawn_while_its_box_is_out_of_view() {
     let mut td = TextData::new("Overflowing far to the right of a one pixel box");
     td.auto_resize = TextAutoResize::WidthAndHeight;
     td.style.font_size = 16.0;
-    let t = d.create(page, NodeKind::Text(td), "T", 100.0, 10.0, 1.0, 20.0).unwrap();
+    let t = d.create(page, NodeKind::Text(td.into()), "T", 100.0, 10.0, 1.0, 20.0).unwrap();
     let Some((layout, _)) = figcraft_text::layout_node(d.node(t).unwrap()) else { return };
     if layout.glyphs.is_empty() || layout.width < 120.0 {
         return; // no fonts on this machine
@@ -568,4 +568,55 @@ fn pans_patch_backdrops_at_the_edges_that_moved_in() {
             assert!(worst <= 2, "{why}, a pan by ({dx}, {dy}): {work:?} is {worst} levels off a full render");
         }
     }
+}
+
+#[test]
+fn grainy_layers_patch_as_they_render() {
+    fonts();
+    let texture = |clip_to_shape| EffectKind::Texture(figcraft_doc::Texture { size: 0.5, radius: 12.0, clip_to_shape, ..Default::default() });
+    let noise = EffectKind::Noise(figcraft_doc::Noise { size: 0.5, density: 0.4, color: Color::BLACK, ..Default::default() });
+    // At a zoom of 1.7, a grain of 0.5 is 1.7 pixels across: every tenth grain edge falls on a row
+    // of pixel centres, and a patch renders those rows from another origin than a full render.
+    for (why, kind) in [("texture", texture(false)), ("texture clipped to its shape", texture(true)), ("noise", noise)] {
+        let mut d = Document::new("grain");
+        let p = d.first_page().unwrap();
+        let e = d.create(p, NodeKind::Rectangle, "E", 60.0, 50.0, 120.0, 90.0).unwrap();
+        solid(d.get_mut(e).unwrap(), "E03030");
+        d.get_mut(e).unwrap().effects = vec![Effect { kind, visible: true }];
+        let m = d.create(p, NodeKind::Rectangle, "M", 220.0, 60.0, 30.0, 30.0).unwrap();
+        solid(d.get_mut(m).unwrap(), "20A060");
+        let doc = Arc::new(d);
+        let v = View { origin: (0.0, 0.0), scale: 1.7, width: 400, height: 300 };
+        let mut r = Retained::default();
+        check(&mut r, &doc, p, &v);
+        // Over the grainy layer, which is redrawn whole.
+        let over = edit(&doc, |d| d.get_mut(m).unwrap().transform = Affine::translate((100.0, 80.0)));
+        let (shown, pix, work) = r.render(&over, p, &v, &Options::default()).unwrap();
+        let pix = pix.clone();
+        let full = render_view(&over, p, &shown, &Options::default()).unwrap();
+        let worst = pix.data().iter().zip(full.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(partial(work), "{why}: {work:?}");
+        assert!(worst <= 2, "{why}: {work:?} is {worst} levels off a full render");
+    }
+}
+
+#[test]
+fn an_edit_in_a_repeated_group_redraws_every_copy() {
+    let mut d = Document::new("repeat");
+    let page = d.first_page().unwrap();
+    let group = d.create(page, NodeKind::Group, "G", 20.0, 40.0, 40.0, 40.0).unwrap();
+    let tile = d.create(group, NodeKind::Rectangle, "Tile", 0.0, 0.0, 40.0, 40.0).unwrap();
+    solid(d.get_mut(tile).unwrap(), "E03030");
+    d.get_mut(group).unwrap().repeat = Some(Box::new(figcraft_doc::Repeat { kind: figcraft_doc::RepeatKind::Horizontal, count: 4, offset: 20.0 }));
+    let doc = Arc::new(d);
+    let (mut r, v) = (Retained::default(), view(0.0, 0.0, 1.0));
+    check(&mut r, &doc, page, &v);
+    let recolored = edit(&doc, |d| solid(d.get_mut(tile).unwrap(), "3070E0"));
+    assert!(partial(check(&mut r, &recolored, page, &v)));
+    // Outlines show every copy too: the last one's edge, three steps of 60 along.
+    let outlined = render_view(&doc, page, &v, &Options { outline_mode: true, ..Default::default() }).unwrap();
+    let at = |x: u32, y: u32| outlined.pixel(x, y).unwrap();
+    // Between two copies: the page.
+    let page_colour = at(70, 60);
+    assert!((198..203).any(|x| at(x, 60) != page_colour), "the last copy's left edge is outlined");
 }

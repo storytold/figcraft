@@ -8,9 +8,16 @@ pub const FLATTEN_TOL: f64 = 0.05;
 /// The most flattened points a path is measured with; longer paths are refused.
 pub const MAX_SAMPLES: usize = 40_000;
 
-/// Every coordinate is finite and of a sane magnitude.
+/// How far out a measured coordinate may lie. The shape builders hold their sizes, radii and
+/// angles to [`crate::MAX_COORD`], so a path built at the cap has its points there and the
+/// control points of its curves a little past them (the cubics approximating an arc reach past
+/// the arc's box by up to about a tenth of the radius). Half as much again keeps every built path
+/// measurable and still refuses the absurd.
+pub const MAX_MEASURED_COORD: f64 = crate::MAX_COORD * 1.5;
+
+/// Every coordinate is finite and of a sane magnitude (within [`MAX_MEASURED_COORD`]).
 pub fn finite_path(path: &BezPath) -> bool {
-    let ok = |p: &Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() < 1e9 && p.y.abs() < 1e9;
+    let ok = |p: &Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= MAX_MEASURED_COORD && p.y.abs() <= MAX_MEASURED_COORD;
     path.elements().iter().all(|el| match el {
         PathEl::MoveTo(p) | PathEl::LineTo(p) => ok(p),
         PathEl::QuadTo(a, b) => ok(a) && ok(b),
@@ -66,7 +73,7 @@ impl Polyline {
     /// The nearest point to `p`: (t by length, distance).
     pub fn nearest(&self, p: Point) -> Option<(f64, f64)> {
         let len = self.length();
-        if len <= 1e-9 {
+        if len <= 1e-9 || !(p.x.is_finite() && p.y.is_finite()) {
             return None;
         }
         let mut best: Option<(f64, f64)> = None;
@@ -120,6 +127,24 @@ fn flatten_curve_segment(el: PathEl, seg_start: Point, limit: usize, count: &mut
 /// segment of flattening work and never materialises more than `limit` retained points,
 /// instead of building the complete flattened result only to throw it away.
 fn polylines_with_limit(path: &BezPath, limit: usize) -> Option<Vec<Polyline>> {
+    flatten_tracked(path, limit).map(|(lines, _)| lines.into_iter().map(|(line, _)| line).collect())
+}
+
+/// Where a polyline of [`polylines_with_ends`] comes from: the index of its subpath in the path
+/// (subpaths too short to measure count too), and for each element after the subpath's start, the
+/// index of the polyline point it ends on (repeated where an element has no length).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SubpathEnds {
+    pub subpath: usize,
+    pub ends: Vec<usize>,
+}
+
+/// [`polylines`] with each polyline's [`SubpathEnds`], and how many subpaths the path has.
+pub fn polylines_with_ends(path: &BezPath) -> Option<(Vec<(Polyline, SubpathEnds)>, usize)> {
+    flatten_tracked(path, MAX_SAMPLES)
+}
+
+fn flatten_tracked(path: &BezPath, limit: usize) -> Option<(Vec<(Polyline, SubpathEnds)>, usize)> {
     if !finite_path(path) {
         return None;
     }
@@ -128,14 +153,20 @@ fn polylines_with_limit(path: &BezPath, limit: usize) -> Option<Vec<Polyline>> {
     if path.elements().len() > limit {
         return None;
     }
-    fn finish(cur: &mut Polyline, out: &mut Vec<Polyline>) {
+    fn finish(cur: &mut Polyline, ends: &mut SubpathEnds, out: &mut Vec<(Polyline, SubpathEnds)>) {
         let done = std::mem::take(cur);
+        let subpath = ends.subpath;
+        let done_ends = std::mem::replace(ends, SubpathEnds { subpath, ends: Vec::new() });
         if done.points.len() >= 2 {
-            out.push(done);
+            out.push((done, done_ends));
         }
     }
-    let mut out: Vec<Polyline> = Vec::new();
+    let mut out: Vec<(Polyline, SubpathEnds)> = Vec::new();
     let mut cur = Polyline::default();
+    let mut ends = SubpathEnds::default();
+    // Subpaths begun so far; a drawing element right after a close begins one without a move.
+    let mut subpaths = 0usize;
+    let mut fresh = true;
     let mut start = Point::ZERO;
     let mut pen = Point::ZERO;
     let mut count = 0usize;
@@ -143,10 +174,18 @@ fn polylines_with_limit(path: &BezPath, limit: usize) -> Option<Vec<Polyline>> {
         if count > limit {
             return None;
         }
+        if !matches!(el, PathEl::MoveTo(_)) && fresh {
+            ends.subpath = subpaths;
+            subpaths += 1;
+            fresh = false;
+        }
         match *el {
             PathEl::MoveTo(p) => {
                 count += 1;
-                finish(&mut cur, &mut out);
+                finish(&mut cur, &mut ends, &mut out);
+                ends.subpath = subpaths;
+                subpaths += 1;
+                fresh = false;
                 start = p;
                 pen = p;
                 cur.push(p);
@@ -172,12 +211,18 @@ fn polylines_with_limit(path: &BezPath, limit: usize) -> Option<Vec<Polyline>> {
                 cur.push(start);
                 cur.closed = cur.points.len() >= 3;
                 pen = start;
-                finish(&mut cur, &mut out);
             }
         }
+        if !matches!(el, PathEl::MoveTo(_)) {
+            ends.ends.push(cur.points.len().saturating_sub(1));
+        }
+        if matches!(el, PathEl::ClosePath) {
+            finish(&mut cur, &mut ends, &mut out);
+            fresh = true;
+        }
     }
-    finish(&mut cur, &mut out);
-    (count <= limit).then_some(out)
+    finish(&mut cur, &mut ends, &mut out);
+    (count <= limit).then_some((out, subpaths))
 }
 
 #[cfg(test)]

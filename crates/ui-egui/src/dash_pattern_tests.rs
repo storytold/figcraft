@@ -17,9 +17,16 @@ fn scene(dashes: serde_json::Value) -> (Ui, NodeId) {
     s.execute("node.set", &json!({"ids": [r], "props": {"strokes": ["#000000"], "strokeWeight": 2, "dashes": dashes}})).unwrap();
     s.execute("select.set", &json!({"ids": [r]})).unwrap();
     let mut u = Ui::new(s);
-    u.ctx.data_mut(|d| d.insert_temp(Id::unique("stroke_adv"), true));
-    u.frame(vec![]);
+    open(&mut u);
     (u, r)
+}
+
+/// Open the advanced stroke settings for the selection, and let the popover settle at its anchor.
+fn open(u: &mut Ui) {
+    u.app.ui.stroke_settings = crate::right::open_stroke_settings(&u.app);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
 }
 
 fn dashes(u: &Ui, r: NodeId) -> Vec<f64> {
@@ -134,21 +141,30 @@ fn a_chosen_list_belongs_to_its_selection() {
     pick_style(&mut u, "Dash", "Custom");
     let other = NodeId(u.app.run("shape.rectangle", json!({"x": 300, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
     u.app.run("node.set", json!({"ids": [other], "props": {"strokes": ["#000000"], "dashes": [6, 3]}}));
+    // The settings close with the selection they were opened for: opened again for each.
     u.app.run("select.set", json!({"ids": [other]}));
-    u.frame(vec![]);
-    u.frame(vec![]);
+    open(&mut u);
     assert!(shows(&u, "stroke_dash", "field"), "a pair shows as Dash and Gap");
     u.app.run("select.set", json!({"ids": [r]}));
-    u.frame(vec![]);
-    u.frame(vec![]);
+    open(&mut u);
     assert!(shows(&u, "stroke_dashes", "click"), "back on the first layer, the list");
 }
 
 #[test]
 fn a_single_value_pattern_is_the_dash_and_the_gap() {
     let (mut u, r) = scene(json!([5]));
+    // Its dash and gap are equal, so they start linked (#3202): typing one sets both.
+    type_into(&mut u, "stroke_gap", "3");
+    assert_eq!(dashes(&u, r), [3.0, 3.0], "written out as a pair");
+    // The link sits right of the two fields, between their rows.
+    let field = |u: &Ui, id: &str| u.ctx.read_response(Id::unique(id).with("field")).expect("the field shows").rect;
+    let (dash, gap) = (field(&u, "stroke_dash"), field(&u, "stroke_gap"));
+    let link = egui::pos2(dash.max.x + 8.0 + 12.0, (dash.center().y + gap.center().y) / 2.0);
+    u.button(link, true);
+    u.button(link, false);
+    u.frame(vec![]);
     type_into(&mut u, "stroke_gap", "2");
-    assert_eq!(dashes(&u, r), [5.0, 2.0]);
+    assert_eq!(dashes(&u, r), [3.0, 2.0]);
     type_into(&mut u, "stroke_dash", "7");
     assert_eq!(dashes(&u, r), [7.0, 2.0]);
 }

@@ -26,6 +26,8 @@ pub const MAGIC: &[u8; 8] = b"FCPLUGB1";
 /// Most asset files in a bundle, and their longest name.
 pub const MAX_ASSETS: usize = 32;
 const MAX_ASSET_NAME: usize = 64;
+/// Largest icon file a plugin may ship (its manifest's `icon`).
+pub const MAX_ICON_BYTES: usize = 256 * 1024;
 /// Longest version (`1.2.3`), and most of its numbers.
 const MAX_VERSION: usize = 32;
 const MAX_VERSION_PARTS: usize = 4;
@@ -180,8 +182,8 @@ impl Bundle {
 
     /// Validate everything before the bundle is kept or installed: the manifest (with the plugin
     /// API version it asks for), a directory version (`1.2.0`), the module (compiled and checked
-    /// for what it imports, never run) and the asset names (plain, unique ignoring case). The
-    /// manifest.
+    /// for what it imports, never run), the asset names (plain, unique ignoring case) and that every
+    /// library it may enable, and its icon (within [`MAX_ICON_BYTES`]), is one of them. The manifest.
     pub fn check(&self) -> Result<Manifest, String> {
         let m = Manifest::parse(&self.manifest)?;
         if parse_version(&m.version).is_none() {
@@ -199,6 +201,18 @@ impl Bundle {
             check_asset_name(&a.name)?;
             if !seen.insert(a.name.to_ascii_lowercase()) {
                 return Err(format!("two assets are called `{}`", a.name));
+            }
+        }
+        if let Some(l) = m.permissions.libraries.iter().find(|l| !self.assets.iter().any(|a| &a.name == *l)) {
+            return Err(format!("{}: its library `{l}` isn't in its assets folder", m.name));
+        }
+        if let Some(icon) = &m.icon {
+            match self.assets.iter().find(|a| &a.name == icon) {
+                None => return Err(format!("{}: its icon `{icon}` isn't in its assets folder", m.name)),
+                Some(a) if a.data.len() > MAX_ICON_BYTES => {
+                    return Err(format!("{}: its icon `{icon}` is larger than {} KB", m.name, MAX_ICON_BYTES / 1024));
+                }
+                Some(_) => {}
             }
         }
         Ok(m)

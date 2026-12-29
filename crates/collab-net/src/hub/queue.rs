@@ -1,13 +1,28 @@
+use super::ask::Question;
+use super::door::Way;
 use super::limits::ip_blocks;
 use super::{
-    Arc, AtomicUsize, Bytes, ClientMsg, CloseCode, HashMap, IpAddr, Mutex, Ordering, PoisonError, Presence, SyncSender, TcpStream, TrySendError,
+    Access, Arc, AtomicUsize, Bytes, ClientMsg, CloseCode, HashMap, IpAddr, Mutex, Ordering, PoisonError, Presence, SyncSender, TcpStream,
+    TrySendError,
 };
 
 /// A message for one connection's writer: bytes (with what they count against, released when
 /// they are sent or dropped), or the close.
 pub(crate) enum Out {
     Bytes(Bytes, Option<Charge>),
+    /// Tell the hub ([`HubIn::Written`]) once everything queued before it has been written out
+    /// and flushed; dropped with the queue, unsent, when a write fails or the connection ends.
+    Written(Written),
     Close(CloseCode, String),
+}
+
+/// What a connection's writer tells the hub once the messages queued before it are written out.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// The bundle of plugin `id` went out in full on connection `conn`, to address `ip`
+    /// ([`ip_key`](super::ip_key)); `confirms`: its client also says when it has it
+    /// (`PluginReq::Received`).
+    Plugin { conn: u64, ip: IpAddr, id: String, confirms: bool },
 }
 
 /// One message's bytes held for one or more connections (a broadcast shares one buffer), counted
@@ -48,6 +63,7 @@ pub(crate) struct Charges {
 pub(super) struct Charge {
     n: usize,
     mine: Arc<AtomicUsize>,
+    waiting: Arc<AtomicUsize>,
     _all: Arc<Held>,
     _block: Option<Arc<Held>>,
 }
@@ -55,6 +71,7 @@ pub(super) struct Charge {
 impl Drop for Charge {
     fn drop(&mut self) {
         self.mine.fetch_sub(self.n, Ordering::Relaxed);
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -76,6 +93,10 @@ pub(crate) enum Push {
 pub(crate) struct Line {
     pub(crate) tx: SyncSender<Out>,
     pub(crate) queued: Arc<AtomicUsize>,
+    /// Messages waiting in the queue.
+    pub(crate) waiting: Arc<AtomicUsize>,
+    /// With this many waiting, presence is left out (see [`Line::takes_presence`]).
+    pub(crate) max_presence: usize,
     pub(crate) block: Arc<AtomicUsize>,
     pub(crate) all: Arc<AtomicUsize>,
     pub(crate) max: usize,
@@ -84,6 +105,15 @@ pub(crate) struct Line {
 }
 
 impl Line {
+    /// Whether presence goes in the queue now. A client still taking in a long message (the welcome
+    /// of a large file on a slow link) would otherwise have its queue filled by everyone's cursors
+    /// and be dropped, again on every try. Presence is latest-wins, so what's left out is made up
+    /// for by the next update, and this keeps room for what can't be: other people's edits. A client
+    /// that reads nothing at all still ends at the write timeout.
+    pub(crate) fn takes_presence(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed) < self.max_presence
+    }
+
     /// Queue `b`. One message always fits an empty queue (a welcome as large as the largest file
     /// gets out). `charges` is what the message counts against, shared by its recipients;
     /// `over_budget` lets it past the server's budget (the hub just dropped the biggest consumer
@@ -118,7 +148,8 @@ impl Line {
             }
         };
         self.queued.fetch_add(n, Ordering::Relaxed);
-        let charge = Charge { n, mine: self.queued.clone(), _all: all, _block: block };
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let charge = Charge { n, mine: self.queued.clone(), waiting: self.waiting.clone(), _all: all, _block: block };
         self.tx.try_send(Out::Bytes(b.clone(), Some(charge))).map_err(|e| match e {
             TrySendError::Full(_) => Push::Full,
             TrySendError::Disconnected(_) => Push::Gone,
@@ -192,6 +223,10 @@ pub(super) enum HubIn {
         bytes: usize,
         /// Told when the hub takes the connection in (dropped unsent when it doesn't).
         admitted: SyncSender<()>,
+        /// Its TLS session's code ([`crate::tls::session_code`]).
+        code: Option<String>,
+        /// The way it came in ([`super::door`]).
+        way: Way,
     },
     Msg {
         conn: u64,
@@ -205,8 +240,30 @@ pub(super) enum HubIn {
     LocalMsg(ClientMsg),
     /// The person hosting removes client `id` from their file (app sessions).
     Remove(u32),
+    /// The person hosting a private session made invite `id`.
+    Invite {
+        id: u32,
+        token: String,
+        access: Access,
+        /// Told whether the lobby kept it (it keeps only so many).
+        kept: Question<bool>,
+    },
+    /// The person hosting a private session lets in, or turns away, who waits as `request`.
+    Answer {
+        request: u32,
+        admit: bool,
+        /// Told what came of it: why they didn't get in, when they were to be let in and didn't.
+        done: Question<Result<(), String>>,
+    },
+    /// A [`Door`](super::Door) was shut.
+    DoorShut,
+    /// A connection's writer wrote out what was queued before an [`Out::Written`].
+    Written(Written),
     /// Cut every connection without a word (tests: a network failure).
     #[cfg(test)]
     Cut,
+    /// Do nothing until the other end is dropped (tests: a hub that is busy).
+    #[cfg(test)]
+    Hold(std::sync::mpsc::Receiver<()>),
     Stop,
 }

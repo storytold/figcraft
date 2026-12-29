@@ -19,22 +19,23 @@ use serde_json::{Value, json};
 
 use crate::live_tests::{Harness, has_text, text_center, texts};
 
-const SERVER: &str = "wss://share.example/";
+pub(crate) const SERVER: &str = "wss://share.example/";
 const OTHER: &str = "ws://127.0.0.1:47900/";
 const OWNER: &str = "OwnerSecretOwnerSecret";
 const EDIT_TOKEN: &str = "EditSecretEditSecret00";
 
 /// What the scripted servers keep and were asked, and the events the link hands out next.
 #[derive(Default)]
-struct Script {
+pub(crate) struct Script {
     hosted: usize,
     joined: Vec<String>,
     /// Hosting requests: the server and what was asked.
-    asked: Vec<(String, Option<Admin>)>,
+    pub(crate) asked: Vec<(String, Option<Admin>)>,
     /// Share requests: (file, owner, revoke, create).
     shares: Vec<(String, String, Vec<String>, bool)>,
     /// Ids of the files on the servers.
-    files: Vec<String>,
+    pub(crate) files: Vec<String>,
+    people: std::collections::BTreeMap<String, u32>,
     offline: bool,
     answers: Vec<LiveEvent>,
     events: Vec<LiveEvent>,
@@ -44,10 +45,11 @@ struct Script {
     team: Option<(String, Vec<TeamFile>)>,
 }
 
-type Shared = Arc<Mutex<Script>>;
+pub(crate) type Shared = Arc<Mutex<Script>>;
 
 struct Link(Shared);
 
+/// A session you are in as `role` under `name`.
 fn info(role: Role, name: &str) -> SessionInfo {
     SessionInfo {
         role,
@@ -61,6 +63,8 @@ fn info(role: Role, name: &str) -> SessionInfo {
         address: "192.168.1.20:47900".into(),
         network: true,
         access: Access::Edit,
+        view: None,
+        comment: None,
     }
 }
 
@@ -71,7 +75,7 @@ fn links(file: &str, n: usize) -> SharedLinks {
         link: format!("figcraft://join?server={SERVER}&file={file}&token=Shared{what}Shared{what}0{n}"),
         code: Some(code),
     };
-    SharedLinks { edit: link("edit", format!("NEWED1T0{n}")), view: Some(link("view", format!("NEWV1EW0{n}"))), comment: None }
+    SharedLinks { edit: link("edit", format!("NEWED1T0{n}")), view: Some(link("view", format!("NEWV1EW0{n}"))), comment: None, expires: None }
 }
 
 impl LiveLink for Link {
@@ -111,6 +115,20 @@ impl LiveLink for Link {
                 s.files.retain(|f| *f != file);
                 AdminReply::Done
             }
+            Some(Admin::Files) => AdminReply::Files(
+                s.files
+                    .iter()
+                    .map(|id| FileInfo {
+                        id: id.clone(),
+                        name: format!("File {id}"),
+                        created: 1,
+                        updated: 1_791_800_000,
+                        seq: 1,
+                        bytes: 9,
+                        people: s.people.get(id).copied().unwrap_or_default(),
+                    })
+                    .collect(),
+            ),
             Some(Admin::Team) => match s.team.clone() {
                 Some((web, files)) => AdminReply::Team { web, files },
                 None => AdminReply::Failed { reason: "this server keeps no team list".into() },
@@ -119,7 +137,7 @@ impl LiveLink for Link {
         };
         Ok((HostInfo::default(), Some(reply)))
     }
-    fn share(&mut self, _: &str, file: &str, owner: &str, revoke: &[String], create: bool) -> Result<Option<SharedLinks>, String> {
+    fn share(&mut self, _: &str, file: &str, owner: &str, revoke: &[String], create: bool, _: Option<u64>) -> Result<Option<SharedLinks>, String> {
         let mut s = self.0.lock().unwrap();
         s.shares.push((file.into(), owner.into(), revoke.to_vec(), create));
         let n = s.shares.iter().filter(|a| a.3).count();
@@ -156,7 +174,7 @@ fn edit_link(server: &str, file: &str) -> String {
 }
 
 /// A record as the preferences file holds it: `File <id>`, shared with a code or not.
-fn record(server: &str, file: &str, shared: bool) -> Value {
+pub(crate) fn record(server: &str, file: &str, shared: bool) -> Value {
     let mut r = json!({"server": server, "file": file, "name": format!("File {file}"), "owner": OWNER, "edit": edit_link(server, file), "created": 1_791_800_000u64, "opened": 1_791_800_000u64});
     if shared {
         r["shared"] = serde_json::to_value(links(file, 0)).unwrap();
@@ -166,7 +184,7 @@ fn record(server: &str, file: &str, shared: bool) -> Value {
 
 /// A window on the home screen (Recents), with these records loaded from the preferences and all
 /// of them on their servers.
-fn harness(records: Vec<Value>) -> (Harness, Shared) {
+pub(crate) fn harness(records: Vec<Value>) -> (Harness, Shared) {
     let (mut h, _) = Harness::new();
     let script = Shared::default();
     script.lock().unwrap().files = records.iter().filter_map(|r| r["file"].as_str().map(str::to_string)).collect();
@@ -179,13 +197,13 @@ fn harness(records: Vec<Value>) -> (Harness, Shared) {
 }
 
 /// Open the Online section from the sidebar; what it shows once the servers answered.
-fn open(h: &mut Harness) -> Vec<Shape> {
+pub(crate) fn open(h: &mut Harness) -> Vec<Shape> {
     let shapes = h.frames(1);
     h.click(text_center(&shapes, "Online"));
     h.frames(4)
 }
 
-fn click(h: &mut Harness, shapes: &[Shape], text: &str) -> Vec<Shape> {
+pub(crate) fn click(h: &mut Harness, shapes: &[Shape], text: &str) -> Vec<Shape> {
     h.click(text_center(shapes, text));
     h.frames(4)
 }
@@ -198,7 +216,7 @@ fn menu(h: &mut Harness, name: &str) -> Vec<Shape> {
     h.frames(3)
 }
 
-fn toast(h: &Harness) -> String {
+pub(crate) fn toast(h: &Harness) -> String {
     h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
 }
 
@@ -442,6 +460,55 @@ fn team_harness(team: Option<(String, Vec<TeamFile>)>) -> (Harness, Shared) {
     script.lock().unwrap().team = team;
     h.app.session.prefs.publish_server = SERVER.into();
     (h, script)
+}
+
+#[test]
+fn active_sessions_show_connections_filter_locally_and_refresh() {
+    use egui::{
+        Modifiers,
+        accesskit::{Role, Toggled},
+    };
+    let (mut h, script) = harness(vec![]);
+    h.app.session.prefs.publish_server = SERVER.into();
+    h.app.ui.live.share_key = Some((SERVER.into(), "ServerKey".into()));
+    {
+        let mut s = script.lock().unwrap();
+        s.files = vec!["busy".into(), "idle".into(), "solo".into()];
+        s.people.insert("busy".into(), 3);
+        s.people.insert("solo".into(), 1);
+    }
+    h.ctx.enable_accesskit();
+    open(&mut h);
+    crate::home::server_files::open(&mut h.app);
+    let shapes = h.frames(2);
+    let shapes = click(&mut h, &shapes, "Show files");
+    assert!(has_text(&shapes, "File idle"));
+    let asked = script.lock().unwrap().asked.len();
+    let summary = h.app.inspect()["online"]["serverFiles"]["activity"].clone();
+    assert_eq!(summary["activeFiles"], 2);
+    assert_eq!(summary["connections"], 4);
+    let key = |key, pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let label = "Active sessions only";
+    for _ in 0..30 {
+        if crate::a11y::focused_name(&h.ctx) == label {
+            break;
+        }
+        h.frame(vec![key(Key::Tab, true), key(Key::Tab, false)]);
+        h.frames(1);
+    }
+    assert_eq!(crate::a11y::focused_name(&h.ctx), label);
+    h.frame(vec![key(Key::Space, true), key(Key::Space, false)]);
+    let shapes = h.frames(2);
+    assert!(has_text(&shapes, "File busy") && has_text(&shapes, "File solo") && !has_text(&shapes, "File idle"));
+    let tree = h.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    assert!(tree.iter().any(|(_, n)| n.role() == Role::CheckBox && n.label() == Some(label) && n.toggled() == Some(Toggled::True)));
+    assert!(tree.iter().any(|(_, n)| n.role() == Role::Status && n.label().is_some_and(|l| l.contains("Connections 4"))));
+    assert_eq!(script.lock().unwrap().asked.len(), asked);
+    script.lock().unwrap().people.clear();
+    let shapes = click(&mut h, &shapes, "Show files");
+    assert!(has_text(&shapes, "No active sessions") && !has_text(&shapes, "File busy"));
+    assert_eq!(h.app.inspect()["online"]["serverFiles"]["activity"]["activeFiles"], 0);
+    assert!(!h.app.inspect().to_string().contains("ServerKey"));
 }
 
 #[test]

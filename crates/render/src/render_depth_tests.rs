@@ -71,7 +71,7 @@ fn a_layer_drawn_alone_for_an_exporter_goes_on_from_the_exporters_depth() {
     let (d, page) = pattern_at_depth(1, 100);
     let filled = d.node(page).unwrap().children[0];
     let view = View { origin: (0.0, 0.0), scale: 1.0, width: 100, height: 100 };
-    let alone = |depth| at_layer_depth(depth, || render_alone(&d, filled, &view, Alone::Plain)).unwrap();
+    let alone = |depth| at_layer_depth(depth, || render_alone(&d, filled, &view, Alone::Plain, false)).unwrap();
     assert!(red_at_centre(&alone(0)), "a root layer draws its whole pattern source");
     // Exported 200 levels down: its source's 100 levels pass the cap.
     assert!(!red_at_centre(&alone(200)));

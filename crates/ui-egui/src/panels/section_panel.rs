@@ -11,17 +11,9 @@ use crate::icons::{self, Icon};
 use crate::right::{common, menu_check, menu_popup, row};
 use crate::widgets;
 
-/// Section fill presets: light tints that keep dark text readable.
-const SECTION_COLORS: [(&str, &str); 8] = [
-    (tr_noop("White"), "#FFFFFF"),
-    (tr_noop("Gray"), "#EDEDED"),
-    (tr_noop("Red"), "#FFE0DE"),
-    (tr_noop("Orange"), "#FFE8D1"),
-    (tr_noop("Yellow"), "#FFF4C2"),
-    (tr_noop("Green"), "#DDF5E3"),
-    (tr_noop("Blue"), "#DCEBFF"),
-    (tr_noop("Violet"), "#EBE3FF"),
-];
+/// The names of the section fill presets ([`figcraft_doc::SECTION_COLORS`], in its order).
+const SECTION_COLOR_NAMES: [&str; 8] =
+    [tr_noop("White"), tr_noop("Gray"), tr_noop("Red"), tr_noop("Orange"), tr_noop("Yellow"), tr_noop("Green"), tr_noop("Blue"), tr_noop("Violet")];
 
 fn is_section(doc: &Document, id: NodeId) -> bool {
     doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. }))
@@ -34,6 +26,7 @@ pub use figcraft_engine::devinspect::has_status;
 fn status_label(doc: &Document, ids: &[NodeId]) -> String {
     match common(doc, ids, |n| (n.dev_status, n.dev_changed)) {
         Some((DevStatus::ReadyForDev, true)) => tr("Changed"),
+        Some((DevStatus::Completed, true)) => tr("Completed, changed"),
         Some((d, _)) => tr(d.label()),
         None => tr("Mixed"),
     }
@@ -67,11 +60,11 @@ pub fn status_icon(app: &mut FigApp, ui: &mut Ui, doc: &Document, ids: &[NodeId]
         ui.painter().rect_filled(rect, CornerRadius::same(5), t.hover);
     }
     let color = match common(doc, ids, |n| (n.dev_status, n.dev_changed)) {
-        Some((DevStatus::ReadyForDev, true)) => t.warning,
         Some((DevStatus::None, _)) | None => t.icon,
+        Some((_, true)) => t.warning,
         Some(_) => t.accent_text,
     };
-    icons::paint(ui.painter(), rect.shrink(5.0), Icon::Code, color);
+    icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(rect), Icon::Code, color);
     menu_popup(&resp).width(160.0).show(|ui| status_menu(app, ui, ids, doc));
 }
 
@@ -92,17 +85,19 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         row(ui, 32.0, |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let current = common(doc, sel, |n| n.fills.first().and_then(|p| p.solid_color()).map(|c| c.to_hex()));
-            for (name, hex) in SECTION_COLORS {
+            for (name, (light, dark)) in SECTION_COLOR_NAMES.into_iter().zip(figcraft_doc::SECTION_COLORS) {
                 let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-                let c = figcraft_color::Color::from_hex(hex).unwrap_or(figcraft_color::Color::WHITE);
-                ui.painter().rect_filled(r, CornerRadius::same(9), crate::theme::doc_c32(ui.ctx(), c));
-                let on = current.as_ref().and_then(|c| c.as_ref()).is_some_and(|h| h.eq_ignore_ascii_case(hex.trim_start_matches('#')));
-                let stroke = if on { Stroke::new(2.0, crate::theme::ACCENT) } else { Stroke::new(1.0, t.border) };
+                // The swatch shows the tone the canvas draws: the dark one on a dark interface.
+                let shown = if t.dark { dark } else { light };
+                ui.painter().rect_filled(r, CornerRadius::same(9), crate::theme::doc_c32(ui.ctx(), shown));
+                let hex = light.to_hex();
+                let on = current.as_ref().and_then(|c| c.as_ref()).is_some_and(|h| *h == hex);
+                let stroke = if on { Stroke::new(2.0, crate::theme::accent_over(&t, t.panel)) } else { Stroke::new(1.0, t.border) };
                 ui.painter().rect_stroke(r, CornerRadius::same(9), stroke, egui::StrokeKind::Inside);
                 let name = tr(name);
                 crate::a11y::radio(&resp, name, on);
                 if resp.on_hover_text(name).clicked() {
-                    app.set_props(&ids, json!({"fills": [hex]}));
+                    app.set_props(&ids, json!({"fills": [format!("#{hex}")]}));
                 }
             }
         });
@@ -117,9 +112,9 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         widgets::sublabels(ui, tr("Status"), None);
         row(ui, 32.0, |ui| status_dropdown(app, ui, doc, &ids, col * 2.0 + 8.0));
     }
-    let changed = sel.iter().any(|i| doc.node(*i).is_some_and(|n| n.dev_status == DevStatus::ReadyForDev && n.dev_changed));
+    let changed = sel.iter().any(|i| doc.node(*i).is_some_and(|n| n.has_dev_change()));
     if changed {
-        // Changed since marked ready: say why to resolve it (back to Ready for dev).
+        // Changed since marked: say why to resolve it (back to its plain status).
         row(ui, 32.0, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let id = egui::Id::unique(("dev_reason", ids.first().copied()));
@@ -132,7 +127,12 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                 draft = text;
                 ui.data_mut(|d| d.insert_temp(draft_id, draft.clone()));
             }
-            let button = widgets::button(ui, tr("Resolve"), true, true).on_hover_text(tr("Back to Ready for dev"));
+            let tip = match common(doc, sel, |n| n.dev_status) {
+                Some(DevStatus::Completed) => tr("Back to Completed"),
+                Some(DevStatus::ReadyForDev) => tr("Back to Ready for dev"),
+                _ => tr("Clear the change indicator"),
+            };
+            let button = widgets::button(ui, tr("Resolve"), true, true).on_hover_text(tip);
             if enter || button.clicked() {
                 let reason = draft.trim();
                 let params = if reason.is_empty() { json!({"ids": ids}) } else { json!({"ids": ids, "reason": reason}) };

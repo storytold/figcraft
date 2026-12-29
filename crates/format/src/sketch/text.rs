@@ -14,6 +14,9 @@ use super::tree::{Cx, color};
 const MAX_CHARS: usize = 1 << 20;
 /// Most runs read from one text layer.
 const MAX_RUNS: usize = 10_000;
+/// Most characters that styled runs may write in all, overlaps counted again (a run's range is
+/// rewritten in full, even where later runs overwrite it).
+const MAX_RUN_WORK: usize = 16 * MAX_CHARS;
 
 /// Fill `node` (a TEXT node) from text layer `l`.
 pub(crate) fn node(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
@@ -72,7 +75,8 @@ pub(crate) fn node(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
         };
         m.insert("textAutoResize".into(), json!(resize));
     }
-    node.insert("characters".into(), json!(string));
+    // A carriage return starts a new line too, and one with a newline after it is one break with that.
+    node.insert("characters".into(), json!(string.replace("\r\n", "\n").replace('\r', "\n")));
     node.insert("style".into(), style);
     if let Some(f) = fills {
         node.insert("fills".into(), f);
@@ -80,9 +84,15 @@ pub(crate) fn node(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
     // Runs that differ from the first: a style id per UTF-16 unit.
     let mut ids = vec![0u64; units];
     let mut table = JsonMap::new();
+    let mut work = 0usize;
     for (start, end, s) in &styles {
         if *s == base {
             continue;
+        }
+        work = work.saturating_add(end.saturating_sub(*start));
+        if work > MAX_RUN_WORK {
+            cx.warn("text whose styled runs overlap a great deal keeps the first runs' styles");
+            break;
         }
         let id = table.len() as u64 + 1;
         table.insert(id.to_string(), s.clone());
@@ -91,6 +101,10 @@ pub(crate) fn node(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
         }
     }
     if !table.is_empty() {
+        // A break is in the style of what starts it.
+        let before = [0].into_iter().chain(string.encode_utf16());
+        let dropped = before.zip(string.encode_utf16()).map(|pair| pair == (0x0D, 0x0A));
+        let ids: Vec<u64> = ids.into_iter().zip(dropped).filter_map(|(id, dropped)| (!dropped).then_some(id)).collect();
         node.insert("characterStyleOverrides".into(), json!(ids));
         node.insert("styleOverrideTable".into(), Value::Object(table));
     }

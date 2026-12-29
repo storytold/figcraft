@@ -46,6 +46,29 @@ fn outline(doc: &Document) -> Vec<String> {
         .collect()
 }
 
+/// Each layer's name, text and visibility, in layer order (what component properties set).
+fn shown(doc: &Document) -> Vec<(String, String, bool)> {
+    doc.pages
+        .iter()
+        .flat_map(|p| doc.subtree(*p))
+        .filter_map(|i| doc.node(i))
+        .map(|n| (n.name.clone(), n.kind.text().map(|t| t.characters.clone()).unwrap_or_default(), n.visible))
+        .collect()
+}
+
+/// Each instance's name and component property values, in layer order.
+fn instance_props(doc: &Document) -> Vec<String> {
+    doc.pages
+        .iter()
+        .flat_map(|p| doc.subtree(*p))
+        .filter_map(|i| doc.node(i))
+        .filter_map(|n| match &n.kind {
+            NodeKind::Instance { props, .. } => Some(format!("{} {props:?}", n.name)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A small file: a frame with auto layout holding text and a rectangle, a component with a text
 /// property and an instance of it setting the property, and a click from the frame to the
 /// instance.
@@ -80,6 +103,119 @@ fn exported_fig_files_open_with_the_same_layers() {
     assert!(inst.children.iter().all(|c| doc.node(*c).is_some_and(|c| c.source.is_some())));
     assert_eq!(doc.nodes().filter(|n| !n.interactions.is_empty()).count(), 1);
     let _ = std::fs::remove_file(&path);
+}
+
+/// #2045: a file started from a template and edited, saved as `.fig`, opens again with the edits,
+/// text typed into instances included, rather than as the template.
+#[test]
+fn edited_template_saved_as_fig_opens_with_the_edits() {
+    let mut s = Session::empty();
+    s.execute("file.newFromTemplate", &json!({"template": "mobile-app"})).unwrap();
+    let texts: Vec<u64> = {
+        let doc = s.doc().unwrap();
+        doc.pages.iter().flat_map(|p| doc.subtree(*p)).filter(|i| doc.node(*i).is_some_and(|n| n.kind.text().is_some())).map(|i| i.0).collect()
+    };
+    for (k, t) in texts.iter().enumerate() {
+        s.execute("node.set", &json!({"id": t, "props": {"characters": format!("Edited {k}")}})).unwrap();
+    }
+    let before = outline(s.doc().unwrap());
+    let props = instance_props(s.doc().unwrap());
+    let path = temp("edited-template.fig");
+    s.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+    let mut reopened = Session::empty();
+    reopened.execute("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(outline(reopened.doc().unwrap()), before);
+    // The edits are the layers', not new property values, and they stay when an instance is rebuilt.
+    assert_eq!(instance_props(reopened.doc().unwrap()), props);
+    let mut rebuilt = reopened.doc().unwrap().clone();
+    let insts: Vec<_> = rebuilt.nodes().filter(|n| matches!(n.kind, NodeKind::Instance { .. })).map(|n| n.id).collect();
+    for i in insts {
+        crate::components::sync_instance(&mut rebuilt, i);
+    }
+    assert_eq!(shown(&rebuilt), shown(s.doc().unwrap()));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// #2045: a text bound to a property of a component nested in another (a Button's label inside a
+/// Toolbar) and then edited directly in a Toolbar instance keeps the edit through a `.fig` save,
+/// open and rebuild; the Toolbar instance left alone keeps the value the Toolbar main gives.
+#[test]
+fn an_edited_text_in_a_nested_instance_survives_a_fig_round_trip() {
+    let mut s = Session::empty();
+    s.execute("file.new", &json!({})).unwrap();
+    let card = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 120, "height": 60})).unwrap());
+    let label = id(&s.execute("text.create", &json!({"text": "Label", "x": 10, "y": 10, "parent": card})).unwrap());
+    let button = id(&s.execute("component.create", &json!({"ids": [card]})).unwrap());
+    s.execute("component.addProperty", &json!({"id": button, "name": "Title", "type": "text", "default": "Label", "layer": label})).unwrap();
+    let bar = id(&s.execute("frame.create", &json!({"x": 0, "y": 200, "width": 200, "height": 100})).unwrap());
+    let nested = id(&s.execute("instance.create", &json!({"component": button, "x": 10, "y": 210, "parent": bar})).unwrap());
+    s.execute("instance.setProperties", &json!({"ids": [nested], "properties": {"Title": "Save"}})).unwrap();
+    let toolbar = id(&s.execute("component.create", &json!({"ids": [bar]})).unwrap());
+    let edited = id(&s.execute("instance.create", &json!({"component": toolbar, "x": 300, "y": 200})).unwrap());
+    s.execute("instance.create", &json!({"component": toolbar, "x": 300, "y": 400})).unwrap();
+    let text = {
+        let doc = s.doc().unwrap();
+        doc.subtree(figcraft_doc::NodeId(edited)).into_iter().find(|i| doc.node(*i).is_some_and(|n| n.kind.text().is_some())).unwrap().0
+    };
+    s.execute("node.set", &json!({"id": text, "props": {"characters": "Edited"}})).unwrap();
+    let texts = |doc: &Document| -> Vec<String> {
+        doc.nodes().filter_map(|n| n.kind.text().map(|t| t.characters.clone())).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    };
+    assert_eq!(texts(s.doc().unwrap()), ["Edited", "Label", "Save"]);
+    let before = shown(s.doc().unwrap());
+    let path = temp("nested-edit.fig");
+    s.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+    let mut reopened = Session::empty();
+    reopened.execute("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(shown(reopened.doc().unwrap()), before);
+    let mut rebuilt = reopened.doc().unwrap().clone();
+    let insts: Vec<_> =
+        rebuilt.nodes().filter(|n| matches!(n.kind, NodeKind::Instance { .. })).map(|n| (rebuilt.ancestors(n.id).len(), n.id)).collect();
+    for (_, i) in insts {
+        crate::components::sync_instance(&mut rebuilt, i);
+    }
+    assert_eq!(shown(&rebuilt), before);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// #2045: only a `.fig` file marks an instance layer without its main's binding as edited. A REST
+/// API file that doesn't list an instance layer's bindings opens with the layer still following
+/// the instance's property.
+#[test]
+fn a_rest_file_without_instance_layer_bindings_keeps_them_following_properties() {
+    let at = |x: f64, y: f64| json!([[1, 0, x], [0, 1, y]]);
+    let label = |id: &str, s: &str| {
+        json!({"id": id, "name": "Label", "type": "TEXT", "characters": s, "style": {"fontSize": 14},
+               "relativeTransform": at(10.0, 10.0), "size": {"x": 60, "y": 20}})
+    };
+    let mut main_label = label("1:2", "Button");
+    main_label["componentPropertyReferences"] = json!({"characters": "Label#1:3"});
+    let file = json!({"name": "Rest", "document": {"id": "0:0", "type": "DOCUMENT", "children": [{"id": "0:1", "name": "Page", "type": "CANVAS", "children": [
+        {"id": "1:1", "name": "Button", "type": "COMPONENT", "relativeTransform": at(0.0, 0.0), "size": {"x": 80, "y": 40},
+         "componentPropertyDefinitions": {"Label#1:3": {"type": "TEXT", "defaultValue": "Button"}}, "children": [main_label]},
+        {"id": "2:1", "name": "Go", "type": "INSTANCE", "componentId": "1:1", "relativeTransform": at(0.0, 100.0), "size": {"x": 80, "y": 40},
+         "componentProperties": {"Label#1:3": {"type": "TEXT", "value": "Go"}}, "children": [label("I2:1;1:2", "Go")]}
+    ]}]}, "components": {"1:1": {"key": "key-button", "name": "Button"}}});
+    let mut s = Session::empty();
+    let data = base64::engine::general_purpose::STANDARD.encode(file.to_string());
+    s.execute("file.open", &json!({"data": data, "name": "rest.json"})).unwrap();
+    let (inst, prop) = {
+        let doc = s.doc().unwrap();
+        let i = doc.nodes().find(|n| n.name == "Go").unwrap();
+        let NodeKind::Instance { props, .. } = &i.kind else { panic!("Go is not an instance") };
+        (i.id, props.keys().next().unwrap().clone())
+    };
+    let shown = |s: &Session| {
+        let doc = s.doc().unwrap();
+        doc.subtree(inst)
+            .into_iter()
+            .filter_map(|i| doc.node(i))
+            .find(|n| n.name == "Label")
+            .map(|n| (n.kind.text().unwrap().characters.clone(), n.overrides.contains("characters")))
+    };
+    assert_eq!(shown(&s), Some(("Go".into(), false)));
+    s.execute("instance.setProperties", &json!({"ids": [inst.0], "properties": {prop: "Stop"}})).unwrap();
+    assert_eq!(shown(&s), Some(("Stop".into(), false)));
 }
 
 #[test]

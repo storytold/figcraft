@@ -4,6 +4,7 @@ pub mod booleans;
 pub mod distance;
 pub mod drop;
 pub mod guides;
+pub mod image_hit;
 pub mod rotation_origin;
 pub mod shape_handles;
 pub mod shapebuilder;

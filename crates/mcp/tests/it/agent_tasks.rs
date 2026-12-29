@@ -269,6 +269,19 @@ fn task_undo_redo() {
     assert_eq!(c.page_children().len(), 1);
 }
 
+/// A drag with `space` keeps the layer out of the frame under the pointer (#3099); without it
+/// the layer drops into the frame.
+#[test]
+fn task_drag_over_a_frame_with_space_held() {
+    for (space, nested) in [(true, false), (false, true)] {
+        let mut c = Client::new();
+        c.create(json!({"type": "frame", "x": 0, "y": 0, "width": 200, "height": 200}));
+        c.create(json!({"type": "rectangle", "x": 300, "y": 0, "width": 50, "height": 50}));
+        c.ok("pointer", json!({"tool": "move", "kind": "drag", "x": 325, "y": 25, "to": [100, 100], "space": space}));
+        assert_eq!(c.page_children().len(), if nested { 1 } else { 2 }, "space {space}");
+    }
+}
+
 /// Task 10: draw with tools and type through the keyboard, like a user.
 #[test]
 fn task_draw_and_type_with_tools() {

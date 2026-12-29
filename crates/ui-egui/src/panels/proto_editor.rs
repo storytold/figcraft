@@ -56,16 +56,28 @@ pub struct VarSlot {
 
 /// Run `cmd` on the action at `slot` (for every layer edited together), with `extra` params.
 pub fn run_at(app: &mut FigApp, slot: &Slot, cmd: &str, extra: Value) -> Option<Value> {
+    let p = params_at(app, slot, extra);
+    app.run(cmd, p)
+}
+
+/// The params of a command on the action at `slot` (for every layer edited together), with `extra`.
+fn params_at(app: &FigApp, slot: &Slot, extra: Value) -> Value {
     let mut p = json!({"ids": targets_for(app, slot.node), "index": slot.k, "path": slot.path});
     if let (Some(o), Value::Object(x)) = (p.as_object_mut(), extra) {
         o.extend(x);
     }
-    app.run(cmd, p)
+    p
+}
+
+/// The command and params that replace the action at `slot` with `a`.
+pub(crate) fn set_action_command(app: &FigApp, slot: &Slot, a: &Action) -> (&'static str, Value) {
+    ("proto.action.set", params_at(app, slot, json!({ "action": a })))
 }
 
 /// Replace the action at `slot`.
 pub fn set_action(app: &mut FigApp, slot: &Slot, a: Action) {
-    run_at(app, slot, "proto.action.set", json!({ "action": a }));
+    let (cmd, p) = set_action_command(app, slot, &a);
+    app.run(cmd, p);
 }
 
 fn set_condition(app: &mut FigApp, slot: &Slot, block: usize, e: &Expr) {
@@ -90,7 +102,7 @@ impl Cx<'_> {
 const INDENT: f32 = 12.0;
 
 /// The kinds an action can be, as its menus list them (a separator before each in `GROUPS`).
-const ACTIONS: [&str; 11] = [
+const ACTIONS: [&str; 20] = [
     tr_noop("Navigate to"),
     tr_noop("Change to"),
     tr_noop("Back"),
@@ -102,8 +114,18 @@ const ACTIONS: [&str; 11] = [
     tr_noop("Set variable"),
     tr_noop("Set variable mode"),
     tr_noop("Conditional"),
+    // As `VideoOp::label` names them.
+    tr_noop("Play/pause video"),
+    tr_noop("Play video"),
+    tr_noop("Pause video"),
+    tr_noop("Mute/unmute video"),
+    tr_noop("Mute video"),
+    tr_noop("Unmute video"),
+    tr_noop("Skip video forward"),
+    tr_noop("Skip video backward"),
+    tr_noop("Skip video to time"),
 ];
-const GROUPS: [usize; 5] = [2, 4, 5, 8, 10];
+const GROUPS: [usize; 6] = [2, 4, 5, 8, 10, 11];
 
 /// The action kinds as menu items; the one picked.
 fn action_menu(ui: &mut Ui) -> Option<&'static str> {
@@ -125,6 +147,7 @@ fn unavailable(label: &str) -> &'static str {
         "Change to" => tr("Change to needs a layer inside a variant"),
         "Set variable" => tr("Create a variable first"),
         "Set variable mode" => tr("Create a variable collection first"),
+        l if l.ends_with("video") || l.starts_with("Skip video") => tr("Add a video fill to a layer in this frame first"),
         _ => tr("There's no destination for that action"),
     }
 }
@@ -560,6 +583,7 @@ fn literal_field(ui: &mut Ui, id: Id, cur: &VariableValue, w: f32) -> Option<Var
                 .map(VariableValue::Color)
         }
         VariableValue::String(s) => widgets::text_field(ui, id, s, w, tr("Text")).filter(|n| n != s).map(VariableValue::String),
+        VariableValue::Easing(e) => crate::panels::proto_panel::easing_dropdown(ui, *e, w, false).filter(|n| n != e).map(VariableValue::Easing),
         // References are picked, not typed; calculations can't be expression values.
         VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => None,
     }

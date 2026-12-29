@@ -160,6 +160,60 @@ fn field_values_are_cleaned_and_bounded() {
 }
 
 #[test]
+fn field_settings_are_checked_and_shape_values() {
+    let field = |extra: Value| {
+        let mut text = json!({"type": "text", "field": "label", "text": ""});
+        text.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        parse(json!({"root": {"type": "frame", "children": [text]}}))
+    };
+    let w = field(json!({"placeholder": "Add a label", "maxLength": 5, "singleLine": true})).unwrap();
+    let o = &w.root.children[0].options;
+    assert!(w.uses_api_14() && w.uses_api_4());
+    assert_eq!((o.placeholder.as_str(), o.max_length, o.single_line), ("Add a label", Some(5), true));
+    assert!(!field(json!({})).unwrap().uses_api_14(), "a plain field is an API 4 one");
+    for (extra, why) in [
+        (json!({"maxLength": 0}), "from 1 to"),
+        (json!({"maxLength": MAX_FIELD_CHARS + 1}), "from 1 to"),
+        (json!({"maxLength": -1}), "widget:"),
+        (json!({"placeholder": "x".repeat(1001)}), "longer than"),
+        (json!({"placeholder": "a\nb", "singleLine": true}), "line break"),
+        (json!({"placeholder": "a\u{7}"}), "control"),
+        (json!({"text": "toolong", "maxLength": 3}), "doesn't fit"),
+        (json!({"text": "two\nlines", "singleLine": true}), "doesn't fit"),
+    ] {
+        let e = field(extra.clone()).unwrap_err();
+        assert!(e.contains(why), "{extra}: {e}");
+    }
+    let e = parse(json!({"root": {"type": "frame", "children": [{"type": "text", "text": "x", "placeholder": "p"}]}})).unwrap_err();
+    assert!(e.contains("editable fields"), "{e}");
+    // Layers showing the same field share its limits; each may have its own placeholder.
+    let twice = |a: Value, b: Value| {
+        let layer = |o: Value| {
+            let mut t = json!({"type": "text", "field": "label", "text": ""});
+            t.as_object_mut().unwrap().extend(o.as_object().unwrap().clone());
+            t
+        };
+        parse(json!({"root": {"type": "frame", "children": [layer(a), {"type": "frame", "children": [layer(b)]}]}}))
+    };
+    assert!(twice(json!({"maxLength": 5, "placeholder": "a"}), json!({"maxLength": 5, "placeholder": "b"})).is_ok());
+    for (a, b) in [
+        (json!({}), json!({"maxLength": 5})),
+        (json!({"maxLength": 4}), json!({"maxLength": 5})),
+        (json!({"singleLine": true}), json!({"placeholder": "p"})),
+    ] {
+        let e = twice(a.clone(), b.clone()).unwrap_err();
+        assert!(e.contains("different"), "{a} {b}: {e}");
+    }
+    // Values: a single line joins lines; a limit refuses a longer value and cuts typing short.
+    let one = crate::FieldOptions { single_line: true, max_length: Some(5), ..Default::default() };
+    assert_eq!(one.clean("a\r\nb").unwrap(), "a b");
+    assert!(one.clean("abcdef").unwrap_err().contains("longer than 5"));
+    assert_eq!((one.fit("x\ny\rzzzz", 4), one.fit("abc", 0)), ("x y ".to_string(), String::new()));
+    let free = crate::FieldOptions { placeholder: "p".into(), ..Default::default() };
+    assert_eq!((free.fit("a\nb", 0), free.clean("a\nb").unwrap()), ("a\nb".to_string(), "a\nb".to_string()), "no limit, lines kept");
+}
+
+#[test]
 fn hover_styles_are_checked_and_normalised() {
     let w = parse(json!({"root": {"type": "frame", "hover": {"opacity": 0.8}, "children": [
         {"type": "rectangle", "target": "go", "fill": "#0D99FF", "hover": {"fill": "0b7fd6", "stroke": "#000"}},
@@ -209,4 +263,55 @@ fn lines_and_svg_are_checked() {
         let e = parse(layer.clone()).unwrap_err();
         assert!(e.contains(why), "{layer}: {e}");
     }
+}
+
+/// A module that asks for each of `requests` with `widget_timer` and outputs the statuses, one
+/// digit each.
+fn timer_module(requests: &[String]) -> Vec<u8> {
+    let mut data = String::new();
+    let mut calls = String::new();
+    let mut at = 1000;
+    for (i, r) in requests.iter().enumerate() {
+        data.push_str(&format!("(data (i32.const {at}) \"{}\")", r.replace('\\', "\\\\").replace('"', "\\\"")));
+        calls.push_str(&format!("(i32.store8 (i32.const {i}) (i32.add (i32.const 48) (call $timer (i32.const {at}) (i32.const {}))))", r.len()));
+        at += r.len() + 1;
+    }
+    let wat = format!(
+        r#"(module
+          (import "figcraft" "widget_timer" (func $timer (param i32 i32) (result i32)))
+          (import "figcraft" "set_output" (func $set_output (param i32 i32)))
+          (memory (export "memory") 1)
+          {data}
+          (func (export "figcraft_run") (param $n i32) (result i32)
+            {calls}
+            (call $set_output (i32.const 0) (i32.const {}))
+            (i32.const 0)))"#,
+        requests.len()
+    );
+    wat::parse_str(&wat).unwrap()
+}
+
+#[test]
+fn widget_timers_are_checked_kept_once_per_name_and_capped() {
+    use crate::widget::{MAX_TIMER_MS, MAX_TIMERS, MIN_TIMER_MS};
+    let mut requests = vec![
+        json!({"name": "tick", "afterMs": 1000}).to_string(),
+        // The same name replaces the first.
+        json!({"name": "tick", "afterMs": 2000, "whilePresenting": true}).to_string(),
+        json!({"afterMs": MIN_TIMER_MS}).to_string(),
+        json!({"afterMs": MIN_TIMER_MS - 1.0}).to_string(),
+        json!({"afterMs": MAX_TIMER_MS + 1.0}).to_string(),
+        json!({"name": "a b", "afterMs": 1000}).to_string(),
+        "not json".to_string(),
+    ];
+    // Two are pending: names up to the cap, and one more.
+    requests.extend((0..MAX_TIMERS - 1).map(|i| json!({"name": format!("t{i}"), "afterMs": 500}).to_string()));
+    let wasm = timer_module(&requests);
+    let out = Instance::new(&wasm, &Limits::default()).unwrap().call("{}", &mut Quiet).unwrap();
+    let expected = format!("0001111{}1", "0".repeat(MAX_TIMERS - 2));
+    assert_eq!(out.output, expected, "valid, replaced, valid; four refused; then names until the cap");
+    assert_eq!(out.timers.len(), MAX_TIMERS);
+    let tick = out.timers.iter().find(|t| t.name == "tick").unwrap();
+    assert!(tick.after_ms > 1000.0 && tick.while_presenting, "the later request with a name wins");
+    assert!(out.timers.iter().any(|t| t.name == "timer" && !t.while_presenting), "a timer without a name gets one");
 }

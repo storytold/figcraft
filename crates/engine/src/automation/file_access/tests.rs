@@ -9,6 +9,27 @@ use serde_json::json;
 use super::{Access, Roots, allow, confined, current};
 use crate::Session;
 
+#[test]
+fn generated_export_paths_escape_device_components_and_preserve_other_names() {
+    for (path, expected) in [
+        ("CON", "_CON"),
+        ("CoN.txt", "_CoN.txt"),
+        ("nul.txt", "_nul.txt"),
+        ("PRN/icon", "_PRN/icon"),
+        ("folder/COM1", "folder/_COM1"),
+        ("LPT9.png", "_LPT9.png"),
+        ("COM¹", "_COM¹"),
+        ("LPT²/icon", "_LPT²/icon"),
+        ("CONIN$", "_CONIN$"),
+        ("HomeCON", "HomeCON"),
+        ("COM10", "COM10"),
+        ("CON@2x", "CON@2x"),
+        ("folder/.NUL", "folder/.NUL"),
+    ] {
+        assert_eq!(super::escape_device_names(path), expected, "{path}");
+    }
+}
+
 /// A fresh folder for one test: `<tmp>/figcraft-roots-<name>-<pid>`, holding `root/`, `root2/`
 /// (a sibling whose name starts like the root's) and `outside/`.
 struct Fixture(PathBuf);
@@ -116,7 +137,14 @@ fn relative_paths_are_resolved_against_the_working_directory() {
     assert_eq!(here.check(Path::new("Cargo.toml"), Access::Read).unwrap(), std::fs::canonicalize("Cargo.toml").unwrap());
     assert!(here.check(Path::new("src/../Cargo.toml"), Access::Read).is_ok());
     let f = Fixture::new("relative");
-    assert!(f.rw().check(Path::new("Cargo.toml"), Access::Read).is_err());
+    // The refusal says what the relative path was taken as, since the working folder differs
+    // between a headless server and the app it attaches to (#2524).
+    let e = f.rw().check(Path::new("Cargo.toml"), Access::Read).unwrap_err();
+    assert!(e.contains(&std::path::absolute("Cargo.toml").unwrap().to_string_lossy().into_owned()), "{e}");
+    // So does a refusal inside a root (`..` below a missing folder; Windows folds it away by name).
+    if let Err(e) = here.check(Path::new("missing/../Cargo.toml"), Access::Read) {
+        assert!(e.contains(&std::path::absolute("missing/../Cargo.toml").unwrap().to_string_lossy().into_owned()), "{e}");
+    }
     // Relative roots too.
     assert_eq!(Roots::new(&[".".into()], &[]).unwrap(), here);
 }
@@ -189,6 +217,366 @@ fn windows_case_devices_and_streams() {
     // Messages don't show the prefix.
     let e = r.check(Path::new(&f.p("outside/x.png")), Access::Write).unwrap_err();
     assert!(!e.contains(r"\\?\"), "{e}");
+}
+
+/// How each spelling of a path on another computer or of a device is told apart from a local path
+/// (#1094), on every system: only Windows checks them, but they are spelled the same everywhere.
+#[test]
+fn spellings_of_other_computers_and_devices_are_refused() {
+    use super::refused_spelling;
+    use craft_docpath::Refused::{Device, Network};
+    let local = [PathBuf::from(r"C:\work")];
+    // On `\\192.0.2.1\share`.
+    let on_the_share = [
+        r"\\192.0.2.1\share\x.png",
+        "//192.0.2.1/share/x.png",
+        r"\/192.0.2.1/share\x.png",
+        r"\\?\UNC\192.0.2.1\share\x.png",
+        r"\\?\unc\192.0.2.1\share\x.png",
+        "//?/UNC/192.0.2.1/share/x.png",
+        r"\\.\UNC\192.0.2.1\share\x.png",
+    ];
+    let elsewhere = [
+        // A server without a share is contacted too.
+        r"\\192.0.2.1",
+        r"\\192.0.2.1\",
+        r"\\SERVER.\share \x.png",
+    ];
+    let network = [&on_the_share[..], &elsewhere[..]].concat();
+    let device = [
+        r"\\.\pipe\figcraft",
+        r"\\?\GLOBALROOT\Device\Mup\192.0.2.1\share\x.png",
+        r"\\.\C:\work\x.png",
+        r"\\.\COM1",
+        r"\??\UNC\192.0.2.1\share\x.png",
+        // A device name anywhere: each folder on the way is opened as the path is resolved.
+        r"C:\work\COM1",
+        r"C:\work\nul.txt",
+        r"C:\work\Com1 .png",
+        r"C:\work\lpt1.\x.png",
+        r"C:\work\LPT³\x.png",
+        r"C:\work\conout$",
+        r"C:\work\aux:stream",
+        // A volume name that is not a GUID could be an alias of anything.
+        r"\\?\Volume{remote}\x.png",
+        // After a name `craft_docpath` refuses for another reason.
+        r"C:\work\a:b\prn.png",
+    ];
+    let fine = [
+        r"C:\work\x.png",
+        r"\\?\C:\work\x.png",
+        r"C:\work\console.png",
+        r"C:\work\com10.png",
+        r"C:\work\lpt.png",
+        r"C:\work\nul-ish.txt",
+        r"\\?\Volume{0b3b1c63-0000-0000-0000-100000000000}\x.png",
+        r"\\.\Volume{0b3b1c63-0000-0000-0000-100000000000}\x.png",
+        "/home/u/work/x.png",
+        "x.png",
+        r"..\x.png",
+    ];
+    for (paths, want) in [(&network[..], Some(Network)), (&device[..], Some(Device)), (&fine[..], None)] {
+        for p in paths {
+            assert_eq!(refused_spelling(p, &[]), want, "{p}");
+            assert_eq!(refused_spelling(p, &local), want, "{p} with a local root");
+        }
+    }
+    // A root on a share lets the paths on that share through, in any case and spelling, and only them:
+    // every spelling above of a path on `\\192.0.2.1\share`, but not the server without a share
+    // or another server.
+    for root in [r"\\?\UNC\192.0.2.1\share", r"\\192.0.2.1\share\work"] {
+        let on_share = [PathBuf::from(root)];
+        for p in on_the_share {
+            assert_eq!(refused_spelling(p, &on_share), None, "{p} with root {root}");
+        }
+        for p in elsewhere {
+            assert_eq!(refused_spelling(p, &on_share), Some(Network), "{p} with root {root}");
+        }
+    }
+    let shared = [PathBuf::from(r"\\?\UNC\Server\Share\work")];
+    for p in [r"\\server\SHARE\work\x.png", r"\\?\UNC\SERVER\share\elsewhere\x.png", "//Server/Share/work/x.png"] {
+        assert_eq!(refused_spelling(p, &shared), None, "{p}");
+    }
+    for p in [r"\\server\other\x.png", r"\\other\share\x.png", r"\\server", r"\\server.\share\x.png"] {
+        assert_eq!(refused_spelling(p, &shared), Some(Network), "{p}");
+    }
+    assert_eq!(refused_spelling(r"\\server\share\work\COM1", &shared), Some(Device));
+}
+
+/// The links on the way to a path are followed by their spelling before anything they lead to is
+/// opened (#1094). The links are made up here, so this runs where tests may not make links.
+#[test]
+fn links_on_the_way_are_followed_by_their_spelling_first() {
+    use super::{Entry, MAX_LINKS, link_refused};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    let base = std::env::temp_dir().join("figcraft-links");
+    let at = |rel: &str| base.join(rel);
+    let mut links: HashMap<PathBuf, Option<PathBuf>> = HashMap::from([
+        // Relative to the link's folder, to a device name.
+        (at("root/dev"), Some(PathBuf::from("../outside/nul"))),
+        // To another link.
+        (at("root/hop"), Some(at("root/dev"))),
+        // Within the root.
+        (at("root/alias"), Some(PathBuf::from("sub"))),
+        (at("root/loop"), Some(at("root/loop"))),
+        (at("root/unreadable"), None),
+        // Below a name that isn't there: never looked at.
+        (at("missing/dev"), Some(PathBuf::from("nul"))),
+    ]);
+    if cfg!(windows) {
+        links.insert(at("root/remote"), Some(PathBuf::from(r"\\192.0.2.1\share")));
+        links.insert(at("root/far"), Some(at("root/remote/work")));
+    }
+    // Chains of `n` links, `root/<n>-1` to `root/<n>-2` and so on, the last one to `root/sub`.
+    for n in [MAX_LINKS - 1, MAX_LINKS, MAX_LINKS + 1] {
+        for i in 1..=n {
+            let next = if i == n { at("root/sub") } else { at(&format!("root/{n}-{}", i + 1)) };
+            links.insert(at(&format!("root/{n}-{i}")), Some(next));
+        }
+    }
+    let plain = [at("root"), at("root/sub"), at("outside")];
+    // What can't be looked at (no permission, say) may be a link, so it isn't taken for nothing.
+    let unreadable = at("root/locked");
+    let looked = RefCell::new(Vec::new());
+    let look = |p: &Path| {
+        looked.borrow_mut().push(p.to_path_buf());
+        match links.get(p) {
+            Some(target) => Entry::Link(target.clone()),
+            None if base.starts_with(p) || plain.iter().any(|q| q == p) => Entry::Plain,
+            None if p == unreadable => Entry::Unreadable,
+            None => Entry::Missing,
+        }
+    };
+    let refused = |rel: &str, roots: &[PathBuf]| link_refused(&at(rel), roots, MAX_LINKS, &look);
+    for rel in ["root/dev/x.png", "root/hop/x.png", "root/loop/x.png", "root/unreadable/x.png", "root/locked/x.png", "root/locked"] {
+        assert!(refused(rel, &[]), "{rel}");
+    }
+    for rel in ["root/alias/x.png", "root/sub/x.png", "root/x.png", "missing/dev/x.png"] {
+        assert!(!refused(rel, &[]), "{rel}");
+    }
+    // As many links as are followed lead on; one more is refused.
+    assert!(!refused(&format!("root/{}-1/x.png", MAX_LINKS - 1), &[]));
+    assert!(!refused(&format!("root/{MAX_LINKS}-1/x.png"), &[]));
+    assert!(refused(&format!("root/{}-1/x.png", MAX_LINKS + 1), &[]));
+    // A refused target isn't looked at, nor is anything below what isn't there.
+    let looked = looked.take();
+    assert!(!looked.contains(&at("outside/nul")) && !looked.contains(&at("missing/dev")), "{looked:?}");
+    if cfg!(windows) {
+        for rel in ["root/remote/x.png", "root/far/x.png"] {
+            assert!(refused(rel, &[]), "{rel}");
+            // Unless a root is on that share.
+            assert!(!refused(rel, &[PathBuf::from(r"\\?\UNC\192.0.2.1\share")]), "{rel}");
+        }
+    }
+}
+
+/// A path that can't be looked at is refused rather than taken for one with nothing there (#1094):
+/// only a failure that says nothing is there lets the walk stop, and a path that can't even be
+/// made absolute isn't left to the checks after it.
+#[test]
+fn what_cannot_be_looked_at_is_refused() {
+    use super::{Unresolved, nothing_there, refused_unresolved};
+    use std::io::{Error, ErrorKind};
+    for kind in [ErrorKind::NotFound, ErrorKind::NotADirectory, ErrorKind::InvalidFilename] {
+        assert!(nothing_there(&Error::from(kind)), "{kind:?}");
+    }
+    for kind in [ErrorKind::PermissionDenied, ErrorKind::ResourceBusy, ErrorKind::Interrupted, ErrorKind::Other] {
+        assert!(!nothing_there(&Error::from(kind)), "{kind:?}");
+    }
+    assert_eq!(refused_unresolved(Path::new(""), &[]), Some(Unresolved::Linked));
+}
+
+/// On Windows a path is classified as Windows opens it (#1094): with `..` taken by name before
+/// anything is opened (so a link followed by `..` is never gone through), and with names that
+/// aren't Unicode (a lone surrogate) still read for the parts that are spelled in ASCII.
+#[cfg(windows)]
+#[test]
+fn paths_are_classified_as_windows_opens_them() {
+    use super::{Unresolved, refused_unresolved};
+    use craft_docpath::Refused::{Device, Network};
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    assert_eq!(std::path::absolute(r"C:\work\remote\..\x.png").unwrap(), PathBuf::from(r"C:\work\x.png"));
+    // `before`, a lone surrogate, then `after`.
+    let odd = |before: &str, after: &str| {
+        let wide: Vec<u16> = before.encode_utf16().chain([0xD800]).chain(after.encode_utf16()).collect();
+        PathBuf::from(OsString::from_wide(&wide))
+    };
+    assert_eq!(refused_unresolved(&odd(r"\\192.0.2.1\share\", ".png"), &[]), Some(Unresolved::Spelled(Network)));
+    assert_eq!(refused_unresolved(&odd(r"C:\figcraft-no-such-folder\", r"\nul"), &[]), Some(Unresolved::Spelled(Device)));
+    assert_eq!(refused_unresolved(&odd(r"C:\figcraft-no-such-folder\", ".png"), &[]), None);
+    // A NUL can't be passed to Windows at all, so the path can't be made absolute.
+    assert_eq!(refused_unresolved(Path::new("C:\\work\\a\0b.png"), &[]), Some(Unresolved::Linked));
+}
+
+/// `..` after a link is taken by name, by the check and by Windows when it opens the path, so
+/// `root\j\..\in.txt` is `root\in.txt` and the link `j` is never gone through (#1094). Shown with
+/// a junction, a link any account can make: `j` leads out of the root to `outside`, and beside
+/// `outside` is another `in.txt`, which is what `..` would reach through the link.
+#[cfg(windows)]
+#[test]
+fn a_parent_after_a_link_is_taken_by_name() {
+    use super::{Entry, on_disk};
+    let f = Fixture::new("parent");
+    let r = f.rw();
+    std::fs::write(f.0.join("in.txt"), b"beside").unwrap();
+    let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(f.0.join(r"root\j")).arg(f.0.join("outside")).output();
+    assert!(made.is_ok_and(|o| o.status.success()), "a junction can be made");
+    // The junction is a link to the check, and what is through it is outside.
+    assert!(matches!(on_disk(&f.0.join(r"root\j")), Entry::Link(Some(_))));
+    assert!(r.check(Path::new(&f.p(r"root\j\secret.txt")), Access::Read).is_err());
+    let through = f.p(r"root\j\..\in.txt");
+    assert_eq!(r.check(Path::new(&through), Access::Read), r.check(Path::new(&f.p(r"root\in.txt")), Access::Read));
+    assert!(r.check(Path::new(&through), Access::Read).is_ok());
+    assert_eq!(std::fs::read(&through).unwrap(), b"in", "Windows opens the file in the root");
+}
+
+/// Comparing two files opens both, so a path the roots don't allow is not compared: it is not the
+/// same file as one inside, even when it is another name for it (a hard link outside the roots).
+#[test]
+fn same_file_does_not_open_a_path_outside_the_roots() {
+    let f = Fixture::new("same-file");
+    let inside = f.p("root/in.txt");
+    let outside = f.p("outside/linked.txt");
+    if std::fs::hard_link(&inside, &outside).is_err() {
+        eprintln!("skipped: hard links can't be made here");
+        return;
+    }
+    assert!(super::same_file(&inside, &outside), "unconfined, another name for a file is the same file");
+    let roots = Arc::new(f.rw());
+    confined(Some(&roots), || {
+        assert!(super::same_file(&inside, &outside), "a local path outside the roots is compared, and a hard link to a file inside is that file");
+        if cfg!(windows) {
+            assert!(
+                super::same_file(&inside, r"\\192.0.2.1\share\x"),
+                "a path on another computer is never opened, and counts as the same so that the guard keeps asking"
+            );
+        }
+        assert!(super::same_file(&inside, &inside), "a path is the same file as itself");
+        let other = f.p("root/sub/other.txt");
+        std::fs::write(&other, b"other").unwrap();
+        assert!(!super::same_file(&inside, &other), "two files inside are compared, and differ");
+    });
+}
+
+/// A path on another computer and a device path are refused before anything is opened: resolving
+/// them made Windows contact the server, which may send it the signed-in user's credentials
+/// (#1094). Each is refused with a message that only the check before resolving gives: had the
+/// path been resolved, 192.0.2.1 (an address for documentation, where nothing answers) would have
+/// been contacted and the message would be the one for a path that can't be resolved.
+#[cfg(windows)]
+#[test]
+fn other_computers_and_devices_are_refused_before_anything_is_opened() {
+    let f = Fixture::new("network");
+    let r = f.rw();
+    let read_only = Roots::new(&[f.p("root")], &[]).unwrap();
+    let refused = |roots: &Roots, p: &str, access: Access| roots.check(Path::new(p), access).expect_err(p);
+    for p in
+        [r"\\192.0.2.1\share\x.png", "//192.0.2.1/share/x.png", r"\\?\UNC\192.0.2.1\share\x.png", r"\\.\UNC\192.0.2.1\share\x.png", r"\\192.0.2.1"]
+    {
+        for access in [Access::Read, Access::Write] {
+            let e = refused(&r, p, access);
+            assert!(e.contains("is on another computer, and no folder that may be"), "{p}: {e}");
+        }
+        let e = refused(&read_only, p, Access::Write);
+        assert!(e.ends_with("is on another computer, and no folder that may be written is on its share"), "{p}: {e}");
+    }
+    for p in [r"\\.\pipe\figcraft-roots", r"\\?\GLOBALROOT\Device\Mup\192.0.2.1\share\x.png", &f.p(r"root\COM1\x.png"), "nul"] {
+        for access in [Access::Read, Access::Write] {
+            let e = refused(&r, p, access);
+            assert!(e.ends_with("names a device, not a file"), "{p}: {e}");
+        }
+    }
+    // Local paths, in either spelling, are checked as before.
+    let inside = std::fs::canonicalize(f.p("root")).unwrap().join("in.txt");
+    assert!(r.check(&inside, Access::Read).is_ok());
+    assert!(r.check(Path::new(&f.p(r"root\in.txt")), Access::Read).is_ok());
+}
+
+/// A link in a root to another computer is refused before it is followed (#1094), also through
+/// another link, and with the message any path outside gets: it doesn't tell where the link
+/// leads. Had the link been followed, the message would be the one for a path that can't be
+/// resolved. This needs real links, which Windows lets only some accounts make: elsewhere it
+/// says so and checks nothing (`links_on_the_way_are_followed_by_their_spelling_first` covers the
+/// same walk with made-up links on every system).
+#[cfg(windows)]
+#[test]
+fn links_to_other_computers_are_refused_before_they_are_followed() {
+    let f = Fixture::new("network-links");
+    let r = f.rw();
+    if !symlink_dir(Path::new(r"\\192.0.2.1\share"), &f.0.join("root/remote")) || !symlink_dir(&f.0.join("root/remote/work"), &f.0.join("root/hop")) {
+        eprintln!("skipped: this system doesn't let tests make symbolic links");
+        return;
+    }
+    // Relative to the link's folder.
+    assert!(symlink_dir(Path::new(r"..\remote"), &f.0.join("root/sub/up")));
+    assert!(symlink_file(Path::new(r"\\.\pipe\figcraft-roots"), &f.0.join("root/pipe")));
+    let standard = |p: &str| format!("automation path rejected: {p} is outside the folders that may be");
+    for p in [f.p("root/remote/x.png"), f.p("root/hop/x.png"), f.p("root/sub/up/x.png"), f.p("root/pipe")] {
+        for access in [Access::Read, Access::Write] {
+            let e = r.check(Path::new(&p), access).expect_err(&p);
+            assert!(e.starts_with(&standard(&p)), "{p}: {e}");
+        }
+    }
+    // `..` after the link is taken by name, so the link isn't gone through.
+    assert!(r.check(Path::new(&f.p(r"root\remote\..\in.txt")), Access::Read).is_ok());
+    // A link to a folder in the root still leads there.
+    assert!(symlink_dir(&f.0.join("root/sub"), &f.0.join("root/alias")));
+    assert!(r.check(Path::new(&f.p("root/alias/x.png")), Access::Write).is_ok());
+}
+
+/// A native NT name is told with or without the separator after its first name: a link to `\Device` alone, with the
+/// rest of the path after it, reaches `\Device\Mup\...`.
+#[test]
+fn native_names_are_told_with_or_without_the_closing_separator() {
+    for p in
+        [r"\Device", r"\Device\Mup\203.0.113.5\s", r"\device\mup", r"\DosDevices", r"\GLOBAL??", r"\??", r"\??\UNC\x\y", r"\Sessions", r"\GLOBALROOT"]
+    {
+        assert!(super::is_native_name(Path::new(p)), "{p}");
+    }
+    for p in [r"\Devices", r"\Devicex\y", r"Device", r"\work\Device", r"\\server\share", r"\"] {
+        assert!(!super::is_native_name(Path::new(p)), "{p}");
+    }
+}
+
+/// A link target that starts with one separator and no drive names a root the system reads in its own object namespace or on the
+/// link's drive, whichever directory it names.
+#[test]
+fn rooted_link_targets_without_a_drive_are_refused() {
+    for p in [r"\Device\Mup\203.0.113.5\s", r"\RPC Control\remote", r"\BaseNamedObjects\x", r"\??\UNC\x\y", r"\work", r"\"] {
+        assert!(super::is_rooted_without_drive(Path::new(p)), "{p}");
+    }
+    for p in [r"Device", r"work\x", r"C:\x", r"\\server\share", r"\\?\C:\x", ""] {
+        assert!(!super::is_rooted_without_drive(Path::new(p)), "{p}");
+    }
+}
+
+/// A link whose text is a native NT name (`\Device\Mup\server\share`) or ends in a period, and a path with a name that ends in a
+/// space, are refused as written: joined onto the link's folder the first would keep that folder's drive, and Windows trims the
+/// others where it looks a name up but not where the kernel follows a link.
+#[test]
+#[cfg(windows)]
+fn native_names_and_names_windows_trims_are_refused_as_written() {
+    let f = Fixture::new("native-trimmed");
+    let r = f.rw();
+    if !symlink_dir(Path::new(r"\Device\Mup\192.0.2.1\share"), &f.0.join("root/native"))
+        || !symlink_dir(Path::new("remote."), &f.0.join("root/trimmed"))
+    {
+        eprintln!("skipped: this system doesn't let tests make symbolic links");
+        return;
+    }
+    let standard = |p: &str| format!("automation path rejected: {p} is outside the folders that may be");
+    // However the system stores the native name, the link is refused.
+    let native = f.p("root/native/x.png");
+    assert!(r.check(Path::new(&native), Access::Read).is_err(), "{native}");
+    let p = f.p("root/trimmed/x.png");
+    let e = r.check(Path::new(&p), Access::Read).expect_err(&p);
+    assert!(e.starts_with(&standard(&p)), "{p}: {e}");
+    let p = f.p("root/remote /x.png");
+    let e = r.check(Path::new(&p), Access::Write).expect_err(&p);
+    assert!(e.starts_with(&standard(&p)), "{p}: {e}");
+    assert_eq!(super::refused_spelling(r"\??\UNC\192.0.2.1\share\x", &[]), Some(craft_docpath::Refused::Device));
 }
 
 #[test]
@@ -388,6 +776,287 @@ fn only_resolved_paths_count_as_the_apps_own_folder() {
 }
 
 #[test]
+fn writing_into_a_missing_folder_names_it_without_creating_it() {
+    let f = Fixture::new("missing-parent");
+    let roots = Arc::new(f.rw());
+    let target = f.p("root/sub/deep/frame.png");
+    let missing = std::fs::canonicalize(f.0.join("root/sub")).unwrap().join("deep");
+    let e = confined(Some(&roots), || super::write(&target, b"x").expect_err("a missing parent folder is refused")).to_string();
+    assert!(e.contains("folder does not exist"), "{e}");
+    assert!(e.contains(&super::shown(&missing)), "{e}");
+    // The same message reaches a command that writes through `file_access` (MCP/CLI export).
+    let mut s = Session::new();
+    s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 20, "height": 10})).unwrap();
+    let e = confined(Some(&roots), || s.execute("file.export", &json!({"format": "png", "path": target}))).unwrap_err().to_string();
+    assert!(e.contains("folder does not exist") && e.contains(&super::shown(&missing)), "{e}");
+    assert!(!f.0.join("root/sub/deep").exists(), "nothing was created for the missing folder");
+    // Unconfined writes get the same message for a relative path.
+    let cwd = std::env::current_dir().unwrap();
+    let rel = format!(
+        "no-such-folder-{}-{}/out.png",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    );
+    let e = super::write(&rel, b"x").expect_err("a missing parent folder is refused").to_string();
+    assert!(e.contains("folder does not exist") && e.contains("no-such-folder-"), "{e}");
+    assert!(!cwd.join(rel).exists(), "nothing was created for the missing folder");
+}
+
+#[test]
 fn sizes_read_as_a_person_says_them() {
     assert_eq!((super::size(300), super::size((12 << 20) - 5), super::size(13 << 29)), ("300 bytes".into(), "12 MB".into(), "6.5 GB".into()));
+}
+
+#[test]
+fn stamps_detect_same_size_atomic_replacements_with_identical_timestamps() {
+    let f = Fixture::new("stamp-identity");
+    let path = f.p("root/design.figcraft");
+    super::write(&path, b"old").unwrap();
+    let before = super::stamp(&path).unwrap();
+    super::write(&path, b"new").unwrap();
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_times(std::fs::FileTimes::new().set_modified(before.modified.unwrap())).unwrap();
+    let after = super::stamp(&path).unwrap();
+    assert_eq!(before.len, after.len);
+    assert_eq!(before.modified, after.modified);
+    assert_ne!(before, after, "a stale window must see an atomic replacement");
+    assert_eq!(after, super::stamp(&path).unwrap(), "a stable file stays idle");
+    confined(Some(&Arc::new(f.rw())), || {
+        assert!(super::stamp(f.p("outside/secret.txt")).unwrap_err().to_string().contains("automation path rejected"));
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod watchface_new {
+    use super::*;
+    fn kit(label: &str) -> Vec<u8> {
+        figcraft_format::zip_files([("manifest.json", label.as_bytes())]).unwrap()
+    }
+    fn no_stage(dir: &Path) {
+        assert!(std::fs::read_dir(dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".figcraft-watchface-stage-")));
+    }
+    #[test]
+    fn new_zip_succeeds_without_stage_and_existing_zip_never_replaced() {
+        let f = Fixture::new("watchface-new");
+        let p = f.0.join("root/kit.zip");
+        let old = kit("old");
+        let new = kit("new");
+        assert!(!super::super::write_watchface_zip_new(&p, &old, None).unwrap().cleanup_warning);
+        assert_eq!(std::fs::read(&p).unwrap(), old);
+        assert!(super::super::write_watchface_zip_new(&p, &new, None).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), old);
+        no_stage(p.parent().unwrap());
+    }
+    #[test]
+    fn path_constraints_and_missing_parent_never_create_target() {
+        let f = Fixture::new("watchface-path");
+        let data = kit("new");
+        for rel in ["root/kit.hwt", "root/NUL.zip", "root/COM¹.zip", "root/file:stream.zip", "root/kit.zip. ", "root/missing/kit.zip"] {
+            let p = f.0.join(rel);
+            assert!(super::super::write_watchface_zip_new(&p, &data, None).is_err(), "{rel}");
+        }
+        let names: Vec<_> = std::fs::read_dir(f.0.join("root")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 2, "no invalid path created: {names:?}");
+        no_stage(&f.0.join("root"));
+    }
+    #[test]
+    fn captured_and_current_scopes_both_restrict_and_automation_is_refused() {
+        let f = Fixture::new("watchface-scopes");
+        let a = Arc::new(f.rw());
+        let b = Arc::new(Roots::new(&[], &[f.p("outside")]).unwrap());
+        let read_only = Arc::new(Roots::new(&[f.p("root")], &[]).unwrap());
+        let p = f.0.join("root/kit.zip");
+        let out = f.0.join("outside/kit.zip");
+        let data = kit("new");
+        assert!(super::super::write_watchface_zip_new(&out, &data, Some(&a)).is_err());
+        assert!(confined(Some(&b), || super::super::by_person(|| super::super::write_watchface_zip_new(&out, &data, Some(&a)))).is_err());
+        assert!(confined(Some(&b), || super::super::by_person(|| super::super::write_watchface_zip_new(&p, &data, Some(&a)))).is_err());
+        assert!(super::super::write_watchface_zip_new(&p, &data, Some(&read_only)).is_err());
+        assert!(super::super::from_automation(|| super::super::write_watchface_zip_new(&p, &data, None)).is_err());
+        assert!(!p.exists() && !out.exists());
+        assert!(confined(Some(&a), || super::super::by_person(|| super::super::write_watchface_zip_new(&p, &data, Some(&a)))).is_ok());
+        no_stage(&f.0.join("root"));
+    }
+    #[test]
+    fn directory_and_symlink_target_never_replaced_or_followed() {
+        let f = Fixture::new("watchface-links");
+        let data = kit("new");
+        let old = kit("old");
+        let p = f.0.join("root/directory.zip");
+        std::fs::create_dir(&p).unwrap();
+        assert!(super::super::write_watchface_zip_new(&p, &data, None).is_err());
+        assert!(p.is_dir());
+        let p = f.0.join("root/link.zip");
+        let dest = f.0.join("root/original.zip");
+        std::fs::write(&dest, &old).unwrap();
+        if symlink_file(&dest, &p) {
+            assert!(super::super::write_watchface_zip_new(&p, &data, None).is_err());
+            assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read(&dest).unwrap(), old);
+        }
+        let dangling = f.0.join("root/dangling.zip");
+        let absent = f.0.join("root/never.zip");
+        if symlink_file(&absent, &dangling) {
+            assert!(super::super::write_watchface_zip_new(&dangling, &data, None).is_err());
+            assert!(std::fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
+            assert!(!absent.exists());
+        }
+        no_stage(&f.0.join("root"));
+    }
+    #[test]
+    fn concurrent_writers_one_wins_without_partial_destination() {
+        let f = Fixture::new("watchface-race");
+        let p = f.0.join("root/kit.zip");
+        let first = kit("first");
+        let second = kit("second");
+        let barrier = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                barrier.wait();
+                super::super::write_watchface_zip_new(&p, &first, None)
+            });
+            let b = s.spawn(|| {
+                barrier.wait();
+                super::super::write_watchface_zip_new(&p, &second, None)
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert_eq!(std::fs::read(&p).unwrap(), if a.is_ok() { first } else { second });
+        no_stage(p.parent().unwrap());
+    }
+
+    #[test]
+    fn target_appearing_after_staging_is_preserved_and_stage_removed() {
+        let f = Fixture::new("watchface-late-target");
+        let p = f.0.join("root/kit.zip");
+        let old = kit("other");
+        let new = kit("new");
+        let r = super::super::watchface_publish_with(&p, &new, None, |_, target| std::fs::write(target, &old), |s, t| std::fs::hard_link(s, t));
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), old);
+        no_stage(p.parent().unwrap());
+    }
+    #[test]
+    fn unsupported_link_and_staging_failure_have_no_fallback() {
+        let f = Fixture::new("watchface-link-failure");
+        let p = f.0.join("root/kit.zip");
+        let data = kit("new");
+        let err = || std::io::Error::new(std::io::ErrorKind::Unsupported, "injected");
+        assert!(super::super::watchface_publish_with(&p, &data, None, |_, _| Ok(()), |_, _| Err(err())).is_err());
+        assert!(!p.exists());
+        no_stage(p.parent().unwrap());
+        assert!(super::super::watchface_publish_with(&p, &data, None, |_, _| Err(err()), |_, _| panic!("must not publish")).is_err());
+        assert!(!p.exists());
+        no_stage(p.parent().unwrap());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn replaced_stage_is_neither_published_nor_removed() {
+        let f = Fixture::new("watchface-replaced-stage");
+        let p = f.0.join("root/kit.zip");
+        let data = kit("new");
+        let other = kit("unrelated");
+        let mut replaced = None;
+        let r = super::super::watchface_publish_with(
+            &p,
+            &data,
+            None,
+            |stage, _| {
+                std::fs::remove_file(stage)?;
+                std::fs::write(stage, &other)?;
+                replaced = Some(stage.to_path_buf());
+                Ok(())
+            },
+            |_, _| panic!("must not publish replacement"),
+        );
+        assert!(r.is_err());
+        assert!(!p.exists());
+        assert_eq!(std::fs::read(replaced.unwrap()).unwrap(), other);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_zip_inherits_private_staging_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new("watchface-private-mode");
+        let p = f.0.join("root/kit.zip");
+        let data = kit("new");
+        super::super::write_watchface_zip_new(&p, &data, None).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn hard_link_race_after_final_check_does_not_replace_target() {
+        let f = Fixture::new("watchface-after-final-check");
+        let p = f.0.join("root/kit.zip");
+        let data = kit("new");
+        let other = kit("other");
+        let result = super::super::watchface_publish_with(
+            &p,
+            &data,
+            None,
+            |_, _| Ok(()),
+            |stage, target| {
+                std::fs::write(target, &other)?;
+                std::fs::hard_link(stage, target)
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), other);
+        no_stage(p.parent().unwrap());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn successful_publish_with_replaced_staging_reports_cleanup_warning() {
+        let f = Fixture::new("watchface-cleanup-warning");
+        let p = f.0.join("root/kit.zip");
+        let data = kit("new");
+        let other = kit("other");
+        let mut replaced = None;
+        let result = super::super::watchface_publish_with(
+            &p,
+            &data,
+            None,
+            |_, _| Ok(()),
+            |stage, target| {
+                std::fs::hard_link(stage, target)?;
+                std::fs::remove_file(stage)?;
+                std::fs::write(stage, &other)?;
+                replaced = Some(stage.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(result.cleanup_warning);
+        assert_eq!(std::fs::read(&p).unwrap(), data);
+        assert_eq!(std::fs::read(replaced.unwrap()).unwrap(), other);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn parent_swap_before_link_fails_without_removing_unrelated_stage() {
+        let f = Fixture::new("watchface-parent-swap");
+        let p = f.0.join("root/sub/kit.zip");
+        let moved = f.0.join("root/sub-moved");
+        let data = kit("new");
+        let other = kit("other");
+        let mut replacement = None;
+        let result = super::super::watchface_publish_with(
+            &p,
+            &data,
+            None,
+            |stage, _| {
+                let parent = stage.parent().unwrap();
+                std::fs::rename(parent, &moved)?;
+                std::fs::create_dir(parent)?;
+                std::fs::write(stage, &other)?;
+                replacement = Some(stage.to_path_buf());
+                Ok(())
+            },
+            |_, _| panic!("never publish after parent swap"),
+        );
+        let e = result.err().expect("must refuse changed parent").to_string();
+        assert!(e.contains("staging cleanup unconfirmed"));
+        assert!(!p.exists());
+        assert_eq!(std::fs::read(replacement.unwrap()).unwrap(), other);
+    }
 }

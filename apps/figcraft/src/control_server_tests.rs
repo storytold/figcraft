@@ -30,7 +30,7 @@ fn reply(reader: &mut BufReader<TcpStream>) -> Value {
 
 /// Build a `ui.inspect` control request with a throwaway reply channel.
 fn request() -> ControlRequest {
-    ControlRequest { id: json!(0), method: "ui.inspect".into(), params: json!({}), reply: mpsc::channel().0, state: Default::default() }
+    ControlRequest { roots: None, id: json!(0), method: "ui.inspect".into(), params: json!({}), reply: mpsc::channel().0, state: Default::default() }
 }
 
 #[test]
@@ -277,46 +277,63 @@ fn a_failed_accept_waits_before_the_next() {
     assert_eq!(waits, 3, "one wait per failed accept");
 }
 
+/// With every slot taken, a new client gets the slot of the connection idle longest, never one
+/// whose request the UI is running (#1110), and finished slots are reused.
 #[test]
-fn connection_limit_rejects_excess_clients_and_reuses_finished_slots() {
+fn connection_limit_frees_the_longest_idle_slot_and_reuses_finished_ones() {
     let pending = queue();
     let ctx = context();
+    let budget = Arc::new(AtomicUsize::new(0));
     let mut workers = Vec::new();
     let mut clients = Vec::new();
-    for _ in 0..MAX_CONNECTIONS {
-        let (client, server) = pair();
+    let spawn = |server, workers: &mut Vec<Worker>| {
+        let events = Arc::new(figcraft_engine::events::EventLog::default());
         spawn_connection(
             server,
+            Gates { token: &Arc::from("t"), roots: None, waiting: &Waiting::default() },
             pending.clone(),
             ctx.clone(),
-            Arc::new(figcraft_engine::events::EventLog::default()),
-            &mut workers,
+            events,
+            &budget,
+            workers,
             Duration::from_secs(5),
         );
+    };
+    for _ in 0..MAX_CONNECTIONS {
+        let (client, server) = pair();
+        spawn(server, &mut workers);
         clients.push(client);
+        // Each idle from its own moment.
+        std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(workers.len(), MAX_CONNECTIONS);
-    let (mut extra, server) = pair();
-    spawn_connection(
-        server,
-        pending.clone(),
-        ctx.clone(),
-        Arc::new(figcraft_engine::events::EventLog::default()),
-        &mut workers,
-        Duration::from_secs(5),
-    );
-    assert_eq!(extra.read(&mut [0]).unwrap(), 0);
-    assert_eq!(workers.len(), MAX_CONNECTIONS);
-    for client in clients {
-        client.shutdown(Shutdown::Both).unwrap();
-    }
+    // The oldest connection waits for the UI: it is busy, not idle.
+    clients[0].write_all(b"{\"id\":1,\"method\":\"ui.inspect\",\"token\":\"t\"}\n").unwrap();
     let start = Instant::now();
-    while workers.iter().any(|worker| !worker.is_finished()) {
+    while pending.lock().unwrap().is_empty() {
         assert!(start.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(1));
     }
+    let (mut extra, server) = pair();
+    spawn(server, &mut workers);
+    assert_eq!(workers.len(), MAX_CONNECTIONS);
+    assert_eq!(clients[1].read(&mut [0]).unwrap(), 0, "the connection idle longest was closed");
+    extra.write_all(b"invalid\n").unwrap();
+    assert_eq!(reply(&mut BufReader::new(extra.try_clone().unwrap()))["ok"], false, "the new client is served");
+    assert!(pending.lock().unwrap().len() == 1, "the busy request is still queued");
+    pending.lock().unwrap().clear();
+    for client in clients.iter().skip(2) {
+        client.shutdown(Shutdown::Both).unwrap();
+    }
+    let _ = clients[0].shutdown(Shutdown::Both);
+    // The busy worker waits out its request's 5 s timeout before it sees the shutdown.
+    let start = Instant::now();
+    while workers.iter().any(|worker| !worker.thread.is_finished()) {
+        assert!(start.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let (mut client, server) = pair();
-    spawn_connection(server, pending, ctx, Arc::new(figcraft_engine::events::EventLog::default()), &mut workers, Duration::from_secs(5));
+    spawn(server, &mut workers);
     assert_eq!(workers.len(), 1);
     client.write_all(b"invalid\n").unwrap();
     assert_eq!(reply(&mut BufReader::new(client.try_clone().unwrap()))["ok"], false);
@@ -325,7 +342,26 @@ fn connection_limit_rejects_excess_clients_and_reuses_finished_slots() {
     // returns Ok. Closing the client is what the worker is waiting for, so the result is moot:
     // the other shutdowns in this file run while the peer is still open and stay checked.
     let _ = client.shutdown(Shutdown::Both);
-    workers.pop().unwrap().join().unwrap();
+    workers.pop().unwrap().thread.join().unwrap();
+}
+
+/// Lines are counted against one budget shared by every connection while they are held (#1111):
+/// a line past it is refused before it is read whole, and a line answered gives its bytes back.
+#[test]
+fn lines_past_the_shared_budget_are_refused_and_given_back_when_done() {
+    let frame = b"{\"id\":1,\"method\":\"ui.inspect\"}\n".to_vec();
+    let nearly_full = AtomicUsize::new(MAX_IN_FLIGHT - 4);
+    let mut line = Vec::new();
+    assert!(matches!(read_line(&mut std::io::Cursor::new(frame.clone()), &mut line, &nearly_full).unwrap(), Line::Busy));
+    assert_eq!(nearly_full.load(Ordering::SeqCst), MAX_IN_FLIGHT - 4, "nothing kept from the refused line");
+    let budget = AtomicUsize::new(0);
+    let mut line = Vec::new();
+    {
+        let Line::Read(_held) = read_line(&mut std::io::Cursor::new(frame.clone()), &mut line, &budget).unwrap() else { panic!("read") };
+        assert_eq!(line, frame);
+        assert!(budget.load(Ordering::SeqCst) >= frame.len(), "held while it is served");
+    }
+    assert_eq!(budget.load(Ordering::SeqCst), 0, "given back");
 }
 
 #[test]
@@ -358,7 +394,9 @@ fn events_poll_is_answered_without_the_ui_queue() {
     let log = Arc::new(figcraft_engine::events::EventLog::default());
     log.push("comment.added", "Doc", None, json!({"commentId": 7}));
     let l = log.clone();
-    let worker = std::thread::spawn(move || serve_with_events(server, q, context(), l, Duration::from_secs(5)));
+    let worker = std::thread::spawn(move || {
+        serve_with_events(server, None, None, None, q, context(), l, &AtomicUsize::new(0), &Mutex::new(None), Duration::from_secs(5))
+    });
     client.write_all(b"{\"id\":1,\"method\":\"events.poll\",\"params\":{\"after\":0,\"timeoutMs\":0}}\n").unwrap();
     let mut reader = BufReader::new(client);
     let r = reply(&mut reader);
@@ -484,7 +522,9 @@ fn events_poll_rejects_an_unknown_topic_without_the_ui_queue() {
     let q = pending.clone();
     let log = Arc::new(figcraft_engine::events::EventLog::default());
     let l = log.clone();
-    let worker = std::thread::spawn(move || serve_with_events(server, q, context(), l, Duration::from_secs(5)));
+    let worker = std::thread::spawn(move || {
+        serve_with_events(server, None, None, None, q, context(), l, &AtomicUsize::new(0), &Mutex::new(None), Duration::from_secs(5))
+    });
     let mut reader = BufReader::new(client);
     reader.get_mut().write_all(b"{\"id\":1,\"method\":\"events.poll\",\"params\":{\"topics\":[\"nope\"],\"timeoutMs\":0}}\n").unwrap();
     let r = reply(&mut reader);
@@ -503,7 +543,9 @@ fn events_poll_reports_reset_for_a_cursor_ahead_of_the_log() {
     log.push("comment.added", "Doc", None, json!({"commentId": 1}));
     let q = queue();
     let l = log.clone();
-    let worker = std::thread::spawn(move || serve_with_events(server, q, context(), l, Duration::from_secs(5)));
+    let worker = std::thread::spawn(move || {
+        serve_with_events(server, None, None, None, q, context(), l, &AtomicUsize::new(0), &Mutex::new(None), Duration::from_secs(5))
+    });
     let mut reader = BufReader::new(client);
     reader.get_mut().write_all(b"{\"id\":1,\"method\":\"events.poll\",\"params\":{\"after\":2,\"timeoutMs\":0}}\n").unwrap();
     let r = reply(&mut reader);
@@ -512,4 +554,193 @@ fn events_poll_reports_reset_for_a_cursor_ahead_of_the_log() {
     assert_eq!(r["result"]["cursor"], 1);
     reader.get_ref().shutdown(Shutdown::Write).unwrap();
     worker.join().unwrap().unwrap();
+}
+
+/// Serve one connection that must show `token`, send `lines`, and return the replies until the
+/// server closes it, with what was queued.
+fn with_token(token: &str, lines: &[&str]) -> (Vec<Value>, usize) {
+    let (client, server) = pair();
+    let q = queue();
+    let (q2, token) = (q.clone(), token.to_string());
+    let worker = std::thread::spawn(move || serve_with_token(server, &token, q2, context(), Duration::from_millis(200)));
+    let mut writer = client.try_clone().unwrap();
+    for line in lines {
+        // The server may have closed already (that's what some of these test).
+        let _ = writeln!(writer, "{line}");
+    }
+    let mut reader = BufReader::new(client);
+    let mut replies = Vec::new();
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        replies.push(serde_json::from_str(&line).unwrap());
+        line.clear();
+    }
+    // A connection let in ends at its idle timeout, which `serve` reports as an error.
+    let _ = worker.join().unwrap();
+    let queued = q.lock().unwrap().len();
+    (replies, queued)
+}
+
+// #480: a first request without the token, or with another one, is refused, nothing is queued, and
+// the connection ends.
+#[test]
+fn a_connection_without_its_token_is_refused_before_anything_is_queued() {
+    for first in
+        [r#"{"id":1,"method":"ui.inspect"}"#, r#"{"id":1,"method":"ui.inspect","token":"other"}"#, r#"{"id":1,"method":"events.poll","token":7}"#]
+    {
+        let (replies, queued) = with_token("secret-token", &[first]);
+        assert_eq!(replies.len(), 1, "{first}: one refusal, then the connection ends: {replies:?}");
+        assert_eq!(replies[0]["ok"], json!(false));
+        assert_eq!(replies[0]["id"], json!(1));
+        assert!(replies[0]["error"].as_str().unwrap().contains("token"), "{replies:?}");
+        assert_eq!(queued, 0, "{first}: nothing queued");
+    }
+}
+
+// Nothing sent after a refused first request runs, even with the token. (Its replies aren't
+// checked: closing with a line unread resets the connection on Windows, losing the refusal.)
+#[test]
+fn nothing_after_a_refused_first_request_runs() {
+    let (_, queued) = with_token("secret-token", &[r#"{"id":1,"method":"ui.inspect"}"#, r#"{"id":2,"method":"ui.inspect","token":"secret-token"}"#]);
+    assert_eq!(queued, 0);
+}
+
+// Blank lines don't hold a connection that hasn't shown its token.
+#[test]
+fn a_blank_line_before_the_token_ends_the_connection() {
+    let (replies, queued) = with_token("secret-token", &["", r#"{"id":2,"method":"ui.inspect","token":"secret-token"}"#]);
+    assert!(replies.is_empty(), "{replies:?}");
+    assert_eq!(queued, 0);
+}
+
+// The right token lets the first request and the ones after it through.
+#[test]
+fn the_token_lets_the_connection_in() {
+    let (replies, _) = with_token("secret-token", &[r#"{"id":1,"method":"ui.inspect","token":"secret-token"}"#, r#"{"id":2,"method":"ui.inspect"}"#]);
+    // No window answers here: both were queued and timed out waiting for it, none was refused.
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    for reply in &replies {
+        assert!(reply["error"].as_str().unwrap().contains("before the app started this request"), "{replies:?}");
+    }
+}
+
+// A connection that never shows its token gives its slot back after the token wait.
+#[test]
+fn a_silent_connection_ends_at_the_token_wait() {
+    let (client, server) = pair();
+    let started = Instant::now();
+    let worker = std::thread::spawn(move || serve_with_token(server, "secret-token", queue(), context(), Duration::from_secs(60)));
+    let _ = worker.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(30), "ended at the token wait, not the 60 s request timeout");
+    // Windows may end a read timeout a timer tick early.
+    assert!(started.elapsed() >= TOKEN_WAIT / 2, "waited for the token");
+    drop(client);
+}
+
+// The server's own connection closes at the token wait too, though no other connection arrives to
+// reap its worker: the client sees the end.
+#[test]
+fn a_silent_client_is_disconnected_at_the_token_wait() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let running = serve_listener(listener, "secret-token".into(), None, queue(), context(), Arc::new(EventLog::default())).unwrap();
+    let mut client = TcpStream::connect(std::net::SocketAddr::from(([127, 0, 0, 1], running.port()))).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let started = Instant::now();
+    let read = client.read(&mut [0u8; 16]);
+    assert!(matches!(read, Ok(0)) || read.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset), "{read:?}");
+    assert!(started.elapsed() < Duration::from_secs(10), "closed at the token wait, not held open");
+    running.stop();
+}
+
+// Stopping the server closes its listener: nothing connects afterwards.
+#[test]
+fn a_stopped_server_accepts_nothing() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let running = serve_listener(listener, "secret-token".into(), None, queue(), context(), Arc::new(EventLog::default())).unwrap();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], running.port()));
+    assert!(TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok());
+    running.stop();
+    // Probing the port again could reach another test's listener that got the same number.
+    let until = Instant::now() + Duration::from_secs(5);
+    while !running.ended().load(Ordering::SeqCst) {
+        assert!(Instant::now() < until, "still accepting after stop");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// A request still queued when the server stops is cancelled: it never runs after the stop (the
+// launcher's switch turned off), and the UI drops it.
+#[test]
+fn stopping_cancels_the_requests_still_queued() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let q = queue();
+    let running = serve_listener(listener, "secret-token".into(), None, q.clone(), context(), Arc::new(EventLog::default())).unwrap();
+    let mut client = TcpStream::connect(("127.0.0.1", running.port())).unwrap();
+    writeln!(client, r#"{{"id":1,"method":"ui.inspect","token":"secret-token"}}"#).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while q.lock().unwrap().is_empty() {
+        assert!(Instant::now() < until, "the request was never queued");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    running.stop();
+    assert!(q.lock().unwrap()[0].is_cancelled(), "a queued request is cancelled by the stop");
+    let mut ui = Vec::new();
+    drain_queue(&q, &mut ui);
+    assert!(ui.is_empty(), "the UI never sees it");
+}
+
+// A connection that queues after the stop closed the registry is refused, and nothing is queued
+// (the stop and the queueing take the same lock).
+#[test]
+fn nothing_is_queued_once_the_server_has_stopped() {
+    let (mut client, server) = pair();
+    let q = queue();
+    let waiting: Waiting = Arc::default();
+    waiting.lock().unwrap().closed = true;
+    let (q2, w2) = (q.clone(), waiting.clone());
+    let worker = std::thread::spawn(move || {
+        serve_with_events(
+            server,
+            None,
+            None,
+            Some(&w2),
+            q2,
+            context(),
+            Arc::new(EventLog::default()),
+            &AtomicUsize::new(0),
+            &Mutex::new(None),
+            Duration::from_secs(5),
+        )
+    });
+    writeln!(client, r#"{{"id":1,"method":"ui.inspect"}}"#).unwrap();
+    let mut reader = BufReader::new(client);
+    let refused = reply(&mut reader);
+    assert_eq!(refused["ok"], json!(false));
+    assert!(refused["error"].as_str().unwrap().contains("stopped"), "{refused}");
+    worker.join().unwrap().unwrap();
+    assert!(q.lock().unwrap().is_empty(), "nothing queued after the stop");
+    assert!(waiting.lock().unwrap().gates.is_empty());
+}
+
+// The token wait is one deadline for the whole first line: a client sending a byte at a time,
+// never a newline, can't hold its connection open past it.
+#[test]
+fn a_trickled_first_line_ends_at_the_token_wait() {
+    let (client, server) = pair();
+    let started = Instant::now();
+    let worker = std::thread::spawn(move || serve_with_token(server, "secret-token", queue(), context(), Duration::from_secs(60)));
+    let mut writer = client.try_clone().unwrap();
+    let trickle = std::thread::spawn(move || {
+        for _ in 0..40 {
+            if writer.write_all(b"{").is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let _ = worker.join().unwrap();
+    let took = started.elapsed();
+    assert!(took < TOKEN_WAIT * 4, "ended near the token wait ({TOKEN_WAIT:?}), not after the trickle: {took:?}");
+    drop(client);
+    let _ = trickle.join();
 }

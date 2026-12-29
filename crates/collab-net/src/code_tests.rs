@@ -1,9 +1,10 @@
-//! Join codes over the network: a file shared on the local network joined by its code (two
-//! engine sessions over loopback), what the browser's driver does with an online code, a server
+//! Join codes over the network: a file shared on the local network joined by its code, and by
+//! its view-only code to look without editing and its comment code to comment without editing
+//! (engine sessions over loopback), what the browser's driver does with an online code, a server
 //! older than join codes, and the links that name a code. (A `figcraft-server` handing codes out
 //! and resolving them is tested in its own crate, with the same link.)
 
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,8 +19,9 @@ use crate::driver::{Driver, Socket};
 use crate::guest::GuestConfig;
 use crate::inbox::Inbox;
 use crate::invite::{Endpoint, Invite, Lookup};
+use crate::link::reachable;
 use crate::loopback_tests::{fast_limits, quick};
-use crate::{NetLink, manage};
+use crate::{NetLink, lan_ip, manage};
 
 fn session(name: &str) -> Session {
     let mut s = Session::new();
@@ -53,6 +55,7 @@ fn layers(s: &Session) -> usize {
     s.doc().map_or(0, |d| d.node_count())
 }
 
+/// A local network share's code joins its session from another app, and edits sync both ways.
 #[test]
 fn a_local_share_is_joined_by_its_code_and_edits_sync() {
     let (mut host, mut guest) = (session("Hana"), session("Ada"));
@@ -65,7 +68,17 @@ fn a_local_share_is_joined_by_its_code_and_edits_sync() {
     assert_eq!(local.ip, Ipv4Addr::LOCALHOST);
     assert_eq!(shared["address"], format!("127.0.0.1:{}", local.port));
     assert_eq!(shared["link"], local.link(), "the code and the invite link name the same session");
-    assert!(shared["share"]["viewCode"].is_null(), "everyone edits on the local network");
+    // A view-only code and a comment code too, for the same session, each with its own secret.
+    let view = shared["share"]["viewCode"].as_str().unwrap();
+    let Code::Local(viewing) = code::parse(view).unwrap() else { panic!("not a local code") };
+    assert_eq!((viewing.ip, viewing.port), (local.ip, local.port), "the same session");
+    assert_ne!(viewing.secret, local.secret, "a secret of its own");
+    assert_eq!(shared["share"]["viewLink"], viewing.link());
+    let comment = shared["share"]["commentCode"].as_str().unwrap();
+    let Code::Local(commenting) = code::parse(comment).unwrap() else { panic!("not a local code") };
+    assert_eq!((commenting.ip, commenting.port), (local.ip, local.port), "the same session");
+    assert!(commenting.secret != local.secret && commenting.secret != viewing.secret, "a secret of its own");
+    assert_eq!(shared["share"]["commentLink"], commenting.link());
     // Typed the way people type: lower case, spaces for the dashes.
     let typed = shown.to_lowercase().replace('-', " ");
     assert_eq!(guest.execute("collab.join", &json!({"code": typed})).unwrap()["status"], "connecting");
@@ -93,6 +106,8 @@ fn a_local_share_is_joined_by_its_code_and_edits_sync() {
     assert!(label.contains("Couldn't join") || label.contains("The host refused"), "{label}");
 }
 
+/// A well-formed code with the wrong secret is refused by the host, and a mistyped one never
+/// connects.
 #[test]
 fn a_local_code_with_the_wrong_secret_or_a_typo_doesnt_join() {
     let (mut host, mut guest) = (session("Hana"), session("Ada"));
@@ -112,9 +127,182 @@ fn a_local_code_with_the_wrong_secret_or_a_typo_doesnt_join() {
     *last = if *last == 'A' { 'B' } else { 'A' };
     let e = guest.execute("collab.join", &json!({"code": typo.iter().collect::<String>()})).unwrap_err().to_string();
     assert!(e.contains("typing mistake"), "{e}");
-    // A view-only code doesn't exist here, and says where it does.
-    let e = host.execute("collab.share", &json!({"access": "view"})).unwrap_err().to_string();
-    assert!(e.contains("share it online"), "{e}");
+}
+
+/// A local network share's comment code: whoever joins with it sees every change, comments (new
+/// threads, replies, reactions, resolving) sync both ways, and their design edits are refused
+/// before anything leaves, so nothing of theirs but comments reaches the host.
+#[test]
+fn a_local_comment_code_lets_people_comment_and_not_edit() {
+    let (mut host, mut commenter) = (session("Hana"), session("Cy"));
+    let shared = host.execute("collab.share", &json!({"via": "local", "bind": "local", "access": "comment"})).unwrap();
+    assert_eq!(shared["share"]["access"], "comment");
+    let shown = shared["code"].as_str().unwrap().to_string();
+    assert_eq!(shared["share"]["commentCode"], shown, "the code shown is the comment code");
+    assert!(shown != shared["share"]["editCode"] && shown != shared["share"]["viewCode"]);
+    commenter.execute("collab.join", &json!({"code": shown})).unwrap();
+    pump(&mut [&mut host, &mut commenter], "the commenter's join", |s| live(s[1]) && s[0].live().peers.len() == 1);
+    let summary = commenter.live_summary();
+    assert_eq!((&summary["access"], &summary["readOnly"]), (&json!("comment"), &json!(true)));
+    // The host's edit reaches the commenter.
+    let before = layers(&host);
+    host.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+    pump(&mut [&mut host, &mut commenter], "the host's edit", |s| layers(s[1]) == before + 1);
+    // The commenter's thread reaches the host, and the host's reply reaches the commenter.
+    commenter.execute("tool.set", &json!({"tool": "comment"})).unwrap();
+    let thread = commenter.execute("comment.add", &json!({"x": 5, "y": 5, "text": "Bigger logo?"})).unwrap()["id"].as_u64().unwrap();
+    commenter.execute("comment.react", &json!({"id": thread, "emoji": "👍"})).unwrap();
+    let has = |s: &Session, f: &dyn Fn(&figcraft_doc::Comment) -> bool| s.doc().ok().and_then(|d| d.comment(thread)).is_some_and(f);
+    pump(&mut [&mut host, &mut commenter], "the commenter's thread", |s| {
+        has(s[0], &|c| c.first.text == "Bigger logo?" && !c.first.reactions.is_empty())
+    });
+    host.execute("comment.reply", &json!({"id": thread, "text": "Sure"})).unwrap();
+    pump(&mut [&mut host, &mut commenter], "the host's reply", |s| has(s[1], &|c| c.replies.len() == 1));
+    commenter.execute("comment.resolve", &json!({"id": thread})).unwrap();
+    pump(&mut [&mut host, &mut commenter], "the resolve", |s| has(s[0], &|c| c.resolved));
+    // A design edit is refused, and nothing of it reaches the host.
+    let e = commenter.execute("shape.ellipse", &json!({"x": 80, "y": 10, "width": 40, "height": 30})).unwrap_err().to_string();
+    assert!(e.contains("comment"), "{e}");
+    host.execute("shape.rectangle", &json!({"x": 90, "y": 10, "width": 40, "height": 30})).unwrap();
+    pump(&mut [&mut host, &mut commenter], "the host's second edit", |s| layers(s[1]) == before + 2);
+    assert_eq!(layers(&host), before + 2, "nothing of the commenter's design edit reached the host");
+    assert_eq!(host.execute("collab.stop", &json!({})).unwrap()["ended"], true);
+    pump(&mut [&mut host, &mut commenter], "the end", |s| !s[1].live().status.active());
+}
+
+/// A local network share started for looking only shows its view code: whoever joins with it sees
+/// every change and can't make one, the edit code (picked later) still edits, and stopping ends
+/// both.
+#[test]
+fn a_local_view_code_lets_people_look_and_not_edit() {
+    let (mut host, mut viewer, mut editor) = (session("Hana"), session("Ada"), session("Bo"));
+    let shared = host.execute("collab.share", &json!({"via": "local", "bind": "local", "access": "view"})).unwrap();
+    assert_eq!(shared["share"]["access"], "view");
+    let (shown, edit) = (shared["code"].as_str().unwrap().to_string(), shared["share"]["editCode"].as_str().unwrap().to_string());
+    assert_eq!(shared["share"]["viewCode"], shown, "the code shown is the view code");
+    assert_ne!(shown, edit);
+    viewer.execute("collab.join", &json!({"code": shown})).unwrap();
+    pump(&mut [&mut host, &mut viewer], "the viewer's join", |s| live(s[1]) && s[0].live().peers.len() == 1);
+    let summary = viewer.live_summary();
+    assert_eq!((&summary["access"], &summary["readOnly"]), (&json!("view"), &json!(true)));
+    // The host's edit reaches the viewer; the viewer's is refused before it leaves.
+    let before = layers(&host);
+    host.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+    pump(&mut [&mut host, &mut viewer], "the host's edit", |s| layers(s[1]) == before + 1);
+    let e = viewer.execute("shape.ellipse", &json!({"x": 80, "y": 10, "width": 40, "height": 30})).unwrap_err().to_string();
+    assert!(e.contains("View only"), "{e}");
+    // The edit code, picked now, still edits, and the viewer sees it.
+    assert_eq!(host.execute("collab.share", &json!({"access": "edit"})).unwrap()["code"], edit);
+    editor.execute("collab.join", &json!({"code": edit})).unwrap();
+    pump(&mut [&mut host, &mut viewer, &mut editor], "the editor's join", |s| live(s[2]) && s[0].live().peers.len() == 2);
+    assert_eq!(editor.live_summary()["access"], "edit");
+    editor.execute("shape.ellipse", &json!({"x": 80, "y": 10, "width": 40, "height": 30})).unwrap();
+    pump(&mut [&mut host, &mut viewer, &mut editor], "the editor's edit", |s| layers(s[0]) == before + 2 && layers(s[1]) == before + 2);
+    assert_eq!(viewer.live_summary()["readOnly"], true, "picking the edit code changes nothing for who joined to look");
+    assert_eq!(host.execute("collab.stop", &json!({})).unwrap()["ended"], true);
+    pump(&mut [&mut host, &mut viewer, &mut editor], "the end", |s| !s[1].live().status.active() && !s[2].live().status.active());
+}
+
+/// A local network share's `link` and `url` are the ones that go with the code shown: started for
+/// looking only, whoever joins through either can't edit, and the session's line in `sessions`
+/// says the same.
+#[test]
+fn a_local_view_share_s_link_and_url_only_let_people_look() {
+    let mut host = session("Hana");
+    let shared = host.execute("collab.share", &json!({"via": "local", "bind": "local", "access": "view"})).unwrap();
+    for key in ["link", "url"] {
+        let way = shared[key].as_str().unwrap().to_string();
+        let mut viewer = session("Ada");
+        viewer.execute("collab.join", &json!({"link": way})).unwrap();
+        pump(&mut [&mut host, &mut viewer], "the join", |s| live(s[1]) && s[0].live().peers.len() == 1);
+        let summary = viewer.live_summary();
+        assert_eq!((&summary["access"], &summary["readOnly"]), (&json!("view"), &json!(true)), "joined with {key} {way}");
+        let before = layers(&host);
+        let e = viewer.execute("shape.ellipse", &json!({"x": 80, "y": 10, "width": 40, "height": 30})).unwrap_err().to_string();
+        assert!(e.contains("View only"), "{key}: {e}");
+        host.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+        pump(&mut [&mut host, &mut viewer], "the host's edit", |s| layers(s[1]) == before + 1);
+        assert_eq!(layers(&host), before + 1, "nothing of the viewer's reached the host ({key})");
+        viewer.execute("collab.leave", &json!({})).unwrap();
+        pump(&mut [&mut host, &mut viewer], "the leave", |s| s[0].live().peers.is_empty());
+    }
+    // The link, the URL and the code name the same way in, wherever the session is listed.
+    let Code::Local(local) = code::parse(shared["code"].as_str().unwrap()).unwrap() else { panic!("not a local code") };
+    assert_eq!((&shared["link"], &shared["share"]["viewLink"]), (&json!(local.link()), &json!(local.link())));
+    let url = shared["url"].as_str().unwrap();
+    assert!(url.starts_with("ws://") && url.ends_with(&format!("&token={}", local.token())), "{url}");
+    assert_eq!(shared["sessions"][0]["link"], shared["link"]);
+    // Picking the edit code makes them the edit ones too.
+    let edit = host.execute("collab.share", &json!({"access": "edit"})).unwrap();
+    assert_eq!((&edit["link"], &edit["sessions"][0]["link"]), (&edit["share"]["editLink"], &edit["share"]["editLink"]));
+    let edit_token = edit["link"].as_str().unwrap().rsplit("token=").next().unwrap();
+    assert!(edit["url"].as_str().unwrap().ends_with(&format!("&token={edit_token}")), "{}", edit["url"]);
+    assert_ne!((&edit["link"], &edit["url"]), (&shared["link"], &shared["url"]));
+    assert_eq!(host.execute("collab.stop", &json!({})).unwrap()["ended"], true);
+}
+
+/// A share listening on every interface (`bind` 0.0.0.0) names where others reach it, never
+/// 0.0.0.0: this machine's local network address (loopback without one) in its codes, links, URL
+/// and address, and its view code and edit link both join it.
+#[test]
+fn a_share_on_every_interface_names_an_address_others_reach() {
+    let (mut host, mut viewer, mut editor) = (session("Hana"), session("Ada"), session("Bo"));
+    let shared = host.execute("collab.share", &json!({"via": "local", "bind": "0.0.0.0", "access": "view"})).unwrap();
+    let Code::Local(viewing) = code::parse(shared["code"].as_str().unwrap()).unwrap() else { panic!("not a local code") };
+    let at = lan_ip().unwrap_or(Ipv4Addr::LOCALHOST.into());
+    assert_eq!(IpAddr::from(viewing.ip), at);
+    let address = format!("{at}:{}", viewing.port);
+    assert_eq!(shared["address"], address);
+    let Code::Local(editing) = code::parse(shared["share"]["editCode"].as_str().unwrap()).unwrap() else { panic!("not a local code") };
+    assert_eq!((editing.ip, editing.port), (viewing.ip, viewing.port));
+    for way in [&shared["link"], &shared["url"], &shared["share"]["viewLink"], &shared["share"]["editLink"], &shared["sessions"][0]["link"]] {
+        let way = way.as_str().unwrap_or_default();
+        assert!(way.contains(&address) && !way.contains("0.0.0.0"), "{way}");
+    }
+    viewer.execute("collab.join", &json!({"code": shared["code"]})).unwrap();
+    editor.execute("collab.join", &json!({"link": shared["share"]["editLink"]})).unwrap();
+    pump(&mut [&mut host, &mut viewer, &mut editor], "the joins", |s| live(s[1]) && live(s[2]) && s[0].live().peers.len() == 2);
+    assert_eq!((&viewer.live_summary()["access"], &editor.live_summary()["access"]), (&json!("view"), &json!("edit")));
+    assert_eq!(host.execute("collab.stop", &json!({})).unwrap()["ended"], true);
+}
+
+/// A session hosted for other machines (here on every interface, without a join code) serves TLS
+/// with a certificate of its own: its links are `wss://` and pin it, a guest joining with them
+/// edits along both ways, and the same session as a plain `ws://` link gets nowhere.
+#[test]
+fn a_network_host_serves_tls_its_links_pin_and_edits_sync() {
+    let (mut host, mut guest, mut plain) = (session("Hana"), session("Ada"), session("Bo"));
+    let hosted = host.execute("collab.host", &json!({"bind": "0.0.0.0"})).unwrap();
+    let (link, url) = (hosted["link"].as_str().unwrap().to_string(), hosted["url"].as_str().unwrap().to_string());
+    let invite = Invite::parse(&link).unwrap();
+    assert!(invite.server.secure && invite.server.cert.is_some(), "{link}");
+    assert_eq!(Invite::parse(&url).unwrap(), invite, "the link and the URL name the same pin");
+    guest.execute("collab.join", &json!({"link": link})).unwrap();
+    pump(&mut [&mut host, &mut guest], "the join", |s| live(s[1]) && s[0].live().peers.len() == 1);
+    let before = layers(&host);
+    host.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+    pump(&mut [&mut host, &mut guest], "the host's edit", |s| layers(s[1]) == before + 1);
+    guest.execute("shape.ellipse", &json!({"x": 80, "y": 10, "width": 40, "height": 30})).unwrap();
+    pump(&mut [&mut host, &mut guest], "the guest's edit", |s| layers(s[0]) == before + 2);
+    // Without TLS the host doesn't answer.
+    let unpinned = Invite::new(invite.server.host.clone(), invite.file.clone(), invite.token.clone());
+    plain.execute("collab.join", &json!({"link": unpinned.link()})).unwrap();
+    pump(&mut [&mut host, &mut guest, &mut plain], "the plain join's failure", |s| matches!(s[2].live().status, Status::Failed { .. }));
+    assert_eq!(host.live().peers.len(), 1);
+    assert_eq!(host.execute("collab.stop", &json!({})).unwrap()["ended"], true);
+}
+
+/// A listener on one address is reached at it; one on every interface at an address of its own
+/// family, on its port.
+#[test]
+fn a_listener_on_every_interface_is_reached_at_an_address_of_its_family() {
+    let one: SocketAddr = "192.168.1.20:47900".parse().unwrap();
+    assert_eq!(reachable(one), one);
+    for any in ["0.0.0.0:47900", "[::]:47901"] {
+        let any: SocketAddr = any.parse().unwrap();
+        let at = reachable(any);
+        assert!(!at.ip().is_unspecified() && at.is_ipv4() == any.is_ipv4() && at.port() == any.port(), "{any}: {at}");
+    }
 }
 
 /// An invite naming only `server` (what a join code is asked at).
@@ -182,7 +370,7 @@ fn old_server_with_links() -> (Endpoint, std::thread::JoinHandle<()>) {
                     Ok(ClientMsg::OpenHosting(_)) => say(&mut ws, ServerMsg::Hosting(Box::default())),
                     Ok(ClientMsg::Admin(Admin::CreateLink { file, access, label })) => {
                         made += 1;
-                        let link = LinkInfo { id: format!("link{made}"), file, access, label, created: 0 };
+                        let link = LinkInfo { id: format!("link{made}"), file, access, label, created: 0, expires: None };
                         say(&mut ws, ServerMsg::Admin(Box::new(AdminReply::Link(NewLink { link, token: format!("TokenTokenTokenToken0{made}") }))));
                     }
                     _ => {
@@ -215,8 +403,9 @@ fn a_server_older_than_join_codes_says_so_and_the_links_still_work() {
     // Sharing a file there: it makes the links (it always could) but no codes, without an error:
     // the app shows the links.
     let (server, thread) = old_server_with_links();
-    let shared =
-        manage::share(&server, None, "0123456789abcdef", "AbCdEfGhIjKlMnOpQrStUv", &[], true, &limits, Duration::from_secs(5)).unwrap().unwrap();
+    let shared = manage::share(&server, None, "0123456789abcdef", "AbCdEfGhIjKlMnOpQrStUv", &[], true, None, &limits, Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
     assert!(shared.edit.code.is_none() && shared.view.as_ref().is_some_and(|v| v.code.is_none()));
     assert!(shared.edit.link.contains("&file=0123456789abcdef&token=TokenTokenTokenToken01") && shared.edit.id == "link1");
     thread.join().unwrap();

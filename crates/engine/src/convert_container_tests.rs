@@ -33,7 +33,7 @@ fn kind(s: &Session, n: NodeId) -> NodeKind {
 fn adding_auto_layout_converts_a_single_group_and_arranges_its_children_directly() {
     let mut s = Session::new();
     let page = s.page().unwrap();
-    let (a, b) = (rect(&mut s, page, 10.0, 20.0), rect(&mut s, page, 90.0, 20.0));
+    let (a, b) = (rect(&mut s, page, 10.0, 20.0), rect(&mut s, page, 80.0, 20.0));
     let group = id(ex(&mut s, "object.group", json!({"ids": [a, b], "name": "Actions"})));
     let siblings = s.doc().unwrap().node(page).unwrap().children.clone();
     let before = [page_box(&s, group), page_box(&s, a), page_box(&s, b)];
@@ -52,7 +52,7 @@ fn adding_auto_layout_converts_a_single_group_and_arranges_its_children_directly
 
     // The second child now follows changes to the first through auto layout.
     ex(&mut s, "node.set", json!({"id": a, "props": {"width": 60}}));
-    assert_eq!(page_box(&s, b), [110.0, 20.0, 150.0, 40.0]);
+    assert_eq!(page_box(&s, b), [100.0, 20.0, 140.0, 40.0]);
     s.undo().unwrap();
     s.undo().unwrap();
     let restored = s.doc().unwrap().node(group).unwrap();
@@ -151,7 +151,7 @@ fn hidden_children_do_not_influence_inferred_direction_or_padding() {
     ex(&mut s, "layout.add", json!({"ids": [frame]}));
     let layout = s.doc().unwrap().node(frame).unwrap().layout.as_ref().unwrap();
     assert_eq!(layout.mode, figcraft_doc::LayoutMode::Horizontal);
-    assert_eq!(layout.padding, [20.0, 170.0, 160.0, 10.0]);
+    assert_eq!(layout.padding, [20.0, 10.0, 20.0, 10.0]);
     assert_eq!(layout.gap, 40.0);
     assert_eq!([page_box(&s, a), page_box(&s, b)], before);
 }
@@ -169,7 +169,7 @@ fn converting_a_group_preserves_fill_on_each_axis_in_its_parent() {
         let before = [page_box(&s, group), page_box(&s, sibling)];
         ex(&mut s, "layout.add", json!({"ids": [group]}));
         let cl = &s.doc().unwrap().node(group).unwrap().child_layout;
-        assert_eq!(cl.sizing_h, if h == "fill" { Sizing::Fill } else { Sizing::Hug });
+        assert_eq!(cl.sizing_h, if h == "fill" { Sizing::Fill } else { Sizing::Fixed });
         assert_eq!(cl.sizing_v, if v == "fill" { Sizing::Fill } else { Sizing::Hug });
         assert_eq!([page_box(&s, group), page_box(&s, sibling)], before);
         s.undo().unwrap();
@@ -365,4 +365,47 @@ fn wrapping_errors_name_the_command_that_was_run() {
     let inner = rect(&mut s, f, 10.0, 10.0);
     let err = s.execute("object.wrapInSection", &json!({"ids": [inner, r]})).unwrap_err().to_string();
     assert!(err.contains("`object.wrapInSection`"), "{err}");
+}
+
+#[test]
+fn imported_svg_group_matches_converting_the_frame() {
+    use base64::Engine as _;
+
+    let mut s = Session::new();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"><rect x="15" y="8" width="30" height="20"/></svg>"#;
+    let import = json!({"data": base64::engine::general_purpose::STANDARD.encode(svg), "name": "Mark.svg", "x": 200, "y": 150, "center": true});
+    let frame = id(ex(&mut s, "file.import", import.clone()));
+    assert_eq!(kind(&s, frame), NodeKind::Frame);
+    let child = s.doc().unwrap().get(frame).unwrap().children[0];
+    let placed = page_box(&s, child);
+    ex(&mut s, "object.convertToGroup", json!({"ids": [frame]}));
+
+    ex(&mut s, "pref.importAssetsAsGroups", json!({"on": true}));
+    // Reload saved preferences before importing again.
+    s.prefs = serde_json::from_value(serde_json::to_value(&s.prefs).unwrap()).unwrap();
+    assert!(s.prefs.import_assets_as_groups);
+    let group = id(ex(&mut s, "file.import", import));
+    let root = s.doc().unwrap().get(group).unwrap();
+    assert_eq!(root.kind, NodeKind::Group);
+    assert_eq!(root.name, "Mark");
+    assert!(!root.clip);
+    assert_eq!(page_box(&s, group), page_box(&s, frame));
+    assert_eq!(page_box(&s, root.children[0]), placed);
+
+    let replaced = ex(&mut s, "edit.pasteReplace", json!({"svg": svg, "ids": [group]}));
+    let pasted = id_of(&replaced["ids"][0]).unwrap();
+    assert_eq!(kind(&s, pasted), NodeKind::Group);
+    assert_eq!(page_box(&s, pasted), page_box(&s, frame));
+}
+
+#[test]
+fn empty_svg_keeps_its_frame_when_importing_as_groups() {
+    use base64::Engine as _;
+
+    let mut s = Session::new();
+    ex(&mut s, "pref.importAssetsAsGroups", json!({"on": true}));
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"/>"#;
+    let data = base64::engine::general_purpose::STANDARD.encode(svg);
+    let empty = id(ex(&mut s, "file.import", json!({"data": data, "name": "Empty.svg"})));
+    assert_eq!(kind(&s, empty), NodeKind::Frame);
 }

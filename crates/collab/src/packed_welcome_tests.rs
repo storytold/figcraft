@@ -23,7 +23,9 @@ fn welcome() -> ServerMsg {
     }
     doc.repair();
     let mut s = Server::new(doc, "tok", Limits::default());
-    let ClientMsg::Hello(h) = Client::hello("f", "tok", "Ada", "#FF8800") else { panic!("not a hello") };
+    let ClientMsg::Hello(mut h) = Client::hello("f", "tok", "Ada", "#FF8800") else { panic!("not a hello") };
+    // Test the legacy `packed` welcome path (a client from before `delta-snapshot`).
+    h.client_version = "0.18.1 signals hosting comments packed design-review branches".into();
     let (_, out) = s.join(h).unwrap();
     out.into_iter().find_map(|o| if let Outgoing::To(_, m @ ServerMsg::Welcome { .. }) = o { Some(m) } else { None }).unwrap()
 }
@@ -49,13 +51,16 @@ fn a_packed_welcome_is_much_smaller_and_reads_back_the_same() {
     assert!(matches!(packed, ServerMsg::Welcome { catch_up: CatchUp::Packed(_), .. }));
     let (before, after) = (message::encode(&plain).unwrap().len(), message::encode(&packed).unwrap().len());
     println!("welcome of 4,040 layers: {before} bytes, packed {after} bytes");
+    // This fixture's hello doesn't announce node-guid, so the server strips the tokens before
+    // packing: the payload carries none, and the pre-token ratio holds (a token-carrying
+    // welcome compresses closer to 3x — see the snapshot tests).
     assert!(after * 5 < before, "{before} → {after}");
-    let mut back: ServerMsg = message::decode(&message::encode(&packed).unwrap(), after).unwrap();
+    let mut back: ServerMsg = message::decode_server(&message::encode(&packed).unwrap(), after).unwrap();
     message::unpack(&mut back, before).unwrap();
     assert_eq!(back, plain);
     // The client opens the same document from it.
     let ServerMsg::Welcome { catch_up: CatchUp::Snapshot(changes), .. } = &plain else { panic!("not a snapshot") };
-    assert_eq!(Client::join(back).unwrap().document(), Replica::from_snapshot(changes).unwrap().document());
+    assert_eq!(Client::join(back).unwrap().document(), Replica::from_snapshot(changes.clone()).unwrap().document());
 }
 
 #[test]

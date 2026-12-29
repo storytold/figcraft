@@ -45,6 +45,9 @@ impl<'de> Deserialize<'de> for Json {
                 f.write_str("JSON text")
             }
             fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Json, E> {
+                // A full snapshot holds one of these per property: while one is read, on the web
+                // the heap grows in large steps ([`crate::heap`]).
+                crate::heap::keep_ahead();
                 // serde_json caps nesting depth, so hostile input can't overflow the stack.
                 serde_json::from_str(v).map(Json).map_err(E::custom)
             }
@@ -183,6 +186,14 @@ node_props! {
     DevResources => dev_resources,
     Measurements => measurements,
     Board => board,
+    ScaleFactor => scale_factor,
+    Motion => motion,
+    ShowMask => show_mask,
+    Markdown => markdown,
+    DocsUrl => docs_url,
+    Guid => guid,
+    // Appended, so earlier postcard discriminants stay as they are.
+    Repeat => repeat,
 }
 
 /// A document-level property. Lists of entries with ids (styles, comments, variable collections,
@@ -229,6 +240,11 @@ pub enum DocProp {
     Vote,
     /// Ended votes' results kept in the file, oldest first (whole).
     VoteHistory,
+    /// The file's design review settings (`design.configure`).
+    ///
+    /// Kept last: the wire encodes a variant's position, so adding one before it would shift the
+    /// existing properties.
+    DesignReview,
 }
 
 /// A document-level entry, by id.
@@ -254,6 +270,14 @@ pub enum Entry {
     Image(String),
     /// A voter's ballot in a board's vote (value: the layer ids voted on).
     Ballot(String),
+    /// A page's motion timeline settings (value:
+    /// [`TimelineSettings`](figcraft_doc::anim::motion::TimelineSettings)).
+    Timeline(NodeId),
+    /// A key a plugin keeps on the document, by plugin id and key (value: the string;
+    /// `document.setPluginData`). Each key syncs on its own, so two people's writes both stay.
+    /// Kept last, like [`DocProp::DesignReview`]; read only by peers that announce
+    /// [`crate::message::PLUGIN_DATA`].
+    PluginData(String, String),
 }
 
 /// One synced value a change writes: a node property, a document-level property or a
@@ -330,9 +354,102 @@ impl Change {
             Change::Create { .. } | Change::Set { .. } | Change::Delete { .. } => false,
         }
     }
+
+    /// Whether this writes the file's design review settings: a batch carrying one can't be read
+    /// by a peer that doesn't announce [`crate::message::DESIGN_REVIEW`], so the server keeps it
+    /// out of what it sends them ([`Reads::keep`]).
+    pub(crate) fn is_design_review(&self) -> bool {
+        matches!(self, Change::SetDoc { prop: DocProp::DesignReview, .. })
+    }
+}
+
+/// Which of the document properties and entries added after the protocol a peer can decode, by the words its
+/// client version announces: the server keeps the others out of everything it sends that peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Reads {
+    /// [`DocProp::DesignReview`] ([`crate::message::DESIGN_REVIEW`]).
+    pub design_review: bool,
+    /// [`Entry::PluginData`] ([`crate::message::PLUGIN_DATA`]).
+    pub plugin_data: bool,
+    /// [`Prop::Guid`] ([`crate::message::NODE_GUID`]).
+    pub node_guid: bool,
+    /// [`Prop::Repeat`] ([`crate::message::REPEAT`]).
+    pub repeat: bool,
+}
+
+impl Reads {
+    pub(crate) const ALL: Reads = Reads { design_review: true, plugin_data: true, node_guid: true, repeat: true };
+    /// A peer that reads none of them.
+    pub(crate) const NONE: Reads = Reads { design_review: false, plugin_data: false, node_guid: false, repeat: false };
+
+    pub(crate) fn of(client_version: &str) -> Self {
+        use crate::message::{reads_design_review, reads_node_guid, reads_plugin_data, reads_repeat};
+        Reads {
+            design_review: reads_design_review(client_version),
+            plugin_data: reads_plugin_data(client_version),
+            node_guid: reads_node_guid(client_version),
+            repeat: reads_repeat(client_version),
+        }
+    }
+
+    /// Whether the peer can decode `change` as it stands. A `Create` still carrying a
+    /// [`Prop::Guid`] or [`Prop::Repeat`] property is not decodable for a peer that doesn't
+    /// announce [`crate::message::NODE_GUID`] or [`crate::message::REPEAT`] either;
+    /// [`keep`](Self::keep) strips the property first, after which the creation reads fine.
+    pub(crate) fn reads(self, change: &Change) -> bool {
+        let creates = |prop: Prop| matches!(change, Change::Create { props, .. } if props.iter().any(|(p, _)| *p == prop));
+        match change {
+            c if c.is_design_review() => self.design_review,
+            Change::Put { entry: Entry::PluginData(..), .. } | Change::Remove { entry: Entry::PluginData(..) } => self.plugin_data,
+            Change::Set { prop: Prop::Guid, .. } => self.node_guid,
+            Change::Set { prop: Prop::Repeat, .. } => self.repeat,
+            Change::Create { .. } => (self.node_guid || !creates(Prop::Guid)) && (self.repeat || !creates(Prop::Repeat)),
+            _ => true,
+        }
+    }
+
+    /// `change` without the properties the peer can't decode: a layer's token (unless it announces
+    /// [`crate::message::NODE_GUID`]) and a group's repeat (unless it announces
+    /// [`crate::message::REPEAT`]), or `None` when nothing of it remains for them (a `Set` of one
+    /// of those). The creation itself stays: the layer exists for them too, only the property
+    /// doesn't travel (their replica derives a token deterministically, see `replica`).
+    fn without_unread(self, change: Change) -> Option<Change> {
+        let unread = |p: &Prop| (*p == Prop::Guid && !self.node_guid) || (*p == Prop::Repeat && !self.repeat);
+        match change {
+            Change::Create { id, kind, parent, position, mut props } => {
+                props.retain(|(p, _)| !unread(p));
+                Some(Change::Create { id, kind, parent, position, props })
+            }
+            Change::Set { prop, .. } if unread(&prop) => None,
+            other => Some(other),
+        }
+    }
+
+    /// What the peer reads of `changes` (a batch, a catch-up delta or snapshot), order kept.
+    pub(crate) fn keep(self, changes: Vec<Change>) -> Vec<Change> {
+        if self == Self::ALL { changes } else { changes.into_iter().filter_map(|c| self.without_unread(c)).filter(|c| self.reads(c)).collect() }
+    }
+}
+
+/// `changes` without layer-token properties: what a sender hands a server that hasn't said it
+/// reads them (and what publishing uploads, which go out before any session exists to negotiate
+/// on). Creations stay, token-only sets drop, order kept.
+pub fn strip_guid_changes(changes: Vec<Change>) -> Vec<Change> {
+    Reads { node_guid: false, ..Reads::ALL }.keep(changes)
 }
 
 impl Entry {
+    /// The synced list this entry belongs to (`None` for entries kept in maps).
+    pub(crate) fn family(&self) -> Option<Family> {
+        match self {
+            Entry::Style(_) => Some(Family::Styles),
+            Entry::Comment(_) => Some(Family::Comments),
+            Entry::Collection(_) => Some(Family::Collections),
+            Entry::Variable(_) => Some(Family::Variables),
+            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) | Entry::PluginData(..) => None,
+        }
+    }
+
     /// The client id space the entry's id lies in ([`figcraft_doc::ids`]): ids made during a live
     /// session carry their creator's client id, ids from before and ids of other forms are in
     /// space 0. `None` for entries keyed by something else (dev snapshots by layer, images by
@@ -344,7 +461,7 @@ impl Entry {
             Entry::Variable(id) => Some(id_space(id, VARIABLE_ID_PREFIX)),
             Entry::Collection(id) => Some(id_space(id, COLLECTION_ID_PREFIX)),
             Entry::Comment(id) => Some(space_of(*id)),
-            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) => None,
+            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) | Entry::PluginData(..) => None,
         }
     }
 
@@ -358,6 +475,8 @@ impl Entry {
             Entry::DevSnapshot(id) => format!("ready-for-dev snapshot of {id}"),
             Entry::Image(hash) => format!("image {hash}"),
             Entry::Ballot(voter) => format!("ballot of {voter}"),
+            Entry::Timeline(page) => format!("timeline of {page}"),
+            Entry::PluginData(plugin, key) => format!("{plugin}'s document data {key}"),
         }
     }
 
@@ -368,7 +487,16 @@ impl Entry {
             Entry::Comment(_) => Some(Family::Comments),
             Entry::Collection(_) => Some(Family::Collections),
             Entry::Variable(_) => Some(Family::Variables),
-            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) => None,
+            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) | Entry::PluginData(..) => None,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_new_property_keeps_the_wire_tags_older_clients_know() {
+    let tag = |p: Prop| postcard::to_allocvec(&p).unwrap()[0];
+    // Markdown's tag as builds before repeats sent it.
+    assert_eq!(tag(Prop::Markdown), 49);
+    assert!(tag(Prop::Repeat) > tag(Prop::Markdown) && tag(Prop::Repeat) > tag(Prop::DocsUrl));
 }

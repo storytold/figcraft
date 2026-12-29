@@ -6,11 +6,16 @@
 //! document format or the undo history.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
+// The browser build has no `std` clock: `std::time::SystemTime::now()` panics on
+// wasm32-unknown-unknown ("time not implemented on this platform"), and every `comment.*` command
+// stamps an event. `web_time` is `std::time` on native targets and the JavaScript clock on wasm.
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Most events kept; the oldest are dropped.
 pub const MAX_EVENTS: usize = 1024;
@@ -24,6 +29,10 @@ pub struct Event {
     pub document: String,
     pub path: Option<String>,
     pub data: Value,
+    /// The file the document was read from or saved to, links resolved, when `path` still led
+    /// there as the event was recorded: what an agent's read roots are checked against. Not sent.
+    #[serde(skip)]
+    pub located: Option<PathBuf>,
 }
 
 /// What `events.poll` returns.
@@ -51,6 +60,11 @@ pub struct EventLog {
 impl EventLog {
     /// Append one event and wake every waiter.
     pub fn push(&self, kind: &str, document: &str, path: Option<&str>, data: Value) {
+        self.push_located(kind, document, path, None, data);
+    }
+
+    /// [`Self::push`] with the event's [`Event::located`] file.
+    pub fn push_located(&self, kind: &str, document: &str, path: Option<&str>, located: Option<PathBuf>, data: Value) {
         let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         let seq = log.next.saturating_add(1);
         log.next = seq;
@@ -61,6 +75,7 @@ impl EventLog {
             document: document.to_string(),
             path: path.map(str::to_string),
             data,
+            located,
         });
         while log.events.len() > MAX_EVENTS {
             log.events.pop_front();
@@ -127,12 +142,15 @@ pub fn topics(v: Option<&Value>) -> Result<Vec<String>, String> {
     for t in list {
         let Some(s) = t.as_str() else { return Err("`topics` must be an array of strings".into()) };
         match s {
+            // Each once: the list is scanned for every retained event under the log's lock, so
+            // a long list of repeats would multiply that work.
+            "comments" | "document" | "all" if out.iter().any(|t| t == s) => {}
             "comments" | "document" | "all" => out.push(s.to_string()),
             other => return Err(format!("unknown topic `{other}` (comments, document, all)")),
         }
     }
-    if out.is_empty() {
-        out.push("all".into());
+    if out.is_empty() || out.iter().any(|t| t == "all") {
+        out = vec!["all".into()];
     }
     Ok(out)
 }

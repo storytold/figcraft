@@ -1,12 +1,15 @@
 //! Property editing: `node.set` and the shorthand keys every surface uses.
 
-use figcraft_color::{Color, Paint};
+use std::collections::BTreeMap;
+
+use figcraft_color::{Color, ColorStop, ImageFilters, ImageRendition, ImageScaleMode, Paint, PaintKind, PatternPaint, VideoPlayback};
 use figcraft_doc::{
-    AutoLayout, Brush, ChildLayout, DecorationStyle, DevStatus, Document, Effect, GridTrack, LayoutMode, LetterSpacing, LineHeight, ListStyle,
-    MAX_LIST_INDENT, MaskType, Node, NodeId, NodeKind, Sizing, StrokeCap, StrokeProps, TextAutoResize, TextCase, TextData, TextDecoration,
-    WidthPoint, WidthPreset, WidthProfile, style_weight, valid_axis_tag, valid_feature_tag,
+    AutoLayout, Brush, ChildLayout, DecorationStyle, DevStatus, Document, DynamicStroke, Effect, GridTrack, LayoutMode, LetterSpacing, LineHeight,
+    ListStyle, MAX_LIST_INDENT, MaskType, Node, NodeId, NodeKind, Repeat, Sizing, StrokeCap, StrokeProps, TextAlignV, TextAutoResize, TextCase,
+    TextData, TextDecoration, TextPosition, WidthPoint, WidthPreset, WidthProfile, style_weight, valid_axis_tag, valid_feature_tag,
 };
 use figcraft_geom::{Affine, Point};
+use figcraft_layout::Placement;
 use serde_json::{Map, Value, json};
 
 use crate::params::{bool_of, color_of, f64_of, fraction_of, get, paints_of};
@@ -16,29 +19,59 @@ use crate::{Result, bad};
 pub const STROKE_SIDES: [&str; 4] = ["strokeTopWeight", "strokeRightWeight", "strokeBottomWeight", "strokeLeftWeight"];
 
 /// Keys `node.set` understands (documented for agents).
-pub const KEYS: &str = "name, visible, locked, opacity (0-1 or \"50%\"), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), \
+pub const KEYS: &str = "name, visible, locked, opacity (0-1 or \"50%\"), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), absoluteRotation (degrees on the page: the layer's angle plus its parents', what the Design panel's field shows; one of the two per call), \
 fills (paints or colours; gradients as {type: linearGradient|radialGradient|angularGradient|diamondGradient, stops: [\"#hex\", ...], from?, to?} too), fill (colour, {$var: variable id or name}, or \"none\"/null: no fill), strokes, stroke (colour, {$var: variable id or name}, or \"none\"/null: no stroke), strokeWeight, strokeAlign (inside|center|outside), strokeSides [t,r,b,l], strokeTopWeight / strokeRightWeight / strokeBottomWeight / strokeLeftWeight (one side; turns on individual strokes), \
-strokeCap / startCap / endCap, strokeJoin, miterAngle (degrees: sharper joins bevel; or miterLimit as a ratio), dashes [..], dashCap (none|round|square; null: dashes take startCap and endCap), widthProfile (preset uniform|wedge|taper|eye|rounded|pinch, [[t, scale], ...] or null), brush (preset id, {preset, spacing, sizeJitter, rotationJitter, scatter, seed} or null), cornerRadius (n or [tl,tr,br,bl]), cornerSmoothing (0-1), effects, \
-clip, isMask, layout (null|horizontal|vertical|grid|{...}), gap, crossGap, padding (n or [t,r,b,l]), paddingTop/Right/Bottom/Left, \
+strokeCap / startCap / endCap, strokeJoin, miterAngle (degrees: sharper joins bevel; or miterLimit as a ratio), dashes [..], dashCap (none|round|square; null: dashes take startCap and endCap), widthProfile (preset uniform|wedge|taper|eye|rounded|pinch, [[t, scale], ...] or null), brush (preset id, {preset, spacing, sizeJitter, rotationJitter, scatter, seed, reversed} or null), dynamicStroke (a hand-drawn wobble: {frequency? (turns per 100 px, 0.1-100), wiggle? (px, 0-100), smoothing? (0-1)}: keys left out keep the layer's values; wiggle 0, null or false turns it off; true for the defaults), cornerRadius (n or [tl,tr,br,bl]), cornerStyle (round|chamfer|concave|notch), cornerSmoothing (0-1), \
+effects (a list, one per type: {\"type\": \"dropShadow\", \"color\": \"#00000040\", \"offset\": [0, 4], \"radius\": 8, \"spread\": 0, \"showBehind\": false} | \
+{\"type\": \"innerShadow\", \"color\": \"#00000040\", \"offset\": [0, 2], \"radius\": 4, \"spread\": 0} | {\"type\": \"layerBlur\", \"radius\": 8} | \
+{\"type\": \"backgroundBlur\", \"radius\": 8, \"blurType\": \"progressive\", \"startRadius\": 0, \"start\": [0.5, 0], \"end\": [0.5, 1]} | \
+{\"type\": \"noise\", \"mode\": \"mono\", \"size\": 0.5, \"density\": 0.5, \"color\": \"#00000040\"} | {\"type\": \"texture\", \"size\": 0.5, \"radius\": 4, \"clipToShape\": true} | \
+{\"type\": \"glass\", \"lightAngle\": -45, \"lightIntensity\": 0.8, \"refraction\": 0.8, \"depth\": 20, \"dispersion\": 0.5, \"frost\": 4, \"splay\": 0} | \
+{\"type\": \"shader\", \"pattern\": \"waves\", \"scale\": 32, \"angle\": 0, \"color\": \"#3366FF80\", \"secondary\": \"#FF599980\"}; points take [x, y] or {x, y}), \
+clip, isMask, maskType (alpha|vector|luminance), showMask (the mask draws as a layer too, under what it masks), repeat (a group draws its layers again: {kind: radial|horizontal|vertical, count (1-1000, its own place included), offset (radial: from the group centre to the circle centre; row or column: the gap)} or null), layout (null|horizontal|vertical|grid|{...}), gap, crossGap, padding (n or [t,r,b,l]), paddingTop/Right/Bottom/Left, \
 mainAlign (min|center|max, or the auto gaps spaceBetween|spaceAround|spaceEvenly), crossAlign (min|center|max|baseline: first text baselines, horizontal layouts), contentAlign (wrapped lines: auto = packed where crossAlign says | spaceBetween), wrap (rows of a horizontal layout, columns of a vertical one), strokesIncluded (the frame's inside stroke takes up space), reverseZ (canvas stacking: true = first on top), \
 columnGap / rowGap (aliases of gap / crossGap), gridColumns, gridRows, columnTracks / rowTracks ([120 | \"1fr\" | \"auto\" | {sizing, value}]), \
 gridColumn / gridRow (0-based cell anchor, null = auto), gridColumnSpan, gridRowSpan, gridAlignH / gridAlignV (a grid child's alignment in its cell: min|center|max, auto/null = the frame's), sizingH / sizingV (fixed|hug|fill), \
-absolute (ignore auto layout; follows constraints), minWidth, maxWidth, minHeight, maxHeight (null removes), constraints {horizontal, vertical}, grids, exports, characters, fontFamily, fontStyle, \
-fontSize, lineHeight (auto|px|\"150%\"), letterSpacing (px|\"2%\"), textAlign (left|center|right|justified), textAlignVertical, textAutoResize \
-(widthAndHeight|height|none|truncate), textDecoration, textDecorationStyle (solid|dotted|wavy), textDecorationThickness / textDecorationOffset \
+absolute (ignore auto layout; follows constraints), minWidth, maxWidth, minHeight, maxHeight (null removes), constraints {horizontal, vertical}, grids, exports, characters, fontFamily, fontStyle, fontWeight (a number: 400 Regular, 600 Semi Bold — the nearest face the family has), \
+fontSize, lineHeight (auto|px|\"150%\"), letterSpacing (px|\"2%\"), textAlign (left|center|right|justified), textAlignVertical (top|middle|bottom; center = middle), textAutoResize \
+(widthAndHeight|height|none|truncate), wordBreak (normal|keepAll: Korean wraps word by word), textDecoration, textDecorationStyle (solid|dotted|wavy), textDecorationThickness / textDecorationOffset \
 (auto|px|\"10%\" of the font size; the offset runs from the baseline down to an underline's top edge), textDecorationSkipInk (underlines break around descenders), \
 textDecorationColor (colour, or auto/null: the text's), textCase (original|upper|lower|title|smallCaps), paragraphSpacing, paragraphIndent, \
 listStyle (none|bulleted|numbered; with start/end: the paragraphs those chars touch), indentation (list nesting level 0-8, same range rule), \
-listSpacing (px between list items, in place of paragraphSpacing), hangingPunctuation, hangingList (markers outside the box), leadingTrim (vertical trim: none|capHeight), maxLines, features ({tag: bool}, e.g. {\"liga\": false, \"tnum\": true}), \
+listSpacing (px between list items, in place of paragraphSpacing), wrapStyle (auto|balance|pretty; with start/end: the paragraphs those chars touch), hangingPunctuation, hangingList (markers outside the box), leadingTrim (vertical trim: none|capHeight), maxLines, features ({tag: bool}, e.g. {\"liga\": false, \"tnum\": true}), \
 fontVariations / variationSettings ({axis: number}, e.g. {\"wght\": 550, \"wdth\": 85}; null = none), \
 path (a vector's SVG path data: replaces its geometry, keeping the layer, its paints, styles and bindings; width/height in the same call scale it as \
 node.create does; its own box goes at the layer's x/y, or with x/y given, at x + its left edge and y + its top as node.create places it), pointCount, innerRadius, arcStart, arcSweep, \
 arcInner, booleanOperation (a boolean group's operation, or an operand's own; null: the group's), operandOperation (a layer in a boolean \
-group: how it combines with the operands below it; null: the group's), constrainProportions, description, interactions, overflow, pluginData {k: v}";
+group: how it combines with the operands below it; null: the group's), constrainProportions, description, docsUrl (a component's or set's documentation link: https:// or http://; \"\" or null removes it), markdown (a document's Markdown source), interactions, overflow, pluginData {k: v}";
 
 /// CRLF, bare CR, U+2028 and U+2029 become LF, the only line ending text layout understands (editor insertion does the same).
 pub(crate) fn normalize_line_endings(s: &str) -> String {
     s.replace("\r\n", "\n").replace(['\r', '\u{2028}', '\u{2029}'], "\n")
+}
+
+/// The name a text layer derives from its characters: the first line, at most 64 characters, or
+/// None when that line is blank (a layer with no name of its own, which the Layers panel shows by
+/// its kind).
+///
+/// A layer whose name is this derived name is one nobody has renamed, so the editor keeps its name
+/// in step as the characters are typed ([`crate::textedit`]); any other name was chosen by the
+/// author and is kept. Commands never rename, so a layer named for its role keeps that name as a
+/// field key even when `characters` replace text that reads like it.
+pub(crate) fn text_layer_name(characters: &str) -> Option<String> {
+    let first: String = characters.lines().next().unwrap_or("").chars().take(64).collect();
+    (!first.trim().is_empty()).then_some(first)
+}
+
+/// Whether `name` is one a text layer was given for its characters rather than by its author, so
+/// the editor may keep it in step with them. Blank text leaves a layer named `""` when the Text
+/// tool draws it and `Text` when `node.create` makes it, and both read as unnamed in the panel.
+pub(crate) fn text_name_is_derived(name: &str, derived: Option<&String>) -> bool {
+    match derived {
+        Some(d) => name == d,
+        // `NodeKind::Text(_).label()`, which the panel falls back to for an unnamed layer.
+        None => name.is_empty() || name == "Text",
+    }
 }
 
 /// camelCase object keys → snake_case (accept the inspect/camel forms for serde-backed values).
@@ -70,25 +103,233 @@ pub fn snake(v: &Value) -> Value {
 /// `v` as an effect list, refusing keys an effect doesn't read: serde dropped them without a word,
 /// so a shadow given `offsetY` kept the default offset.
 pub fn effects_from(cmd: &str, v: &Value) -> Result<Vec<Effect>> {
-    let effects: Vec<Effect> = serde_json::from_value(snake(v)).map_err(|e| bad(cmd, format!("effects: {e}")))?;
-    for (i, given) in v.as_array().into_iter().flatten().enumerate() {
-        refuse_ignored_effect_keys(cmd, &format!("effects[{i}]"), given, |v| serde_json::from_value(snake(v)).ok())?;
+    let Some(list) = v.as_array() else {
+        return Err(bad(cmd, format!("effects: got {}, expected a list of effects like [{{\"type\": \"dropShadow\", \"offset\": [0, 4]}}]", got(v))));
+    };
+    let mut effects = Vec::with_capacity(list.len());
+    for (i, original) in list.iter().enumerate() {
+        let at = format!("effects[{i}]");
+        let given = &effect_points(original);
+        let effect = serde_json::from_value(snake(given))
+            .map_err(|e| bad(cmd, effect_problem(&at, original, true).unwrap_or_else(|| format!("{at}: {e}"))))?;
+        refuse_ignored_effect_keys(cmd, &at, given, |v| serde_json::from_value(snake(v)).ok())?;
+        effects.push(effect);
     }
     Ok(effects)
 }
 
 /// `p[key]` as one effect, read as serde reads it (its aliases too), refusing keys it doesn't read.
 pub fn effect_from(cmd: &str, p: &Value, key: &str) -> Result<Option<Effect>> {
-    let Some(v) = get(p, key) else { return Ok(None) };
-    let effect: Effect = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?;
+    let Some(original) = get(p, key) else { return Ok(None) };
+    let v = &effect_points(original);
+    let effect: Effect =
+        serde_json::from_value(v.clone()).map_err(|e| bad(cmd, effect_problem(key, original, false).unwrap_or_else(|| format!("`{key}`: {e}"))))?;
     refuse_ignored_effect_keys(cmd, &format!("`{key}`"), v, |v| serde_json::from_value(v.clone()).ok())?;
     Ok(Some(effect))
 }
+
+/// An effect with a point (a shadow's offset, a progressive blur's ends) given as `{x, y}`, which
+/// is unambiguous, turned into the `[x, y]` it reads. No effect has a field that is an `{x, y}` object.
+fn effect_points(v: &Value) -> Value {
+    let mut v = v.clone();
+    for field in v.as_object_mut().into_iter().flat_map(|o| o.values_mut()) {
+        let point = field.as_object().filter(|p| p.len() == 2).and_then(|p| Some(json!([p.get("x")?.as_f64()?, p.get("y")?.as_f64()?])));
+        if let Some(point) = point {
+            *field = point;
+        }
+    }
+    v
+}
+
+/// What is wrong with effect `given` at path `at`, when it doesn't read: its type, or the first key
+/// whose value doesn't fit, with what it takes. Values are quoted as given, before [`effect_points`].
+/// `snake_keys` as the caller reads keys: [`effects_from`] after [`snake`], [`effect_from`] as given.
+fn effect_problem(at: &str, given: &Value, snake_keys: bool) -> Option<String> {
+    if !given.is_object() {
+        return Some(format!("{at}: got {}, expected an effect like {{\"type\": \"dropShadow\", \"offset\": [0, 4]}}", got(given)));
+    }
+    let ty = given.get("type");
+    let Some(example) = ty.and_then(Value::as_str).filter(|t| Effect::TYPES.iter().any(|(_, n)| n == t)).and_then(Effect::of_type) else {
+        let types: Vec<&str> = Effect::TYPES.iter().map(|(_, n)| *n).collect();
+        return Some(format!("{at}.type: got {}, expected one of {}", ty.map_or_else(|| "nothing".into(), got), types.join(", ")));
+    };
+    let mut example = serde_json::to_value(example).ok()?;
+    if let Some(o) = example.as_object_mut().filter(|_| ty.and_then(Value::as_str) == Some("shader")) {
+        // A code shader's fields, which the default leaves out; each one works on its own.
+        o.insert("source".into(), json!(SHADER_SOURCE_EXAMPLE));
+        o.insert("params".into(), json!([{"name": "speed", "value": 2}]));
+    }
+    bad_key::<Effect>(at, &effect_points(given), given, &example, snake_keys)
+}
+
+/// Shader code the errors show as an example: it compiles without the parameters shown beside it.
+const SHADER_SOURCE_EXAMPLE: &str = "x";
+
+/// The paint the errors show as an example, besides a plain colour.
+const GRADIENT_EXAMPLE: &str = r##"{"type": "linearGradient", "stops": ["#FF0000", "#0000FF"]}"##;
+
+/// `v` as `key`'s paints, or an error naming the first one that isn't a paint, what in it is wrong
+/// and the form it takes.
+fn paints_from(cmd: &str, key: &str, v: &Value) -> Result<Vec<Paint>> {
+    paints_of(v).ok_or_else(|| {
+        let why = paint_problem(key, v).map(|w| format!(": {w}")).unwrap_or_default();
+        bad(cmd, format!("`{key}` must be paints or colours{why}"))
+    })
+}
+
+/// What is wrong with the first paint of `v` that doesn't read (see [`paints_from`]).
+fn paint_problem(key: &str, v: &Value) -> Option<String> {
+    let (at, given) = match v {
+        Value::Array(a) => a.iter().enumerate().find(|(_, p)| crate::params::paint_of(p).is_none()).map(|(i, p)| (format!("{key}[{i}]"), p))?,
+        other => (key.to_string(), other),
+    };
+    if !given.is_object() {
+        return Some(format!("{at}: got {}, expected a colour like \"#FF0000\" or a paint like {GRADIENT_EXAMPLE}", got(given)));
+    }
+    // A colour as `{r, g, b, a?}` takes no `type`: its wrong channel is what to name.
+    if given.get("type").is_none() && ["r", "g", "b"].iter().any(|k| given.get(k).is_some()) {
+        return bad_key::<Color>(&at, given, given, &json!(Color::BLACK), false)
+            .or_else(|| Some(format!("{at}: got {}, expected a colour like {{\"r\": 1, \"g\": 0, \"b\": 0}} or \"#FF0000\"", got(given))));
+    }
+    let mut norm = given.clone();
+    crate::params::normalize_paint(&mut norm);
+    let example = match norm.get("type").and_then(Value::as_str) {
+        Some("solid") => Paint::solid(Color::BLACK),
+        // `fooGradient` reads as a gradient of kind `foo`: the type given is what is wrong.
+        Some("gradient") if given.get("kind").is_some() || serde_json::from_value::<figcraft_color::GradientKind>(norm["kind"].clone()).is_ok() => {
+            crate::params::paint_of(&serde_json::from_str(GRADIENT_EXAMPLE).ok()?)?
+        }
+        Some("image") => {
+            // A wrong adjustment by name, so it can be replaced without resetting the others.
+            if let Some(filters) = norm.get("filters")
+                && let Some(why) = bad_key::<ImageFilters>(&format!("{at}.filters"), filters, filters, &json!(ImageFilters::default()), false)
+            {
+                return Some(why);
+            }
+            let mut image = Paint::image("hash of a stored image", ImageScaleMode::default());
+            if let PaintKind::Image(img) = &mut image.kind {
+                // Left out of the paint unless set: shown with the two images it names.
+                img.rendition = Some(Box::new(ImageRendition {
+                    original: "hash of the original image".into(),
+                    filters: ImageFilters::default(),
+                    image: "hash of the rendered image".into(),
+                }));
+                // Left out at its default too: shown playing once, to show the keys it takes.
+                img.video = VideoPlayback { looping: false, ..VideoPlayback::default() };
+            }
+            image
+        }
+        // `source` is the id of the layer drawn as the tile.
+        Some("pattern") => Paint { kind: PaintKind::Pattern(PatternPaint::new(1)), ..Paint::solid(Color::BLACK) },
+        _ => {
+            let ty = given.get("type").map_or_else(|| "nothing".into(), got);
+            return Some(format!(
+                "{at}.type: got {ty}, expected solid, linearGradient, radialGradient, angularGradient, diamondGradient, image or pattern"
+            ));
+        }
+    };
+    match norm.get("stops") {
+        Some(stops) if !stops.is_array() => {
+            return Some(format!("{at}.stops: got {}, expected a list of colours like [\"#FF0000\", \"#0000FF\"]", got(stops)));
+        }
+        Some(Value::Array(stops)) => {
+            if let Some((j, stop)) =
+                stops.iter().enumerate().find(|(_, s)| serde_json::from_value::<figcraft_color::ColorStop>((*s).clone()).is_err())
+            {
+                let at = format!("{at}.stops[{j}]");
+                let like = ColorStop { position: 0.5, color: Color::new(1.0, 0.0, 0.0, 1.0) };
+                // A stop object's wrong field by name; anything else (a missing field, not an object) as a whole.
+                return bad_key::<ColorStop>(&at, stop, stop, &serde_json::to_value(like).ok()?, false).or_else(|| {
+                    Some(format!("{at}: got {}, expected a colour like \"#FF0000\" or {{\"position\": 0.5, \"color\": \"#FF0000\"}}", got(stop)))
+                });
+            }
+        }
+        _ => {}
+    }
+    bad_key::<Paint>(&at, &norm, given, &serde_json::to_value(example).ok()?, false)
+}
+
+/// A value an error quotes, with what kind of value it is: `"4" (a string)`.
+fn got(v: &Value) -> String {
+    let kind = match v {
+        Value::Null => return "null".into(),
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    };
+    format!("{} ({kind})", crate::params::shown(v))
+}
+
+/// Where object `given` stops reading as a `T`: the first of its keys whose value, put into
+/// `example` (a `T` that reads), makes that fail, as `{at}.{key}: got …, expected a value like …`.
+/// With `snake_keys` (what `T` reads after [`snake`]) keys are matched in their snake_case form.
+/// The value quoted is the one under the same key in `shown`, the input before it was normalized.
+fn bad_key<T: serde::de::DeserializeOwned + serde::Serialize>(
+    at: &str,
+    given: &Value,
+    shown: &Value,
+    example: &Value,
+    snake_keys: bool,
+) -> Option<String> {
+    let (Some(fields), Some(base)) = (given.as_object(), example.as_object()) else { return None };
+    fields.iter().find_map(|(k, v)| {
+        let one = Value::Object(Map::from_iter([(k.clone(), v.clone())]));
+        let Value::Object(one) = (if snake_keys { snake(&one) } else { one }) else { return None };
+        let (key, value) = one.into_iter().next()?;
+        let parses = |probe: Map<String, Value>| serde_json::from_value::<T>(Value::Object(probe)).ok();
+        // An alias (`startOffset`) of a field `example` writes under its own name (`start`): the field
+        // whose value, moved under `key`, reads back the same, and next to `key` collides with it.
+        let field = if base.contains_key(&key) {
+            key.clone()
+        } else {
+            let alias_of = |b: &String, e: &Value| {
+                let mut both = base.clone();
+                both.insert(key.clone(), e.clone());
+                let mut moved = base.clone();
+                moved.remove(b);
+                moved.insert(key.clone(), e.clone());
+                parses(both).is_none() && parses(moved).and_then(|t| serde_json::to_value(t).ok()).as_ref() == Some(example)
+            };
+            base.iter().find(|(b, e)| alias_of(b, e)).map_or_else(|| key.clone(), |(b, _)| b.clone())
+        };
+        let reads = |value: &Value| {
+            let mut probe = base.clone();
+            probe.remove(&field);
+            probe.insert(key.clone(), value.clone());
+            parses(probe).is_some()
+        };
+        if reads(&value) {
+            return None;
+        }
+        // A field `example` leaves out (unset, or at a default it doesn't write) takes the first of these that reads.
+        // The six numbers are an image's tile transform (the identity), `{seed, origin}` a grain's anchor.
+        let stand_ins = || {
+            let matrix = json!(figcraft_color::IDENTITY6);
+            [json!(1.0), json!(true), json!([0.0, 0.0]), matrix, json!({"seed": 0, "origin": [0.0, 0.0]}), json!(Color::BLACK), json!("text")]
+                .into_iter()
+                .find(|s| reads(s))
+        };
+        // A colour object is shown as hex, where the field reads hex.
+        let hex = |e: &Value| color_of(e).filter(|_| e.is_object()).map(|c| json!(c.to_css_hex())).filter(|h| reads(h));
+        let like = base.get(&field).cloned().or_else(stand_ins).map(|e| format!(", expected a value like {}", hex(&e).unwrap_or(e)));
+        Some(format!("{at}.{k}: got {}{}", got(shown.get(k).unwrap_or(v)), like.unwrap_or_default()))
+    })
+}
+
+/// Most keys an effect object may carry (the widest effect takes about a dozen).
+const MAX_EFFECT_KEYS: usize = 32;
 
 /// Refuse the keys of effect `given` that `parse` ignores, naming the keys the effect takes. Set to
 /// null, a key it reads fails to parse or changes the effect; a key it ignores changes nothing.
 fn refuse_ignored_effect_keys(cmd: &str, at: &str, given: &Value, parse: impl Fn(&Value) -> Option<Effect>) -> Result<()> {
     let Some(fields) = given.as_object() else { return Ok(()) };
+    // Each key is probed by reparsing the whole object without it: bounded, or a long list of
+    // unknown keys costs its length squared before it is refused.
+    if fields.len() > MAX_EFFECT_KEYS {
+        return Err(bad(cmd, format!("{at}: more than {MAX_EFFECT_KEYS} properties")));
+    }
     let parsed = parse(given);
     let ignored: Vec<&str> = fields
         .iter()
@@ -115,6 +356,8 @@ pub(crate) fn enum_of<T: serde::de::DeserializeOwned>(v: &Value) -> Option<T> {
     let norm: String = {
         let mut out = String::new();
         let mut up = false;
+        // Once, not per character: a long value made this quadratic before it was refused.
+        let no_lowercase = s.chars().all(|c| !c.is_lowercase() || !c.is_alphabetic());
         for (i, ch) in s.trim().chars().enumerate() {
             if ch == '_' || ch == '-' || ch == ' ' {
                 up = true;
@@ -125,7 +368,7 @@ pub(crate) fn enum_of<T: serde::de::DeserializeOwned>(v: &Value) -> Option<T> {
             } else if up {
                 out.extend(ch.to_uppercase());
                 up = false;
-            } else if s.chars().all(|c| !c.is_lowercase() || !c.is_alphabetic()) {
+            } else if no_lowercase {
                 out.extend(ch.to_lowercase());
             } else {
                 out.push(ch);
@@ -194,9 +437,12 @@ fn set_operand_op(doc: &mut Document, id: NodeId, v: &Value, cmd: &str) -> Resul
 
 pub(crate) const WIDTH_PROFILE_HELP: &str = "widthProfile: a preset (uniform|wedge|taper|eye|rounded|pinch), points [[t (0-1 along the path), scale (× stroke weight)] | [t, left, right] (one-sided: each side's scale, looking along the path), ...] or [{t, scale} | {t, left, right}], {preset} | {points}, or null (uniform)";
 
-pub(crate) const BRUSH_HELP: &str = "brush: a preset (taper|ink|ribbon|bristle: stretched; dots|stars|confetti|leaves: scattered), {preset, spacing? (× weight), sizeJitter? (0-1), rotationJitter? (0-1), scatter? (0-4 × weight), seed?}, or null (a plain stroke)";
+/// The stroke caps `strokeCap`, `startCap` and `endCap` take (every [`StrokeCap`]).
+pub(crate) const STROKE_CAP_HELP: &str = "none|round|square|lineArrow|triangleArrow|reversedTriangle|circleFilled|diamondFilled";
 
-/// A brush from a preset id, `{preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?}`
+pub(crate) const BRUSH_HELP: &str = "brush: a preset (taper|ink|ribbon|bristle: stretched; dots|stars|confetti|leaves: scattered), {preset, spacing? (× weight), sizeJitter? (0-1), rotationJitter? (0-1), scatter? (0-4 × weight), seed?, reversed? (true: drawn from the path's end to its start)}, or null (a plain stroke)";
+
+/// A brush from a preset id, `{preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?, reversed?}`
 /// or null. `Some(None)` = no brush; `None` = not a brush (or an unknown preset).
 pub fn brush_of(v: &Value) -> Option<Option<Brush>> {
     let b = match v {
@@ -206,6 +452,26 @@ pub fn brush_of(v: &Value) -> Option<Option<Brush>> {
         _ => return None,
     };
     figcraft_pathops::brush::preset(&b.preset).map(|_| Some(b.sanitized()))
+}
+
+pub(crate) const DYNAMIC_HELP: &str = "dynamicStroke: {frequency? (turns per 100 px of path, 0.1-100), wiggle? (how far the line strays, px, 0-100; 0 turns it off), smoothing? (0-1: sharp to round turns)} (keys left out keep the layer's values, else the defaults), true (the defaults), or null/false (follows the path)";
+
+/// A dynamic stroke from `{frequency?, wiggle?, smoothing?}` (keys left out keep `current`'s
+/// values, else the defaults), true (the defaults), or null/false. No wiggle is none.
+/// `Some(None)` = none; `None` = not a dynamic stroke.
+pub fn dynamic_of(v: &Value, current: Option<&DynamicStroke>) -> Option<Option<DynamicStroke>> {
+    let d = match v {
+        Value::Null | Value::Bool(false) => return Some(None),
+        Value::Bool(true) => DynamicStroke::default(),
+        Value::Object(o) => {
+            let Ok(Value::Object(mut merged)) = serde_json::to_value(current.copied().unwrap_or_default()) else { return None };
+            merged.extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
+            serde_json::from_value::<DynamicStroke>(Value::Object(merged)).ok()?
+        }
+        _ => return None,
+    };
+    let d = d.sanitized();
+    Some((d.wiggle > 0.0).then_some(d))
 }
 
 /// A width profile from a preset name, points (`[[t, scale] | [t, left, right], ...]` or
@@ -376,6 +642,9 @@ fn layout_mut<'a>(cmd: &str, k: &str, n: &'a mut Node) -> Result<&'a mut AutoLay
 /// Replace a node's fills (or strokes). Bindings on the paints whose bound values the new list
 /// changed let go, as an explicit edit does (see `lists::rebind_edited_paint`).
 fn set_paints(n: &mut Node, fills: bool, paints: Vec<Paint>) {
+    if fills {
+        super::lists::take_character_fills(n);
+    }
     let old = std::mem::replace(if fills { &mut n.fills } else { &mut n.strokes }, paints);
     for (i, p) in old.iter().enumerate() {
         super::lists::rebind_edited_paint(n, fills, i, p);
@@ -416,7 +685,7 @@ fn apply_order(k: &str, v: &Value) -> u8 {
     match k {
         "path" | "width" | "height" | "w" | "h" => 0,
         "layout" | "layoutMode" => 1,
-        "rotation" => 3,
+        "rotation" | "absoluteRotation" => 3,
         "x" | "y" => 4,
         "fillStyle" | "strokeStyle" | "effectStyle" | "textStyle" | "gridStyle" => 5,
         "boundVariables" => 6,
@@ -492,9 +761,9 @@ fn apply_geometry(
     doc: &mut Document,
     id: NodeId,
     props: &Map<String, Value>,
-    k: &str,
-    v: &Value,
+    (k, v): (&str, &Value),
     path_offset: &mut (f64, f64),
+    explicit: &mut BTreeMap<NodeId, Option<Placement>>,
 ) -> Result<bool> {
     match k {
         "path" => {
@@ -543,7 +812,11 @@ fn apply_geometry(
                     (false, false) => (ow, val),
                 }
             };
-            resize_node(doc, id, nw, nh)?;
+            resize_node_except(doc, id, nw, nh, explicit)?;
+            // A height set, even to the one it has, is the one a board shape keeps.
+            if !is_w {
+                give_height(doc, id);
+            }
             // Explicit size makes text fixed in that dimension.
             if let Some(t) = doc.get_mut(id)?.kind.text_mut() {
                 t.fix_size(is_w, !is_w);
@@ -555,6 +828,27 @@ fn apply_geometry(
             let n = doc.get_mut(id)?;
             n.transform = figcraft_geom::set_rotation_about_center(n.transform, n.width, n.height, deg);
         }
+        "absoluteRotation" => {
+            let deg = f64_of(v).ok_or_else(|| bad(cmd, "`absoluteRotation` must be degrees"))?;
+            if props.contains_key("rotation") {
+                return Err(bad(cmd, "give one of `rotation` and `absoluteRotation`"));
+            }
+            let (w, h) = {
+                let n = doc.get(id)?;
+                (n.width, n.height)
+            };
+            let world = figcraft_geom::set_rotation_about_center(doc.world_transform(id), w, h, deg);
+            let parent = doc.get(id)?.parent;
+            let pw = parent.map(|p| doc.world_transform(p)).unwrap_or(figcraft_geom::Affine::IDENTITY);
+            let local = pw.inverse() * world;
+            if local.as_coeffs().iter().all(|c| c.is_finite()) {
+                doc.get_mut(id)?.transform = local;
+            } else {
+                // A degenerate parent can't be inverted: turn the local angle instead.
+                let n = doc.get_mut(id)?;
+                n.transform = figcraft_geom::set_rotation_about_center(n.transform, n.width, n.height, deg);
+            }
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -563,8 +857,18 @@ fn apply_geometry(
 /// The `look` properties of `apply`; `false` when `k` is not one of them.
 fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> Result<bool> {
     match k {
-        "name" => doc.get_mut(id)?.name = string_val(v).ok_or_else(|| bad(cmd, "`name` must be a string"))?,
-        "visible" => doc.get_mut(id)?.visible = v.as_bool().ok_or_else(|| bad(cmd, "`visible` must be a boolean"))?,
+        "name" => {
+            let name = string_val(v).ok_or_else(|| bad(cmd, "`name` must be a string"))?;
+            let n = doc.get_mut(id)?;
+            n.name = name;
+            crate::cmd::edit::rename_content::mark_named(n);
+        }
+        "visible" => {
+            let visible = v.as_bool().ok_or_else(|| bad(cmd, "`visible` must be a boolean"))?;
+            doc.get(id)?;
+            // A mind map layer a fold hides keeps the wish for when the fold opens.
+            crate::board::set_visible(doc, id, visible);
+        }
         "locked" => doc.get_mut(id)?.locked = v.as_bool().ok_or_else(|| bad(cmd, "`locked` must be a boolean"))?,
         "opacity" => {
             let o = fraction_of(v).ok_or_else(|| bad(cmd, "`opacity` must be a number"))?;
@@ -574,7 +878,7 @@ fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
             let b = v.as_str().and_then(figcraft_color::BlendMode::from_name).ok_or_else(|| bad(cmd, "unknown blend mode"))?;
             doc.get_mut(id)?.blend = b;
         }
-        "fills" => set_paints(doc.get_mut(id)?, true, paints_of(v).ok_or_else(|| bad(cmd, "`fills` must be paints or colours"))?),
+        "fills" => set_paints(doc.get_mut(id)?, true, paints_from(cmd, "fills", v)?),
         "fill" => {
             if paint_none(v) {
                 set_paints(doc.get_mut(id)?, true, vec![]);
@@ -583,7 +887,7 @@ fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
                 set_paints(doc.get_mut(id)?, true, vec![Paint::solid(c)]);
             }
         }
-        "strokes" => set_paints(doc.get_mut(id)?, false, paints_of(v).ok_or_else(|| bad(cmd, "`strokes` must be paints or colours"))?),
+        "strokes" => set_paints(doc.get_mut(id)?, false, paints_from(cmd, "strokes", v)?),
         "stroke" => {
             if paint_none(v) {
                 set_paints(doc.get_mut(id)?, false, vec![]);
@@ -609,21 +913,29 @@ fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
             st.sides = Some(sides);
         }
         "strokeCap" => {
-            let c: StrokeCap = enum_of(v).ok_or_else(|| bad(cmd, "unknown stroke cap"))?;
+            let c: StrokeCap = enum_of(v).ok_or_else(|| bad(cmd, format!("strokeCap: {STROKE_CAP_HELP}")))?;
             let n = doc.get_mut(id)?;
             n.stroke.cap_start = c;
             n.stroke.cap_end = c;
         }
-        "startCap" => doc.get_mut(id)?.stroke.cap_start = enum_of(v).ok_or_else(|| bad(cmd, "unknown stroke cap"))?,
-        "endCap" => doc.get_mut(id)?.stroke.cap_end = enum_of(v).ok_or_else(|| bad(cmd, "unknown stroke cap"))?,
+        "startCap" => doc.get_mut(id)?.stroke.cap_start = enum_of(v).ok_or_else(|| bad(cmd, format!("startCap: {STROKE_CAP_HELP}")))?,
+        "endCap" => doc.get_mut(id)?.stroke.cap_end = enum_of(v).ok_or_else(|| bad(cmd, format!("endCap: {STROKE_CAP_HELP}")))?,
         "strokeJoin" => doc.get_mut(id)?.stroke.join = enum_of(v).ok_or_else(|| bad(cmd, "strokeJoin: miter|bevel|round"))?,
-        "miterLimit" => doc.get_mut(id)?.stroke.miter_limit = f64_of(v).unwrap_or(4.0).clamp(1.0, 100.0),
+        "miterLimit" => doc.get_mut(id)?.stroke.miter_limit = f64_of(v).ok_or_else(|| bad(cmd, "`miterLimit` must be a number"))?.clamp(1.0, 100.0),
         "miterAngle" => {
             let deg = f64_of(v).ok_or_else(|| bad(cmd, "`miterAngle` must be degrees"))?;
             doc.get_mut(id)?.stroke.miter_limit = StrokeProps::miter_limit_for(deg);
         }
         "dashes" => {
-            let d: Vec<f64> = v.as_array().map(|a| a.iter().filter_map(f64_of).map(|x| x.max(0.0)).collect()).unwrap_or_default();
+            let d: Vec<f64> = if v.is_null() {
+                Vec::new()
+            } else {
+                let a = v.as_array().ok_or_else(|| bad(cmd, "`dashes` must be an array of numbers"))?;
+                a.iter()
+                    .map(|x| if x.is_boolean() { None } else { f64_of(x).map(|n| n.max(0.0)) })
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| bad(cmd, "`dashes` must be an array of numbers"))?
+            };
             doc.get_mut(id)?.stroke.dashes = d;
         }
         "dashCap" => {
@@ -634,6 +946,10 @@ fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
         }
         "widthProfile" => doc.get_mut(id)?.stroke.width_profile = width_profile_of(v).ok_or_else(|| bad(cmd, WIDTH_PROFILE_HELP))?,
         "brush" | "strokeBrush" => doc.get_mut(id)?.stroke.brush = brush_of(v).ok_or_else(|| bad(cmd, BRUSH_HELP))?,
+        "dynamicStroke" => {
+            let stroke = &mut doc.get_mut(id)?.stroke;
+            stroke.dynamic = dynamic_of(v, stroke.dynamic.as_deref()).ok_or_else(|| bad(cmd, DYNAMIC_HELP))?.map(Box::new);
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -659,10 +975,37 @@ fn apply_corners(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) 
                 *slot = r;
             }
         }
-        "cornerSmoothing" => doc.get_mut(id)?.corners.smoothing = f64_of(v).unwrap_or(0.0).clamp(0.0, 1.0),
+        "cornerStyle" => {
+            let n = doc.get_mut(id)?;
+            if !n.kind.has_independent_corners() {
+                return Err(bad(cmd, "cornerStyle requires a rectangular layer"));
+            }
+            n.corners.style = serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "cornerStyle: round|chamfer|concave|notch"))?;
+        }
+        "cornerSmoothing" => {
+            doc.get_mut(id)?.corners.smoothing = f64_of(v).ok_or_else(|| bad(cmd, "`cornerSmoothing` must be a number"))?.clamp(0.0, 1.0)
+        }
         "effects" => doc.get_mut(id)?.effects = effects_from(cmd, v)?,
         "clip" | "clipsContent" => doc.get_mut(id)?.clip = v.as_bool().ok_or_else(|| bad(cmd, "`clip` must be a boolean"))?,
         "isMask" => doc.get_mut(id)?.is_mask = v.as_bool().ok_or_else(|| bad(cmd, format!("`{k}` must be a boolean")))?,
+        "showMask" => doc.get_mut(id)?.show_mask = v.as_bool().ok_or_else(|| bad(cmd, format!("`{k}` must be a boolean")))?,
+        "repeat" => {
+            let r: Option<Repeat> =
+                serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "repeat: null or {kind: radial|horizontal|vertical, count, offset}"))?;
+            if r.is_some_and(|r| !(1..=Repeat::MAX_COUNT).contains(&r.count) || !r.offset.is_finite()) {
+                return Err(bad(cmd, format!("repeat: count 1-{} and a finite offset", Repeat::MAX_COUNT)));
+            }
+            // An instance's layers are rebuilt from its main component, which keeps no repeat of theirs.
+            if crate::components::inside_instance(doc, id) {
+                let name = &doc.get(id)?.name;
+                return Err(bad(cmd, format!("repeat: \"{name}\" is inside an instance: edit its main component, or detach the instance")));
+            }
+            let n = doc.get_mut(id)?;
+            if r.is_some() && !matches!(n.kind, NodeKind::Group) {
+                return Err(bad(cmd, "repeat: only groups repeat"));
+            }
+            n.repeat = r.map(Box::new);
+        }
         "devStatus" => {
             let st = if v.is_null() {
                 Some(DevStatus::None)
@@ -880,14 +1223,37 @@ fn apply_sizing(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -
 fn apply_meta(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> Result<bool> {
     match k {
         "grids" | "layoutGrids" => doc.get_mut(id)?.grids = serde_json::from_value(snake(v)).map_err(|e| bad(cmd, format!("grids: {e}")))?,
-        "exports" | "exportSettings" => doc.get_mut(id)?.exports = serde_json::from_value(snake(v)).map_err(|e| bad(cmd, format!("exports: {e}")))?,
+        "exports" | "exportSettings" => doc.get_mut(id)?.exports = exports_of(cmd, v)?,
         "interactions" => doc.get_mut(id)?.interactions = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("interactions: {e}")))?,
         "overflow" => doc.get_mut(id)?.overflow = enum_of(v).ok_or_else(|| bad(cmd, "overflow: none|horizontal|vertical|both"))?,
         "scrollPosition" => doc.get_mut(id)?.scroll_position = enum_of(v).ok_or_else(|| bad(cmd, "scrollPosition: scrolls|fixed|sticky"))?,
         "constrainProportions" => doc.get_mut(id)?.constrain_proportions = v.as_bool().ok_or_else(|| bad(cmd, format!("`{k}` must be a boolean")))?,
+        "markdown" => {
+            let source = crate::markdown_doc::source_of(cmd, v)?;
+            match &mut doc.get_mut(id)?.markdown {
+                Some(md) => *md = source.into(),
+                None => return Err(bad(cmd, "markdown applies to documents")),
+            }
+        }
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// Export settings as `exports` sets them. A PDF's `outputIntent` turns `cmyk` on, as in
+/// `export.add`; with `cmyk: false` beside it the setting is refused.
+fn exports_of(cmd: &str, v: &Value) -> Result<Vec<figcraft_doc::ExportSetting>> {
+    let mut exports: Vec<figcraft_doc::ExportSetting> = serde_json::from_value(snake(v)).map_err(|e| bad(cmd, format!("exports: {e}")))?;
+    for (setting, raw) in exports.iter_mut().zip(v.as_array().into_iter().flatten()) {
+        if !setting.print.output_intent {
+            continue;
+        }
+        if raw.get("print").and_then(|p| p.get("cmyk")) == Some(&Value::Bool(false)) {
+            return Err(bad(cmd, "exports: outputIntent needs cmyk (CMYK colour)"));
+        }
+        setting.print.cmyk = true;
+    }
+    Ok(exports)
 }
 
 /// The `text` properties of `apply`; `false` when `k` is not one of them.
@@ -909,6 +1275,7 @@ fn apply_text(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Val
         | "letterSpacing"
         | "textDecoration"
         | "textCase"
+        | "textPosition"
         | "hyperlink"
         | "textFills"
         | "fontVariations"
@@ -927,14 +1294,22 @@ fn apply_text(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Val
             text_mut(cmd, doc.get_mut(id)?)?.align_h = enum_of(v).ok_or_else(|| bad(cmd, "textAlign: left|center|right|justified"))?
         }
         "textAlignVertical" => {
-            text_mut(cmd, doc.get_mut(id)?)?.align_v = enum_of(v).ok_or_else(|| bad(cmd, "textAlignVertical: top|middle|bottom"))?
+            // `center`, as the horizontal key says it, can only mean the middle.
+            let align = if v.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("center")) { Some(TextAlignV::Middle) } else { enum_of(v) };
+            text_mut(cmd, doc.get_mut(id)?)?.align_v =
+                align.ok_or_else(|| bad(cmd, format!("textAlignVertical: got {}, expected top, middle (or center) or bottom", got(v))))?
         }
         "textAutoResize" => {
             text_mut(cmd, doc.get_mut(id)?)?.auto_resize =
                 enum_of(v).ok_or_else(|| bad(cmd, "textAutoResize: widthAndHeight|height|none|truncate"))?
         }
-        "paragraphSpacing" => text_mut(cmd, doc.get_mut(id)?)?.paragraph_spacing = f64_of(v).unwrap_or(0.0).max(0.0),
-        "paragraphIndent" => text_mut(cmd, doc.get_mut(id)?)?.paragraph_indent = f64_of(v).unwrap_or(0.0).max(0.0),
+        "wordBreak" => text_mut(cmd, doc.get_mut(id)?)?.word_break = enum_of(v).ok_or_else(|| bad(cmd, "wordBreak: normal|keepAll"))?,
+        "paragraphSpacing" => {
+            text_mut(cmd, doc.get_mut(id)?)?.paragraph_spacing = f64_of(v).ok_or_else(|| bad(cmd, "`paragraphSpacing` must be a number"))?.max(0.0)
+        }
+        "paragraphIndent" => {
+            text_mut(cmd, doc.get_mut(id)?)?.paragraph_indent = f64_of(v).ok_or_else(|| bad(cmd, "`paragraphIndent` must be a number"))?.max(0.0)
+        }
         "listStyle" | "indentation" => {
             let t = text_mut(cmd, doc.get_mut(id)?)?;
             let (start, end) = range_of(props, t.char_count());
@@ -946,6 +1321,12 @@ fn apply_text(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Val
                 t.set_para_lists(start, end, |p| p.indent = d.clamp(0.0, f64::from(MAX_LIST_INDENT)) as u8);
             }
         }
+        "textDirection" | "direction" => {
+            let d: figcraft_doc::TextDirection = enum_of(v).ok_or_else(|| bad(cmd, "textDirection: auto|ltr|rtl"))?;
+            let t = text_mut(cmd, doc.get_mut(id)?)?;
+            let (start, end) = range_of(props, t.char_count());
+            t.set_para_lists(start, end, |p| p.direction = d);
+        }
         "listSpacing" => text_mut(cmd, doc.get_mut(id)?)?.list_spacing = f64_of(v).filter(|s| s.is_finite()).unwrap_or(0.0).clamp(0.0, 10_000.0),
         "hangingPunctuation" | "hangingList" => {
             let on = v.as_bool().ok_or_else(|| bad(cmd, format!("`{k}` must be true or false")))?;
@@ -953,6 +1334,16 @@ fn apply_text(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Val
             *if k == "hangingList" { &mut t.hanging_list } else { &mut t.hanging_punctuation } = on;
         }
         "leadingTrim" => text_mut(cmd, doc.get_mut(id)?)?.leading_trim = enum_of(v).ok_or_else(|| bad(cmd, "leadingTrim: none|capHeight"))?,
+        "wrapStyle" | "textWrap" => {
+            let w: figcraft_doc::WrapStyle = enum_of(v).ok_or_else(|| bad(cmd, "wrapStyle: auto|balance|pretty"))?;
+            let t = text_mut(cmd, doc.get_mut(id)?)?;
+            if props.contains_key("start") || props.contains_key("end") {
+                let (start, end) = range_of(props, t.char_count());
+                t.set_para_wrap_styles(start, end, w);
+            } else {
+                t.set_wrap_style(w);
+            }
+        }
         "maxLines" => {
             let lines = f64_of(v).unwrap_or(0.0).clamp(0.0, 10_000.0) as u32;
             let n = doc.get_mut(id)?;
@@ -1014,6 +1405,20 @@ fn apply_shape(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) ->
             NodeKind::Component { description, .. } | NodeKind::ComponentSet { description } => *description = string_val(v).unwrap_or_default(),
             _ => return Err(bad(cmd, "description applies to components")),
         },
+        "docsUrl" => {
+            // Empty or null clears it; anything else must be a web link.
+            let url = match v {
+                Value::Null => String::new(),
+                Value::String(s) if s.trim().is_empty() => String::new(),
+                Value::String(s) => crate::doc_urls::check_docs_url(s).map_err(|e| bad(cmd, format!("docsUrl: {e}")))?,
+                _ => return Err(bad(cmd, "docsUrl is an https:// or http:// link")),
+            };
+            let n = doc.get_mut(id)?;
+            if !matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. }) {
+                return Err(bad(cmd, "docsUrl applies to components"));
+            }
+            n.docs_url = (!url.is_empty()).then(|| figcraft_doc::Shared::new(url));
+        }
         "pluginData" => {
             let n = doc.get_mut(id)?;
             if let Some(o) = v.as_object() {
@@ -1118,6 +1523,17 @@ fn apply_variable(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value)
 
 /// Apply a property map to one node. `x`/`y` are relative to the parent.
 pub fn apply(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Value>) -> Result<()> {
+    apply_except(cmd, doc, id, props, &mut BTreeMap::new())
+}
+
+/// Apply properties without resizing descendants whose sizes the same edit sets explicitly.
+pub(super) fn apply_except(
+    cmd: &str,
+    doc: &mut Document,
+    id: NodeId,
+    props: &Map<String, Value>,
+    explicit: &mut BTreeMap<NodeId, Option<Placement>>,
+) -> Result<()> {
     layout_keys_beside_none(cmd, props)?;
     let mut unknown = Vec::new();
     let mut keys: Vec<(&String, &Value)> = props.iter().collect();
@@ -1127,7 +1543,7 @@ pub fn apply(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Valu
     for (k, v) in keys {
         let k = k.as_str();
         if apply_variable(cmd, doc, id, k, v)?
-            || apply_geometry(cmd, doc, id, props, k, v, &mut path_offset)?
+            || apply_geometry(cmd, doc, id, props, (k, v), &mut path_offset, explicit)?
             || apply_look(cmd, doc, id, k, v)?
             || apply_corners(cmd, doc, id, k, v)?
             || apply_layout(cmd, doc, id, k, v)?
@@ -1143,14 +1559,16 @@ pub fn apply(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Valu
     if !unknown.is_empty() {
         return Err(bad(cmd, format!("unknown properties: {} (known: {KEYS})", unknown.join(", "))));
     }
-    // Inside an instance, record which property groups were overridden (an instance's own
-    // resizing, export settings and interactions are its own, not overrides).
+    // Inside an instance, record which property groups were overridden (an instance's own export
+    // settings and interactions are its own, not overrides). Its resizing is recorded like any
+    // layer's: the sync takes the main's Hug / Fixed unless it is overridden, and Reset instance
+    // clears it. Inferred: Figma was measured only with a typed width (kept); a resizing chosen
+    // from the dropdown is taken as an override the same way, as every property set on an
+    // instance in Figma is one.
     let own_root = matches!(doc.get(id)?.kind, NodeKind::Instance { .. }) && !crate::components::inside_instance(doc, id);
     let n = doc.get_mut(id)?;
     if n.source.is_some() {
-        for g in
-            props.keys().map(|k| override_group(k)).filter(|g| *g != "other" && !(own_root && matches!(*g, "resizing" | "exports" | "interactions")))
-        {
+        for g in props.keys().map(|k| override_group(k)).filter(|g| *g != "other" && !(own_root && matches!(*g, "exports" | "interactions"))) {
             n.overrides.insert(g.to_string());
         }
     }
@@ -1177,7 +1595,7 @@ fn set_path(cmd: &str, doc: &mut Document, id: NodeId, v: &Value, props: &Map<St
     let shape = super::create::path_network(cmd, d, size("width", "w")?, size("height", "h")?)?;
     let n = doc.get_mut(id)?;
     if let NodeKind::Vector { network } = &mut n.kind {
-        *network = shape.network;
+        *network = (shape.network).into();
     }
     n.width = shape.width;
     n.height = shape.height;
@@ -1190,15 +1608,17 @@ pub fn override_group(k: &str) -> &'static str {
         "fills" | "fill" => "fills",
         "strokes" | "stroke" | "strokeWeight" | "strokeAlign" | "dashes" | "dashCap" | "strokeCap" | "startCap" | "endCap" | "strokeJoin"
         | "strokeSides" | "strokeTopWeight" | "strokeRightWeight" | "strokeBottomWeight" | "strokeLeftWeight" | "miterLimit" | "miterAngle"
-        | "widthProfile" | "brush" | "strokeBrush" => "strokes",
+        | "widthProfile" | "brush" | "strokeBrush" | "dynamicStroke" => "strokes",
         "effects" => "effects",
         "opacity" | "blend" | "blendMode" => "opacity",
         "visible" => "visible",
         "name" => "name",
         "characters" | "text" => "characters",
         "features" | "fontFeatures" | "openTypeFeatures" | "listStyle" | "indentation" | "listSpacing" | "maxLines" | "variationSettings"
-        | "hangingPunctuation" | "hangingList" => "textStyle",
-        "cornerRadius" | "cornerSmoothing" | "topLeftRadius" | "topRightRadius" | "bottomRightRadius" | "bottomLeftRadius" => "corners",
+        | "hangingPunctuation" | "hangingList" | "wordBreak" | "wrapStyle" | "textWrap" | "textDirection" | "direction" => "textStyle",
+        "cornerRadius" | "cornerStyle" | "cornerSmoothing" | "topLeftRadius" | "topRightRadius" | "bottomRightRadius" | "bottomLeftRadius" => {
+            "corners"
+        }
         "width" | "height" | "w" | "h" => "size",
         "sizingH" | "sizingV" | "layoutSizingHorizontal" | "layoutSizingVertical" | "minWidth" | "maxWidth" | "minHeight" | "maxHeight" => "resizing",
         "gap" | "itemSpacing" | "columnGap" | "crossGap" | "counterAxisSpacing" | "rowGap" => "gap",
@@ -1214,7 +1634,7 @@ pub fn override_group(k: &str) -> &'static str {
     }
 }
 
-fn string_val(v: &Value) -> Option<String> {
+pub(crate) fn string_val(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -1309,6 +1729,10 @@ pub fn apply_text_style(cmd: &str, t: &mut TextData, start: usize, end: usize, k
             let c: TextCase = enum_of(v).ok_or_else(|| bad(cmd, "textCase: original|upper|lower|title|smallCaps"))?;
             t.restyle(start, end, |s| s.case = c);
         }
+        "textPosition" => {
+            let p: TextPosition = enum_of(v).ok_or_else(|| bad(cmd, "textPosition: none|superscript|subscript"))?;
+            t.set_position(start, end, p);
+        }
         "hyperlink" => {
             let l = string_val(v);
             t.restyle(start, end, |s| s.link = l.clone());
@@ -1394,16 +1818,39 @@ fn set_sizing(cmd: &str, doc: &mut Document, id: NodeId, s: Sizing, horizontal: 
         }
         _ => {}
     }
-    // A child can't fill an axis its parent hugs: the parent becomes fixed at its current size.
-    // (The other way round, a parent that starts to hug fixes the children that filled it: see
-    // `figcraft_layout::coherent_sizing`, applied after every edit.)
+    // A child can't fill the axis its parent hugs along the flow: the parent becomes fixed at its
+    // current size. Across the flow the parent keeps hugging and the child takes the line's size
+    // (the largest sibling that doesn't fill); the parent becomes fixed only when no such sibling
+    // is left. (The other way round, a parent that starts to hug fixes the children that filled it
+    // along the flow: see `figcraft_layout::coherent_sizing`, applied after every edit.)
     if s == Sizing::Fill
         && let Some(p) = parent
     {
-        let cl = &mut doc.get_mut(p)?.child_layout;
-        let ps = if horizontal { &mut cl.sizing_h } else { &mut cl.sizing_v };
-        if *ps == Sizing::Hug {
-            *ps = Sizing::Fixed;
+        let pn = doc.get(p)?;
+        if figcraft_layout::wrapping_row_hugs_across(pn, horizontal) {
+            return Err(bad(cmd, "Fill container across a wrapping row is not offered"));
+        }
+        let along = match pn.layout.as_ref().map(|al| al.mode) {
+            Some(LayoutMode::Horizontal) => horizontal,
+            Some(LayoutMode::Vertical) => !horizontal,
+            _ => true,
+        };
+        let others_fill = figcraft_layout::flow_children(doc, p)
+            .into_iter()
+            .filter(|c| *c != id)
+            .all(|c| doc.node(c).is_some_and(|c| (if horizontal { c.child_layout.sizing_h } else { c.child_layout.sizing_v }) == Sizing::Fill));
+        if along || others_fill {
+            let cl = &mut doc.get_mut(p)?.child_layout;
+            let ps = if horizontal { &mut cl.sizing_h } else { &mut cl.sizing_v };
+            if *ps == Sizing::Hug {
+                *ps = Sizing::Fixed;
+                // An instance's own root, or a layer inside one, turned Fixed by this edit: that
+                // is its resizing now, an override, or the next rebuild from the main would take
+                // the main's Hug back and the child would stop filling.
+                if doc.get(p)?.source.is_some() {
+                    doc.get_mut(p)?.overrides.insert("resizing".to_string());
+                }
+            }
         }
     }
     // Start from the sizing the layer has in effect (an auto-width text hugs both axes), so the
@@ -1426,6 +1873,67 @@ fn set_sizing(cmd: &str, doc: &mut Document, id: NodeId, s: Sizing, horizontal: 
     Ok(())
 }
 
+/// The hugging parents that `props` setting Fill on `ids` may turn Fixed, as (parent, horizontal):
+/// taken before the edit, for [`turned_fixed`].
+pub(crate) fn hugging_parents(doc: &Document, ids: &[NodeId], props: &Map<String, Value>) -> Vec<(NodeId, bool)> {
+    let mut out = Vec::new();
+    for (horizontal, keys) in [(true, ["sizingH", "layoutSizingHorizontal"]), (false, ["sizingV", "layoutSizingVertical"])] {
+        if !keys.iter().any(|k| props.get(*k).and_then(sizing) == Some(Sizing::Fill)) {
+            continue;
+        }
+        for p in ids.iter().filter_map(|i| doc.node(*i)).filter_map(|n| n.parent) {
+            let hugs = doc
+                .node(p)
+                .is_some_and(|p| p.layout.is_some() && (if horizontal { p.child_layout.sizing_h } else { p.child_layout.sizing_v }) == Sizing::Hug);
+            if hugs && !out.contains(&(p, horizontal)) {
+                out.push((p, horizontal));
+            }
+        }
+    }
+    out
+}
+
+/// The children, as (child, horizontal), that fill an axis of a frame in `ids` which `props` sets
+/// to Hug: taken before the edit, for [`turned_fixed`] (the coherence pass turns them Fixed).
+pub(crate) fn filling_children(doc: &Document, ids: &[NodeId], props: &Map<String, Value>) -> Vec<(NodeId, bool)> {
+    let mut out = Vec::new();
+    for (horizontal, keys) in [(true, ["sizingH", "layoutSizingHorizontal"]), (false, ["sizingV", "layoutSizingVertical"])] {
+        if !keys.iter().any(|k| props.get(*k).and_then(sizing) == Some(Sizing::Hug)) {
+            continue;
+        }
+        for f in ids.iter().filter_map(|i| doc.node(*i)).filter(|n| n.layout.is_some() && n.kind.is_frame_like()) {
+            for c in f.children.iter().filter_map(|c| doc.node(*c)) {
+                let fills = (if horizontal { c.child_layout.sizing_h } else { c.child_layout.sizing_v }) == Sizing::Fill;
+                if fills && !out.contains(&(c.id, horizontal)) {
+                    out.push((c.id, horizontal));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The layers of [`hugging_parents`] or [`filling_children`] that the edit turned Fixed, as
+/// (layer, horizontal).
+pub(crate) fn turned_fixed<'a>(doc: &'a Document, before: &[(NodeId, bool)]) -> Vec<(&'a Node, bool)> {
+    before
+        .iter()
+        .filter_map(|(id, horizontal)| {
+            let n = doc.node(*id)?;
+            let now = if *horizontal { n.child_layout.sizing_h } else { n.child_layout.sizing_v };
+            (now == Sizing::Fixed).then_some((n, *horizontal))
+        })
+        .collect()
+}
+
+/// The notice for the layers the edit turned Fixed ([`turned_fixed`]): "Height set to Fixed for
+/// Frame 1", `None` when every one kept its sizing.
+pub(crate) fn fixed_notice(fixed: &[(&Node, bool)]) -> Option<String> {
+    let notes: Vec<String> =
+        fixed.iter().map(|(n, horizontal)| format!("{} set to Fixed for {}", if *horizontal { "Width" } else { "Height" }, n.name)).collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
 /// Resize a node's box from its top-left, applying constraints / group scaling to children.
 /// The page transforms of `id`'s children, to put back with [`restore_worlds`] once a container
 /// whose contents stay where they are on the page (a section; a frame resized with Cmd/Ctrl held)
@@ -1442,10 +1950,24 @@ pub fn restore_worlds(doc: &mut Document, worlds: &[(NodeId, Affine)]) -> Result
 }
 
 pub fn resize_node(doc: &mut Document, id: NodeId, w: f64, h: f64) -> Result<()> {
+    resize_node_except(doc, id, w, h, &mut BTreeMap::new())
+}
+
+fn resize_node_except(doc: &mut Document, id: NodeId, w: f64, h: f64, explicit: &mut BTreeMap<NodeId, Option<Placement>>) -> Result<()> {
     let n = doc.get(id)?;
     let (ow, oh) = (n.width, n.height);
     let group = n.kind.bounds_follow_children();
     let section = matches!(n.kind, NodeKind::Section { .. });
+    // Board shapes inside it that the scaling or its constraints resize are given their new size.
+    let inner: Vec<(NodeId, (f64, f64))> = if crate::board::is_board(doc) && !n.children.is_empty() {
+        doc.subtree(id)
+            .into_iter()
+            .filter(|c| *c != id)
+            .filter_map(|c| doc.node(c).filter(|k| matches!(k.board, Some(figcraft_doc::BoardItem::Shape { .. }))).map(|k| (c, (k.width, k.height))))
+            .collect()
+    } else {
+        Vec::new()
+    };
     figcraft_layout::set_size(doc, id, w, h);
     if section {
         // Sections have no constraints: what's in them stays as it is.
@@ -1455,9 +1977,34 @@ pub fn resize_node(doc: &mut Document, id: NodeId, w: f64, h: f64) -> Result<()>
         figcraft_layout::scale_group_children(doc, id, kx, ky);
     } else {
         // In an auto layout frame this moves only the children that ignore auto layout.
-        figcraft_layout::apply_constraints(doc, id, ow, oh);
+        figcraft_layout::apply_constraints_except(doc, id, ow, oh, explicit);
+    }
+    give_size(doc, id, (ow, oh), (w, h));
+    for (c, old) in inner {
+        if let Some(now) = doc.node(c).map(|k| (k.width, k.height)) {
+            give_size(doc, c, old, now);
+        }
     }
     Ok(())
+}
+
+/// A board shape resized from `old` to `new` (width, height) remembers its new height as the one
+/// it was given, for the normalize pass to fit its text to (`board::settle_text`): a wider shape
+/// keeps its height instead of shrinking to its text.
+pub fn give_size(doc: &mut Document, id: NodeId, old: (f64, f64), new: (f64, f64)) {
+    if (new.0 - old.0).abs() > 1e-9 || (new.1 - old.1).abs() > 1e-9 {
+        give_height(doc, id);
+    }
+}
+
+/// A board shape given its height on purpose (resized, or its height set even to what it is)
+/// keeps that height as the one it was given: it shrinks back to it, never below.
+pub fn give_height(doc: &mut Document, id: NodeId) {
+    let Some(h) = doc.node(id).filter(|n| matches!(n.board, Some(figcraft_doc::BoardItem::Shape { .. }))).map(|n| n.height) else { return };
+    if let Some(figcraft_doc::BoardItem::Shape { fit, .. }) = doc.node_mut(id).and_then(|n| n.board.as_mut()) {
+        fit.set_height = Some(h);
+        fit.given = true;
+    }
 }
 
 /// The design-panel view of a node (used by the UI and inspect).

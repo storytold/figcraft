@@ -170,6 +170,8 @@ fn the_dragged_frame_never_receives_itself_and_plain_frames_in_a_flow_are_items(
     let list = frame(&mut s, None, 500.0, 0.0, 200.0, 400.0);
     let cards: Vec<NodeId> = (0..3).map(|i| frame(&mut s, Some(list), 0.0, i as f64 * 70.0, 150.0, 60.0)).collect();
     s.execute("layout.add", &json!({"ids": [list], "direction": "vertical"})).unwrap();
+    // The list now hugs its cards; padding gives it room around them to drop into.
+    s.execute("node.set", &json!({"id": list, "props": {"padding": 20, "sizingH": "hug"}})).unwrap();
     s.execute("select.none", &json!({})).unwrap();
     let card0 = bounds(&s, cards[0]);
     let grab = Point::new(bounds(&s, cards[2]).x0 + 3.0, bounds(&s, cards[2]).y0 + 3.0);
@@ -344,4 +346,17 @@ fn remove_all_auto_layout_strips_the_frame_and_every_frame_nested_in_it() {
     assert_eq!(s.ds().unwrap().history.undo.len(), steps + 1, "one undo step");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(laid_out(&s), [true, true, true]);
+}
+
+#[test]
+fn reorder_rejects_negative_and_fractional_indexes() {
+    let mut s = Session::new();
+    let f = frame(&mut s, None, 0.0, 0.0, 200.0, 200.0);
+    let a = rect(&mut s, Some(f), 0.0, 0.0, 10.0, 10.0);
+    let b = rect(&mut s, Some(f), 0.0, 0.0, 10.0, 10.0);
+    let c = rect(&mut s, Some(f), 0.0, 0.0, 10.0, 10.0);
+    for bad in [json!(-1), json!(0.5), json!("x")] {
+        assert!(s.execute("node.reorder", &json!({"id": c, "index": bad})).is_err(), "{bad} accepted");
+        assert_eq!(kids(&s, f), vec![a, b, c]);
+    }
 }

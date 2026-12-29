@@ -46,6 +46,30 @@ fn page_delete_keeps_a_frame_and_its_child() {
 }
 
 #[test]
+fn malformed_page_ids_do_not_target_the_open_page() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    let open = id_of(&ex(&mut s, "page.add", json!({})));
+    let layer = id_of(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
+    ex(&mut s, "select.set", json!({"ids": [layer]}));
+
+    for (cmd, params) in [("page.delete", json!({"id": "bad page"})), ("page.move", json!({"id": "bad page", "index": 0}))] {
+        let err = s.execute(cmd, &params).expect_err("an invalid id must be refused");
+        assert!(err.to_string().contains("`id` must be a node id"), "{err}");
+        assert_eq!(s.doc().unwrap().pages, [first, open]);
+        assert_eq!(s.page().unwrap(), open);
+        assert_eq!(s.selection(), [layer]);
+    }
+
+    ex(&mut s, "page.move", json!({"index": 0}));
+    assert_eq!(s.doc().unwrap().pages, [open, first]);
+    ex(&mut s, "page.move", json!({"id": null, "index": 1}));
+    assert_eq!(s.doc().unwrap().pages, [first, open]);
+    assert_eq!(s.page().unwrap(), open);
+    assert_eq!(s.selection(), [layer]);
+}
+
+#[test]
 fn page_commands_still_work_on_pages() {
     let mut s = Session::new();
     let first = s.page().unwrap();
@@ -63,6 +87,20 @@ fn page_commands_still_work_on_pages() {
 }
 
 #[test]
+fn a_page_copies_its_timeline_and_deletes_it_with_the_page() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    ex(&mut s, "motion.timeline", json!({"page": page.0, "duration": 4000, "fps": 30, "loop": true}));
+    let copy = id_of(&ex(&mut s, "page.duplicate", json!({})));
+    let timelines = &s.doc().unwrap().timelines;
+    assert_eq!(timelines.get(&copy).map(|t| (t.duration_ms, t.fps, t.looping)), Some((4000, 30, true)), "the copy plays like its source");
+    assert_eq!(timelines.get(&copy), timelines.get(&page));
+    ex(&mut s, "page.delete", json!({"id": page.0}));
+    assert!(!s.doc().unwrap().timelines.contains_key(&page), "the settings went with the page");
+    assert!(s.doc().unwrap().timelines.contains_key(&copy), "the copy keeps its own");
+}
+
+#[test]
 fn page_duplicate_rejects_a_frame() {
     let mut s = Session::new();
     let f = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
@@ -70,4 +108,19 @@ fn page_duplicate_rejects_a_frame() {
     let err = s.execute("page.duplicate", &json!({"id": f})).expect_err("duplicate refuses a layer");
     assert!(err.to_string().contains("is not a page"), "{err}");
     assert_eq!(s.doc().unwrap().pages, pages, "no page was added");
+}
+
+/// A page id as `parent` puts a new layer on that page whichever page is shown, so an agent
+/// whose user switched pages meanwhile still builds where it meant to (#3930).
+#[test]
+fn a_page_as_parent_creates_there_whichever_page_is_shown() {
+    let mut s = Session::new();
+    let shown = s.page().unwrap();
+    let other = id_of(&ex(&mut s, "page.add", json!({"name": "Components"})));
+    ex(&mut s, "page.select", json!({"id": shown}));
+    let main = id_of(&ex(&mut s, "node.create", json!({"type": "component", "parent": other})));
+    let copy = id_of(&ex(&mut s, "instance.create", json!({"component": main, "parent": other})));
+    let doc = s.doc().unwrap();
+    assert_eq!((doc.page_of(main), doc.page_of(copy)), (Some(other), Some(other)));
+    assert_eq!(s.page().unwrap(), shown, "the page shown stays");
 }

@@ -9,24 +9,24 @@ use serde_json::json;
 use crate::component_swap_default_tests::{centre, click, default_combo, setup, tree};
 use crate::layers_drag_tests::Ui;
 
-fn key(u: &mut Ui, key: Key) {
+pub(crate) fn key(u: &mut Ui, key: Key) {
     for pressed in [true, false] {
         u.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
     }
 }
 
-fn typed(u: &mut Ui, text: &str) {
+pub(crate) fn typed(u: &mut Ui, text: &str) {
     u.frame(vec![Event::Text(text.into())]);
     u.frame(vec![]);
 }
 
 /// Whether the menu shows a row or text `name` (one that wasn't on screen, at `before`, before it
 /// opened).
-fn shown(u: &mut Ui, before: &[Pos2], name: &str) -> bool {
+pub(crate) fn shown(u: &mut Ui, before: &[Pos2], name: &str) -> bool {
     tree(u).iter().any(|n| n.label().or(n.value()) == Some(name) && n.bounds().is_some() && !before.contains(&centre(n)))
 }
 
-fn component(u: &Ui, name: &str) -> NodeId {
+pub(crate) fn component(u: &Ui, name: &str) -> NodeId {
     let doc = &u.app.session.ds().unwrap().doc;
     doc.nodes().find(|n| n.name == name && matches!(n.kind, NodeKind::Component { .. })).unwrap().id
 }

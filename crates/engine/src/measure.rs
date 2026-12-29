@@ -8,6 +8,11 @@ impl figcraft_layout::Measure for TextMeasure {
     fn text_height(&self, doc: &Document, id: NodeId, width: f64) -> Option<f64> {
         let n = doc.node(id)?;
         let NodeKind::Text(t) = &n.kind else { return None };
+        if t.auto_resize == TextAutoResize::Height
+            && let Some((_, h)) = t.saved_size_for(width)
+        {
+            return Some(h);
+        }
         let mut t = t.clone();
         if t.auto_resize == TextAutoResize::WidthAndHeight {
             t.auto_resize = TextAutoResize::Height;

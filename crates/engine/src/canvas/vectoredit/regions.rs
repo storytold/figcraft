@@ -56,12 +56,10 @@ fn region_filled(n: &figcraft_doc::Node, net: &VectorNetwork, i: usize) -> bool 
     net.regions.get(i).is_some_and(|r| r.fills.as_deref().unwrap_or(&n.fills).iter().any(|f| f.visible))
 }
 
-/// The network as its fill draws it: rounded points drawn in (region indexes are kept).
-fn drawn(net: &VectorNetwork) -> std::borrow::Cow<'_, VectorNetwork> {
-    match net.rounded() {
-        Some(r) => std::borrow::Cow::Owned(r),
-        None => std::borrow::Cow::Borrowed(net),
-    }
+/// The network as its fill draws it: rounded points drawn in with the layer's corner `smoothing`
+/// (region indexes are kept).
+fn drawn(net: &VectorNetwork, smoothing: f64) -> std::borrow::Cow<'_, VectorNetwork> {
+    figcraft_doc::geometry::drawn_network(net, smoothing)
 }
 
 /// The region of the active layer under page point `p` at `zoom`: none when a point is within
@@ -90,7 +88,7 @@ pub fn region_hit(doc: &Document, ve: &VectorEdit, p: Point, zoom: f64) -> Optio
     if (0..net.segments.len()).filter_map(|i| net.cubic(i)).any(|c| c.nearest(lp, 0.01).distance_sq.sqrt() <= sc) {
         return None;
     }
-    let drawn = drawn(net);
+    let drawn = drawn(net, node.corners.smoothing);
     (0..drawn.regions.len()).rev().find(|i| region_filled(node, &drawn, *i) && drawn.region_contains(*i, lp))
 }
 
@@ -221,7 +219,7 @@ pub fn region_hatch(doc: &Document, ve: &VectorEdit, regions: &[usize], view: Af
     let zoom = view.determinant().abs().sqrt();
     let Some(spacing) = hatch_spacing(zoom).filter(|_| !regions.is_empty()) else { return Vec::new() };
     let Some(net) = network(doc, ve.id) else { return Vec::new() };
-    let net = drawn(net);
+    let net = drawn(net, doc.node(ve.id).map_or(0.0, |n| n.corners.smoothing));
     let m = view * doc.world_transform(ve.id);
     let anchor = m * Point::ZERO;
     let mut out = Vec::new();
@@ -252,22 +250,27 @@ pub fn region_hatch(doc: &Document, ve: &VectorEdit, regions: &[usize], view: Af
 }
 
 impl crate::Session {
-    /// Vector edit mode: the hatch to draw over the active layer's selected regions and the hovered
-    /// one (not while a drag is on), in screen space (`view`: page → screen; `clip`: the visible
-    /// part of the canvas, screen).
+    /// Vector edit mode: the hatch to draw over every edited layer's selected regions and the
+    /// hovered one (not while a drag is on), in screen space (`view`: page → screen; `clip`: the
+    /// visible part of the canvas, screen).
     pub fn vector_region_hatch(&self, view: Affine, clip: Option<Rect>) -> Vec<[Point; 2]> {
         let Ok(ds) = self.ds() else { return Vec::new() };
         let Some(ve) = ds.vector_edit.as_ref() else { return Vec::new() };
-        region_hatch(&ds.doc, ve, &hatched_regions(ve, self.tool.busy()), view, clip)
+        let busy = self.tool.busy();
+        let mut out = region_hatch(&ds.doc, ve, &hatched_regions(ve, busy), view, clip);
+        for o in &ve.others {
+            let v = ve.view(o);
+            out.extend(region_hatch(&ds.doc, &v, &hatched_regions(&v, busy), view, clip));
+        }
+        out
     }
 
     /// The pointer left the canvas: nothing is hovered any more.
     pub fn vector_pointer_left(&mut self) {
         if let Ok(ds) = self.ds_mut()
             && let Some(ve) = ds.vector_edit.as_mut()
-            && ve.region_hover.is_some()
+            && ve.set_region_hover(None, 0)
         {
-            ve.region_hover = None;
             ds.revision += 1;
         }
     }
