@@ -7,7 +7,7 @@ use craft_ui::buttons::Button;
 #[cfg(not(target_arch = "wasm32"))]
 use craft_ui::choice::Checkbox;
 use craft_ui::contract::{Bind, Props, Show};
-use craft_ui::display::{Divider, Elide, Text};
+use craft_ui::display::{Elide, Text};
 use craft_ui::fonts::FontRef;
 use craft_ui::menu::MenuItem;
 use craft_ui::primitives::DocRun;
@@ -107,10 +107,19 @@ impl EditorUi for Ui {
     fn rule(&mut self) -> Response {
         let horizontal = self.layout().is_horizontal();
         let room = if self.is_sizing_pass() { Vec2::ZERO } else { self.available_size_before_wrap() };
-        let (divider, size) =
-            if horizontal { (Divider::vertical(), egui::vec2(6., room.y)) } else { (Divider::horizontal(), egui::vec2(room.x, 6.)) };
+        let size = if horizontal { egui::vec2(6., room.y) } else { egui::vec2(room.x, 6.) };
         let (id, rect) = self.allocate_space(size);
-        divider.id(id).show_at(self, rect)
+        if self.is_rect_visible(rect) {
+            use craft_ui::primitives::{Rule, RuleKind};
+            // The divider token also colours disabled buttons and slider handles. Give only
+            // this rule the panel border colour and let Craft snap it to the display grid.
+            let env = craft_ui::runtime::env::Env::of(self);
+            let mut look = craft_ui::style::StyleCx::of_env(self.ctx(), &env).rule(RuleKind::Divider);
+            look.color = crate::theme::Tokens::get(self.ctx()).border;
+            let (from, to) = if horizontal { (rect.center_top(), rect.center_bottom()) } else { (rect.left_center(), rect.right_center()) };
+            self.painter().extend(Rule::shapes(&look, from, to, self.ctx().pixels_per_point()));
+        }
+        self.interact(rect, id, egui::Sense::hover())
     }
 }
 
