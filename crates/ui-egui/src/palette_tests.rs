@@ -952,5 +952,39 @@ fn large_library_asset_sections_are_capped_and_exact_matches_still_surface() {
     assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::Assets, "switches to Assets tab");
     assert_eq!(u.app.ui.palette_hi, 0, "highlight resets to row 0");
 
+    // Rendering the large Assets tab virtualizes to the visible viewport instead of allocating
+    // widgets and accessibility nodes for all 70+ rows on every frame, while keeping late matches
+    // reachable via keyboard navigation.
+    u.ctx.enable_accesskit();
+    let out = u.frame_output(vec![]);
+    let visible_options = out
+        .platform_output
+        .accesskit_update
+        .expect("AccessKit update")
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == egui::accesskit::Role::ListBoxOption)
+        .count();
+    assert!(
+        visible_options > 0 && visible_options < 25,
+        "Assets tab should allocate only the visible viewport slice, not all 70+ rows (got {visible_options})"
+    );
+    let total_assets_rows: usize =
+        crate::menus::palette_sections(&u.app, "button", crate::menus::PaletteTab::Assets).iter().map(|(_, rows)| rows.len()).sum();
+    let target_idx = crate::menus::palette_sections(&u.app, "button", crate::menus::PaletteTab::Assets)
+        .into_iter()
+        .flat_map(|(_, rows)| rows)
+        .position(|r| r.label == "Target Button")
+        .expect("Target Button is present in Assets tab");
+    assert!(total_assets_rows >= 70);
+    for _ in 0..target_idx {
+        key(&mut u, Key::ArrowDown);
+    }
+    assert_eq!(u.app.ui.palette_hi, target_idx);
+    key(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert!(u.app.ui.palette.is_none(), "activating a deep Assets row closes the palette");
+    assert!(u.app.session.ds().unwrap().doc.nodes().any(|n| n.name == "Target Button"), "deep Assets row remains reachable and places its component");
+
     let _ = std::fs::remove_file(path);
 }

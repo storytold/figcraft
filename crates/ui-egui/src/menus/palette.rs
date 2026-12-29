@@ -244,31 +244,73 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                 if to_top {
                     scroll = scroll.vertical_scroll_offset(0.0);
                 }
-                scroll.show(ui, |ui| {
-                    let mut i = 0;
+                const SECTION_HEADER_H: f32 = 32.0;
+                const ROW_H: f32 = 34.0;
+                scroll.show_viewport(ui, |ui, viewport| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let w = ui.available_width();
+                    let content_min = ui.cursor().min;
+                    let mut i = 0usize;
+                    let mut y = 0.0f32;
                     for (name, rows) in sections {
-                        section(ui, &t, name, |ui| {
-                            for row in rows {
-                                let resp = draw_row(ui, &t, app, row, i == hi, &mut thumb_budget, &mut font_budget);
-                                if resp.clicked() {
-                                    run = Some(row.key.clone());
-                                }
-                                if pointer_moved && resp.hovered() && i != hi {
-                                    app.ui.palette_hi = i;
-                                    // Drawn there on the next frame, even if the pointer stops now.
-                                    ui.ctx().request_repaint();
-                                }
-                                if step != 0 && i == hi {
-                                    resp.scroll_to_me(None);
-                                }
-                                if let Some(id) = row.key.strip_prefix("command:")
-                                    && let Some(action) = shortcut_menu(&resp, id, open_menu && i == hi)
-                                {
-                                    pick = Some((id.to_string(), action));
-                                }
-                                i += 1;
+                        let section_top = y;
+                        let rows_top = section_top + SECTION_HEADER_H;
+                        let section_h = SECTION_HEADER_H + rows.len() as f32 * ROW_H;
+                        let section_end = section_top + section_h;
+                        let hi_in_section = hi >= i && hi < i + rows.len();
+
+                        if (step != 0 || open_menu) && hi_in_section {
+                            let target_y = rows_top + (hi - i) as f32 * ROW_H;
+                            let target_rect = Rect::from_min_size(pos2(content_min.x, content_min.y + target_y), vec2(w, ROW_H));
+                            ui.scroll_to_rect(target_rect, None);
+                        }
+
+                        if section_end <= viewport.min.y || section_top >= viewport.max.y {
+                            ui.allocate_space(vec2(w, section_h));
+                            i += rows.len();
+                            y = section_end;
+                            continue;
+                        }
+
+                        let header_rect = ui.allocate_space(vec2(w, SECTION_HEADER_H)).1;
+                        if rows_top > viewport.min.y && section_top < viewport.max.y {
+                            ui.painter().text(
+                                pos2(header_rect.min.x + 10.0, header_rect.min.y + 18.0),
+                                Align2::LEFT_TOP,
+                                name,
+                                compact_label_font(),
+                                t.text_secondary,
+                            );
+                        }
+
+                        let first_vis = (((viewport.min.y - rows_top) / ROW_H).floor().max(0.0) as usize).min(rows.len());
+                        let last_vis = (((viewport.max.y - rows_top) / ROW_H).ceil().max(0.0) as usize).min(rows.len());
+                        if first_vis > 0 {
+                            ui.allocate_space(vec2(w, first_vis as f32 * ROW_H));
+                        }
+                        for (offset, row) in rows[first_vis..last_vis].iter().enumerate() {
+                            let row_idx = i + first_vis + offset;
+                            let resp = draw_row(ui, &t, app, row, row_idx == hi, &mut thumb_budget, &mut font_budget);
+                            if resp.clicked() {
+                                run = Some(row.key.clone());
                             }
-                        });
+                            if pointer_moved && resp.hovered() && row_idx != hi {
+                                app.ui.palette_hi = row_idx;
+                                // Drawn there on the next frame, even if the pointer stops now.
+                                ui.ctx().request_repaint();
+                            }
+                            if let Some(id) = row.key.strip_prefix("command:")
+                                && let Some(action) = shortcut_menu(&resp, id, open_menu && row_idx == hi)
+                            {
+                                pick = Some((id.to_string(), action));
+                            }
+                        }
+                        if last_vis < rows.len() {
+                            ui.allocate_space(vec2(w, (rows.len() - last_vis) as f32 * ROW_H));
+                        }
+
+                        i += rows.len();
+                        y = section_end;
                     }
                 });
                 let pending = sections.iter().flat_map(|(_, rows)| rows).nth(app.ui.palette_hi);
@@ -543,14 +585,6 @@ pub(crate) struct ActionRow {
     pub(crate) label: String,
     hint: String,
     visual: RowVisual,
-}
-
-/// A section header with its rows.
-fn section(ui: &mut Ui, t: &Tokens, name: &str, rows: impl FnOnce(&mut Ui)) {
-    ui.add_space(10.0);
-    ui.painter().text(pos2(ui.min_rect().min.x + 10.0, ui.cursor().min.y + 8.0), Align2::LEFT_TOP, name, compact_label_font(), t.text_secondary);
-    ui.add_space(22.0);
-    rows(ui);
 }
 
 /// Draw one row (a tile for plugins, a preview chip for components/styles, else just the label)
@@ -943,11 +977,12 @@ fn asset_sections(app: &FigApp, q: &str, limit: usize, show_all_row: bool) -> Ve
                 visual: RowVisual::Component { library: Some(l.id.clone()), id: a.id, set: a.set },
             })
             .collect();
+        let published_styles: std::collections::HashSet<&str> = lib.manifest.styles.iter().filter(|x| x.published).map(|x| x.id.as_str()).collect();
         let mut style_rows: Vec<ActionRow> = lib
             .doc
             .styles
             .iter()
-            .filter(|s| lib.manifest.style(&s.id).is_some_and(|x| x.published))
+            .filter(|s| published_styles.contains(s.id.as_str()))
             .filter(|s| matches(&ql, &s.name, &style_search_extra(&s.kind, &s.description, Some(&lib.manifest.name))))
             .map(|s| ActionRow {
                 key: format!("libstyle:{}/{}", s.id, l.id),
