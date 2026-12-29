@@ -150,7 +150,7 @@ fn load_any(
             figcraft_text::fontdb::scan_system_fonts();
             match_font_families(&mut doc);
             xd_point_text(&mut doc);
-            Ok((figcraft_format::Loaded { issues: notes, ..doc.into() }, true, false))
+            Ok((figcraft_format::Loaded { issues: notes, uncoloured_pages: true, ..doc.into() }, true, false))
         }
         e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif")
             || figcraft_format::raw::is_extension(e) =>
@@ -203,7 +203,7 @@ fn load_sketch(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loade
         sketch_line_heights(&mut doc);
         link_instances(&mut doc, false);
         reflow_overridden_text(&mut doc);
-        figcraft_format::Loaded { issues: warnings, ..doc.into() }
+        figcraft_format::Loaded { issues: warnings, uncoloured_pages: true, ..doc.into() }
     }))
 }
 
