@@ -32,13 +32,28 @@ const MANAGE: &str = "collab.manageFile";
 /// A row's height.
 const ROW: f32 = 36.0;
 
+/// The selected file and its listing at the time Remove was pressed. The listing
+/// can close or refresh while this question is still open.
+pub(super) struct Removal {
+    server: String,
+    file: String,
+    name: String,
+    details: Vec<String>,
+    focus_cancel: bool,
+}
+
+impl Removal {
+    pub(super) fn new(server: String, file: String, name: String, details: Vec<String>) -> Self {
+        Self { server, file, name, details, focus_cancel: true }
+    }
+}
+
 /// UI-only state of the Online section.
 #[derive(Default)]
 pub struct OnlineUi {
     /// The frame the section last drew in: it asks the servers when it shows again after a gap.
     drawn: Option<u64>,
-    /// Remove from server… was chosen for this file (server, id, name): its confirmation shows.
-    pub remove: Option<(String, String, String)>,
+    pub(super) remove: Option<Removal>,
     /// Rename… was chosen for this file (server, id) and the name being typed.
     pub rename: Option<(String, String, String)>,
     focus_rename: bool,
@@ -100,9 +115,14 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, main: Rect, t: &Tokens) {
     if app.ui.online.drawn.replace(frame).is_none_or(|d| d.saturating_add(1) < frame) {
         refresh(app, &ctx);
     }
-    ui.painter().text(main.min, Align2::LEFT_TOP, tr("Online files"), semibold(18.0), t.text);
+    // From the area's start edge: its right in a right-to-left window.
+    let rtl = widgets::rtl(ui);
+    let (title_at, title_align) = if rtl { (main.right_top(), Align2::RIGHT_TOP) } else { (main.min, Align2::LEFT_TOP) };
+    ui.painter().text(title_at, title_align, tr("Online files"), semibold(18.0), t.text);
     let body = Rect::from_min_max(pos2(main.min.x, main.min.y + 40.0), pos2(main.min.x + main.width().min(720.0), main.max.y));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+    let body = widgets::flip_rect(rtl, main, body);
+    let align = if rtl { egui::Align::Max } else { egui::Align::Min };
+    ui.scope_builder(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(align)), |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         ui.spacing_mut().item_spacing.y = 6.0;
         widgets::label(
@@ -167,18 +187,27 @@ fn status(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
+/// A row's menu button, 24 points square at its end, and the rest of the row before it.
+fn end_button(ui: &Ui, r: Rect) -> (Rect, Rect) {
+    let rtl = widgets::rtl(ui);
+    let more = Rect::from_center_size(pos2(r.max.x - 18.0, r.center().y), vec2(24.0, 24.0));
+    let rest = r.with_max_x(more.min.x - 4.0);
+    (widgets::flip_rect(rtl, r, more), widgets::flip_rect(rtl, r, rest))
+}
+
 /// One file: its mark, name and details; a click opens it, the button at its end has its menu.
 fn row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, f: &OnlineFile, busy: bool) {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
     let gone = f.state == FileState::Gone;
-    let more = Rect::from_center_size(pos2(r.max.x - 18.0, r.center().y), vec2(24.0, 24.0));
+    // The menu button at the row's end: its left in a right-to-left window.
+    let (more, rest) = end_button(ui, r);
     let details = detail(f);
     a11y::button(&resp, &format!("{}, {details}", f.name));
     let ink = if gone { t.text_tertiary } else { t.text };
     let glyph = if gone { Icon::Close } else { mark(f.shared.is_some()) };
     let tint = if f.shared.is_some() && !gone { t.success } else { t.icon_secondary };
     let shown = FileRow { mark: Some((glyph, tint)), name: &f.name, ink, detail: &details, detail_size: 11.0, detail_ink: t.text_secondary };
-    file_row(ui, t, r.with_max_x(more.min.x - 4.0), &resp, &shown);
+    file_row(ui, t, rest, &resp, &shown);
     // The menu button takes its own clicks.
     let mresp = ui
         .interact(more, ui.scope_id().with(("online_more", &f.server, &f.file)), Sense::click())
@@ -235,7 +264,7 @@ fn row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, f: &OnlineFile, busy: bool) {
             ui.close();
         }
         if item(ui, tr("Remove from server…"), !busy) {
-            app.ui.online.remove = Some((f.server.clone(), f.file.clone(), f.name.clone()));
+            app.ui.online.remove = Some(Removal::new(f.server.clone(), f.file.clone(), f.name.clone(), Vec::new()));
             ui.close();
         }
         if item(ui, tr("Forget on this computer"), true) {
@@ -296,7 +325,8 @@ fn open_team(app: &mut FigApp, server: &str, f: &TeamFile) {
 /// One file of the team list: a click joins it; its menu copies its links.
 fn team_row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, server: &str, web: &str, f: &TeamFile) {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
-    let more = Rect::from_center_size(pos2(r.max.x - 18.0, r.center().y), vec2(24.0, 24.0));
+    // The menu button at the row's end: its left in a right-to-left window.
+    let (more, rest) = end_button(ui, r);
     let details = team_detail(f);
     a11y::button(&resp, &format!("{}, {details}", f.name));
     let shown = FileRow {
@@ -307,7 +337,7 @@ fn team_row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, server: &str, web: &str, 
         detail_size: 11.0,
         detail_ink: t.text_secondary,
     };
-    file_row(ui, t, r.with_max_x(more.min.x - 4.0), &resp, &shown);
+    file_row(ui, t, rest, &resp, &shown);
     let mresp =
         ui.interact(more, ui.scope_id().with(("team_more", server, &f.file)), Sense::click()).tip(trf("Actions for {name}", &[("name", &f.name)]));
     a11y::menu_button(&mresp, &trf("Actions for {name}", &[("name", &f.name)]), a11y::menu_open(&mresp));
@@ -362,7 +392,7 @@ pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
     dialog_keys(app, ctx);
     server_files::dialog(app, ctx);
     let t = Tokens::get(ctx);
-    if let Some((server, file, name)) = app.ui.online.remove.take() {
+    if let Some(Removal { server, file, name, details, focus_cancel }) = app.ui.online.remove.take() {
         let (mut open, mut cancel, mut go) = (true, false, false);
         crate::dialogs::window(tr("Remove from server"), ctx).id(egui::Id::unique("Remove online file")).open(&mut open).show(ctx, |ui| {
             ui.set_width(380.0);
@@ -373,10 +403,17 @@ pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
                 tr("The file is deleted from the server: nobody can open or join it from there again, and this can't be undone. Copies that are open stay with whoever has them."),
                 t.danger,
             );
+            for line in &details {
+                widgets::label(ui, line, t.text);
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 go = widgets::button(ui, tr("Remove"), true, true).clicked();
-                cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
+                let button = widgets::button(ui, tr("Cancel"), false, true);
+                if focus_cancel {
+                    button.request_focus();
+                }
+                cancel = button.clicked();
             });
         });
         if go {
@@ -388,7 +425,7 @@ pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
             });
             manage(app, ctx, (&server, &file), "remove", json!({}), done);
         } else if open && !cancel {
-            app.ui.online.remove = Some((server, file, name));
+            app.ui.online.remove = Some(Removal { server, file, name, details, focus_cancel: false });
         }
     }
     if let Some((server, file, mut name)) = app.ui.online.rename.take() {
@@ -441,7 +478,8 @@ pub fn inspect(app: &FigApp) -> Value {
         "team": team,
         "checking": app.session.waiting_for(FILES),
         "problems": app.session.live.servers.len(),
-        "confirmRemove": app.ui.online.remove.as_ref().map(|r| &r.2),
+        "confirmRemove": app.ui.online.remove.as_ref().map(|r| &r.name),
+        "confirmRemoveDetails": app.ui.online.remove.as_ref().map(|r| &r.details),
         "rename": app.ui.online.rename.as_ref().map(|r| &r.2),
         "serverFiles": server_files::inspect(app),
     })

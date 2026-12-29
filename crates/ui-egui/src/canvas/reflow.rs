@@ -46,6 +46,9 @@ fn ease_out(t: f64) -> f64 {
 /// The gliding layers of the canvas, and the document drawn with them on their way.
 #[derive(Default)]
 pub(crate) struct Reflow {
+    /// When set, advance glides with the headless UI's frame clock.
+    #[cfg(test)]
+    test_origin: Option<Instant>,
     /// The file and page followed: another one starts over.
     of: Option<(u64, NodeId)>,
     /// Where each child of the followed frames was last frame (page units).
@@ -177,6 +180,8 @@ fn moved_frames(ds: &figcraft_engine::DocState) -> Vec<NodeId> {
 
 /// Follow this frame's document, make what it draws, and keep frames coming while a layer glides.
 pub(super) fn step(app: &mut FigApp, ctx: &egui::Context, now: Instant) {
+    #[cfg(test)]
+    let now = app.canvas.reflow.test_origin.map_or(now, |origin| origin + std::time::Duration::from_secs_f64(app.clock.now()));
     let animate = !app.reduce_motion();
     let Ok(ds) = app.session.ds() else {
         app.canvas.reflow = Reflow::default();
@@ -303,6 +308,9 @@ mod tests {
         s.execute("select.set", &json!({"ids": [kids[0]]})).unwrap();
         let mut u = crate::layers_drag_tests::Ui::new(s);
         crate::canvas_drag_tests::settle(&mut u);
+        // Six 60 Hz input frames can take longer than the whole glide on a busy runner.
+        let origin = Instant::now();
+        u.app.canvas.reflow.test_origin = Some(origin);
         let from = u.app.to_screen(25.0, 15.0);
         u.button(from, true);
         // Its right edge passes the second child's middle (85): the two swap.
@@ -313,13 +321,14 @@ mod tests {
         assert_eq!(ds.doc.node(f).unwrap().children.first(), Some(&kids[1]), "the preview reordered the row");
         let glided = u.app.canvas.reflow.shown(&ds.doc).expect("the sibling glides");
         assert!(x(&glided, kids[1]) > x(&ds.doc, kids[1]), "it shows on its way from its old slot");
+        assert!(x(&glided, kids[1]) < 60.0, "it has left its old slot");
         assert_eq!(u.app.canvas.submitted_doc(), Some(Arc::as_ptr(&glided) as usize), "the canvas draws the glide");
         u.button(u.app.to_screen(25.0 + 48.0, 15.0), false);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while u.app.canvas.reflow.gliding(Instant::now()) && Instant::now() < deadline {
-            u.frame(vec![]);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let end = (u.app.canvas.reflow.glides[&kids[1]].start - origin).as_secs_f64() + GLIDE_SECS;
+        // The next frame advances the harness by one tick.
+        u.advance_clock(end - 1.0 / 60.0);
+        u.frame(vec![]);
+        assert!(u.app.canvas.reflow.shown(&u.app.session.ds().unwrap().doc).is_none(), "the glide ends on time");
         crate::canvas_drag_tests::settle(&mut u);
         let doc = u.app.session.ds().unwrap().doc.clone();
         assert_eq!(doc.node(f).unwrap().children, vec![kids[1], kids[0], kids[2]], "the drop keeps the order");
@@ -533,6 +542,7 @@ mod tests {
         s.execute("select.set", &json!({"ids": [free]})).unwrap();
         let mut u = crate::layers_drag_tests::Ui::new(s);
         crate::canvas_drag_tests::settle(&mut u);
+        u.app.canvas.reflow.test_origin = Some(Instant::now());
         let doc = u.app.session.ds().unwrap().doc.clone();
         let k1 = doc.world_bounds(kids[1]).unwrap();
         let start = (85.0, 215.0);

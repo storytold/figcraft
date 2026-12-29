@@ -69,6 +69,7 @@ fn folder_json(p: &Projects, id: &str) -> Value {
         "files": p.count_in(id),
         "favorite": p.is_favorite(&Favorite::Folder(f.id.clone())),
         "created": f.created,
+        "color": f.color,
     })
 }
 
@@ -118,6 +119,19 @@ fn rename_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let id = req_string(CMD, p, "id")?;
     let name = req_string(CMD, p, "name")?;
     lib.rename_folder(&id, &name).map_err(|e| bad(CMD, e))?;
+    Ok(folder_json(lib, &id))
+}
+
+fn color_folder(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "projects.colorFolder";
+    let lib = kept(CMD, s)?;
+    let id = req_string(CMD, p, "id")?;
+    let color = match get(p, "color") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(c)) => Some(c.clone()),
+        Some(_) => return Err(bad(CMD, "`color` must be a colour name or null")),
+    };
+    lib.set_folder_color(&id, color.as_deref()).map_err(|e| bad(CMD, e))?;
     Ok(folder_json(lib, &id))
 }
 
@@ -187,7 +201,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "projects.list",
             "List projects",
             kept_doc!(
-                "{folder? (an id: the files in it; missing: every file)} → {folders: [{id, name, files, favorite, created}], files: [{path, folder, added, kind, favorite, exists}], favorites: [{type: folder | file, id}], folder}: the home screen's project library. Files stay where they are on disk"
+                "{folder? (an id: the files in it; missing: every file)} → {folders: [{id, name, files, favorite, created, color}], files: [{path, folder, added, kind, favorite, exists}], favorites: [{type: folder | file, id}], folder}: the home screen's project library. Files stay where they are on disk"
             ),
             false,
             list
@@ -195,7 +209,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "projects.createFolder",
             "New folder",
-            kept_doc!("{name} → the folder {id, name, files, favorite, created}. A name another folder has gets a number (\"Branding 2\")"),
+            kept_doc!("{name} → the folder {id, name, files, favorite, created, color}. A name another folder has gets a number (\"Branding 2\")"),
             false,
             create_folder
         ),
@@ -205,6 +219,15 @@ pub fn specs() -> Vec<CommandSpec> {
             kept_doc!("{id, name} → the folder. Refused when another folder has the name"),
             false,
             rename_folder
+        ),
+        spec!(
+            "projects.colorFolder",
+            "Folder color",
+            kept_doc!(
+                "{id, color (red | yellow | green | teal | purple; null or missing: none)} → the folder. Marks a folder with a colour on the home screen"
+            ),
+            false,
+            color_folder
         ),
         spec!(
             "projects.deleteFolder",

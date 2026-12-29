@@ -23,7 +23,7 @@ mod tools;
 #[cfg(test)]
 mod gradient_tests;
 
-pub use backend::{Attached, Backend, decode_data, page_children};
+pub use backend::{Attached, Backend, CallFailure, decode_data, page_children};
 pub use headless::Headless;
 pub use prompts::{PROMPTS, PromptArg, PromptDef};
 pub use resources::{COMMAND_TEMPLATE, COMMANDS_URI, DOC_URI, DesignDocument, MARKDOWN_TEMPLATE, NODE_TEMPLATE, design_documents};

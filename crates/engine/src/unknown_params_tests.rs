@@ -109,3 +109,20 @@ fn commands_that_cant_run_without_parameters_say_so() {
         assert!(s.execute(id, &json!({})).is_err(), "{id} ran without its parameters");
     }
 }
+
+/// A guessed command id names the command it probably meant, so the caller needn't list them all
+/// (#3930): a namespace or verb said another way, or a typo.
+#[test]
+fn a_guessed_command_names_the_one_meant() {
+    let mut s = Session::new();
+    for (guess, meant) in [("node.delete", "edit.delete"), ("page.create", "page.add"), ("node.crate", "node.create"), ("undo", "edit.undo")] {
+        let e = err(&mut s, guess, json!({}));
+        assert!(e.contains("did you mean") && e.contains(&format!("`{meant}`")), "{guess}: {e}");
+    }
+    // Nothing close: no guess.
+    let e = err(&mut s, "zzz.qqqqqq", json!({}));
+    assert!(e.contains("unknown command") && !e.contains("did you mean"), "{e}");
+    // An oversized id is refused without comparing it to every command (that would take minutes).
+    let e = err(&mut s, &"edit.".repeat(1 << 18), json!({}));
+    assert!(e.contains("unknown command") && !e.contains("did you mean"));
+}

@@ -32,6 +32,7 @@ pub mod restore;
 mod selection;
 mod sharing;
 pub mod tab_groups;
+pub mod watchface_preview;
 pub use assets::components;
 pub use assets::library;
 pub use assets::library_builtin;
@@ -49,6 +50,7 @@ pub use automation::params;
 pub use boards::board;
 pub use boards::board_grid;
 pub use boards::board_mermaid;
+pub use boards::board_own_templates;
 pub use boards::board_table;
 pub use boards::board_templates;
 pub use boards::timer_music;
@@ -131,8 +133,10 @@ mod session;
 mod view_state;
 
 pub use derived::{changed_nodes, normalize};
-pub use doc_state::{DocState, Footprint, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
-pub use error::{EngineError, Result, bad};
+pub use doc_state::{
+    DocState, Footprint, HOSTED_CLOSE, HOSTED_NAME, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview,
+};
+pub use error::{EngineError, MESSAGES, Refusal, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{
     ACCENT_PRESETS, AgentSettings, Clipboard, DEFAULT_ACCENT, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES,
@@ -157,6 +161,10 @@ pub struct Session {
     /// A command changed a preference that is kept at once (not only when the app quits): the app
     /// saves the preferences and clears this.
     pub prefs_unsaved: bool,
+    /// Where the host keeps your own board templates from one run to the next: the desktop app with
+    /// a settings folder. The browser, the CLI and the headless MCP server keep none, so the
+    /// templates saved there last while they run.
+    pub template_store: Option<board_own_templates::Store>,
     pub tool: tools::ToolState,
     pub ui_requests: Vec<UiRequest>,
     /// The interface's theme once the UI knows it ([`Session::set_ui_dark`]): new files get the
@@ -332,11 +340,15 @@ mod board_mindmap_tests;
 #[cfg(test)]
 mod board_more_shapes_tests;
 #[cfg(test)]
+mod board_own_templates_tests;
+#[cfg(test)]
 mod board_reshape_tests;
 #[cfg(test)]
 mod board_route_around_tests;
 #[cfg(test)]
 mod board_shape_fit_tests;
+#[cfg(test)]
+mod board_sort_tests;
 #[cfg(test)]
 mod board_stack_tests;
 #[cfg(test)]
@@ -676,6 +688,8 @@ mod multi_select_depth_tests;
 #[cfg(test)]
 mod nested_override_tests;
 #[cfg(test)]
+mod nested_prop_errors_tests;
+#[cfg(test)]
 mod node_create_tree_tests;
 #[cfg(test)]
 mod node_find_tests;
@@ -803,6 +817,8 @@ mod proto_run_tests;
 mod proto_tail_tests;
 #[cfg(test)]
 mod raw_tests;
+#[cfg(test)]
+mod refusal_keys_tests;
 #[cfg(test)]
 mod rename_content_tests;
 #[cfg(test)]

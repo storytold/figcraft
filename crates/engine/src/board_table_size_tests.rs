@@ -7,7 +7,7 @@ use figcraft_geom::Point;
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::board_table::active_cell;
+use crate::board_table::active_cells;
 use crate::tools::{PointerEvent, PointerKind};
 
 /// A board with a selected 2 × 3 table at the origin: 480 wide, its columns 160, its rows at
@@ -122,7 +122,7 @@ fn colours_go_on_the_table_or_the_cell_picked_in_it() {
     assert_eq!(s.selection(), [t]);
     let y = row_height(&s, t, 0) + 10.0;
     click(&mut s, Point::new(250.0, y));
-    assert_eq!((s.selection().to_vec(), active_cell(&s)), (vec![t], Some(a)));
+    assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], vec![a]));
     s.execute("board.setColor", &json!({"ids": [a], "color": "blue"})).unwrap();
     assert_eq!((fill(&s, a), fill(&s, b)), (1, 0));
     // A cell's text stands for it, as `board.table` answers with the texts.
@@ -134,7 +134,221 @@ fn colours_go_on_the_table_or_the_cell_picked_in_it() {
     assert_eq!(fill(&s, first), 1);
     // A click on the empty board ends it.
     click(&mut s, Point::new(900.0, 900.0));
-    assert_eq!(active_cell(&s), None);
+    assert!(active_cells(&s).is_empty());
+}
+
+fn click_with(s: &mut Session, p: Point, shift: bool, cmd: bool) {
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent { shift, cmd, ctrl: cmd, ..PointerEvent::at(kind, p.x, p.y, 1.0) }).unwrap();
+    }
+}
+
+/// The middle of cell `(r, c)` of the 2 × 3 table at the origin.
+fn at(s: &Session, t: NodeId, r: usize, c: usize) -> Point {
+    let y = if r == 0 { 10.0 } else { row_height(s, t, 0) + 10.0 };
+    Point::new(80.0 + 160.0 * c as f64, y)
+}
+
+/// A click on cell `(r, c)` of the 2 × 3 table, with Shift or Cmd/Ctrl held.
+fn pick(s: &mut Session, t: NodeId, (r, c): (usize, usize), shift: bool, cmd: bool) {
+    let p = at(s, t, r, c);
+    click_with(s, p, shift, cmd);
+}
+
+fn cell_at(s: &Session, t: NodeId, r: usize, c: usize) -> NodeId {
+    let d = s.doc().unwrap();
+    d.node(rows(d, t)[r]).unwrap().children[c]
+}
+
+#[test]
+fn shift_click_picks_the_range_from_the_first_cell() {
+    let (mut s, t, _) = table();
+    pick(&mut s, t, (0, 2), false, false);
+    pick(&mut s, t, (1, 1), true, false);
+    let range = vec![cell_at(&s, t, 0, 1), cell_at(&s, t, 0, 2), cell_at(&s, t, 1, 1), cell_at(&s, t, 1, 2)];
+    assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], range));
+    // The range starts from the same cell again, and shrinks.
+    pick(&mut s, t, (0, 1), true, false);
+    assert_eq!(active_cells(&s), [cell_at(&s, t, 0, 1), cell_at(&s, t, 0, 2)]);
+    // With nothing picked, a Shift-click picks just its cell.
+    s.escape().unwrap();
+    pick(&mut s, t, (1, 0), true, false);
+    assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], vec![cell_at(&s, t, 1, 0)]));
+}
+
+#[test]
+fn cmd_click_adds_and_takes_out_a_cell() {
+    let (mut s, t, _) = table();
+    pick(&mut s, t, (0, 0), false, false);
+    pick(&mut s, t, (1, 2), false, true);
+    let (a, b) = (cell_at(&s, t, 0, 0), cell_at(&s, t, 1, 2));
+    assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], vec![a, b]));
+    pick(&mut s, t, (0, 0), false, true);
+    assert_eq!(active_cells(&s), [b]);
+    // Shift goes on from the last cell picked.
+    pick(&mut s, t, (0, 1), true, false);
+    assert_eq!(active_cells(&s), [cell_at(&s, t, 0, 1), cell_at(&s, t, 0, 2), cell_at(&s, t, 1, 1), b]);
+    // A plain click picks one cell again.
+    pick(&mut s, t, (1, 0), false, false);
+    assert_eq!(active_cells(&s), [cell_at(&s, t, 1, 0)]);
+}
+
+#[test]
+fn the_picked_cells_take_a_colour_in_one_undo_step_and_escape_lets_them_go() {
+    let (mut s, t, _) = table();
+    pick(&mut s, t, (0, 0), false, false);
+    pick(&mut s, t, (1, 1), true, false);
+    pick(&mut s, t, (0, 2), false, true);
+    let picked = active_cells(&s);
+    assert_eq!(picked.len(), 5);
+    s.execute("board.setColor", &json!({"ids": picked, "color": "blue"})).unwrap();
+    let filled = |s: &Session, c: NodeId| !s.doc().unwrap().node(c).unwrap().fills.is_empty();
+    assert!(picked.iter().all(|c| filled(&s, *c)) && !filled(&s, cell_at(&s, t, 1, 2)));
+    // Escape lets them go, and the table stays selected; the next Escape is the usual one.
+    s.escape().unwrap();
+    assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], vec![]));
+    s.escape().unwrap();
+    assert!(s.selection().is_empty());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(picked.iter().all(|c| !filled(&s, *c)), "one undo step");
+}
+
+/// Escape during a drag of the table or a row's border cancels the drag, cells picked or not: the
+/// release that follows changes nothing, and the picked cells stay.
+#[test]
+fn escape_cancels_a_drag_before_it_lets_the_picked_cells_go() {
+    let (mut s, t, _) = table();
+    pick(&mut s, t, (0, 0), false, false);
+    pick(&mut s, t, (1, 1), true, false);
+    let picked = active_cells(&s);
+    let ev = |kind, p: Point| PointerEvent::at(kind, p.x, p.y, 1.0);
+    let row = row_height(&s, t, 0);
+    let (cell, border) = (at(&s, t, 1, 2), Point::new(50.0, row));
+    for (from, to) in [(cell, Point::new(300.0, 300.0)), (border, Point::new(50.0, row + 80.0))] {
+        s.pointer(&ev(PointerKind::Down, from)).unwrap();
+        s.pointer(&ev(PointerKind::Move, from.midpoint(to))).unwrap();
+        s.pointer(&ev(PointerKind::Move, to)).unwrap();
+        s.escape().unwrap();
+        s.pointer(&ev(PointerKind::Up, to)).unwrap();
+        let n = s.doc().unwrap().node(t).unwrap();
+        assert_eq!((n.transform.translation().x, n.transform.translation().y), (0.0, 0.0), "the table stays put");
+        assert_eq!(row_height(&s, t, 0), row, "the row keeps its height");
+        assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], picked.clone()));
+    }
+    // With no gesture under way, Escape lets the cells go.
+    s.escape().unwrap();
+    assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], vec![]));
+}
+
+/// A Cmd/Ctrl click right after a click on the same cell comes as a double-click: it still takes
+/// the cell out of the pick, and types in nothing.
+#[test]
+fn a_quick_cmd_click_after_a_click_toggles_the_cell() {
+    let (mut s, t, _) = table();
+    pick(&mut s, t, (0, 0), false, false);
+    let p = at(&s, t, 0, 0);
+    for kind in [PointerKind::Down, PointerKind::DoubleClick] {
+        s.pointer(&PointerEvent { cmd: true, ctrl: true, ..PointerEvent::at(kind, p.x, p.y, 1.0) }).unwrap();
+    }
+    assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], vec![]));
+    assert!(s.ds().unwrap().text_edit.is_none());
+}
+
+/// A quick Cmd/Ctrl click whose press came along with its double-click (no press of its own)
+/// still takes the cell out of the pick.
+#[test]
+fn a_cmd_double_click_without_its_press_toggles_the_cell() {
+    let (mut s, t, _) = table();
+    pick(&mut s, t, (0, 0), false, false);
+    let p = at(&s, t, 0, 0);
+    s.pointer(&PointerEvent { cmd: true, ctrl: true, ..PointerEvent::at(PointerKind::DoubleClick, p.x, p.y, 1.0) }).unwrap();
+    assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], vec![]));
+    assert!(s.ds().unwrap().text_edit.is_none());
+}
+
+/// A layer over a cell of the selected table takes Shift-clicks there as usual; the cells it
+/// leaves showing still take them.
+#[test]
+fn shift_click_on_a_layer_over_the_table_selects_it() {
+    let (mut s, t, _) = table();
+    let sticky = NodeId(s.execute("board.sticky", &json!({"x": 400, "y": 0})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    pick(&mut s, t, (0, 0), false, false);
+    pick(&mut s, t, (1, 1), true, false);
+    assert_eq!(active_cells(&s).len(), 4);
+    let over = Point::new(440.0, at(&s, t, 0, 2).y);
+    assert!(s.doc().unwrap().world_bounds(sticky).unwrap().contains(over), "the sticky covers the cell there");
+    click_with(&mut s, over, true, false);
+    assert_eq!(s.selection(), [t, sticky]);
+}
+
+/// An empty, unfilled frame over the table in the same parent frame takes Shift-clicks there as
+/// usual (a Shift-click hits its bounds); the cells it leaves showing still take them, and so does
+/// the cell under it for a Cmd/Ctrl-click, which picks through the frame.
+#[test]
+fn shift_click_on_an_unfilled_frame_over_the_table_selects_it() {
+    let (mut s, t, _) = table();
+    let id = |v: Value| NodeId(v["id"].as_u64().unwrap());
+    let parent = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 1000, "height": 600})).unwrap());
+    s.execute("node.reparent", &json!({"ids": [t], "parent": parent})).unwrap();
+    let over = at(&s, t, 0, 2);
+    let frame = id(s
+        .execute("frame.create", &json!({"parent": parent, "x": over.x - 40.0, "y": 0, "width": 80, "height": 20, "props": {"fills": []}}))
+        .unwrap());
+    assert!(s.doc().unwrap().node(frame).unwrap().fills.is_empty(), "the frame is unfilled");
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    pick(&mut s, t, (0, 0), false, false);
+    pick(&mut s, t, (1, 1), true, false);
+    assert_eq!(active_cells(&s).len(), 4);
+    pick(&mut s, t, (1, 2), true, false);
+    assert_eq!((s.selection().to_vec(), active_cells(&s).len()), (vec![t], 6), "an exposed cell extends the pick");
+    // Cmd/Ctrl picks deep, through the unfilled frame, so it toggles the (picked) cell under it.
+    click_with(&mut s, Point::new(over.x, 10.0), false, true);
+    assert_eq!((s.selection().to_vec(), active_cells(&s).len()), (vec![t], 5), "a Cmd/Ctrl-click through the frame toggles");
+    click_with(&mut s, Point::new(over.x, 10.0), true, false);
+    assert_eq!(s.selection(), [t, frame]);
+}
+
+/// A quick Cmd/Ctrl click on a row's border whose press came along with its double-click leaves no
+/// resize going once the button is up.
+#[test]
+fn a_cmd_double_click_on_a_border_leaves_no_resize_going() {
+    let (mut s, t, _) = table();
+    pick(&mut s, t, (0, 0), false, false);
+    let row = row_height(&s, t, 0);
+    let p = Point::new(50.0, row + 1.0);
+    assert!(crate::board_table::border_at(s.doc().unwrap(), &[t], p, 1.0).is_some(), "on the border");
+    s.pointer(&PointerEvent { cmd: true, ctrl: true, ..PointerEvent::at(PointerKind::DoubleClick, p.x, p.y, 1.0) }).unwrap();
+    assert!(matches!(s.tool.gesture, crate::tools::Gesture::None), "no gesture going");
+    assert!(s.ds().unwrap().interaction.is_none(), "no interaction open");
+    assert_eq!((row_height(&s, t, 0), s.selection().to_vec()), (row, vec![t]));
+    assert!(s.ds().unwrap().text_edit.is_none());
+}
+
+/// Escape after a press on a cell: the release in place picks nothing, and the range stays.
+#[test]
+fn escape_drops_a_pending_cell_pick() {
+    let (mut s, t, _) = table();
+    pick(&mut s, t, (0, 0), false, false);
+    pick(&mut s, t, (1, 1), true, false);
+    let picked = active_cells(&s);
+    let p = at(&s, t, 1, 2);
+    s.pointer(&PointerEvent::at(PointerKind::Down, p.x, p.y, 1.0)).unwrap();
+    s.escape().unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, p.x, p.y, 1.0)).unwrap();
+    assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], picked));
+}
+
+/// Shift or Cmd/Ctrl off the selected table's cells still changes the selection as usual.
+#[test]
+fn modified_clicks_off_the_table_still_select() {
+    let (mut s, t, _) = table();
+    let sticky = s.execute("board.sticky", &json!({"x": 900, "y": 0})).unwrap();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    let sticky = NodeId(sticky["id"].as_u64().unwrap());
+    let c = s.doc().unwrap().world_bounds(sticky).unwrap().center();
+    click_with(&mut s, c, true, false);
+    assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t, sticky], vec![]));
 }
 
 #[test]
@@ -145,7 +359,7 @@ fn selecting_away_and_back_forgets_the_picked_cell() {
     // Through a command (the layers panel uses it) and through the session directly.
     for away in [true, false] {
         click(&mut s, Point::new(250.0, y));
-        assert!(active_cell(&s).is_some());
+        assert!(!active_cells(&s).is_empty());
         if away {
             s.execute("select.set", &json!({"ids": [text]})).unwrap();
             s.execute("select.set", &json!({"ids": [t]})).unwrap();
@@ -153,7 +367,7 @@ fn selecting_away_and_back_forgets_the_picked_cell() {
             s.set_selection(vec![NodeId(text.as_u64().unwrap())]);
             s.set_selection(vec![t]);
         }
-        assert_eq!((s.selection().to_vec(), active_cell(&s)), (vec![t], None));
+        assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], vec![]));
     }
 }
 
@@ -164,7 +378,7 @@ fn a_selected_table_still_drags_and_a_drag_picks_no_cell() {
     let n = s.doc().unwrap().node(t).unwrap();
     assert_eq!((n.transform.translation().x, n.transform.translation().y), (50.0, 100.0));
     assert_eq!(n.board, Some(BoardItem::Table));
-    assert!(active_cell(&s).is_none());
+    assert!(active_cells(&s).is_empty());
 }
 
 #[test]

@@ -49,7 +49,10 @@ stays connected. What agents ask the window to read or write is confined to the 
 page (shown with the `AI-MCP` flag; once set, they apply without it too), unless the app was started
 with automation roots of its own, which apply instead; agents can't change these settings
 (`pref.agents` refuses every request from an agent or the control channel), and the
-`agent_folders` tool tells an agent where it may work. A call that finds FigCraft closed follows
+`agent_folders` tool tells an agent where it may work.
+
+Connecting a client and listing tools, prompts or resources leaves a closed app closed.
+A tool call or explicit resource read that finds FigCraft closed follows
 *When FigCraft is closed* (on the same page with the `AI-MCP` flag; start it by default): `launch`
 starts it and waits for it, `headless` serves a session without a window instead (in the agent
 folders, or the automation roots given to `mcp`), and `error` answers with an error that asks to
@@ -105,6 +108,14 @@ connection shows the app's per-launch token first: `--attach` reads it from the 
 wrote for that port (or `FIGCRAFT_CONTROL_TOKEN`; see [control-protocol.md](control-protocol.md)). The app takes up
 to 60 s over each request; `--timeout SECONDS` (1–600) raises that for a client that sends big
 batches: `figcraft-cli mcp --attach 7979 --timeout 300`. Headless has no such limit.
+
+`save_file` in the open window or an attached app can take longer than that. A `.figcraft` save
+is written on the app's worker thread, so when its reply is lost or comes too late while the file
+is still being written, `save_file` keeps asking the app how that save went (`save.status`, see
+[control-protocol.md](control-protocol.md)) for up to 10 more minutes, then returns its real
+outcome. Allow for that wait when you set your own deadline for the call. If the app still can't
+say by then, `save_file` fails and asks you to check the file before saving again. A save that was
+refused, failed while writing, or never started fails at once.
 
 While an attached agent works, the app shows where, as it shows a person in a live session: its
 avatar, in a colour of its own and named as its comments are signed ("Claude (agent)", see
@@ -227,7 +238,8 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   path or as a link's target, since Windows trims it where it looks a name up.
 - **The network:** confined calls cannot reach a FigCraft or plugin server, except for
   `collab.join`, `collab.publish` and `collab.share` to a server explicitly allowed with
-  `--automation-allow-server` (below), and `collab.reconnect` of a session on such a server. Hosting a file (`collab.host`, `collab.share {via: "local"}`), team
+  `--automation-allow-server` (below), and `collab.reconnect` of a session on such a server. Hosting a file (`collab.host`, `collab.share {via: "local"}` or `{via: "private"}`), letting
+  people into a private session the window already hosts (`collab.invite`, `collab.admit`, `collab.decline`, `collab.outside`), team
   libraries on a server (`library.check` refuses, and `library.updates` / `library.list` report the
   refusal for each instead of the last version fetched), plugin directories and plugins' web requests remain refused with
   `automation roots are set: commands don't reach the network …`. The app started with the flags
@@ -238,13 +250,19 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   it. Give only roots you would let the agent's files go to.
 - **Joining and publishing on one approved server:** add one or more
   `--automation-allow-server wss://figcraft.example.com/` flags. Each URL must be a `ws://` or
-  `wss://` server address with no query or key. A join link, or the server address of
+  `wss://` server address with no query or key, except the certificate pin below. A join link, or the server address of
   `collab.publish {server}` and `collab.share {via: "online", server?}`, is accepted only when its
   parsed scheme, host and port match an allowed server and its path is within that server's path
   prefix. These are the only newly permitted network operations. A server that takes files only
   with its key gets it in the publish address (`wss://figcraft.example.com/?key=…`) or in `key`,
   never in the allowlist. Hosting on this computer or the local network, team libraries and plugin
   directories remain blocked. Without this flag the network remains blocked, as before.
+
+  A session an app hosts with its own certificate (a private session, `collab.host` on the network)
+  has `cert=…` in its invite link. Allow it with that pin:
+  `--automation-allow-server "wss://192.168.1.20:47900/?cert=<the link's cert>"`. Only that one
+  certificate is then allowed there, and it is new each time the app starts sharing, so the flag
+  changes with it. An address without the pin never allows such a link.
 
   A confined session publishes the document it has open, which it can only have opened from inside
   its read roots: `open_file`, then `collab.publish {server: "wss://figcraft.example.com/?key=…"}`,
@@ -632,7 +650,8 @@ whatever FigCraft's settings say, as above.
   `start`/`end` raises or lowers only those chars; it wins over the layer's `sups` / `subs`
   features, which move onto the chars the first time a position is set.
 - **Icon libraries** (desktop): `icons.libraries` lists the openly licensed icon sets FigCraft
-  can download (Phosphor Icons, Bootstrap Icons and Hugeicons Free, all MIT), whether each is downloaded, and
+  can download (Phosphor Icons, Bootstrap Icons, Hugeicons Free and Tabler Icons under MIT,
+  plus Lucide under ISC and MIT), whether each is downloaded, and
   whether downloading them is allowed (`{allowed, libraries: [{id, name, licence, variants,
   installed, state?}]}`). `icons.download {library}` downloads one in the background: a pinned npm
   archive, checked against its size and sha256, unpacked into FigCraft's icons folder. Like
@@ -643,7 +662,8 @@ whatever FigCraft's settings say, as above.
   vector layers centred on the point (default: the middle of the view), `size` px wide (default
   24) and drawn in `color` (default black), and selects it (`{id}`). Variants: Phosphor
   `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`; Hugeicons Free
-  `regular` (Stroke Rounded). For example, after `icons.download {"library":"hugeicons"}` finishes,
+  `regular` (Stroke Rounded). Tabler (`tabler`) offers `regular` for outlines and `fill` for filled icons.
+  Lucide (`lucide`) has `regular`. For example, after `icons.download {"library":"hugeicons"}` finishes,
   `icons.search {"library":"hugeicons","query":"home"}` lists matching names and
   `icons.insert {"library":"hugeicons","name":"home-01"}` places one. FigCraft reads the SVG
   shapes from the free package without running its code and stores its MIT licence beside the icons.
@@ -920,8 +940,9 @@ It searches strict descendants of `root`, or the current page without one, in st
 `name`, `text` (text layers only) and `component` (instances by their main component's name) are
 case-insensitive literal substrings; `type` is a canonical layer type, case-insensitive. All
 filters must match. The result is `{"ids": [...], "total": N}`: at most `limit` ids (default 100,
-0 to 10000), with every match counted in `total`; `limit: 0` counts only. A root on another page
-works without switching pages. Unknown roots or types and invalid limits are errors. In a batch,
+0 to 10000), with every match counted in `total`; `limit: 0` counts only. Without a root the
+result also has `page: {id, name, otherPages}`: the page searched and how many pages were not, so a
+layer elsewhere isn't taken for missing. A root on another page works without switching pages. Unknown roots or types and invalid limits are errors. In a batch,
 a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 
 ## Tools
@@ -1170,6 +1191,12 @@ one undo step and returns the ids it made:
   (`sticky` or a `board.shape` kind) makes that kind instead: a shape after a shape keeps its
   size, a shape after a sticky is a new shape's size (the app's picker on a "+" let go on empty
   board).
+- `board.sort {by: color|author|stamps, ids?}` → `{id}` moves two or more stickies on the current
+  board page into a new section to their right. Each colour, author or attached stamp count
+  (including zero) gets a labelled group; a colour is the one a sticky shows. Omit `ids` to sort
+  the selection (stamps and stickers on the selected stickies may be selected too; they go with
+  their stickies), or use **Sort** in the bar above the selected stickies. Given `ids` must all be
+  stickies. One undo restores their original positions.
 - `board.stack {ids?}` → `{id, count, stickies}`: the stickies and sticky stacks given (or
   selected) as one stack (`{type: stack, layout?: fan}`) where the first one is: a frame holding the
   stickies, bottom first, piled 6 units below and right of each other, with a badge counting them
@@ -1276,9 +1303,12 @@ one undo step and returns the ids it made:
 - `board.link {url, x?, y?, parent?}` → `{id, url}`: a link card (`link` with its `url`, one `http` or
   `https` address): a white card holding the address as its title and the site under it, 320 wide,
   centred in the view by default. One undo step.
-- `board.linkPreview {id?}` → `{id, title, site, picture}`: reads the card's page and shows the title,
-  site name and picture its head names (its sharing tags, else its `<title>`), the picture above the
-  title. Only the desktop app reads pages (10 seconds at most, 4 MB at most, no cookies); the browser
+- `board.linkPreview {id?}` → `{id, title, description, site, picture}`: reads the card's page and shows the title,
+  description, site name and picture its head names (its sharing tags, else its `<title>` and its
+  `description` meta tag), the picture above the title and the description as one line under it,
+  ending in an ellipsis when it is longer (`description` is `null` when the page has none). Run again
+  (Refresh preview in the bar over one card) it updates the card to what the page says now, and takes
+  the description line out when the page no longer has one. One undo step. Only the desktop app reads pages (10 seconds at most, 4 MB at most, no cookies); the browser
   build, scripts without the network and a server with automation roots refuse with a reason and leave the card as it was.
 - `board.openLink {id?}` → `{id, url}`: asks the app to open the card's page in the browser.
 - `board.shape {shape, x, y, width?, height?, text?, color?, parent?}` → `{id, text}`: a shape with centred,
@@ -1392,10 +1422,23 @@ one undo step and returns the ids it made:
   their line, mind map nodes as their text colour (a board colour in its deeper shade).
   `board.setStyle {ids?, shape?, fontSize?, style?: straight|elbow|curved, startCap?,
   endCap?}`: a shape's outline and text size, a connector's routing and arrowheads.
-- `board.templates` → `[{id, name, description, width, height}]` lists the built-in templates:
-  `retrospective brainstorm weeklyPlanner flowChart kanban`. `board.template {name, x?, y?}` →
-  `{name, ids}` places one (its top-left at `x`, `y`; centred in the view without them) as ordinary
-  sections, stickies, shapes, connectors and text, selected, in one undo step.
+- `board.templates` → `[{id, name, builtIn, description?, width, height, warning?}]` lists the
+  built-in templates (`retrospective brainstorm weeklyPlanner flowChart kanban`), then your own
+  (`builtIn: false`; one that can't be read has a `warning` and no size, and one without a name is
+  listed under the id `#n`, its place in the list). `board.template {name, x?,
+  y?}` → `{name, ids}` places one (its top-left at `x`, `y`; centred in the view without them) as
+  ordinary sections, stickies, shapes, connectors and text, selected, in one undo step; your own
+  are placed as a paste places a copy, connectors joined to the copies.
+- `board.saveTemplate {name, ids?, replace?}` → `{name, layers, kept, warnings?}` saves the
+  selection (or `ids`) as your own template, kept with the preferences: a name of 1–80 characters
+  that isn't a built-in template's or of the form `#n`, `replace: true` to save over one of yours
+  with that name (in any case), at most 2,000 layers and 2 MB saved (images included), and at most
+  32 MB for all your templates together. A headless session and the browser don't keep the
+  preferences: their templates last while they run, and the result says `kept: "session"` (the
+  desktop app's says `"preferences"`, and checks the name and size against the templates kept
+  now, another window's included). An image that can't be read, or that the file doesn't have,
+  is left out and named in `warnings`. `board.deleteTemplate {name}` → `{name}` removes one of
+  yours, by its name or its `#n` id.
 - `board.mermaid {source, x?, y?}` → `{direction, ids, nodes: {diagram id: layer id}, connectors}`
   (the `mermaid_to_board` tool): a Mermaid flowchart (`flowchart` or `graph`, then `TD`, `TB`, `BT`,
   `LR` or `RL`) placed as shapes with text joined by connectors, ranked along its direction (top-left
@@ -1432,7 +1475,7 @@ one undo step and returns the ids it made:
   `node.set {id, props: {characters}}` changes a cell. A cell's row grows with its text. `board.tableEdit {id?, action: addRow|addColumn|removeRow|removeColumn|resizeColumn|resizeRow,
   index?, size?}` → the same answer: `index` is where the new row or column goes, which one goes or
   which column `resizeColumn` sizes to `size` wide (default the last; the table grows or shrinks
-  with it, and each column keeps at least 40), or which row `resizeRow` makes at least `size` tall (the line under it included; it still grows with its text, and keeps at least 41); `id` may be the table or any layer in it. `board.setColor {ids, color}` colours a cell through its text id from `cells`, or every cell through the table's id.
+  with it, and each column keeps at least 40), or which row `resizeRow` makes at least `size` tall (the line under it included; it still grows with its text, and keeps at least 41); `id` may be the table or any layer in it. `board.setColor {ids, color}` colours a cell through its text id from `cells`, several cells at once (in one undo step) through several of those ids, or every cell through the table's id. On the canvas, with the table selected, a click picks a cell, a Shift-click the rectangle of cells from the anchor cell (the one last clicked or Cmd/Ctrl-clicked into the pick; further Shift-clicks grow or shrink the rectangle from it, and when a Cmd/Ctrl-click takes it out, the cell picked last of those left becomes the anchor) to it, and a Cmd/Ctrl-click adds a cell or takes it out (also with `pointer {kind: click, shift}` or `{cmd}`); every picked cell is outlined, the bar's colours go on all of them, and Escape lets them go before it deselects the table.
 - Tools for `pointer`: `tool.sticky {color?}`, `tool.shape {shape?}`, `tool.connector {style?: straight|elbow|curved}`
   (drag from one object to another), `tool.marker {color?}`, `tool.highlighter {color?}`,
   `tool.pens {save?, tool?, use?, remove?}` (up to three saved Marker or Highlighter inks, kept with the preferences: `save: true` keeps the ink in hand in the next free slot, `save: 1`–`3` into that slot (one in use, which it replaces, or the next free one; the ink another pen keeps is refused), `tool` naming whose ink; `use: n` takes up that pen's tool and ink; `remove: n`; returns `{pens: [{slot, tool, color, weight}], active?}`), `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp? | sticker? | component?, library?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
@@ -1918,6 +1961,21 @@ right, left) and `oneSided`.
 
 ### Prototypes
 
+A Navigate destination is a node ID anywhere in the open document. Use `page.list` and
+`get_node` to distinguish equally named frames. In a CLI script or through MCP's
+`run_command`, use the same IDs even if the editor is showing a different page.
+
+- Add a click from layer 12 to frame 37 with `proto.interaction.add {"id":12,"dest":37}`.
+  Keep the returned `index` (0 in this example).
+- Inspect `interactions[0].actions[0].dest` on the source with `get_node` or `node.get {"id":12}`.
+- Retarget just that action with `proto.action.set {"id":12,"index":0,"path":[0],"action":{"type":"navigate","dest":45}}`.
+- Remove the interaction with `proto.interaction.remove {"id":12,"index":0}`.
+
+The player keeps the starting page's device, background and responsive sizing across pages.
+Back follows the same history. Preview only moves the editor along with playback when Follow
+is enabled. To reveal a destination explicitly, run `page.select` with its page ID,
+`select.set` with the frame in `ids`, then `view.zoomSelection`.
+
 Interactions are `proto.interaction.add` / `set` / `remove` / `clear` (a navigate action can keep
 the scroll position with `preserveScroll: true`; `{type: "scrollTo", dest, offset?: [x, y]}` stops
 the layer that far from the top-left of the innermost frame scrolling it, e.g. below a fixed
@@ -1958,7 +2016,11 @@ FigCraft plays videos without sound, so mute is state only. Without `index` it s
 fill of the layers and reads the first; `index`, the fill's place among the layer's fills as the
 `fill.*` commands count it, sets or reads only that fill and is refused when it isn't a video fill.
 The presenter's `ui.inspect` lists the video fills on screen under `videos` (`id`, `fill`, `time`,
-`playing`, `muted`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
+`playing`, `muted`). A page's Motion timeline (keyframes and clips, `motion.*`) plays in the
+presenter and the preview pane on the player's copy, from when a screen shows (an overlay's from
+when it opens), stepping at the timeline's fps and starting over when it loops (else holding its
+end); showing another screen leaves it, and the file never changes. `ui.inspect` lists them under
+`timelines` (`root`, `timeMs`, `loop`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
 a variable) or `{op: {op, args}}` with `add` (text joins when a string is involved), `subtract`,
 `multiply`, `divide`, `equals`, `notEqual`, `less`, `lessOrEqual`, `greater`, `greaterOrEqual`,
 `and`, `or`, `not` and `negate`; `{inMode: {variable, mode}}` reads a variable's value in one mode
@@ -2209,9 +2271,11 @@ most when it can't be reached).
 - `library.relink {library? (an enabled library; all of them when omitted)}` links the frames a REST
   import made of instances of library components: each keeps its component's library key, and
   becomes an instance of the component with that key in the library (published from a REST import
-  of the library file, which keeps its mains' keys), copied in; overrides are found by comparing
-  values, and the instance's text and boolean values come back as property values (read from the
-  frame's layers, so an edit made after the import stays). One undo step → `{linked, unlinked,
+  of the library file, which keeps its mains' keys), copied in. The importer keeps the main
+  layer id within each keyed component. Relinking uses it to match renamed text and swapped
+  icons before comparing values. Files imported without these ids still use layer names. The
+  instance's text and boolean properties come from the frame's layers, so an edit made after
+  import stays. One undo step → `{linked, unlinked,
   skipped: [{id, name, error}] (libraries that couldn't be read)}`; `unlinked` counts the frames
   still waiting once the libraries it ran on are done, so with one library named it includes frames
   another enabled library has. Refused while no library is enabled. A build pipeline does it in one step:
@@ -2236,7 +2300,11 @@ most when it can't be reached).
   its name when one layer on each side has it. The default variant (`instance.create` with a set, the Assets
   thumbnail) is the one in the set's top-left corner; `component.editProperty {name, default}`
   moves the chosen variant there, `{name, index}` reorders variant properties (the variants'
-  names follow). `component.properties` on a set reports `conflicts`: variants sharing one
+  names follow). The same `{name, index}` moves a boolean, text, instance swap or slot
+  property: `index` is its zero-based place among those properties only (variant properties stay
+  listed first), every variant of a set and every instance take the new order, and an `index`
+  alone changes nothing but the order. When a variant property has the same name, `name` means
+  the variant one unless `shared: true` is given. `component.properties` on a set reports `conflicts`: variants sharing one
   combination of values, and `malformed`: variants whose name isn't a list of `Property=Value`
   pairs (such as `Busy`) or that names a property twice, whose values can't be chosen until they
   are renamed. Deleting the last variant property names every variant `Default`. A set with
@@ -2682,7 +2750,9 @@ versions are named "Version N"), `version.list {layer?}` (oldest first; `time` i
 name and the comments stay, comments on layers the version lacks staying where they were, and the
 design it replaces is first kept as an autosave unless a version of it was just saved or restored),
 `version.rename {id | index, name, description?}` (a titled autosave becomes a named version),
-`version.delete {id | index}` and
+`version.delete {id | index}`, `version.delete {auto: true, olderThan?}` (deletes every autosave
+when the age is omitted, or those at least `olderThan` days old when given a nonnegative number; named versions stay;
+returns `{deleted}`) and
 `version.duplicate {id | index}` (opens the version's design as a new document tab, without its comment threads).
 
 To list a layer's history, pass `{"command":"version.list","params":{"layer":42}}` to
@@ -2702,13 +2772,17 @@ for the current file) and each change is a layer added, removed or changed, page
 gestures are refused until `version.restore` keeps it or `version.exitPreview` goes back. Saving,
 closing or saving a version ends the preview first, and `version.list` marks the shown version
 `previewing`. Indexes are validated
-(a negative or out-of-range index is an error). A file keeps at most 100 versions.
+(a negative or out-of-range index is an error). A file keeps at most 100 versions: a full history
+drops its oldest autosave to take a new version, and refuses one only when all 100 are named
+(a shared branch's history refuses it when full; see Branches).
 `version.autosave` saves an automatic checkpoint (`auto: true`, named "Autosave") when the document
 has unsaved changes since its last version; the app runs it every 30 minutes for each open document,
 and a file keeps the newest 20 autosaves (user versions are never dropped for them). Merging a
-branch adds the main file as it was (an autosave, when it changed since its last version) and then
-`Merged “<branch>”`. `file.versionHistory` returns the same list and opens the panel in the app.
-Versions stay with the person who saved them: in a live session they aren't shared.
+branch keeps the current main design in history, reusing its checkpoint when available, and adds
+`Merged “<branch>”`. If both designs cannot fit, the merge is refused and any active version preview
+stays open. `file.versionHistory` returns the same list and opens the panel in the app.
+The main file's version history and private branch histories stay local. On servers that
+synchronize branch histories, everyone in the session can see a shared branch's versions.
 
 ### Branches
 
@@ -2752,10 +2826,15 @@ branches). Driven with `run_command`:
 Each branch keeps its own version history: on a branch tab, `file.saveVersion`, `version.autosave`
 and the `version.*` commands (list, preview, restore, rename, delete, duplicate) act on the
 branch's versions, which are saved in the file with the branch and stay with it when it is merged
-or archived.
+or archived. On a branch shared in a live session, deleting a version deletes it for everyone,
+including a version someone else named after your copy of the history was last updated. To avoid
+deleting such a version, that history refuses `version.delete {auto: true}`, so delete autosaves
+by `id` or `index`. When the history is full, `file.saveVersion` is refused rather than dropping
+an autosave. Both restrictions also apply while reconnecting and when a merged or archived
+shared branch is reopened.
 
-In a live session branches work the same way and stay with the person who made them (others
-don't see them). A branch made in the session makes its ids in your own client space, far above
+In a live session, other participants can open shared branches. Private branches stay with the
+person who made them. A branch made in the session makes its ids in your own client space, far above
 the ids the main file makes, so the session server takes them. Everyone's edits on main while the
 branch is open are main's changes in the review (against the branch's own base), and conflicts
 with them are resolved as offline. `branch.merge` is one edit of the session document: everyone
@@ -2847,7 +2926,8 @@ only: a host stops hosting it, a guest leaves it.
   (20 symbols, carrying this machine's IPv4 address, the port and the session's secret; `bind:
   "local"` keeps it to this machine); it has an edit code, a view-only code and a comment code
   (`share` lists all three, each with its link), and `access` picks which one `code`, `link` and
-  `url` are, as online. **Calling it publishes the
+  `url` are, as online. `port` and `bind` say where this app hosts the document: without
+  `via: "local"` (or `"private"`, below) it would go online, so they are refused. **Calling it publishes the
   document to a server other people run: do it only when asked to share.** `collab.stop {}` stops
   the sharing. Local: the session ends for everyone (`{ended: true}`). Online: `{ended: false,
   shared: false}`: the others' links and codes are revoked and they are disconnected at once (with
@@ -2975,7 +3055,7 @@ only: a host stops hosting it, a guest leaves it.
   access (edit|view|comment), readOnly (the active document can't be edited now: view only,
   comment only, or being published), published (a file you published: {server, file, name, edit, view, owner, expires}),
   code (the join code to give others when the document was shared with `collab.share`, else
-  null), share ({via: online|local, access, shared, editCode, viewCode, commentCode, editLink, viewLink,
+  null), share ({via: online|local|private, access, shared, editCode, viewCode, commentCode, editLink, viewLink,
   commentLink}, or
   null; `shared: false`: your file on a server, not shared now),
   hosting (what the server of the file you're in says: {open, operator, terms, idleDays, maxFileMb,
@@ -2999,6 +3079,53 @@ only: a host stops hosting it, a guest leaves it.
   pointer. Your selection, page and view go out by themselves when they change.
 - `collab.follow {client}` follows that person's viewport; `collab.follow {}` stops (so does any
   pan or zoom of your own, or Escape).
+- `collab.share {via: "private", access?, port?, bind?}` hosts the active document privately: always
+  encrypted, no server, no join code, and nobody gets in until you let them. `collab.peers` then has
+  `private: {waiting: [{id, name, address, access, code, showsCode}], invites: [{id, access, link,
+  url, near}]}` (the invites nobody has used), and `link` is the latest of them, with
+  its access in `share.access` (both null once every invite is used). While automation roots confine
+  the app, `waiting`, `invites`, `link` and `url` are null: an invite is a secret for one person.
+  `collab.invite {access?: "edit" | "comment" | "view"}` makes another → `{invite, access, link, url, near}`: each is
+  for one person and works once. `near` is null, or while other networks can join (`collab.outside`)
+  `{link, url}`: the same invite with this computer's own address, for someone on its network.
+  `collab.admit {request}` lets in who waits as `request` (an `id` in
+  `waiting`), `collab.decline {request}` turns them away and ends their invite; both return
+  `{request, name, admitted}`. `collab.admit` fails, and says why, when they didn't get in: they
+  stopped waiting, someone at their address was removed, or the session is full. `collab.decline`
+  fails when the session knew they had stopped waiting (nothing is turned away then, and their invite
+  stays valid). It learns that only at its next word to them, some seconds after they hung up:
+  declined before that, their invite ends as if they still waited, so make another
+  (`collab.invite`). Either fails when the session doesn't answer within two seconds, and then nothing is done, now or
+  later: whoever waits still does. So does `collab.invite`. An option given as `null`, a list or an object is refused in the commands that share (`collab.share`, `collab.host`,
+  `collab.publish`, `collab.invite`, `collab.outside`), and nothing is shared: leave an option out for its default. So are parameters that aren't an object, except
+  `params: null` in `run_command` and `batch`, which is the same as leaving `params` out: the
+  defaults, so `collab.share` goes online. A name is whatever
+  was typed, without the characters that can't be seen: have the person read out the code their app shows and compare it with `code`. Theirs is
+  `sessionCode` in their `collab.peers` while they join: always read it from `sessions[]`, in the
+  entry whose `session` is the id `collab.join` returned. The top-level `sessionCode` is the open
+  file's session, which may be another one (a session the file was in already, or a later join).
+  `showsCode` false: their app is from before private sessions and shows none. FigCraft 0.19.0 and
+  later can join. `collab.outside {on?}` (default true) asks the home router to let people on other
+  networks reach the session, which opens that port to the internet while it is on; `private.outside`
+  then is `{status: "off" | "asking" | "open" | "failed" | "kept", address?, reason?, port?, router?}`, and the invites not
+  used yet name the open address (`kept`: the router at `router`, its address on your network, didn't
+  remove outside port `port`, so remove the FigCraft entry for that port in its settings; it stays
+  `kept` until a private session of this app, this one or another, opens that same port on that
+  router). Turned off, or closed by the router, it turns away whoever came that way and still waits
+  (their invite stays valid); people already let in stay. A `collab.outside` request that
+  is refused changes nothing, so what was open stays open: `{"on": "false"}` (`on` must be `true` or
+  `false`), no private session, or automation roots that confine the app. An attempt to open that
+  fails is different: it leaves other networks closed, also when they were open before, with status
+  `failed` (or `kept`, when the router still has a port of an earlier attempt). So don't take an error for closed: to let
+  nobody else in that way, send `{"on": false}` and read `private.outside.status` in `collab.peers`. `off` and `failed`: closed. `asking` and `open`: not
+  closed. `kept`: the session lets nobody in that way any more, but the router may still have the
+  port open. After `{"on": false}` the status is `off` at once, and becomes `kept` a moment later if
+  the router didn't remove the port (within some 10 seconds, longer if it was still busy with an earlier request). Quitting the app waits for
+  the router to close the port, at most 8.5 seconds; a port it kept, or gave no word on by then, is told at the next start. The router
+  leads people to one of ports 47901 to 47916, on which the session listens only while this is on; `port`
+  can't name one of them for a session on the network. While
+  automation roots confine the app, `collab.invite`, `collab.admit`, `collab.decline` and
+  `collab.outside` are refused, whatever servers are allowed.
 - `collab.removePerson {client}` removes that person from the session: they are told the session
   is over for them (they keep their copy and don't reconnect), and their address can't join the
   file again while the session runs. Only the person hosting, or the owner of a
@@ -3388,7 +3515,10 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
 
 `component.playground {id?, properties? {name: value}, language?, path?, scale?}` tries a component
 with other variant, boolean, text (and instance-swap) property values on a copy and returns its
-properties with their values, its code and, with `path`, a PNG of it. The document doesn't change.
+properties with their values, its code and, with `path`, a PNG of it. A slot takes the id of a
+component or component set in the file to fill it with one instance of it (a set's default variant),
+or `null` (or `""`) to leave it empty; a slot left out shows the main's default content, and an id
+that isn't a component is refused. The document doesn't change.
 
 `style.bind {style, field, variable?}` binds a variable inside a shared style (no `variable`:
 unbinds): `fill` or `fills/<i>/color` and `fills/<i>/stops/<j>/color` on a paint style,
@@ -3516,7 +3646,18 @@ through the outlines of its layers.
   length; medium pressure, 0.5, draws the stroke weight, from a tenth of it to twice it); without
   pressure (a mouse) the stroke stays uniform. `pointer` takes `pressure` and, for drags,
   `pressureTo`. `tool.pencilBrush {preset?, …}` sets the brush new Pencil strokes get (`null`
-  clears it; no `preset` reads it). The desktop app reads pressure from pen input on Windows; in the
+  clears it; no `preset` reads it). A Cmd/Ctrl-click with the Pencil on a layer's stroke (`pointer`
+  with `cmd`) draws nothing and picks up its style instead: its weight (kept to the Pencil's 0.1 to
+  100 range), the colour of its top visible solid stroke paint (a stroke painted only with
+  gradients or images leaves the Pencil's colour as it is) and its brush (none for a plain stroke)
+  become the Pencil's (`tool.ink` and `tool.pencilBrush` read them back). It takes the stroke the
+  canvas shows on top where it is painted (only the sides a border has, a boolean group's around
+  its result, a frame's border over its layers, nothing a mask or a clipping frame's outline leaves
+  out): a click inside a filled shape away from its border, or on a stroke the canvas doesn't show
+  there (under an opaque fill, gradient or image, behind a mask, with no opacity), draws as usual.
+  Whether a stroke shows is the renderer's answer: the canvas around the pointer (only the focused
+  layer in the focus view) changes when the stroke's colours change or it is taken away. A mask
+  that isn't shown never gives its stroke. The desktop app reads pressure from pen input on Windows; in the
   browser from stylus touch events that report a force; macOS and Linux tablets report none.
 
 ### Selection colors
@@ -3739,6 +3880,10 @@ A name a tool or command doesn't take (`run_command {args}` for `params`, a step
 `id` are taken by every command.
 
 ## Resources
+
+`resources/list` always advertises the document, commands and comments. It also lists Markdown
+documents from an open window or an existing headless session. Listing alone never starts a
+window or chooses a new headless session. List again after opening a file to see its documents.
 
 | URI | Content |
 |---|---|

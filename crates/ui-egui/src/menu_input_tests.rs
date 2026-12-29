@@ -195,7 +195,7 @@ fn simplify_closes_its_preview_and_refuses_to_reopen_on_a_view_link() {
     h.app.ui.toast = None;
     menus::invoke(&mut h.app, "vector.simplify");
     assert!(h.app.ui.menu_input.is_none());
-    assert_eq!(crate::online_tests::toast(&h), crate::i18n::tr(h.app.session.active_read_only().unwrap()));
+    assert_eq!(crate::online_tests::toast(&h), crate::i18n::engine_reason(h.app.session.active_read_only().unwrap()));
 }
 
 #[test]
@@ -210,7 +210,7 @@ fn simplify_explains_why_an_earlier_version_cannot_be_edited() {
     ui.app.run("select.set", json!({"ids": [id]}));
     assert!(ui.app.render_preview().is_none());
     assert!(ui.app.ui.menu_input.is_none());
-    assert_eq!(ui.app.ui.toast.as_ref().unwrap().0, crate::i18n::tr(figcraft_engine::PREVIEW_READ_ONLY));
+    assert_eq!(ui.app.ui.toast.as_ref().unwrap().0, crate::i18n::engine_reason(figcraft_engine::PREVIEW_READ_ONLY));
 }
 
 /// Simplifying a vector inside a main component previews its instances as Accept leaves them.
