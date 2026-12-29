@@ -746,11 +746,28 @@ fn a_handle_pressed_again_before_the_pixels_goes_on_from_the_edited_values() {
     let crop = |app: &FigApp| format!("{:?}", app.session.doc().unwrap().node(layer).unwrap().fills);
     let zoom = app.session.ds().unwrap().view.zoom as f32;
     let middle = app.to_screen(100.0, 50.0);
+    // Shown away from the layer's own corner, whose resize handle would take the press.
+    handle_pass(&mut app, &ctx, middle, None);
+    handle_pass(&mut app, &ctx, middle, Some(true));
+    handle_pass(&mut app, &ctx, middle + vec2(30.0, 20.0) * zoom, None);
+    handle_pass(&mut app, &ctx, middle + vec2(30.0, 20.0) * zoom, Some(false));
+    present(&mut app, &ctx);
     drag(&mut app, &ctx, middle, 30.0 * zoom);
     let moved = crop(&app);
-    let corner = app.to_screen(0.0, 0.0);
-    drag(&mut app, &ctx, corner, 0.0);
-    assert_eq!(crop(&app), moved, "held still");
+    let corner = app.to_screen(30.0, 20.0);
+    handle_pass(&mut app, &ctx, corner, None);
+    handle_pass(&mut app, &ctx, corner, Some(true));
+    assert!(crate::handles::layout_or_crop_dragging(&ctx), "the crop's corner is pressed");
+    handle_pass(&mut app, &ctx, corner + vec2(0.01, 0.0), None);
+    handle_pass(&mut app, &ctx, corner, None);
+    handle_pass(&mut app, &ctx, corner, Some(false));
+    let close = |a: &str, b: &str| {
+        let numbers =
+            |s: &str| s.split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-'))).filter_map(|n| n.parse::<f64>().ok()).collect::<Vec<_>>();
+        let (a, b) = (numbers(a), numbers(b));
+        a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-3)
+    };
+    assert!(close(&crop(&app), &moved), "held still: {} from {moved}", crop(&app));
 }
 
 /// Escape during a drag whose pixels are still being made: they arrive after the document went

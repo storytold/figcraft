@@ -867,13 +867,14 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
         }
         return Input::Hover(cursor);
     }
+    let same_gaps = live.gaps.len() == gaps.len() && live.gaps.iter().zip(&gaps).all(|(now, g)| (now.key, now.vertical) == (g.key, g.vertical));
     for (i, g) in gaps.into_iter().enumerate() {
-        // A gap dragged to nothing has no band, only the layout's value.
+        // A gap dragged to nothing has no band, and items that wrapped have other ones: then the layout's value.
         let set = || {
             let l = app.session.doc().ok()?.node(id)?.layout.as_ref()?;
             Some(if g.key == "crossGap" { l.cross_gap } else { l.gap })
         };
-        let value = live.gaps.get(i).filter(|now| now.key == g.key).map(|now| now.value).or_else(set).unwrap_or(g.value);
+        let value = live.gaps.get(i).filter(|_| same_gaps).map(|now| now.value).or_else(set).unwrap_or(g.value);
         if g.rect.contains(pos) {
             ctx.set_cursor_icon(if g.vertical { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
             if pressed {
