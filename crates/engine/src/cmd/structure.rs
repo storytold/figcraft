@@ -866,6 +866,8 @@ fn clear_outlined_strokes(fill: &mut Node) -> bool {
     for edge in &mut network.segments {
         edge.stroke = None;
     }
+    // A live first-paint binding would otherwise recreate the cleared stroke.
+    super::lists::remap_list_bindings(fill, super::lists::BoundList::Strokes, |_| None);
     true
 }
 
@@ -949,6 +951,17 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
         v.fills = n.strokes.clone();
         v.strokes.clear();
         v.styles.fill = n.styles.stroke;
+        let segmented = matches!(&n.kind, NodeKind::Vector { network } if network.has_segment_strokes());
+        if segmented {
+            // Regions with their own colour keep it. The rest inherit these
+            // paints, including variables bound to individual gradient stops.
+            use super::lists::{BoundList, list_binding};
+            for (key, var) in &n.bound {
+                if let Some((BoundList::Strokes, index, field)) = list_binding(key) {
+                    v.bound.insert(BoundList::Fills.key(index, field), var.clone());
+                }
+            }
+        }
         let region_fill = matches!(&n.kind, NodeKind::Vector { network } if network.regions.iter().any(|r| r.fills.as_ref().is_some_and(|fills| fills.iter().any(|f| f.visible))));
         if (n.fills.iter().any(|f| f.visible) || region_fill) && closed {
             // Keep the fill as its own layer under the outline, grouped.
@@ -967,10 +980,9 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
         // Standing in for the layer, the outline keeps how it is drawn and placed.
         (v.opacity, v.blend, v.effects, v.styles.effect) = (n.opacity, n.blend, n.effects, n.styles.effect);
         (v.constraints, v.child_layout, v.visible, v.locked) = (n.constraints, n.child_layout, n.visible, n.locked);
-        if matches!(&n.kind, NodeKind::Vector { network } if network.has_segment_strokes()) {
+        if segmented {
             v.var_modes = n.var_modes;
-            v.bound = n.bound;
-            v.bound.retain(|key, _| composite_binding(key));
+            v.bound.extend(n.bound.into_iter().filter(|(key, _)| composite_binding(key)));
             // Both layers have the same parent and rotation. Only their
             // local origins differ, even for a singular parent transform.
             remap_outline_blur(&mut v, Affine::translate((-bb.x0, -bb.y0)), n.width, n.height);

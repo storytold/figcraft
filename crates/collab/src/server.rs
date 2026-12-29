@@ -1139,7 +1139,11 @@ impl Server {
         // extra traversal cost even for a batch that ends up refused (it applies to a clone).
         let mut next = self.state.clone();
         let applied = next.apply(changes, Mode::Strict)?;
-        if self.loses_segment_strokes(from, &self.state, &next, changes, &applied.deleted_strokes) {
+        // The merge arrives as ordinary changes, without a source branch id.
+        // A local restoration has already used main's own deletion record.
+        let from_branch =
+            |id| !self.deleted.contains(&id) && self.branches.iter().any(|b| Self::styled_vector(&b.head, id) || Self::styled_vector(&b.base, id));
+        if self.loses_segment_strokes(from, &self.state, &next, changes, &applied, from_branch) {
             return Err(Error::Invalid("Update FigCraft to edit a vector with per-segment strokes.".into()));
         }
         if next.document().node_count() > self.limits.max_nodes {
@@ -1539,11 +1543,22 @@ impl Server {
         }
     }
 
-    /// A legacy editor can view the file and edit unrelated properties, but its
-    /// whole-vector replacement cannot distinguish inheritance from a lost field.
-    /// Refuse that batch atomically instead of guessing after points are reordered.
-    fn loses_segment_strokes(&self, from: u32, before: &Replica, after: &Replica, changes: &[Change], deleted: &DeletedStrokes) -> bool {
-        use figcraft_doc::NodeKind;
+    fn styled_vector(replica: &Replica, id: NodeId) -> bool {
+        matches!(replica.document().node(id).map(|n| &n.kind), Some(figcraft_doc::NodeKind::Vector { network }) if network.has_segment_strokes())
+    }
+
+    /// An older editor may send either a replacement or a creation when bringing
+    /// a vector across documents. Refuse a lossy batch rather than guessing how
+    /// to reattach edge settings after points have been reordered.
+    fn loses_segment_strokes(
+        &self,
+        from: u32,
+        before: &Replica,
+        after: &Replica,
+        changes: &[Change],
+        applied: &Applied,
+        styled_source: impl Fn(NodeId) -> bool,
+    ) -> bool {
         if self.reads(from).segment_strokes {
             return false;
         }
@@ -1555,19 +1570,24 @@ impl Server {
             })
             .collect();
         changed.into_iter().any(|id| {
-            let Some(NodeKind::Vector { network: old }) = before.document().node(id).map(|n| &n.kind) else { return false };
             // A later deletion in this batch leaves the replacement only in
-            // the undo record. Check the actual capture, including subtrees.
-            old.has_segment_strokes()
-                && match after.document().node(id).map(|n| &n.kind) {
-                    Some(NodeKind::Vector { network }) => !network.has_segment_strokes(),
-                    None => !deleted.contains(id),
-                    _ => false,
-                }
+            // the undo record. An ignored change has no capture at all.
+            let unstyled = match after.document().node(id).map(|n| &n.kind) {
+                Some(figcraft_doc::NodeKind::Vector { network }) => !network.has_segment_strokes(),
+                None => applied.deleted_guids.contains_key(&id) && !applied.deleted_strokes.contains(id),
+                _ => false,
+            };
+            unstyled && (Self::styled_vector(before, id) || (!before.document().contains(id) && styled_source(id)))
         })
     }
 
-    fn apply_branch(&self, from: u32, replica: &Replica, changes: &[Change]) -> Option<(Replica, Applied)> {
+    fn apply_branch(
+        &self,
+        from: u32,
+        replica: &Replica,
+        changes: &[Change],
+        restorations: Option<&BTreeMap<NodeId, NodeGuid>>,
+    ) -> Option<(Replica, Applied)> {
         for c in changes {
             if matches!(c, Change::Put { entry: Entry::Image(_), .. }) {
                 let mut probe = replica.clone();
@@ -1576,7 +1596,10 @@ impl Server {
         }
         let mut next = replica.clone();
         let applied = next.apply(changes, Mode::Lenient).ok()?;
-        if self.loses_segment_strokes(from, replica, &next, changes, &applied.deleted_strokes) {
+        // A local Undo on the branch uses the style recorded at deletion,
+        // even if the editor cleared it and main still paints this edge.
+        let from_main = |id| !restorations.is_some_and(|saved| saved.contains_key(&id)) && Self::styled_vector(&self.state, id);
+        if self.loses_segment_strokes(from, replica, &next, changes, &applied, from_main) {
             return None;
         }
         next.check(&applied.touched).ok()?;
@@ -1604,7 +1627,7 @@ impl Server {
         if name.is_empty() {
             return self.branch_reject(from, &id, "branch name can't be empty");
         }
-        let Some((base, base_applied)) = self.apply_branch(from, &self.state, &base_diff) else {
+        let Some((base, base_applied)) = self.apply_branch(from, &self.state, &base_diff, None) else {
             return self.branch_reject(from, &id, "branch base couldn't be applied");
         };
         if self.branch_entries_ok(from, self.state.document(), &base_diff, base.document(), &[], None).is_none()
@@ -1612,7 +1635,7 @@ impl Server {
         {
             return self.branch_reject(from, &id, "branch uses an id outside your id space");
         }
-        let Some((head, head_applied)) = self.apply_branch(from, &base, &head_diff) else {
+        let Some((head, head_applied)) = self.apply_branch(from, &base, &head_diff, None) else {
             return self.branch_reject(from, &id, "branch edits couldn't be applied");
         };
         if self.branch_entries_ok(from, base.document(), &head_diff, head.document(), &[self.state.document()], None).is_none() {
@@ -1694,7 +1717,7 @@ impl Server {
         {
             return self.branch_reject(from, id, e.to_string());
         }
-        let Some((next, captured)) = self.apply_branch(from, &branch.head, &changes) else {
+        let Some((next, captured)) = self.apply_branch(from, &branch.head, &changes, Some(&branch.head_deleted_guids)) else {
             return self.branch_reject(from, id, "branch edit couldn't be applied");
         };
         let existing: Vec<&Document> = [self.state.document(), branch.base.document()].into_iter().chain(versions).collect();
@@ -1781,10 +1804,10 @@ impl Server {
         {
             return self.branch_reject(from, id, e.to_string());
         }
-        let Some((next_base, base_applied)) = self.apply_branch(from, &branch.base, &base_changes) else {
+        let Some((next_base, base_applied)) = self.apply_branch(from, &branch.base, &base_changes, None) else {
             return self.branch_reject(from, id, "branch base update couldn't be applied");
         };
-        let Some((next_head, head_applied)) = self.apply_branch(from, &branch.head, &head_changes) else {
+        let Some((next_head, head_applied)) = self.apply_branch(from, &branch.head, &head_changes, None) else {
             return self.branch_reject(from, id, "branch head update couldn't be applied");
         };
         if self
@@ -2034,7 +2057,7 @@ impl Server {
         if !self.branch_node_ids_ok(from, &v.diff, &existing, Some(&b.deleted)) {
             return reject("the version uses a node id outside your id space");
         }
-        let Some((doc, _)) = self.apply_branch(from, &b.base, &v.diff) else {
+        let Some((doc, _)) = self.apply_branch(from, &b.base, &v.diff, None) else {
             return reject("the version couldn't be applied");
         };
         if self.branch_entries_ok(from, b.base.document(), &v.diff, doc.document(), &existing, Some(&b.removed)).is_none() {

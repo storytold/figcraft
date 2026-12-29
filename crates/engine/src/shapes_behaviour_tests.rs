@@ -557,6 +557,46 @@ fn filled_segment_stroke(s: &mut Session) -> NodeId {
 }
 
 #[test]
+fn segment_stroke_outline_moves_live_stroke_colour_to_the_outline() {
+    use figcraft_doc::color::{Color, Paint};
+    for (filled, field) in [(true, "stroke"), (false, "strokes/0/color")] {
+        let mut s = Session::new();
+        let id = filled_segment_stroke(&mut s);
+        let n = s.doc_mut().unwrap().get_mut(id).unwrap();
+        n.strokes = vec![Paint::solid(Color::BLACK)];
+        n.stroke.weight = 8.0;
+        let NodeKind::Vector { network } = &mut n.kind else { panic!("expected a vector") };
+        network.segments[1].stroke = Some(figcraft_doc::SegmentStroke { color: Some(Color::TRANSPARENT), weight: None });
+        if !filled {
+            n.fills.clear();
+        }
+        ex(&mut s, "variable.createCollection", json!({"name":"Theme"}));
+        ex(&mut s, "variable.create", json!({"collection":"Theme","name":"Ink","type":"color","value":"#336699"}));
+        ex(&mut s, "variable.bind", json!({"ids":[id],"field":field,"variable":"Ink"}));
+        let result = id_of(&ex(&mut s, "vector.outlineStroke", json!({"ids":[id]}))["ids"][0]).unwrap();
+        ex(&mut s, "variable.set", json!({"variable":"Ink","value":"#54aa55"}));
+        let outline = if filled {
+            let fill = node(&s, id);
+            assert!(!fill.has_visible_stroke(), "a live binding must not recreate the original stroke");
+            *node(&s, result).children.iter().find(|&&child| child != id).unwrap()
+        } else {
+            result
+        };
+        let n = node(&s, outline);
+        assert!(!n.has_visible_stroke());
+        let area = figcraft_geom::Rect::new(0.0, 0.0, 42.0, 42.0);
+        let img = figcraft_render::render_area(s.doc().unwrap(), &[result], area, 1.0).unwrap();
+        let pixel = |x: usize, y: usize| {
+            let at = (img.width() as usize * y + x) * 4;
+            &img.data()[at..at + 4]
+        };
+        assert_eq!(pixel(0, 20), [0x54, 0xaa, 0x55, 255], "the left edge follows Ink");
+        assert_eq!(pixel(20, 0), [0, 0, 0, 255], "the top edge keeps its explicit black");
+        assert_eq!(pixel(21, 21)[3], 0, "the hidden diagonal stays clear outside the fill");
+    }
+}
+
+#[test]
 fn segment_stroke_outline_keeps_variable_modes_and_shadow_bindings_live() {
     for filled in [true, false] {
         let mut s = Session::new();

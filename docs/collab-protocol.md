@@ -168,8 +168,10 @@ Every synced thing is an **object** with an id, a type and a set of **properties
   If its whole-vector replacement would erase the existing edge strokes, this
   server rejects the batch and returns the current property. This also applies
   when the same batch then deletes the vector, including on a shared branch.
-  An editor that announces the capability can
-  deliberately clear the strokes. Older servers lack this guard.
+  The server also rejects a merge or an update from main when an older
+  editor would introduce a vector without the edge strokes it has on the
+  source side. An editor that announces the capability can deliberately
+  clear the strokes. Older servers lack this guard.
 
   When an older editor undoes a deletion, the server restores the edge settings
   before broadcasting the vector. It remembers them with the deleted layer's

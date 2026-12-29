@@ -231,6 +231,58 @@ fn legacy_undo_rejects_lost_edges_but_a_new_generation_starts_clean() {
 }
 
 #[test]
+fn legacy_segment_stroke_transfers_reject_a_loss_in_either_direction() {
+    use crate::message::{BranchEvent, BranchReq};
+    use figcraft_doc::{SegmentStroke, VectorNetwork};
+    use figcraft_geom::Point;
+    let (d, page, _) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let editor = join(&mut s).id();
+    let (old, _) = s.join(hello_of(&client_version().replace(" segment-strokes", ""))).unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::ZERO, Point::new(8.0, 0.0)], false);
+    let plain = Json::of(&NodeKind::Vector { network: net.clone().into() }).unwrap();
+    net.segments[0].stroke = Some(SegmentStroke { color: None, weight: Some(6.0) });
+    let styled = Json::of(&NodeKind::Vector { network: net.into() }).unwrap();
+    let create = |id, kind| Change::Create { id, kind, parent: Some(page), position: "a5".into(), props: vec![] };
+    let branch_id = NodeId((u64::from(editor) << 32) | 10);
+    let branch = BranchReq::Create {
+        id: "b1".into(),
+        name: "Work".into(),
+        time: 1_700_000_000,
+        base_seq: 0,
+        base_diff: vec![],
+        head_diff: vec![create(branch_id, styled.clone())],
+    };
+    s.receive(editor, ClientMsg::Branch(Box::new(branch)));
+    assert_eq!(s.state().unwrap().branches.len(), 1);
+    let transfer = create(branch_id, plain.clone());
+    for changes in [vec![transfer.clone()], vec![transfer, Change::Delete { id: branch_id }]] {
+        let (reason, _) = rejected(&mut s, old, changes);
+        assert!(reason.contains("segment"), "{reason}");
+    }
+
+    // First sight of a styled main layer on the branch. Neither side has a tombstone.
+    let main_id = NodeId((u64::from(editor) << 32) | 11);
+    s.receive(editor, ClientMsg::Changes { base_seq: 0, batch_id: 1, changes: vec![create(main_id, styled.clone())] });
+    assert!(s.document().contains(main_id));
+    let before = s.state().unwrap();
+    for base in [plain.clone(), styled] {
+        let update = BranchReq::UpdateFromMain {
+            id: "b1".into(),
+            base_changes: vec![create(main_id, base)],
+            head_changes: vec![create(main_id, plain.clone())],
+        };
+        let out = s.receive(old, ClientMsg::Branch(Box::new(update)));
+        assert!(matches!(out.as_slice(), [Outgoing::To(_, ServerMsg::Branch(ev))] if matches!(ev.as_ref(), BranchEvent::Rejected { .. })));
+        assert_eq!(s.state().unwrap(), before);
+    }
+    // A new vector created by the legacy editor never had edge overrides.
+    let fresh = NodeId((u64::from(old) << 32) | 10);
+    s.receive(old, ClientMsg::Changes { base_seq: s.seq(), batch_id: next_batch(), changes: vec![create(fresh, plain)] });
+    assert!(s.document().contains(fresh));
+}
+
+#[test]
 fn legacy_vector_replacement_cannot_erase_a_segment_stroke() {
     use crate::message::{BranchEvent, BranchReq};
     use figcraft_doc::{SegmentStroke, VectorNetwork};
