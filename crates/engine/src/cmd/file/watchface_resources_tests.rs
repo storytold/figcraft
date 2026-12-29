@@ -107,6 +107,7 @@ fn portrait_reference_frame_renders_without_square_clipping() {
         let root = doc.node_mut(frame).unwrap();
         root.width = 408.;
         root.height = 480.;
+        root.transform = Affine::translate((30.25, 32.2));
     }
     // A marker below row 466 detects accidental square clipping or scaling.
     let marker = doc.create(frame, NodeKind::Rectangle, "portrait marker", 390., 460., 14., 18.).unwrap();
