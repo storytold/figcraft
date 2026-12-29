@@ -110,6 +110,12 @@ impl Reasoning {
     /// Reasoning effort choices excluding [`Reasoning::Off`] (`"none"`), for reasoning models
     /// whose API accepts `low`/`medium`/`high` but rejects `"none"`.
     pub const CHOICES_NO_OFF: &'static [Reasoning] = &[Reasoning::Auto, Reasoning::Low, Reasoning::Medium, Reasoning::High];
+
+    /// Reasoning effort choices for models that accept `medium` and `high` (e.g. `gpt-5.2-pro`).
+    pub const CHOICES_MEDIUM_HIGH: &'static [Reasoning] = &[Reasoning::Auto, Reasoning::Medium, Reasoning::High];
+
+    /// Reasoning effort choices for models that only accept `high` (e.g. `gpt-5-pro`).
+    pub const CHOICES_HIGH_ONLY: &'static [Reasoning] = &[Reasoning::Auto, Reasoning::High];
 }
 
 /// How much the agent does without asking.
@@ -264,10 +270,16 @@ impl Provider {
         }
         if let Some(rest) = base.strip_prefix("gpt-5") {
             if rest.starts_with('.') {
+                if has_prefix("gpt-5.2-pro") {
+                    return Reasoning::CHOICES_MEDIUM_HIGH;
+                }
                 if rest.contains("-pro") || rest.contains("-codex") {
                     return Reasoning::CHOICES_NO_OFF;
                 }
                 return Reasoning::CHOICES;
+            }
+            if has_prefix("gpt-5-pro") {
+                return Reasoning::CHOICES_HIGH_ONLY;
             }
             if rest.is_empty() || rest.starts_with('-') {
                 return Reasoning::CHOICES_NO_OFF;
@@ -619,14 +631,29 @@ mod tests {
         assert_eq!(p.effective_reasoning("gpt-5.5"), Some(Reasoning::High));
 
         // Models that reject "none" omit Reasoning::Off and clamp stored Off back to Auto.
-        for model in ["gpt-6.1-sol", "openai/gpt-6.1-sol", "o3", "o4-mini", "gpt-5", "gpt-5-mini"] {
+        for model in ["gpt-6.1-sol", "openai/gpt-6.1-sol", "o3", "o4-mini", "gpt-5", "gpt-5-mini", "gpt-5.1-codex"] {
             assert_eq!(p.model_thinking_choices(model), Reasoning::CHOICES_NO_OFF, "{model}");
             assert!(!p.model_thinking_choices(model).contains(&Reasoning::Off), "{model} must not offer None");
         }
+        // GPT-5 Pro only accepts High; GPT-5.2 Pro accepts Medium and High (including dated IDs).
+        for model in ["gpt-5-pro", "gpt-5-pro-2025-10-06", "openai/gpt-5-pro-2025-10-06"] {
+            assert_eq!(p.model_thinking_choices(model), Reasoning::CHOICES_HIGH_ONLY, "{model}");
+        }
+        for model in ["gpt-5.2-pro", "gpt-5.2-pro-2025-12-11", "openai/gpt-5.2-pro-2025-12-11"] {
+            assert_eq!(p.model_thinking_choices(model), Reasoning::CHOICES_MEDIUM_HIGH, "{model}");
+        }
+        p.reasoning = Reasoning::Low;
+        assert_eq!(p.effective_reasoning("gpt-5-pro"), Some(Reasoning::Auto));
+        assert_eq!(p.effective_reasoning("gpt-5.2-pro"), Some(Reasoning::Auto));
+        p.reasoning = Reasoning::Medium;
+        assert_eq!(p.effective_reasoning("gpt-5-pro"), Some(Reasoning::Auto));
+        assert_eq!(p.effective_reasoning("gpt-5.2-pro"), Some(Reasoning::Medium));
         p.reasoning = Reasoning::Off;
         assert_eq!(p.effective_reasoning("gpt-6.1-sol"), Some(Reasoning::Auto));
         p.reasoning = Reasoning::High;
         assert_eq!(p.effective_reasoning("gpt-6.1-sol"), Some(Reasoning::High));
+        assert_eq!(p.effective_reasoning("gpt-5-pro"), Some(Reasoning::High));
+        assert_eq!(p.effective_reasoning("gpt-5.2-pro"), Some(Reasoning::High));
 
         // Non-reasoning models expose no effort choices and return None even if High was selected earlier.
         for model in ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-5-chat-latest", "deepseek-chat", "", "   "] {
