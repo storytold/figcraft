@@ -178,7 +178,7 @@ fn row(ui: &mut Ui, t: &Tokens, i: usize, n: &Notice) -> bool {
                 // Keep the wrapped message and its Copy link in one newest-first row.
                 ui.add(egui::Label::new(egui::RichText::new(&n.text).font(regular(12.0)).color(t.text)).selectable(true).wrap());
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(crate::canvas::comments::ago_long(n.at)).font(regular(11.0)).color(t.text_secondary));
+                    ui.caption(egui::RichText::new(crate::canvas::comments::ago_long(n.at)).font(regular(11.0)).color(t.text_secondary));
                     copy = ui.link(egui::RichText::new(tr("Copy")).font(regular(11.0))).clicked();
                 });
             });
