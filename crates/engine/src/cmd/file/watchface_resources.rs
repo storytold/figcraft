@@ -263,7 +263,18 @@ fn native_png(doc: &Document, id: NodeId, dimensions: (u32, u32)) -> Result<Vec<
     let setting = settings(true);
     let prepared = doc.for_export();
     let area = export_area(&prepared, &[id], &setting).ok_or(ResourceRenderError::FrameGeometry)?;
-    if area.width() != f64::from(dimensions.0) || area.height() != f64::from(dimensions.1) || !area.x0.is_finite() || !area.y0.is_finite() {
+    let frame = prepared.node(id).ok_or(ResourceRenderError::FrameGeometry)?;
+    let [a, b, c, d, x, y] = prepared.world_transform(id).as_coeffs();
+    let (width, height) = (f64::from(dimensions.0), f64::from(dimensions.1));
+    // Check the exact local dimensions and forward-translated corners. Subtracting
+    // two floating-point page coordinates can perturb an otherwise exact size.
+    if frame.width != width
+        || frame.height != height
+        || [a, b, c, d] != [1., 0., 0., 1.]
+        || !x.is_finite()
+        || !y.is_finite()
+        || [area.x0, area.y0, area.x1, area.y1] != [x, y, x + width, y + height]
+    {
         return Err(ResourceRenderError::FrameGeometry);
     }
     let bytes = export_bytes_with(doc, &[id], &setting, 1.0).map_err(|e| ResourceRenderError::NativeExport(e.to_string()))?;
