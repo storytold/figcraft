@@ -16,8 +16,8 @@ pub const MAX_STATE_BYTES: usize = 16 * 1024;
 const MAX_STATE_KEY: usize = 128;
 /// Most layers in one widget, and how deep they nest.
 pub const MAX_NODES: usize = 256;
-/// Most `{` and `[` a widget description may hold (outside its strings): a few hundred times what
-/// [`MAX_NODES`] layers with their own styles, fields and handlers need.
+/// Most `{`, `[` and `,` a widget description may hold (outside its strings): several times what
+/// [`MAX_NODES`] layers with their own styles, fields and handlers and a full state need.
 const MAX_BRACKETS: usize = 100_000;
 const MAX_DEPTH: usize = 16;
 /// Longest text in a text layer.
@@ -298,7 +298,8 @@ struct Budget {
     image_bytes: usize,
 }
 
-/// How many `{` and `[` `text` holds outside its strings (JSON, or anything near it).
+/// How many `{`, `[` and `,` `text` holds outside its strings (JSON, or anything near it): about
+/// the number of values a parser builds from it.
 pub(crate) fn brackets(text: &str) -> usize {
     let (mut n, mut inside, mut escaped) = (0usize, false, false);
     for b in text.bytes() {
@@ -312,7 +313,7 @@ pub(crate) fn brackets(text: &str) -> usize {
         } else {
             match b {
                 b'"' => inside = true,
-                b'{' | b'[' => n += 1,
+                b'{' | b'[' | b',' => n += 1,
                 _ => {}
             }
         }
@@ -326,10 +327,11 @@ impl WidgetRender {
         if text.len() > MAX_WIDGET_BYTES {
             return Err(format!("the widget is larger than {} MB", MAX_WIDGET_BYTES / (1024 * 1024)));
         }
-        // Counted before anything is built: a description of nothing but empty objects fits the byte
-        // limit with millions of them, each of which becomes a node's worth of memory.
+        // Counted before anything is built: a description of nothing but empty objects or short
+        // numbers fits the byte limit with millions of them, each of which is built (a layer, a
+        // state value, an unknown key's value) before the checks below can refuse it.
         if brackets(text) > MAX_BRACKETS {
-            return Err(format!("the widget has more than {MAX_BRACKETS} objects and lists: a widget has at most {MAX_NODES} layers"));
+            return Err(format!("the widget has more than {MAX_BRACKETS} objects, lists and values: a widget has at most {MAX_NODES} layers"));
         }
         let mut w: WidgetRender = serde_json::from_str(text).map_err(|e| format!("widget: {e}"))?;
         if let Some(state) = &w.state {
