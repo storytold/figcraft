@@ -715,8 +715,9 @@ keeps the key for everything else.
 At startup a public server warns in its log when `operator_contact` is empty, when it seems to be
 behind a reverse proxy (a `wss://` `public_url`, or listening on the loopback interface) without
 `trusted_proxy` (every client would then count as the proxy's address, so one person's limits would
-stop everyone), and when `idle_days = 0`. `figcraft-server check` reads the settings without
-starting.
+stop everyone), when `idle_days = 0`, and when `team_files` is set (the [team list](#the-team-list)
+has no accounts, so anyone who reaches the server sees the files shared from it and opens them with
+that access). `figcraft-server check` reads the settings without starting.
 
 ### Threat model
 
