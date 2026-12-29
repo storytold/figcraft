@@ -79,6 +79,10 @@ fn add_beside_uses_a_wide_gap_on_the_right() {
         let frames: Vec<_> = at.iter().map(|x| frame(&mut s, *x, 0.0)).collect();
         // A note close to the frame doesn't set the spacing.
         s.execute("shape.rectangle", &json!({"x": at[from] - 28.0, "y": 10, "width": 20, "height": 20})).unwrap();
+        // Nor does one that touches the next frame, where there is room for it.
+        if copy_at + 400.0 < at[from + 1] {
+            s.execute("shape.rectangle", &json!({"x": at[from + 1] - 20.0, "y": 10, "width": 20, "height": 20})).unwrap();
+        }
         if moved == 0.0 {
             s.execute("node.set", &json!({"ids": frames[from + 1..], "props": {"locked": true}})).unwrap();
         }

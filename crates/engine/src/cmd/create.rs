@@ -215,7 +215,9 @@ fn room_beside(b: figcraft_geom::Rect, row: &[figcraft_geom::Rect], frames: &[fi
     if gap < b.width() {
         return Room { spacing: gap, push: b.width() + gap };
     }
-    let past_next = frames.iter().filter(|r| r.x0 >= next.x1).map(|r| r.x0 - next.x1).min_by(f64::total_cmp);
+    // Between the next two frames on the right: `next` may be another layer close to one of them.
+    let next_frame = frames.iter().filter(|r| r.x0 >= b.x1).min_by(|p, q| p.x0.total_cmp(&q.x0));
+    let past_next = next_frame.and_then(|f| frames.iter().filter(|r| r.x0 >= f.x1).map(|r| r.x0 - f.x1).min_by(f64::total_cmp));
     let spacing = left_gap(frames).into_iter().chain(past_next).fold(gap.min(DEFAULT), f64::min);
     let missing = b.width() + 2.0 * spacing - gap;
     // Less than this is rounding, which must not move a layer or stop at a locked one.
