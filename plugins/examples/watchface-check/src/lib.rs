@@ -1431,6 +1431,75 @@ mod tests {
     }
 
     #[test]
+    fn escaped_dial_names_keep_all_checks_within_the_serialized_limit() {
+        // Each printable backslash takes two bytes in JSON. Exercise the full layer budget.
+        fn engine(command: &str, params: &Value) -> Result<Value> {
+            let count = super::MAX_LAYERS as u64;
+            if command == "node.find" {
+                return Ok(super::json!({"ids": (1..=count).collect::<Vec<_>>(), "total": count}));
+            }
+            let id = params["id"].as_u64().expect("node id");
+            let escaped = "\\".repeat(500);
+            let frame = id <= count;
+            let side = if frame { 466 } else { 10 };
+            Ok(super::json!({
+                "name": if frame { format!("S{id:05}{escaped}_ACTIVE") } else { escaped },
+                "type": if frame { "FRAME" } else { "RECTANGLE" },
+                "absoluteBounds": {"x": 0, "y": 0, "width": side, "height": side},
+                "width": side, "height": side, "visible": true, "fills": [{"visible": true}],
+                "children": if frame { vec![super::json!({"id": id + count})] } else { vec![] },
+            }))
+        }
+        let (frames, truncated, skipped) = super::collect(engine, &[], true).expect("dial frames");
+        let count = super::MAX_LAYERS;
+        let mut report = super::json!({"fails": count, "warnings": 3 * count, "truncated": truncated, "skippedNonFrame": skipped});
+        report["frames"] = Value::Array(
+            frames
+                .into_iter()
+                .map(|(root, checks, twin)| {
+                    super::json!({
+                        "name": super::bounded_name(&root.name), "width": 466.0, "height": 466.0,
+                        "variant": super::variant_of(&root.name).0, "aodTwin": twin,
+                        "checks": checks.iter().map(|c| super::json!({"id": c.id, "status": c.status, "detail": c.detail})).collect::<Vec<_>>(),
+                    })
+                })
+                .collect(),
+        );
+        let initial = super::serde_json::to_string(&report).expect("serializes").len();
+        assert!(initial > super::MAX_REPORT_BYTES);
+        let bounded = super::bounded_report(report);
+        let bytes = super::serde_json::to_string(&bounded).expect("serializes").len();
+        eprintln!("report bytes: {initial} before, {bytes} after");
+        assert!(bytes <= super::MAX_REPORT_BYTES, "oversized report: {bytes} bytes");
+        assert_eq!(bounded["fails"], count);
+        assert_eq!(bounded["warnings"], 3 * count);
+        assert_eq!(bounded["skippedNonFrame"], 0);
+        assert_eq!(bounded["truncated"], false);
+        let frames = bounded["frames"].as_array().expect("frames");
+        assert_eq!(frames.len(), count);
+        let expected =
+            [("size", "pass"), ("aod-twin", "warn"), ("overflow-fail", "fail"), ("overflow-warn", "pass"), ("hands", "warn"), ("batons", "warn")];
+        for (i, frame) in frames.iter().enumerate() {
+            assert!(frame["name"].as_str().expect("name").starts_with(&format!("S{:05}", i + 1)));
+            assert_eq!(frame["variant"], "active");
+            assert_eq!(frame["aodTwin"], false);
+            let checks = frame["checks"].as_array().expect("checks");
+            assert_eq!(checks.len(), expected.len());
+            for (check, (id, status)) in checks.iter().zip(expected) {
+                assert_eq!(check["id"], id);
+                assert_eq!(check["status"], status);
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_report_is_unchanged() {
+        let report =
+            super::json!({"frames": [{"name": "S01_ACTIVE", "checks": [{"id": "size", "status": "pass", "detail": "S01_ACTIVE is 466x466"}]}]});
+        assert_eq!(super::bounded_report(report.clone()), report);
+    }
+
+    #[test]
     fn long_twin_names_still_match_and_middle_exemption_markers_survive() {
         // Mode 16: both twin names exceed the 512-char display bound (with
         // different tail lengths after _ACTIVE/_AOD) and the _arc marker sits
