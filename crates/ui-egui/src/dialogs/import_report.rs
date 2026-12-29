@@ -186,8 +186,15 @@ pub fn capture(app: &mut FigApp, command: &str, params: &Value, result: &Value) 
 pub fn capture_export(app: &mut FigApp, name: &str, result: &Value) {
     if let Some(report) = Report::from_export(name, result) {
         // Advice alone doesn't take the place of a report that says what an import or an earlier
-        // export left out: the user may not have read it yet.
-        if report.note_count == 0 && app.ui.import_report.is_some() {
+        // export left out: the user may not have read it yet. It waits, and shows once that one
+        // is closed (the latest few: older advice about older exports is not worth a pile).
+        if report.note_count == 0 && (app.ui.import_report.is_some() || !app.ui.queued_reports.is_empty()) {
+            let mut report = report;
+            report.uid = app.session.ds().map_or(0, |d| d.uid);
+            app.ui.queued_reports.push_back(report);
+            while app.ui.queued_reports.len() > MAX_QUEUED {
+                app.ui.queued_reports.pop_front();
+            }
             return;
         }
         keep(app, report);
@@ -199,7 +206,19 @@ fn keep(app: &mut FigApp, mut report: Report) {
     app.ui.import_report = Some(report);
 }
 
+/// How many reports of advice wait behind an open one.
+const MAX_QUEUED: usize = 4;
+
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
+    // The next report of advice that waited, once none is open (its document still being there).
+    if app.ui.import_report.is_none() {
+        while let Some(next) = app.ui.queued_reports.pop_front() {
+            if app.session.docs.iter().any(|d| d.uid == next.uid) {
+                app.ui.import_report = Some(next);
+                break;
+            }
+        }
+    }
     // The report goes with its document.
     if app.ui.import_report.as_ref().is_some_and(|r| !app.session.docs.iter().any(|d| d.uid == r.uid)) {
         app.ui.import_report = None;

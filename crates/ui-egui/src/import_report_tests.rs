@@ -75,13 +75,41 @@ fn advice_alone_does_not_replace_a_report_that_says_what_was_left_out() {
     crate::import_report::capture_export(&mut app, "Second.fig", &advice);
     let kept = app.ui.import_report.as_ref().expect("a report");
     assert_eq!((kept.name.as_str(), kept.note_count), ("First.fig", 1));
-    // With nothing to lose the advice shows.
+    // The advice isn't lost: it waits for the report to close.
+    assert_eq!(app.ui.queued_reports.len(), 1);
+    // With nothing open and nothing waiting the advice shows at once.
     app.ui.import_report = None;
+    app.ui.queued_reports.clear();
     crate::import_report::capture_export(&mut app, "Second.fig", &advice);
     assert_eq!(app.ui.import_report.as_ref().map(|r| r.name.as_str()), Some("Second.fig"));
     // What an export left out replaces the report, as before.
     crate::import_report::capture_export(&mut app, "Third.fig", &left_out);
     assert_eq!(app.ui.import_report.as_ref().map(|r| r.name.as_str()), Some("Third.fig"));
+}
+
+#[test]
+fn advice_that_came_while_a_report_was_open_shows_after_it_is_closed() {
+    let mut u = crate::layers_drag_tests::Ui::new(Session::new());
+    // An opened file's report is on screen when an export has only advice.
+    let mut open = Report::from_result("file.open", &json!({}), &json!({"warnings": ["One note"], "summary": {"name": "Opened"}})).unwrap();
+    open.uid = u.app.session.ds().unwrap().uid;
+    u.app.ui.import_report = Some(open);
+    let advice = json!({"warnings": [], "notes": ["text falls back to another font"]});
+    crate::import_report::capture_export(&mut u.app, "Exported.fig", &advice);
+    assert_eq!(u.app.ui.import_report.as_ref().map(|r| r.name.as_str()), Some("Opened"), "the open report stays");
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.import_report.as_ref().map(|r| r.name.as_str()), Some("Opened"), "and stays while it is open");
+    // Closing it brings the advice up.
+    u.app.ui.import_report = None;
+    u.frame(vec![]);
+    let shown = u.app.ui.import_report.as_ref().expect("the waiting advice");
+    assert_eq!((shown.name.as_str(), shown.exported, shown.note_count, shown.advice), ("Exported.fig", true, 0, 1));
+    // Advice that comes with another piece of advice open waits as well.
+    crate::import_report::capture_export(&mut u.app, "Second.fig", &advice);
+    assert_eq!(u.app.ui.import_report.as_ref().map(|r| r.name.as_str()), Some("Exported.fig"));
+    u.app.ui.import_report = None;
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.import_report.as_ref().map(|r| r.name.as_str()), Some("Second.fig"));
 }
 
 #[test]

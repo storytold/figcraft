@@ -28,6 +28,29 @@ fn lays_out_single_line() {
 }
 
 #[test]
+fn a_missing_font_still_reports_the_fallback_that_draws_what_its_stand_in_lacks() {
+    if !have_fonts() {
+        return;
+    }
+    // Arabic letters in a font without them: a face that has them draws them. That holds when the
+    // font isn't installed and a stand-in draws the Latin: the fallback is still one the file
+    // doesn't name.
+    let families = |family: &str| {
+        let mut t = TextData::new("Hello \u{645}\u{631}\u{62d}\u{628}\u{627}");
+        t.style.font_family = family.into();
+        fallback_families(&t)
+    };
+    let default = db().write().unwrap().default_face().map(|f| f.family.clone()).unwrap_or_default();
+    let installed = families(&default);
+    if installed.is_empty() {
+        eprintln!("the default font or the fallbacks leave nothing to report here; skipping");
+        return;
+    }
+    let missing = families("Synthetic Family Nobody Installs");
+    assert!(installed.is_subset(&missing), "installed {installed:?}, missing {missing:?}");
+}
+
+#[test]
 fn newline_and_wrap() {
     if !have_fonts() {
         return;

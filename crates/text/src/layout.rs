@@ -401,8 +401,6 @@ struct ShapedText {
     word_breaks: Vec<bool>,
     /// Whether a style's own family isn't installed and a stand-in draws it.
     stand_in: bool,
-    /// For each style, whether its own font is installed (`faces` then holds it, not a stand-in).
-    installed: Vec<bool>,
 }
 
 /// Zero-sized; only its address is used: a per-process seed for style fingerprints, so
@@ -530,11 +528,9 @@ fn shape_text(text: &TextData) -> ShapedText {
     let mut faces: Vec<Option<Arc<Face>>> = Vec::with_capacity(styles.len());
     let mut style_fallbacks: Vec<Vec<Arc<Face>>> = Vec::with_capacity(styles.len());
     let mut stand_in = false;
-    let mut installed = Vec::with_capacity(styles.len());
     for s in &styles {
         let own = dbw.find(&s.font_family, &s.font_style);
         stand_in |= own.is_none();
-        installed.push(own.is_some());
         faces.push(own.or_else(|| dbw.stand_in(&s.font_family, &s.font_style)));
         style_fallbacks.push(dbw.fallbacks_for(&s.font_style));
     }
@@ -649,19 +645,18 @@ fn shape_text(text: &TextData) -> ShapedText {
     }
 
     let word_breaks = crate::breaks::word_breaks(&chars);
-    ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in, installed }
+    ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in }
 }
 
 /// The families [`layout`] takes characters of `text` from because the text's own font lacks them
-/// (a colour emoji's font among them), except for text whose own family is missing altogether (a
-/// stand-in draws all of it).
+/// (a colour emoji's font among them). For a family that isn't installed, what its stand-in
+/// lacks counts: the file still names the family it was asked for.
 pub fn fallback_families(text: &TextData) -> BTreeSet<String> {
     let shaped = shape_text(text);
     let mut families = BTreeSet::new();
     for item in &shaped.items {
         let Some(Some(own)) = shaped.faces.get(item.style) else { continue };
-        let missing = !shaped.installed.get(item.style).copied().unwrap_or(false);
-        if !missing && !is_line_break(item.ch) && item.face.family != own.family && !families.contains(&item.face.family) {
+        if !is_line_break(item.ch) && item.face.family != own.family && !families.contains(&item.face.family) {
             families.insert(item.face.family.clone());
         }
     }
@@ -1527,7 +1522,7 @@ fn condense_glyphs(glyphs: &mut [Glyph], x0: f64, k: f64) {
 /// Lay out `text` for a box of `box_width` (used when the text wraps or aligns; for auto width
 /// pass `None`). `box_height` is used for truncation only.
 pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) -> TextLayout {
-    let ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in, installed: _ } = shape_text(text);
+    let ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in } = shape_text(text);
     let rtl_para_at = |i: usize| bidi.as_ref().and_then(|b| b.rtl_para.get(i)).copied().unwrap_or(false);
 
     // List markers sit in a gutter (one more per nesting level) and wrapped lines hang at the

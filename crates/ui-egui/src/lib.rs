@@ -837,6 +837,9 @@ pub struct UiState {
     /// The latest successful file import's summary and compatibility notes.
     pub import_report: Option<import_report::Report>,
     pub(crate) fig_import_retries: std::collections::VecDeque<import_report::FigRetry>,
+    /// Advice about written files that arrived while a report was open: each shows once the open
+    /// one is closed ([`import_report::show`]).
+    pub(crate) queued_reports: std::collections::VecDeque<import_report::Report>,
     /// Files the user opened whose fonts are yet to be checked (by document uid).
     pub font_checks: Vec<u64>,
     pub missing_fonts: Option<missing_fonts::Shown>,
@@ -1067,6 +1070,7 @@ impl Default for UiState {
             pending_open_frames: 0,
             import_report: None,
             fig_import_retries: Default::default(),
+            queued_reports: Default::default(),
             font_checks: Vec::new(),
             missing_fonts: None,
             sampled_color: None,
