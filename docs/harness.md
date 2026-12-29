@@ -331,9 +331,11 @@ endpoint's models (`GET {base}/models`) as the check that the key works, then pi
 `config::pick_model`: the preset's preferred family, newest first, skipping small and non-chat
 models. A refused key, an unreachable host and a missing local server each get a plain message.
 
-Everything else — endpoint, key, model by hand, reasoning, reads images, prices, the review pass —
-is under **Advanced** on the Connections screen. Switching model or connection is the model chip
-in the composer.
+Everything else — endpoint, key, model by hand, reads images, prices, the review pass — is under
+**Advanced** on the Connections screen (alongside the active connection's **Reasoning** fallback).
+Switching model, connection, and **Thinking effort** (for API-key models that support configurable
+effort) is done directly from the model chip in the composer (`Model · Effort ▾` when a non-Auto
+effort is active, or `Model ▾` otherwise).
 
 Connections are stored in `<settings folder>/agents.json`, mode `0600` on Unix because the file
 holds API keys. A connection left with neither a key nor a model (an older, half-finished setup)
@@ -491,9 +493,16 @@ sees or replies. One pass per turn, so the cost is one extra request with one im
 
 ## Reasoning effort
 
-Connections › Advanced has a **Reasoning** choice: Auto (nothing is sent), None, Low, Medium or
-High. For OpenAI-compatible endpoints it becomes `reasoning_effort` (`"none"` for None). The
-Anthropic adapter leaves the provider's own default alone in this version.
+For OpenAI-compatible API-key models that support configurable effort, the composer's model chip
+opens a per-model **Thinking effort** submenu listing only the levels that model supports (for
+example Auto, None, Low, Medium and High on `gpt-5.1+`/`gpt-6.1-terra`, or Auto, Low, Medium and
+High on `o1`/`o3`/`o4-mini`, base `gpt-5` and `gpt-6.1-sol` whose APIs reject `"none"`). Picking a
+level sets the model and effort together and shows `Model · Effort ▾` on the chip when non-Auto;
+Connections › Advanced exposes the same choices for the active model. Models without configurable
+effort (such as `gpt-4.1` and `gpt-4o`) stay direct checkable items in the model menu and omit
+`reasoning_effort` on requests, even if another model previously used a non-Auto effort. The
+Anthropic adapter leaves the provider's own default alone, and command-line subscriptions (Claude
+Code, Codex, OpenCode) stay direct model choices until CLI effort forwarding is enabled.
 
 Some reasoning models (OpenAI's GPT-6 family, for one) take the agent's tools on Chat Completions
 only with `reasoning_effort` set to `"none"`, and answer anything else with a 400 that says so.

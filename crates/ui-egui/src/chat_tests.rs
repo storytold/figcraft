@@ -1481,7 +1481,7 @@ fn model_chip_exposes_per_model_thinking_effort_submenus() {
     use figcraft_agent::config::{ApiKind, Provider, Reasoning};
 
     let mut openai = Provider::new("OpenAI", ApiKind::OpenAiCompletions, "https://example.test/v1");
-    openai.models = vec!["gpt-5.5".into(), "gpt-5-mini".into()];
+    openai.models = vec!["gpt-4.1".into(), "gpt-5.5".into(), "gpt-6.1-sol".into(), "gpt-5-mini".into()];
     openai.model = "gpt-5.5".into();
     openai.reasoning = Reasoning::Medium;
     let mut u = model_chip_ui(openai);
@@ -1491,7 +1491,11 @@ fn model_chip_exposes_per_model_thinking_effort_submenus() {
     assert!(label.contains("gpt-5.5") && label.contains("Medium"), "chip should show model and effort: {label:?}");
 
     assert_eq!(open_model_chip_menu(&mut u), Ok(()), "initial open");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-5.5", "opening the model menu must focus the active model even when it is not the first row");
     let open_nodes = model_chip_nodes(&mut u);
+    let direct_row = find_menu_item(&open_nodes, "gpt-4.1").expect("gpt-4.1 row");
+    assert_eq!((direct_row.role(), direct_row.toggled()), (Role::MenuItemCheckBox, Some(Toggled::False)));
+    assert_ne!(direct_row.has_popup(), Some(HasPopup::Menu), "gpt-4.1 must stay a direct choice without a submenu");
     let current_row = find_menu_item(&open_nodes, "gpt-5.5").expect("gpt-5.5 row");
     assert_eq!((current_row.role(), current_row.has_popup()), (Role::MenuItem, Some(HasPopup::Menu)));
     let current_desc = current_row.description().unwrap_or_default();
@@ -1499,21 +1503,26 @@ fn model_chip_exposes_per_model_thinking_effort_submenus() {
         current_desc.contains("Medium") && current_desc.contains("In use"),
         "active row description should name effort and state: {current_desc:?}"
     );
+    let sol_row = find_menu_item(&open_nodes, "gpt-6.1-sol").expect("gpt-6.1-sol row");
+    assert_eq!((sol_row.role(), sol_row.has_popup()), (Role::MenuItem, Some(HasPopup::Menu)));
     let other_row = find_menu_item(&open_nodes, "gpt-5-mini").expect("gpt-5-mini row");
     assert_eq!((other_row.role(), other_row.has_popup()), (Role::MenuItem, Some(HasPopup::Menu)));
 
-    // Move down to gpt-5-mini and open its Thinking effort submenu, then Escape back to parent row and close menu.
-    assert!(model_chip_step_to(&mut u, "gpt-5-mini"), "ArrowDown should reach gpt-5-mini (at {:?})", crate::a11y::focused_name(&u.ctx));
+    // Open gpt-6.1-sol's submenu and verify unsupported "None" is omitted, then Escape back to
+    // the parent row and second Escape back to the model chip.
+    assert!(model_chip_step_to(&mut u, "gpt-6.1-sol"), "ArrowDown should reach gpt-6.1-sol");
     model_chip_press(&mut u, Key::ArrowRight);
-    let sub_nodes = model_chip_nodes(&mut u);
-    assert!(sub_nodes.iter().any(|n| n.label() == Some("Thinking effort")), "submenu header should appear");
-    assert!(sub_nodes.iter().any(|n| n.label() == Some("High")), "submenu should offer High");
+    let sol_sub = model_chip_nodes(&mut u);
+    assert!(sol_sub.iter().any(|n| n.label() == Some("High")), "gpt-6.1-sol submenu should offer High");
+    assert!(!sol_sub.iter().any(|n| n.label() == Some("None")), "gpt-6.1-sol submenu must omit unsupported None");
     model_chip_press(&mut u, Key::Escape);
     assert!(egui::Popup::is_any_open(&u.ctx), "first Escape should close only the submenu");
     assert!(!model_chip_nodes(&mut u).iter().any(|n| n.label() == Some("Thinking effort")), "submenu header should disappear after Escape");
-    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-5-mini", "Escape should return focus to the parent model row");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-6.1-sol", "Escape should return focus to the parent model row");
     model_chip_press(&mut u, Key::Escape);
     assert!(!egui::Popup::is_any_open(&u.ctx), "second Escape should close the model menu");
+    let chip_focus = crate::a11y::focused_name(&u.ctx);
+    assert!(chip_focus.starts_with("Model:"), "second Escape must return focus to the model chip (got {chip_focus:?})");
 
     // Re-open, open gpt-5-mini's submenu, select High, and verify atomic update + popup close.
     assert_eq!(open_model_chip_menu(&mut u), Ok(()), "re-open after Escape");
@@ -1543,7 +1552,8 @@ fn model_chip_exposes_per_model_thinking_effort_submenus() {
 
 #[test]
 fn anthropic_model_chip_omits_effort_and_submenus() {
-    use egui::accesskit::{HasPopup, Role};
+    use egui::Key;
+    use egui::accesskit::{HasPopup, Role, Toggled};
     use figcraft_agent::config::{ApiKind, Provider, Reasoning};
 
     let mut anthropic = Provider::new("Anthropic", ApiKind::AnthropicMessages, "https://example.test/v1");
@@ -1557,11 +1567,17 @@ fn anthropic_model_chip_omits_effort_and_submenus() {
     assert!(label.contains("claude-sonnet-4-5") && !label.contains("High"), "Anthropic chip should omit effort suffix: {label:?}");
     assert_eq!(open_model_chip_menu(&mut u), Ok(()), "open for Anthropic");
     let nodes = model_chip_nodes(&mut u);
-    for m in ["claude-sonnet-4-5", "claude-haiku-4-5"] {
-        let row = nodes.iter().find(|n| n.label().is_some_and(|l| l.contains(m))).expect("model row");
-        assert!(matches!(row.role(), Role::MenuItem | Role::MenuItemCheckBox), "unexpected role for {m}: {:?}", row.role());
-        assert_ne!(row.has_popup(), Some(HasPopup::Menu), "{m} should not open a submenu");
-    }
+    let active_row = find_menu_item(&nodes, "claude-sonnet-4-5").expect("active model row");
+    assert_eq!((active_row.role(), active_row.toggled()), (Role::MenuItemCheckBox, Some(Toggled::True)));
+    assert_ne!(active_row.has_popup(), Some(HasPopup::Menu), "active Anthropic model should not open a submenu");
+    let other_row = find_menu_item(&nodes, "claude-haiku-4-5").expect("inactive model row");
+    assert_eq!((other_row.role(), other_row.toggled()), (Role::MenuItemCheckBox, Some(Toggled::False)));
+    assert_ne!(other_row.has_popup(), Some(HasPopup::Menu), "inactive Anthropic model should not open a submenu");
+
+    assert!(model_chip_step_to(&mut u, "claude-haiku-4-5"), "ArrowDown should reach claude-haiku-4-5");
+    model_chip_press(&mut u, Key::Enter);
+    assert!(!egui::Popup::is_any_open(&u.ctx), "selecting an Anthropic model directly should close the menu");
+    assert_eq!(u.app.chat.agents.active().expect("active provider").model, "claude-haiku-4-5");
 }
 
 fn collect_visible_text_in(shape: &egui::Shape, visible: egui::Rect, out: &mut String) {
@@ -1608,7 +1624,7 @@ fn visible_model_chip_text(u: &mut crate::layers_drag_tests::Ui) -> Result<Strin
 fn long_model_name_keeps_effort_suffix_visible_on_chip() {
     use figcraft_agent::config::{ApiKind, Provider, Reasoning};
 
-    let long_id = "very-long-provider-namespace/extremely-long-reasoning-model-identifier-2026-preview";
+    let long_id = "very-long-provider-namespace/gpt-5.5-extremely-long-reasoning-model-identifier-2026-preview";
     let mut openai = Provider::new("OpenAI", ApiKind::OpenAiCompletions, "https://example.test/v1");
     openai.models = vec![long_id.into()];
     openai.model = long_id.into();
@@ -1720,12 +1736,27 @@ fn escape_on_hovered_effort_submenu_stays_closed_until_explicit_open_or_leave() 
         "ArrowRight should explicitly reopen the submenu while pointer stays on the row"
     );
 
-    // Escape closes the submenu again, and a second Escape closes the parent menu.
+    // ArrowLeft also closes the submenu and suppresses hover reopening while the pointer stays on the row.
+    model_chip_press(&mut u, Key::ArrowLeft);
+    for _ in 0..5 {
+        u.frame(vec![]);
+    }
+    assert!(egui::Popup::is_any_open(&u.ctx), "ArrowLeft should keep the parent model menu open");
+    assert!(
+        !model_chip_nodes(&mut u).iter().any(|n| n.label() == Some("Thinking effort")),
+        "hover over parent row must not reopen submenu on subsequent frames after ArrowLeft"
+    );
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-5-mini", "ArrowLeft should return focus to the hovered parent row");
+
+    // Reopen again, Escape closes only the submenu, and a second Escape closes the parent menu and restores chip focus.
+    model_chip_press(&mut u, Key::ArrowRight);
+    assert!(model_chip_nodes(&mut u).iter().any(|n| n.label() == Some("Thinking effort")));
     model_chip_press(&mut u, Key::Escape);
     assert!(egui::Popup::is_any_open(&u.ctx), "Escape should close only the reopened submenu");
     assert!(!model_chip_nodes(&mut u).iter().any(|n| n.label() == Some("Thinking effort")), "submenu should stay closed after Escape");
     model_chip_press(&mut u, Key::Escape);
     assert!(!egui::Popup::is_any_open(&u.ctx), "second Escape must close the parent menu even with pointer over the row");
+    assert!(crate::a11y::focused_name(&u.ctx).starts_with("Model:"), "second Escape must restore focus to the model chip");
 
     // Reopen menu, close via Escape on hover, then leave and re-enter the row to verify hover resumes.
     assert_eq!(open_model_chip_menu(&mut u), Ok(()), "reopen model menu");

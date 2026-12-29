@@ -2044,12 +2044,11 @@ impl Chat {
         let mut rows = |ui: &mut Ui| {
             if cli {
                 let is_current = current.is_empty();
-                let picked = if has_submenus {
-                    crate::right::menu_check(ui, is_current, tr("Default model"), "")
-                } else {
-                    crate::right::menu_item(ui, &check_mark(is_current, tr("Default model")), "")
-                };
-                if picked {
+                let row = crate::right::menu_check_row(ui, is_current, tr("Default model"), "");
+                if is_current {
+                    a11y::initial_focus(&row);
+                }
+                if row.clicked() {
                     *action = Some(Action::UseModel(String::new()));
                     ui.close();
                 }
@@ -2057,20 +2056,22 @@ impl Chat {
             for (id, choices, eff) in &models {
                 let is_current = *id == current;
                 if choices.is_empty() {
-                    let picked = if has_submenus {
-                        crate::right::menu_check(ui, is_current, id, "")
-                    } else {
-                        crate::right::menu_item(ui, &check_mark(is_current, id), "")
-                    };
-                    if picked {
+                    let row = crate::right::menu_check_row(ui, is_current, id, "");
+                    if is_current {
+                        a11y::initial_focus(&row);
+                    }
+                    if row.clicked() {
                         *action = Some(Action::UseModel(id.clone()));
                         ui.close();
                     }
                 } else {
                     let trail = if is_current { eff.filter(|r| *r != Reasoning::Auto).map(reasoning_label).unwrap_or("") } else { "" };
-                    crate::right::submenu_check(ui, is_current, id, trail, |ui| {
+                    let row = crate::right::submenu_check(ui, is_current, id, trail, |ui| {
                         effort_submenu(ui, id, is_current, choices, *eff, action);
                     });
+                    if is_current {
+                        a11y::initial_focus(&row);
+                    }
                 }
             }
             if !others.is_empty() {
@@ -2328,15 +2329,18 @@ impl Chat {
             }
         });
         if !p.kind.is_cli() {
-            field_label(ui, tr("Reasoning"));
-            inset(ui, |ui| {
-                let current = tr(p.reasoning.label()).to_string();
-                let choices: Vec<String> = Reasoning::CHOICES.iter().map(|r| tr(r.label()).to_string()).collect();
-                if let Some(v) = widgets::combo_field(ui, ui.scope_id().with("agent-reasoning"), &current, width, &choices) {
-                    p.reasoning = Reasoning::CHOICES.iter().copied().find(|r| tr(r.label()) == v).unwrap_or_default();
-                    save = true;
-                }
-            });
+            let supported = p.model_thinking_choices(&p.model);
+            if !supported.is_empty() {
+                field_label(ui, tr("Reasoning"));
+                inset(ui, |ui| {
+                    let current = tr(p.effective_reasoning(&p.model).unwrap_or_default().label()).to_string();
+                    let choices: Vec<String> = supported.iter().map(|r| tr(r.label()).to_string()).collect();
+                    if let Some(v) = widgets::combo_field(ui, ui.scope_id().with("agent-reasoning"), &current, width, &choices) {
+                        p.reasoning = supported.iter().copied().find(|r| tr(r.label()) == v).unwrap_or_default();
+                        save = true;
+                    }
+                });
+            }
             inset(ui, |ui| {
                 if ui.checkbox(&mut p.vision, tr("The model reads images")).changed() {
                     save = true;

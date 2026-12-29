@@ -106,6 +106,10 @@ impl Reasoning {
     }
 
     pub const CHOICES: &'static [Reasoning] = &[Reasoning::Auto, Reasoning::Off, Reasoning::Low, Reasoning::Medium, Reasoning::High];
+
+    /// Reasoning effort choices excluding [`Reasoning::Off`] (`"none"`), for reasoning models
+    /// whose API accepts `low`/`medium`/`high` but rejects `"none"`.
+    pub const CHOICES_NO_OFF: &'static [Reasoning] = &[Reasoning::Auto, Reasoning::Low, Reasoning::Medium, Reasoning::High];
 }
 
 /// How much the agent does without asking.
@@ -233,16 +237,62 @@ impl Provider {
         if self.model.trim().is_empty() { "Default model" } else { self.model.as_str() }
     }
 
-    /// Configurable thinking / reasoning effort preferences for `model_id` on this provider's
-    /// wire dialect.
+    /// Configurable thinking / reasoning effort choices supported by `model_id` on this provider.
     ///
-    /// OpenAI-compatible `/models` endpoints do not advertise a standard per-model reasoning
-    /// capability schema, so every non-blank OpenAI Completions model exposes [`Reasoning::CHOICES`]
-    /// with [`Reasoning::Auto`] (omit `reasoning_effort`) as the default. Returns an empty slice
-    /// when the provider's adapter does not forward effort (Anthropic Messages, and CLI
-    /// subscriptions until upstream CLI reasoning forwarding lands).
+    /// Returns only the effort levels that `model_id` supports (`Reasoning::CHOICES` when the
+    /// model accepts `"none"` through `"high"`, `Reasoning::CHOICES_NO_OFF` for reasoning models
+    /// that reject `"none"` such as `o1`/`o3`/`o4-mini`, base `gpt-5`, and `gpt-6.1-sol`), and an
+    /// empty slice for non-reasoning models (such as `gpt-4.1`, `gpt-4o`, `claude-*`,
+    /// `deepseek-chat`) or providers whose adapter does not forward effort (Anthropic Messages,
+    /// and CLI subscriptions until upstream CLI reasoning forwarding lands).
     pub fn model_thinking_choices(&self, model_id: &str) -> &'static [Reasoning] {
-        if self.kind == ApiKind::OpenAiCompletions && !model_id.trim().is_empty() { Reasoning::CHOICES } else { &[] }
+        if self.kind != ApiKind::OpenAiCompletions {
+            return &[];
+        }
+        let id = model_id.trim().to_ascii_lowercase();
+        let bare = id.rsplit('/').next().unwrap_or(&id);
+        let base = bare.split(':').next().unwrap_or(bare);
+        if base.is_empty() || base.contains("-chat") {
+            return &[];
+        }
+        let has_prefix = |p: &str| base.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '.', '_']));
+        if base.starts_with("o1-mini") || base.starts_with("o1-preview") {
+            return &[];
+        }
+        if has_prefix("o1") || has_prefix("o3") || has_prefix("o4") {
+            return Reasoning::CHOICES_NO_OFF;
+        }
+        if let Some(rest) = base.strip_prefix("gpt-5") {
+            if rest.starts_with('.') {
+                if rest.contains("-pro") || rest.contains("-codex") {
+                    return Reasoning::CHOICES_NO_OFF;
+                }
+                return Reasoning::CHOICES;
+            }
+            if rest.is_empty() || rest.starts_with('-') {
+                return Reasoning::CHOICES_NO_OFF;
+            }
+        }
+        if has_prefix("gpt-6") {
+            if base.contains("-sol") || base.contains("-pro") {
+                return Reasoning::CHOICES_NO_OFF;
+            }
+            return Reasoning::CHOICES;
+        }
+        if has_prefix("deepseek-r1") || has_prefix("deepseek-reasoner") || has_prefix("qwq") || base.contains("-thinking") {
+            return Reasoning::CHOICES_NO_OFF;
+        }
+        if has_prefix("deepseek-v3.2")
+            || has_prefix("deepseek-v4")
+            || has_prefix("qwen3")
+            || has_prefix("kimi-k3")
+            || has_prefix("glm-5")
+            || has_prefix("gemini-2.5")
+            || has_prefix("gemini-3")
+        {
+            return Reasoning::CHOICES;
+        }
+        &[]
     }
 
     /// The active reasoning effort for `model_id`, or `None` when `model_id` has no configurable
@@ -562,13 +612,27 @@ mod tests {
     fn thinking_effort_choices_follow_provider_kind_and_model_id() {
         let mut p = Provider::new("OpenAI", ApiKind::OpenAiCompletions, "https://example.test/v1");
         assert_eq!(p.model_thinking_choices("gpt-5.5"), Reasoning::CHOICES);
+        assert_eq!(p.model_thinking_choices("openai/gpt-5.5"), Reasoning::CHOICES);
+        assert_eq!(p.model_thinking_choices("gpt-6.1-terra"), Reasoning::CHOICES);
         assert_eq!(p.effective_reasoning("gpt-5.5"), Some(Reasoning::Auto));
         p.reasoning = Reasoning::High;
         assert_eq!(p.effective_reasoning("gpt-5.5"), Some(Reasoning::High));
 
-        assert!(p.model_thinking_choices("").is_empty());
-        assert!(p.model_thinking_choices("   ").is_empty());
-        assert_eq!(p.effective_reasoning("   "), None);
+        // Models that reject "none" omit Reasoning::Off and clamp stored Off back to Auto.
+        for model in ["gpt-6.1-sol", "openai/gpt-6.1-sol", "o3", "o4-mini", "gpt-5", "gpt-5-mini"] {
+            assert_eq!(p.model_thinking_choices(model), Reasoning::CHOICES_NO_OFF, "{model}");
+            assert!(!p.model_thinking_choices(model).contains(&Reasoning::Off), "{model} must not offer None");
+        }
+        p.reasoning = Reasoning::Off;
+        assert_eq!(p.effective_reasoning("gpt-6.1-sol"), Some(Reasoning::Auto));
+        p.reasoning = Reasoning::High;
+        assert_eq!(p.effective_reasoning("gpt-6.1-sol"), Some(Reasoning::High));
+
+        // Non-reasoning models expose no effort choices and return None even if High was selected earlier.
+        for model in ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-5-chat-latest", "deepseek-chat", "", "   "] {
+            assert!(p.model_thinking_choices(model).is_empty(), "{model:?}");
+            assert_eq!(p.effective_reasoning(model), None, "{model:?}");
+        }
 
         p.kind = ApiKind::AnthropicMessages;
         assert!(p.model_thinking_choices("claude-sonnet-4-5").is_empty());

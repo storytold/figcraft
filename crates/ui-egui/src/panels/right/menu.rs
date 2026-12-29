@@ -232,7 +232,7 @@ pub(crate) fn submenu(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
 
 /// A checkable popup menu item lined up with [`menu_check`] that opens a submenu of `content`
 /// beside it, with an optional muted trailing label `trail` before the chevron.
-pub(crate) fn submenu_check(ui: &mut Ui, on: bool, label: &str, trail: &str, content: impl FnOnce(&mut Ui)) {
+pub(crate) fn submenu_check(ui: &mut Ui, on: bool, label: &str, trail: &str, content: impl FnOnce(&mut Ui)) -> egui::Response {
     const CHEVRON: f32 = 12.0;
     const TRAIL_GAP: f32 = 6.0;
     let rtl = crate::widgets::rtl(ui);
@@ -270,6 +270,7 @@ pub(crate) fn submenu_check(ui: &mut Ui, on: bool, label: &str, trail: &str, con
     let button_rect = resp.rect.expand2(ui.style().spacing.item_spacing / 2.0);
     let pointer_on_row = ui.ctx().pointer_hover_pos().is_some_and(|pos| button_rect.contains(pos));
     let open_key = if rtl { egui::Key::ArrowLeft } else { egui::Key::ArrowRight };
+    let close_key = if rtl { egui::Key::ArrowRight } else { egui::Key::ArrowLeft };
     let arrow_open = resp.enabled() && resp.has_focus() && ui.input(|i| !i.modifiers.any() && i.key_pressed(open_key));
     let explicit_open = resp.clicked() || arrow_open;
     let prev_suppress = ui.data(|d| d.get_temp::<u64>(suppress_key));
@@ -282,7 +283,7 @@ pub(crate) fn submenu_check(ui: &mut Ui, on: bool, label: &str, trail: &str, con
     }
     // A click on the scroll bar of a tall submenu leaves it open; its items close it.
     let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).style(menu_style);
-    let mut escape_closed = false;
+    let mut key_closed = false;
     let shown = if suppress_hover {
         None
     } else {
@@ -291,17 +292,18 @@ pub(crate) fn submenu_check(ui: &mut Ui, on: bool, label: &str, trail: &str, con
                 ui.set_max_width(MENU_MIN_W);
             }
             fitted(ui, id.with("menu_rows"), id.with("scroll_bar"), content);
-            // egui's Popup closes the whole menu stack on Escape; consume it here so the first Escape
-            // closes only this submenu and returns focus to the parent row.
+            // Consume Escape and close-arrow inside the deepest submenu so only this submenu closes,
+            // hover over the parent row stays suppressed, and egui's spatial focus cannot jump away
+            // from the parent row.
             if !ui.is_sizing_pass()
                 && egui::containers::menu::MenuState::is_deepest_open_sub_menu(ui.ctx(), id)
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || i.consume_key(egui::Modifiers::NONE, close_key))
             {
-                escape_closed = true;
+                key_closed = true;
             }
         })
     };
-    if escape_closed {
+    if key_closed {
         egui::containers::menu::MenuState::from_ui(ui, |state, _| {
             if state.open_item == Some(id) {
                 state.open_item = None;
@@ -310,20 +312,24 @@ pub(crate) fn submenu_check(ui: &mut Ui, on: bool, label: &str, trail: &str, con
         if pointer_on_row {
             ui.data_mut(|d| d.insert_temp(suppress_key, pass_nr));
         }
-        ui.ctx().memory_mut(|m| m.request_focus(resp.id));
+        ui.ctx().memory_mut(|m| {
+            m.move_focus(egui::FocusDirection::None);
+            m.request_focus(resp.id);
+        });
         ui.ctx().request_repaint();
     }
     if shown.as_ref().is_some_and(|s| ui.input(|i| i.pointer.any_click()) && !s.response.clicked_elsewhere()) {
         let pass = ui.ctx().cumulative_pass_nr();
         ui.data_mut(|d| d.insert_temp(submenu_clicked(), pass));
     }
-    a11y::submenu(&resp, label, shown.is_some() && !escape_closed);
+    a11y::submenu(&resp, label, shown.is_some() && !key_closed);
     if !trail.is_empty() {
         a11y::describe(&resp, trail);
     }
     if on {
         a11y::describe(&resp, tr("In use"));
     }
+    resp
 }
 
 /// Where [`submenu`] keeps the pass in which a click last landed in one, for [`row_menu`].
@@ -411,18 +417,23 @@ fn lit_row(
 
 /// A menu item with a check mark when `on` (the unchecked ones line up with it).
 pub fn menu_check(ui: &mut Ui, on: bool, label: &str, shortcut: &str) -> bool {
+    marked_row(ui, Some(on), label, shortcut).clicked()
+}
+
+/// [`menu_check`] returning its widget response so callers can mark preferred initial focus.
+pub(crate) fn menu_check_row(ui: &mut Ui, on: bool, label: &str, shortcut: &str) -> egui::Response {
     marked_row(ui, Some(on), label, shortcut)
 }
 
 /// A plain menu item lined up with the check items above or below it.
 pub fn menu_item_beside_checks(ui: &mut Ui, label: &str, shortcut: &str) -> bool {
-    marked_row(ui, None, label, shortcut)
+    marked_row(ui, None, label, shortcut).clicked()
 }
 
-fn marked_row(ui: &mut Ui, on: Option<bool>, label: &str, shortcut: &str) -> bool {
+fn marked_row(ui: &mut Ui, on: Option<bool>, label: &str, shortcut: &str) -> egui::Response {
     let resp = menu_row(ui, &format!("{}{label}", if on == Some(true) { "✓ " } else { "    " }), shortcut, 0.0, |_, _, _| {});
     a11y::menu_item(&resp, label, shortcut, on);
-    resp.clicked()
+    resp
 }
 
 pub(crate) fn row(ui: &mut Ui, h: f32, add: impl FnOnce(&mut Ui)) {

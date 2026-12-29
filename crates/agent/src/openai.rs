@@ -25,7 +25,7 @@ pub fn payload(provider: &Provider, system: &str, messages: &[Message], tools: &
     if let Some(limit) = provider.output_limit {
         body["max_tokens"] = json!(limit.max(1));
     }
-    if let Some(effort) = provider.reasoning.effort() {
+    if let Some(effort) = provider.effective_reasoning(&provider.model).and_then(crate::config::Reasoning::effort) {
         body["reasoning_effort"] = json!(effort);
     }
     let tools = crate::neutral::openai_tools(tools);
@@ -295,6 +295,17 @@ mod tests {
         assert!(payload(&p, "s", &messages, &[]).get("reasoning_effort").is_none(), "Auto leaves it to the endpoint");
         p.reasoning = Reasoning::High;
         assert_eq!(payload(&p, "s", &messages, &[])["reasoning_effort"], "high");
+        // Switching to a model without configurable reasoning effort omits the parameter even with High saved.
+        p.model = "gpt-4.1".into();
+        assert!(
+            payload(&p, "s", &messages, &[]).get("reasoning_effort").is_none(),
+            "non-reasoning model must omit reasoning_effort even when High is saved"
+        );
+        // Switching to a reasoning model that rejects "none" omits "none" while still forwarding High.
+        p.model = "gpt-6.1-sol".into();
+        assert_eq!(payload(&p, "s", &messages, &[])["reasoning_effort"], "high");
+        p.reasoning = Reasoning::Off;
+        assert!(payload(&p, "s", &messages, &[]).get("reasoning_effort").is_none(), "gpt-6.1-sol must omit unsupported reasoning_effort \"none\"");
     }
 
     fn tool() -> Vec<Value> {
