@@ -33,7 +33,8 @@ use serde_json::Value;
 
 pub use config::{AgentsFile, ApiKind, CliPreset, PRESETS, Permission, Preset, Provider, SUBSCRIPTIONS, pick_model};
 pub use session::{
-    AGENT_NAME, Agent, ChatEvent, StepSummary, StepTitle, approval, human_step_summary, human_step_title, step_summary, step_title, system_prompt,
+    AGENT_NAME, Agent, ChatEvent, StepSummary, StepTitle, approval, clip_raw_details, human_step_summary, human_step_title, step_summary, step_title,
+    system_prompt,
 };
 
 /// Token counts one request used.

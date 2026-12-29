@@ -482,7 +482,7 @@ impl Agent {
             let title = tool_title(&call.name, &call.args);
             let ok = !result.is_error;
             let summary = Some(step_summary(&title, &text, ok));
-            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: crate::neutral::clip(&text, 8_192), summary });
+            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: clip_raw_details(&text, 8_192), summary });
             if !offer.assets.is_empty() {
                 out(ChatEvent::ExportOffer(offer));
             }
@@ -495,14 +495,14 @@ impl Agent {
             }
             let title = tool_title(&call.name, &call.args);
             let summary = Some(step_summary(&title, &text, ok));
-            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: crate::neutral::clip(&text, 8_192), summary });
+            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: clip_raw_details(&text, 8_192), summary });
             return Block::ToolResult { id: call.id, name: call.name, ok, text, images: vec![] };
         }
         if call.name == crate::skills::TOOL_NAME {
             let (text, ok) = crate::skills::call(&self.skills, &call.args);
             let title = tool_title(&call.name, &call.args);
             let summary = Some(step_summary(&title, &text, ok));
-            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: crate::neutral::clip(&text, 8_192), summary });
+            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: clip_raw_details(&text, 8_192), summary });
             return Block::ToolResult { id: call.id, name: call.name, ok, text, images: vec![] };
         }
         if let Some(reason) = approval(&call.name, &call.args)
@@ -520,7 +520,7 @@ impl Agent {
                     id: call.id.clone(),
                     name: call.name.clone(),
                     ok: false,
-                    title: call.name.clone(),
+                    title: tool_title(&call.name, &call.args),
                     text: "Denied by the user".into(),
                     summary: None,
                 });
@@ -549,7 +549,7 @@ impl Agent {
         // Compute the structured summary from the full result before clipping for the model or Details.
         let summary = Some(step_summary(&title, &text, ok));
         let text = crate::neutral::clip(&text, TOOL_TEXT_MAX);
-        out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: crate::neutral::clip(&text, 8_192), summary });
+        out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: clip_raw_details(&text, 8_192), summary });
         // The person gets the code whole; the model only what fits.
         if let Some((language, code)) = crate::readonly::shown_code(&call.name, &call.args, &result) {
             out(ChatEvent::Code { language, code });
@@ -579,13 +579,15 @@ impl Agent {
         let result = figcraft_mcp::call_tool(&mut self.backend, "screenshot", &json!({}));
         let (text, images) = crate::neutral::tool_output(&result);
         let image = images.into_iter().next().filter(|_| !result.is_error);
+        let ok = image.is_some();
+        let summary = Some(step_summary("screenshot", &text, ok));
         out(ChatEvent::ToolEnd {
             id,
             name: "screenshot".into(),
-            ok: image.is_some(),
+            ok,
             title: "Checking the result".into(),
-            text: if image.is_some() { "Looking at the canvas".into() } else { crate::neutral::clip(&text, 200) },
-            summary: None,
+            text: clip_raw_details(&text, 8_192),
+            summary,
         });
         image
     }
@@ -1050,6 +1052,9 @@ pub enum StepTitle {
     UpdatedDesignReviewSettings,
     UndidChange,
     RedidChange,
+    Undo,
+    Redo,
+    CheckingResult,
     ExportedSelection,
     ExportedAssets,
     LoadedSkillNamed(String),
@@ -1061,6 +1066,15 @@ pub enum StepTitle {
 }
 
 impl StepTitle {
+    /// Adjust a step title once its outcome is known so no-op undo/redo does not claim a change.
+    pub fn for_outcome(self, summary: &StepSummary) -> Self {
+        match (&self, summary) {
+            (Self::UndidChange, StepSummary::NothingToUndo) => Self::Undo,
+            (Self::RedidChange, StepSummary::NothingToRedo) => Self::Redo,
+            _ => self,
+        }
+    }
+
     /// English rendering of the step title (used by headless callers and unit tests).
     pub fn to_english(&self) -> String {
         match self {
@@ -1095,6 +1109,9 @@ impl StepTitle {
             Self::UpdatedDesignReviewSettings => "Updated design review settings".into(),
             Self::UndidChange => "Undid change".into(),
             Self::RedidChange => "Redid change".into(),
+            Self::Undo => "Undo".into(),
+            Self::Redo => "Redo".into(),
+            Self::CheckingResult => "Checking the result".into(),
             Self::ExportedSelection => "Exported selection".into(),
             Self::ExportedAssets => "Exported assets".into(),
             Self::LoadedSkillNamed(n) => format!("Loaded skill \"{n}\""),
@@ -1123,6 +1140,8 @@ pub enum StepSummary {
     Variables(usize),
     Score(i64),
     LayerId(u64),
+    NothingToUndo,
+    NothingToRedo,
     LoadedComments,
     LoadedLayerDetails,
     LoadedFontList,
@@ -1155,6 +1174,8 @@ impl StepSummary {
             Self::Variables(n) => plural(*n, "variable", "variables"),
             Self::Score(s) => format!("Score {s}"),
             Self::LayerId(id) => format!("Layer #{id}"),
+            Self::NothingToUndo => "Nothing to undo".into(),
+            Self::NothingToRedo => "Nothing to redo".into(),
             Self::LoadedComments => "Loaded comments".into(),
             Self::LoadedLayerDetails => "Loaded layer details".into(),
             Self::LoadedFontList => "Loaded font list".into(),
@@ -1162,6 +1183,37 @@ impl StepSummary {
             Self::Text(t) => t.clone(),
         }
     }
+}
+
+/// Clip `text` so the returned UTF-8 string is strictly at most `max_bytes` bytes including the
+/// omission marker, preserving both the beginning and end of the payload.
+pub fn clip_raw_details(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let worst_marker = format!("\n…[{} bytes left out]…\n", text.len());
+    let Some(budget) = max_bytes.checked_sub(worst_marker.len()) else {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_string();
+    };
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+    let mut start = head_budget;
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = text.len().saturating_sub(tail_budget);
+    while end < text.len() && !text.is_char_boundary(end) {
+        end += 1;
+    }
+    if start >= end {
+        return text.to_string();
+    }
+    let omitted = end - start;
+    format!("{}\n…[{omitted} bytes left out]…\n{}", &text[..start], &text[end..])
 }
 
 /// Structured label for a tool step in the Agent tab, while keeping the canonical command id for
@@ -1176,6 +1228,7 @@ pub fn step_title(tool_or_cmd: &str, args: Option<&Value>) -> StepTitle {
         return if name.is_empty() { StepTitle::LoadedSkill } else { StepTitle::LoadedSkillNamed(name.to_string()) };
     }
     match cmd {
+        "Checking the result" => return StepTitle::CheckingResult,
         "Design system: keep whether this file goes without one" => return StepTitle::DesignSystemSkip,
         "Design system: make the 00 · Design System page" => return StepTitle::DesignSystemCreate,
         "Design system: read the 00 · Design System page" => return StepTitle::DesignSystemRead,
@@ -1376,10 +1429,18 @@ pub fn step_summary(tool_or_cmd: &str, raw: &str, ok: bool) -> StepSummary {
             if let Some(vars) = obj.get("variables").and_then(Value::as_array) {
                 return StepSummary::Variables(vars.len());
             }
+            if obj.get("undone").and_then(Value::as_bool) == Some(false) {
+                return StepSummary::NothingToUndo;
+            }
+            if obj.get("redone").and_then(Value::as_bool) == Some(false) {
+                return StepSummary::NothingToRedo;
+            }
             if let Some(score) = obj.get("score").and_then(Value::as_f64).filter(|s| s.is_finite()) {
                 return StepSummary::Score(score.round() as i64);
             }
-            if let Some(id) = obj.get("id").and_then(Value::as_u64) {
+            if let Some(id) = obj.get("id").and_then(Value::as_u64)
+                && is_layer_result(tool_or_cmd, obj)
+            {
                 return StepSummary::LayerId(id);
             }
             if let Some(msg) = obj.get("message").or_else(|| obj.get("status")).and_then(Value::as_str) {
@@ -1401,6 +1462,30 @@ pub fn step_summary(tool_or_cmd: &str, raw: &str, ok: bool) -> StepSummary {
         return StepSummary::Completed;
     }
     StepSummary::Text(summarize(trimmed))
+}
+
+/// Whether a tool response object's numeric `"id"` field identifies a canvas layer rather than
+/// another resource (such as a comment, style, variable, or version).
+fn is_layer_result(tool_or_cmd: &str, obj: &serde_json::Map<String, Value>) -> bool {
+    matches!(
+        tool_or_cmd,
+        "create_node"
+            | "get_node"
+            | "set_properties"
+            | "node.create"
+            | "node.set"
+            | "node.move"
+            | "node.delete"
+            | "frame.create"
+            | "rect.create"
+            | "ellipse.create"
+            | "text.create"
+            | "component.create"
+            | "instance.place"
+            | "library.place"
+            | "object.moveToPage"
+    ) || obj.contains_key("node")
+        || obj.contains_key("absoluteBounds")
 }
 
 /// Short human-readable English summary of a tool result.
@@ -2262,6 +2347,14 @@ mod tests {
         assert_eq!(human_step_summary("batch", "step 1 (node.set): no such layer", false), "step 1 (node.set): no such layer");
         assert_eq!(human_step_summary("get_node", r#"{"comments": [{"id": 1"#, true), "Loaded comments");
         assert_eq!(human_step_summary("save_file", "permission denied", false), "permission denied");
+        // Non-layer numeric IDs (e.g. comment.add) must not be summarized as a canvas Layer #N.
+        assert_eq!(step_summary("comment.add", r#"{"id":7,"link":"figcraft://comment/7"}"#, true), StepSummary::Completed);
+        assert_eq!(step_summary("create_node", r#"{"id":7}"#, true), StepSummary::LayerId(7));
+        // No-op undo/redo must report nothing to undo/redo rather than "Completed".
+        assert_eq!(step_summary("undo", r#"{"undone":false}"#, true), StepSummary::NothingToUndo);
+        assert_eq!(step_summary("redo", r#"{"redone":false}"#, true), StepSummary::NothingToRedo);
+        assert_eq!(step_title("undo", None).for_outcome(&StepSummary::NothingToUndo), StepTitle::Undo);
+        assert_eq!(step_title("redo", None).for_outcome(&StepSummary::NothingToRedo), StepTitle::Redo);
     }
 
     #[test]
@@ -2305,13 +2398,50 @@ mod tests {
         server.join().expect("server thread");
         let (ended_text, ended_summary) = ended.into_inner().expect("ended").expect("ToolEnd received");
         assert!(ended_text.len() > 4_000, "keeps far more than the 160-char summary: {}", ended_text.len());
-        assert!(ended_text.contains("bytes left out"), "clips oversized payloads around 8 KiB");
-        assert!(ended_text.len() < 8_300, "bounded near 8 KiB: {}", ended_text.len());
+        assert!(ended_text.contains("bytes left out"), "clips oversized payloads to 8 KiB");
+        assert!(ended_text.len() <= 8_192, "strictly within 8 KiB: {}", ended_text.len());
         assert_eq!(
             ended_summary,
             Some(StepSummary::Layer { name: "Hero Card".into(), dims: Some((640, 360)), children: 180 }),
             "structured summary is parsed from the full JSON before clipping"
         );
+    }
+
+    #[test]
+    fn self_review_look_includes_actual_screenshot_metadata_in_tool_end() {
+        let mut headless = figcraft_mcp::Headless::new();
+        figcraft_mcp::Backend::call(
+            &mut headless,
+            "engine.execute",
+            json!({"command": "node.create", "params": {"type": "frame", "name": "Card", "width": 200, "height": 120}}),
+        )
+        .expect("frame");
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        let server = std::thread::spawn(move || {
+            while let Ok(call) = bridge.calls.recv() {
+                let answer = figcraft_mcp::Backend::call(&mut headless, &call.method, call.params);
+                let _ = call.reply.send(answer);
+            }
+        });
+        let mut agent = agent_for("https://example.test/v1", "m");
+        agent.backend = remote;
+        let ended = std::sync::Mutex::new(None::<(bool, String, String, Option<StepSummary>)>);
+        let img = agent.look(&|e| {
+            if let ChatEvent::ToolEnd { ok, title, text, summary, .. } = e
+                && let Ok(mut out) = ended.lock()
+            {
+                *out = Some((ok, title, text, summary));
+            }
+        });
+        drop(agent);
+        server.join().expect("server thread");
+        assert!(img.is_some(), "self-review captures a screenshot image");
+        let (ok, title, text, summary) = ended.into_inner().expect("ended").expect("ToolEnd received");
+        assert!(ok);
+        assert_eq!(title, "Checking the result");
+        assert_ne!(text, "Looking at the canvas", "self-review Details must carry real screenshot metadata, not canned prose");
+        assert!(text.contains("\"width\"") && text.contains("\"height\""), "screenshot metadata JSON preserved: {text}");
+        assert!(matches!(summary, Some(StepSummary::Screenshot { width, height }) if width > 0 && height > 0), "{summary:?}");
     }
 
     /// The names of the tools a chat request `body` offers the model.

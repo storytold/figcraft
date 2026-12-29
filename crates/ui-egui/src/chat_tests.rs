@@ -1442,7 +1442,8 @@ fn tool_entries_store_structured_metadata_and_raw() {
         _ => panic!("expected a tool entry"),
     }
 
-    // Skill titles arriving on ToolEnd stay structured and translatable (never downgraded to Raw).
+    // Skill titles arriving on ToolEnd preserve canonical `load_skill` in `title` and `raw`
+    // while keeping structured translatable `step_title`.
     chat.apply(ChatEvent::ToolStart { id: "t2".into(), name: "load_skill".into(), args: json!({"name": "Design review"}) });
     chat.apply(ChatEvent::ToolEnd {
         id: "t2".into(),
@@ -1453,15 +1454,16 @@ fn tool_entries_store_structured_metadata_and_raw() {
         summary: None,
     });
     match &chat.entries[1] {
-        Entry::Tool { title, step_title, label, .. } => {
-            assert_eq!(title, "Skill: Design review");
+        Entry::Tool { title, step_title, label, raw, .. } => {
+            assert_eq!(title, "load_skill", "canonical tool ID stays in Entry::Tool.title");
             assert_eq!(step_title.as_ref(), Some(&StepTitle::LoadedSkillNamed("Design review".into())));
             assert!(label.is_empty());
+            assert!(raw.starts_with("load_skill\n"), "raw Details leads with canonical tool ID: {raw:?}");
         }
         _ => panic!("expected a tool entry"),
     }
 
-    // Design system steps keep structured titles across ToolStart and ToolEnd (including enrichment when ToolStart has no args).
+    // Design system steps preserve canonical `design_system` while enriching `step_title`.
     chat.apply(ChatEvent::ToolStart { id: "t2b".into(), name: "design_system".into(), args: json!({}) });
     chat.apply(ChatEvent::ToolEnd {
         id: "t2b".into(),
@@ -1472,10 +1474,72 @@ fn tool_entries_store_structured_metadata_and_raw() {
         summary: None,
     });
     match &chat.entries[2] {
-        Entry::Tool { title, step_title, label, .. } => {
-            assert_eq!(title, "Design system: make the 00 · Design System page");
+        Entry::Tool { title, step_title, label, raw, .. } => {
+            assert_eq!(title, "design_system", "canonical tool ID stays in Entry::Tool.title");
             assert_eq!(step_title.as_ref(), Some(&StepTitle::DesignSystemCreate));
             assert!(label.is_empty());
+            assert!(raw.starts_with("design_system\n"), "raw Details leads with canonical tool ID: {raw:?}");
+        }
+        _ => panic!("expected a tool entry"),
+    }
+
+    // Denying a `run_command` call preserves the canonical command ID (`file.export`) instead of
+    // overwriting it with the `run_command` wrapper name.
+    chat.apply(ChatEvent::ToolStart { id: "t2c".into(), name: "run_command".into(), args: json!({"command": "file.export"}) });
+    chat.apply(ChatEvent::ToolEnd {
+        id: "t2c".into(),
+        name: "run_command".into(),
+        ok: false,
+        title: "run_command".into(),
+        text: "Denied by the user".into(),
+        summary: None,
+    });
+    match &chat.entries[3] {
+        Entry::Tool { title, raw, state, .. } => {
+            assert_eq!(title, "file.export");
+            assert_eq!(raw, "file.export\nDenied by the user");
+            assert_eq!(*state, ToolState::Failed);
+        }
+        _ => panic!("expected a tool entry"),
+    }
+
+    // Complete raw Details payload (command header + response) is strictly capped at 8 KiB.
+    let long_cmd = format!("custom.{}", "a".repeat(300));
+    let long_body = "x".repeat(10_000);
+    chat.apply(ChatEvent::ToolStart { id: "t2d".into(), name: "run_command".into(), args: json!({"command": long_cmd}) });
+    chat.apply(ChatEvent::ToolEnd {
+        id: "t2d".into(),
+        name: "run_command".into(),
+        ok: true,
+        title: long_cmd.clone(),
+        text: long_body,
+        summary: None,
+    });
+    match &chat.entries[4] {
+        Entry::Tool { raw, .. } => {
+            assert!(raw.len() <= 8_192, "complete raw Details payload must stay within 8 KiB (got {})", raw.len());
+            assert!(raw.starts_with(&long_cmd));
+            assert!(raw.contains("bytes left out"));
+        }
+        _ => panic!("expected a tool entry"),
+    }
+
+    // No-op undo reports Undo + Nothing to undo rather than Undid change + Completed.
+    chat.apply(ChatEvent::ToolStart { id: "t2e".into(), name: "undo".into(), args: json!({}) });
+    chat.apply(ChatEvent::ToolEnd {
+        id: "t2e".into(),
+        name: "undo".into(),
+        ok: true,
+        title: "undo".into(),
+        text: r#"{"undone":false}"#.into(),
+        summary: None,
+    });
+    match &chat.entries[5] {
+        Entry::Tool { title, step_title, summary, step_summary, .. } => {
+            assert_eq!(title, "undo");
+            assert_eq!(step_title.as_ref(), Some(&StepTitle::Undo));
+            assert_eq!(summary, "Nothing to undo");
+            assert_eq!(step_summary.as_ref(), Some(&StepSummary::NothingToUndo));
         }
         _ => panic!("expected a tool entry"),
     }
@@ -1492,7 +1556,7 @@ fn tool_entries_store_structured_metadata_and_raw() {
         text: batch_payload.into(),
         summary: None,
     });
-    match &chat.entries[3] {
+    match &chat.entries[6] {
         Entry::Tool { title, step_title, summary, step_summary, .. } => {
             assert_eq!(title, "batch");
             assert_eq!(step_title.as_ref(), Some(&StepTitle::BatchCommands(2)));
@@ -1512,7 +1576,7 @@ fn tool_entries_store_structured_metadata_and_raw() {
         text: "{\"id\":7\n…[9000 bytes left out]…\n}".into(),
         summary: Some(StepSummary::Layer { name: "Hero".into(), dims: Some((1440, 810)), children: 12 }),
     });
-    match &chat.entries[4] {
+    match &chat.entries[7] {
         Entry::Tool { step_title, summary, step_summary, raw, .. } => {
             assert_eq!(step_title.as_ref(), Some(&StepTitle::InspectedLayerById(7)));
             assert_eq!(summary, "\"Hero\" (1440×810, 12 children)");
@@ -1691,6 +1755,29 @@ fn tool_step_disclosure_shows_human_title_and_toggles_raw_details_via_click_and_
         dump(&update)
     );
 
+    // Tab enters the read-only raw details text view, Shift+ArrowLeft selects text via keyboard
+    // (caret starts at the end on focus), and Tab moves cleanly out with no focus trap.
+    let raw_node_id = update
+        .nodes
+        .iter()
+        .find_map(|(id, n)| {
+            (n.role() == Role::MultilineTextInput && n.value().is_some_and(|v| v.contains(payload))).then_some((*id, n.is_read_only()))
+        })
+        .unwrap_or_else(|| panic!("read-only MultilineTextInput for raw details: {:?}", dump(&update)));
+    assert!(raw_node_id.1, "raw details text view must be read-only");
+    let update = press_key(&mut app, Key::Tab);
+    assert_eq!(update.focus, raw_node_id.0, "Tab moves focus into the raw details text view");
+    for pressed in [true, false] {
+        let _ =
+            run_panel(&mut app, vec![Event::Key { key: Key::ArrowLeft, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT }]);
+    }
+    let update = run_panel(&mut app, vec![]);
+    let raw_node = update.nodes.iter().find_map(|(id, n)| (*id == raw_node_id.0).then_some(n)).expect("focused raw details node");
+    let sel = raw_node.text_selection().expect("keyboard Shift+ArrowLeft creates a text selection");
+    assert_ne!(sel.anchor, sel.focus, "raw details text must be selectable with keyboard only");
+    let after_tab = press_key(&mut app, Key::Tab);
+    assert_ne!(after_tab.focus, raw_node_id.0, "Tab leaves raw details with no focus trap");
+
     // Switching conversations must not carry open disclosure state into another conversation's matching row.
     app.chat.switch_conversation("other-conversation".into());
     let other_payload = r#"{"comments":[{"id":99}]}"#;
@@ -1741,12 +1828,12 @@ fn tool_step_disclosure_shows_human_title_and_toggles_raw_details_via_click_and_
         layers: Vec::new(),
     });
     app.chat.entries.push(Entry::Tool {
-        title: "save_file".into(),
-        step_title: Some(figcraft_agent::StepTitle::Raw("Save file".into())),
+        title: "create_node".into(),
+        step_title: Some(figcraft_agent::StepTitle::CreatedLayerNamed { kind: "frame".into(), name: "Blocked".into() }),
         label: String::new(),
         summary: "permission denied".into(),
         step_summary: Some(figcraft_agent::StepSummary::Text("permission denied".into())),
-        raw: "save_file\npermission denied".into(),
+        raw: "create_node\npermission denied".into(),
         state: ToolState::Failed,
         layers: Vec::new(),
     });
@@ -1766,6 +1853,15 @@ fn tool_step_disclosure_shows_human_title_and_toggles_raw_details_via_click_and_
         update.nodes.iter().any(|(_, n)| node_text(n) == Some("\"Legacy\" (100×50)")),
         "falls back to stored summary on older chats: {:?}",
         dump(&update)
+    );
+    assert!(
+        update.nodes.iter().any(|(_, n)| node_text(n) == Some("Create frame \"Blocked\"")),
+        "failed create_node uses neutral non-completed title: {:?}",
+        dump(&update)
+    );
+    assert!(
+        !update.nodes.iter().any(|(_, n)| node_text(n) == Some("Created frame \"Blocked\"")),
+        "failed create_node must not report a completed creation"
     );
     assert!(
         update.nodes.iter().any(|(_, n)| node_text(n) == Some("permission denied")),
@@ -1791,5 +1887,5 @@ fn running_status_reports_elapsed_seconds_after_two_seconds() {
         .iter()
         .find_map(|(_, n)| (n.role() == egui::accesskit::Role::Status).then(|| n.label().map(str::to_string)).flatten())
         .expect("live status node");
-    assert!(status.starts_with("Working… · ") && status.ends_with('s'), "{status}");
+    assert!(status.starts_with("Working… · ") && status.ends_with(" s"), "elapsed status should use localized '{{n}} s' catalog format: {status}");
 }

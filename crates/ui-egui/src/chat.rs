@@ -575,27 +575,40 @@ impl Chat {
                 });
             }
             ChatEvent::ToolEnd { ok, name, title, text, summary, .. } => {
+                const RAW_DETAILS_MAX_BYTES: usize = 8_192;
+                let is_canonical_id = |s: &str| !s.is_empty() && !s.chars().any(char::is_whitespace);
                 let state = if ok { ToolState::Ok } else { ToolState::Failed };
-                let cmd = if title.is_empty() { name.as_str() } else { title.as_str() };
-                let parsed = summary.unwrap_or_else(|| figcraft_agent::step_summary(cmd, &text, ok));
-                let summary_fallback = parsed.to_english();
-                let raw_text = if text.trim().is_empty() { cmd.to_string() } else { format!("{cmd}\n{}", text.trim()) };
                 let running = self.entries.iter().rposition(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }));
+                let canonical = match running.and_then(|i| self.entries.get(i)) {
+                    Some(Entry::Tool { title: existing, .. })
+                        if is_canonical_id(existing) && *existing != "run_command" && *existing != figcraft_agent::readonly::READ_TOOL =>
+                    {
+                        existing.clone()
+                    }
+                    _ if is_canonical_id(&title) => title.clone(),
+                    _ if is_canonical_id(&name) => name.clone(),
+                    _ => title.clone(),
+                };
+                let parsed = summary.unwrap_or_else(|| figcraft_agent::step_summary(&canonical, &text, ok));
+                let summary_fallback = parsed.to_english();
+                let combined_raw = if text.trim().is_empty() { canonical.clone() } else { format!("{canonical}\n{}", text.trim()) };
+                let raw_text = figcraft_agent::clip_raw_details(&combined_raw, RAW_DETAILS_MAX_BYTES);
                 if let Some(i) = running
                     && let Some(Entry::Tool { state: s, summary, step_summary, raw, title: t, step_title, label, .. }) = self.entries.get_mut(i)
                 {
                     *s = state;
                     *summary = summary_fallback;
-                    *step_summary = Some(parsed);
+                    *step_summary = Some(parsed.clone());
                     *raw = raw_text;
+                    *t = canonical;
                     if !title.is_empty() {
-                        *t = title.clone();
                         let end_title = figcraft_agent::step_title(&title, None);
                         let should_update = match (step_title.as_ref(), &end_title) {
                             (None, _) => true,
                             (Some(StepTitle::Raw(_)), _) => !matches!(end_title, StepTitle::Raw(_)),
                             (Some(StepTitle::LoadedSkill), StepTitle::LoadedSkillNamed(_)) => true,
                             (Some(StepTitle::DesignSystemRead), StepTitle::DesignSystemCreate | StepTitle::DesignSystemSkip) => true,
+                            (Some(StepTitle::TookScreenshot), StepTitle::CheckingResult) => true,
                             _ => false,
                         };
                         if should_update {
@@ -603,11 +616,15 @@ impl Chat {
                             label.clear();
                         }
                     }
+                    if let Some(st) = step_title.take() {
+                        *step_title = Some(st.for_outcome(&parsed));
+                    }
                     self.last_ended = Some(i);
                 } else {
-                    let step_title = Some(figcraft_agent::step_title(cmd, None));
+                    let title_source = if title.is_empty() { canonical.as_str() } else { title.as_str() };
+                    let step_title = Some(figcraft_agent::step_title(title_source, None).for_outcome(&parsed));
                     self.entries.push(Entry::Tool {
-                        title,
+                        title: canonical,
                         step_title,
                         label: String::new(),
                         summary: summary_fallback,
@@ -1759,7 +1776,8 @@ impl Chat {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
             let base = tr("Working…");
             let secs = self.turn_started.map_or(0, |t0| t0.elapsed().as_secs());
-            let label = if secs >= 2 { format!("{base} · {secs}s") } else { base.to_string() };
+            let elapsed = if secs < 60 { trf("{n} s", &[("n", &secs)]) } else { trf("{m} min {s} s", &[("m", &(secs / 60)), ("s", &(secs % 60))]) };
+            let label = if secs >= 2 { format!("{base} · {elapsed}") } else { base.to_string() };
             inset(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -2611,44 +2629,82 @@ fn code_block(ui: &mut Ui, t: &Tokens, lang: &str, code: &str, n: usize) -> Opti
     copy
 }
 
-/// Translate a structured tool-step title through the UI string catalog.
-fn format_step_title(title: &StepTitle) -> String {
+/// Translate a structured tool-step title through the UI string catalog, using neutral
+/// non-completed phrasing while running or when the step failed so rejected operations never
+/// report completed changes.
+fn format_step_title(title: &StepTitle, state: ToolState) -> String {
+    let completed = state == ToolState::Ok;
     match title {
         StepTitle::ReadComments => tr("Read comments").to_string(),
-        StepTitle::AddedComment => tr("Added comment").to_string(),
-        StepTitle::RepliedToComment => tr("Replied to comment").to_string(),
-        StepTitle::ResolvedComment => tr("Resolved comment").to_string(),
-        StepTitle::DeletedComment => tr("Deleted comment").to_string(),
-        StepTitle::CheckedFilteredCommands(query) => trf("Checked {query} commands", &[("query", query)]),
-        StepTitle::CheckedAvailableCommands => tr("Checked available commands").to_string(),
-        StepTitle::InspectedLayerById(id) => trf("Inspected layer #{id}", &[("id", id)]),
-        StepTitle::InspectedLayer => tr("Inspected layer").to_string(),
-        StepTitle::InspectedDocument => tr("Inspected document").to_string(),
+        StepTitle::AddedComment => if completed { tr("Added comment") } else { tr("Add comment") }.to_string(),
+        StepTitle::RepliedToComment => if completed { tr("Replied to comment") } else { tr("Reply to comment") }.to_string(),
+        StepTitle::ResolvedComment => if completed { tr("Resolved comment") } else { tr("Resolve comment") }.to_string(),
+        StepTitle::DeletedComment => if completed { tr("Deleted comment") } else { tr("Delete comment") }.to_string(),
+        StepTitle::CheckedFilteredCommands(query) => {
+            if completed {
+                trf("Checked {query} commands", &[("query", query)])
+            } else {
+                trf("Check {query} commands", &[("query", query)])
+            }
+        }
+        StepTitle::CheckedAvailableCommands => if completed { tr("Checked available commands") } else { tr("Check available commands") }.to_string(),
+        StepTitle::InspectedLayerById(id) => {
+            if completed {
+                trf("Inspected layer #{id}", &[("id", id)])
+            } else {
+                trf("Inspect layer #{id}", &[("id", id)])
+            }
+        }
+        StepTitle::InspectedLayer => if completed { tr("Inspected layer") } else { tr("Inspect layer") }.to_string(),
+        StepTitle::InspectedDocument => if completed { tr("Inspected document") } else { tr("Inspect document") }.to_string(),
         StepTitle::ReadDesignContext => tr("Read design context").to_string(),
         StepTitle::ReadDesignDocuments => tr("Read design documents").to_string(),
-        StepTitle::TookScreenshot => tr("Took screenshot").to_string(),
-        StepTitle::CreatedLayerNamed { kind, name } => trf("Created {kind} \"{name}\"", &[("kind", kind), ("name", name)]),
-        StepTitle::CreatedLayer { kind } => trf("Created {kind}", &[("kind", kind)]),
-        StepTitle::UpdatedLayerProperties => tr("Updated layer properties").to_string(),
-        StepTitle::DeletedLayer => tr("Deleted layer").to_string(),
-        StepTitle::MovedLayer => tr("Moved layer").to_string(),
+        StepTitle::TookScreenshot => if completed { tr("Took screenshot") } else { tr("Take screenshot") }.to_string(),
+        StepTitle::CreatedLayerNamed { kind, name } => {
+            if completed {
+                trf("Created {kind} \"{name}\"", &[("kind", kind), ("name", name)])
+            } else {
+                trf("Create {kind} \"{name}\"", &[("kind", kind), ("name", name)])
+            }
+        }
+        StepTitle::CreatedLayer { kind } => {
+            if completed {
+                trf("Created {kind}", &[("kind", kind)])
+            } else {
+                trf("Create {kind}", &[("kind", kind)])
+            }
+        }
+        StepTitle::UpdatedLayerProperties => if completed { tr("Updated layer properties") } else { tr("Update layer properties") }.to_string(),
+        StepTitle::DeletedLayer => if completed { tr("Deleted layer") } else { tr("Delete layer") }.to_string(),
+        StepTitle::MovedLayer => if completed { tr("Moved layer") } else { tr("Move layer") }.to_string(),
         StepTitle::BatchCommands(1) => tr("Batch (1 command)").to_string(),
         StepTitle::BatchCommands(n) => trf("Batch ({count} commands)", &[("count", n)]),
         StepTitle::Batch => tr("Batch commands").to_string(),
-        StepTitle::ListedAvailableFonts => tr("Listed available fonts").to_string(),
+        StepTitle::ListedAvailableFonts => if completed { tr("Listed available fonts") } else { tr("List available fonts") }.to_string(),
         StepTitle::ReadStyles => tr("Read styles").to_string(),
         StepTitle::ReadVariables => tr("Read variables").to_string(),
-        StepTitle::SwitchedPage => tr("Switched page").to_string(),
-        StepTitle::AddedPage => tr("Added page").to_string(),
-        StepTitle::RanDesignAudit => tr("Ran design audit").to_string(),
-        StepTitle::AppliedDesignFixes => tr("Applied design fixes").to_string(),
-        StepTitle::UpdatedDesignReviewSettings => tr("Updated design review settings").to_string(),
-        StepTitle::UndidChange => tr("Undid change").to_string(),
-        StepTitle::RedidChange => tr("Redid change").to_string(),
-        StepTitle::ExportedSelection => tr("Exported selection").to_string(),
-        StepTitle::ExportedAssets => tr("Exported assets").to_string(),
-        StepTitle::LoadedSkillNamed(name) => trf("Loaded skill \"{name}\"", &[("name", name)]),
-        StepTitle::LoadedSkill => tr("Loaded skill").to_string(),
+        StepTitle::SwitchedPage => if completed { tr("Switched page") } else { tr("Switch page") }.to_string(),
+        StepTitle::AddedPage => if completed { tr("Added page") } else { tr("Add page") }.to_string(),
+        StepTitle::RanDesignAudit => if completed { tr("Ran design audit") } else { tr("Run design audit") }.to_string(),
+        StepTitle::AppliedDesignFixes => if completed { tr("Applied design fixes") } else { tr("Apply design fixes") }.to_string(),
+        StepTitle::UpdatedDesignReviewSettings => {
+            if completed { tr("Updated design review settings") } else { tr("Update design review settings") }.to_string()
+        }
+        StepTitle::UndidChange => if completed { tr("Undid change") } else { tr("Undo") }.to_string(),
+        StepTitle::RedidChange => if completed { tr("Redid change") } else { tr("Redo") }.to_string(),
+        StepTitle::Undo => tr("Undo").to_string(),
+        StepTitle::Redo => tr("Redo").to_string(),
+        StepTitle::CheckingResult => tr("Checking the result").to_string(),
+        StepTitle::ExportedSelection => if completed { tr("Exported selection") } else { tr("Export selection") }.to_string(),
+        StepTitle::ExportedAssets => if completed { tr("Exported assets") } else { tr("Export assets") }.to_string(),
+        StepTitle::LoadedSkillNamed(name) => {
+            if completed {
+                trf("Loaded skill \"{name}\"", &[("name", name)])
+            } else {
+                trf("Load skill \"{name}\"", &[("name", name)])
+            }
+        }
+        StepTitle::LoadedSkill => if completed { tr("Loaded skill") } else { tr("Load skill") }.to_string(),
         StepTitle::DesignSystemSkip => tr("Design system: keep whether this file goes without one").to_string(),
         StepTitle::DesignSystemCreate => tr("Design system: make the 00 · Design System page").to_string(),
         StepTitle::DesignSystemRead => tr("Design system: read the 00 · Design System page").to_string(),
@@ -2697,6 +2753,8 @@ fn format_step_summary(summary: &StepSummary) -> String {
         StepSummary::Variables(n) => trn("{n} variables", *n, &[]),
         StepSummary::Score(score) => trf("Score {score}", &[("score", score)]),
         StepSummary::LayerId(id) => trf("Layer #{id}", &[("id", id)]),
+        StepSummary::NothingToUndo => tr("Nothing to undo").to_string(),
+        StepSummary::NothingToRedo => tr("Nothing to redo").to_string(),
         StepSummary::LoadedComments => tr("Loaded comments").to_string(),
         StepSummary::LoadedLayerDetails => tr("Loaded layer details").to_string(),
         StepSummary::LoadedFontList => tr("Loaded font list").to_string(),
@@ -2707,13 +2765,13 @@ fn format_step_summary(summary: &StepSummary) -> String {
 
 /// Resolve a tool step's display title in the current UI language, falling back to legacy stored
 /// strings for older saved chats.
-fn render_step_title(title: &str, step_title: Option<&StepTitle>, label: &str) -> String {
+fn render_step_title(title: &str, step_title: Option<&StepTitle>, label: &str, state: ToolState) -> String {
     if let Some(step_title) = step_title {
-        format_step_title(step_title)
+        format_step_title(step_title, state)
     } else if !label.is_empty() {
         label.to_string()
     } else {
-        format_step_title(&figcraft_agent::step_title(title, None))
+        format_step_title(&figcraft_agent::step_title(title, None), state)
     }
 }
 
@@ -2739,7 +2797,9 @@ fn tool_group(ui: &mut Ui, t: &Tokens, conv_gen: u64, start: usize, tools: &[Ent
     inset(ui, |ui| {
         let summary = if running {
             match tools.iter().rev().find_map(|e| match e {
-                Entry::Tool { title, step_title, label, state: ToolState::Running, .. } => Some(render_step_title(title, step_title.as_ref(), label)),
+                Entry::Tool { title, step_title, label, state: ToolState::Running, .. } => {
+                    Some(render_step_title(title, step_title.as_ref(), label, ToolState::Running))
+                }
                 _ => None,
             }) {
                 Some(title) => trf("Running {tool}", &[("tool", &title)]),
@@ -2784,7 +2844,7 @@ fn tool_group(ui: &mut Ui, t: &Tokens, conv_gen: u64, start: usize, tools: &[Ent
         if open {
             for (idx, e) in tools.iter().enumerate() {
                 let Entry::Tool { title, step_title, label, summary, step_summary, raw, state, layers } = e else { continue };
-                let shown_title = render_step_title(title, step_title.as_ref(), label);
+                let shown_title = render_step_title(title, step_title.as_ref(), label, *state);
                 let shown_summary = render_step_summary(title, step_summary.as_ref(), summary, raw, *state);
                 let shown_raw =
                     if raw.is_empty() && step_summary.is_none() && shown_summary != *summary { format!("{title}\n{summary}") } else { raw.clone() };
@@ -2828,13 +2888,20 @@ fn tool_group(ui: &mut Ui, t: &Tokens, conv_gen: u64, start: usize, tools: &[Ent
                                             .max_height(160.0)
                                             .auto_shrink([false, true])
                                             .show(ui, |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(shown_raw.as_str()).font(egui::FontId::monospace(9.5)).color(t.text_secondary),
-                                                    )
-                                                    .extend()
-                                                    .selectable(true),
+                                                let mut raw_view = shown_raw.as_str();
+                                                let details_resp = ui.add(
+                                                    egui::TextEdit::multiline(&mut raw_view)
+                                                        .id(ui.scope_id().with(("agent-tool-raw-text", conv_gen, start, idx)))
+                                                        .font(egui::FontId::monospace(9.5))
+                                                        .text_color(t.text)
+                                                        .frame(egui::Frame::NONE)
+                                                        .desired_width(ui.available_width())
+                                                        .desired_rows(1),
                                                 );
+                                                ui.ctx().accesskit_node_builder(details_resp.id, |n| {
+                                                    n.set_label(tr("Raw tool details"));
+                                                    n.set_read_only();
+                                                });
                                             });
                                     });
                             }
