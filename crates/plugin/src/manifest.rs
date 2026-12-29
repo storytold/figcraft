@@ -341,6 +341,8 @@ pub enum ParamKind {
     Number,
     Boolean,
     Select,
+    /// One of `options`, with the current choice marked in a row of tabs.
+    Tabs,
     /// A hex colour, `#RRGGBB` or `#RRGGBBAA`.
     Color,
     /// One of `options`, shown as a list rather than a menu.
@@ -386,7 +388,7 @@ impl Param {
             ParamKind::Text => Value::String(String::new()),
             ParamKind::Number | ParamKind::Slider => serde_json::json!(self.clamp(0.0)),
             ParamKind::Boolean => Value::Bool(false),
-            ParamKind::Select | ParamKind::List => self.options.first().map_or(Value::Null, |o| Value::String(o.clone())),
+            ParamKind::Select | ParamKind::List | ParamKind::Tabs => self.options.first().map_or(Value::Null, |o| Value::String(o.clone())),
             ParamKind::Color => Value::String("#000000".into()),
             ParamKind::Button | ParamKind::Note | ParamKind::Image => Value::Null,
         }
@@ -413,7 +415,7 @@ impl Param {
                 Ok(serde_json::json!(self.clamp(n)))
             }
             ParamKind::Boolean => v.as_bool().map(Value::Bool).ok_or_else(|| format!("`{name}` must be true or false")),
-            ParamKind::Select | ParamKind::List => match v.as_str() {
+            ParamKind::Select | ParamKind::List | ParamKind::Tabs => match v.as_str() {
                 Some(s) if self.options.iter().any(|o| o == s) => Ok(v.clone()),
                 _ => Err(format!("`{name}` must be one of: {}", self.options.join(", "))),
             },
@@ -443,6 +445,13 @@ impl Param {
         }
         if matches!(self.kind, ParamKind::Select | ParamKind::List) && self.options.is_empty() {
             return Err(format!("parameter `{}` has no options", self.name));
+        }
+        if self.kind == ParamKind::Tabs
+            && (self.options.is_empty()
+                || self.options.iter().any(String::is_empty)
+                || first_duplicate(self.options.iter().map(String::as_str)).is_some())
+        {
+            return Err(format!("parameter `{}` needs distinct, nonempty tabs", self.name));
         }
         if self.min.is_some_and(|v| !v.is_finite())
             || self.max.is_some_and(|v| !v.is_finite())

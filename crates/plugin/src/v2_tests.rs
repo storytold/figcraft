@@ -114,6 +114,22 @@ fn settings_go_through_the_host() {
 }
 
 #[test]
+fn tabs_retain_a_valid_choice_and_fall_back_when_the_plugin_replaces_it() {
+    let panel = |options| Panel::parse(&json!({"controls":[{"name":"view","type":"tabs","options":options}]}).to_string());
+    let p = panel(json!(["Local", "Team"])).unwrap();
+    let mut values = p.values(&Map::new());
+    assert_eq!(values["view"], "Local");
+    values.insert("view".into(), json!("Team"));
+    assert_eq!(p.values(&values)["view"], "Team");
+    let new = panel(json!(["Recent", "Local"])).unwrap();
+    assert_eq!(new.values(&values)["view"], "Recent");
+    assert!(new.control("view").unwrap().coerce(&json!("Team")).is_err());
+    assert!(panel(json!([])).is_err());
+    assert!(panel(json!(["Local", " Local "])).is_err());
+    assert!(panel(json!(["Local", " "])).is_err());
+}
+
+#[test]
 fn panels_are_validated_and_keep_entered_values() {
     let p = Panel::parse(
         r##"{"title": "Swatches", "controls": [
