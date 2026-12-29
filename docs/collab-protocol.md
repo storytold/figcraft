@@ -829,7 +829,9 @@ resuming with its offline edits, and leaving the session going back to snapshot 
     on the same port, the new request waits until the old one has finished with the router (at
     most 30 seconds; whether or not the router removed the mapping), and news of an earlier request
     is ignored (each is numbered). The address is given out only while the router confirms both the
-    mapping and a public address. Removal names only the outside port, so the router is asked first
+    mapping and a public address. Once it is lost, the invites name it no longer, before the router is
+    asked to close what is left (`private.outside.status` is `asking` until that is done, then
+    `failed`). Removal names only the outside port, so the router is asked first
     where that port leads: one that leads to another device by then is left alone. A router
     did what it was asked only when a whole SOAP answer to that request says so, whatever its HTTP
     status. An opening without that word isn't given out and is undone; after a removal without it

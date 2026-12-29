@@ -232,6 +232,7 @@ impl Session {
             Event::LibraryPublished { library, version } => return self.library_published(id, &library, version),
             Event::Net { job, reply } => return self.background_answer(job, *reply),
             Event::Outside { attempt, result } => return super::private::outside_now(self, id, attempt, result),
+            Event::OutsideLost { attempt } => return super::private::outside_lost(self, id, attempt),
             Event::OutsideKept { kept, .. } => return super::kept::outside_kept(self, id, kept),
             e => e,
         };
@@ -336,7 +337,8 @@ impl Session {
                     Some(error.map_or_else(|| "Your report was sent to the server's operator".into(), |e| format!("The report wasn't sent: {e}")));
             }
             // Answered above.
-            Event::Library { .. } | Event::LibraryPublished { .. } | Event::Net { .. } | Event::Outside { .. } | Event::OutsideKept { .. } => {}
+            Event::Library { .. } | Event::LibraryPublished { .. } | Event::Net { .. } => {}
+            Event::Outside { .. } | Event::OutsideLost { .. } | Event::OutsideKept { .. } => {}
         }
     }
 
