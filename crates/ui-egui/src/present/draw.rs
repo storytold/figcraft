@@ -177,20 +177,14 @@ fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, 
     let (live, clock) = p.frame_clock(ctx, &tmp, p.current, now);
     // Inside one screen (a component changing to another variant, say) most of it stands still.
     let inside = a.from_frame == p.current;
-    // Its image covers one area for as long as the moving layers stay in it: sized anew for each
-    // frame, it couldn't be patched once a layer reaches past an unclipped screen's edge.
+    // Its image covers more than the frame: sized to each frame, it couldn't be patched once a layer
+    // reaches past an unclipped screen's edge.
     let mut afresh = false;
     let patched = (inside && !a.whole && clock.is_none()).then_some(bounds).flatten().and_then(|b| {
-        let kept = p.anim_patch.as_ref().filter(|_| a.shown).map(|k| k.area);
-        let slack = 1e-3 / px;
-        let area = match kept.filter(|k| k.inflate(slack, slack).contains_rect(b)) {
-            Some(area) => area,
-            None => {
-                afresh = true;
-                patched_area(ctx, kept, b, figcraft_render::export_bounds(&l.disp, p.current)?, px)
-            }
-        };
-        patched_frame(&mut p.anim_patch, ctx, &tmp, p.current, area, texture_scale(ctx, area, px), afresh)
+        let kept = p.anim_patch.as_ref().filter(|_| a.shown).map(|k| k.cover);
+        let (cover, redraw) = Cover::next(ctx, kept, b, || figcraft_render::export_bounds(&l.disp, p.current), px)?;
+        afresh = redraw == Redraw::Afresh;
+        patched_frame(&mut p.anim_patch, ctx, &tmp, p.current, cover, redraw)
     });
     let mut drawn = false;
     if let Some((tex, area)) = &patched {
@@ -267,8 +261,7 @@ fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, 
 pub(super) struct Patched {
     pub(super) kept: figcraft_render::Retained,
     tex: egui::TextureHandle,
-    /// The page area the image covers.
-    area: figcraft_geom::Rect,
+    cover: Cover,
 }
 
 /// How far past a layer that left the kept image the next one reaches, in device pixels: a spring
@@ -276,39 +269,129 @@ pub(super) struct Patched {
 /// each frame.
 const PATCHED_MARGIN_PX: f64 = 64.0;
 
-/// The page area the image of a [`patched_frame`] covers from a frame with `bounds` on: with the
-/// screen it `lands` on, or with the area `kept` so far and a margin when the motion left that.
-/// Its corner is whole device pixels from the landed screen's, so both are drawn on the same ones.
-fn patched_area(
-    ctx: &egui::Context,
-    kept: Option<figcraft_geom::Rect>,
-    bounds: figcraft_geom::Rect,
-    lands: figcraft_geom::Rect,
+/// The part of the page the image of a [`patched_frame`] covers.
+#[derive(Clone, Copy)]
+struct Cover {
+    /// The landed screen's corner on the page: counted from it in whole pixels, the image and that
+    /// screen are drawn on the same ones.
+    corner: figcraft_geom::Point,
+    /// Its pixels per unit, on a display that shows a unit in `px` of them.
+    scale: f64,
     px: f64,
-) -> figcraft_geom::Rect {
-    let mut area = bounds.union(lands);
-    if let Some(kept) = kept {
-        let margin = PATCHED_MARGIN_PX / texture_scale(ctx, area, px);
-        area = kept.union(bounds.inflate(margin, margin));
+    /// Its left, top, right and bottom, in its pixels from `corner`.
+    at: [i64; 4],
+}
+
+/// How a [`patched_frame`] gets its image from the last one.
+#[derive(Clone, Copy, PartialEq)]
+enum Redraw {
+    /// By drawing what moved again, or not at all.
+    Moved,
+    /// The same, or whole where that won't do: the image slid along.
+    Slid,
+    /// Whole, for the next frames to start from: its time says nothing about theirs.
+    Afresh,
+}
+
+impl Cover {
+    /// The cover for a frame with `bounds` after the one `kept`, and how to draw it. It holds the
+    /// whole motion (up to where it `lands`) when a texture that big keeps the resolution the frame
+    /// has by itself, else as much of it as does, and slides along with the motion. `None` when
+    /// the display's scale changed on the way.
+    fn next(
+        ctx: &egui::Context,
+        kept: Option<Self>,
+        bounds: figcraft_geom::Rect,
+        lands: impl FnOnce() -> Option<figcraft_geom::Rect>,
+        px: f64,
+    ) -> Option<(Self, Redraw)> {
+        let scale = |area| texture_scale(ctx, area, px);
+        let Some(kept) = kept else {
+            let lands = lands()?;
+            let corner = lands.origin();
+            return Some((Self::fit(scale, bounds, bounds.union(lands), scale(bounds).min(scale(lands)), px, corner), Redraw::Afresh));
+        };
+        if kept.px != px {
+            return None;
+        }
+        let needs = kept.pixels(bounds);
+        let slide = |a: usize, b: usize| {
+            let (from, to, len) = (needs[a], needs[b], kept.at[b] - kept.at[a]);
+            // Ahead of the motion as far as it goes.
+            let start = if from < kept.at[a] {
+                to - len
+            } else if to > kept.at[b] {
+                from
+            } else {
+                kept.at[a]
+            };
+            (to - from <= len).then_some((start, start + len))
+        };
+        let slid = slide(0, 2).zip(slide(1, 3)).map(|((x0, x1), (y0, y1))| Self { at: [x0, y0, x1, y1], ..kept });
+        if slid.is_some_and(|s| s.at == kept.at) {
+            return Some((kept, Redraw::Moved));
+        }
+        let margin = PATCHED_MARGIN_PX / kept.scale;
+        let grown = kept.area().union(bounds.inflate(margin, margin));
+        if scale(grown) >= kept.scale {
+            return Some((Self { at: kept.pixels(grown), ..kept }, Redraw::Afresh));
+        }
+        Some((slid.unwrap_or_else(|| Self::fit(scale, bounds, grown, scale(bounds).min(kept.scale), px, kept.corner)), Redraw::Slid))
     }
-    let scale = texture_scale(ctx, area, px);
-    let out = |from: f64, to: f64| from - ((from - to) * scale - 1e-6).ceil() / scale;
-    figcraft_geom::Rect::new(out(lands.x0, area.x0), out(lands.y0, area.y0), area.x1, area.y1)
+
+    /// `bounds` and as much around it, towards `want`, as a texture at a scale of `enough` holds.
+    fn fit(
+        scale: impl Fn(figcraft_geom::Rect) -> f64,
+        bounds: figcraft_geom::Rect,
+        want: figcraft_geom::Rect,
+        enough: f64,
+        px: f64,
+        corner: figcraft_geom::Point,
+    ) -> Self {
+        let towards = |t: f64| {
+            let side = |a: f64, b: f64| a + (b - a) * t;
+            figcraft_geom::Rect::new(side(bounds.x0, want.x0), side(bounds.y0, want.y0), side(bounds.x1, want.x1), side(bounds.y1, want.y1))
+        };
+        let (mut area, mut fits, mut over) = (want, 0.0, 1.0);
+        if scale(want) < enough {
+            for _ in 0..24 {
+                let t = (fits + over) / 2.0;
+                if scale(towards(t)) < enough { over = t } else { fits = t }
+            }
+            area = towards(fits);
+        }
+        let empty = Self { corner, scale: scale(area), px, at: [0; 4] };
+        Self { at: empty.pixels(area), ..empty }
+    }
+
+    /// The pixels `area` of the page touches, not counting rounding noise.
+    fn pixels(&self, area: figcraft_geom::Rect) -> [i64; 4] {
+        let low = |v: f64, from: f64| ((v - from) * self.scale + 1e-6).floor() as i64;
+        let high = |v: f64, from: f64| ((v - from) * self.scale - 1e-6).ceil() as i64;
+        let (x, y) = (self.corner.x, self.corner.y);
+        [low(area.x0, x), low(area.y0, y), high(area.x1, x), high(area.y1, y)]
+    }
+
+    /// The page area it covers.
+    fn area(&self) -> figcraft_geom::Rect {
+        let [x0, y0, x1, y1] = self.at.map(|v| v as f64 / self.scale);
+        figcraft_geom::Rect::new(x0, y0, x1, y1) + self.corner.to_vec2()
+    }
 }
 
 /// One frame of a Smart Animate inside the screen `id` at the full pixel scale: the last one with
 /// only the layers that moved drawn again, so the rest of the screen stays as sharp as it was.
-/// Returns its texture and the page area that covers, `area` on whole pixels. `None` when most of
-/// the screen changed, unless the image starts `afresh`, for the next frames to start from.
+/// Returns its texture and the page area that covers. `None` when most of the screen changed and
+/// `redraw` is for what moved only.
 fn patched_frame(
     last: &mut Option<Patched>,
     ctx: &egui::Context,
     doc: &Document,
     id: NodeId,
-    area: figcraft_geom::Rect,
-    scale: f64,
-    afresh: bool,
+    cover: Cover,
+    redraw: Redraw,
 ) -> Option<(egui::TextureHandle, figcraft_geom::Rect)> {
+    let Cover { corner, scale, at: [x0, y0, x1, y1], .. } = cover;
     // Past this scale the pixel size of an area is capped, and the image wouldn't reach its edges.
     if scale > 64.0 {
         return None;
@@ -317,20 +400,22 @@ fn patched_frame(
     // The kept image starts on a whole device pixel of the page, the screen's own texture at the
     // screen's corner: moved onto one, the screen is drawn with the same pixels in both.
     let onto = |v: f64| ((v * scale).ceil() + 1e-4) / scale - v;
-    let (dx, dy) = (onto(area.x0), onto(area.y0));
+    let (dx, dy) = (onto(corner.x), onto(corner.y));
     let mut doc = doc.clone();
     let above = doc.node(id)?.parent.map_or(Affine::IDENTITY, |up| doc.world_transform(up));
     let n = doc.node_mut(id)?;
     n.transform = above.inverse() * Affine::translate((dx, dy)) * above * n.transform;
-    let (w, h) = figcraft_render::area_pixels(area, scale);
-    let view = figcraft_render::View { origin: (area.x0 + dx, area.y0 + dy), scale, width: w as u32, height: h as u32 };
+    let from = |v: f64, at: i64| v + at as f64 / scale;
+    let side = |a: i64, b: i64| u32::try_from(b - a).ok().filter(|v| *v > 0);
+    let view =
+        figcraft_render::View { origin: (from(corner.x + dx, x0), from(corner.y + dy, y0)), scale, width: side(x0, x1)?, height: side(y0, y1)? };
     // Transparent, as the screen's own texture is: the prototype's background shows through a
     // screen, not the design page's.
     let opts = figcraft_render::Options { solo: Some(id), background: Some(figcraft_color::Color::TRANSPARENT), ..Default::default() };
     let profile = doc.color_profile;
     let doc = std::sync::Arc::new(doc);
     let (mut kept, tex) = last.take().map_or_else(Default::default, |k| (k.kept, Some(k.tex)));
-    let view = if afresh {
+    let view = if redraw != Redraw::Moved {
         kept.render(&doc, page, &view, &opts)?.0
     } else {
         match kept.begin(&doc, page, &view, &opts, view.height)? {
@@ -355,7 +440,7 @@ fn patched_frame(
     };
     let drawn = view.page_rect();
     let drawn = figcraft_geom::Rect::new(drawn.x0 - dx, drawn.y0 - dy, drawn.x1 - dx, drawn.y1 - dy);
-    *last = Some(Patched { kept, tex: tex.clone(), area });
+    *last = Some(Patched { kept, tex: tex.clone(), cover });
     Some((tex, drawn))
 }
 

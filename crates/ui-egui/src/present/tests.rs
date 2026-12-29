@@ -513,27 +513,32 @@ fn a_smart_animate_inside_a_screen_keeps_the_rest_of_it_sharp() {
 
 /// A small layer that moves past the edge of a screen that doesn't clip, on its way or only where
 /// a spring overshoots, changes how far the screen's picture reaches: the rest of it stays sharp
-/// and in place all the same, and the layer shows out there.
+/// and in place all the same, and the layer shows out there. So it does where the whole motion
+/// needs a bigger texture than the display takes, though each frame of it fits one.
 #[test]
 fn a_smart_animate_past_the_edge_of_a_screen_keeps_the_rest_of_it_sharp() {
     let cost = |detail: f64| 2.0 * draw::ANIM_FRAME_MS * detail * detail;
     let linear = json!({"easing": "linear", "durationMs": 300});
     let bouncy = json!({"easing": "bouncy"});
     let cases = [
-        ("right", 200.0, [100.0, 190.4], &linear, 1.0),
-        ("left", 0.0, [100.0, -10.4], &linear, -1.0),
-        ("back in", 200.0, [190.4, 100.0], &linear, 1.0),
-        ("right, overshooting", 200.0, [80.0, 180.0], &bouncy, 1.0),
-        ("left, overshooting", 0.0, [100.0, 0.0], &bouncy, -1.0),
+        ("right", 200.0, [100.0, 190.4], &linear, 1.0, (1.0, 16_384)),
+        ("left", 0.0, [100.0, -10.4], &linear, -1.0, (1.0, 16_384)),
+        ("back in", 200.0, [190.4, 100.0], &linear, 1.0, (1.0, 16_384)),
+        ("right, overshooting", 200.0, [80.0, 180.0], &bouncy, 1.0, (1.0, 16_384)),
+        ("left, overshooting", 0.0, [100.0, 0.0], &bouncy, -1.0, (1.0, 16_384)),
+        ("across to the right, a small texture", 100.0, [-180.0, 360.0], &linear, 1.0, (2.0, 1024)),
+        ("across to the left, a small texture", 100.0, [360.0, -180.0], &linear, -1.0, (2.0, 1024)),
+        ("across, overshooting, a small texture", 100.0, [-180.0, 200.0], &bouncy, 1.0, (2.0, 1024)),
     ];
-    for (name, at, knob, timing, side) in cases {
+    for (name, at, knob, timing, side, (ppp, texture)) in cases {
         let (mut ui, screen) = start_knob(json!({"clipsContent": false}), (200.0, 20.0), at, knob, timing.clone(), cost);
+        ui.hidpi = Some((ppp, texture));
         // Where the red knob ends on `side` and where the dots are, from the window's left edge and
         // the dots' top, and the dots' pixels.
         let mut shown = Vec::new();
         for _ in 0..400 {
             let before = ui.app.ui.present.as_ref().unwrap().uploaded.len();
-            let meshes = present_meshes(&mut ui, 1.0);
+            let meshes = present_meshes(&mut ui, ppp);
             let p = ui.app.ui.present.as_ref().unwrap();
             if let Some((id, img)) = p.uploaded.get(before) {
                 let [w, _] = img.size;
@@ -542,15 +547,16 @@ fn a_smart_animate_past_the_edge_of_a_screen_keeps_the_rest_of_it_sharp() {
                 let red = |c: &egui::Color32| c.r() > 200 && c.g() < 60 && c.b() < 60;
                 let dots: Vec<_> = img.pixels.iter().enumerate().filter(|(_, c)| dot(c)).map(|(q, _)| at(q)).collect();
                 let (left, top) = (dots.iter().map(|d| d.0).min().unwrap(), dots.iter().map(|d| d.1).min().unwrap());
-                let still: Vec<egui::Color32> = (top - 5..top + 160).flat_map(|y| img.pixels[y * w + left - 5..][..370].to_vec()).collect();
+                let still: Vec<egui::Color32> =
+                    (top - 5..top + 160 * ppp as usize).flat_map(|y| img.pixels[y * w + left - 5..][..370 * ppp as usize].to_vec()).collect();
                 let reds = img.pixels.iter().enumerate().filter(|(_, c)| red(c)).map(|(q, _)| at(q).0 as f64);
                 let end = if side > 0.0 { reds.fold(f64::MIN, f64::max) } else { reds.fold(f64::MAX, f64::min) };
                 let m = &meshes[0];
-                assert!(m.pixel_for_pixel(1.0), "{name}, frame {}: it is drawn at the full resolution: {m:?}", shown.len());
-                let place = (f64::from(m.rect.min.x) + left as f64, f64::from(m.rect.min.y) + top as f64);
-                let knob = f64::from(m.rect.min.x) + end + 0.5;
-                assert!(m.clip.x_range().contains(knob as f32), "{name}, frame {}: the knob isn't cut off: {m:?}", shown.len());
-                shown.push((id.is_some(), end - left as f64, place, still));
+                assert!(m.pixel_for_pixel(ppp), "{name}, frame {}: it is drawn at the full resolution: {m:?}", shown.len());
+                let place = (f64::from(m.rect.min.x) + left as f64 / f64::from(ppp), f64::from(m.rect.min.y) + top as f64 / f64::from(ppp));
+                let knob = m.rect.min.x + (end as f32 + 0.5) / ppp;
+                assert!(m.clip.x_range().contains(knob), "{name}, frame {}: the knob isn't cut off: {m:?}", shown.len());
+                shown.push((id.is_some(), (end - left as f64) / f64::from(ppp), place, still));
             }
             if p.anim.is_none() {
                 break;
