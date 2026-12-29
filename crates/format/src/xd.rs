@@ -396,7 +396,7 @@ impl Cx<'_> {
     }
 
     /// A vector layer from SVG path data in the layer's space, its box fitted to the path. Open
-    /// outlines close when its `style` has a fill: XD fills them, and here only closed ones fill.
+    /// outlines close when its `style` gives it a fill: XD fills them, and here only closed ones fill.
     fn vector(&mut self, d: &str, m: Affine, style: Option<&Value>) -> Option<Map<String, Value>> {
         let path = (d.len() <= MAX_PATH).then(|| figcraft_doc::geom::svg_path(d).ok()).flatten();
         let Some(mut path) = path.filter(|p| !p.elements().is_empty()) else {
@@ -408,11 +408,13 @@ impl Cx<'_> {
             self.warn("shapes with invalid or oversized path data were skipped");
             return None;
         }
-        let shows = |k: &str| style.and_then(|s| s.get(k)).and_then(|p| str_of(p, "type")).is_some_and(|t| t != "none");
-        if shows("fill") {
+        // By the paint the import gives it: a skipped fill leaves the outline open.
+        let mut shows = |k: &str| style.and_then(|s| s.get(k)).and_then(|p| self.paint(p, (b.width(), b.height()))).is_some();
+        let (filled, stroked) = (shows("fill"), shows("stroke"));
+        if filled {
             let (closed, new_edge) = close_outlines(&path);
             path = closed;
-            if new_edge && shows("stroke") {
+            if new_edge && stroked {
                 self.warn("open paths with both a fill and a border were closed; the border runs along the closing edge too");
             }
         }
@@ -461,10 +463,10 @@ impl Cx<'_> {
 
     fn text(&mut self, j: &Value, m: Affine) -> Option<Map<String, Value>> {
         let t = j.get("text")?;
-        // Line breaks may be `\r`; replaced one for one, so the ranges' lengths still fit.
-        let raw = str_of(t, "rawText").unwrap_or("").replace('\r', "\n");
-        // The last paragraph ends with a line break the text doesn't show.
-        let characters = raw.strip_suffix('\n').unwrap_or(&raw);
+        let raw = str_of(t, "rawText").unwrap_or("");
+        // The last paragraph ends with a `\n` the text doesn't show. Line breaks may be `\r`;
+        // replaced one for one, so the ranges' lengths still fit.
+        let characters = &raw.strip_suffix('\n').unwrap_or(raw).replace('\r', "\n");
         let style = j.get("style");
         let font = style.and_then(|s| s.get("font"));
         let attrs = style.and_then(|s| s.get("textAttributes"));
@@ -517,7 +519,7 @@ impl Cx<'_> {
         let (spacing, line) = (attrs.and_then(|a| num(a, "letterSpacing")), attrs.and_then(|a| num(a, "lineHeight")));
         spacing_style(&mut s, size, spacing, line);
         let mut o = placed("TEXT", at, w, h);
-        o.insert("characters".into(), characters.into());
+        o.insert("characters".into(), characters.as_str().into());
         o.insert("style".into(), Value::Object(s));
         let ranges = j.get("meta").and_then(|m| m.get("ux")).map_or(&[][..], |u| list(u, "rangedStyles"));
         if !ranges.is_empty() {

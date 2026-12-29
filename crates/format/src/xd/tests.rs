@@ -564,3 +564,25 @@ fn filled_open_paths_are_closed() {
     assert_eq!(loops(path("P", json!({"stroke": line}))), (0, false), "a path without a fill stays open");
     assert_eq!(loops(path("P", json!({"fill": solid(0, 0, 0), "stroke": line}))), (2, true), "the extra stroke is reported");
 }
+
+#[test]
+fn only_the_closing_paragraph_break_is_dropped() {
+    let layer = |raw: &str| json!([plain_text("Note", json!({"type": "area", "width": 200, "height": 60}), raw, json!([]))]);
+    for raw in ["One\r", "One\r\n"] {
+        let (doc, _) = import(&one_board(0.0, 0.0, layer(raw), json!({})), "x").unwrap();
+        assert_eq!(text_of(&doc, "Note").characters, "One\n", "{raw:?}");
+    }
+}
+
+#[test]
+fn a_skipped_fill_leaves_its_path_open() {
+    let layer = json!([{"type": "shape", "name": "P", "transform": at(0.0, 0.0),
+        "style": {"fill": {"type": "gradient", "gradient": {"meta": {"ux": {"gradientResources": {"type": "radial", "stops": []}}}}},
+                  "stroke": {"type": "solid", "color": {"mode": "RGB", "value": {"r": 0, "g": 0, "b": 0}}, "width": 2}},
+        "shape": {"type": "path", "path": "M 0 0 L 40 0 L 40 40"}}]);
+    let (doc, warnings) = import(&one_board(0.0, 0.0, layer, json!({})), "x").unwrap();
+    let NodeKind::Vector { network } = &named(&doc, "P").kind else { panic!("not a vector") };
+    assert_eq!(network.segments.len(), 2, "no closing edge");
+    assert!(warnings.iter().any(|w| w.contains("gradients other than linear")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("closing edge")), "{warnings:?}");
+}
