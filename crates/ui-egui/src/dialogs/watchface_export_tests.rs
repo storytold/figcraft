@@ -640,3 +640,25 @@ fn inactive_origin_explicitly_switched_away_and_back_invalidates_export() {
     poll(&mut app);
     assert!(app.watchface_export.is_none());
 }
+
+#[test]
+fn suggest_cells_requires_explicit_assignment_and_has_an_accessible_action() {
+    let (s, a, _) = session();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    assert!(begin(&mut u.app));
+    u.ctx.enable_accesskit();
+    let has_action = |u: &mut crate::layers_drag_tests::Ui| {
+        (0..4).any(|_| {
+            u.frame_output(vec![]).platform_output.accesskit_update.is_some_and(|update| {
+                update.nodes.into_iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Suggest cells"))
+            })
+        })
+    };
+    assert!(!has_action(&mut u));
+    let Some(Phase::Setup(setup)) = u.app.watchface_export.as_mut().map(|s| &mut s.phase) else { panic!() };
+    setup.assign_active(a).unwrap();
+    assert!(has_action(&mut u), "missing Suggest cells button after explicit assignment");
+}
+
+#[path = "watchface_cells_tests.rs"]
+mod cells;
