@@ -117,24 +117,58 @@ fn the_first_frame_draws_unless_time_moves_on() {
     assert!(images::animation_clock(&d, page, 0.15).is_none(), "hidden layers don't keep the presenter awake");
 }
 
-/// A pattern plays the GIF in its source, wherever that lies, so the frame it fills has a clock
-/// too; patterns that draw each other don't keep it looking.
+/// A layer has a clock exactly when it is drawn differently as time passes: with a GIF in a
+/// pattern's source (as deep as patterns are drawn, not in a hidden group) or in a vector region's
+/// own fill, too. Patterns that draw each other end.
 #[test]
-fn a_gif_in_a_pattern_source_moves_the_clock_of_the_layer_it_fills() {
+fn a_layer_has_a_clock_when_a_gif_it_draws_moves() {
     let mut d = Document::new("t");
     let page = d.add_page("Page 1");
-    let rect = |d: &mut Document, x: f64| d.create(page, NodeKind::Rectangle, "R", x, 0.0, 4.0, 4.0).unwrap();
-    let (gif_layer, between, filled) = (rect(&mut d, 0.0), rect(&mut d, 10.0), rect(&mut d, 20.0));
     let hash = "gif-in-pattern".to_string();
     d.images.insert(hash.clone(), data(gif(&[(RED, 100), (GREEN, 100)], 4, 4)));
-    d.get_mut(gif_layer).unwrap().fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
-    d.get_mut(between).unwrap().fills = vec![Paint::pattern(gif_layer.0), Paint::pattern(filled.0)];
-    d.get_mut(filled).unwrap().fills = vec![Paint::pattern(between.0)];
-    let clock = |d: &Document, t| images::animation_clock(d, filled, t);
-    let (frame, next) = clock(&d, 0.15).expect("it moves");
-    assert!(frame != clock(&d, 0.05).unwrap().0 && (next - 0.05).abs() < 1e-9);
-    d.get_mut(filled).unwrap().fills[0].visible = false;
-    assert!(clock(&d, 0.15).is_none(), "a hidden pattern doesn't");
+    let gif = Paint::image(hash, ImageScaleMode::Fill);
+    let rect = |d: &mut Document, parent, fill: Paint| {
+        let id = d.create(parent, NodeKind::Rectangle, "R", 0.0, 0.0, 4.0, 4.0).unwrap();
+        d.get_mut(id).unwrap().fills = vec![fill];
+        id
+    };
+    let source = rect(&mut d, page, gif.clone());
+    let one = rect(&mut d, page, Paint::pattern(source.0));
+    let two = rect(&mut d, page, Paint::pattern(one.0));
+    let three = rect(&mut d, page, Paint::pattern(two.0));
+    let hidden_pattern = rect(&mut d, page, Paint { visible: false, ..Paint::pattern(source.0) });
+    let frame = d.create(page, NodeKind::Frame, "Frame", 0.0, 0.0, 4.0, 4.0).unwrap();
+    let group = d.create(frame, NodeKind::Frame, "Hidden", 0.0, 0.0, 4.0, 4.0).unwrap();
+    rect(&mut d, group, gif.clone());
+    d.get_mut(group).unwrap().visible = false;
+    let of_hidden = rect(&mut d, page, Paint::pattern(group.0));
+    let around_hidden = rect(&mut d, page, Paint::pattern(frame.0));
+    let looped = rect(&mut d, page, Paint::pattern(source.0));
+    d.get_mut(looped).unwrap().fills.insert(0, Paint::pattern(looped.0));
+    let corner = |x, y| figcraft_doc::Vertex::new(x, y);
+    let network = figcraft_doc::VectorNetwork {
+        vertices: vec![corner(0.0, 0.0), corner(4.0, 0.0), corner(4.0, 4.0), corner(0.0, 4.0)],
+        segments: (0..4).map(|k| figcraft_doc::Segment::line(k, (k + 1) % 4)).collect(),
+        regions: vec![figcraft_doc::Region { loops: vec![vec![0, 1, 2, 3]], fills: Some(vec![Paint::pattern(source.0)]), ..Default::default() }],
+    };
+    let region = d.create(page, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 4.0, 4.0).unwrap();
+    let cases = [
+        ("its source", one, true),
+        ("two patterns deep", two, true),
+        ("deeper than patterns are drawn", three, false),
+        ("a hidden pattern", hidden_pattern, false),
+        ("a hidden source", of_hidden, false),
+        ("a hidden group in the source", around_hidden, false),
+        ("a pattern that draws itself", looped, true),
+        ("a region's own fill", region, true),
+    ];
+    for (name, id, moves) in cases {
+        let at = |time| crate::render_node_at(&d, id, 1.0, crate::Live { time, pointer: None }).unwrap();
+        assert_eq!(at(0.05).data() != at(0.15).data(), moves, "{name}: drawn");
+        let clock = |t| images::animation_clock(&d, id, t);
+        assert_eq!(clock(0.15).is_some(), moves, "{name}: clock");
+        assert!(!moves || clock(0.05).unwrap().0 != clock(0.15).unwrap().0, "{name}: it moves on");
+    }
 }
 
 #[test]

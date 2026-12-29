@@ -1004,24 +1004,38 @@ pub fn frame_at(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, pr
     }
 }
 
-/// Where the animated GIFs and videos in `root`'s visible fills and strokes are `t` seconds in: a number for
+/// Where the animated GIFs and videos in `root`'s visible paints are `t` seconds in: a number for
 /// the frames they show (a cache key) and the seconds until one of them changes. `None` when
-/// nothing there moves. A pattern fill plays its source, so what moves there counts too.
-/// shortcut: text runs with their own image fills aren't looked at; add them if anyone animates text.
+/// nothing there moves. A pattern fill plays its source, so what moves there counts too, as deep
+/// as patterns are drawn.
 pub fn animation_clock(doc: &Document, root: NodeId, t: f64) -> Option<(u64, f64)> {
     let mut clock: Option<(u64, f64)> = None;
-    let mut roots = vec![root];
-    let mut seen = HashSet::from([root]);
-    while let Some(root) = roots.pop() {
-        for p in doc.subtree(root).into_iter().filter_map(|id| doc.node(id)).filter(|n| n.visible).flat_map(|n| n.fills.iter().chain(&n.strokes)) {
+    // Each layer once, at the shallowest pattern that draws it: patterns can share a source, or
+    // draw each other.
+    let mut seen = HashSet::new();
+    let mut layers = vec![root];
+    let mut sources = Vec::new();
+    let mut depth = 0;
+    loop {
+        let Some(id) = layers.pop() else {
+            if sources.is_empty() || depth >= crate::pattern::MAX_DEPTH {
+                break;
+            }
+            depth += 1;
+            std::mem::swap(&mut layers, &mut sources);
+            continue;
+        };
+        // A hidden layer hides those in it.
+        let Some(n) = doc.node(id).filter(|n| n.visible) else { continue };
+        if !seen.insert(id) {
+            continue;
+        }
+        layers.extend(&n.children);
+        for p in n.paints().filter(|p| p.visible) {
             let img = match &p.kind {
-                _ if !p.visible => continue,
                 PaintKind::Image(img) => img,
                 PaintKind::Pattern(pt) => {
-                    // Each source once: patterns can share one, or draw each other.
-                    if seen.insert(NodeId(pt.source)) {
-                        roots.push(NodeId(pt.source));
-                    }
+                    sources.push(NodeId(pt.source));
                     continue;
                 }
                 _ => continue,
