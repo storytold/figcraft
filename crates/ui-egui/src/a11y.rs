@@ -983,6 +983,14 @@ pub fn heading(resp: &Response, text: &str) {
     node(resp, text, |n| n.set_role(Role::Heading));
 }
 
+/// Give an indeterminate progress indicator the name of its visible status message.
+pub fn progress(resp: &Response, label: &str) {
+    node(resp, label, |n| {
+        n.set_role(Role::ProgressIndicator);
+        n.set_busy();
+    });
+}
+
 /// A status shown in place (a badge), with what it means.
 pub fn status(resp: &Response, label: &str, description: &str) {
     node(resp, label, |n| {

@@ -289,8 +289,8 @@ impl WatchfaceSetup {
     ) -> Result<Option<PreparedWatchface>, SetupError> {
         use crate::i18n::tr;
         recheck(ds, &self.source, self.uid, self.page, self.source_revision)?;
-        ui.label(tr("HWHD09 · 466 × 466 · native reference resources only; not Huawei HWT."));
-        ui.label(tr("Choose the ACTIVE frame and text. The other pair is AOD."));
+        note(ui, tr("HWHD09 · 466 × 466 · native reference resources only; not Huawei HWT."));
+        note(ui, tr("Choose the ACTIVE frame and text. The other pair is AOD."));
         let suggested = self.suggested_active();
         for i in 0..2 {
             let id = self.candidates[i].root.id;
@@ -303,10 +303,10 @@ impl WatchfaceSetup {
                     let _ = self.assign_active(id);
                 }
                 if let Some(active) = self.active {
-                    ui.weak(if active == i { "ACTIVE" } else { "AOD" });
+                    hint(ui, if active == i { "ACTIVE" } else { "AOD" });
                 }
                 if suggested == Some(id) {
-                    ui.weak(tr("Name suggests ACTIVE; this is not an assignment."));
+                    hint(ui, tr("Name suggests ACTIVE; this is not an assignment."));
                 }
             });
         }
@@ -345,4 +345,42 @@ impl WatchfaceSetup {
         }
         changed
     }
+}
+
+pub(super) fn note(ui: &mut egui::Ui, text: impl AsRef<str>) -> egui::Response {
+    form_label(ui, text.as_ref(), ui.visuals().text_color())
+}
+
+pub(super) fn hint(ui: &mut egui::Ui, text: &str) {
+    form_label(ui, text, ui.visuals().weak_text_color());
+}
+
+// Lay out the notes with Craft's document runs, keeping the dialog's wrapping
+// and one accessible label for each description or status message.
+fn form_label(ui: &mut egui::Ui, text: &str, ink: egui::Color32) -> egui::Response {
+    use craft_ui::fonts::FontRef;
+    use craft_ui::primitives::{DocRun, DocText};
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let face = match font.family {
+        egui::FontFamily::Monospace => FontRef::monospace(),
+        egui::FontFamily::Proportional => FontRef::proportional(),
+        egui::FontFamily::Name(name) => FontRef::named(&name),
+    };
+    let runs = [DocRun::new(text, face, font.size, ink.into())];
+    let env = craft_ui::runtime::env::Env::of(ui);
+    let cx = craft_ui::style::StyleCx::of_env(ui.ctx(), &env);
+    let mut doc = DocText::new(&runs);
+    if ui.wrap_mode() != egui::TextWrapMode::Extend {
+        doc.wrap = Some(ui.available_width());
+    }
+    if ui.wrap_mode() == egui::TextWrapMode::Truncate {
+        doc = doc.elide();
+    }
+    let label = doc.layout(ui.ctx(), cx.tokens, cx.direction);
+    let (rect, response) = ui.allocate_exact_size(label.size(), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
+    if ui.is_rect_visible(rect) {
+        ui.painter().galley(rect.min, label.galley, ink);
+    }
+    response
 }
