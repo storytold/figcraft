@@ -290,11 +290,12 @@ impl Widget for Action {
 /// while the value is being scrubbed and write back in the document's units.
 pub fn number<T: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut T, bounds: std::ops::RangeInclusive<T>, step: f64) -> Response {
     let slot = ui.allocate_space(egui::vec2(46., ui.spacing().interact_size.y));
-    number_in_slot(ui, label, value, bounds, step, slot)
+    number_in_slot(ui, label.to_owned(), value, bounds, step, slot)
 }
 
 /// Show nudge amounts as centred values with a field outline only while editing.
 pub fn nudge_amounts(ui: &mut Ui, label: &str, small: &mut f64, big: &mut f64) -> (Response, Response) {
+    use crate::i18n::tr;
     use craft_ui::runtime::env::with_env;
     use craft_ui::text::NumberLook;
     use egui::emath::GuiRounding;
@@ -305,7 +306,7 @@ pub fn nudge_amounts(ui: &mut Ui, label: &str, small: &mut f64, big: &mut f64) -
             env.values.set(NumberLook::Plain);
         },
         |ui| {
-            let mut field = |value: &mut f64, bounds| {
+            let mut field = |value: &mut f64, bounds, size_name: &str| {
                 let text = ui.style().number_formatter.format(*value, 0..=2);
                 let face = ui.style().drag_value_text_style.resolve(ui.style());
                 let size = ui.painter().layout_no_wrap(text, face, Color32::PLACEHOLDER).size();
@@ -314,16 +315,16 @@ pub fn nudge_amounts(ui: &mut Ui, label: &str, small: &mut f64, big: &mut f64) -
                 // Plain numbers align to the end. Centre the text without reducing the hit target.
                 let offset = ((slot.x - size.x) * 0.5 - inset).round_to_pixels(ui.ctx().pixels_per_point());
                 let dx = if ui.layout().prefer_right_to_left() { offset } else { -offset };
-                number_in_slot(ui, label, value, bounds, 1., (id, rect.translate(egui::vec2(dx, 0.))))
+                number_in_slot(ui, format!("{label}, {size_name}"), value, bounds, 1., (id, rect.translate(egui::vec2(dx, 0.))))
             };
-            (field(small, 0.1..=100.), field(big, 1.0..=1000.))
+            (field(small, 0.1..=100., tr("Small")), field(big, 1.0..=1000., tr("Large")))
         },
     )
 }
 
 fn number_in_slot<T: egui::emath::Numeric>(
     ui: &mut Ui,
-    label: &str,
+    label: String,
     value: &mut T,
     bounds: std::ops::RangeInclusive<T>,
     step: f64,
@@ -331,7 +332,7 @@ fn number_in_slot<T: egui::emath::Numeric>(
 ) -> Response {
     use craft_ui::text::{NumberField, NumberFit};
     let mut shown = value.to_f64();
-    let field = NumberField::named(label.to_owned(), Bind::bound(&mut shown))
+    let field = NumberField::named(label, Bind::bound(&mut shown))
         .range(bounds.start().to_f64()..=bounds.end().to_f64())
         .fit(NumberFit::Value)
         .step(if T::INTEGRAL { 1. } else { step })
@@ -409,6 +410,7 @@ mod tests {
     #[test]
     fn nudge_amounts_are_plain_at_rest_and_both_editable_by_keyboard() {
         let (mut h, _) = Harness::new();
+        h.ctx.enable_accesskit();
         let shapes = h.preferences_showing("Nudge amount");
         let row = text_center(&shapes, "Nudge amount");
         let value = |label: &str| {
@@ -430,11 +432,19 @@ mod tests {
                 "only the focused amount has a field background"
             );
         }
+        let assert_focused_amount = |h: &mut Harness, name: &str| {
+            let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+            let (_, node) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).expect("focused amount");
+            assert_eq!(node.role(), egui::accesskit::Role::SpinButton);
+            assert_eq!(node.label(), Some(name));
+        };
         h.click(small);
+        assert_focused_amount(&mut h, "Nudge amount, Small");
         let press =
             |key| [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
         h.frame(vec![Event::Text("2.5".into())]);
         h.frame(press(egui::Key::Tab).into());
+        assert_focused_amount(&mut h, "Nudge amount, Large");
         h.frame(vec![Event::Text("25".into())]);
         h.frame(press(egui::Key::Enter).into());
         h.frames(2);
