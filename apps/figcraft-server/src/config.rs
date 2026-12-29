@@ -242,6 +242,12 @@ impl Config {
         if self.idle_days == 0.0 {
             out.push("open_publish is on with idle_days = 0: files published without the key are never deleted".into());
         }
+        if matches!(self.team(), Ok(Some(_))) {
+            out.push(format!(
+                "open_publish is on with team_files = \"{}\": the team list has no accounts, so anyone who reaches the server sees the files shared from it and opens them with that access; leave team_files empty on a public server",
+                self.team_files.trim()
+            ));
+        }
         out
     }
 

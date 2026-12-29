@@ -239,7 +239,7 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
 - **The network:** confined calls cannot reach a FigCraft or plugin server, except for
   `collab.join`, `collab.publish` and `collab.share` to a server explicitly allowed with
   `--automation-allow-server` (below), and `collab.reconnect` of a session on such a server. Hosting a file (`collab.host`, `collab.share {via: "local"}` or `{via: "private"}`), letting
-  people into a private session the window already hosts (`collab.invite`, `collab.admit`, `collab.decline`), team
+  people into a private session the window already hosts (`collab.invite`, `collab.admit`, `collab.decline`, `collab.outside`), team
   libraries on a server (`library.check` refuses, and `library.updates` / `library.list` report the
   refusal for each instead of the last version fetched), plugin directories and plugins' web requests remain refused with
   `automation roots are set: commands don't reach the network …`. The app started with the flags
@@ -1961,6 +1961,21 @@ right, left) and `oneSided`.
 
 ### Prototypes
 
+A Navigate destination is a node ID anywhere in the open document. Use `page.list` and
+`get_node` to distinguish equally named frames. In a CLI script or through MCP's
+`run_command`, use the same IDs even if the editor is showing a different page.
+
+- Add a click from layer 12 to frame 37 with `proto.interaction.add {"id":12,"dest":37}`.
+  Keep the returned `index` (0 in this example).
+- Inspect `interactions[0].actions[0].dest` on the source with `get_node` or `node.get {"id":12}`.
+- Retarget just that action with `proto.action.set {"id":12,"index":0,"path":[0],"action":{"type":"navigate","dest":45}}`.
+- Remove the interaction with `proto.interaction.remove {"id":12,"index":0}`.
+
+The player keeps the starting page's device, background and responsive sizing across pages.
+Back follows the same history. Preview only moves the editor along with playback when Follow
+is enabled. To reveal a destination explicitly, run `page.select` with its page ID,
+`select.set` with the frame in `ids`, then `view.zoomSelection`.
+
 Interactions are `proto.interaction.add` / `set` / `remove` / `clear` (a navigate action can keep
 the scroll position with `preserveScroll: true`; `{type: "scrollTo", dest, offset?: [x, y]}` stops
 the layer that far from the top-left of the innermost frame scrolling it, e.g. below a fixed
@@ -3067,11 +3082,12 @@ only: a host stops hosting it, a guest leaves it.
 - `collab.share {via: "private", access?, port?, bind?}` hosts the active document privately: always
   encrypted, no server, no join code, and nobody gets in until you let them. `collab.peers` then has
   `private: {waiting: [{id, name, address, access, code, showsCode}], invites: [{id, access, link,
-  url}]}` (the invites nobody has used), and `link` is the latest of them, with
+  url, near}]}` (the invites nobody has used), and `link` is the latest of them, with
   its access in `share.access` (both null once every invite is used). While automation roots confine
   the app, `waiting`, `invites`, `link` and `url` are null: an invite is a secret for one person.
-  `collab.invite {access?: "edit" | "comment" | "view"}` makes another → `{invite, access, link, url}`: each is
-  for one person and works once.
+  `collab.invite {access?: "edit" | "comment" | "view"}` makes another → `{invite, access, link, url, near}`: each is
+  for one person and works once. `near` is null, or while other networks can join (`collab.outside`)
+  `{link, url}`: the same invite with this computer's own address, for someone on its network.
   `collab.admit {request}` lets in who waits as `request` (an `id` in
   `waiting`), `collab.decline {request}` turns them away and ends their invite; both return
   `{request, name, admitted}`. `collab.admit` fails, and says why, when they didn't get in: they
@@ -3081,7 +3097,7 @@ only: a host stops hosting it, a guest leaves it.
   declined before that, their invite ends as if they still waited, so make another
   (`collab.invite`). Either fails when the session doesn't answer within two seconds, and then nothing is done, now or
   later: whoever waits still does. So does `collab.invite`. An option given as `null`, a list or an object is refused in the commands that share (`collab.share`, `collab.host`,
-  `collab.publish`, `collab.invite`), and nothing is shared: leave an option out for its default. So are parameters that aren't an object, except
+  `collab.publish`, `collab.invite`, `collab.outside`), and nothing is shared: leave an option out for its default. So are parameters that aren't an object, except
   `params: null` in `run_command` and `batch`, which is the same as leaving `params` out: the
   defaults, so `collab.share` goes online. A name is whatever
   was typed, without the characters that can't be seen: have the person read out the code their app shows and compare it with `code`. Theirs is
@@ -3089,9 +3105,27 @@ only: a host stops hosting it, a guest leaves it.
   entry whose `session` is the id `collab.join` returned. The top-level `sessionCode` is the open
   file's session, which may be another one (a session the file was in already, or a later join).
   `showsCode` false: their app is from before private sessions and shows none. FigCraft 0.19.0 and
-  later can join. While
-  automation roots confine the app, `collab.invite`, `collab.admit` and `collab.decline`
-  are refused, whatever servers are allowed.
+  later can join. `collab.outside {on?}` (default true) asks the home router to let people on other
+  networks reach the session, which opens that port to the internet while it is on; `private.outside`
+  then is `{status: "off" | "asking" | "open" | "failed" | "kept", address?, reason?, port?, router?}`, and the invites not
+  used yet name the open address (`kept`: the router at `router`, its address on your network, didn't
+  remove outside port `port`, so remove the FigCraft entry for that port in its settings; it stays
+  `kept` until a private session of this app, this one or another, opens that same port on that
+  router). Turned off, or closed by the router, it turns away whoever came that way and still waits
+  (their invite stays valid); people already let in stay. A `collab.outside` request that
+  is refused changes nothing, so what was open stays open: `{"on": "false"}` (`on` must be `true` or
+  `false`), no private session, or automation roots that confine the app. An attempt to open that
+  fails is different: it leaves other networks closed, also when they were open before, with status
+  `failed` (or `kept`, when the router still has a port of an earlier attempt). So don't take an error for closed: to let
+  nobody else in that way, send `{"on": false}` and read `private.outside.status` in `collab.peers`. `off` and `failed`: closed. `asking` and `open`: not
+  closed. `kept`: the session lets nobody in that way any more, but the router may still have the
+  port open. After `{"on": false}` the status is `off` at once, and becomes `kept` a moment later if
+  the router didn't remove the port (within some 10 seconds, longer if it was still busy with an earlier request). Quitting the app waits for
+  the router to close the port, at most 8.5 seconds; a port it kept, or gave no word on by then, is told at the next start. The router
+  leads people to one of ports 47901 to 47916, on which the session listens only while this is on; `port`
+  can't name one of them for a session on the network. While
+  automation roots confine the app, `collab.invite`, `collab.admit`, `collab.decline` and
+  `collab.outside` are refused, whatever servers are allowed.
 - `collab.removePerson {client}` removes that person from the session: they are told the session
   is over for them (they keep their copy and don't reconnect), and their address can't join the
   file again while the session runs. Only the person hosting, or the owner of a

@@ -15,6 +15,7 @@ use figcraft_engine::live::Knock;
 
 use super::backend::Backend;
 use super::conn::{encode, refuse};
+use super::door;
 use super::hosting::clean_name;
 use super::limits::Admission;
 use super::queue::{Charges, Line};
@@ -193,6 +194,13 @@ impl<B: Backend> Hub<B> {
             l.tell(Vec::new());
             return Err("they weren't let in: someone at their address was removed from this session".into());
         }
+        // They came from another network, and that was turned off while this answer was on its way
+        // ([`door_shut`](Self::door_shut) hasn't got to them yet). The invite is still theirs too.
+        if w.c.way.is_shut() {
+            refuse(&w.c.out, door::SHUT);
+            l.tell(Vec::new());
+            return Err("they weren't let in: they came from another network, and you stopped letting those in".into());
+        }
         let seated = self.seat(w.conn, w.hello, w.c, Admission { access: w.access, link: None });
         let l = self.lobby.as_mut().ok_or_else(gone)?;
         // The session refused them (it is full): the invite is still theirs.
@@ -206,6 +214,23 @@ impl<B: Backend> Hub<B> {
         l.turn_away(ticket, USED);
         l.tell(vec![ticket]);
         Ok(())
+    }
+
+    /// The way in for other networks was shut: whoever came by it and waits is turned away. Their
+    /// invite stays theirs, for another way in or another time.
+    pub(super) fn door_shut(&mut self) {
+        let Some(l) = self.lobby.as_mut() else { return };
+        let before = l.waiting.len();
+        l.waiting.retain(|_, w| {
+            let goes = w.c.way.is_shut();
+            if goes {
+                refuse(&w.c.out, door::SHUT);
+            }
+            !goes
+        });
+        if l.waiting.len() != before {
+            l.tell(Vec::new());
+        }
     }
 
     /// Keep who waits connected; let go of who hung up or waited too long.

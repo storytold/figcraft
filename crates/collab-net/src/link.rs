@@ -56,13 +56,42 @@ pub struct NetLink {
     /// Wakes the UI: also once background library requests are done, so what waited for them
     /// (fetches a library notice asked for) goes at once, though the last request said nothing.
     wake: Waker,
+    /// What ended sessions left to do on a router was waited for ([`LiveLink::finish`]).
+    finished: bool,
+}
+
+/// Most connections one address may hold to a private session hosted for other machines, and how
+/// many of all connections only sessions may take. A private session can be opened to the internet
+/// (`collab.outside`), where one address could otherwise hold every connection, reopening each as
+/// its hello times out, and keep the people invited out.
+/// shortcut: people behind one shared address (an office) count as one address, so at most this
+/// many of them join from there; raise it, or count per invite, if that turns out to matter.
+const PRIVATE_PER_ADDRESS: usize = 4;
+const PRIVATE_RESERVE: usize = 8;
+
+/// The limits a private session listening on `ip` is hosted with: `base`, with a share per address
+/// where `base` has none. One on this computer only is reached by nobody else, and keeps `base`.
+pub(crate) fn private_limits(base: NetLimits, ip: IpAddr) -> NetLimits {
+    if ip.is_loopback() {
+        return base;
+    }
+    let max_per_address = if base.max_per_address == 0 { PRIVATE_PER_ADDRESS } else { base.max_per_address };
+    NetLimits { max_per_address, reserve_for_sessions: base.reserve_for_sessions.max(PRIVATE_RESERVE), ..base }
 }
 
 impl NetLink {
     /// `wake` is called (from network threads) whenever something arrives for the UI.
     pub fn new(wake: Waker) -> Self {
         let libraries = Inbox::new(wake.clone());
-        Self { limits: NetLimits::default(), sessions: Sessions::new(wake.clone()), guest: |c| c, libraries, fetching: Arc::default(), wake }
+        Self {
+            limits: NetLimits::default(),
+            sessions: Sessions::new(wake.clone()),
+            guest: |c| c,
+            libraries,
+            fetching: Arc::default(),
+            wake,
+            finished: false,
+        }
     }
 
     /// With other transport limits.
@@ -87,6 +116,14 @@ impl NetLink {
     /// The running host of session `session`, if it is hosted here.
     pub fn host_handle(&self, session: SessionId) -> Option<&Host> {
         match self.sessions.get(session) {
+            Some(Active::Host(h)) => Some(h),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn host_handle_mut(&mut self, session: SessionId) -> Option<&mut Host> {
+        match self.sessions.get_mut(session) {
             Some(Active::Host(h)) => Some(h),
             _ => None,
         }
@@ -154,6 +191,20 @@ pub(crate) fn reachable(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, addr.port())
 }
 
+/// Where `invite` to private session `h` sends people: its address outside while the router lets
+/// people in, and then its own address too, for someone on the same network (many routers don't
+/// lead people inside back in through the address outside); else its own address only.
+fn ways_in(h: &Host, invite: &Invite) -> (WayIn, Option<WayIn>) {
+    let at = |at: SocketAddr| {
+        let i = Invite { server: h.endpoint(at.to_string()), ..invite.clone() };
+        WayIn { link: i.link(), url: i.url() }
+    };
+    match h.outside_address() {
+        Some(outside) => (at(outside), Some(at(h.near_address()))),
+        None => (at(h.near_address()), None),
+    }
+}
+
 /// `server` is within one of the automation allowlist's servers (each without a query or key).
 fn allowed(server: &Endpoint, allowed_servers: &[String]) -> bool {
     allowed_servers.iter().any(|allowed| Endpoint::parse(allowed).is_ok_and(|(endpoint, query)| query.is_empty() && server.is_within(&endpoint)))
@@ -199,7 +250,7 @@ impl LiveLink for NetLink {
             comment_token: comment_token.clone(),
             doc,
             name: o.name,
-            limits: self.limits,
+            limits: if o.private { private_limits(self.limits, ip) } else { self.limits },
             core: figcraft_collab::Limits::default(),
             // Reachable from other machines: the token mustn't cross the network in the clear, so
             // the session serves TLS to its own certificate, which its links pin. A session with a
@@ -208,7 +259,9 @@ impl LiveLink for NetLink {
             tls: !ip.is_loopback() && !o.short,
             private: o.private,
         };
-        let host = Host::start(cfg, inbox.clone()).map_err(|e| format!("can't listen on {ip}: {e}"))?;
+        let mut host = Host::start(cfg, inbox.clone()).map_err(|e| format!("can't listen on {ip}: {e}"))?;
+        // What outlives sessions hears of a port the router keeps after this one is stopped.
+        host.outlasting(self.libraries.clone());
         // Listening on every interface (`0.0.0.0`, `::`), the links name an address others reach.
         let at = reachable(host.addr()).to_string();
         let server = host.endpoint(at.clone());
@@ -374,7 +427,18 @@ impl LiveLink for NetLink {
         let Some(Active::Host(h)) = self.sessions.get(session) else { return Err("this app doesn't host this session".into()) };
         let (id, token) = h.invite(access)?;
         let invite = Invite { server: h.endpoint(h.near_address().to_string()), file: h.file().to_string(), token };
-        Ok(Invitation { id, access, way: WayIn { link: invite.link(), url: invite.url() } })
+        let (way, near) = ways_in(h, &invite);
+        Ok(Invitation { id, access, way, near })
+    }
+
+    fn outside(&mut self, session: SessionId, open: bool) -> Result<u32, String> {
+        let Some(Active::Host(h)) = self.sessions.get_mut(session) else { return Err("this app doesn't host this session".into()) };
+        h.outside(open)
+    }
+
+    fn readdress(&mut self, session: SessionId, link: &str) -> Option<(WayIn, Option<WayIn>)> {
+        let Some(Active::Host(h)) = self.sessions.get(session) else { return None };
+        Some(ways_in(h, &Invite::parse(link).ok()?))
     }
 
     fn answer(&mut self, session: SessionId, request: u32, admit: bool) -> Result<(), String> {
@@ -414,6 +478,18 @@ impl LiveLink for NetLink {
         let mut out: Vec<(SessionId, Event)> = self.libraries.drain().into_iter().map(|e| (NO_SESSION, e)).collect();
         out.extend(self.sessions.poll());
         out
+    }
+
+    fn finish(&mut self) {
+        for id in self.sessions.ids() {
+            self.leave(id);
+        }
+        // Once: a router that didn't answer in time isn't waited for again as this is dropped.
+        if !std::mem::replace(&mut self.finished, true) {
+            for kept in crate::portmap::finish() {
+                self.libraries.push(Event::OutsideKept { attempt: 0, kept });
+            }
+        }
     }
 }
 
@@ -467,9 +543,9 @@ fn plugins(server: &str, req: PluginReq, limits: &NetLimits) -> Result<PluginRep
 }
 
 impl Drop for NetLink {
+    /// The process may end next, so what is left to do on the router is waited for here too
+    /// (the headless server has no other end).
     fn drop(&mut self) {
-        for id in self.sessions.ids() {
-            self.leave(id);
-        }
+        self.finish();
     }
 }

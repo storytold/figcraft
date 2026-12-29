@@ -24,7 +24,7 @@ impl Transport {
 
     /// The link, for command `cmd` to reach `target`: the invite link of a join or of a session
     /// joined again, the server address a file is published to. `None`: what the command changes
-    /// is on no server (a session this app hosts, who gets into it). While
+    /// is on no server (a session this app hosts, who gets into it, the home router). While
     /// automation roots confine the work, only a target on a server they allow may be reached, so
     /// a command without one is refused whatever they allow.
     pub(super) fn reach(&mut self, cmd: &str, target: Option<&str>) -> Result<&mut (dyn LiveLink + 'static)> {

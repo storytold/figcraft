@@ -68,6 +68,7 @@ mod events;
 mod high_five;
 mod host;
 mod join;
+mod kept;
 mod options;
 mod private;
 mod sync;
@@ -80,7 +81,7 @@ pub(crate) use host::{clean_shared, share_answer};
 pub use join::{can_remove_people, specs};
 pub(crate) use join::{join_library_main, start_join};
 pub use options::{Bind, HostOptions, PublishOptions};
-pub use private::{Invitation, Knock, Private};
+pub use private::{Invitation, Kept, Knock, Opened, Outside, Private};
 pub use types::{
     DEFAULT_SERVER, Event, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP, NO_SESSION, NO_WEB,
     NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, Published, Role, SessionId, SessionInfo, Share, Shared, SharedLink, Status,
@@ -416,6 +417,8 @@ pub struct Lives {
     /// Team library fetches a server's notice asked for that waited for an earlier check to finish
     /// (sent from [`Session::live_poll`]).
     pub(crate) library_notices: Vec<(String, LibraryReq)>,
+    /// Ports routers kept open, of every private session ([`kept`]).
+    pub(crate) kept: kept::KeptPorts,
 }
 
 impl Lives {
@@ -508,6 +511,30 @@ impl Lives {
     pub(crate) fn end(&mut self, id: SessionId) -> Option<Live> {
         self.leave(id);
         self.sessions.remove(&id)
+    }
+
+    /// The app is quitting: end every session and wait, for a limited time, until nothing they
+    /// opened on a router is left behind. Gives back the ports a router kept all the same, which
+    /// nobody has been told of: the app keeps them ([`crate::Prefs::kept_ports`]) and the next
+    /// start says so ([`Session::live_kept_ports`]).
+    pub fn finish(&mut self) -> Vec<Kept> {
+        for id in self.sessions.keys().copied().collect::<Vec<_>>() {
+            self.end(id);
+        }
+        let mut kept = self.kept.unsaid();
+        if let Some(l) = self.link.unchecked() {
+            l.finish();
+            kept.extend(l.poll().into_iter().filter_map(|(_, e)| if let Event::OutsideKept { kept, .. } = e { Some(kept) } else { None }));
+        }
+        // A router that answered just as the wait ended is told of twice: by its forward, and as one
+        // that hadn't finished.
+        let mut seen = Vec::new();
+        kept.retain(|k| {
+            let new = !seen.contains(&(k.router.clone(), k.port));
+            seen.push((k.router.clone(), k.port));
+            new
+        });
+        kept
     }
 
     /// Tell the link session `id` is over.

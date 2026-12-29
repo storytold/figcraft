@@ -17,6 +17,7 @@ use crate::live::{
 };
 use crate::{EngineError, Session};
 
+mod outside;
 mod private;
 
 /// What the link was asked to do, and the events it hands out next (as the session started last).
@@ -32,10 +33,18 @@ struct Script {
     left: Vec<u64>,
     /// Invites made for a private session, and who was let in or turned away.
     invited: u32,
+    /// Asked to open a private session to other networks, or to close it.
+    outside: Vec<bool>,
+    /// Why the transport can't open it the next time it is asked to.
+    cant_open: Option<String>,
     answered: Vec<(u64, u32, bool)>,
     /// What the session says of the next answers: why whoever was to be let in didn't get in.
     not_let_in: Option<String>,
+    /// What is told only once the link has finished with sessions that ended.
+    at_the_end: Vec<Event>,
     events: Vec<Event>,
+    /// Events of a session that isn't the one started last.
+    events_of: Vec<(u64, Event)>,
     session: u64,
 }
 
@@ -118,7 +127,24 @@ impl LiveLink for Link {
         let mut s = self.0.lock().unwrap();
         s.invited += 1;
         let link = format!("figcraft://join?server=wss://192.168.1.20:47900/&cert=c&file=f&token=invite{}", s.invited);
-        Ok(Invitation { id: s.invited, access, way: WayIn { url: mock_url(&link), link } })
+        Ok(Invitation { id: s.invited, access, way: WayIn { url: mock_url(&link), link }, near: None })
+    }
+    fn outside(&mut self, _: u64, open: bool) -> Result<u32, String> {
+        let mut s = self.0.lock().unwrap();
+        // As the transport does: what was open is closed before it tries again.
+        if let Some(why) = s.cant_open.take_if(|_| open) {
+            s.outside.push(false);
+            return Err(why);
+        }
+        s.outside.push(open);
+        // As the transport numbers them: each time it is asked to open.
+        Ok(s.outside.iter().filter(|on| **on).count() as u32)
+    }
+    fn readdress(&mut self, _: u64, link: &str) -> Option<(WayIn, Option<WayIn>)> {
+        let open = self.0.lock().unwrap().outside.last() == Some(&true);
+        let (from, to) = if open { ("192.168.1.20", "81.2.69.160") } else { ("81.2.69.160", "192.168.1.20") };
+        let way = |link: String| WayIn { url: mock_url(&link), link };
+        Some((way(link.replace(from, to)), open.then(|| way(link.replace(to, from)))))
     }
     fn answer(&mut self, session: u64, request: u32, admit: bool) -> Result<(), String> {
         let mut s = self.0.lock().unwrap();
@@ -133,7 +159,13 @@ impl LiveLink for Link {
     fn poll(&mut self) -> Vec<(u64, Event)> {
         let mut s = self.0.lock().unwrap();
         let session = s.session;
-        std::mem::take(&mut s.events).into_iter().map(|e| (session, e)).collect()
+        let others = std::mem::take(&mut s.events_of);
+        std::mem::take(&mut s.events).into_iter().map(|e| (session, e)).chain(others).collect()
+    }
+    fn finish(&mut self) {
+        let mut s = self.0.lock().unwrap();
+        let told = std::mem::take(&mut s.at_the_end);
+        s.events.extend(told);
     }
 }
 

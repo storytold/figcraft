@@ -28,6 +28,12 @@ fn a_private_session_shows_who_waits_until_they_are_answered() {
     assert_eq!(shared(&h)["access"], "view", "the invite shown");
     h.app.session.execute("collab.invite", &json!({"access": "edit"})).unwrap();
     assert!(has_text(&shapes, "Invite link (Can edit)") && has_text(&shapes, "Invite to view") && !has_text(&shapes, "Copy code"));
+    // Other networks: only when asked, and a router that refuses says why.
+    assert!(script.lock().unwrap().outside.is_empty());
+    let shapes = click(&mut h, &shapes, "Let people on other networks join");
+    assert!(script.lock().unwrap().outside == [true] && has_text(&shapes, "Asking your router…"));
+    script.lock().unwrap().events.push(LiveEvent::Outside { attempt: 1, result: Err("UPnP is off".into()) });
+    assert!(has_text(&h.frames(3), "Your router didn't open it: UPnP is off"));
     key(&mut h, Key::Escape);
     h.frames(3);
     script.lock().unwrap().events.push(LiveEvent::Lobby { waiting: vec![knock(1, Access::Edit, true)], closed: vec![] });

@@ -105,8 +105,11 @@ impl Session {
     pub fn set_selection(&mut self, ids: Vec<NodeId>) {
         let Ok(ds) = self.ds_mut() else { return };
         let moved = ds.selection != ids;
-        ds.selection = ids;
+        let previous = std::mem::replace(&mut ds.selection, ids);
         ds.clean_selection();
+        if ds.selection != previous {
+            ds.note_layer_selection_change();
+        }
         ds.revision += 1;
         // A table cell picked with a click lasts only while the selection stays put.
         if moved {

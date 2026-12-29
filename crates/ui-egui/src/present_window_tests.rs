@@ -298,6 +298,26 @@ fn a_refused_device_change_says_why_in_the_window() {
 }
 
 #[test]
+fn cross_page_playback_keeps_its_settings_page_when_the_start_moves() {
+    let (mut u, second, a, b, _) = in_window();
+    let owner = u.app.session.page().unwrap();
+    let device = window(&u)["device"].clone();
+    let other = id(&u.run("page.add", json!({"name": "Screens"})));
+    u.run("object.moveToPage", json!({"ids": [b], "page": other}));
+    let archive = id(&u.run("page.add", json!({"name": "Archive"})));
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "keyPress", "key": "K"}, "dest": b}));
+    second.key(&mut u, Key::K);
+    u.run("object.moveToPage", json!({"ids": [a], "page": archive}));
+    assert_eq!(window(&u)["current"], json!(b));
+    assert_eq!(window(&u)["device"], device);
+    second.click_label(&mut u, "iPhone 16");
+    second.click_label(&mut u, "iPhone 17  402×874");
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(crate::present::page_settings(doc, owner).device().unwrap().name, "iPhone 17");
+    assert!(crate::present::page_settings(doc, archive).device().is_none());
+}
+
+#[test]
 fn the_windows_settings_leave_the_editors_page_and_selection_on_another_page_alone() {
     let (mut u, second, a, ..) = in_window();
     let presented = u.app.session.ds().unwrap().page;

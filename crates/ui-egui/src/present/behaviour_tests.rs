@@ -828,3 +828,121 @@ fn grid_hotspots_follow_their_cells_and_unnamed_ones_are_named_by_kind() {
     assert_eq!(read, expected, "the unnamed layer is named by its kind; the grid's by their cells");
     assert_eq!(tab_through(&mut u, &controls), controls, "Tab follows the same order");
 }
+
+/// A sidebar on Utilities contains a button instance. Even on the second destination its
+/// variant's artwork is drawn and its inherited action responds to an actual pointer click.
+#[test]
+fn cross_page_nested_sidebar_renders_and_navigates_from_each_screen() {
+    let mut s = Session::new();
+    let materials = frame(&mut s, "List", 0.0, 300.0, 220.0);
+    let details = frame(&mut s, "Details", 350.0, 300.0, 220.0);
+    let open = rect(&mut s, "Open", materials, [140.0, 40.0, 60.0, 30.0]);
+    ex(&mut s, "proto.interaction.add", json!({"id":open, "dest":details}));
+    ex(&mut s, "page.add", json!({"name":"Locations"}));
+    let locations = frame(&mut s, "List", 500.0, 300.0, 220.0);
+    ex(&mut s, "page.add", json!({"name":"Utilities"}));
+    let mut variant = |state, x| {
+        let f = frame(&mut s, state, x, 80.0, 30.0);
+        ex(&mut s, "node.set", json!({"id":f, "props":{"fills":[{"type":"solid","color":"#FF0000"}]}}));
+        id(&ex(&mut s, "component.create", json!({"ids":[f]})))
+    };
+    let normal = variant("State=Normal", 0.0);
+    let active = variant("State=Active", 100.0);
+    let set = id(&ex(&mut s, "component.combineVariants", json!({"ids":[normal,active]})));
+    let side = frame(&mut s, "Sidebar", 500.0, 100.0, 220.0);
+    ex(&mut s, "instance.create", json!({"component":set,"parent":side,"x":8,"y":12}));
+    let main = id(&ex(&mut s, "component.create", json!({"ids":[side]})));
+    let mut place = |screen| id(&ex(&mut s, "instance.create", json!({"component":main,"parent":screen,"x":0,"y":0})));
+    place(materials);
+    let panel = place(details);
+    let away = place(locations);
+    // Wire the mains after placement. The nested button wins over the sidebar underneath it.
+    ex(&mut s, "proto.interaction.add", json!({"id":normal,"dest":locations}));
+    ex(&mut s, "proto.interaction.add", json!({"id":main,"dest":materials}));
+    let nested = s.doc().unwrap().node(panel).unwrap().children[0];
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start":materials}));
+    let click = |u: &mut Harness, layer| {
+        let at = hotspot(u, layer);
+        Gesture::Click.play(u, at);
+        u.frames(2, Vec::new);
+    };
+    for (button, screen) in [(open, details), (nested, locations)] {
+        click(&mut u, button);
+        assert_eq!(presenter(&u)["current"], json!(screen));
+        let p = u.app.ui.present.as_ref().unwrap();
+        let img = &p.uploaded.iter().find(|(id, _)| *id == Some(screen)).expect("destination rendered").1;
+        assert!(img.pixels.iter().any(|c| c.r() > 200 && c.g() < 60 && c.b() < 60), "the nested red button is visible");
+    }
+    click(&mut u, away);
+    assert_eq!(presenter(&u)["current"], json!(materials));
+}
+
+#[test]
+fn cross_page_fullscreen_keeps_the_flow_device_variables_and_back_stack() {
+    let mut s = Session::new();
+    let owner = s.page().unwrap();
+    ex(&mut s, "proto.settings", json!({"width":280,"height":200,"responsive":true}));
+    let a = frame(&mut s, "Materials", 0.0, 300.0, 220.0);
+    ex(&mut s, "page.add", json!({"name":"Locations"}));
+    let b = frame(&mut s, "Locations", 0.0, 400.0, 320.0);
+    let back = rect(&mut s, "Back", b, [140.0, 20.0, 40.0, 40.0]);
+    let edit_page = id(&ex(&mut s, "page.add", json!({"name":"Dashboard"})));
+    let c = frame(&mut s, "Dashboard", 0.0, 320.0, 240.0);
+    ex(&mut s, "variable.createCollection", json!({"name":"Session","modes":["Default"]}));
+    ex(&mut s, "variable.create", json!({"collection":"Session","name":"count","type":"number","value":0}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id":a,"actions":[{"type":"setVariable","variable":"count","value":1},{"type":"navigate","dest":b}],
+        "transition":{"type":"dissolve"},"durationMs":200}),
+    );
+    ex(&mut s, "proto.interaction.add", json!({"id":b,"dest":c}));
+    for layer in [back, c] {
+        ex(&mut s, "proto.interaction.add", json!({"id":layer,"action":{"type":"back"}}));
+    }
+    s.set_selection(vec![c]);
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start":a}));
+    u.run("proto.presentOptions", json!({"scale":"actual","hotspotHints":false}));
+    let start = presenter(&u);
+    let tab = u.app.ui.present_active;
+    let fullscreen = |out: &egui::FullOutput| {
+        out.viewport_output.values().flat_map(|v| &v.commands).find_map(|c| match c {
+            egui::ViewportCommand::Fullscreen(on) => Some(*on),
+            _ => None,
+        })
+    };
+    let toggle = Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    assert_eq!(fullscreen(&u.frame_output(vec![toggle])), Some(true));
+    u.fullscreen = Some(true);
+    for (hot, dest, history) in [(a, b, vec![a]), (b, c, vec![a, b]), (c, b, vec![a]), (back, a, vec![])] {
+        let at = hotspot(&u, hot);
+        for events in [vec![Event::PointerMoved(at)], vec![button(at, true, Modifiers::NONE)], vec![button(at, false, Modifiers::NONE)], vec![]] {
+            let out = u.frame_output(events);
+            assert_eq!(fullscreen(&out), None, "no fullscreen change during navigation");
+        }
+        let p = u.app.ui.present.as_ref().unwrap();
+        if hot == a || hot == back {
+            assert!(p.anim.as_ref().is_some_and(|anim| anim.transition == Transition::Dissolve));
+        }
+        let doc = p.doc.as_ref().unwrap();
+        let count = &doc.variables.get("count").unwrap().id;
+        assert_eq!(doc.variables.resolve(count, &Default::default()), Some(figcraft_doc::VariableValue::Number(1.0)));
+        u.time += 1.0;
+        u.frames(2, Vec::new);
+        let shown = presenter(&u);
+        assert_eq!(shown["current"], json!(dest));
+        assert_eq!(shown["history"], json!(history));
+        for field in ["device", "viewport", "scale", "zoom", "responsive", "frameSize", "hotspotHints"] {
+            assert_eq!(shown[field], start[field], "{field}");
+        }
+        assert_eq!(u.app.ui.present_active, tab);
+        assert_eq!(u.app.session.page().unwrap(), edit_page);
+        assert_eq!(u.app.session.selection(), [c]);
+    }
+    let mut p = u.app.ui.present.take().unwrap();
+    super::choose_device(&mut u.app, &mut p, "None");
+    assert!(super::page_settings(u.app.session.doc().unwrap(), owner).device().is_none());
+    assert_eq!(u.app.session.page().unwrap(), edit_page);
+}

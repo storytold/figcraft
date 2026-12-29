@@ -60,13 +60,24 @@ fn page_names(s: &Session) -> Vec<String> {
     doc.pages.iter().map(|p| doc.node(*p).unwrap().name.clone()).collect()
 }
 
+/// The colours of the pages from the `from`th on are those of a new file in the same theme (#4265).
+fn assert_themed(s: &Session, from: usize) {
+    let doc = s.doc().unwrap();
+    for p in &doc.pages[from..] {
+        let NodeKind::Page { background, .. } = doc.node(*p).unwrap().kind else { panic!("{p} is not a page") };
+        assert_eq!(background, s.new_page_background(), "{p}");
+    }
+}
+
 #[test]
 fn opened_sketch_files_have_their_pages_and_no_path() {
     let (dir, path) = temp("design.sketch", &sketch("50.2", &[("A", "Screens"), ("B", "Symbols")]));
     let mut s = Session::new();
+    s.set_ui_dark(true);
     let r = s.execute("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert!(r.get("summary").is_some());
     assert_eq!(page_names(&s), ["Screens", "Symbols"]);
+    assert_themed(&s, 0);
     // Never saved over: the document has no path, so Save asks for one.
     assert!(s.docs[s.active].path.is_none());
     let _ = std::fs::remove_dir_all(&dir);
@@ -77,11 +88,13 @@ fn sketch_import_appends_pages() {
     let (dir, path) = temp("more.sketch", &sketch("83.2", &[("A", "Imported")]));
     let mut s = Session::new();
     s.execute("file.new", &json!({})).unwrap();
+    s.set_ui_dark(true);
     let before = page_names(&s).len();
     s.execute("file.import", &json!({"path": path.to_string_lossy()})).unwrap();
     let names = page_names(&s);
     assert_eq!(names.len(), before + 1);
     assert_eq!(names.last().unwrap(), "Imported");
+    assert_themed(&s, before);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -89,9 +102,76 @@ fn sketch_import_appends_pages() {
 fn sketch_data_opens_with_a_summary() {
     let data = base64::engine::general_purpose::STANDARD.encode(sketch("50.2", &[("A", "Page")]));
     let mut s = Session::new();
+    s.set_ui_dark(true);
     let r = s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
     assert!(r.get("summary").is_some());
     assert_eq!(page_names(&s), ["Page"]);
+    assert_themed(&s, 0);
+}
+
+/// The three ways a file comes in, each in a dark session: by path, as data and appended to a new
+/// file. With where the file's own pages start.
+fn ways_in(name: &str, bytes: &[u8]) -> Vec<(Session, usize)> {
+    let (dir, path) = temp(name, bytes);
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let path = path.to_string_lossy();
+    let ways = [("file.open", json!({"path": path})), ("file.open", json!({"data": data, "name": name})), ("file.import", json!({"path": path}))];
+    let opened = ways.into_iter().map(|(cmd, p)| {
+        let mut s = Session::empty();
+        s.set_ui_dark(true);
+        s.execute("file.new", &json!({})).unwrap();
+        let before = if cmd == "file.import" { page_names(&s).len() } else { 0 };
+        s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {name}: {e}"));
+        (s, before)
+    });
+    let opened = opened.collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    opened
+}
+
+/// The format read decides whether the pages take the theme's colour, not the file's name.
+#[test]
+fn page_colours_follow_the_format_read_not_the_name() {
+    let mut src = Session::new();
+    src.execute("page.setBackground", &json!({"color": "#336699"})).unwrap();
+    let fig = src.execute("file.export", &json!({"format": "fig"})).unwrap();
+    let fig = base64::engine::general_purpose::STANDARD.decode(fig["data"].as_str().unwrap()).unwrap();
+    for (s, from) in ways_in("really-a-fig.sketch", &fig) {
+        let doc = s.doc().unwrap();
+        let NodeKind::Page { background, .. } = doc.node(doc.pages[from]).unwrap().kind else { panic!("not a page") };
+        assert_eq!(background.to_css_hex().to_uppercase(), "#336699", "a page colour the file has is kept");
+    }
+    for (s, from) in ways_in("really-a-sketch.fig", &sketch("83.2", &[("A", "One"), ("B", "Two")])) {
+        assert_themed(&s, from);
+    }
+}
+
+/// The app opens the files it is started with before its first frame tells the engine the theme.
+#[test]
+fn a_file_opened_before_the_theme_is_known_takes_it() {
+    let layer = shape("rectangle", "Box", [0.0, 0.0, 10.0, 10.0], json!({"points": []}));
+    let bytes = sketch_with("83.2", &[("A", "One"), ("B", "Two")], &[layer]);
+    let (dir, path) = temp("startup.sketch", &bytes);
+    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    for p in [json!({"path": path.to_string_lossy()}), json!({"data": data, "name": "startup.sketch"})] {
+        let mut s = Session::new();
+        s.execute("file.open", &p).unwrap();
+        s.set_ui_dark(true);
+        assert_themed(&s, 0);
+        assert!(!s.docs[s.active].is_dirty(), "still a file without changes");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    // A file with page colours of its own keeps them, though one is a new file's light colour.
+    let mut src = Session::new();
+    src.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let light = src.new_page_background();
+    let fig = src.execute("file.export", &json!({"format": "fig"})).unwrap();
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": fig["data"], "name": "light.fig"})).unwrap();
+    s.set_ui_dark(true);
+    let doc = s.doc().unwrap();
+    let NodeKind::Page { background, .. } = doc.node(doc.pages[0]).unwrap().kind else { panic!("not a page") };
+    assert_eq!(background, light);
 }
 
 #[test]
