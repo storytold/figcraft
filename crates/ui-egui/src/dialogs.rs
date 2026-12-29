@@ -355,8 +355,7 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
         ui.caption(tr("Nudge amount"));
         let mut small = prefs.nudge_small;
         let mut big = prefs.nudge_big;
-        let a = crate::controls::number(ui, tr("Nudge amount"), &mut small, 0.1..=100.0, 1.0);
-        let b = crate::controls::number(ui, tr("Nudge amount"), &mut big, 1.0..=1000.0, 1.0);
+        let (a, b) = crate::controls::nudge_amounts(ui, tr("Nudge amount"), &mut small, &mut big);
         if a.changed() || b.changed() {
             app.run("pref.nudge", json!({"small": small, "big": big}));
         }

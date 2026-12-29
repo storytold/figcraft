@@ -289,6 +289,46 @@ impl Widget for Action {
 /// The board controls bind to integers and floats. Keep the draft in Craft
 /// while the value is being scrubbed and write back in the document's units.
 pub fn number<T: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut T, bounds: std::ops::RangeInclusive<T>, step: f64) -> Response {
+    let slot = ui.allocate_space(egui::vec2(46., ui.spacing().interact_size.y));
+    number_in_slot(ui, label, value, bounds, step, slot)
+}
+
+/// Show nudge amounts as centred values with a field outline only while editing.
+pub fn nudge_amounts(ui: &mut Ui, label: &str, small: &mut f64, big: &mut f64) -> (Response, Response) {
+    use craft_ui::runtime::env::with_env;
+    use craft_ui::text::NumberLook;
+    use egui::emath::GuiRounding;
+    let inset = craft_ui::style::StyleCx::of_env(ui.ctx(), &craft_ui::runtime::env::Env::of(ui)).control().pad_x;
+    with_env(
+        ui,
+        |env| {
+            env.values.set(NumberLook::Plain);
+        },
+        |ui| {
+            let mut field = |value: &mut f64, bounds| {
+                let text = ui.style().number_formatter.format(*value, 0..=2);
+                let face = ui.style().drag_value_text_style.resolve(ui.style());
+                let size = ui.painter().layout_no_wrap(text, face, Color32::PLACEHOLDER).size();
+                let slot = (size + 2. * ui.spacing().button_padding).max(ui.spacing().interact_size);
+                let (id, rect) = ui.allocate_space(slot);
+                // Plain numbers align to the end. Centre the text without reducing the hit target.
+                let offset = ((slot.x - size.x) * 0.5 - inset).round_to_pixels(ui.ctx().pixels_per_point());
+                let dx = if ui.layout().prefer_right_to_left() { offset } else { -offset };
+                number_in_slot(ui, label, value, bounds, 1., (id, rect.translate(egui::vec2(dx, 0.))))
+            };
+            (field(small, 0.1..=100.), field(big, 1.0..=1000.))
+        },
+    )
+}
+
+fn number_in_slot<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut T,
+    bounds: std::ops::RangeInclusive<T>,
+    step: f64,
+    (id, rect): (egui::Id, egui::Rect),
+) -> Response {
     use craft_ui::text::{NumberField, NumberFit};
     let mut shown = value.to_f64();
     let field = NumberField::named(label.to_owned(), Bind::bound(&mut shown))
@@ -299,7 +339,6 @@ pub fn number<T: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut T, 
         .max_decimals(if T::INTEGRAL { 0 } else { 2 })
         .whole_only(T::INTEGRAL)
         .select_on_focus();
-    let (id, rect) = ui.allocate_space(egui::vec2(46., ui.spacing().interact_size.y));
     let mut response = field.id(id).show_at(ui, rect).edit.response;
     if shown.is_finite() && shown != value.to_f64() {
         *value = T::from_f64(shown);
@@ -365,5 +404,40 @@ mod tests {
             urls.extend(craft_ui::runtime::frame::take_output(&h.ctx).opened);
         }
         assert_eq!(urls, [craft_ui::runtime::open::OpenRequest::url("https://getartcraft.com/apps/figcraft", false)]);
+    }
+
+    #[test]
+    fn nudge_amounts_are_plain_at_rest_and_both_editable_by_keyboard() {
+        let (mut h, _) = Harness::new();
+        let shapes = h.preferences_showing("Nudge amount");
+        let row = text_center(&shapes, "Nudge amount");
+        let value = |label: &str| {
+            crate::live_tests::texts(&shapes)
+                .into_iter()
+                .map(|(text, pos, size)| (text, pos + size * 0.5))
+                .find(|(text, p)| text == label && (p.y - row.y).abs() < 2.0)
+                .expect("nudge value")
+                .1
+        };
+        let small = value("1");
+        let big = value("10");
+        let height = h.ctx.global_style().spacing.interact_size.y;
+        for pos in [small, big] {
+            assert!(
+                !shapes.iter().any(|s| {
+                    matches!(s, egui::Shape::Rect(r) if r.rect.contains(pos) && r.rect.height() <= height && r.fill != egui::Color32::TRANSPARENT)
+                }),
+                "only the focused amount has a field background"
+            );
+        }
+        h.click(small);
+        let press =
+            |key| [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.frame(vec![Event::Text("2.5".into())]);
+        h.frame(press(egui::Key::Tab).into());
+        h.frame(vec![Event::Text("25".into())]);
+        h.frame(press(egui::Key::Enter).into());
+        h.frames(2);
+        assert_eq!((h.app.session.prefs.nudge_small, h.app.session.prefs.nudge_big), (2.5, 25.0));
     }
 }
