@@ -22,6 +22,7 @@ MIT OR Apache-2.0. The optional libraries below are for use in documents.
 | Language | Catalog | Notes |
 |---|---|---|
 | Japanese (`ja`) | `crates/ui-egui/locales/ja.toml` | Machine-drafted, then completed with AI assistance; native-speaker review still pending; stays a draft until a maintainer approves it. Written clean-room from the English catalog's meaning. |
+| Polish (`pl`) | `crates/ui-egui/locales/pl.toml` | 51 motion, video export and playback entries by @wojko6 with OpenAI ChatGPT; AI-assisted, clean-room from the English source; reviewed by the contributor, a native Polish speaker, for these additions. |
 
 ## Icon libraries downloaded on request
 
