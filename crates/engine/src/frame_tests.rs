@@ -127,7 +127,7 @@ fn add_beside_uses_the_clear_part_of_a_gap() {
         ("one that leaves too little", &[(150.0, 120.0)], &[450.0, 680.0], 300.0, 80.0),
         ("without another frame", &[(210.0, 20.0), (700.0, 50.0)], &[], 330.0, 0.0),
         ("a large layer: not past it", &[(240.0, 150.0)], &[1000.0], 240.0, 240.0),
-        ("notes with no room between", &[(210.0, 20.0), (300.0, 50.0)], &[], 210.0, 210.0),
+        ("notes with no room between: past them", &[(210.0, 20.0), (300.0, 50.0)], &[], 450.0, 0.0),
     ];
     for (row, layers, next, copy_at, moved) in rows {
         let mut s = Session::new();
@@ -140,8 +140,88 @@ fn add_beside_uses_the_clear_part_of_a_gap() {
         let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).expect(row)["id"]).unwrap();
         assert_eq!(left(&s, copy), copy_at, "{row}: the copy");
         for (id, x) in others {
-            assert_eq!(left(&s, id), if x >= 200.0 { x + moved } else { x }, "{row}: the layer at {x}");
+            assert_eq!(left(&s, id), if x >= copy_at { x + moved } else { x }, "{row}: the layer at {x}");
         }
+    }
+}
+
+/// #4326: where the row has to make room, only the layers past the copy move, by what is missing.
+#[test]
+fn add_beside_leaves_notes_before_the_copy_alone() {
+    // (the notes of the row, the frames after the one at 0, the copy's place, how far the frames move,
+    // how many notes, all before the copy, stay)
+    type Row<'a> = (&'a str, &'a [(f64, f64)], &'a [f64], f64, f64, usize);
+    let rows: [Row; 7] = [
+        ("a note beside the frame", &[(210.0, 20.0)], &[420.0, 650.0], 260.0, 70.0, 1),
+        ("a note beside the next frame", &[(390.0, 20.0)], &[420.0, 650.0], 230.0, 50.0, 0),
+        ("one on both sides", &[(210.0, 20.0), (390.0, 20.0)], &[420.0, 650.0], 260.0, 80.0, 1),
+        ("an uneven split", &[(300.0, 20.0)], &[480.0, 710.0], 350.0, 100.0, 1),
+        ("a gap narrower than the frame", &[(210.0, 20.0)], &[350.0, 700.0], 350.0, 350.0, 1),
+        ("a narrow gap, a note beside the next frame", &[(325.0, 20.0)], &[350.0, 700.0], 350.0, 350.0, 0),
+        ("frames that touch", &[], &[200.0, 400.0], 200.0, 200.0, 0),
+    ];
+    for (row, notes, next, copy_at, moved, staying) in rows {
+        for locked in [false, true] {
+            let mut s = Session::new();
+            let a = frame(&mut s, 0.0, 0.0);
+            let frames: Vec<_> = next.iter().map(|x| (frame(&mut s, *x, 0.0), *x + moved)).collect();
+            let mut layers = Vec::new();
+            for (i, (x, width)) in notes.iter().enumerate() {
+                let made = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": width, "height": 20, "name": "note"})).unwrap();
+                let note = id_of(&made["id"]).unwrap();
+                s.execute("node.set", &json!({"id": note, "props": {"locked": locked}})).unwrap();
+                layers.push((note, if i < staying { *x } else { x + moved }));
+            }
+            let before: Vec<_> = frames.iter().chain(&layers).map(|(id, _)| left(&s, *id)).collect();
+            let done = s.execute("frame.addBeside", &json!({"id": a}));
+            if locked && staying < notes.len() {
+                continue;
+            }
+            let copy = s.doc().unwrap().world_bounds(id_of(&done.expect(row)["id"]).unwrap()).unwrap();
+            assert_eq!(copy.x0, copy_at, "{row}, notes locked {locked}: the copy");
+            for (id, x) in frames.iter().chain(&layers) {
+                assert_eq!(left(&s, *id), *x, "{row}, notes locked {locked}");
+                assert!(copy.intersect(s.doc().unwrap().world_bounds(*id).unwrap()).is_zero_area(), "{row}: under the copy");
+            }
+            s.undo().unwrap();
+            let after: Vec<_> = frames.iter().chain(&layers).map(|(id, _)| left(&s, *id)).collect();
+            assert_eq!(after, before, "{row}: one undo");
+        }
+    }
+}
+
+/// #4326: the copy goes before the next frame however narrow, past what sticks out of a note, and past a locked note
+/// at the end of a narrow gap.
+#[test]
+fn add_beside_moves_the_next_frame_not_the_copy_past_it() {
+    let layer = |s: &mut Session, command: &str, x: f64, width: f64| {
+        id_of(&s.execute(command, &json!({"x": x, "y": 10, "width": width, "height": 20})).unwrap()["id"]).unwrap()
+    };
+    // (the note, whether it is locked, a layer that sticks out of it, the next frame, the copy's place)
+    let rows = [
+        ((380.0, 20.0), false, None, (420.0, 24.0), 300.0),
+        ((380.0, 20.0), false, None, (420.0, 200.0), 300.0),
+        ((210.0, 20.0), false, Some((225.0, 75.0)), (420.0, 200.0), 400.0),
+        ((210.0, 85.0), true, None, (300.0, 200.0), 305.0),
+        ((210.0, 85.0), false, None, (300.0, 200.0), 300.0),
+    ];
+    for ((x, width), locked, sticks_out, (next_x, next_width), copy_at) in rows {
+        let mut s = Session::new();
+        let a = frame(&mut s, 0.0, 0.0);
+        let note = layer(&mut s, "frame.create", x, width);
+        if let Some((x, width)) = sticks_out {
+            let inside = layer(&mut s, "shape.rectangle", x, width);
+            s.execute("node.reparent", &json!({"ids": [inside], "parent": note})).unwrap();
+            s.execute("node.set", &json!({"id": note, "props": {"clip": false}})).unwrap();
+        }
+        let around = id_of(&s.execute("object.group", &json!({"ids": [note]})).unwrap()["id"]).unwrap();
+        s.execute("node.set", &json!({"id": around, "props": {"locked": locked}})).unwrap();
+        let next = layer(&mut s, "frame.create", next_x, next_width);
+        let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).unwrap()["id"]).unwrap();
+        let case = format!("a note at {x}, locked {locked}, with {sticks_out:?}, a frame at {next_x}");
+        assert_eq!(left(&s, copy), copy_at, "{case}");
+        assert!(left(&s, next) >= copy_at + 200.0, "{case}: the frame is past the copy");
+        assert!(!locked || left(&s, around) == x, "{case}: the note stays");
     }
 }
 
@@ -266,4 +346,103 @@ fn presets_keep_the_sizes_of_the_prototype_devices() {
         n += 1;
     }
     assert!(n >= 8, "{n} presets are devices");
+}
+
+/// #4326: a layer that sticks out of a frame that doesn't clip is in the way of the copy too.
+#[test]
+fn add_beside_goes_past_layers_that_stick_out_of_frames() {
+    // (the frame the layer is in, its place and width on the page, the frames after the one at 0,
+    // the copy's place, how far those frames move)
+    type Row<'a> = (&'a str, usize, (f64, f64), &'a [f64], f64, f64);
+    let rows: [Row; 9] = [
+        ("out of the next frame, room past it", 1, (250.0, 100.0), &[1000.0, 1230.0], 380.0, 0.0),
+        ("out of the next frame, room before it", 1, (700.0, 100.0), &[1000.0, 1230.0], 230.0, 0.0),
+        ("out of the next frame's left edge", 1, (900.0, 150.0), &[1000.0, 1230.0], 230.0, 0.0),
+        ("out of the last frame", 2, (250.0, 100.0), &[1000.0, 1230.0], 380.0, 0.0),
+        ("out of the frame copied", 0, (150.0, 100.0), &[1000.0, 1230.0], 280.0, 0.0),
+        ("out of the frame copied, a tight gap", 0, (150.0, 100.0), &[230.0, 460.0], 280.0, 280.0),
+        ("out of the frame copied, nothing on its right", 0, (150.0, 200.0), &[], 450.0, 0.0),
+        ("out of the next frame, a tight gap", 1, (210.0, 100.0), &[230.0, 460.0], 230.0, 230.0),
+        ("over the frame copied", 1, (100.0, 200.0), &[230.0, 460.0], 230.0, 330.0),
+    ];
+    for (row, owner, (x, width), next, copy_at, moved) in rows {
+        for (clip, hidden, below) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+            let mut s = Session::new();
+            let frames: Vec<_> = [0.0].iter().chain(next).map(|x| frame(&mut s, *x, 0.0)).collect();
+            let plain = {
+                let copy = id_of(&s.execute("frame.addBeside", &json!({"id": frames[0]})).unwrap()["id"]).unwrap();
+                let places = (left(&s, copy), next.first().map(|_| left(&s, frames[1])));
+                s.undo().unwrap();
+                places
+            };
+            let y = if below { 5_000.0 } else { 10.0 };
+            let out = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": 20})).unwrap();
+            let out = id_of(&out["id"]).unwrap();
+            s.execute("node.reparent", &json!({"ids": [out], "parent": frames[owner]})).unwrap();
+            s.execute("node.set", &json!({"id": out, "props": {"visible": !hidden}})).unwrap();
+            s.execute("node.set", &json!({"id": frames[owner], "props": {"clip": clip}})).unwrap();
+            assert_eq!(left(&s, out), x);
+
+            let copy = id_of(&s.execute("frame.addBeside", &json!({"id": frames[0]})).unwrap()["id"]).unwrap();
+            let places = (left(&s, copy), next.first().map(|_| left(&s, frames[1])));
+            let shows = !clip && !hidden && !below;
+            let expected = if shows { (copy_at, next.first().map(|x| x + moved)) } else { plain };
+            assert_eq!(places, expected, "{row}: clip {clip}, hidden {hidden}, below the row {below}");
+            let (copy, out) = (s.doc().unwrap().world_bounds(copy).unwrap(), s.doc().unwrap().world_bounds(out).unwrap());
+            assert!(!shows || copy.intersect(out).is_zero_area(), "{row}: {copy:?} over {out:?}");
+        }
+    }
+}
+
+/// What shows of a masked layer that sticks out is in the way, and all of a shown mask.
+#[test]
+fn add_beside_counts_what_a_mask_shows_past_a_frame() {
+    for (shown, in_group, copy_at) in [(false, false, 300.0), (true, false, 300.0), (false, true, 300.0), (true, true, 300.0)] {
+        let mut s = Session::new();
+        let (a, b) = (frame(&mut s, 0.0, 0.0), frame(&mut s, 1000.0, 0.0));
+        let mut rect = |x: f64, width: f64| {
+            let made = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": width, "height": 20})).unwrap();
+            id_of(&made["id"]).unwrap()
+        };
+        let (mask, photo) = (rect(940.0, 100.0), rect(210.0, 900.0));
+        s.execute("object.mask", &json!({"ids": [mask, photo]})).unwrap();
+        s.execute("node.set", &json!({"id": mask, "props": {"showMask": shown}})).unwrap();
+        let group = s.doc().unwrap().node(photo).unwrap().parent.unwrap();
+        let ids = if in_group { vec![group] } else { vec![mask, photo] };
+        s.execute("node.reparent", &json!({"ids": ids, "parent": b})).unwrap();
+        s.execute("node.set", &json!({"id": b, "props": {"clip": false}})).unwrap();
+        let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).unwrap()["id"]).unwrap();
+        assert_eq!((left(&s, copy), left(&s, b)), (copy_at, 1000.0), "mask shown {shown}, in a group {in_group}");
+    }
+}
+
+/// A shown mask that sticks out, a layer out of a section, and one out of a frame in a group or below the row.
+#[test]
+fn add_beside_goes_past_what_sticks_out_of_any_container() {
+    // (what holds the layer at 450 to 550, whether that layer is in the way)
+    for (holder, counts) in
+        [("frame", true), ("shown mask", true), ("section", true), ("closed section", false), ("grouped frame", true), ("frame below", true)]
+    {
+        let mut s = Session::new();
+        let a = frame(&mut s, 0.0, 0.0);
+        let below = if holder == "frame below" { 500.0 } else { 0.0 };
+        let kind = if holder.ends_with("section") { "section" } else { "frame" };
+        let made = s.execute("node.create", &json!({"type": kind, "x": 1000, "y": below, "width": 200, "height": 100})).unwrap();
+        let container = id_of(&made["id"]).unwrap();
+        let made = s.execute("shape.rectangle", &json!({"x": 450, "y": 10, "width": 100, "height": 20})).unwrap();
+        let layer = id_of(&made["id"]).unwrap();
+        s.execute("node.reparent", &json!({"ids": [layer], "parent": container})).unwrap();
+        s.execute("node.set", &json!({"id": layer, "props": {"isMask": holder == "shown mask", "showMask": holder == "shown mask"}})).unwrap();
+        if kind == "frame" {
+            s.execute("node.set", &json!({"id": container, "props": {"clip": false}})).unwrap();
+        }
+        if holder == "closed section" {
+            s.doc_mut().unwrap().get_mut(container).unwrap().kind = figcraft_doc::NodeKind::Section { contents_hidden: true };
+        }
+        if holder == "grouped frame" {
+            s.execute("object.group", &json!({"ids": [container]})).unwrap();
+        }
+        let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).unwrap()["id"]).unwrap();
+        assert_eq!(left(&s, copy), if counts { 225.0 } else { 300.0 }, "{holder}");
+    }
 }
