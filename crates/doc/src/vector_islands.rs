@@ -16,12 +16,12 @@
 //! the rest nest: each lies wholly inside or outside every loop of the others. They are placed
 //! outermost first, each read at one of its own points, so neither the order of the loops nor the
 //! size of the shapes changes the result. The reading is exact for loops that don't cross
-//! themselves; crossings are found on the curves cut into short straight lines.
+//! themselves; crossings are found on the curves halved into almost straight pieces.
 //!
 //! [`VectorNetwork::without_holes`] is the exception that changes what is drawn: it takes a hole
 //! apart from the shape around it too.
 
-use figcraft_geom::kurbo::{self, CubicBez, ParamCurve, PathSeg};
+use figcraft_geom::kurbo::{self, CubicBez, Line, ParamCurve, ParamCurveNearest, PathSeg};
 use figcraft_geom::{BezPath, Point, Rect, Shape};
 
 use crate::vector::{Region, Segment, VectorNetwork, WindingRule};
@@ -327,9 +327,6 @@ fn crossing_x(seg: PathSeg, y: f64) -> Option<f64> {
     ((a.y <= y) != (b.y <= y)).then_some(a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y))
 }
 
-/// Straight lines each segment is cut into for the crossing test.
-const CROSS_STEPS: usize = 16;
-
 /// Join every piece in `pieces` into one.
 fn join_all(sets: &mut Islands, mut pieces: impl Iterator<Item = usize>) {
     let Some(first) = pieces.next() else { return };
@@ -342,36 +339,50 @@ fn join_all(sets: &mut Islands, mut pieces: impl Iterator<Item = usize>) {
 /// (`curves`: a point of each curve's piece, the curve, and whether it is in a loop), sweeping their
 /// boxes left to right. Two open curves crossing fill nothing, so they leave the pieces apart.
 fn join_crossings(sets: &mut Islands, curves: &[(usize, CubicBez, bool)]) {
-    let lines: Vec<(usize, Vec<Point>, Rect, bool)> = curves
-        .iter()
-        .map(|(v, c, in_loop)| {
-            let points: Vec<Point> = (0..=CROSS_STEPS).map(|k| c.eval(k as f64 / CROSS_STEPS as f64)).collect();
-            let bbox = points.iter().fold(Rect::from_points(c.p0, c.p0), |b, p| b.union_pt(*p));
-            (*v, points, bbox, *in_loop)
-        })
-        .collect();
-    let mut order: Vec<usize> = (0..lines.len()).collect();
-    order.sort_by(|a, b| {
-        let x = |i: &usize| lines.get(*i).map_or(0.0, |l| l.2.x0);
-        x(a).total_cmp(&x(b))
-    });
-    for (k, i) in order.iter().enumerate() {
-        let Some((vi, pi, bi, li)) = lines.get(*i) else { continue };
-        for j in order.iter().skip(k + 1) {
-            let Some((vj, pj, bj, lj)) = lines.get(*j) else { continue };
-            if bj.x0 > bi.x1 {
-                break;
-            }
-            if (*li || *lj) && bj.y0 <= bi.y1 && bi.y0 <= bj.y1 && sets.find(*vi) != sets.find(*vj) && polylines_touch(pi, pj) {
+    let boxes: Vec<Rect> = curves.iter().map(|(_, c, _)| Shape::bounding_box(c)).collect();
+    let gap = 1e-6 * boxes.iter().fold(0.0, |size: f64, b| size.max(b.width()).max(b.height()));
+    let mut order: Vec<(Rect, &(usize, CubicBez, bool))> = boxes.iter().map(|b| b.inflate(gap, gap)).zip(curves).collect();
+    order.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
+    for (k, (bi, (vi, ci, li))) in order.iter().enumerate() {
+        for (bj, (vj, cj, lj)) in order.iter().skip(k + 1).take_while(|(bj, _)| bj.x0 <= bi.x1) {
+            if (*li || *lj) && bj.y0 <= bi.y1 && bi.y0 <= bj.y1 && sets.find(*vi) != sets.find(*vj) && curves_touch(ci, cj, gap, 0) {
                 sets.join(*vi, *vj);
             }
         }
     }
 }
 
-/// Whether two polylines cross or touch.
-fn polylines_touch(a: &[Point], b: &[Point]) -> bool {
-    a.windows(2).any(|p| b.windows(2).any(|q| matches!((p, q), ([p1, p2], [q1, q2]) if lines_touch(*p1, *p2, *q1, *q2))))
+/// Halvings after which two curves that still can't be told apart count as touching.
+const MAX_HALVINGS: usize = 64;
+
+/// Whether two curves cross, or come within `gap` of each other. Each is compared as the straight
+/// line between its ends, and halved while it bends too much for that to tell.
+fn curves_touch(a: &CubicBez, b: &CubicBez, gap: f64, halvings: usize) -> bool {
+    let (bend_a, bend_b) = (bend(a), bend(b));
+    let apart = lines_distance(Line::new(a.p0, a.p3), Line::new(b.p0, b.p3));
+    // Written so that a coordinate that isn't a number touches nothing.
+    let near = apart <= bend_a + bend_b + gap;
+    if !near || bend_a + bend_b <= gap || halvings >= MAX_HALVINGS {
+        return near;
+    }
+    let (bent, other) = if bend_a >= bend_b { (a, b) } else { (b, a) };
+    let (first, second) = bent.subdivide();
+    curves_touch(&first, other, gap, halvings + 1) || curves_touch(&second, other, gap, halvings + 1)
+}
+
+/// How far a curve can be from the straight line between its ends.
+fn bend(c: &CubicBez) -> f64 {
+    let ends = Line::new(c.p0, c.p3);
+    ends.nearest(c.p1, 0.0).distance_sq.max(ends.nearest(c.p2, 0.0).distance_sq).sqrt()
+}
+
+/// The shortest distance between two straight lines, 0 when they cross.
+fn lines_distance(a: Line, b: Line) -> f64 {
+    if lines_touch(a.p0, a.p1, b.p0, b.p1) {
+        return 0.0;
+    }
+    let ends = [(a, b.p0), (a, b.p1), (b, a.p0), (b, a.p1)];
+    ends.iter().map(|(line, end)| line.nearest(*end, 0.0).distance_sq).fold(f64::INFINITY, f64::min).sqrt()
 }
 
 /// Whether straight lines `p1`–`p2` and `q1`–`q2` cross or touch.

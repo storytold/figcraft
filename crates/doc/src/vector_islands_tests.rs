@@ -2,7 +2,7 @@
 //! their regions, holes stay with the shape around them, and empty or damaged networks don't crash.
 
 use figcraft_color::Paint;
-use figcraft_geom::{BezPath, Point};
+use figcraft_geom::{Affine, BezPath, Point};
 
 use crate::vector::{Region, Segment, VectorNetwork, Vertex, WindingRule};
 
@@ -253,6 +253,20 @@ fn a_notched_hole_comes_apart() {
     let notched = "M0 0H100V150H0Z M10 58.71V110H50V10H40V70H30Z";
     let pieces = VectorNetwork::from_path(&BezPath::from_svg(notched).unwrap()).without_holes();
     assert_eq!(pieces.iter().filter_map(|p| p.bounds()).map(|b| b.width().round()).collect::<Vec<_>>(), [100.0, 40.0]);
+}
+
+/// A curved hole that touches the edge around it stays, wherever on the curve that is.
+#[test]
+fn a_curved_hole_comes_apart_only_when_it_is_clear_of_the_edge() {
+    let touches = "M0 0H100V100H0Z M90 20Q120 50 60 80Z";
+    let clear = "M0 0H100V100H0Z M89.95 20Q119.95 50 59.95 80Z";
+    for (path, expected) in [(touches, 1), (clear, 2)] {
+        for (angle, scale) in [(0.0, 1.0), (0.4, 1.0), (1.9, 1e-3), (2.5, 1e4)] {
+            let turned = Affine::rotate(angle).then_scale(scale) * BezPath::from_svg(path).unwrap();
+            let pieces = VectorNetwork::from_path(&turned).without_holes();
+            assert_eq!(pieces.len(), expected, "{path}, turned by {angle}, scaled by {scale}");
+        }
+    }
 }
 
 /// Only a hole comes apart: a shape drawn on another, a filled hole and a notch in the edge stay.
