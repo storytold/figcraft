@@ -627,7 +627,8 @@ fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
     });
     let target = id(p, "parent").or(variants_set).or_else(|| sel.first().copied().filter(|i| sel.len() == 1 && pastes_into(s, doc, *i, copy_local)));
     // One layer selected that isn't a frame target: the copy joins its parent, just above it (#2355).
-    let sibling_of = if target.is_none() && id(p, "parent").is_none() { sibling_anchor(s, &sel, copy_local) } else { None };
+    let sibling_of = if target.is_none() && id(p, "parent").is_none() { sibling_anchor(s, &sel, copy_local) } else { None }
+        .filter(|i| num(p, "x").zip(num(p, "y")).is_none_or(|at| !hidden_beside(doc, *i, at.into())));
     let target = target.or_else(|| sibling_of.and_then(|i| doc.node(i).and_then(|n| n.parent)));
     let parent = target.unwrap_or(page);
     let at = match (num(p, "x"), num(p, "y")) {
@@ -650,7 +651,8 @@ fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
                             let r = figcraft_geom::Rect::new(x, y, x + b.width(), y + b.height());
                             tb.inflate(ROUNDING, ROUNDING).contains_rect(r)
                                 && (seen.is_zero_area() || (meets(r.x0, r.x1, vr.x0, vr.x1) && meets(r.y0, r.y1, vr.y0, vr.y1)))
-                                && inside_turned(doc, t, &s.clipboard.nodes, r.origin() - b.origin())
+                                && (shows_past_its_edge(doc, t, &s.clipboard, copy_local)
+                                    || inside_turned(doc, t, &s.clipboard.nodes, r.origin() - b.origin()))
                         };
                         // Copied from inside a frame: the same place in this one, when it fits (#2967).
                         let same_place =
@@ -718,6 +720,23 @@ fn inside_turned(doc: &Document, frame: NodeId, copied: &[(NodeId, Vec<Node>)], 
         let place = figcraft_geom::transform_rect_bbox(to_frame * root.transform, root.local_rect());
         shape.contains_rect(place)
     })
+}
+
+/// Whether the copied layers came from `frame`, or from groups in it, and it doesn't clip: what
+/// reaches past its shape shows, so it pastes back in place.
+fn shows_past_its_edge(doc: &Document, frame: NodeId, clip: &crate::Clipboard, copy_local: bool) -> bool {
+    let Some(source) = clip.source.as_ref().filter(|_| copy_local) else { return false };
+    let came_from = |root: NodeId| source.node(root).and_then(|n| placing_frame(source, n.parent?));
+    doc.node(frame).is_some_and(|n| !n.clip) && clip.nodes.iter().all(|(root, _)| came_from(*root) == Some(frame))
+}
+
+/// Whether a frame around `layer` clips away what is put beside it at `at`, a point on the page.
+fn hidden_beside(doc: &Document, layer: NodeId, at: figcraft_geom::Point) -> bool {
+    let clips_at = |frame: NodeId| {
+        let clipping = doc.node(frame).filter(|n| n.clip && n.kind.is_frame_like());
+        clipping.is_some_and(|n| !n.local_rect().contains(doc.world_transform(frame).inverse() * at))
+    };
+    doc.ancestors(layer).into_iter().any(clips_at)
 }
 
 /// The container whose box places a paste into `target`: a group's box follows its layers, so the one

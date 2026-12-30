@@ -256,3 +256,57 @@ fn paste_with_a_layer_in_an_instances_group_selected_goes_to_the_page() {
     assert_eq!(parent_of(&s, pasted[0]), s.page().ok());
     assert_eq!(kids(&s, inner_group), inner);
 }
+
+/// Where the frame doesn't clip, a layer past its turned edge shows, so it pastes back in place.
+#[test]
+fn a_layer_past_a_turned_frames_edge_pastes_back_in_place_when_it_shows() {
+    for (in_group, clip, cut) in [(false, false, false), (true, false, false), (true, false, true), (false, true, false), (true, true, true)] {
+        let mut s = sess();
+        let (group, a, _) = wrapped_in_a_frame(&mut s, "object.group");
+        let frame = parent_of(&s, group).unwrap();
+        s.execute("node.set", &json!({"id": frame, "props": {"rotation": 45, "clip": clip}})).unwrap();
+        let (page_box, from) = (bounds(&s, frame), if in_group { group } else { frame });
+        let past = rect(&mut s, None, page_box.x0 + 20.0, page_box.y0 + 20.0);
+        s.execute("node.reparent", &json!({"ids": [past], "parent": from})).unwrap();
+        let was = bounds(&s, past);
+        assert!(page_box.contains(was.center()) && !in_shape(&s, frame, was.center()), "past the edge, in the page box");
+
+        s.set_selection(vec![past]);
+        s.execute(if cut { "edit.cut" } else { "edit.copy" }, &json!({})).unwrap();
+        s.set_selection(vec![if in_group { a } else { frame }]);
+        let pasted = paste(&mut s)[0];
+        let case = format!("in a group {in_group}, clip {clip}, cut {cut}");
+        assert_eq!(parent_of(&s, pasted), Some(from), "{case}");
+        let moved = (bounds(&s, pasted).center() - was.center()).hypot();
+        assert_eq!(moved < 0.01, !clip, "{case}: moved by {moved}");
+        assert!(!clip || in_shape(&s, frame, bounds(&s, pasted).center()), "{case}: moved to where it shows");
+    }
+}
+
+/// Whether a point on the page lies in the frame's own shape.
+fn in_shape(s: &Session, frame: NodeId, at: figcraft_geom::Point) -> bool {
+    let doc = s.doc().unwrap();
+    doc.node(frame).unwrap().local_rect().contains(doc.world_transform(frame).inverse() * at)
+}
+
+/// Paste here with a layer in a frame selected: a point the frame clips away takes the copy to the page.
+#[test]
+fn paste_here_outside_the_selected_layers_frame_goes_to_the_page() {
+    // (Clip content, the frame's turn, the point on the page, whether the copy joins the group)
+    let cases =
+        [(true, 0.0, (700.0, 50.0), false), (true, 0.0, (200.0, 50.0), true), (true, 45.0, (-250.0, 20.0), false), (false, 0.0, (700.0, 50.0), true)];
+    for (clip, turn, (x, y), joins) in cases {
+        let mut s = sess();
+        let (group, a, _) = wrapped_in_a_frame(&mut s, "object.group");
+        let frame = parent_of(&s, group).unwrap();
+        s.execute("node.set", &json!({"id": frame, "props": {"rotation": turn, "clip": clip}})).unwrap();
+        s.set_selection(vec![a]);
+        s.execute("edit.copy", &json!({})).unwrap();
+        let out = s.execute("edit.paste", &json!({"x": x, "y": y})).unwrap();
+        let pasted = id_of(&out["ids"][0]).unwrap();
+        let case = format!("clip {clip}, turned {turn}, at {x}, {y}");
+        assert_eq!(parent_of(&s, pasted), if joins { Some(group) } else { s.page().ok() }, "{case}");
+        let b = bounds(&s, pasted);
+        assert!((b.x0 - x).abs() < 0.01 && (b.y0 - y).abs() < 0.01, "{case}: at the pointer, {b:?}");
+    }
+}
