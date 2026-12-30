@@ -108,6 +108,7 @@ pub(crate) struct Ctx<'a> {
     count: usize,
     /// Groups made for SVG structure rather than a named `<g>`: merged into their only child.
     anonymous: HashSet<NodeId>,
+    keep_ids: bool,
     notes: BTreeSet<String>,
     fonts: Option<text::Fonts>,
     /// Patterns being drawn into tile images (inside one another).
@@ -132,6 +133,7 @@ impl<'a> Ctx<'a> {
             doc,
             count: 0,
             anonymous: HashSet::new(),
+            keep_ids: false,
             notes: BTreeSet::new(),
             fonts: None,
             pattern_depth: 0,
@@ -160,6 +162,16 @@ impl<'a> Ctx<'a> {
 
     pub(crate) fn note(&mut self, s: impl Into<String>) {
         self.notes.insert(s.into());
+    }
+
+    /// Only linked imports need the original id, before display-name decoding.
+    fn identify(&mut self, node: Option<NodeId>, source: &str) {
+        if self.keep_ids
+            && !source.is_empty()
+            && let Some(n) = node.and_then(|id| self.doc.node_mut(id))
+        {
+            n.plugin_data.insert("svg.id".into(), source.into());
+        }
     }
 
     /// Insert `n` on top of `parent`'s children.
@@ -285,6 +297,7 @@ fn group(cx: &mut Ctx, g: &usvg::Group, parent: NodeId, base: Affine, depth: usi
     let masked = clip.is_some() || mask.is_some();
     let name = layer_name(g.id(), if masked { "Mask group" } else { "Group" });
     let Some(outer) = cx.group(parent, &name, g.id().is_empty()) else { return };
+    cx.identify(Some(outer), g.id());
     if let Some(n) = cx.doc.node_mut(outer) {
         n.opacity = g.opacity().get();
         n.blend = if let Some(b) = blend(g.blend_mode()) {
@@ -478,7 +491,8 @@ fn path(cx: &mut Ctx, p: &usvg::Path, parent: NodeId, base: Affine) {
     let mut n = Node::new(cx.doc.alloc_id(), kind, layer_name(p.id(), fallback), w, h);
     n.corners.radii = [radius; 4];
     let n = paint_path(cx, p, n, transform, world, Paints { fill: true, stroke: true, closed: closed_outline });
-    cx.add(n, parent);
+    let node = cx.add(n, parent);
+    cx.identify(node, p.id());
 }
 
 /// Which of a path's paints a layer takes, and whether its stroked outline closes on itself (see
@@ -699,7 +713,8 @@ fn image(cx: &mut Ctx, img: &usvg::Image, id: &str, parent: NodeId, base: Affine
         ip.crop = Some(Affine::IDENTITY.as_coeffs());
     }
     n.fills = vec![fill];
-    cx.add(n, parent);
+    let node = cx.add(n, parent);
+    cx.identify(node, id);
 }
 
 /// Store image `bytes` (`w × h` pixels) in `doc`; returns its key.
@@ -808,13 +823,35 @@ pub fn import_svg(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f6
 
 /// [`import_svg`], with notes on what couldn't be represented.
 pub fn import_svg_with_notes(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64, name: &str) -> Result<Imported, ImportError> {
-    // A design can reference many different sprite sheets. Their decodes are sequential and
-    // the document retains the encoded originals. Each individual decode still has its own cap.
-    let limits = tree::Limits { embedded_raster_pixels: 64_000_000, ..tree::Limits::default() };
+    let limits = drawing_limits();
     import_within(doc, data, parent, x, y, name, limits)
 }
 
+fn drawing_limits() -> tree::Limits {
+    // A design can reference many different sprite sheets. Their decodes are sequential and
+    // the document retains the encoded originals. Each individual decode still has its own cap.
+    tree::Limits { embedded_raster_pixels: 64_000_000, ..tree::Limits::default() }
+}
+
 fn import_within(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64, name: &str, limits: tree::Limits) -> Result<Imported, ImportError> {
+    import_configured(doc, data, parent, (x, y), name, limits, false)
+}
+
+/// Import an editable drawing with its original element ids in `svg.id` for later matching.
+pub fn import_linked_svg(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64, name: &str) -> Result<Imported, ImportError> {
+    let limits = drawing_limits();
+    import_configured(doc, data, parent, (x, y), name, limits, true)
+}
+
+fn import_configured(
+    doc: &mut Document,
+    data: &[u8],
+    parent: NodeId,
+    (x, y): (f64, f64),
+    name: &str,
+    limits: tree::Limits,
+    keep_ids: bool,
+) -> Result<Imported, ImportError> {
     // SVGZ is unpacked here, within a budget, so every check below sees the real document.
     let text = craft_svg::svgz::text(data, limits.bytes).map_err(|e| ImportError(e.to_string()))?;
     // usvg reads neither `color()` nor `color-mix()`: they are resolved first.
@@ -831,6 +868,7 @@ fn import_within(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64
         f.fills.clear();
     }
     let mut cx = Ctx::new(doc);
+    cx.keep_ids = keep_ids;
     color_notes.into_iter().for_each(|n| cx.note(n));
     images.report(&mut cx);
     children(&mut cx, tree.root(), frame, Affine::IDENTITY, 0);

@@ -367,7 +367,8 @@ fn add_layer(cx: &mut Ctx, layer: TextLayer<'_, '_, '_>) {
         n.strokes = paint(cx, st.paint(), st.opacity().get(), target).into_iter().collect();
         n.stroke = super::stroke_props(st, s, true);
     }
-    cx.add(n, parent);
+    let node = cx.add(n, parent);
+    cx.identify(node, t.id());
 }
 
 #[cfg(test)]
