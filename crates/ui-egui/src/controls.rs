@@ -55,11 +55,11 @@ impl EditorUi for Ui {
     }
 
     fn caption(&mut self, text: impl Into<WidgetText>) -> Response {
-        caption(self, text.into(), self.wrap_mode(), None)
+        caption(self, text.into(), self.wrap_mode(), None, None)
     }
 
     fn caption_with_sense(&mut self, text: impl Into<WidgetText>, sense: egui::Sense) -> Response {
-        caption(self, text.into(), self.wrap_mode(), Some(sense))
+        caption(self, text.into(), self.wrap_mode(), Some(sense), None)
     }
 
     fn action(&mut self, text: impl Into<WidgetText>) -> Response {
@@ -108,24 +108,35 @@ impl EditorUi for Ui {
 
 /// Resolve existing typography roles, including font overrides and coloured
 /// document runs, without flattening data and prose to the same face.
-pub struct Caption(WidgetText, Option<TextWrapMode>);
+pub struct Caption {
+    text: WidgetText,
+    wrap_mode: Option<TextWrapMode>,
+    selectable: Option<bool>,
+}
 impl Caption {
     pub fn new(text: impl Into<WidgetText>) -> Self {
-        Self(text.into(), None)
+        Self { text: text.into(), wrap_mode: None, selectable: None }
     }
-    pub fn truncate(self) -> Self {
-        Self(self.0, Some(TextWrapMode::Truncate))
+    pub fn truncate(mut self) -> Self {
+        self.wrap_mode = Some(TextWrapMode::Truncate);
+        self
     }
-    pub fn extend(self) -> Self {
-        Self(self.0, Some(TextWrapMode::Extend))
+    pub fn extend(mut self) -> Self {
+        self.wrap_mode = Some(TextWrapMode::Extend);
+        self
     }
-    pub fn wrap(self) -> Self {
-        Self(self.0, Some(TextWrapMode::Wrap))
+    pub fn wrap(mut self) -> Self {
+        self.wrap_mode = Some(TextWrapMode::Wrap);
+        self
+    }
+    pub fn selectable(mut self, selectable: bool) -> Self {
+        self.selectable = Some(selectable);
+        self
     }
 }
 impl Widget for Caption {
     fn ui(self, ui: &mut Ui) -> Response {
-        caption(ui, self.0, self.1.unwrap_or_else(|| ui.wrap_mode()), None)
+        caption(ui, self.text, self.wrap_mode.unwrap_or_else(|| ui.wrap_mode()), None, self.selectable)
     }
 }
 
@@ -181,19 +192,30 @@ impl PreparedCaption {
     }
 }
 
+fn caption_alignment(ui: &Ui) -> (egui::Align, bool) {
+    (ui.layout().horizontal_placement(), ui.layout().horizontal_justify())
+}
+
 fn prepare_caption(ui: &Ui, text: WidgetText, mode: TextWrapMode, room: f32) -> PreparedCaption {
+    let (halign, justify) = caption_alignment(ui);
     match text {
         WidgetText::Text(text) => PreparedCaption::Plain(text),
         WidgetText::RichText(rich) => {
             let mut job = egui::text::LayoutJob::default();
             std::sync::Arc::unwrap_or_clone(rich).append_to(&mut job, ui.style(), TextStyle::Body.into(), ui.text_valign());
             job.wrap = egui::text::TextWrapping::from_wrap_mode_and_width(mode, room);
+            job.halign = halign;
+            job.justify = justify;
             job.language = job.language.or_else(|| ui.language());
             PreparedCaption::Job(job)
         }
         WidgetText::LayoutJob(job) => {
             let mut job = std::sync::Arc::unwrap_or_clone(job);
             job.wrap = egui::text::TextWrapping::from_wrap_mode_and_width(mode, room);
+            if job.halign == egui::Align::LEFT {
+                job.halign = halign;
+            }
+            job.justify |= justify;
             job.language = job.language.or_else(|| ui.language());
             PreparedCaption::Job(job)
         }
@@ -207,12 +229,14 @@ fn caption_cache_key(ui: &Ui, prepared: &PreparedCaption, mode: TextWrapMode, ro
         return None;
     }
     let wrap_bits = if mode == TextWrapMode::Extend { 0 } else { room.to_bits() };
+    let (halign, justify) = caption_alignment(ui);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     std::mem::discriminant(&mode).hash(&mut h);
     wrap_bits.hash(&mut h);
     ui.style().spacing.extra_text_line_spacing.to_bits().hash(&mut h);
     ui.language().hash(&mut h);
-    std::mem::discriminant(&ui.text_valign()).hash(&mut h);
+    std::mem::discriminant(&halign).hash(&mut h);
+    justify.hash(&mut h);
     match prepared {
         PreparedCaption::Plain(text) => {
             0u8.hash(&mut h);
@@ -238,7 +262,6 @@ fn caption_cache_key(ui: &Ui, prepared: &PreparedCaption, mode: TextWrapMode, ro
                 section.format.italics.hash(&mut h);
                 section.format.extra_letter_spacing.to_bits().hash(&mut h);
                 section.format.line_height.map(f32::to_bits).hash(&mut h);
-                std::mem::discriminant(&section.format.valign).hash(&mut h);
             }
         }
         PreparedCaption::Galley(_) => return None,
@@ -246,10 +269,35 @@ fn caption_cache_key(ui: &Ui, prepared: &PreparedCaption, mode: TextWrapMode, ro
     Some((h.finish(), prepared.as_str().len(), wrap_bits))
 }
 
+/// Lay out a caption job using Craft's whole-point line heights and default baseline alignment so
+/// idle, hovered, selected and clickable captions share one identical vertical layout at all scales.
+fn layout_caption_job(ui: &Ui, mut job: egui::text::LayoutJob) -> std::sync::Arc<egui::Galley> {
+    let default_valign = egui::text::TextFormat::default().valign;
+    ui.ctx().fonts_mut(|fonts| {
+        for section in &mut job.sections {
+            section.format.valign = default_valign;
+            if section.format.line_height.is_none() {
+                section.format.line_height = Some(fonts.row_height(&section.format.font_id).ceil());
+            }
+        }
+        fonts.layout_job(job)
+    })
+}
+
 fn shape_prepared_caption(ui: &Ui, prepared: PreparedCaption, mode: TextWrapMode, room: f32) -> std::sync::Arc<egui::Galley> {
+    let (halign, justify) = caption_alignment(ui);
     match prepared {
-        PreparedCaption::Plain(text) => WidgetText::Text(text).into_galley(ui, Some(mode), room, TextStyle::Body),
-        PreparedCaption::Job(job) => ui.ctx().fonts_mut(|fonts| fonts.layout_job(job)),
+        PreparedCaption::Plain(text) => {
+            let mut job = egui::text::LayoutJob::default();
+            let font_id = egui::FontSelection::default().resolve_with_fallback(ui.style(), TextStyle::Body.into());
+            job.append(&text, 0.0, egui::text::TextFormat::simple(font_id, Color32::PLACEHOLDER));
+            job.wrap = egui::text::TextWrapping::from_wrap_mode_and_width(mode, room);
+            job.halign = halign;
+            job.justify = justify;
+            job.language = ui.language();
+            layout_caption_job(ui, job)
+        }
+        PreparedCaption::Job(job) => layout_caption_job(ui, job),
         PreparedCaption::Galley(galley) => galley,
     }
 }
@@ -281,21 +329,6 @@ fn store_caption_size(ctx: &egui::Context, key: (u64, usize, u32), size: Vec2) {
     });
 }
 
-/// Estimate the Craft document-run height of a wrapped galley without running a second text layout.
-fn estimated_craft_size(ui: &Ui, galley: &egui::Galley) -> Vec2 {
-    let mut size = galley.size();
-    if galley.rows.len() > 1 {
-        let max_ceiled =
-            ui.ctx().fonts_mut(|fonts| galley.job.sections.iter().map(|s| fonts.row_height(&s.format.font_id).ceil()).fold(0.0_f32, f32::max));
-        if max_ceiled > 0.0 {
-            let first = galley.rows[0].height();
-            let rest: f32 = galley.rows[1..].iter().map(|r| r.height().max(max_ceiled)).sum();
-            size.y = size.y.max(first + rest);
-        }
-    }
-    size
-}
-
 /// Align wrapped rows to the right edge in an RTL interface so hovered/selected captions match Craft's `DocText`.
 fn align_galley_for_rtl(ui: &Ui, mut galley: std::sync::Arc<egui::Galley>, rtl: bool) -> std::sync::Arc<egui::Galley> {
     if !rtl || galley.rows.len() <= 1 || galley.job.halign != egui::Align::LEFT {
@@ -314,7 +347,15 @@ fn align_galley_for_rtl(ui: &Ui, mut galley: std::sync::Arc<egui::Galley>, rtl: 
     galley
 }
 
-fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, sense: Option<egui::Sense>) -> Response {
+fn galley_anchor(rect: egui::Rect, halign: egui::Align) -> egui::Pos2 {
+    match halign {
+        egui::Align::LEFT => rect.left_top(),
+        egui::Align::Center => rect.center_top(),
+        egui::Align::RIGHT => rect.right_top(),
+    }
+}
+
+fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, sense: Option<egui::Sense>, selectable: Option<bool>) -> Response {
     let room = ui.available_width();
     let prepared = prepare_caption(ui, text, mode, room);
     let cache_key = caption_cache_key(ui, &prepared, mode, room);
@@ -333,7 +374,7 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, sense: Option<egui
         (id, rect, shape_prepared_caption(ui, prepared, mode, room))
     } else {
         let galley = shape_prepared_caption(ui, prepared, mode, room);
-        let size = estimated_craft_size(ui, &galley);
+        let size = galley.size();
         if let Some(key) = cache_key {
             store_caption_size(ui.ctx(), key, size);
         }
@@ -358,11 +399,7 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, sense: Option<egui
     if let Some(sense) = sense.filter(|s| s.senses_click() || s.senses_drag() || s.is_focusable()) {
         let mut response = ui.interact(rect, id, sense);
         let painted = align_galley_for_rtl(ui, galley, rtl);
-        let at = match painted.job.halign {
-            egui::Align::LEFT => rect.left_top(),
-            egui::Align::Center => rect.center_top(),
-            egui::Align::RIGHT => rect.right_top(),
-        };
+        let at = galley_anchor(rect, painted.job.halign);
         let elided = painted.elided;
         ui.painter().galley(at, painted.clone(), ui.visuals().text_color());
         if elided {
@@ -380,10 +417,13 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, sense: Option<egui
         }
         return response;
     }
-    // Craft's display spans are passive. Joining a selection across multiple
-    // captions needs the host's single selection and exact shaped runs. Keep
-    // the same text ranges available for the accessibility client as well.
-    if ui.style().interaction.selectable_labels {
+    let selectable = selectable.unwrap_or_else(|| ui.style().interaction.selectable_labels);
+    let custom_halign = galley.rows.len() > 1 && galley.job.halign != egui::Align::LEFT;
+    // Craft's display spans are passive and start-aligned. Joining a selection across multiple
+    // captions needs the host's single selection and exact shaped runs. Keep the same text ranges
+    // available for the accessibility client as well, and preserve non-start alignment (centered /
+    // right-aligned wrapped captions) identically at rest and while hovered.
+    if selectable {
         use egui::text_selection::LabelSelectionState;
         let sense = if ui.input(|i| i.has_touch_screen()) { egui::Sense::click() } else { egui::Sense::click_and_drag() };
         // Preserve touch scrolling and keep ordinary captions out of the Tab order.
@@ -399,21 +439,27 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, sense: Option<egui
                 selection = selection.on_hover_text(galley.text());
             }
             let painted = align_galley_for_rtl(ui, galley, rtl);
-            let at = match painted.job.halign {
-                egui::Align::LEFT => rect.left_top(),
-                egui::Align::Center => rect.center_top(),
-                egui::Align::RIGHT => rect.right_top(),
-            };
+            let at = galley_anchor(rect, painted.job.halign);
             LabelSelectionState::label_text_selection(ui, &selection, at, painted, ui.visuals().text_color(), egui::Stroke::NONE);
             return selection;
         }
-    }
-    // Only visible wrapped captions run Craft's line-height layout.
-    let wrapped = (galley.rows.len() > 1).then(|| as_craft_lays_out(ui, &galley));
-    if let (Some(key), Some(painted)) = (cache_key, &wrapped) {
-        let extra_first = (painted.rows[0].height() - galley.rows[0].height()).max(0.0);
-        let exact = Vec2::new(galley.size().x, galley.size().y.max(painted.size().y - extra_first));
-        store_caption_size(ui.ctx(), key, exact);
+        if custom_halign {
+            if galley.elided {
+                selection = selection.on_hover_text(galley.text());
+            }
+            let at = galley_anchor(rect, galley.job.halign);
+            ui.painter().galley(at, galley, ui.visuals().text_color());
+            return selection;
+        }
+    } else if custom_halign {
+        let mut response = ui.interact(rect, id, egui::Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text()));
+        if galley.elided {
+            response = response.on_hover_text(galley.text());
+        }
+        let at = galley_anchor(rect, galley.job.halign);
+        ui.painter().galley(at, galley, ui.visuals().text_color());
+        return response;
     }
     let runs: Vec<_> = galley
         .job
@@ -437,8 +483,7 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, sense: Option<egui
     let how = if mode == TextWrapMode::Truncate { Elide::End } else { Elide::Off };
     // Craft clips text to its own rectangle. Allow for ink beyond the advance width and descenders
     // below the line box, while keeping the original layout and the same line breaks.
-    let painted = wrapped.as_ref().unwrap_or(&galley);
-    let (ink, laid) = (painted.mesh_bounds, painted.rect);
+    let (ink, laid) = (galley.mesh_bounds, galley.rect);
     let past = (ink.max.x - laid.max.x).max(laid.min.x - ink.min.x).max(0.5);
     let width = match mode {
         TextWrapMode::Truncate => rect.width(),
@@ -448,16 +493,17 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, sense: Option<egui
         }
         _ => rect.width() + past,
     };
-    let height = rect.height().max(painted.size().y).max(ink.max.y - laid.min.y);
-    // Craft rounds a single line up to the next whole point.
-    let shown = Vec2::new(width, if wrapped.is_some() { height } else { height + 1.0 });
+    let height = rect.height().max(galley.size().y).max(ink.max.y - laid.min.y);
+    let shown = Vec2::new(width, if galley.rows.len() > 1 { height } else { height + 1.0 });
     let shown =
         if rtl { egui::Rect::from_min_size(egui::pos2(rect.max.x - width, rect.min.y), shown) } else { egui::Rect::from_min_size(rect.min, shown) };
     let mut response = Text::spans(&runs).id(id).elide(how).show_at(ui, shown);
     // Keep the original hit target and the original space in the row.
     response.rect = rect;
     response.interact_rect = rect.intersect(ui.clip_rect());
-    ui.ctx().accesskit_node_builder(response.id, |node| node.clear_label());
+    if selectable {
+        ui.ctx().accesskit_node_builder(response.id, |node| node.clear_label());
+    }
     response
 }
 
@@ -470,35 +516,18 @@ fn breaks_hold(ui: &Ui, galley: &egui::Galley, width: f32) -> bool {
         && wider.rows.iter().zip(&galley.rows).all(|(a, b)| a.char_count_including_newline() == b.char_count_including_newline())
 }
 
-/// Match the line heights and alignment of Craft's document runs on wrapped text.
-fn as_craft_lays_out(ui: &Ui, galley: &egui::Galley) -> std::sync::Arc<egui::Galley> {
-    let mut job = (*galley.job).clone();
-    job.halign = egui::Align::LEFT;
-    job.justify = false;
-    job.first_row_min_height = 0.0;
-    ui.ctx().fonts_mut(|fonts| {
-        for section in &mut job.sections {
-            let format = &mut section.format;
-            format.extra_letter_spacing = 0.0;
-            format.valign = egui::text::TextFormat::default().valign;
-            format.line_height = Some(fonts.row_height(&format.font_id).ceil());
-        }
-        fonts.layout_job(job)
-    })
-}
-
 pub struct Action {
     label: WidgetText,
     selected: Option<bool>,
     minimum: Vec2,
     small: bool,
-
     frame: bool,
+    wrap_mode: Option<TextWrapMode>,
 }
 
 impl Action {
     pub fn new(label: impl Into<WidgetText>) -> Self {
-        Self { label: label.into(), selected: None, minimum: Vec2::ZERO, small: false, frame: true }
+        Self { label: label.into(), selected: None, minimum: Vec2::ZERO, small: false, frame: true, wrap_mode: None }
     }
     pub fn choice(selected: bool, label: impl Into<WidgetText>) -> Self {
         Self { selected: Some(selected), ..Self::new(label) }
@@ -515,6 +544,10 @@ impl Action {
         self.small = true;
         self
     }
+    pub fn truncate(mut self) -> Self {
+        self.wrap_mode = Some(TextWrapMode::Truncate);
+        self
+    }
 }
 
 impl Widget for Action {
@@ -529,14 +562,14 @@ impl Widget for Action {
         let label = self.label.text().to_owned();
         let face = if self.small { TextStyle::Small } else { TextStyle::Button };
         let styled = if !ui.is_enabled() { self.label.color(ui.visuals().weak_text_color()) } else { self.label };
-        let truncate = ui.wrap_mode() == TextWrapMode::Truncate;
-        let max_text_w = if truncate {
-            let extra = if menu { 2. * ui.spacing().item_spacing.x } else { 0. };
-            (ui.available_width() - 2. * pad.x - extra).max(0.0)
-        } else {
-            f32::INFINITY
+        let wrap = self.wrap_mode.unwrap_or_else(|| if menu && ui.style().wrap_mode.is_none() { TextWrapMode::Extend } else { ui.wrap_mode() });
+        let max_text_w = match wrap {
+            TextWrapMode::Extend => f32::INFINITY,
+            TextWrapMode::Wrap | TextWrapMode::Truncate => {
+                let extra = if menu { 2. * ui.spacing().item_spacing.x } else { 0. };
+                (ui.available_width() - 2. * pad.x - extra).max(0.0)
+            }
         };
-        let wrap = if truncate { TextWrapMode::Truncate } else { TextWrapMode::Extend };
         let text = styled.into_galley(ui, Some(wrap), max_text_w, face);
         let elided = text.elided;
         let mut size = text.size() + 2. * pad;
@@ -546,7 +579,7 @@ impl Widget for Action {
         if menu {
             size.x += 2. * ui.spacing().item_spacing.x;
         }
-        if truncate {
+        if wrap == TextWrapMode::Truncate {
             size.x = size.x.min(ui.available_width());
         }
         let (id, rect) = ui.allocate_space(size.max(self.minimum));
@@ -699,7 +732,7 @@ pub fn track<T: egui::emath::Numeric>(
         .track_press(craft_ui::value_drag::TrackPress::OnPress)
         .label(label.to_owned());
     let mut edit = with_wheel_preference(ui, rect, |ui| slider.id(id).show_at(ui, rect));
-    if edit.events.landed().is_some() {
+    if shown.is_finite() && (edit.events.landed().is_some() || shown != value.to_f64()) {
         *value = T::from_f64(shown);
         edit.response.mark_changed();
     }
@@ -769,17 +802,21 @@ pub fn polite_error_notice(ui: &mut Ui, message: &str) -> Response {
 }
 
 /// Tracks keyboard focus across frames inside a virtualized list so the focused row and its
-/// focusable neighbors stay laid out (preserving Tab and Shift+Tab traversal) and newly focused
-/// controls scroll into view automatically.
+/// focusable neighbors stay laid out (preserving Tab and Shift+Tab traversal) and controls focused
+/// by keyboard or accessibility actions scroll into view automatically without moving content under
+/// a pointer press.
 #[derive(Clone, Default)]
 pub(crate) struct VirtualFocus {
     scrolled_id: Option<egui::Id>,
+    last_pointer_press: Option<(u64, Option<egui::Pos2>)>,
     last_pass_widgets: Vec<(egui::Id, usize)>,
 }
 
 pub(crate) struct VirtualFocusPass {
     id: egui::Id,
     state: VirtualFocus,
+    frame: u64,
+    pointer_down: bool,
     focused_row: Option<usize>,
     this_pass_widgets: Vec<(egui::Id, usize)>,
     saw_focused: bool,
@@ -787,10 +824,43 @@ pub(crate) struct VirtualFocusPass {
 
 impl VirtualFocusPass {
     pub(crate) fn begin(ui: &Ui, id: egui::Id) -> Self {
-        let state = ui.data_mut(|d| d.remove_temp::<VirtualFocus>(id)).unwrap_or_default();
+        let mut state = ui.data_mut(|d| d.remove_temp::<VirtualFocus>(id)).unwrap_or_default();
+        let frame = ui.ctx().cumulative_frame_nr();
+        let (pointer_pressed, pointer_pos, pointer_down, explicit_nav) = ui.input(|i| {
+            let mut pressed = i.pointer.any_pressed();
+            let mut pos = i.pointer.press_origin().or_else(|| i.pointer.interact_pos());
+            let mut nav = false;
+            for event in &i.raw.events {
+                match event {
+                    egui::Event::PointerButton { pos: p, pressed: true, .. } => {
+                        pressed = true;
+                        pos = Some(*p);
+                        nav = false;
+                    }
+                    egui::Event::Touch { pos: p, phase: egui::TouchPhase::Start, .. } => {
+                        pressed = true;
+                        pos = Some(*p);
+                        nav = false;
+                    }
+                    egui::Event::Key { pressed: true, .. } => {
+                        nav = true;
+                    }
+                    egui::Event::AccessKitActionRequest(req) if matches!(req.action, egui::accesskit::Action::Focus) => {
+                        nav = true;
+                    }
+                    _ => {}
+                }
+            }
+            (pressed, pos, i.pointer.any_down(), nav)
+        });
+        if explicit_nav {
+            state.last_pointer_press = None;
+        } else if pointer_pressed {
+            state.last_pointer_press = Some((frame, pointer_pos));
+        }
         let focused = ui.memory(|m| m.focused());
         let focused_row = focused.and_then(|fid| state.last_pass_widgets.iter().find_map(|&(wid, row)| (wid == fid).then_some(row)));
-        Self { id, state, focused_row, this_pass_widgets: Vec::new(), saw_focused: false }
+        Self { id, state, frame, pointer_down, focused_row, this_pass_widgets: Vec::new(), saw_focused: false }
     }
 
     pub(crate) fn focused_row(&self) -> Option<usize> {
@@ -801,7 +871,9 @@ impl VirtualFocusPass {
         ui.memory(|m| m.focus_candidates().len())
     }
 
-    pub(crate) fn end_row(&mut self, ui: &mut Ui, row: usize, start_candidate: usize, fallback_rect: egui::Rect) {
+    /// Records the row's focusable widgets and scrolls newly keyboard/AccessKit-focused controls
+    /// into view. Returns `true` when the focused row changed.
+    pub(crate) fn end_row(&mut self, ui: &mut Ui, row: usize, start_candidate: usize, fallback_rect: egui::Rect) -> bool {
         let focused = ui.memory(|m| m.focused());
         let mut row_has_focus = None;
         ui.memory(|m| {
@@ -813,14 +885,22 @@ impl VirtualFocusPass {
             }
         });
         if let Some(fid) = row_has_focus {
+            let changed = self.focused_row != Some(row);
             self.focused_row = Some(row);
             self.saw_focused = true;
             if self.state.scrolled_id != Some(fid) {
                 let target = ui.ctx().read_response(fid).map_or(fallback_rect, |r| r.rect);
-                ui.scroll_to_rect(target, None);
+                let from_pointer = self.state.last_pointer_press.is_some_and(|(pf, pos)| {
+                    (self.pointer_down || self.frame <= pf.saturating_add(1)) && pos.is_none_or(|p| target.contains(p) || fallback_rect.contains(p))
+                });
+                if !from_pointer {
+                    ui.scroll_to_rect(target, None);
+                }
                 self.state.scrolled_id = Some(fid);
             }
+            return changed;
         }
+        false
     }
 
     pub(crate) fn finish(mut self, ui: &Ui) {
@@ -988,7 +1068,7 @@ mod tests {
                             let mut frame = ctx.run_ui(input(), |ui| {
                                 ui.vertical(|ui| {
                                     ui.set_width(width);
-                                    // The rows A's `ui.label` broke the note into.
+                                    // Expected row count for standard wrapped text at this width.
                                     let label = egui::WidgetText::from(egui::RichText::new(note).font(font.clone())).into_galley(
                                         ui,
                                         Some(egui::TextWrapMode::Wrap),
@@ -2033,5 +2113,221 @@ mod tests {
                 assert!(has_hover_fill(&hovered_shapes, pos), "{theme}: hovering {label} must paint menu_hover fill");
             }
         }
+    }
+
+    #[test]
+    fn wrapped_caption_in_vertical_centered_stays_centered_at_rest_and_hovered() {
+        use super::EditorUi as _;
+
+        let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        crate::theme::apply(&ctx, crate::theme::Tokens::light());
+        let note = "You edited the file while the agent worked, so Undo answer is off for this turn.";
+        let container_w = 180.0;
+        let mut run = |events: Vec<Event>| {
+            app.before_input(&ctx);
+            let mut rect = egui::Rect::NOTHING;
+            let mut container = egui::Rect::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.allocate_ui(egui::vec2(container_w, 160.0), |ui| {
+                    container = ui.max_rect();
+                    ui.vertical_centered(|ui| {
+                        rect = ui.caption(egui::RichText::new(note).font(crate::theme::regular(10.5))).rect;
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            (container, rect, out.shapes)
+        };
+        let _ = run(vec![]);
+        let (container, rect, idle_shapes) = run(vec![]);
+        let (_, _, hovered_shapes) = run(vec![Event::PointerMoved(rect.center())]);
+
+        let row_centers = |shapes: &[egui::epaint::ClippedShape]| -> Vec<(f32, f32)> {
+            let shown = painted(shapes, note);
+            let [(_, galley, pos)] = shown.as_slice() else { panic!("expected one painted caption, got {}", shown.len()) };
+            assert!(galley.rows.len() >= 2, "note must wrap onto at least two lines");
+            galley.rows.iter().map(|row| (pos.x + row.rect().center().x, row.size.x)).collect()
+        };
+        let expected_cx = container.center().x;
+        let idle = row_centers(&idle_shapes);
+        let hovered = row_centers(&hovered_shapes);
+        assert_eq!(idle.len(), hovered.len());
+        // Verify lines have meaningfully different widths so centering is actually tested.
+        assert!((idle[0].1 - idle.last().unwrap().1).abs() > 20.0, "expected unequal wrapped line widths: {idle:?}");
+        for (idx, ((cx_idle, _), (cx_hover, _))) in idle.iter().zip(&hovered).enumerate() {
+            assert!((cx_idle - expected_cx).abs() < 1.5, "line {idx} at rest must be centered around {expected_cx}, got {cx_idle}");
+            assert!((cx_hover - expected_cx).abs() < 1.5, "line {idx} while hovered must be centered around {expected_cx}, got {cx_hover}");
+            assert!((cx_idle - cx_hover).abs() < 0.5, "line {idx} shifted horizontally on hover: rest={cx_idle}, hover={cx_hover}");
+        }
+    }
+
+    #[test]
+    fn wrapped_caption_does_not_shift_vertically_on_hover() {
+        use super::EditorUi as _;
+
+        let note = "This multi-line wrapped caption spans several lines so any line-height mismatch between idle, hovered and clickable states accumulates visibly on the final line.";
+        for ppp in [1.0, 2.0] {
+            for size in [11.0, 12.0] {
+                let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+                let ctx = crate::framework::headless_context();
+                ctx.set_pixels_per_point(ppp);
+                crate::theme::apply(&ctx, crate::theme::Tokens::light());
+                let font = crate::theme::regular(size);
+                let mut run = |events: Vec<Event>| {
+                    app.before_input(&ctx);
+                    let mut caption_rect = egui::Rect::NOTHING;
+                    let mut click_rect = egui::Rect::NOTHING;
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 500.0))),
+                        events,
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(150.0);
+                            caption_rect = ui.add(super::Caption::new(egui::RichText::new(note).font(font.clone())).wrap()).rect;
+                            ui.add_space(8.0);
+                            click_rect = ui.caption_with_sense(egui::RichText::new(note).font(font.clone()), egui::Sense::click()).rect;
+                        });
+                    });
+                    out.textures_delta.clear();
+                    (caption_rect, click_rect, out.shapes)
+                };
+                let _ = run(vec![]);
+                let (rect, click_rect, idle_shapes) = run(vec![Event::PointerMoved(egui::pos2(390.0, 490.0))]);
+                let (_, _, hovered_shapes) = run(vec![Event::PointerMoved(rect.center())]);
+
+                let last_line_offsets = |shapes: &[egui::epaint::ClippedShape]| -> Vec<f32> {
+                    painted(shapes, note)
+                        .into_iter()
+                        .map(|(_, galley, pos)| {
+                            assert!(galley.rows.len() >= 4, "expected wrapped caption with at least 4 lines");
+                            pos.y + galley.rows.last().unwrap().pos.y
+                        })
+                        .collect()
+                };
+                let idle_ys = last_line_offsets(&idle_shapes);
+                let hovered_ys = last_line_offsets(&hovered_shapes);
+                assert_eq!(idle_ys.len(), 2);
+                assert_eq!(hovered_ys.len(), 2);
+                assert!(
+                    (idle_ys[0] - hovered_ys[0]).abs() < 0.01,
+                    "ppp={ppp}, size={size}: wrapped caption last line shifted vertically on hover: rest={}, hover={}",
+                    idle_ys[0],
+                    hovered_ys[0]
+                );
+                let regular_rel = idle_ys[0] - rect.top();
+                let clickable_rel = idle_ys[1] - click_rect.top();
+                assert!(
+                    (regular_rel - clickable_rel).abs() < 0.01,
+                    "ppp={ppp}, size={size}: clickable wrapped caption must share the same line layout: regular={regular_rel}, clickable={clickable_rel}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_variant_name_wraps_inside_narrow_choice_list() {
+        use super::EditorUi as _;
+
+        let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        crate::theme::apply(&ctx, crate::theme::Tokens::light());
+        let short_name = "Default";
+        let long_name = "Size=Large, State=Hover, Type=Primary, Icon=True, Emphasis=High, Placement=Leading";
+        let mut selected = 0usize;
+        let list_w = 320.0;
+        let mut run = |events: Vec<Event>| {
+            app.before_input(&ctx);
+            let mut short_rect = egui::Rect::NOTHING;
+            let mut long_rect = egui::Rect::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.set_max_width(list_w);
+                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                    short_rect = ui.choose(&mut selected, 0, short_name).rect;
+                    long_rect = ui.choose(&mut selected, 1, long_name).rect;
+                });
+            });
+            out.textures_delta.clear();
+            (short_rect, long_rect, out.shapes)
+        };
+        let _ = run(vec![]);
+        let (short_rect, long_rect, shapes) = run(vec![]);
+        assert!(long_rect.width() <= list_w + 0.5, "long variant choice must fit within {list_w} pt: {long_rect:?}");
+        assert!(
+            long_rect.height() > short_rect.height() + 4.0,
+            "wrapped variant choice must grow taller than a single-line choice: short={short_rect:?}, long={long_rect:?}"
+        );
+        let shown = painted(&shapes, long_name);
+        let [(_, galley, _)] = shown.as_slice() else { panic!("expected painted long variant label") };
+        assert!(galley.rows.len() > 1, "long variant label must wrap onto multiple lines");
+        assert!(!galley.elided, "wrapped variant label must not be truncated with an ellipsis");
+
+        // Clicking the wrapped variant selects it.
+        let pos = long_rect.center();
+        run(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        run(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        assert_eq!(selected, 1, "clicking a wrapped variant choice must select it");
+    }
+
+    #[test]
+    fn non_selectable_caption_ignores_drag_selection_and_keeps_accesskit_text() {
+        let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, crate::theme::Tokens::light());
+        let label = "Non-selectable table cell value";
+        let mut run = |events: Vec<Event>| {
+            app.before_input(&ctx);
+            let mut rect = egui::Rect::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 120.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                rect = ui.add(super::Caption::new(label).selectable(false)).rect;
+            });
+            out.textures_delta.clear();
+            (rect, out)
+        };
+        let _ = run(vec![]);
+        let (rect, out) = run(vec![]);
+        let tree = out.platform_output.accesskit_update.expect("AccessKit tree");
+        assert!(
+            tree.nodes.iter().any(|(_, n)| n.label() == Some(label) || n.value() == Some(label)),
+            "non-selectable caption must remain readable in AccessKit"
+        );
+        let from = egui::pos2(rect.left() + 4.0, rect.center().y);
+        let to = egui::pos2(rect.right() - 4.0, rect.center().y);
+        run(vec![Event::PointerMoved(from)]);
+        run(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        run(vec![Event::PointerMoved(to)]);
+        run(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        let (_, copy_out) = run(vec![Event::Copy]);
+        let copied: Vec<_> = copy_out
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(copied.is_empty(), "dragging across a non-selectable caption must not select or copy text, got {copied:?}");
     }
 }

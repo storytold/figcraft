@@ -1148,7 +1148,11 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
                         }
                         let handle = ui.available_rect_before_wrap();
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(crate::controls::Caption::new(egui::RichText::new(tr("Comment")).font(semibold(12.0)).color(t.text)).truncate());
+                            ui.add(
+                                crate::controls::Caption::new(egui::RichText::new(tr("Comment")).font(semibold(12.0)).color(t.text))
+                                    .truncate()
+                                    .selectable(false),
+                            );
                         });
                         ui.interact(handle, Id::unique(("comment_thread_move", id)), egui::Sense::drag())
                     })

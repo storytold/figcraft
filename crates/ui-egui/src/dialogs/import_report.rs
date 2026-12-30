@@ -410,7 +410,7 @@ mod tests {
         let shapes = crate::live_tests::flat(&out.shapes);
         let tree = out.platform_output.accesskit_update.expect("AccessKit tree");
 
-        // 1. Distance between two consecutive import notes matches main: item_spacing.y (6 pt) + add_space(4.0) = 10 pt.
+        // 1. Consecutive import notes are separated by one item spacing plus the 4 pt note gap.
         let note_rect = |text: &str| {
             crate::live_tests::texts(&shapes)
                 .into_iter()
@@ -425,7 +425,7 @@ mod tests {
         let actual_gap = n1.top() - n0.bottom();
         assert!(
             (actual_gap - expected_gap).abs() <= 1.5,
-            "import note gap must match main ({expected_gap} pt), got {actual_gap} pt (n0={n0:?}, n1={n1:?})"
+            "consecutive import notes must be separated by one item spacing plus 4 pt ({expected_gap} pt), got {actual_gap} pt (n0={n0:?}, n1={n1:?})"
         );
 
         // 2. Every warning (including offscreen warnings well past the 260 pt viewport) must exist in AccessKit.

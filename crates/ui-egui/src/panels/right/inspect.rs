@@ -426,7 +426,11 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::symmetric(PAD as i8, 6))
                         .show(ui, |ui| {
-                            ui.add(crate::controls::Caption::new(egui::RichText::new(message.as_ref()).font(regular(11.0)).color(t.text)).wrap())
+                            ui.add(
+                                crate::controls::Caption::new(egui::RichText::new(message.as_ref()).font(regular(11.0)).color(t.text))
+                                    .wrap()
+                                    .selectable(false),
+                            )
                         })
                         .inner
                 })

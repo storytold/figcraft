@@ -297,7 +297,9 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
                             // Second line: the matched text, which steps to the result.
                             let full = r.describe();
                             let shown = shown_excerpt(ui, &r.text, r.at, ui.available_width() - 12.0);
-                            let row = ui.choice(f.current == Some(k), RichText::new(shown).font(regular(11.0))).on_hover_text(&full);
+                            let row = ui
+                                .add(crate::controls::Action::choice(f.current == Some(k), RichText::new(shown).font(regular(11.0))).truncate())
+                                .on_hover_text(&full);
                             crate::a11y::list_item(&row, &full, f.current == Some(k));
                             if row.clicked() {
                                 go = Some(k);
@@ -403,19 +405,13 @@ mod tests {
         // 2. Offscreen results (well past the 220 pt viewport) must remain discoverable in AccessKit.
         for idx in [0usize, 12, 17, 18, 23] {
             let desc = results[idx].describe();
-            let (_, option) = tree
-                .nodes
-                .iter()
-                .find(|(_, n)| n.role() == AkRole::ListBoxOption && n.label() == Some(desc.as_str()))
-                .expect("result option");
+            let (_, option) =
+                tree.nodes.iter().find(|(_, n)| n.role() == AkRole::ListBoxOption && n.label() == Some(desc.as_str())).expect("result option");
             assert_eq!(option.is_selected(), Some(idx == 17));
         }
         assert!(!crate::live_tests::has_text(&shapes, &picked.text));
-        let (box_id, checkbox) = tree
-            .nodes
-            .iter()
-            .find(|(_, n)| n.role() == AkRole::CheckBox && n.label() == Some(picked.name.as_str()))
-            .expect("offscreen checkbox");
+        let (box_id, checkbox) =
+            tree.nodes.iter().find(|(_, n)| n.role() == AkRole::CheckBox && n.label() == Some(picked.name.as_str())).expect("offscreen checkbox");
         assert_eq!(checkbox.toggled(), Some(egui::accesskit::Toggled::True));
         h.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
             action: AkAction::Click,
@@ -424,6 +420,21 @@ mod tests {
             data: None,
         })]);
         assert!(!h.app.ui.find.as_ref().unwrap().picked.contains(&picked.id), "AccessKit must unpick the offscreen result");
+
+        // Activating an offscreen ListBoxOption via AccessKit steps to that result.
+        let target_desc = results[18].describe();
+        let (target_opt_id, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == AkRole::ListBoxOption && n.label() == Some(target_desc.as_str()))
+            .expect("offscreen target option");
+        h.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: AkAction::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *target_opt_id,
+            data: None,
+        })]);
+        assert_eq!(h.app.ui.find.as_ref().unwrap().current, Some(18), "AccessKit must activate the offscreen result option");
 
         // 3. Tab from the first result all the way to the last result's button.
         let first_desc = results[0].describe();
@@ -494,5 +505,79 @@ mod tests {
         }
         back_items.reverse();
         assert_eq!(back_items, visited_items, "Shift+Tab must revisit every Find result back to the first");
+    }
+
+    #[test]
+    fn find_results_virtualized_without_accesskit_tabs_every_row() {
+        let (mut h, _) = crate::live_tests::Harness::new();
+        let doc_scope = scope(&h.app);
+        let results: Vec<FindResult> = (0..24u64)
+            .map(|i| FindResult {
+                id: NodeId(200 + i),
+                page: None,
+                name: format!("Layer {i}"),
+                page_name: format!("Page {i}"),
+                field: "name".into(),
+                text: format!("Virtual match {i}"),
+                at: 0,
+            })
+            .collect();
+        h.app.ui.find =
+            Some(FindUi { find: "Virtual".into(), searched: "Virtual".into(), scope: doc_scope, results: results.clone(), ..FindUi::default() });
+        h.frames(4);
+
+        // Confirm offscreen rows are genuinely virtualized (not painted) while AccessKit is off.
+        let shapes = crate::live_tests::flat(&h.frame_output(vec![]).shapes);
+        assert!(!crate::live_tests::has_text(&shapes, "Virtual match 18"));
+
+        // Focus the first result row directly (smallest candidate at its label, not the background canvas),
+        // then Tab through every row and Shift+Tab back.
+        let first_pos = crate::live_tests::text_center(&shapes, "Virtual match 0");
+        let candidates: Vec<egui::Id> = h.ctx.memory(|m| m.focus_candidates().iter().map(|c| c.id).collect());
+        let first_id = candidates
+            .into_iter()
+            .filter_map(|id| h.ctx.read_response(id).filter(|r| r.rect.contains(first_pos)).map(|r| (id, r.rect.area())))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id)
+            .expect("first Find row focus candidate");
+        h.ctx.memory_mut(|m| m.request_focus(first_id));
+        h.frames(1);
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(first_id));
+
+        let tab = |shift: bool| {
+            let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+            vec![
+                egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers },
+                egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers },
+            ]
+        };
+        let mut forward = vec![first_id];
+        for _ in 1..results.len() {
+            h.frame(tab(false));
+            h.skip(0.1);
+            h.frames(1);
+            let focused = h.ctx.memory(|m| m.focused()).expect("focused Find row");
+            assert!(!forward.contains(&focused), "Tab must advance through distinct Find rows");
+            forward.push(focused);
+        }
+        assert_eq!(forward.len(), results.len());
+        // Last row is now scrolled into view and painted.
+        h.skip(0.5);
+        let shapes = crate::live_tests::flat(&h.frame_output(vec![]).shapes);
+        assert!(
+            crate::live_tests::has_text(&shapes, "Virtual match 23"),
+            "last Find row must scroll into view; visible texts: {:?}",
+            crate::live_tests::texts(&shapes).into_iter().map(|(t, _, _)| t).collect::<Vec<_>>()
+        );
+
+        let mut backward = vec![*forward.last().unwrap()];
+        for _ in 1..results.len() {
+            h.frame(tab(true));
+            h.skip(0.1);
+            h.frames(1);
+            backward.push(h.ctx.memory(|m| m.focused()).expect("Shift+Tab focused Find row"));
+        }
+        backward.reverse();
+        assert_eq!(backward, forward, "Shift+Tab must revisit every virtualized Find row in reverse");
     }
 }

@@ -546,7 +546,7 @@ fn cell(ui: &mut egui::Ui, numeric: bool, text: &str) {
     let layout = if numeric { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
     ui.with_layout(layout, |ui| {
         ui.add_space(CELL_PAD);
-        ui.add(crate::controls::Caption::new(text));
+        ui.add(crate::controls::Caption::new(text).selectable(false));
     });
 }
 
