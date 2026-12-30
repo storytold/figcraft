@@ -149,7 +149,7 @@ fn load_any(
             // Measuring the text needs the installed fonts known first.
             figcraft_text::fontdb::scan_system_fonts();
             match_font_families(&mut doc);
-            xd_point_text(&mut doc);
+            xd_auto_size_text(&mut doc);
             Ok((figcraft_format::Loaded { issues: notes, uncoloured_pages: true, ..doc.into() }, true, false))
         }
         e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif")
@@ -267,17 +267,17 @@ fn aligned_edge_shift(n: &figcraft_doc::Node, w: f64) -> f64 {
 
 /// XD anchors point text at its first baseline and aligned edge, and the import guessed the
 /// width and ascent: each auto-width text takes its measured size, growing from its aligned edge,
-/// and moves so its first baseline sits where XD put it.
-fn xd_point_text(doc: &mut Document) {
-    let ids: Vec<NodeId> = doc
-        .nodes()
-        .filter(|n| matches!(&n.kind, NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight))
-        .map(|n| n.id)
-        .collect();
+/// and moves so its first baseline sits where XD put it. Auto-height text keeps its width and takes
+/// the height of its wrapped lines.
+fn xd_auto_size_text(doc: &mut Document) {
+    use figcraft_doc::TextAutoResize::{Height, WidthAndHeight};
+    let ids: Vec<NodeId> =
+        doc.nodes().filter(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.auto_resize, WidthAndHeight | Height))).map(|n| n.id).collect();
     for id in ids {
         let Some(n) = doc.node(id) else { continue };
         let (Some((w, h)), NodeKind::Text(t)) = (figcraft_text::auto_size(n), &n.kind) else { continue };
-        let baseline = figcraft_text::layout_cached(t, None, None).lines.first().map(|l| l.baseline);
+        let wrap = (t.auto_resize == Height).then_some(n.width);
+        let baseline = figcraft_text::layout_cached(t, wrap, None).lines.first().map(|l| l.baseline);
         let down = baseline.map_or(0.0, |b| figcraft_format::xd::POINT_ASCENT * t.style.font_size - b);
         let shift = aligned_edge_shift(n, w);
         figcraft_layout::set_size(doc, id, w, h);
