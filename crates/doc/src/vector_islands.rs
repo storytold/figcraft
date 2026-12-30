@@ -308,8 +308,7 @@ struct Placed {
     onto: usize,
 }
 
-/// A point inside a closed outline that doesn't cross itself: halfway between the first two places
-/// where a level line meets it.
+/// A point inside a closed outline: the middle of the widest stretch of a level line inside it.
 fn point_inside(path: &BezPath, bbox: Rect) -> Option<Point> {
     // Off the middle, where a corner is less likely to lie.
     let y = bbox.y0 + bbox.height() * 0.4871;
@@ -317,9 +316,9 @@ fn point_inside(path: &BezPath, bbox: Rect) -> Option<Point> {
     kurbo::flatten(path, (1e-3 * bbox.width().min(bbox.height())).max(1e-9), |el| lines.push(el));
     let mut met: Vec<f64> = lines.segments().filter_map(|seg| crossing_x(seg, y)).collect();
     met.sort_by(f64::total_cmp);
-    let left = met.first()?;
-    let right = met.iter().find(|x| **x - left > 1e-9 * bbox.width())?;
-    Some(Point::new((left + right) / 2.0, y))
+    let stretches = met.iter().zip(met.iter().skip(1)).map(|(left, right)| (right - left, Point::new((left + right) / 2.0, y)));
+    let inside = stretches.filter(|(width, middle)| *width > 1e-9 * bbox.width() && lines.winding(*middle) != 0);
+    inside.max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, middle)| middle)
 }
 
 /// Where a straight line crosses the height `y`, if it does.

@@ -247,6 +247,14 @@ fn a_hole_of_quadratic_curves_comes_apart() {
     assert_eq!(pieces.iter().filter_map(|p| p.bounds()).map(|b| b.width().round()).collect::<Vec<_>>(), [60.0, 10.0]);
 }
 
+/// A notch whose tip is level with the spot looked at doesn't hide that the hole is empty.
+#[test]
+fn a_notched_hole_comes_apart() {
+    let notched = "M0 0H100V150H0Z M10 58.71V110H50V10H40V70H30Z";
+    let pieces = VectorNetwork::from_path(&BezPath::from_svg(notched).unwrap()).without_holes();
+    assert_eq!(pieces.iter().filter_map(|p| p.bounds()).map(|b| b.width().round()).collect::<Vec<_>>(), [100.0, 40.0]);
+}
+
 /// Only a hole comes apart: a shape drawn on another, a filled hole and a notch in the edge stay.
 #[test]
 fn shapes_on_a_filled_spot_stay_together_without_holes() {

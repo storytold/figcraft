@@ -214,6 +214,7 @@ fn a_shape_with_holes_splits_into_the_solid_shape_and_its_holes() {
         let mut pieces = out["ids"].as_array().unwrap().iter().map(id);
         for (place, boxes) in places.iter().zip(&expected) {
             let made: Vec<NodeId> = pieces.by_ref().take(boxes.len()).collect();
+            assert_eq!(made.len(), boxes.len(), "{case}");
             for (piece, (at, size)) in made.iter().zip(boxes) {
                 let n = doc.node(*piece).unwrap();
                 let from_shape = doc.world_transform(*piece).translation() - *place;
