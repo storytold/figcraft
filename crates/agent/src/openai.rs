@@ -316,6 +316,10 @@ mod tests {
             ("gemini-3-pro", Reasoning::Off, None),
             ("gemini-2.5-pro", Reasoning::Off, None),
             ("gemini-2.5-flash", Reasoning::Off, Some("none")),
+            ("anthropic/claude-sonnet-5.6", Reasoning::High, Some("high")),
+            ("anthropic/claude-sonnet-5.6", Reasoning::Off, None),
+            ("anthropic/claude-sonnet-4.6", Reasoning::Off, Some("none")),
+            ("qwen/qwen3-coder", Reasoning::High, None),
         ];
         for (model, reasoning, expected) in cases {
             p.model = model.into();
@@ -323,6 +327,12 @@ mod tests {
             let body = payload(&p, "s", &messages, &[]);
             assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), expected, "{model} with {reasoning:?}");
         }
+        p.model_efforts.insert("deepseek/deepseek-v4.1-flash".into(), vec![Reasoning::Auto, Reasoning::Off, Reasoning::Low, Reasoning::High]);
+        p.model = "deepseek/deepseek-v4.1-flash".into();
+        p.reasoning = Reasoning::Medium;
+        assert!(payload(&p, "s", &messages, &[]).get("reasoning_effort").is_none(), "catalog subset must omit unsupported Medium");
+        p.reasoning = Reasoning::Low;
+        assert_eq!(payload(&p, "s", &messages, &[])["reasoning_effort"], "low");
     }
 
     fn tool() -> Vec<Value> {

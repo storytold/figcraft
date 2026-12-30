@@ -2,6 +2,7 @@
 //! its own. Stored in `agents.json` beside the app's preferences, readable only by the user (it
 //! holds API keys).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -148,6 +149,13 @@ pub struct Provider {
     /// Model ids seen from this endpoint (`/models`), for the picker.
     #[serde(default)]
     pub models: Vec<String>,
+    /// Per-model thinking effort choices advertised by the endpoint's `/models` catalog (such as
+    /// OpenRouter's `supported_parameters` and `reasoning.supported_efforts`).
+    ///
+    /// A present key is authoritative (an empty `Vec` means the catalog reports no
+    /// `reasoning_effort` support for that model); absent keys fall back to model-id heuristics.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_efforts: BTreeMap<String, Vec<Reasoning>>,
     /// The model's limits, in tokens.
     #[serde(default = "default_context")]
     pub context_window: u32,
@@ -192,6 +200,7 @@ impl std::fmt::Debug for Provider {
             .field("api_key", &if self.api_key.is_empty() { "" } else { "<hidden>" })
             .field("model", &self.model)
             .field("models", &self.models)
+            .field("model_efforts", &self.model_efforts)
             .field("context_window", &self.context_window)
             .field("max_tokens", &self.max_tokens)
             .field("output_limit", &self.output_limit)
@@ -212,6 +221,7 @@ impl Provider {
             api_key: String::new(),
             model: String::new(),
             models: Vec::new(),
+            model_efforts: BTreeMap::new(),
             context_window: default_context(),
             max_tokens: default_max_tokens(),
             output_limit: None,
@@ -245,86 +255,32 @@ impl Provider {
 
     /// Configurable thinking / reasoning effort choices supported by `model_id` on this provider.
     ///
-    /// Returns only the effort levels that `model_id` supports (`Reasoning::CHOICES` when the
-    /// model accepts `"none"` through `"high"`, such as `gpt-5.1+`, `gpt-6-sol`, `gpt-6.1-terra`,
-    /// `deepseek-flash`, and `gemini-2.5` Flash; `Reasoning::CHOICES_NO_OFF` for reasoning models
-    /// that reject `"none"` such as `o1`/`o3`/`o4-mini`, base `gpt-5`, `gpt-5.*-codex`,
-    /// `gpt-6.1-sol`, `gpt-6.2-astra`, `gpt-oss`, `gemini-2.5-pro`, and `gemini-3`;
-    /// `Reasoning::CHOICES_MEDIUM_HIGH` for `gpt-5.*-pro`; `Reasoning::CHOICES_HIGH_ONLY` for
-    /// `gpt-5-pro`), and an empty slice for non-reasoning models (such as `gpt-4.1`, `gpt-4o`,
+    /// Uses [`Self::model_efforts`] verbatim when the endpoint's `/models` catalog advertised
+    /// capabilities for `model_id` (an empty entry means no `reasoning_effort` support). Otherwise
+    /// falls back to model-id heuristics: `Reasoning::CHOICES` when the model accepts `"none"`
+    /// through `"high"` (such as `gpt-5.1+`, `gpt-6-sol`, `gpt-6.1-terra`, `deepseek-flash`,
+    /// `gemini-2.5` Flash, and OpenAI-compatible `claude-sonnet-4.6`/`claude-haiku-5*`),
+    /// `Reasoning::CHOICES_NO_OFF` for reasoning models that reject `"none"` (such as
+    /// `o1`/`o3`/`o4-mini`, base `gpt-5`, `gpt-5.*-codex`, `gpt-6.1-sol`, `gpt-6.2-astra`,
+    /// `gpt-oss`, `gemini-2.5-pro`, `gemini-3`, `qwen3.8-max`, and OpenAI-compatible
+    /// `claude-sonnet-5.5+`/`claude-opus-5.5+`/`claude-fable-5*`/`claude-mythos-5*`),
+    /// `Reasoning::CHOICES_MEDIUM_HIGH` for `gpt-5.*-pro`, `Reasoning::CHOICES_HIGH_ONLY` for
+    /// `gpt-5-pro`, and an empty slice for non-reasoning models (`gpt-4.1`, `gpt-4o`, `*-chat`,
+    /// `*-coder`, `*-instruct`, `*-embed`, `*-rerank`, `*-safeguard`, `gpt-6*-cyber`, earlier
     /// `claude-*`, `deepseek-chat`) or providers whose adapter does not forward effort (Anthropic
     /// Messages, and CLI subscriptions until upstream CLI reasoning forwarding lands).
-    pub fn model_thinking_choices(&self, model_id: &str) -> &'static [Reasoning] {
+    pub fn model_thinking_choices(&self, model_id: &str) -> &[Reasoning] {
         if self.kind != ApiKind::OpenAiCompletions {
             return &[];
         }
-        let id = model_id.trim().to_ascii_lowercase();
-        let bare = id.rsplit('/').next().unwrap_or(&id);
-        let base = bare.split(':').next().unwrap_or(bare);
-        if base.is_empty() || base.contains("-chat") {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
             return &[];
         }
-        let has_prefix = |p: &str| base.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '.', '_']));
-        if base.starts_with("o1-mini") || base.starts_with("o1-preview") {
-            return &[];
+        if let Some(choices) = self.model_efforts.get(trimmed) {
+            return choices.as_slice();
         }
-        if has_prefix("o1") || has_prefix("o3") || has_prefix("o4") {
-            return Reasoning::CHOICES_NO_OFF;
-        }
-        if let Some(rest) = base.strip_prefix("gpt-5") {
-            if rest.starts_with('.') {
-                if rest.contains("-pro") {
-                    return Reasoning::CHOICES_MEDIUM_HIGH;
-                }
-                if rest.contains("-codex") {
-                    return Reasoning::CHOICES_NO_OFF;
-                }
-                return Reasoning::CHOICES;
-            }
-            if has_prefix("gpt-5-pro") {
-                return Reasoning::CHOICES_HIGH_ONLY;
-            }
-            if rest.is_empty() || rest.starts_with('-') {
-                return Reasoning::CHOICES_NO_OFF;
-            }
-        }
-        if has_prefix("gpt-6") {
-            // Astra tiers (`gpt-6.2-astra`, etc.) and `-pro` variants reject `"none"`.
-            if base.contains("-astra") || base.contains("-pro") {
-                return Reasoning::CHOICES_NO_OFF;
-            }
-            // Base `gpt-6-sol` and `gpt-6-luna` support `"none"` (and require it for Chat
-            // Completions tool calls).
-            if has_prefix("gpt-6-sol") || has_prefix("gpt-6-luna") {
-                return Reasoning::CHOICES;
-            }
-            // Later Sol revisions (`gpt-6.1-sol`, `gpt-6.2-sol`) reject `"none"`.
-            if base.contains("-sol") {
-                return Reasoning::CHOICES_NO_OFF;
-            }
-            return Reasoning::CHOICES;
-        }
-        if has_prefix("deepseek-r1")
-            || has_prefix("deepseek-reasoner")
-            || has_prefix("qwq")
-            || has_prefix("gpt-oss")
-            || has_prefix("gemini-2.5-pro")
-            || has_prefix("gemini-3")
-            || base.contains("-thinking")
-        {
-            return Reasoning::CHOICES_NO_OFF;
-        }
-        if has_prefix("deepseek-flash")
-            || has_prefix("deepseek-v3.2")
-            || has_prefix("deepseek-v4")
-            || has_prefix("qwen3")
-            || has_prefix("kimi-k3")
-            || has_prefix("glm-5")
-            || has_prefix("gemini-2.5")
-        {
-            return Reasoning::CHOICES;
-        }
-        &[]
+        model_thinking_fallback(trimmed)
     }
 
     /// The active reasoning effort for `model_id`, or `None` when `model_id` has no configurable
@@ -349,6 +305,138 @@ impl Provider {
         p.models = cli.models.iter().map(|m| m.to_string()).collect();
         p
     }
+}
+
+fn is_non_reasoning_base(base: &str) -> bool {
+    base.is_empty()
+        || base.contains("-chat")
+        || base.contains("-coder")
+        || base.contains("-instruct")
+        || base.contains("-embed")
+        || base.contains("-rerank")
+        || base.contains("-safeguard")
+        || base.starts_with("o1-mini")
+        || base.starts_with("o1-preview")
+}
+
+fn parse_major_minor(ver: &str) -> Option<(u32, u32)> {
+    let major_len = ver.bytes().take_while(u8::is_ascii_digit).count();
+    if major_len == 0 {
+        return None;
+    }
+    let major = ver[..major_len].parse::<u32>().ok()?;
+    let rest = &ver[major_len..];
+    let minor = if let Some(after) = rest.strip_prefix('.') {
+        let len = after.bytes().take_while(u8::is_ascii_digit).count();
+        (len > 0).then(|| after[..len].parse::<u32>().ok()).flatten().unwrap_or(0)
+    } else if let Some(after) = rest.strip_prefix('-') {
+        let len = after.bytes().take_while(u8::is_ascii_digit).count();
+        // Only 1-2 digit segments are minor versions; longer ones (e.g. `20261221`) are dates.
+        (1..=2).contains(&len).then(|| after[..len].parse::<u32>().ok()).flatten().unwrap_or(0)
+    } else {
+        0
+    };
+    Some((major, minor))
+}
+
+fn claude_openai_compat_choices(base: &str) -> &'static [Reasoning] {
+    if let Some(ver) = base.strip_prefix("claude-fable-").or_else(|| base.strip_prefix("claude-mythos-")) {
+        return if parse_major_minor(ver).is_some_and(|(maj, _)| maj >= 5) { Reasoning::CHOICES_NO_OFF } else { &[] };
+    }
+    if let Some(ver) = base.strip_prefix("claude-haiku-") {
+        return if parse_major_minor(ver).is_some_and(|(maj, _)| maj >= 5) { Reasoning::CHOICES } else { &[] };
+    }
+    if let Some(ver) = base.strip_prefix("claude-sonnet-").or_else(|| base.strip_prefix("claude-opus-")) {
+        let Some((major, minor)) = parse_major_minor(ver) else { return &[] };
+        if major > 5 || (major == 5 && minor >= 5) {
+            return Reasoning::CHOICES_NO_OFF;
+        }
+        if major == 5 || (major == 4 && minor >= 6) {
+            return Reasoning::CHOICES;
+        }
+    }
+    &[]
+}
+
+fn gpt_model_choices(base: &str, has_prefix: &dyn Fn(&str) -> bool) -> Option<&'static [Reasoning]> {
+    if let Some(rest) = base.strip_prefix("gpt-5") {
+        if rest.starts_with('.') {
+            if rest.contains("-pro") {
+                return Some(Reasoning::CHOICES_MEDIUM_HIGH);
+            }
+            if rest.contains("-codex") {
+                return Some(Reasoning::CHOICES_NO_OFF);
+            }
+            return Some(Reasoning::CHOICES);
+        }
+        if has_prefix("gpt-5-pro") {
+            return Some(Reasoning::CHOICES_HIGH_ONLY);
+        }
+        if rest.is_empty() || rest.starts_with('-') {
+            return Some(Reasoning::CHOICES_NO_OFF);
+        }
+    }
+    if has_prefix("gpt-6") {
+        if base.contains("-cyber") {
+            return Some(&[]);
+        }
+        // Astra tiers (`gpt-6.2-astra`, etc.) and `-pro` variants reject `"none"`.
+        if base.contains("-astra") || base.contains("-pro") {
+            return Some(Reasoning::CHOICES_NO_OFF);
+        }
+        // Base `gpt-6-sol` and `gpt-6-luna` support `"none"` (and require it for Chat
+        // Completions tool calls).
+        if has_prefix("gpt-6-sol") || has_prefix("gpt-6-luna") {
+            return Some(Reasoning::CHOICES);
+        }
+        // Later Sol revisions (`gpt-6.1-sol`, `gpt-6.2-sol`) reject `"none"`.
+        if base.contains("-sol") {
+            return Some(Reasoning::CHOICES_NO_OFF);
+        }
+        return Some(Reasoning::CHOICES);
+    }
+    None
+}
+
+fn model_thinking_fallback(model_id: &str) -> &'static [Reasoning] {
+    let id = model_id.to_ascii_lowercase();
+    let bare = id.rsplit('/').next().unwrap_or(&id);
+    let base = bare.split(':').next().unwrap_or(bare);
+    if is_non_reasoning_base(base) {
+        return &[];
+    }
+    let has_prefix = |p: &str| base.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '.', '_']));
+    if has_prefix("o1") || has_prefix("o3") || has_prefix("o4") {
+        return Reasoning::CHOICES_NO_OFF;
+    }
+    if let Some(choices) = gpt_model_choices(base, &has_prefix) {
+        return choices;
+    }
+    if base.starts_with("claude-") {
+        return claude_openai_compat_choices(base);
+    }
+    if has_prefix("deepseek-r1")
+        || has_prefix("deepseek-reasoner")
+        || has_prefix("qwq")
+        || has_prefix("gpt-oss")
+        || has_prefix("gemini-2.5-pro")
+        || has_prefix("gemini-3")
+        || has_prefix("qwen3.8-max")
+        || base.contains("-thinking")
+    {
+        return Reasoning::CHOICES_NO_OFF;
+    }
+    if has_prefix("deepseek-flash")
+        || has_prefix("deepseek-v3.2")
+        || has_prefix("deepseek-v4")
+        || has_prefix("qwen3")
+        || has_prefix("kimi-k3")
+        || has_prefix("glm-5")
+        || has_prefix("gemini-2.5")
+    {
+        return Reasoning::CHOICES;
+    }
+    &[]
 }
 
 /// A provider the person connects with an API key (or nothing, for a local server); the model is
@@ -655,6 +743,10 @@ mod tests {
             "deepseek/deepseek-flash",
             "deepseek-v4.1-flash",
             "gemini-2.5-flash",
+            "anthropic/claude-sonnet-4.6",
+            "anthropic/claude-haiku-5.5",
+            "anthropic/claude-sonnet-5",
+            "anthropic/claude-sonnet-5-20261221",
         ];
         // Models that reject "none" omit Reasoning::Off.
         let no_off = [
@@ -675,6 +767,11 @@ mod tests {
             "gemini-3-flash-preview",
             "google/gemini-3-pro-preview",
             "gemini-2.5-pro",
+            "anthropic/claude-sonnet-5.6",
+            "anthropic/claude-opus-5.6",
+            "anthropic/claude-fable-5",
+            "anthropic/claude-mythos-5",
+            "qwen/qwen3.8-max-prime",
         ];
         // GPT-5 Pro only accepts High; GPT-5.* Pro variants accept Medium and High (including dated/namespaced IDs).
         let medium_high = [
@@ -687,12 +784,27 @@ mod tests {
             "gpt-5.5-pro",
             "openai/gpt-5.5-pro-2026-05-01",
         ];
+        let none = [
+            "gpt-4.1",
+            "gpt-4.1-mini",
+            "gpt-4o",
+            "gpt-5-chat-latest",
+            "deepseek-chat",
+            "anthropic/claude-sonnet-4.5",
+            "qwen/qwen3-coder",
+            "qwen/qwen3-coder-next",
+            "qwen/qwen3-vl-30b-a3b-instruct",
+            "openai/gpt-oss-safeguard-20b",
+            "openai/gpt-6.2-cyber",
+            "",
+            "   ",
+        ];
         let cases: &[(&[&str], &[Reasoning])] = &[
             (&full, Reasoning::CHOICES),
             (&no_off, Reasoning::CHOICES_NO_OFF),
             (&["gpt-5-pro", "gpt-5-pro-2025-10-06", "openai/gpt-5-pro-2025-10-06"], Reasoning::CHOICES_HIGH_ONLY),
             (&medium_high, Reasoning::CHOICES_MEDIUM_HIGH),
-            (&["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-5-chat-latest", "deepseek-chat", "", "   "], &[]),
+            (&none, &[]),
         ];
         for (models, expected) in cases {
             for model in *models {
@@ -702,8 +814,10 @@ mod tests {
         assert!(no_off.iter().all(|m| !p.model_thinking_choices(m).contains(&Reasoning::Off)));
 
         p.kind = ApiKind::AnthropicMessages;
-        assert!(p.model_thinking_choices("claude-sonnet-4-5").is_empty());
-        assert_eq!(p.effective_reasoning("claude-sonnet-4-5"), None);
+        for model in ["claude-sonnet-4-5", "claude-sonnet-5.6", "anthropic/claude-sonnet-5.6"] {
+            assert!(p.model_thinking_choices(model).is_empty(), "{model}");
+            assert_eq!(p.effective_reasoning(model), None, "{model}");
+        }
 
         for cli in SUBSCRIPTIONS {
             let cli_p = Provider::from_cli(cli);
@@ -744,11 +858,58 @@ mod tests {
             ("gpt-5.5-pro", Reasoning::Off, Some(Reasoning::Auto)),
             ("gemini-3-pro", Reasoning::Off, Some(Reasoning::Auto)),
             ("gemini-2.5-pro", Reasoning::Off, Some(Reasoning::Auto)),
+            ("anthropic/claude-sonnet-5.6", Reasoning::High, Some(Reasoning::High)),
+            ("anthropic/claude-sonnet-5.6", Reasoning::Off, Some(Reasoning::Auto)),
+            ("anthropic/claude-opus-5.6", Reasoning::Off, Some(Reasoning::Auto)),
+            ("anthropic/claude-sonnet-4.6", Reasoning::Off, Some(Reasoning::Off)),
+            ("anthropic/claude-haiku-5.5", Reasoning::Off, Some(Reasoning::Off)),
+            ("anthropic/claude-sonnet-4.5", Reasoning::High, None),
+            ("qwen/qwen3-coder", Reasoning::High, None),
+            ("qwen/qwen3.8-max-prime", Reasoning::Off, Some(Reasoning::Auto)),
+            ("openai/gpt-oss-safeguard-20b", Reasoning::High, None),
+            ("openai/gpt-6.2-cyber", Reasoning::High, None),
         ];
         for (model, reasoning, expected) in cases {
             p.reasoning = reasoning;
             assert_eq!(p.effective_reasoning(model), expected, "{model} with {reasoning:?}");
         }
+    }
+
+    #[test]
+    fn model_efforts_override_static_heuristics_and_persist() {
+        let dir = std::env::temp_dir().join(format!("figcraft-agent-efforts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("agents.json");
+
+        let mut p = Provider::new("OpenRouter", ApiKind::OpenAiCompletions, "https://openrouter.ai/api/v1");
+        p.model_efforts.insert("deepseek/deepseek-v4.1-flash".into(), vec![Reasoning::Auto, Reasoning::Off, Reasoning::Low, Reasoning::High]);
+        p.model_efforts.insert("qwen/qwen3-32b".into(), Vec::new());
+
+        assert_eq!(p.model_thinking_choices("deepseek/deepseek-v4.1-flash"), &[Reasoning::Auto, Reasoning::Off, Reasoning::Low, Reasoning::High]);
+        p.reasoning = Reasoning::Medium;
+        assert_eq!(p.effective_reasoning("deepseek/deepseek-v4.1-flash"), Some(Reasoning::Auto));
+        p.reasoning = Reasoning::Low;
+        assert_eq!(p.effective_reasoning("deepseek/deepseek-v4.1-flash"), Some(Reasoning::Low));
+        assert!(p.model_thinking_choices("qwen/qwen3-32b").is_empty());
+        assert_eq!(p.effective_reasoning("qwen/qwen3-32b"), None);
+
+        let mut f = AgentsFile::default();
+        f.providers.push(p);
+        f.providers.push(Provider::new("Plain", ApiKind::OpenAiCompletions, "https://example.test/v1"));
+        f.save(Some(&path)).expect("saved");
+        let raw = std::fs::read_to_string(&path).expect("read");
+        assert!(raw.contains("\"modelEfforts\""), "non-empty modelEfforts should serialize");
+        assert_eq!(raw.matches("\"modelEfforts\"").count(), 1, "empty modelEfforts should be skipped");
+
+        let (back, err) = AgentsFile::load(Some(&path));
+        assert!(err.is_none());
+        assert_eq!(
+            back.providers[0].model_thinking_choices("deepseek/deepseek-v4.1-flash"),
+            &[Reasoning::Auto, Reasoning::Off, Reasoning::Low, Reasoning::High]
+        );
+        assert!(back.providers[0].model_thinking_choices("qwen/qwen3-32b").is_empty());
+        assert!(back.providers[1].model_efforts.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

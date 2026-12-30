@@ -1638,6 +1638,56 @@ fn model_chip_opens_with_space_and_enters_submenu_with_enter() {
 }
 
 #[test]
+fn model_chip_navigates_up_and_down_in_model_menu_and_effort_submenu() {
+    use egui::Key;
+    use egui::accesskit::{HasPopup, Role};
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning};
+
+    let mut openrouter = Provider::new("OpenRouter", ApiKind::OpenAiCompletions, "https://openrouter.ai/api/v1");
+    openrouter.models = vec!["qwen/qwen3-coder".into(), "anthropic/claude-sonnet-5.6".into(), "openai/gpt-5.5".into()];
+    openrouter.model = "openai/gpt-5.5".into();
+    openrouter.reasoning = Reasoning::High;
+    let mut u = model_chip_ui(openrouter);
+
+    let chip_id = model_chip_node(&mut u).and_then(|c| model_chip_widget_id(&u, &c));
+    assert!(chip_id.is_some(), "model chip widget id missing");
+    let Some(chip_id) = chip_id else { return };
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "open model menu");
+    let open_nodes = model_chip_nodes(&mut u);
+    let coder = find_menu_item(&open_nodes, "qwen/qwen3-coder");
+    assert_eq!(coder.map(egui::accesskit::Node::role), Some(Role::MenuItemCheckBox));
+    assert_ne!(coder.and_then(egui::accesskit::Node::has_popup), Some(HasPopup::Menu));
+    for name in ["anthropic/claude-sonnet-5.6", "openai/gpt-5.5"] {
+        assert_eq!(find_menu_item(&open_nodes, name).and_then(egui::accesskit::Node::has_popup), Some(HasPopup::Menu), "{name}");
+    }
+
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "openai/gpt-5.5", "initial focus should land on active last row");
+    for (key, expected) in
+        [(Key::ArrowUp, "anthropic/claude-sonnet-5.6"), (Key::ArrowUp, "qwen/qwen3-coder"), (Key::ArrowDown, "anthropic/claude-sonnet-5.6")]
+    {
+        model_chip_press(&mut u, key);
+        assert_eq!(crate::a11y::focused_name(&u.ctx), expected, "{key:?} in model menu");
+    }
+
+    model_chip_press(&mut u, Key::ArrowRight);
+    let sub = assert_submenu_state(&mut u, "anthropic/claude-sonnet-5.6", true, "open sonnet submenu");
+    assert!(!sub.iter().any(|n| n.label() == Some("None")), "sonnet 5.6 submenu must omit None");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Auto", "ArrowRight should immediately focus Auto");
+    for (key, expected) in
+        [(Key::ArrowDown, "Low"), (Key::ArrowDown, "Medium"), (Key::ArrowDown, "High"), (Key::ArrowUp, "Medium"), (Key::ArrowUp, "Low")]
+    {
+        model_chip_press(&mut u, key);
+        assert_eq!(crate::a11y::focused_name(&u.ctx), expected, "{key:?} in effort submenu");
+    }
+
+    model_chip_press(&mut u, Key::Enter);
+    assert_chip_closed_and_focused(&mut u, chip_id, "after selecting Low");
+    let active = u.app.chat.agents.active().map(|p| (p.model.clone(), p.reasoning));
+    assert_eq!(active, Some(("anthropic/claude-sonnet-5.6".to_string(), Reasoning::Low)));
+    assert_chip_label(&mut u, "anthropic/claude-sonnet-5.6", Some("Low"), "after selecting Low");
+}
+
+#[test]
 fn anthropic_model_chip_omits_effort_and_submenus() {
     use egui::Key;
     use egui::accesskit::{HasPopup, Role, Toggled};

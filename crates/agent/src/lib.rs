@@ -25,6 +25,7 @@ pub mod skills;
 pub mod sse;
 pub mod tools;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -323,28 +324,99 @@ pub fn sized_for_requests(provider: &Provider, system: &str) -> Provider {
     session::sized(provider, reported, system.len())
 }
 
-/// The model ids an endpoint lists (`GET {base}/models`).
-pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
+/// A provider's `/models` catalog: model ids plus any per-model thinking effort capabilities
+/// advertised by the endpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelCatalog {
+    pub models: Vec<String>,
+    pub efforts: BTreeMap<String, Vec<config::Reasoning>>,
+}
+
+/// The model ids and advertised thinking effort capabilities an endpoint lists (`GET {base}/models`).
+pub fn list_model_catalog(provider: &Provider) -> Result<ModelCatalog, String> {
     if let Some(kind) = provider.kind.cli_kind() {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(listed) = craft_agent::cli::models(kind) {
-            return Ok(listed);
+            return Ok(ModelCatalog { models: listed, efforts: BTreeMap::new() });
         }
         let _ = kind;
         return Err(format!("{} keeps its own model list", provider.kind.label()));
     }
     let v = fetch_models(&http::Http::new(), provider)?;
-    let mut ids: Vec<String> = v
-        .get("data")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string)).collect())
-        .unwrap_or_default();
+    catalog_in(&v, provider.kind)
+}
+
+/// The model ids an endpoint lists (`GET {base}/models`).
+pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
+    list_model_catalog(provider).map(|c| c.models)
+}
+
+fn catalog_in(list: &Value, kind: ApiKind) -> Result<ModelCatalog, String> {
+    let mut ids = Vec::new();
+    let mut efforts = BTreeMap::new();
+    if let Some(entries) = list.get("data").and_then(Value::as_array) {
+        for entry in entries {
+            let Some(id) = entry.get("id").and_then(Value::as_str) else { continue };
+            ids.push(id.to_string());
+            if kind == ApiKind::OpenAiCompletions
+                && !id.trim().is_empty()
+                && let Some(choices) = efforts_from_model(entry)
+            {
+                efforts.insert(id.trim().to_string(), choices);
+            }
+        }
+    }
     ids.sort();
     ids.dedup();
     if ids.is_empty() {
         return Err("the endpoint listed no models; type the model id instead".into());
     }
-    Ok(ids)
+    Ok(ModelCatalog { models: ids, efforts })
+}
+
+fn efforts_from_model(entry: &Value) -> Option<Vec<config::Reasoning>> {
+    use config::Reasoning;
+    let supported_params = entry.get("supported_parameters").and_then(Value::as_array);
+    let reasoning_obj = entry.get("reasoning").and_then(Value::as_object);
+    if supported_params.is_none() && reasoning_obj.is_none() {
+        return None;
+    }
+    if let Some(params) = supported_params
+        && !params.iter().any(|p| p.as_str() == Some("reasoning_effort"))
+    {
+        return Some(Vec::new());
+    }
+    let Some(reasoning) = reasoning_obj else {
+        return Some(Vec::new());
+    };
+    let mandatory = reasoning.get("mandatory").and_then(Value::as_bool).unwrap_or(false);
+    match reasoning.get("supported_efforts") {
+        None => Some(Vec::new()),
+        Some(Value::Null) => Some(if mandatory { Reasoning::CHOICES_NO_OFF } else { Reasoning::CHOICES }.to_vec()),
+        Some(Value::Array(arr)) => {
+            let has = |name: &str| arr.iter().any(|v| v.as_str() == Some(name));
+            let mut choices = Vec::new();
+            if !mandatory && has("none") {
+                choices.push(Reasoning::Off);
+            }
+            if has("low") {
+                choices.push(Reasoning::Low);
+            }
+            if has("medium") {
+                choices.push(Reasoning::Medium);
+            }
+            if has("high") {
+                choices.push(Reasoning::High);
+            }
+            if choices.is_empty() {
+                Some(Vec::new())
+            } else {
+                choices.insert(0, Reasoning::Auto);
+                Some(choices)
+            }
+        }
+        Some(_) => Some(Vec::new()),
+    }
 }
 
 /// The limits an endpoint reports for one model, in tokens; `None` where it reports none.
@@ -476,5 +548,90 @@ mod model_limits_tests {
         assert_eq!(limits_in(&list, "zero"), ModelLimits::default());
         assert_eq!(limits_in(&list, "missing"), ModelLimits::default());
         assert_eq!(limits_in(&json!({"error": "no"}), "plain"), ModelLimits::default());
+    }
+}
+
+#[cfg(test)]
+mod model_catalog_tests {
+    use super::{ApiKind, catalog_in, config::Reasoning};
+    use serde_json::json;
+
+    #[test]
+    fn catalog_in_reads_advertised_reasoning_efforts_for_openai_compatible_providers() {
+        let list = json!({"data": [
+            {
+                "id": "anthropic/claude-sonnet-5.6",
+                "supported_parameters": ["reasoning_effort"],
+                "reasoning": {"mandatory": true, "supported_efforts": ["max", "xhigh", "high", "medium", "low"]}
+            },
+            {
+                "id": "anthropic/claude-sonnet-4.6",
+                "supported_parameters": ["reasoning_effort"],
+                "reasoning": {"mandatory": false, "supported_efforts": ["max", "high", "medium", "low", "none"]}
+            },
+            {
+                "id": "anthropic/claude-sonnet-4.5",
+                "supported_parameters": ["temperature", "tools"]
+            },
+            {
+                "id": "qwen/qwen3-coder",
+                "supported_parameters": ["tools"]
+            },
+            {
+                "id": "qwen/qwen3.8-27b",
+                "supported_parameters": ["reasoning_effort"],
+                "reasoning": {"mandatory": false, "supported_efforts": ["xhigh", "medium", "low", "none"]}
+            },
+            {
+                "id": "deepseek/deepseek-v4.1-flash",
+                "supported_parameters": ["reasoning_effort"],
+                "reasoning": {"mandatory": false, "supported_efforts": ["max", "high", "low", "none"]}
+            },
+            {
+                "id": "openrouter/auto",
+                "supported_parameters": ["reasoning_effort"]
+            },
+            {
+                "id": "null-optional",
+                "supported_parameters": ["reasoning_effort"],
+                "reasoning": {"mandatory": false, "supported_efforts": null}
+            },
+            {
+                "id": "null-mandatory",
+                "supported_parameters": ["reasoning_effort"],
+                "reasoning": {"mandatory": true, "supported_efforts": null}
+            },
+            {
+                "id": "gpt-4.1"
+            }
+        ]});
+
+        let catalog = catalog_in(&list, ApiKind::OpenAiCompletions);
+        assert!(catalog.is_ok(), "expected valid catalog: {catalog:?}");
+        let Ok(catalog) = catalog else { return };
+        assert_eq!(
+            catalog.efforts.get("anthropic/claude-sonnet-5.6").map(Vec::as_slice),
+            Some(&[Reasoning::Auto, Reasoning::Low, Reasoning::Medium, Reasoning::High][..])
+        );
+        assert_eq!(catalog.efforts.get("anthropic/claude-sonnet-4.6").map(Vec::as_slice), Some(Reasoning::CHOICES));
+        assert_eq!(catalog.efforts.get("anthropic/claude-sonnet-4.5").map(Vec::as_slice), Some(&[][..]));
+        assert_eq!(catalog.efforts.get("qwen/qwen3-coder").map(Vec::as_slice), Some(&[][..]));
+        assert_eq!(
+            catalog.efforts.get("qwen/qwen3.8-27b").map(Vec::as_slice),
+            Some(&[Reasoning::Auto, Reasoning::Off, Reasoning::Low, Reasoning::Medium][..])
+        );
+        assert_eq!(
+            catalog.efforts.get("deepseek/deepseek-v4.1-flash").map(Vec::as_slice),
+            Some(&[Reasoning::Auto, Reasoning::Off, Reasoning::Low, Reasoning::High][..])
+        );
+        assert_eq!(catalog.efforts.get("openrouter/auto").map(Vec::as_slice), Some(&[][..]));
+        assert_eq!(catalog.efforts.get("null-optional").map(Vec::as_slice), Some(Reasoning::CHOICES));
+        assert_eq!(catalog.efforts.get("null-mandatory").map(Vec::as_slice), Some(Reasoning::CHOICES_NO_OFF));
+        assert!(!catalog.efforts.contains_key("gpt-4.1"), "entries without metadata must fall back to static heuristics");
+
+        let anthropic_catalog = catalog_in(&list, ApiKind::AnthropicMessages);
+        assert!(anthropic_catalog.is_ok(), "expected valid anthropic catalog: {anthropic_catalog:?}");
+        let Ok(anthropic_catalog) = anthropic_catalog else { return };
+        assert!(anthropic_catalog.efforts.is_empty());
     }
 }

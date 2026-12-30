@@ -253,7 +253,7 @@ type ReplyForward = (Receiver<ControlReply>, Sender<Result<Value, String>>, Opti
 /// A model list being fetched: the provider it belongs to and the thread's answer.
 /// A model list being fetched: the connection's row, what identified it then (a row removed
 /// meanwhile moves the others up), and the answer on its way.
-type ModelFetch = (usize, String, Receiver<Result<Vec<String>, String>>);
+type ModelFetch = (usize, String, Receiver<Result<figcraft_agent::ModelCatalog, String>>);
 
 /// What identifies a connection for a model list: its kind, address and name.
 fn fetch_identity(p: &Provider) -> String {
@@ -1397,9 +1397,10 @@ impl Chat {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = figcraft_agent::list_models(&provider).map(|models| {
-                provider.model = figcraft_agent::pick_model(prefer, &models).unwrap_or_default();
-                provider.models = models;
+            let result = figcraft_agent::list_model_catalog(&provider).map(|catalog| {
+                provider.model = figcraft_agent::pick_model(prefer, &catalog.models).unwrap_or_default();
+                provider.models = catalog.models;
+                provider.model_efforts = catalog.efforts;
                 provider
             });
             let _ = tx.send(result);
@@ -1448,10 +1449,11 @@ impl Chat {
         let Some((index, identity, rx)) = &self.fetching else { return };
         let index = *index;
         match rx.try_recv() {
-            Ok(Ok(models)) => {
+            Ok(Ok(catalog)) => {
                 // Only to the connection that asked: a row removed meanwhile moved the others.
                 if let Some(p) = self.agents.providers.get_mut(index).filter(|p| fetch_identity(p) == *identity) {
-                    p.models = models;
+                    p.models = catalog.models;
+                    p.model_efforts = catalog.efforts;
                 }
                 self.fetching = None;
                 self.save();
@@ -1472,7 +1474,7 @@ impl Chat {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(figcraft_agent::list_models(&p));
+            let _ = tx.send(figcraft_agent::list_model_catalog(&p));
             ctx.request_repaint();
         });
         self.fetching = Some((index, identity, rx));
@@ -2018,10 +2020,14 @@ impl Chat {
         let resp = resp.on_hover_text(&full);
         let current = p.model.clone();
         let cli = p.kind.is_cli();
-        let mut models: Vec<(String, &'static [Reasoning], Option<Reasoning>)> =
-            p.models.iter().filter(|m| !m.trim().is_empty()).map(|m| (m.clone(), p.model_thinking_choices(m), p.effective_reasoning(m))).collect();
+        let mut models: Vec<(String, Vec<Reasoning>, Option<Reasoning>)> = p
+            .models
+            .iter()
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| (m.clone(), p.model_thinking_choices(m).to_vec(), p.effective_reasoning(m)))
+            .collect();
         if !current.trim().is_empty() && !models.iter().any(|(id, _, _)| id == &current) {
-            models.insert(0, (current.clone(), p.model_thinking_choices(&current), p.effective_reasoning(&current)));
+            models.insert(0, (current.clone(), p.model_thinking_choices(&current).to_vec(), p.effective_reasoning(&current)));
         }
         let has_submenus = models.iter().any(|(_, choices, _)| !choices.is_empty());
         let others: Vec<(usize, String)> = self
@@ -2306,7 +2312,11 @@ impl Chat {
             field_label(ui, tr("Endpoint"));
             inset(ui, |ui| {
                 if let Some(v) = widgets::text_field(ui, ui.scope_id().with("agent-url"), &p.base_url, width, "https://…") {
-                    p.base_url = v.trim().trim_end_matches('/').to_string();
+                    let next = v.trim().trim_end_matches('/').to_string();
+                    if next != p.base_url {
+                        p.base_url = next;
+                        p.model_efforts.clear();
+                    }
                     save = true;
                 }
             });
@@ -2332,7 +2342,7 @@ impl Chat {
             }
         });
         if !p.kind.is_cli() {
-            let supported = p.model_thinking_choices(&p.model);
+            let supported = p.model_thinking_choices(&p.model).to_vec();
             if !supported.is_empty() {
                 field_label(ui, tr("Reasoning"));
                 inset(ui, |ui| {

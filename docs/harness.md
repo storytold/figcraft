@@ -494,18 +494,24 @@ sees or replies. One pass per turn, so the cost is one extra request with one im
 ## Reasoning effort
 
 For OpenAI-compatible API-key models that support configurable effort, the composer's model chip
-opens a per-model **Thinking effort** submenu listing only the levels that model supports (for
-example Auto, None, Low, Medium and High on `gpt-5.1+`, `gpt-6-sol`, `gpt-6.1-terra`,
-`deepseek-flash` and `gemini-2.5` Flash; Auto, Low, Medium and High on `o1`/`o3`/`o4-mini`, base
-`gpt-5`, `gpt-5.*-codex`, `gpt-6.1-sol`, `gpt-6.2-astra`, `gpt-oss`, `gemini-2.5-pro` and
-`gemini-3` whose APIs reject `"none"`; Auto, Medium and High on `gpt-5.*-pro`; and Auto and High
-on `gpt-5-pro`). Picking a
+opens a per-model **Thinking effort** submenu listing only the levels that model supports. When the
+endpoint's `/models` catalog advertises capabilities (such as OpenRouter's `supported_parameters`
+and `reasoning.supported_efforts`), those entries are authoritative (and an advertised model with no
+`reasoning_effort` support stays a direct item). Otherwise FigCraft falls back to model-id
+heuristics (for example Auto, None, Low, Medium and High on `gpt-5.1+`, `gpt-6-sol`, `gpt-6.1-terra`,
+`deepseek-flash`, `gemini-2.5` Flash, and OpenAI-compatible `claude-sonnet-4.6`/`claude-haiku-5*`;
+Auto, Low, Medium and High on `o1`/`o3`/`o4-mini`, base `gpt-5`, `gpt-5.*-codex`, `gpt-6.1-sol`,
+`gpt-6.2-astra`, `gpt-oss`, `gemini-2.5-pro`, `gemini-3`, `qwen3.8-max`, and OpenAI-compatible
+`claude-sonnet-5.5+`/`claude-opus-5.5+`/`claude-fable-5*`/`claude-mythos-5*`; Auto, Medium and
+High on `gpt-5.*-pro`; and Auto and High on `gpt-5-pro`). Picking a
 level sets the model and effort together and shows `Model · Effort ▾` on the chip when non-Auto;
 Connections › Advanced exposes the same choices for the active model. Models without configurable
-effort (such as `gpt-4.1` and `gpt-4o`) stay direct checkable items in the model menu and omit
-`reasoning_effort` on requests, even if another model previously used a non-Auto effort. The
-Anthropic adapter leaves the provider's own default alone, and command-line subscriptions (Claude
-Code, Codex, OpenCode) stay direct model choices until CLI effort forwarding is enabled.
+effort (such as `gpt-4.1`, `gpt-4o`, `*-chat`, `*-coder`, `*-instruct`, `*-embed`, `*-rerank`,
+`*-safeguard`, `gpt-6*-cyber`, and earlier `claude-*`) stay direct checkable items in the model
+menu and omit `reasoning_effort` on requests, even if another model previously used a non-Auto
+effort. The Anthropic adapter leaves the provider's own default alone, and command-line
+subscriptions (Claude Code, Codex, OpenCode) stay direct model choices until CLI effort forwarding
+is enabled.
 
 Some reasoning models (OpenAI's GPT-6 family, for one) take the agent's tools on Chat Completions
 only with `reasoning_effort` set to `"none"`, and answer anything else with a 400 that says so.
