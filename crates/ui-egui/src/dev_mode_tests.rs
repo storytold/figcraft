@@ -641,3 +641,49 @@ fn the_annotation_button_shows_in_developer_mode_and_chooses_the_tool() {
     }
     assert_eq!(button(&mut u).unwrap().toggled(), Some(egui::accesskit::Toggled::False));
 }
+
+#[test]
+fn focus_arrows_step_through_ready_frames_without_moving_the_buttons() {
+    let mut s = Session::new();
+    for i in 0..11 {
+        let name = if i == 0 { "A".to_owned() } else { format!("{} {i}", "Checkout ".repeat(10)) };
+        let f = id(&s.execute("frame.create", &json!({"x": i * 400, "y": 0, "width": 300, "height": 400, "name": name})).unwrap());
+        if i != 1 {
+            s.execute("node.set", &json!({"id": f, "props": {"devStatus": "readyForDev"}})).unwrap();
+        }
+    }
+    s.execute("view.devMode", &json!({})).unwrap();
+    let first = s.execute("dev.focus", &json!({"direction":"next"})).unwrap()["id"].clone();
+    let last = s.execute("dev.focus", &json!({"direction":"previous"})).unwrap()["id"].clone();
+    s.execute("dev.focus", &json!({"id": first})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.ctx.enable_accesskit();
+    let buttons = |u: &mut crate::layers_drag_tests::Ui| {
+        idle(u, 3);
+        let nodes = tree(u);
+        ["Previous ready for dev", "Next ready for dev"]
+            .map(|label| centre(nodes.iter().find(|n| n.role() == Role::Button && n.label() == Some(label)).expect(label)))
+    };
+    let press = |u: &mut crate::layers_drag_tests::Ui, key, modifiers| {
+        let k = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        u.frame_with(vec![k(true), k(false)], modifiers);
+    };
+    let start = buttons(&mut u);
+    press(&mut u, Key::ArrowLeft, egui::Modifiers::SHIFT);
+    assert_eq!(u.app.inspect()["devFocus"], first);
+    press(&mut u, Key::ArrowLeft, egui::Modifiers::NONE);
+    assert_eq!(u.app.inspect()["devFocus"], last);
+    assert_eq!(buttons(&mut u), start, "both arrow targets stay put across the wrap");
+    press(&mut u, Key::ArrowRight, egui::Modifiers::NONE);
+    assert_eq!(u.app.inspect()["devFocus"], first);
+    u.app.run("tool.annotation", json!({"id":first}));
+    idle(&mut u, 2);
+    assert!(u.ctx.text_edit_focused());
+    press(&mut u, Key::ArrowRight, egui::Modifiers::NONE);
+    assert_eq!(u.app.inspect()["devFocus"], first, "typing owns the arrows");
+    press(&mut u, Key::Escape, egui::Modifiers::NONE);
+    idle(&mut u, 2);
+    u.app.run("dev.unfocus", json!({}));
+    press(&mut u, Key::ArrowRight, egui::Modifiers::NONE);
+    assert!(u.app.inspect()["devFocus"].is_null());
+}
