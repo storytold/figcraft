@@ -22,6 +22,7 @@ MIT OR Apache-2.0. The optional libraries below are for use in documents.
 | Language | Catalog | Notes |
 |---|---|---|
 | Japanese (`ja`) | `crates/ui-egui/locales/ja.toml` | Machine-drafted, then completed with AI assistance; native-speaker review still pending; stays a draft until a maintainer approves it. Written clean-room from the English catalog's meaning. |
+| Persian (`fa`) | `crates/ui-egui/locales/fa.toml` | Machine-drafted with AI assistance from FigCraft's English catalog and engine command labels; written clean-room, no proprietary localisation consulted; native-speaker review and maintainer approval pending. |
 
 ## Icon libraries downloaded on request
 

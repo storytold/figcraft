@@ -249,6 +249,7 @@ pub struct DocState {
     // A source-specific generation: read-only commands and checkpoints also advance revision,
     // but must not invalidate an immutable captured export.
     source_revision: u64,
+    layer_selection_revision: u64,
     pub view: ViewState,
     pub interaction: Option<Interaction>,
     pub text_edit: Option<TextEdit>,
@@ -377,6 +378,7 @@ impl DocState {
             path,
             revision: 1,
             source_revision: 0,
+            layer_selection_revision: 0,
             view: ViewState::default(),
             interaction: None,
             text_edit: None,
@@ -635,6 +637,16 @@ impl DocState {
     /// Unlike revision this generation excludes successful reads and metadata-only checkpoints.
     pub fn source_revision(&self) -> u64 {
         self.source_revision
+    }
+
+    /// For work tied to selected layers, even if the same layers are reselected between polls.
+    /// Compare only for equality: a command can also go through the selection setter.
+    pub fn source_and_selection_revision(&self) -> (u64, u64) {
+        (self.source_revision(), self.layer_selection_revision)
+    }
+
+    pub(crate) fn note_layer_selection_change(&mut self) {
+        self.layer_selection_revision = self.layer_selection_revision.wrapping_add(1);
     }
 
     pub(crate) fn note_source_change(&mut self) {

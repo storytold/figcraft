@@ -35,6 +35,8 @@ struct Script {
     invited: u32,
     /// Asked to open a private session to other networks, or to close it.
     outside: Vec<bool>,
+    /// The router lost what is open, and the transport knows.
+    lost: bool,
     /// Why the transport can't open it the next time it is asked to.
     cant_open: Option<String>,
     answered: Vec<(u64, u32, bool)>,
@@ -137,11 +139,13 @@ impl LiveLink for Link {
             return Err(why);
         }
         s.outside.push(open);
+        s.lost = false;
         // As the transport numbers them: each time it is asked to open.
         Ok(s.outside.iter().filter(|on| **on).count() as u32)
     }
     fn readdress(&mut self, _: u64, link: &str) -> Option<(WayIn, Option<WayIn>)> {
-        let open = self.0.lock().unwrap().outside.last() == Some(&true);
+        let s = self.0.lock().unwrap();
+        let open = s.outside.last() == Some(&true) && !s.lost;
         let (from, to) = if open { ("192.168.1.20", "81.2.69.160") } else { ("81.2.69.160", "192.168.1.20") };
         let way = |link: String| WayIn { url: mock_url(&link), link };
         Some((way(link.replace(from, to)), open.then(|| way(link.replace(to, from)))))

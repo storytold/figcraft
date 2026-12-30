@@ -73,7 +73,8 @@ pub fn variant_name(pairs: &BTreeMap<String, String>, order: &[String]) -> Strin
 /// Variant properties of a set: property → values, in first-seen order.
 pub fn variant_options(doc: &Document, set: NodeId) -> Vec<(String, Vec<String>)> {
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
-    for c in doc.node(set).map(|s| s.children.clone()).unwrap_or_default() {
+    // Only variants name options: a plain layer called "State=Pill" in the set is none.
+    for c in variants_in(doc, set) {
         let Some(cn) = doc.node(c) else { continue };
         for kv in cn.name.split(',') {
             let Some((k, v)) = kv.split_once('=') else { continue };
@@ -103,14 +104,50 @@ pub fn variants_with(doc: &Document, set: NodeId, prop: &str, value: &str) -> Ve
         .collect()
 }
 
+/// The variant of `set` that the property values `bound` (variables' values) ask for, chosen the
+/// same way whichever variant an instance shows now, so a refresh settles and never flips between
+/// two variants that each match some of them: the one matching the most values; of those, the one
+/// matching the first properties in the order the set lists them; then the one that keeps the most
+/// of the other properties of `current`; then `current` itself, then the first in layer order. A
+/// value that no variant has is skipped by the caller.
+pub fn find_variant_bound(doc: &Document, set: NodeId, bound: &BTreeMap<String, String>, current: NodeId) -> Option<NodeId> {
+    let order: Vec<String> = variant_options(doc, set).into_iter().map(|(name, _)| name).collect();
+    let now = doc.node(current).map(|n| variant_props(&n.name)).unwrap_or_default();
+    let key = |c: NodeId| {
+        let props = doc.node(c).map(|n| variant_props(&n.name)).unwrap_or_default();
+        let matches: Vec<bool> = order.iter().filter(|o| bound.contains_key(*o)).map(|o| props.get(o) == bound.get(o)).collect();
+        let matched = matches.iter().filter(|m| **m).count();
+        let kept = now.iter().filter(|(k, v)| !bound.contains_key(*k) && props.get(*k) == Some(*v)).count();
+        (matched, matches, kept, c == current)
+    };
+    let mut best = None;
+    for c in variants_in(doc, set) {
+        let k = key(c);
+        if best.as_ref().is_none_or(|(_, b)| k > *b) {
+            best = Some((c, k));
+        }
+    }
+    best.map(|(c, _)| c)
+}
+
+/// The variants of `set`: its component children, in layer order (a plain layer named like a
+/// variant is not one).
+fn variants_in(doc: &Document, set: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    doc.node(set)
+        .map(|s| s.children.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .copied()
+        .filter(|c| doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. })))
+}
+
 /// The variant in `set` matching `wanted` best: all given properties equal, or else the most.
 pub fn find_variant(doc: &Document, set: NodeId, wanted: &BTreeMap<String, String>) -> Option<NodeId> {
-    let s = doc.node(set)?;
     let score = |c: &NodeId| doc.node(*c).map(|n| variant_props(&n.name)).map(|p| wanted.iter().filter(|(k, v)| p.get(*k) == Some(*v)).count());
-    if let Some(exact) = s.children.iter().copied().find(|c| score(c) == Some(wanted.len())) {
+    if let Some(exact) = variants_in(doc, set).find(|c| score(c) == Some(wanted.len())) {
         return Some(exact);
     }
-    s.children.iter().copied().filter(|c| score(c).is_some()).max_by_key(|c| score(c).unwrap_or(0))
+    variants_in(doc, set).filter(|c| score(c).is_some()).max_by_key(|c| score(c).unwrap_or(0))
 }
 
 /// The variant in `set` with every `given` value that keeps the most of `wanted` (the first on a
@@ -118,14 +155,14 @@ pub fn find_variant(doc: &Document, set: NodeId, wanted: &BTreeMap<String, Strin
 /// [`find_variant`] of `wanted` when no variant has all of `given`.
 pub fn find_variant_keeping(doc: &Document, set: NodeId, given: &BTreeMap<String, String>, wanted: &BTreeMap<String, String>) -> Option<NodeId> {
     let mut best: Option<(usize, NodeId)> = None;
-    for c in &doc.node(set)?.children {
-        let Some(p) = doc.node(*c).map(|n| variant_props(&n.name)) else { continue };
+    for c in variants_in(doc, set) {
+        let Some(p) = doc.node(c).map(|n| variant_props(&n.name)) else { continue };
         if !given.iter().all(|(k, v)| p.get(k) == Some(v)) {
             continue;
         }
         let score = wanted.iter().filter(|(k, v)| p.get(*k) == Some(*v)).count();
         if best.is_none_or(|(b, _)| score > b) {
-            best = Some((score, *c));
+            best = Some((score, c));
         }
     }
     best.map(|(_, c)| c).or_else(|| find_variant(doc, set, wanted))

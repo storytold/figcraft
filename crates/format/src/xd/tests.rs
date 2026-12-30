@@ -476,3 +476,125 @@ fn a_skipped_twin_past_the_limit_still_leaves_text_unlinked() {
     assert_eq!(named(&doc, "Title").styles.text, None, "the skipped twin makes the match ambiguous");
     assert_eq!(named(&doc, "Text").styles.text.as_deref(), Some("xd-text-1"), "unique matches still link");
 }
+
+/// Regular 16 px text with `frame`, `raw` text and styled ranges `ranges`, its first baseline 13 px down.
+fn plain_text(name: &str, frame: Value, raw: &str, ranges: Value) -> Value {
+    json!({"type": "text", "name": name, "transform": at(20.0, 30.0), "meta": {"ux": {"rangedStyles": ranges}},
+        "style": {"fill": solid(0, 0, 0), "font": {"family": "Sans", "style": "Regular", "size": 16}},
+        "text": {"frame": frame, "paragraphs": [{"lines": [[{"x": 0, "y": 13, "from": 0, "to": 1}]]}], "rawText": raw}})
+}
+
+fn text_of<'d>(doc: &'d Document, name: &str) -> &'d figcraft_doc::TextData {
+    let NodeKind::Text(t) = &named(doc, name).kind else { panic!("not text") };
+    t
+}
+
+#[test]
+fn auto_height_text_keeps_its_width() {
+    let layers = json!([plain_text("Body", json!({"type": "autoHeight", "width": 120}), "A paragraph that wraps", json!([]))]);
+    let (doc, _) = import(&one_board(0.0, 0.0, layers, json!({})), "x").unwrap();
+    assert_eq!(text_of(&doc, "Body").auto_resize, figcraft_doc::TextAutoResize::Height);
+    assert_eq!(named(&doc, "Body").width, 120.0);
+}
+
+#[test]
+fn line_breaks_and_raised_text_keep_their_ranges() {
+    use figcraft_doc::TextPosition::{None, Subscript, Superscript};
+    let range = |length: u32, script: &str| json!({"length": length, "fontFamily": "Sans", "fontSize": 16, "textScript": script});
+    let ranges = json!([range(6, "none"), range(1, "superscript"), range(1, "none"), range(1, "subscript")]);
+    let layers = json!([plain_text("Note", json!({"type": "area", "width": 200, "height": 60}), "One\rTw1H2", ranges)]);
+    let (doc, _) = import(&one_board(0.0, 0.0, layers, json!({})), "x").unwrap();
+    let t = text_of(&doc, "Note");
+    assert_eq!(t.characters, "One\nTw1H2");
+    let positions: Vec<_> = (0..t.char_count()).map(|i| t.style_at(i).position).collect();
+    assert_eq!(positions, [None, None, None, None, None, None, Superscript, None, Subscript]);
+}
+
+#[test]
+fn cropped_images_keep_their_zoom_and_offset() {
+    let photo = |name: &str, scale: f64, offset: f64, flip: bool| {
+        json!({"type": "shape", "name": name, "transform": at(0.0, 0.0),
+            "style": {"fill": {"type": "pattern", "pattern": {"width": 100, "height": 100, "meta": {"ux": {
+                "scaleBehavior": "cover", "uid": "abc123", "scale": scale, "offsetX": offset, "offsetY": 0, "flipX": flip}}}}},
+            "shape": {"type": "rect", "x": 0, "y": 0, "width": 200, "height": 100}})
+    };
+    let layers = json!([
+        photo("Zoomed", 2.0, 0.25, false),
+        photo("Whole", 1.0, 0.0, false),
+        photo("Flipped", 2.0, 0.25, true),
+        photo("Flipped whole", 1.0, 0.0, true)
+    ]);
+    let (doc, _) = import(&one_board(0.0, 0.0, layers, json!({})), "x").unwrap();
+    let image = |name: &str| {
+        let figcraft_doc::color::PaintKind::Image(i) = &named(&doc, name).fills[0].kind else { panic!("not an image") };
+        i.clone()
+    };
+    // Covering 200 × 100 makes the square image 200 px wide, 400 zoomed. Centred it starts at -100;
+    // the offset moves it a quarter of the 200 px, not of the zoomed 400: the box shows it from 50 to 250.
+    let [a, b, c, d, e, f] = image("Zoomed").crop.expect("a crop");
+    assert_eq!((e * 400.0, (a + e) * 400.0), (50.0, 250.0));
+    // Down, it is centred: 150 to 250 of 400.
+    assert_eq!((f * 400.0, (d + f) * 400.0), (150.0, 250.0));
+    assert_eq!((b, c), (0.0, 0.0));
+    assert_eq!(image("Whole").scale_mode, figcraft_doc::color::ImageScaleMode::Fill, "an image that isn't cropped still fills any box");
+    // Flipped, the image is mirrored where it stands: the box shows it from 350 back to 150.
+    let [a, _, _, d2, e, f2] = image("Flipped").crop.expect("a crop");
+    assert_eq!((e * 400.0, (a + e) * 400.0), (350.0, 150.0));
+    assert_eq!((d2, f2), (d, f), "nothing changes down");
+    let [a, _, _, _, e, _] = image("Flipped whole").crop.expect("a crop");
+    assert_eq!((e, a + e), (1.0, 0.0));
+}
+
+#[test]
+fn gradients_kept_in_the_layer_come_across() {
+    let stops = json!([{"offset": 0, "color": {"mode": "RGB", "value": {"r": 255, "g": 0, "b": 0}}},
+        {"offset": 1, "color": {"mode": "RGB", "value": {"r": 255, "g": 0, "b": 0}, "alpha": 0}}]);
+    let layers = json!([{"type": "shape", "name": "Fade", "transform": at(0.0, 0.0),
+        "style": {"fill": {"type": "gradient", "gradient": {"x1": 0, "y1": 0, "x2": 1, "y2": 0,
+            "meta": {"ux": {"gradientResources": {"type": "linear", "stops": stops}}}}}},
+        "shape": {"type": "rect", "x": 0, "y": 0, "width": 200, "height": 40}}]);
+    let (doc, warnings) = import(&one_board(0.0, 0.0, layers, json!({})), "x").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let figcraft_doc::color::PaintKind::Gradient(g) = &named(&doc, "Fade").fills[0].kind else { panic!("not a gradient") };
+    assert!(g.stops[0].color.a > g.stops[1].color.a, "{:?}", g.stops);
+}
+
+#[test]
+fn filled_open_paths_are_closed() {
+    let path = |name: &str, style: Value| {
+        // Two open outlines, the first ending just off its start.
+        json!({"type": "shape", "name": name, "transform": at(0.0, 0.0), "style": style,
+            "shape": {"type": "path", "path": "M 40 0 L 0 0 L 0 40 L 40.01 0 M 60 0 L 80 0 L 80 20"}})
+    };
+    let line = json!({"type": "solid", "color": {"mode": "RGB", "value": {"r": 0, "g": 0, "b": 0}}, "width": 2});
+    let loops = |layer: Value| {
+        let (doc, warnings) = import(&one_board(0.0, 0.0, json!([layer]), json!({})), "x").unwrap();
+        let NodeKind::Vector { network } = &named(&doc, "P").kind else { panic!("not a vector") };
+        (network.regions.iter().map(|r| r.loops.len()).sum::<usize>(), warnings.iter().any(|w| w.contains("closing edge")))
+    };
+    assert_eq!(loops(path("P", json!({"fill": solid(0, 0, 0)}))), (2, false), "both outlines fill");
+    assert_eq!(loops(path("P", json!({"stroke": line}))), (0, false), "a path without a fill stays open");
+    assert_eq!(loops(path("P", json!({"fill": solid(0, 0, 0), "stroke": line}))), (2, true), "the extra stroke is reported");
+}
+
+#[test]
+fn only_the_closing_paragraph_break_is_dropped() {
+    let layer = |raw: &str| json!([plain_text("Note", json!({"type": "area", "width": 200, "height": 60}), raw, json!([]))]);
+    for raw in ["One\r", "One\r\n"] {
+        let (doc, _) = import(&one_board(0.0, 0.0, layer(raw), json!({})), "x").unwrap();
+        assert_eq!(text_of(&doc, "Note").characters, "One\n", "{raw:?}");
+    }
+}
+
+#[test]
+fn a_skipped_fill_leaves_its_path_open() {
+    let layer = json!([{"type": "shape", "name": "P", "transform": at(0.0, 0.0),
+        "style": {"fill": {"type": "gradient", "gradient": {"meta": {"ux": {"gradientResources": {"type": "radial", "stops": []}}}}},
+                  "stroke": {"type": "solid", "color": {"mode": "RGB", "value": {"r": 0, "g": 0, "b": 0}}, "width": 2}},
+        "shape": {"type": "path", "path": "M 0 0 L 40 0 L 40 40"}}]);
+    let (doc, warnings) = import(&one_board(0.0, 0.0, layer, json!({})), "x").unwrap();
+    let NodeKind::Vector { network } = &named(&doc, "P").kind else { panic!("not a vector") };
+    assert_eq!(network.segments.len(), 2, "no closing edge");
+    assert!(warnings.iter().any(|w| w.contains("gradients other than linear")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("closing edge")), "{warnings:?}");
+}

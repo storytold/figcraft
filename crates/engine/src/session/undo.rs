@@ -382,6 +382,9 @@ impl Session {
                 ds.note_source_change();
             }
             ds.doc = it.doc;
+            if ds.selection != it.selection {
+                ds.note_layer_selection_change();
+            }
             ds.selection = it.selection;
             ds.revision += 1;
             if let Some(click) = it.control_click {
@@ -825,6 +828,9 @@ impl Session {
                     ds.note_source_change();
                 }
                 ds.doc = saved.doc;
+                if ds.selection != saved.selection {
+                    ds.note_layer_selection_change();
+                }
                 ds.selection = saved.selection;
                 ds.page = saved.page;
                 ds.history.undo = saved.undo;

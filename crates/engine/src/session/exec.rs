@@ -705,8 +705,9 @@ impl Session {
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         let edit = !Arc::ptr_eq(&ds.doc, &bdoc) && ds.interaction.is_none();
         ds.revision += 1;
-        // A table cell picked with a click lasts only while the selection stays put.
+        // Some commands assign layers directly instead of calling set_selection.
         if ds.selection != bsel {
+            ds.note_layer_selection_change();
             self.tool.table_pick = Default::default();
         }
         if edit {

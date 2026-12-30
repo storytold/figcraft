@@ -210,11 +210,11 @@ fn execute<F: FnMut(&str, &Value) -> Result<Value>>(host: &mut F, frame: &Value)
     // centered auto-layout parent can reflow the original itself, and a
     // copy-only check would happily commit a twin that shoved its source.
     let source_node = host("node.get", &json!({"id": plan.frame_id, "fields": ["id", "type", "absoluteBounds"]}))?;
-    let sb = source_node.get("absoluteBounds").ok_or("the source frame came back without bounds")?;
-    let moved = (sb["x"].as_f64().unwrap_or(f64::NAN) - plan.bounds.0).abs() > 1.0
-        || (sb["y"].as_f64().unwrap_or(f64::NAN) - plan.bounds.1).abs() > 1.0
-        || (sb["width"].as_f64().unwrap_or(f64::NAN) - plan.bounds.2).abs() > 1.0
-        || (sb["height"].as_f64().unwrap_or(f64::NAN) - plan.bounds.3).abs() > 1.0;
+    let (x, y, width, height) = page_bounds(&source_node).ok_or("the source frame came back without bounds")?;
+    let moved = (x - plan.bounds.0).abs() > 1.0
+        || (y - plan.bounds.1).abs() > 1.0
+        || (width - plan.bounds.2).abs() > 1.0
+        || (height - plan.bounds.3).abs() > 1.0;
     if source_node["id"].as_u64() != Some(plan.frame_id) || moved {
         return Err("the source frame moved while its twin was being made — refusing to change anything".into());
     }
@@ -614,6 +614,20 @@ mod tests {
         let (calls, out) = run_with(&mut host, &frame_node());
         assert!(out.is_err(), "a moved source refuses (the rollback restores it)");
         assert_eq!(commands(&calls), ["edit.duplicate", "node.get", "node.get"], "no delete or rename happened");
+    }
+
+    #[test]
+    fn unreadable_source_bounds_refuse_before_pruning() {
+        let mut source = source_node();
+        source["absoluteBounds"]["x"] = Value::Null;
+        let mut host = |cmd: &str, params: &Value| match cmd {
+            "edit.duplicate" => Ok(dup_result()),
+            "node.get" => Ok(if params["id"] == 99 { copy_node() } else { source.clone() }),
+            _ => Ok(json!({})),
+        };
+        let (calls, out) = run_with(&mut host, &frame_node());
+        assert!(out.is_err(), "unreadable source bounds must refuse, got {:?}", commands(&calls));
+        assert_eq!(commands(&calls), ["edit.duplicate", "node.get", "node.get"]);
     }
 
     #[test]

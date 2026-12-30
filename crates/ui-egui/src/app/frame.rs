@@ -429,7 +429,7 @@ impl FigApp {
         let t = theme::Tokens::get(ui.ctx());
         side.exact_size(crate::layers::RAIL_WIDTH)
             .resizable(false)
-            .frame(egui::Frame::NONE.fill(t.panel).stroke(egui::Stroke::new(1.0, t.border)))
+            .frame(egui::Frame::NONE.fill(t.panel))
             .show(ui, |ui| {
                 a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
                 self.above_toolbar(ui, toolbar, crate::layers::rail);
