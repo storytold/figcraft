@@ -85,7 +85,7 @@ fn crop_and_bleed_marks_are_hairlines_outside_the_bleed() {
     assert!(s.contains(&format!("{near} {m} m {far} {m} l")) && s.contains(&format!("{m} {near} m {m} {far} l")), "{s}");
     // In registration black (RGB) or all four inks (CMYK).
     assert!(s.contains("0 0 0 RG"), "{s}");
-    let (_, lines, s) = marks(PrintSettings { bleed: 9.0, crop_marks: true, bleed_marks: true, cmyk: true });
+    let (_, lines, s) = marks(PrintSettings { bleed: 9.0, crop_marks: true, bleed_marks: true, cmyk: true, ..Default::default() });
     assert!(lines == 16 && s.contains("1 1 1 1 K"), "{s}");
     // Bleed marks: along the bleed's edges.
     let edge = m - 9.0;
@@ -204,7 +204,7 @@ fn soft_masks_stay_rgb_while_what_they_mask_prints_in_cmyk() {
 fn hostile_print_settings_still_export() {
     let (d, f) = frame();
     for print in [
-        PrintSettings { bleed: f64::NAN, crop_marks: true, bleed_marks: true, cmyk: true },
+        PrintSettings { bleed: f64::NAN, crop_marks: true, bleed_marks: true, cmyk: true, output_intent: true },
         PrintSettings { bleed: f64::INFINITY, bleed_marks: true, ..Default::default() },
         PrintSettings { bleed: -50.0, crop_marks: true, ..Default::default() },
         PrintSettings { bleed: 1e12, crop_marks: true, ..Default::default() },
@@ -225,4 +225,63 @@ fn hostile_print_settings_still_export() {
         export_pdf(&d, &[big], &PdfOptions { print: PrintSettings { bleed: 20.0, ..Default::default() }, ..Default::default() }),
         Err(PdfError::TooLarge(..))
     ));
+}
+
+#[test]
+fn only_a_cmyk_print_names_its_profile_as_output_intent() {
+    let (d, f) = frame();
+    let has = |p: PrintSettings| text(&export(&d, f, p)).contains("/GTS_PDFX");
+    assert!(has(PrintSettings { cmyk: true, output_intent: true, ..Default::default() }));
+    assert!(!has(PrintSettings { cmyk: true, ..Default::default() }));
+    assert!(!has(PrintSettings { output_intent: true, ..Default::default() }), "an RGB file names no CMYK profile");
+}
+
+/// Pixels that count who still holds them.
+#[derive(Clone)]
+struct Held(std::sync::Arc<Vec<u8>>);
+
+impl std::hash::Hash for Held {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl krilla::image::CustomImage for Held {
+    fn color_channel(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+    fn alpha_channel(&self) -> Option<&[u8]> {
+        None
+    }
+    fn bits_per_component(&self) -> krilla::image::BitsPerComponent {
+        krilla::image::BitsPerComponent::Eight
+    }
+    fn size(&self) -> (u32, u32) {
+        (64, 64)
+    }
+    fn icc_profile(&self) -> Option<&[u8]> {
+        None
+    }
+    fn color_space(&self) -> krilla::image::ImageColorspace {
+        krilla::image::ImageColorspace::Cmyk
+    }
+}
+
+#[test]
+fn images_compress_when_made() {
+    // Bitmaps (adjusted images, rasterised effects, CMYK pixels) are compressed when they're
+    // made, so the full-size pixels aren't held until the PDF is written. If the writer kept them
+    // (compressing later, or in the background) many full-size buffers would be alive at once.
+    let px = std::sync::Arc::new(vec![7u8; 64 * 64 * 4]);
+    let image = krilla::image::Image::from_custom(Held(px.clone()), true).unwrap();
+    assert_eq!(std::sync::Arc::strong_count(&px), 1, "the writer still holds the raw pixels");
+    assert_eq!(image.size(), (64, 64));
+    // And the image still writes.
+    let mut doc = krilla::Document::new();
+    let mut page = doc.start_page_with(krilla::page::PageSettings::from_wh(64.0, 64.0).unwrap());
+    let mut s = page.surface();
+    s.draw_image(image, krilla::geom::Size::from_wh(64.0, 64.0).unwrap());
+    s.finish();
+    page.finish();
+    assert!(doc.finish().is_ok());
 }

@@ -199,7 +199,7 @@ fn the_shape_stamp_highlighter_and_connector_tools_and_double_clicks() {
     s.execute("tool.shape", &json!({"shape": "roundedRectangle"})).unwrap();
     click(&mut s, 100.0, 100.0);
     let sh = s.selection()[0];
-    assert_eq!(node(&s, sh).board, Some(BoardItem::Shape { shape: BoardShape::RoundedRectangle }));
+    assert_eq!(outline(&node(&s, sh).board), Some(BoardShape::RoundedRectangle));
     assert_eq!(s.tool.tool, ToolId::Move, "back to Move after placing");
     s.execute("tool.stamp", &json!({"stamp": "question"})).unwrap();
     click(&mut s, 400.0, 100.0);
@@ -362,4 +362,12 @@ fn new_strokes_take_the_ink_chosen_before_drawing() {
     }
     s.execute("tool.set", &json!({"tool": "move"})).unwrap();
     assert!(s.execute("tool.ink", &json!({"color": "red"})).is_err(), "the Move tool draws no ink");
+}
+
+/// The outline of a board shape item, whatever else it keeps (`fit`).
+fn outline(b: &Option<BoardItem>) -> Option<BoardShape> {
+    match b {
+        Some(BoardItem::Shape { shape, .. }) => Some(*shape),
+        _ => None,
+    }
 }

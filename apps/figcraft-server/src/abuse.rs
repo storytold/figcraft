@@ -38,7 +38,8 @@ pub const DOWNLOAD_BURST: f64 = (16u64 << 20) as f64;
 pub const PUBLISHES_ALL: f64 = 32.0;
 
 /// Requests that change the server's files (join codes, links, renames, removals, blocks,
-/// publishing with the key) one address may make a minute, with the server key or an owner token.
+/// publishing with the key, plugin ratings) one address may make a minute, with the server key, an
+/// owner token or neither (ratings).
 pub const ADMIN_PER_MINUTE: f64 = 60.0;
 
 /// Join codes one address may try a minute (right or wrong).

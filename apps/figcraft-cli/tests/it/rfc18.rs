@@ -103,6 +103,41 @@ fn commands_lists_in_json_and_as_text() {
     assert!(text.out.contains("  "), "{}", text.out);
 }
 
+/// #3951: agents read the list whole, so it starts short, explains one command by id, and keeps
+/// the full list behind `--all` and `--json`.
+#[test]
+fn commands_start_short_and_explain_ids() {
+    let two = invoke(["commands", "node.create", "node.set"]);
+    assert_eq!((two.code, two.err.as_str()), (0, ""));
+    let ids: Vec<&str> = two.out.lines().filter(|l| !l.starts_with(' ')).map(|l| l.split(['*', ' ']).next().unwrap()).collect();
+    assert_eq!(ids, ["node.create", "node.set"], "{}", two.out);
+    let unknown = invoke(["commands", "node.create", "node.crate"]);
+    assert_eq!((unknown.code, unknown.out.as_str()), (1, ""));
+    assert!(unknown.err.starts_with("error: ") && unknown.err.contains("did you mean `node.create`"), "{}", unknown.err);
+
+    let all = invoke(["commands", "--all"]);
+    let overview = invoke(["commands"]);
+    assert_eq!(overview.code, 0);
+    assert!(overview.out.len() < 20_000 && all.out.len() > 5 * overview.out.len(), "{} vs {}", overview.out.len(), all.out.len());
+    assert!(overview.out.lines().any(|l| l.starts_with("node: ") && l.contains("create")), "{}", overview.out);
+    // A label that says more than its id stays; one that only restates it goes.
+    assert!(overview.out.lines().any(|l| l.starts_with("select: ") && l.contains("next (Select next sibling)")), "{}", overview.out);
+    assert!(overview.out.lines().any(|l| l.starts_with("layout: ") && l.contains("add (Add auto layout)")), "{}", overview.out);
+    assert!(overview.out.lines().any(|l| l.starts_with("branch: ") && l.contains("merge,")), "{}", overview.out);
+
+    let filtered = invoke(["commands", "--filter", "variable"]);
+    assert_eq!(filtered.code, 0);
+    assert!(filtered.out.len() < 5_000 && filtered.out.contains("figcraft-cli commands ID"), "{}", filtered.out);
+    // Ids and labels come first: a label match is listed, a match only in the parameters is not.
+    let listed = |id: &str| filtered.out.lines().any(|l| l.split_whitespace().next() == Some(id));
+    assert!(listed("text.setVariations") && !listed("node.set"), "{}", filtered.out);
+    // A few matches show their parameters; a text only the parameters hold still finds them.
+    let few = invoke(["commands", "--filter", "shape.rectangle"]);
+    assert!(few.out.starts_with("shape.rectangle") && few.out.contains("\n    {"), "{}", few.out);
+    let in_params = invoke(["commands", "--filter", "absoluteRotation"]);
+    assert!(in_params.out.contains("node.set"), "{}", in_params.out);
+}
+
 #[test]
 fn a_failed_command_exits_1_and_a_closed_stdout_is_not_an_error() {
     let got = invoke(["info", "missing.figcraft"]);
@@ -297,5 +332,85 @@ fn strict_refuses_to_write_what_would_leave_content_out() {
     ] {
         assert!(usage_error(&args).contains("--strict"), "{args:?}");
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `--strict` holds both video formats to the page's sound: an audio track left out (its file is
+/// missing) fails the export before anything is written; without it the video is written with a note.
+#[test]
+fn strict_refuses_a_video_that_leaves_an_audio_track_out() {
+    let dir = workdir("strict-video");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let mut s = figcraft_engine::Session::new();
+    let id = s.execute("shape.rectangle", &serde_json::json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+    for (time, x) in [(0, 0), (200, 30)] {
+        let key = serde_json::json!({"ids": [id], "property": "Position", "time": time, "value": {"Vec2": {"x": x, "y": 0}}});
+        s.execute("motion.keyframe", &key).unwrap();
+    }
+    s.execute("motion.timeline", &serde_json::json!({"duration": 200, "fps": 10})).unwrap();
+    let mut doc = s.doc().unwrap().clone();
+    let page = doc.first_page().unwrap();
+    // A track whose sound file isn't in the document.
+    let track = figcraft_doc::anim::motion::AudioTrack::new(0, "Beat", "missing", 200);
+    figcraft_doc::anim::motion::audio_of_mut(doc.node_mut(page).unwrap()).unwrap().push(track);
+    let file = path("beat.figcraft");
+    figcraft_format::save_file(&doc, std::path::Path::new(&file), None).unwrap();
+    for format in ["mp4", "webm"] {
+        let out = path(&format!("clip.{format}"));
+        let got = invoke(["export", file.as_str(), "-o", out.as_str(), "--strict"]);
+        assert_eq!(got.code, 1, "{format}: {}", got.err);
+        assert!(got.err.starts_with("error: ") && got.err.contains("Beat"), "{format}: {}", got.err);
+        assert!(!std::path::Path::new(&out).exists(), "{format}: nothing written");
+        let got = invoke(["export", file.as_str(), "-o", out.as_str()]);
+        assert_eq!(got.code, 0, "{format}: {}", got.err);
+        assert!(got.err.contains("note:") && got.err.contains("Beat") && std::path::Path::new(&out).exists(), "{format}: {}", got.err);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// #146: a board exports as a FigJam `.jam` by `--format jam` or the extension; a board object the
+/// format doesn't map yet is noted, so `--strict` refuses it; a design file is refused.
+#[test]
+fn a_board_exports_as_a_jam() {
+    let dir = workdir("jam");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let board = r#"{"command": "file.newBoard", "params": {"name": "Ideas"}}"#;
+    let sticky = r#"{"command": "board.sticky", "params": {"x": 0, "y": 0, "text": "Idea", "author": "Ada"}}"#;
+    let shape = r#"{"command": "board.shape", "params": {"shape": "diamond", "x": 300, "y": 0, "text": "Decide"}}"#;
+    let code = r#"{"command": "board.codeBlock", "params": {"x": 0, "y": 400, "text": "let x = 1;"}}"#;
+    let frame = r#"{"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10, "name": "F"}}"#;
+    let script = path("s.json");
+    let (clean, coded, design) = (path("clean.figcraft"), path("coded.figcraft"), path("design.figcraft"));
+    for (doc, steps) in
+        [(&clean, format!("[{board}, {sticky}, {shape}]")), (&coded, format!("[{board}, {sticky}, {code}]")), (&design, format!("[{frame}]"))]
+    {
+        std::fs::write(&script, steps).unwrap();
+        let made = invoke(["run", script.as_str(), "--out", doc.as_str()]);
+        assert_eq!(made.code, 0, "{}", made.err);
+    }
+
+    let jam = path("clean.jam");
+    let got = invoke(["export", clean.as_str(), "-o", jam.as_str(), "--strict"]);
+    assert_eq!((got.code, got.err.contains("note:")), (0, false), "{}", got.err);
+    assert!(std::fs::read(&jam).unwrap().starts_with(b"PK"), "a zip archive");
+    assert_eq!(invoke(["info", jam.as_str()]).code, 0, "the .jam reads back");
+    let named = path("named.out");
+    assert_eq!(invoke(["export", clean.as_str(), "-o", named.as_str(), "--format", "jam"]).code, 0);
+
+    let refused = path("coded.jam");
+    let got = invoke(["export", coded.as_str(), "-o", refused.as_str(), "--strict"]);
+    assert_eq!(got.code, 1, "{}", got.err);
+    assert!(got.err.contains("--strict") && got.err.contains("code block \"Code block\""), "{}", got.err);
+    assert!(got.err.contains("was written as a plain frame"), "{}", got.err);
+    assert!(!std::path::Path::new(&refused).exists());
+    let got = invoke(["export", coded.as_str(), "-o", refused.as_str()]);
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert!(got.err.contains("note: code block \"Code block\" (layer "), "{}", got.err);
+
+    let not_a_board = path("design.jam");
+    let got = invoke(["export", design.as_str(), "-o", not_a_board.as_str()]);
+    assert_eq!(got.code, 1, "{}", got.err);
+    assert!(got.err.contains("only a board exports as .jam"), "{}", got.err);
+    assert!(!std::path::Path::new(&not_a_board).exists());
     std::fs::remove_dir_all(dir).unwrap();
 }

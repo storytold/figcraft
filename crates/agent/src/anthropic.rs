@@ -37,7 +37,7 @@ fn wire_messages(messages: &[Message]) -> Vec<Value> {
         let mut content = Vec::new();
         for b in &m.blocks {
             match b {
-                Block::Text(t) => content.push(json!({"type": "text", "text": t})),
+                Block::Text(t) | Block::Context(t) => content.push(json!({"type": "text", "text": t})),
                 Block::Image(i) => content.push(json!({
                     "type": "image",
                     "source": {"type": "base64", "media_type": i.mime, "data": i.data},
@@ -119,7 +119,10 @@ pub fn stream(
         }
         let v: Value = match serde_json::from_str(&event.data) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                log::debug!("skipping a stream event that is not JSON: {e}");
+                continue;
+            }
         };
         match event.name.as_str() {
             "message_stop" => {
@@ -217,7 +220,17 @@ impl Pending {
         }
         let id = if self.id.is_empty() { format!("toolu_{index}") } else { self.id };
         let raw = if self.streamed.trim().is_empty() { self.initial } else { self.streamed };
-        let args = if raw.trim().is_empty() { json!({}) } else { serde_json::from_str(&raw).unwrap_or(Value::Null) };
+        let args = if raw.trim().is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    log::warn!("tool call {} sent arguments that are not JSON: {e}", self.name);
+                    Value::Null
+                }
+            }
+        };
         Some(Invocation { id, name: self.name, args, args_raw: raw })
     }
 }

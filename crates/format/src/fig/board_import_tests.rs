@@ -8,7 +8,7 @@ fn board_schema() -> Schema {
 }
 
 /// [`board_schema`] over another base schema.
-fn board_schema_of(base: &str) -> Schema {
+pub(super) fn board_schema_of(base: &str) -> Schema {
     Schema::parse(&base.replace("enum ShapeWithTextType SQUARE ELLIPSE", "enum ShapeWithTextType SQUARE ROUNDED_RECTANGLE ELLIPSE DIAMOND TRIANGLE_UP TRIANGLE_DOWN PARALLELOGRAM_RIGHT PARALLELOGRAM_LEFT TRAPEZOID PENTAGON HEXAGON OCTAGON STAR PLUS ARROW_LEFT ARROW_RIGHT CHEVRON SPEECH_BUBBLE ENG_DATABASE DOCUMENT_SINGLE PREDEFINED_PROCESS MANUAL_INPUT INTERNAL_STORAGE ENG_QUEUE ENG_FILE ENG_FOLDER SHIELD DOCUMENT_MULTIPLE SUMMING_JUNCTION OR").replace(
         "\nmessage Blob ",
         ", GeneratedData nodeGenerationData, GeneratedData derivedImmutableFrameData, string textAlignHorizontal, string textAlignVertical\nmessage GeneratedData NodeChange[] overrides, uint version\nmessage Blob ",
@@ -42,7 +42,7 @@ fn text(chars: &str, size: f64) -> Vec<(&'static str, Kv<'static>)> {
 }
 
 /// A synthetic note or shape with shuffled background, body and author records.
-fn board_node(ty: &'static str) -> Kv<'static> {
+pub(super) fn board_node(ty: &'static str) -> Kv<'static> {
     let background = record(0, vec![("fillPaints", arr(vec![solid(1.0, 0.75, 0.25)])), ("opacity", f(1.0))]);
     let note = record(1, text("Olá\nIdea", 24.0));
     let author = record(2, text("Test Author", 12.0));
@@ -525,11 +525,7 @@ fn a_damaged_jam_sticky_keeps_the_generated_layers() {
         let graded = record(0, vec![("fillPaints", arr(vec![gradient]))]);
         set(&mut d, "nodeGenerationData", o(vec![("overrides", arr(vec![graded, record(1, text("Olá", 24.0))]))]));
         v.push(d);
-        // Blank note.
-        let mut f = board_node("STICKY");
-        let background = record(0, vec![("fillPaints", arr(vec![solid(1.0, 0.75, 0.25)]))]);
-        set(&mut f, "nodeGenerationData", o(vec![("overrides", arr(vec![background, record(1, text("  ", 24.0))]))]));
-        v.push(f);
+        // A blank note is complete: see `a_jam_sticky_with_an_empty_note_is_a_native_sticky`.
         v
     };
     for (i, layer) in cases.into_iter().enumerate() {
@@ -562,7 +558,7 @@ fn shape_node(kind: &'static str) -> Kv<'static> {
 fn a_jam_diamond_is_a_native_shape_drawn_by_figcraft() {
     let (doc, warnings) = jam(shape_node("DIAMOND"));
     let frame = named(&doc, "Board object");
-    assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Diamond }));
+    assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Diamond, fit: Default::default() }));
     assert!(frame.fills.is_empty());
     assert_eq!((frame.width, frame.height), (240.0, 240.0));
     assert_eq!(frame.layout.as_ref().expect("shape auto layout").padding, [0.25 * 240.0; 4]);
@@ -592,14 +588,18 @@ fn a_jam_shape_past_the_size_cap_draws_its_outline_at_the_cap() {
     set(&mut layer, "size", xy(2_000_000.0, 2_000_000.0));
     let (doc, warnings) = jam(layer);
     let frame = named(&doc, "Board object");
-    assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Diamond }), "{warnings:?}");
+    assert_eq!(
+        frame.board,
+        Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Diamond, fit: Default::default() }),
+        "{warnings:?}"
+    );
     assert_eq!((frame.width, frame.height), (1e6, 1e6));
     let outline = doc.node(frame.children[0]).unwrap();
     let NodeKind::Vector { network } = &outline.kind else { panic!("{:?}", outline.kind) };
     assert_eq!(*network, figcraft_doc::VectorNetwork::from_path(&figcraft_doc::BoardShape::Diamond.path(1e6, 1e6)).into());
 }
 
-/// 23 of FigJam's 30 shape kinds have a FigCraft outline; the other 7 stay frames and say which.
+/// Every one of FigJam's 30 shape kinds has a FigCraft outline; a kind without one would stay a frame and say which.
 #[test]
 fn every_figjam_shape_kind_maps_or_stays_a_frame() {
     let kinds = [
@@ -642,13 +642,13 @@ fn every_figjam_shape_kind_maps_or_stays_a_frame() {
         let frame = named(&doc, "Board object");
         if let Some(shape) = table {
             mapped += 1;
-            assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape }), "{kind}");
+            assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape, fit: Default::default() }), "{kind}");
         } else {
             assert!(frame.board.is_none(), "{kind}");
             assert!(warnings.iter().any(|w| w.contains(kind) && w.contains("no FigCraft outline")), "{kind}: {warnings:?}");
         }
     }
-    assert_eq!(mapped, 23);
+    assert_eq!(mapped, 30);
 }
 
 /// A square keeps the paints and weight the file gave it, as read.
@@ -660,7 +660,7 @@ fn a_square_keeps_its_paints_and_weight() {
     set(&mut layer, "nodeGenerationData", o(vec![("overrides", arr(vec![background, record(1, text("Olá", 16.0))]))]));
     let (doc, _) = jam(layer);
     let frame = named(&doc, "Board object");
-    assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Rectangle }));
+    assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Rectangle, fit: Default::default() }));
     let outline = doc.node(frame.children[0]).unwrap();
     assert_eq!(outline.fills[0].solid_color().unwrap().to_rgba8(), [255, 255, 255, 255]);
     assert_eq!(outline.strokes[0].solid_color().unwrap().to_rgba8(), [128, 128, 128, 255]);
@@ -698,13 +698,19 @@ fn a_damaged_shape_record_keeps_the_generated_layers() {
 /// A shape with no text yet is still a native shape (an empty one).
 #[test]
 fn a_jam_shape_without_text_is_still_a_native_shape() {
-    let mut layer = shape_node("SQUARE");
-    let background = record(0, vec![("fillPaints", arr(vec![solid(1.0, 1.0, 1.0)]))]);
-    set(&mut layer, "nodeGenerationData", o(vec![("overrides", arr(vec![background, record(1, text("", 16.0))]))]));
-    let (doc, _) = jam(layer);
-    let frame = named(&doc, "Board object");
-    assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Rectangle }));
-    assert_eq!(doc.node(frame.children[1]).unwrap().kind.text().unwrap().characters, "");
+    // Spaces or line breaks only are kept as they are too.
+    for blank in ["", "  ", "\n\n"] {
+        let mut layer = shape_node("SQUARE");
+        let background = record(0, vec![("fillPaints", arr(vec![solid(1.0, 1.0, 1.0)]))]);
+        set(&mut layer, "nodeGenerationData", o(vec![("overrides", arr(vec![background, record(1, text(blank, 16.0))]))]));
+        let (doc, _) = jam(layer);
+        let frame = named(&doc, "Board object");
+        let square = figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Rectangle, fit: Default::default() };
+        assert_eq!(frame.board, Some(square), "{blank:?}");
+        let label = doc.node(frame.children[1]).unwrap().kind.text().unwrap();
+        assert_eq!(label.characters, blank);
+        assert_eq!((label.style.font_size, label.style.font_family.as_str()), (16.0, "Synthetic Sans"), "the file's label style");
+    }
 }
 
 /// Blank generated text must not hide text the outer node still carries (#1397): on a whiteboard
@@ -796,4 +802,55 @@ fn a_fig_connector_stays_a_line() {
     bytes.splice(..8, *b"fig-kiwi");
     let (doc, _) = import(&bytes, "Synthetic design").unwrap();
     assert!(doc.nodes().all(|n| n.board.is_none()));
+}
+
+/// A sticky nobody has typed in yet (its note empty, not blank) is a native sticky too, laid out
+/// as one with a note: the background's colour on the frame, the empty note in the file's size
+/// and font, its author below.
+#[test]
+fn a_jam_sticky_with_an_empty_note_is_a_native_sticky() {
+    for (with_author, blank) in [(true, ""), (false, ""), (true, "  "), (false, "\n\n"), (true, " \n ")] {
+        let sticky = |note: &str| {
+            let mut layer = board_node("STICKY");
+            let background = record(0, vec![("fillPaints", arr(vec![solid(1.0, 0.75, 0.25)])), ("cornerRadius", f(3.0))]);
+            let mut styles = vec![background, record(1, text(note, 24.0))];
+            if with_author {
+                styles.push(record(2, text("Test Author", 12.0)));
+            }
+            set(&mut layer, "nodeGenerationData", o(vec![("overrides", arr(styles))]));
+            jam(layer)
+        };
+        let (typed, _) = sticky("Idea");
+        let typed = named(&typed, "Board object");
+        let (doc, warnings) = sticky(blank);
+        let frame = named(&doc, "Board object");
+        let author = if with_author { "Test Author" } else { "" };
+        assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Sticky { author: author.into() }), "{blank:?}: {warnings:?}");
+        assert_eq!(frame.corners.radii, typed.corners.radii, "the background's corners");
+        assert_eq!(frame.corners.radii, [3.0; 4]);
+        assert_eq!(frame.fills[0].solid_color().unwrap().to_rgba8(), [255, 191, 64, 255]);
+        assert_eq!((frame.width, frame.height), (240.0, 240.0));
+        assert_eq!(frame.layout, typed.layout, "laid out as the same sticky with a note");
+        assert_eq!(frame.child_layout, typed.child_layout);
+        assert_eq!(frame.child_layout.min_h, Some(240.0));
+        assert_eq!(frame.children.len(), if with_author { 2 } else { 1 }, "the note and its author, no background");
+        let note = doc.node(frame.children[0]).unwrap().kind.text().unwrap();
+        assert_eq!(note.characters, blank, "the note's characters are kept");
+        assert_eq!((note.style.font_size, note.style.font_family.as_str()), (24.0, "Synthetic Sans"));
+        if with_author {
+            let a = doc.node(frame.children[1]).unwrap();
+            assert_eq!((a.name.as_str(), a.kind.text().unwrap().characters.as_str()), ("Author", "Test Author"));
+        }
+        assert!(!warnings.iter().any(|w| w.contains("sticky layers import as frames")), "{warnings:?}");
+    }
+}
+
+/// In a `.fig` the same sticky stays its generated layers.
+#[test]
+fn a_fig_sticky_with_an_empty_note_stays_a_frame() {
+    let mut layer = board_node("STICKY");
+    let background = record(0, vec![("fillPaints", arr(vec![solid(1.0, 0.75, 0.25)]))]);
+    set(&mut layer, "nodeGenerationData", o(vec![("overrides", arr(vec![background, record(1, text("", 24.0))]))]));
+    let (doc, _) = imported(layer);
+    assert!(named(&doc, "Board object").board.is_none());
 }

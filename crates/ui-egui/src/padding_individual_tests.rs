@@ -170,3 +170,28 @@ fn a_command_click_on_a_padding_field_edits_all_sides() {
     u.app.run("edit.undo", json!({}));
     assert_eq!(padding(&u, f), [9.0, 7.0, 9.0, 7.0], "undone as one step");
 }
+
+/// An arrow step in a Cmd/Ctrl-begun padding edit sets every side; when one side then changes
+/// elsewhere to a value the step could explain, the field shows it and Enter writes nothing more:
+/// the other sides keep the stepped value.
+#[test]
+fn enter_after_an_outside_change_to_a_stepped_padding_writes_no_side() {
+    let (mut u, f) = scene();
+    let t = named_button(&mut u, "Individual padding");
+    click(&mut u, t);
+    let top = u.ctx.read_response(Id::unique(("padding", 0)).with("field")).expect("top field shows").rect.center();
+    command_click(&mut u, top);
+    let up = |pressed| Event::Key { key: Key::ArrowUp, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    u.frame(vec![up(true), up(false)]);
+    assert_eq!(padding(&u, f), [11.0; 4], "the step sets every side");
+    // Before the field sees the stepped value back, the top changes elsewhere.
+    u.app.session.execute("node.set", &json!({"ids": [f], "props": {"paddingTop": 10.5}})).unwrap();
+    u.frame(vec![]);
+    let editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique(("padding", 0)).with("editing")));
+    assert_eq!(editing.as_deref(), Some("10.5"), "the field shows the top set elsewhere");
+    let history = u.app.session.undo_depth().0;
+    enter(&mut u);
+    u.frame(vec![]);
+    assert_eq!(padding(&u, f), [10.5, 11.0, 11.0, 11.0], "Enter writes the adopted top to no other side");
+    assert_eq!(u.app.session.undo_depth().0, history);
+}

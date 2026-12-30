@@ -16,6 +16,9 @@ pub struct Image {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Block {
     Text(String),
+    /// What the app attached to a request (the design context): sent as text, but shortened
+    /// before the person's own words when the conversation outgrows the context window.
+    Context(String),
     Image(Image),
     /// The model asked for a tool.
     ToolCall {
@@ -55,7 +58,7 @@ impl Message {
         let mut out = String::new();
         for block in &self.blocks {
             match block {
-                Block::Text(t) => out.push_str(t),
+                Block::Text(t) | Block::Context(t) => out.push_str(t),
                 _ => return None,
             }
         }

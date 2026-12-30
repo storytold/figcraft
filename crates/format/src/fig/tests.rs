@@ -11,7 +11,7 @@ use super::*;
 
 /// The fixture schema: `enum Name A B …`, `struct|message Name type field, type field[] …`.
 /// Message field ids count from 1; enum values from 0.
-const SCHEMA: &str = "
+pub(super) const SCHEMA: &str = "
 enum NodeType NONE DOCUMENT CANVAS GROUP FRAME BOOLEAN_OPERATION VECTOR STAR LINE ELLIPSE RECTANGLE REGULAR_POLYGON ROUNDED_RECTANGLE TEXT SLICE SYMBOL INSTANCE STICKY VARIABLE VARIABLE_SET SHAPE_WITH_TEXT CONNECTOR TABLE TABLE_CELL
 enum PaintType SOLID GRADIENT_LINEAR IMAGE EMOJI
 enum ImageScaleMode STRETCH FIT FILL TILE
@@ -716,6 +716,80 @@ fn assert_fixture_prototype(doc: &Document, warnings: &[String]) {
     // The sticky note comes in as a frame, with a warning.
     assert!(matches!(named(doc, "Note").kind, NodeKind::Frame));
     assert!(warnings.iter().any(|w| w.contains("sticky layers import as frames")), "{warnings:?}");
+}
+
+/// A style the file's own style node built (`styleDefinitions`) keeps what the file saved for it:
+/// a layer linked to it with a variable-bound fill of a different colour does not give the style
+/// that binding, and a layer linked with a plain fill keeps it.
+#[test]
+fn a_defined_style_keeps_its_colour_and_takes_no_bindings_from_layers() {
+    let bound_white =
+        o(vec![("type", e("SOLID")), ("color", rgb(1.0, 1.0, 1.0)), ("opacity", f(1.0)), ("visible", Kv::Bool(true)), ("colorVar", alias_data(5))]);
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(2, Some((0, "~")), "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        node(3, Some((2, "!")), "RECTANGLE", "Black", vec![("styleType", e("FILL")), ("fillPaints", arr(vec![solid(0.0, 0.0, 0.0)]))]),
+        node(
+            4,
+            Some((2, "\"")),
+            "VARIABLE_SET",
+            "Theme",
+            vec![("variableSetModes", arr(vec![o(vec![("id", g(90)), ("name", s("Light")), ("sortPosition", s("!"))])]))],
+        ),
+        node(
+            5,
+            Some((2, "#")),
+            "VARIABLE",
+            "white",
+            vec![
+                ("variableSetID", o(vec![("guid", g(4))])),
+                ("variableResolvedType", e("COLOR")),
+                (
+                    "variableDataValues",
+                    o(vec![(
+                        "entries",
+                        arr(vec![o(vec![
+                            ("modeID", g(90)),
+                            ("variableData", o(vec![("dataType", e("COLOR")), ("value", o(vec![("colorValue", rgb(1.0, 1.0, 1.0))]))])),
+                        ])]),
+                    )]),
+                ),
+            ],
+        ),
+        node(
+            16,
+            Some((1, "!")),
+            "ROUNDED_RECTANGLE",
+            "Bound",
+            vec![("size", xy(10.0, 10.0)), ("fillPaints", arr(vec![bound_white])), ("styleIdForFill", o(vec![("guid", g(3))]))],
+        ),
+        node(
+            17,
+            Some((1, "\"")),
+            "ROUNDED_RECTANGLE",
+            "Plain",
+            vec![("size", xy(10.0, 10.0)), ("fillPaints", arr(vec![solid(0.0, 0.0, 0.0)])), ("styleIdForFill", o(vec![("guid", g(3))]))],
+        ),
+    ];
+    let (doc, _) = import(&canvas(&schema(), &o(vec![("nodeChanges", arr(nodes))])), "Style").unwrap();
+    // The style is still black, and took no binding from the layer that links it.
+    let style = doc.styles.iter().find(|s| s.name == "Black").expect("the style");
+    let figcraft_doc::StyleKind::Paint { paints } = &style.kind else { panic!("a paint style") };
+    let hex = |p: &figcraft_doc::color::Paint| p.solid_color().map(|c| c.to_hex());
+    assert_eq!(paints.first().and_then(hex).as_deref(), Some("000000"));
+    assert!(style.bound.is_empty(), "{:?}", style.bound);
+    // The layer linked with a plain fill keeps it.
+    assert_eq!(named(&doc, "Plain").fills.first().and_then(hex).as_deref(), Some("000000"));
+    // The layer that took a variable keeps it, and its white.
+    let bound = named(&doc, "Bound");
+    assert_eq!(bound.fills.first().and_then(hex).as_deref(), Some("FFFFFF"));
+    let white = doc.variables.variables.iter().find(|v| v.name == "white").expect("the variable");
+    assert_eq!(bound.bound.get("fill"), Some(&white.id));
+    // Both still follow the style.
+    for layer in ["Bound", "Plain"] {
+        assert_eq!(named(&doc, layer).styles.fill.as_ref(), Some(&style.id), "{layer}");
+    }
 }
 
 #[test]
@@ -1592,6 +1666,12 @@ fn dump_samples() {
 
 #[path = "board_import_tests.rs"]
 mod board;
+
+#[path = "board_items_tests.rs"]
+mod board_items;
+
+#[path = "mind_map_import_tests.rs"]
+mod mind_maps;
 
 /// A file that took several updates of a library holds a copy of its collection and of each of
 /// its variables per version it met (same asset key, another version). Layers and modes name any

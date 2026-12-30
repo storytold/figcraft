@@ -290,6 +290,7 @@ fn comment_shortcuts() {
     ex(&mut s, "tool.comment", json!({}));
     let down = crate::tools::PointerEvent::at(crate::tools::PointerKind::Down, 120.0, 80.0, 1.0);
     s.pointer(&down).unwrap();
+    s.pointer(&crate::tools::PointerEvent { kind: crate::tools::PointerKind::Up, ..down }).unwrap();
     let req = s.ui_requests.iter().rev().find(|r| r.kind == "comment.new").expect("a new comment is asked for");
     assert_eq!((req.data["x"].as_f64(), req.data["y"].as_f64()), (Some(120.0), Some(80.0)));
     assert!(s.ds().unwrap().view.comments, "silent: comments show on the canvas by default (pinned)");

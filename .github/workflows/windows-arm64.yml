@@ -5,12 +5,16 @@
 name: Windows ARM64
 
 # Nightly on main and on pushes to `release` (dependency and runner-image drift shows up within a
-# day, and always before a release ships). Start it by hand for a PR that changes Windows packaging.
+# day, and always before a release ships), and on PRs that change the Windows packaging itself.
 on:
   schedule:
     - cron: "41 4 * * *"
   push:
     branches: [release]
+  pull_request:
+    paths:
+      - .github/workflows/windows-arm64.yml
+      - packaging/windows/**
   workflow_dispatch:
 
 concurrency:

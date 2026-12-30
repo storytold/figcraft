@@ -315,7 +315,7 @@ mod tests {
         let prepared = validate_and_prepare_root(&original, &spec).unwrap();
 
         let prefs = figcraft_engine::Prefs { user_name: "Nightly user".into(), ..Default::default() };
-        crate::services::write_prefs(&prepared, &prefs);
+        crate::services::write_prefs(&prepared, &prefs).unwrap();
         let session = crate::nightly_session::Session::begin(Some(&prepared), "0.18.1", None).unwrap().unwrap();
         assert!(!session.previous_unclean());
         session.complete().unwrap();

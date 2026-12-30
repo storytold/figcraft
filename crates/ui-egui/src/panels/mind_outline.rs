@@ -1,12 +1,13 @@
 //! The Outline section of a board's side panel (#2642): the selected mind map node's map as an
 //! indented list beside the canvas. A row shows its node's text and edits it (`text.set`); the
-//! selected node's row is highlighted and editing a row selects its node; Enter adds the next topic;
+//! selected node's row is highlighted and editing a row selects its node; Enter adds the next topic
+//! and a list pasted in a row adds a topic per line after it (`board.mindMapPaste`);
 //! Tab and Shift+Tab indent and outdent, Alt+Up and Alt+Down reorder, and a row dragged by its grip
 //! lands beside the row it is dropped above (`board.mindMapMove`).
 
-use egui::{Id, Key, Modifiers, Rect, Sense, Ui, pos2, vec2};
+use egui::{Event, Id, Key, Modifiers, Rect, Sense, Ui, pos2, vec2};
 use figcraft_doc::{Document, NodeId};
-use figcraft_engine::board::{OutlineRow, OutlineStep, mind_outline, outline_drop, outline_step, owner_of_text, text_of};
+use figcraft_engine::board::{OutlineRow, OutlineStep, mind_outline, outline_drop, outline_step, owner_of_text, pasted_topics, text_of};
 use serde_json::json;
 
 use crate::FigApp;
@@ -120,6 +121,22 @@ fn keys(app: &mut FigApp, ui: &Ui, rows: &[OutlineRow], i: usize) {
     if ui.input(|inp| inp.key_pressed(Key::Enter) && inp.modifiers.is_none()) {
         // The field commits its text after this (it sees the same Enter).
         add(app, ui, row.id, if row.depth == 0 { "child" } else { "sibling" });
+    }
+    // A pasted list becomes the next topics, as Enter adds one; the field never sees it. One line
+    // pastes into the field as before.
+    let list = ui.input_mut(|inp| {
+        let at = inp.events.iter().position(|e| matches!(e, Event::Paste(t) if pasted_topics(t).is_some()))?;
+        match inp.events.remove(at) {
+            Event::Paste(t) => Some(t),
+            _ => None,
+        }
+    });
+    if let Some(text) = list {
+        let relation = if row.depth == 0 { "child" } else { "sibling" };
+        if crate::menus::paste_mind_list(app, &text, json!({"id": row.id, "relation": relation})) {
+            // The new topics are selected; the row lets go of the keyboard so they stay so.
+            ui.memory_mut(|m| m.surrender_focus(editor_id(row.id)));
+        }
     }
 }
 

@@ -32,6 +32,11 @@ pub struct Window {
     pub(crate) pane: Pane,
     /// Where it opens, then where it is.
     pub(crate) geo: Geometry,
+    /// Where it was opened: the only place and size its viewport asks for ([`show`]). Never the
+    /// tracked `geo`, which is a frame old and in the points of the screen it was on: egui turns a
+    /// change there into a move and resize, which fought a drag, and between screens of different
+    /// scales threw the window back onto the screen it left, over and over (#1318).
+    place: Geometry,
     /// Which window of the restored session it is: online files still on their way open in it
     /// (and keep it open until they arrive, or can't).
     pub(crate) restored: Option<usize>,
@@ -59,6 +64,8 @@ pub struct Windows {
     pub current: u64,
     /// The window last in front: control requests without a `window` go to it.
     pub focused: u64,
+    /// A switch away and back still invalidates a modal operation. Drawing a background viewport does not.
+    pub(crate) focus_revision: u64,
     /// Where the main window is.
     pub(crate) main: Geometry,
     /// The main window's file while another window draws.
@@ -71,9 +78,19 @@ pub struct Windows {
     /// can never accept pixels from the new one.
     presented: std::collections::HashMap<u64, (u64, u64)>,
     presentation_generation: u64,
+    /// Explicit selections from the shared session belong only to the window that ran them.
+    selection_revisions: std::collections::HashMap<u64, u64>,
+    selection_baseline: u64,
 }
 
 impl Windows {
+    pub(crate) fn set_focused(&mut self, id: u64) {
+        if self.focused != id {
+            self.focused = id;
+            self.focus_revision = self.focus_revision.wrapping_add(1);
+        }
+    }
+
     /// The window holding open file `uid` (0: the main window).
     pub fn of(&self, uid: u64) -> u64 {
         self.list.iter().find(|w| w.docs.contains(&uid)).map_or(0, |w| w.id)
@@ -116,6 +133,33 @@ impl Windows {
         self.presented.insert(id, (document, self.presentation_generation));
         (document, self.presentation_generation)
     }
+
+    /// Commit the current pane's explicit selection count before swapping to another pane.
+    fn settle_selection_revision(&mut self, session: &Session) {
+        let now = session.document_selection_revision();
+        let delta = now.wrapping_sub(self.selection_baseline);
+        let revision = self.selection_revisions.entry(self.current).or_default();
+        *revision = revision.wrapping_add(delta);
+        self.selection_baseline = now;
+    }
+
+    /// Includes uncommitted selections only for the pane currently drawing. Detects an
+    /// A→B→A command sequence even before the next presentation observation.
+    pub(crate) fn selection_revision(&self, session: &Session, id: u64) -> u64 {
+        let revision = self.selection_revisions.get(&id).copied().unwrap_or(0);
+        if id == self.current { revision.wrapping_add(session.document_selection_revision().wrapping_sub(self.selection_baseline)) } else { revision }
+    }
+
+    /// What window `id` last presented: its file and generation (see [`Self::presentation`]).
+    pub(crate) fn last_presented(&self, id: u64) -> Option<(u64, u64)> {
+        self.presented.get(&id).copied()
+    }
+
+    /// Put back what window `id` presented before a command that only passed through another
+    /// file (a callback whose file opened in another window): it never stopped showing it.
+    pub(crate) fn restore_presented(&mut self, id: u64, before: (u64, u64)) {
+        self.presented.insert(id, before);
+    }
 }
 
 /// Window `id`'s egui viewport.
@@ -145,7 +189,20 @@ pub fn guard(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp)) {
     // Started with automation roots, everything the window and the control channel do is confined;
     // a frame applying an agent's queued input is confined to that agent's roots.
     let roots = app.automation_roots.clone().or_else(|| app.applied_frame.and(app.applied_roots.clone()));
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| figcraft_engine::file_access::confined(roots.as_ref(), || f(&mut *app))));
+    // A frame applying control-channel input (`ui.input`) is automation too, roots or none, and so
+    // are this viewport's frames that may still finish its click: a synthetic click on Preferences
+    // can't grant agents anything only the person may. Any other frame is the person's own, also
+    // in a window started with automation roots: they still change the agent settings there.
+    let synthetic = app.applied_frame.is_some() || app.synthetic_tails.iter().any(|(viewport, _)| *viewport == ctx.viewport_id());
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        figcraft_engine::file_access::confined(roots.as_ref(), || {
+            if synthetic {
+                figcraft_engine::file_access::from_automation(|| f(&mut *app))
+            } else {
+                figcraft_engine::file_access::by_person(|| f(&mut *app))
+            }
+        })
+    }));
     if let Err(e) = res {
         let msg = e.downcast_ref::<&str>().map(ToString::to_string).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into());
         log::error!("UI panic: {msg}");
@@ -250,6 +307,17 @@ impl FigApp {
         self.session.docs.iter().filter(|d| self.shows(d.uid) && needs_copy(&self.session, d))
     }
 
+    /// Whether this quit may go without asking about unsaved changes: Preferences ▸ Keep unsaved
+    /// files when quitting is on and every unsaved file's recovery copy was just written, so they
+    /// open again at the next start. Marks the quit ([`UiState::kept_unsaved`](crate::UiState)) so
+    /// the desktop app keeps the copies instead of removing them. A copy that can't be written
+    /// answers `false`: the quit asks, and nothing is lost without the person's answer.
+    pub fn quit_keeps_unsaved(&mut self) -> bool {
+        let kept = self.session.prefs.keep_unsaved && self.services.copy_unsaved(&self.session);
+        self.ui.kept_unsaved = kept;
+        kept
+    }
+
     /// The names of [`Self::unsaved_files`].
     fn unsaved(&self) -> Vec<String> {
         self.unsaved_files().map(|d| d.doc.name.clone()).collect()
@@ -278,6 +346,9 @@ fn exchange(app: &mut FigApp, p: &mut Pane) {
     std::mem::swap(&mut app.ui.property_copy, &mut p.ui.property_copy);
     std::mem::swap(&mut app.ui.quit, &mut p.ui.quit);
     std::mem::swap(&mut app.ui.dark, &mut p.ui.dark);
+    // The UI language is the app's: every window, a new one too, mirrors while it reads right to
+    // left, and all of them follow a change of language made in any one.
+    std::mem::swap(&mut app.ui.mirrored, &mut p.ui.mirrored);
     std::mem::swap(&mut app.canvas, &mut p.canvas);
     std::mem::swap(&mut app.worker, &mut p.worker);
     std::mem::swap(&mut app.field_focus, &mut p.field_focus);
@@ -288,18 +359,10 @@ fn exchange(app: &mut FigApp, p: &mut Pane) {
 
 /// Open a window (`window.new`) with open file `index` moved into it, the file at `path`, or a new
 /// file, at screen point `at` (else beside this window). Returns its id. With one window (the
-/// browser) or a screen reader running, a file opens as a tab here instead (and the error says so).
+/// browser) a file opens as a tab here instead (and the error says so). Every window publishes its
+/// own screen-reader tree, so a screen reader running changes nothing.
 pub fn open(app: &mut FigApp, ctx: &Context, index: Option<usize>, path: Option<&str>, at: Option<Pos2>) -> Result<u64, String> {
-    // shortcut: eframe 0.37 gives only the main window an AccessKit adapter, so other windows have
-    // no screen-reader tree; while a screen reader runs files stay tabs here. Upgrade when eframe
-    // adapts every viewport.
-    let one = if ctx.embed_viewports() {
-        Some("This build has one window: files open as tabs")
-    } else if crate::a11y::active(ctx) {
-        Some("With a screen reader running, files open as tabs in the main window")
-    } else {
-        None
-    };
+    let one = ctx.embed_viewports().then_some("This build has one window: files open as tabs");
     let uid = match (index, path) {
         (Some(i), _) => match (app.session.docs.get(i), one) {
             (Some(_), Some(why)) => return Err(why.into()),
@@ -318,6 +381,13 @@ pub fn open(app: &mut FigApp, ctx: &Context, index: Option<usize>, path: Option<
     };
     if let Some(why) = one {
         return Err(why.into());
+    }
+    // A tab group is a window's: an open file moved to a new window (by its index, or by the path
+    // of a file already open) leaves its group behind.
+    if app.session.tab_groups.of(uid).is_some()
+        && let Some(i) = app.session.docs.iter().position(|d| d.uid == uid)
+    {
+        app.run("tabGroup.remove", json!({"tabs": [i]}));
     }
     let (outer, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
     // A new window opens like the one it comes from: the same tabs, panel widths and pages list
@@ -339,7 +409,7 @@ pub fn open(app: &mut FigApp, ctx: &Context, index: Option<usize>, path: Option<
     };
     let id = push(app, ui, geo);
     take_tabs(app, id, &[uid], Some(uid));
-    app.windows.focused = id;
+    app.windows.set_focused(id);
     ctx.request_repaint_of(ViewportId::ROOT);
     Ok(id)
 }
@@ -349,7 +419,7 @@ pub fn open(app: &mut FigApp, ctx: &Context, index: Option<usize>, path: Option<
 pub(crate) fn push(app: &mut FigApp, ui: UiState, geo: Geometry) -> u64 {
     app.windows.last_id += 1;
     let id = app.windows.last_id;
-    app.windows.list.push(Window { id, docs: Vec::new(), active: None, pane: Pane { ui, ..Pane::default() }, geo, restored: None });
+    app.windows.list.push(Window { id, docs: Vec::new(), active: None, pane: Pane { ui, ..Pane::default() }, geo, place: geo, restored: None });
     id
 }
 
@@ -373,7 +443,7 @@ pub fn focus(app: &mut FigApp, ctx: &Context, id: u64) -> Result<Value, String> 
     if !app.windows.exists(id) {
         return Err(format!("no window {id}"));
     }
-    app.windows.focused = id;
+    app.windows.set_focused(id);
     ctx.send_viewport_cmd_to(viewport(id), ViewportCommand::Focus);
     Ok(json!({"focused": id}))
 }
@@ -388,6 +458,21 @@ pub fn focus_doc(app: &mut FigApp, ctx: &Context, uid: u64) {
         }
         return;
     }
+    // Leaving that window's tab is your navigation there, as `doc.switch` is in this one.
+    let left = if win == 0 { app.windows.main_active } else { app.windows.list.iter().find(|w| w.id == win).and_then(|w| w.active) };
+    if let Some(left) = left.filter(|left| *left != uid) {
+        app.session.plugins.expire_switches(left);
+        // Explicit navigation of an inactive pane can switch away and back before it draws.
+        let revision = app.windows.selection_revisions.entry(win).or_default();
+        *revision = revision.wrapping_add(1);
+    }
+    reveal_doc(app, ctx, uid);
+}
+
+/// Show open document `uid` in the other window that owns it and bring that window to the front
+/// ([`focus_doc`] without its navigation bookkeeping: a plugin's change callback opened it).
+pub(crate) fn reveal_doc(app: &mut FigApp, ctx: &Context, uid: u64) {
+    let win = app.windows.of(uid);
     if win == 0 {
         app.windows.main_active = Some(uid);
     } else if let Some(w) = app.windows.list.iter_mut().find(|w| w.id == win) {
@@ -451,7 +536,7 @@ pub fn list(app: &FigApp) -> Value {
                 "active": shown.map(|d| d.doc.name.as_str()),
                 "focused": id == app.windows.focused,
             });
-            if let (Some(out), Value::Object(geo)) = (out.as_object_mut(), geo.json(&app.monitors)) {
+            if let (Some(out), Value::Object(geo)) = (out.as_object_mut(), geo.json(&app.monitors, &app.restore.screens)) {
                 out.extend(geo);
             }
             out
@@ -491,12 +576,18 @@ pub(crate) fn close_decision(app: &mut FigApp, ctx: &Context) -> CloseDecision {
     }
     let hold = !app.unsaved().is_empty() || !app.windows.list.is_empty();
     request_close(app, ctx);
-    if hold { CloseDecision::Hold } else { CloseDecision::Close }
+    // The project library couldn't be kept: asked first ([`FigApp::projects_kept_for_quit`]).
+    if hold || app.ui.home_view.projects.quit_unsaved.is_some() { CloseDecision::Hold } else { CloseDecision::Close }
 }
 
 /// The custom title bar's Close button uses the same unsaved-file check as a system close event.
+/// Closing the last window quits without asking when quitting keeps the unsaved files
+/// ([`FigApp::quit_keeps_unsaved`]).
 pub(crate) fn request_close(app: &mut FigApp, ctx: &Context) {
-    if !app.unsaved().is_empty() {
+    let quits = app.windows.current == 0 && app.windows.list.is_empty();
+    let unsaved = !app.unsaved().is_empty();
+    let keeps = unsaved && quits && app.quit_keeps_unsaved();
+    if unsaved && !keeps {
         app.ui.confirm_close = true;
         ctx.request_repaint();
     } else {
@@ -505,6 +596,11 @@ pub(crate) fn request_close(app: &mut FigApp, ctx: &Context) {
 }
 
 fn close_current(app: &mut FigApp, ctx: &Context) {
+    // Quitting: the project library's changes are kept first, or the person is asked.
+    if app.windows.current == 0 && app.windows.list.is_empty() && !app.projects_kept_for_quit() {
+        ctx.request_repaint();
+        return;
+    }
     // Once only: a second close of the same window before [`begin`] runs (two quits while the
     // main window is hidden, when only the app's logic runs) would act on the window that took its
     // place, without asking about that window's files.
@@ -512,6 +608,12 @@ fn close_current(app: &mut FigApp, ctx: &Context) {
         app.windows.closing.push(app.windows.current);
     }
     ctx.request_repaint_of(ViewportId::ROOT);
+}
+
+/// Quit without the project library's changes, which couldn't be kept (the person chose to).
+pub(crate) fn quit_now(app: &mut FigApp, ctx: &Context) {
+    app.ui.home_view.projects.quit_anyway = true;
+    close_current(app, ctx);
 }
 
 /// What the unsaved-changes question was answered with.
@@ -609,7 +711,7 @@ pub enum TabClose {
 /// question ([`confirm_close_tab`]).
 pub(crate) fn ask_close_tab(app: &mut FigApp, i: usize) {
     let Some(d) = app.session.docs.get(i) else { return };
-    if d.is_dirty() && d.branch_of.is_none() {
+    if d.is_dirty() && d.branch_of.is_none() && !d.hosted {
         app.ui.find = None;
         app.ui.close_tab = Some(TabClose::Ask(d.uid));
     } else {
@@ -772,7 +874,7 @@ pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::OuterPosition(p));
         }
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::InnerSize(w.geo.size));
-        app.windows.focused = 0;
+        app.windows.set_focused(0);
         show_own(app, w.active);
     }
     let open: Vec<u64> = app.session.docs.iter().map(|d| d.uid).collect();
@@ -783,6 +885,8 @@ pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
     // A restored window whose online files are still on their way waits for them.
     let waiting: Vec<usize> = app.session.restore.joining().map(|(k, _)| k).collect();
     app.windows.list.retain(|w| !w.docs.is_empty() || w.restored.is_some_and(|k| waiting.contains(&k)));
+    let list = &app.windows.list;
+    app.windows.selection_revisions.retain(|id, _| *id == 0 || list.iter().any(|w| w.id == *id));
     for id in closed {
         if !app.windows.exists(id) {
             // A window left without files is closed: forget its IME context so a later window
@@ -791,10 +895,10 @@ pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
         }
     }
     if !app.windows.exists(app.windows.focused) {
-        app.windows.focused = 0;
+        app.windows.set_focused(0);
     }
     if ctx.input(|i| i.viewport().focused == Some(true)) {
-        app.windows.focused = 0;
+        app.windows.set_focused(0);
     }
     show_own(app, None);
     // What the main window actually presents this frame: a capture identity for the control channel.
@@ -815,7 +919,7 @@ pub(crate) fn settle(app: &mut FigApp, ctx: &Context, files_before: usize) {
     } else if let Some(w) = app.windows.list.iter_mut().find(|w| w.id == owner) {
         w.active = Some(uid);
     }
-    app.windows.focused = owner;
+    app.windows.set_focused(owner);
     ctx.send_viewport_cmd_to(viewport(owner), ViewportCommand::Focus);
     ctx.request_repaint_of(viewport(owner));
 }
@@ -827,18 +931,20 @@ pub(crate) fn repaint_others(app: &FigApp, ctx: &Context) {
     }
 }
 
-/// Keep the other windows open (each draws itself when it needs to).
+/// Keep the other windows open (each draws itself when it needs to). Each asks for the place it
+/// was opened at: unchanged, so egui moves and resizes an open window never; the person (or a
+/// viewport command) does.
 pub(crate) fn show(app: &FigApp, ctx: &Context) {
     for w in &app.windows.list {
         let title = title_of(app.session.docs.iter().find(|d| Some(d.uid) == w.active));
         let mut b = ViewportBuilder::default()
             .with_title(title)
-            .with_inner_size(w.geo.size)
+            .with_inner_size(w.place.size)
             .with_min_inner_size([800.0, 500.0])
-            .with_maximized(w.geo.maximized)
-            .with_fullscreen(w.geo.fullscreen)
+            .with_maximized(w.place.maximized)
+            .with_fullscreen(w.place.fullscreen)
             .with_drag_and_drop(true);
-        if let Some(p) = w.geo.pos {
+        if let Some(p) = w.place.pos {
             b = b.with_position(p);
         }
         b = match w.pane.ui.title_bar {
@@ -867,6 +973,7 @@ struct Entered {
 /// Swap window `id`'s state into the app and show its file; `None` when there is no such window.
 fn enter(app: &mut FigApp, id: u64) -> Option<Entered> {
     let k = app.windows.list.iter().position(|w| w.id == id)?;
+    app.windows.settle_selection_revision(&app.session);
     let main_active = app.session.ds().ok().map(|d| d.uid);
     let newest = app.session.docs.iter().map(|d| d.uid).max().unwrap_or(0);
     let w = app.windows.list.get_mut(k)?;
@@ -891,12 +998,14 @@ fn adopt(app: &mut FigApp, e: &Entered) {
 /// Swap the entered window's state back out (with where it is on screen, when it drew: `ctx`) and
 /// the main window's back in.
 fn leave(app: &mut FigApp, mut e: Entered, ctx: Option<&Context>) {
+    app.windows.settle_selection_revision(&app.session);
     let shown = app.session.ds().ok().map(|d| d.uid).filter(|u| app.windows.of(*u) == e.id);
     exchange(app, &mut e.pane);
     if let Some(w) = app.windows.list.iter_mut().find(|w| w.id == e.id) {
         w.active = shown.or(w.active);
         if let Some(ctx) = ctx {
             w.geo.track(ctx);
+            w.geo.settle(ctx);
         }
         w.pane = e.pane;
     }
@@ -930,13 +1039,13 @@ pub(crate) fn as_window<R>(app: &mut FigApp, id: u64, f: impl FnOnce(&mut FigApp
 }
 
 /// One frame of window `id`, with its state swapped in.
-fn draw(app: &mut FigApp, id: u64, ui: &mut egui::Ui) {
+pub(crate) fn draw(app: &mut FigApp, id: u64, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let files_before = app.session.docs.len();
     let prefs = app.session.prefs.clone();
     let Some(e) = enter(app, id) else { return };
     if ctx.input(|i| i.viewport().focused == Some(true)) {
-        app.windows.focused = id;
+        app.windows.set_focused(id);
     }
     on_close_request(app, &ctx);
     // The root window's `App::logic` owns app-global background work (control queues, autosave,
@@ -958,4 +1067,5 @@ fn draw(app: &mut FigApp, id: u64, ui: &mut egui::Ui) {
         repaint_others(app, &ctx);
     }
     leave(app, e, Some(&ctx));
+    app.wake_for_widget_timers(&ctx);
 }

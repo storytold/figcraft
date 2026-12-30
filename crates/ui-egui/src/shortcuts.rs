@@ -56,18 +56,57 @@ const UNSHIFTED_SYMBOLS: [Key; 11] = [
 /// the key's position differs from the symbol) counts without the Shift. Characters egui has no key
 /// for (`ü`, `ж`) already arrive as the key at that position.
 pub fn lookup(context: keymap::Context, key: Key, physical: Option<Key>, m: Modifiers) -> Option<&'static keymap::Binding> {
+    lookup_where(context, key, physical, m, |_| true)
+}
+
+/// [`lookup`] among the bindings [`applies`] lets through for the app as it is.
+fn lookup_live(app: &FigApp, context: keymap::Context, key: Key, physical: Option<Key>, m: Modifiers) -> Option<&'static keymap::Binding> {
+    lookup_where(context, key, physical, m, |b| applies(app, b))
+}
+
+fn lookup_where(
+    context: keymap::Context,
+    key: Key,
+    physical: Option<Key>,
+    m: Modifiers,
+    keep: impl Fn(&keymap::Binding) -> bool,
+) -> Option<&'static keymap::Binding> {
     let mut held = mods(m);
     if held.shift && physical.is_some_and(|p| p != key) && UNSHIFTED_SYMBOLS.contains(&key) {
         held.shift = false;
     }
-    keymap::lookup(platform(), context, key.name(), held)
+    keymap::lookup_where(platform(), context, key.name(), held, keep)
 }
 
-/// Whether binding `b` is live for the app as it is. Cmd/Ctrl+Enter adds a mind map node's child
-/// only from a mind map node (selected, or being typed in); anywhere else the key is nobody's on
-/// the canvas and ends the edit while typing, as before the binding.
+/// Whether binding `b` is live for the app as it is: a board's binding on a board, a design
+/// file's in a design file (Q is the sticky's on a board and selects matching layers in all
+/// variants in a design file). Cmd/Ctrl+Enter adds a mind map node's child only from a mind map
+/// node (selected, or being typed in); anywhere else the key is nobody's on the canvas and ends the
+/// edit while typing, as before the binding.
 pub(crate) fn applies(app: &FigApp, b: &keymap::Binding) -> bool {
-    b.id != "board.mindMapAdd" || figcraft_engine::board::mind_node_target(&app.session).is_some()
+    b.scope.fits(in_board(app)) && (b.id != "board.mindMapAdd" || figcraft_engine::board::mind_node_target(&app.session).is_some())
+}
+
+/// The commands whose shortcuts still apply on the home screen, where the keymap doesn't run.
+const HOME_COMMANDS: &[&str] = &["app.preferences", "file.reopenClosed"];
+
+/// The home screen's share of the keymap: a key bound (by default or by the user) to one of
+/// [`HOME_COMMANDS`] runs it, unless a field has the keyboard.
+pub(crate) fn home_keys(app: &mut FigApp, ctx: &Context) {
+    // Keys are handled in the first pass only, as on the canvas: a rerun of a discarded pass must
+    // not take them again.
+    if ctx.current_pass_index() > 0 || crate::a11y::field_focused(ctx) {
+        return;
+    }
+    let events: Vec<Event> = ctx.input(|i| i.events.clone());
+    for ev in events {
+        if let Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } = ev
+            && let Some(b) = lookup(keymap::Context::Canvas, key, physical_key, modifiers).filter(|b| HOME_COMMANDS.contains(&b.id))
+        {
+            ctx.input_mut(|i| i.consume_key(modifiers, key));
+            crate::menus::invoke(app, b.id);
+        }
+    }
 }
 
 /// The key a menu shows for a command.
@@ -150,6 +189,7 @@ pub(crate) fn handle_input(
     // the save shortcuts.
     // The IME is observed once at the end of the pass; `FigApp::frame` marks this editor idle there.
     if typing || crate::a11y::field_focused(ctx) || app.ui.palette.is_some() || field_save.is_some() {
+        app.ui.pending_select_area = false;
         if app.ui.palette.is_none()
             && let Some(save) = field_save
         {
@@ -158,35 +198,113 @@ pub(crate) fn handle_input(
         }
         return;
     }
+    // The open variant preview keeps the editor's keys off the file behind it (its own open state:
+    // egui's modal layer is last frame's, which would drop an Undo right after Insert).
+    if crate::assets_panel::previewing(ctx) {
+        app.ui.pending_select_area = false;
+        return;
+    }
     let events: Vec<Event> = ctx.input(|i| i.events.clone());
     // Every frame while editing, even one without input: a frame without the IME output turns the
     // platform's IME off, which drops the composition (macOS then types plain letters).
     let editing = app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false);
     if editing {
+        app.ui.pending_select_area = false;
         text_keys(app, ctx, &events, ime_input);
         return;
     }
     if events.is_empty() {
         return;
     }
+    if app.simplify_freezes_points() {
+        app.ui.pending_select_area = false;
+        // The dialog owns editing keys, even after a canvas pan. Keep canvas navigation available.
+        for event in &events {
+            if let Event::Key { key, physical_key, pressed: true, modifiers, repeat } = event
+                && let Some(binding) = lookup_live(app, keymap::Context::Canvas, *key, *physical_key, *modifiers)
+                && binding.group == keymap::Group::Zoom
+                && (!repeat || matches!(binding.id, "view.zoomIn" | "view.zoomOut"))
+            {
+                run_binding(app, binding.id);
+            }
+        }
+        return;
+    }
     // An image-only clipboard brings no paste event with text: the desktop shell sends an image
     // paste event instead, and in the browser it's the key press that pastes.
     let paste_event = events.iter().any(|e| matches!(e, Event::Paste(_)));
-    let paste_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command && v_binding(*modifiers) == Some("edit.paste")));
+    let board = in_board(app);
+    let paste_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command && cmd_binding(board, Key::V, *modifiers) == Some("edit.paste")));
     if paste.image || (paste_key && !paste_event) {
+        app.ui.pending_select_area = false;
         crate::menus::paste(app, None, None);
     }
+    // Windows and X11 can emit a synthetic Space release (and modifier clear) before
+    // `WindowFocused(false)` in the same batch; cancel any deferred `select.area` before the loop
+    // so switching windows while holding Ctrl+Space never opens the selection box.
+    let lost_focus = events.iter().any(|e| matches!(e, Event::WindowFocused(false)));
+    if lost_focus {
+        app.ui.pending_select_area = false;
+    }
     let now = ctx.input(|i| i.time);
+    // The modifiers held at each event, and the command the last Cmd/Ctrl+C press ran (a repeat
+    // runs none) and its copy event hasn't claimed yet.
+    let mut held = paste.held;
+    let mut c_ran = None;
+    // The last key pressed: the browser sends it before its clipboard event.
+    let mut last_key = None;
     for ev in &events {
         match ev {
-            // egui-winit sends Cmd/Ctrl+C as a copy event whatever Alt does, so Copy properties
-            // (Alt+Cmd/Ctrl+C) arrives here and never as a key.
+            Event::ModifiersChanged(m) => {
+                held = *m;
+            }
+            Event::WindowFocused(false) => {
+                held = Modifiers::NONE;
+                app.ui.pending_select_area = false;
+            }
+            Event::PointerButton { pressed: true, .. } | Event::Copy | Event::Cut | Event::Paste(_) | Event::PasteImage(_) => {
+                app.ui.pending_select_area = false;
+            }
+            // A key carries the modifiers held at it, with or without a modifier change event.
+            Event::Key { key, pressed, repeat, modifiers, .. } => {
+                held = *modifiers;
+                if *pressed {
+                    last_key = Some(*key);
+                    if *key != Key::Space {
+                        app.ui.pending_select_area = false;
+                    }
+                } else if *key == Key::Space && !lost_focus && std::mem::take(&mut app.ui.pending_select_area) {
+                    run_binding(app, "select.area");
+                }
+                if *key == Key::C && *pressed && !*repeat && modifiers.command {
+                    c_ran = cmd_binding(board, Key::C, *modifiers);
+                }
+            }
+            _ => {}
+        }
+        // A key given to Select Island that the desktop shell sends as a clipboard event: select,
+        // don't cut or paste (in the browser its key press already ran it).
+        if let Some(k) = island_clipboard_key(board, ev, held) {
+            if last_key != Some(k) {
+                run_binding(app, SELECT_ISLAND);
+            }
+            continue;
+        }
+        match ev {
+            // A copy event can come with Alt or Shift held (Copy properties, Copy as PNG/SVG): the
+            // chord held at the event picks the command, unless its key press already ran it (the
+            // key path leaves a plain Copy to the event).
             Event::Copy => {
-                let props = ctx.input(|i| i.modifiers.alt);
-                crate::menus::invoke(app, if props { "edit.copyProperties" } else { "edit.copy" });
+                let id = cmd_binding(board, Key::C, held).unwrap_or("edit.copy");
+                if c_ran.take() != Some(id) || id == "edit.copy" {
+                    crate::menus::invoke(app, id);
+                }
             }
             Event::Cut => cut(app, ctx.input(|i| i.modifiers)),
-            Event::Paste(text) if !paste.drop_text => crate::menus::paste(app, Some(text), None),
+            Event::Paste(text) if !paste.drop_text => {
+                let (full, allow_css) = crate::framework::full_canvas_event(app, ctx, text);
+                crate::menus::paste_event(app, Some(full.as_deref().unwrap_or(text)), None, allow_css);
+            }
             Event::Key { key, physical_key, pressed: true, modifiers, repeat }
                 if key_event(app, *key, *physical_key, *modifiers, *repeat, now, ctx) =>
             {
@@ -195,6 +313,29 @@ pub(crate) fn handle_input(
             _ => {}
         }
     }
+}
+
+/// The command a user's key runs ahead of vector edit mode's own keys and of the clipboard.
+const SELECT_ISLAND: &str = "vector.edit.selectIsland";
+
+/// The key clipboard event `ev` stands for with `held`: the desktop shell sends Cmd/Ctrl+C, X and
+/// V, and on Windows Shift+Delete (cut) and Shift+Insert (paste), as clipboard events, not keys.
+pub(crate) fn clipboard_key(ev: &Event, held: Modifiers) -> Option<Key> {
+    let paste = matches!(ev, Event::Paste(_) | Event::PasteImage(_));
+    match ev {
+        Event::Copy if held.command => Some(Key::C),
+        Event::Cut if held.command => Some(Key::X),
+        Event::Cut if held.shift => Some(Key::Delete),
+        _ if paste && held.command => Some(Key::V),
+        _ if paste && held.shift => Some(Key::Insert),
+        _ => None,
+    }
+}
+
+/// The key of clipboard event `ev` with `held`, when the user gave it to Select Island.
+fn island_clipboard_key(board: bool, ev: &Event, held: Modifiers) -> Option<Key> {
+    clipboard_key(ev, held)
+        .filter(|&k| lookup_where(keymap::Context::Canvas, k, Some(k), held, |b| b.scope.fits(board)).is_some_and(|b| b.id == SELECT_ISLAND))
 }
 
 /// Cut: usually the layers. Windows sends Shift+Delete (remove the points and heal the path)
@@ -359,6 +500,12 @@ pub(crate) fn take_field_save_cancellation(ctx: &Context, editor: egui::Id) -> b
     })
 }
 
+/// Whether a rejected field save waits for `editor` to drop its draft, left for it to take.
+pub(crate) fn field_save_cancelled(ctx: &Context, editor: egui::Id) -> bool {
+    let cancelled = field_save_cancellation(ctx, editor);
+    ctx.data(|d| d.get_temp::<bool>(cancelled).unwrap_or(false))
+}
+
 /// A shared custom field calls this after its TextEdit has consumed the current events, before
 /// its existing lost-focus commit branch. Only the original editor can consume the request.
 pub(crate) fn release_field_for_save(response: &egui::Response) {
@@ -374,13 +521,19 @@ pub(crate) fn release_field_for_save(response: &egui::Response) {
     }
 }
 
-/// The command Cmd/Ctrl+V runs with `m` held too: `edit.paste`, `edit.pasteOver` (Shift),
-/// `edit.pasteProperties` (Alt), or `None` for a chord nothing is bound to. The keymap decides.
-fn v_binding(m: Modifiers) -> Option<&'static str> {
-    lookup(keymap::Context::Canvas, Key::V, Some(Key::V), Modifiers { command: true, ..m }).map(|b| b.id)
+/// The command Cmd/Ctrl+`key` runs with `m` held too (for V: `edit.paste`, `edit.pasteOver` with
+/// Shift, `edit.pasteProperties` with Alt), or `None` for a chord nothing is bound to. The keymap
+/// decides, among the bindings live in a board (`board`) or a design file.
+fn cmd_binding(board: bool, key: Key, m: Modifiers) -> Option<&'static str> {
+    lookup_where(keymap::Context::Canvas, key, Some(key), Modifiers { command: true, ..m }, |b| b.scope.fits(board)).map(|b| b.id)
 }
 
-/// What this frame's paste events ask for ([`paste_events`]).
+/// Whether the file in front is a board (its keys are a board's).
+fn in_board(app: &FigApp) -> bool {
+    app.session.doc().is_ok_and(figcraft_engine::board::is_board)
+}
+
+/// What this frame's paste and copy events ask for ([`paste_events`]).
 #[derive(Clone, Copy, Default)]
 pub struct PasteEvents {
     /// The clipboard holds an image and no text: paste it.
@@ -388,6 +541,9 @@ pub struct PasteEvents {
     /// This frame's paste event belongs to another command or an unbound chord: its text isn't
     /// pasted.
     pub drop_text: bool,
+    /// The modifiers held when this frame's events began: each copy event takes the chord held at
+    /// it from these and the modifier changes and keys before it.
+    pub held: Modifiers,
 }
 
 /// egui-winit swallows a plain Cmd/Ctrl+V, press and release, and sends a paste event for text or
@@ -397,15 +553,21 @@ pub struct PasteEvents {
 /// Call at the start of every frame: it reads the raw events, which keys consumed by panels or the
 /// presenter still carry.
 pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
+    let board = in_board(app);
+    // A row recording a new shortcut takes the chord, Cmd/Ctrl+V too.
+    let recording = app.ui.shortcut_rebind.as_ref().is_some_and(|r| r.recording);
     let held = &mut app.ui.held;
-    let mut out = PasteEvents::default();
+    let mut out = PasteEvents { held: *held, ..Default::default() };
     ctx.input(|i| {
         for ev in &i.raw.events {
             match ev {
                 Event::ModifiersChanged(m) => *held = *m,
+                // A key carries the modifiers held at it, with or without a modifier change event.
+                Event::Key { modifiers, .. } => *held = *modifiers,
                 // Without Cmd/Ctrl held it's another paste key (Shift+Insert, a Paste key).
-                Event::Paste(_) if held.command => out.drop_text |= v_binding(*held) != Some("edit.paste"),
-                Event::PasteImage(_) => out.image = true,
+                Event::Paste(_) if held.command => out.drop_text |= cmd_binding(board, Key::V, *held) != Some("edit.paste"),
+                // Not when its key is Select Island's.
+                Event::PasteImage(_) => out.image |= !recording && island_clipboard_key(board, ev, *held).is_none(),
                 // Keys let go in another window never come back as releases.
                 Event::WindowFocused(false) => *held = Modifiers::NONE,
                 _ => {}
@@ -422,18 +584,21 @@ pub fn run_binding(app: &mut FigApp, id: &str) {
     let dev = app.ui.right_tab == crate::RightTab::Inspect;
     match id {
         "select.none" => {
-            if let Some(ctx) = &app.ui_context
-                && crate::proto_panel::close_editor(ctx)
+            if let Some(ctx) = app.ui_context.clone()
+                && crate::proto_panel::close_editor_in(&ctx, crate::windows::viewport(app.windows.current))
             {
+                crate::proto_panel::finish_lost_scrub(app, &ctx, true);
                 return;
             }
             if let Err(e) = app.session.escape() {
-                app.toast(e.to_string());
+                app.toast_engine(&e);
             }
             app.ui.context_menu = None;
         }
         "edit.delete" if app.session.tool.pen.is_some() => {
-            let _ = app.session.pen_finish();
+            if let Err(e) = app.session.pen_finish() {
+                app.toast(e.to_string());
+            }
         }
         "edit.pickColor" if app.ui.picker.is_some() => {
             app.run("edit.pickColor", json!({"apply": false}));
@@ -448,10 +613,29 @@ pub fn run_binding(app: &mut FigApp, id: &str) {
 }
 
 fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, repeat: bool, now: f64, ctx: &Context) -> bool {
+    // The stamp wheel takes every key while it is open (its own: the arrows, Enter, Escape).
+    if crate::stamp_wheel::open(app) {
+        return true;
+    }
+    // An overlay background's picker sits on the interaction editor: Escape closes the picker
+    // first, as below for other pickers, and the editor with the next press. One of its dropdowns
+    // open takes this Escape itself, and the picker and editor stay.
+    if key == Key::Escape && matches!(app.ui.picker, Some(crate::colorpicker::PickerTarget::OverlayBackground { .. })) {
+        if !egui::Popup::is_any_open(ctx) {
+            crate::colorpicker::close_if_open(app);
+        }
+        return true;
+    }
     if key == Key::Escape && crate::proto_panel::close_editor(ctx) {
+        // A scrub in the editor ends with it, before the next key can edit or undo.
+        crate::proto_panel::finish_lost_scrub(app, ctx, true);
         return true;
     }
     if key == Key::Escape && crate::selection_spacing::cancel(app, ctx) {
+        return true;
+    }
+    // Images waiting to be placed: Escape drops the rest.
+    if key == Key::Escape && crate::place_queue::cancel(app) {
         return true;
     }
     // The colour picker open: Escape closes it here, before the binding deselects — unless one of
@@ -467,6 +651,10 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     if key == Key::Escape && !egui::Popup::is_any_open(ctx) && crate::layout_panel::close_settings(app) {
         return true;
     }
+    // And the stroke's advanced settings popover, the same way.
+    if key == Key::Escape && !egui::Popup::is_any_open(ctx) && crate::right::close_stroke_settings(app) {
+        return true;
+    }
     // A fill, stroke or effect row highlighted in the Design panel: Escape lets it go, before the
     // binding deselects the layers.
     if key == Key::Escape && m.is_none() && !egui::Popup::is_any_open(ctx) && crate::property_rows::escape(app) {
@@ -479,6 +667,12 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     if matches!(key, Key::Enter | Key::Escape) && m.is_none() && app.ui.crop.take().is_some() {
         return true;
     }
+    // So does Enter for the crop handles of a Crop image open in the colour picker (Escape closed
+    // the picker above), unless one of its dropdowns takes this Enter (#3347).
+    if key == Key::Enter && m.is_none() && !egui::Popup::is_any_open(ctx) && crate::handles::picker_cropping(app) {
+        crate::colorpicker::close(app);
+        return true;
+    }
     // A gradient open in the colour picker: Delete removes its selected stop.
     if matches!(key, Key::Backspace | Key::Delete) && m.is_none() && app.ui.picker.is_some() && crate::handles::remove_selected_stop(app, ctx) {
         return true;
@@ -487,23 +681,40 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     if matches!(key, Key::Backspace | Key::Delete) && m.is_none() && crate::proto_panel::delete_selected_interaction(app, ctx) {
         return true;
     }
+    // A key the user gave Select Island wins over edit mode's own keys (Cmd/Ctrl+A selects all points).
+    let binding = lookup_live(app, keymap::Context::Canvas, key, physical, m);
+    if let Some(b) = binding
+        && b.id == SELECT_ISLAND
+    {
+        if !repeat {
+            run_binding(app, b.id);
+        }
+        return true;
+    }
     // Vector edit mode and the shape builder have their own keys (tools, nudging points, delete,
     // join, Enter to finish); the rest fall through.
     match app.session.tool_key(key.name(), m.shift, m.alt, m.command) {
         Ok(true) => return true,
         Ok(false) => {}
         Err(e) => {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
             return true;
         }
     }
-    if let Some(b) = lookup(keymap::Context::Canvas, key, physical, m).filter(|b| applies(app, b)) {
+    if let Some(b) = binding {
         // Copy/cut/paste arrive as clipboard events on most platforms.
         if matches!(b.id, "edit.copy" | "edit.cut" | "edit.paste") {
             return true;
         }
         if !repeat || matches!(b.id, "edit.undo" | "edit.redo" | "view.zoomIn" | "view.zoomOut") {
             if matches!(b.id, "edit.undo" | "edit.redo") && crate::selection_spacing::cancel(app, ctx) {
+                return true;
+            }
+            // On Windows/Linux, Ctrl+Space is bound to `select.area`, while holding Ctrl+Space and
+            // dragging on the canvas performs scrubby zoom. Defer `select.area` until release so a
+            // tap still opens the selection box and a drag zooms without opening it.
+            if b.id == "select.area" && key == Key::Space && m.command {
+                app.ui.pending_select_area = true;
                 return true;
             }
             run_binding(app, b.id);
@@ -748,7 +959,7 @@ fn enter_text(app: &mut FigApp) -> bool {
         Ok(true) => return true,
         Ok(false) => {}
         Err(e) => {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
             return true;
         }
     }
@@ -822,6 +1033,10 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
             }
             Event::Ime(ime) => ime_event(app, ctx, ime),
             Event::Paste(t) => paste_text(app, ctx, t, match_style),
+            // An image copied in another app, while typing in a mind map node: it goes on the node.
+            Event::PasteImage(_) if !paste_in_batch => {
+                crate::menus::paste_mind_image(app);
+            }
             Event::Copy => copy_or_cut(app, ctx, false),
             Event::Cut => copy_or_cut(app, ctx, true),
             // On the desktop the chord comes without a paste event: paste the clipboard's characters.
@@ -832,6 +1047,10 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
                 {
                     insert_text(app, ctx, &t);
                 }
+                skip_text = true;
+            }
+            // The board text's @mention picker takes its keys first.
+            Event::Key { key, pressed: true, modifiers: m, .. } if crate::board_mention::key(app, *key, *m) => {
                 skip_text = true;
             }
             Event::Key { key, physical_key, pressed: true, modifiers: m, .. } if text_key_event(app, ctx, *key, *physical_key, *m) => {
@@ -850,7 +1069,7 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
 fn insert_text(app: &mut FigApp, ctx: &Context, t: &str) {
     let before = ime_stamp(app);
     if let Err(e) = figcraft_engine::textedit::insert(&mut app.session, t) {
-        app.toast(e.to_string());
+        app.toast_engine(&e);
     }
     if ime_stamp(app) != before {
         note_ime_application_change(app, ctx);
@@ -864,8 +1083,12 @@ fn match_style_chord(m: Modifiers) -> bool {
 }
 
 /// Paste `t` into the edit: with the formatting it was copied with when it's the characters
-/// FigCraft last copied and `match_style` is off, otherwise in the style at the caret.
+/// FigCraft last copied and `match_style` is off, otherwise in the style at the caret. In a mind
+/// map node, a list of several lines becomes topics after it instead.
 fn paste_text(app: &mut FigApp, ctx: &Context, t: &str, match_style: bool) {
+    if crate::menus::paste_mind_topics(app, t) {
+        return;
+    }
     let pasted = t.replace("\r\n", "\n").replace('\r', "\n");
     let Some(copied) = app.ui.text_copy.clone().filter(|c| !match_style && c.text == pasted) else {
         insert_text(app, ctx, t);
@@ -873,7 +1096,7 @@ fn paste_text(app: &mut FigApp, ctx: &Context, t: &str, match_style: bool) {
     };
     let before = ime_stamp(app);
     if let Err(e) = figcraft_engine::textedit::insert_rich(&mut app.session, &copied) {
-        app.toast(e.to_string());
+        app.toast_engine(&e);
     }
     if ime_stamp(app) != before {
         note_ime_application_change(app, ctx);
@@ -891,14 +1114,14 @@ fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent) {
                 Ok(ImeInsertion::Plain) => ime_receipt(app, ctx, before),
                 Ok(ImeInsertion::Transformed) => note_ime_application_change(app, ctx),
                 Ok(ImeInsertion::Nothing) => {}
-                Err(e) => app.toast(e.to_string()),
+                Err(e) => app.toast_engine(&e),
             }
         }
         // The composition shows inline at the caret; the document gets it on Commit.
         egui::ImeEvent::Preedit { text, active_range_chars } => {
             let cursor = active_range_chars.as_ref().map(|r| r.start);
             if let Err(e) = figcraft_engine::textedit::preedit(&mut app.session, text, cursor) {
-                app.toast(e.to_string());
+                app.toast_engine(&e);
             }
         }
         // An IME replacing text around the caret (0.37's incoming byte-counted deletion)
@@ -908,7 +1131,7 @@ fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent) {
             match figcraft_engine::textedit::delete_surrounding_bytes(&mut app.session, *before_bytes, *after_bytes) {
                 Ok(true) => ime_receipt(app, ctx, before),
                 Ok(false) => {}
-                Err(e) => app.toast(e.to_string()),
+                Err(e) => app.toast_engine(&e),
             }
         }
         egui::ImeEvent::DeleteSurrounding { before_chars, after_chars } => {
@@ -916,7 +1139,7 @@ fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent) {
             match figcraft_engine::textedit::delete_surrounding_chars(&mut app.session, *before_chars, *after_chars) {
                 Ok(true) => ime_receipt(app, ctx, before),
                 Ok(false) => {}
-                Err(e) => app.toast(e.to_string()),
+                Err(e) => app.toast_engine(&e),
             }
         }
         // Legacy Enabled/Disabled events were ignored by the original event dispatcher too.
@@ -976,7 +1199,7 @@ fn text_key_event(app: &mut FigApp, ctx: &Context, key: Key, physical: Option<Ke
     let before = ime_stamp(app);
     let (word, line) = keymap::text_motion(platform(), name, mods(m));
     if let Err(e) = figcraft_engine::textedit::key(&mut app.session, name, m.shift, word, line) {
-        app.toast(e.to_string());
+        app.toast_engine(&e);
     }
     if ime_stamp(app) != before {
         note_ime_application_change(app, ctx);
@@ -1033,7 +1256,7 @@ fn text_line_index(app: &FigApp, id: figcraft_doc::NodeId, p: figcraft_geom::Poi
 
 /// Shortcuts live while editing text (Bold, lists, alignment, size/weight/spacing steps, Save…).
 fn text_shortcut(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers) -> bool {
-    match lookup(keymap::Context::Text, key, physical, m).filter(|b| applies(app, b)) {
+    match lookup_live(app, keymap::Context::Text, key, physical, m) {
         Some(b) => {
             crate::menus::invoke(app, b.id);
             true
@@ -1116,7 +1339,7 @@ fn ime_target(app: &FigApp) -> Option<ImeTarget> {
 }
 
 /// The caret rectangle for the current edit (inside the composition while composing).
-fn ime_cursor_rect(app: &FigApp) -> Option<egui::Rect> {
+pub(crate) fn ime_cursor_rect(app: &FigApp) -> Option<egui::Rect> {
     let te = app.session.ds().ok()?.text_edit.clone()?;
     let preedit = app.preedit_view();
     let doc = preedit.map(|p| &*p.doc).or_else(|| app.session.doc().ok())?;

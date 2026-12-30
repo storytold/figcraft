@@ -29,7 +29,7 @@ fn old_noise_and_texture_files_still_open() {
     let e: Effect = serde_json::from_str(r#"{"type":"glass","lightAngle":30,"lightIntensity":0.5,"depth":12}"#).unwrap();
     let EffectKind::Glass(g) = &e.kind else { panic!("{e:?}") };
     assert_eq!((g.light_angle, g.light_intensity, g.depth, g.refraction), (30.0, 0.5, 12.0, Glass::default().refraction));
-    for e in [Effect::noise(), Effect::texture(), Effect::glass()] {
+    for e in [Effect::noise(), Effect::texture(), Effect::glass(), Effect::shader()] {
         let back: Effect = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
         assert_eq!(back, e);
     }
@@ -121,6 +121,32 @@ fn effect_colours() {
     let mut seen = 0;
     e.for_each_color_mut(&mut |_| seen += 1);
     assert_eq!(seen, 2);
+    // A shader's two colours too.
+    let mut e = Effect::shader();
+    *e.color_mut(true).unwrap() = color::Color::WHITE;
+    let EffectKind::Shader(s) = &e.kind else { panic!("{e:?}") };
+    assert_eq!(s.secondary, color::Color::WHITE);
+    assert_ne!(e.color(false), e.color(true));
+    let mut seen = 0;
+    e.for_each_color_mut(&mut |_| seen += 1);
+    assert_eq!(seen, 2);
+}
+
+#[test]
+fn shader_values_are_made_safe_to_draw() {
+    let (lo, hi) = Shader::SCALE_RANGE;
+    for (scale, angle) in [(0.0, 540.0), (-3.0, -1e300), (1e300, f64::NAN), (f64::NAN, f64::INFINITY)] {
+        let s = Shader { scale, angle, ..Shader::default() }.sanitized();
+        assert!((lo..=hi).contains(&s.scale), "{scale}: {}", s.scale);
+        assert!((-180.0..=180.0).contains(&s.angle), "{angle}: {}", s.angle);
+    }
+    // In-range values stay as they are.
+    let s = Shader { scale: 12.0, angle: -45.0, ..Shader::default() };
+    assert_eq!(s.sanitized(), s);
+    // A file names its pattern in camelCase.
+    let e: Effect = serde_json::from_str(r#"{"type":"shader","pattern":"rings","scale":8}"#).unwrap();
+    let EffectKind::Shader(s) = &e.kind else { panic!("{e:?}") };
+    assert_eq!((s.pattern, s.scale, s.angle), (ShaderPattern::Rings, 8.0, Shader::default().angle));
 }
 
 #[test]

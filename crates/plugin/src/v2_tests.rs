@@ -132,6 +132,13 @@ fn panels_are_validated_and_keep_entered_values() {
     assert_eq!(p.control("n").unwrap().default, Some(json!(4.0)), "values are clamped");
     assert_eq!(p.control("go").unwrap().kind, ParamKind::Button);
     assert_eq!(p.controls[5].kind, ParamKind::Image, "an image needs no name and holds no value");
+    // A button is always pressed; an image only with a name and API 10; fields never.
+    let named = Panel::parse(r#"{"controls": [{"type": "image", "name": "logo", "data": "iVBORw0KGgo="}]}"#).unwrap().controls.remove(0);
+    let pressable = |c: &crate::Param| [9, 10].map(|api| c.is_pressable(api));
+    assert_eq!(pressable(p.control("go").unwrap()), [true, true]);
+    assert_eq!(pressable(&named), [false, true]);
+    assert_eq!(pressable(&p.controls[5]), [false, false], "an unnamed image never");
+    assert_eq!(pressable(p.control("t").unwrap()), [false, false]);
     let o = p.control("o").unwrap();
     assert_eq!((o.kind, o.default.clone()), (ParamKind::Slider, Some(json!(0.0))), "a slider is clamped like a number");
     assert_eq!(o.coerce(&json!("250")), Ok(json!(100.0)));

@@ -222,3 +222,65 @@ fn the_interface_size_menu_works_from_the_keyboard() {
     press(&mut u, Key::Escape);
     assert!(!u.app.ui.preferences);
 }
+
+/// The rectangle of the dialog titled `title` once `app` has drawn eight frames in a window of
+/// `px` physical pixels on a screen of system scale `native`, with the window's content rectangle.
+fn dialog_in_window(app: &mut crate::FigApp, title: &str, px: egui::Vec2, native: f32) -> (Option<egui::Rect>, egui::Rect) {
+    use egui::{Pos2, Rect};
+    let ctx = crate::framework::headless_context();
+    let mut time = 0.0;
+    for _ in 0..8 {
+        time += 1.0 / 60.0;
+        let ppp = ctx.pixels_per_point();
+        let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, px / ppp)), time: Some(time), ..Default::default() };
+        raw.viewports.insert(ViewportId::ROOT, ViewportInfo { native_pixels_per_point: Some(native), ..Default::default() });
+        app.before_input(&ctx);
+        let mut out = ctx.run_ui(raw, |ui| app.ui(ui));
+        out.textures_delta.clear();
+    }
+    let id = egui::Id::unique(Some(crate::i18n::tr(title)));
+    (ctx.memory(|m| m.area_rect(id)), ctx.content_rect())
+}
+
+/// A larger interface size on a laptop screen never pushes a dialog past the window's edges: its
+/// title row, with the close button, stays on screen and the rest of a tall dialog scrolls (#2339).
+#[test]
+fn every_interface_size_keeps_the_dialogs_inside_the_window() {
+    use crate::ui_scale::SIZES;
+    use crate::{FigApp, NoServices};
+    use egui::vec2;
+
+    // Maximised windows in physical pixels: a 1366 × 768 laptop at 100 %, a 1280 × 720 one, and a
+    // 1920 × 1080 laptop at Windows' 125 % and 150 %, each less a taskbar.
+    for (w, h, native) in [(1366.0_f32, 728.0_f32, 1.0_f32), (1280.0, 680.0, 1.0), (1920.0, 1040.0, 1.25), (1920.0, 1040.0, 1.5)] {
+        for size in SIZES {
+            for (title, open) in
+                [("Preferences", (|app: &mut FigApp| app.ui.preferences = true) as fn(&mut FigApp)), ("About FigCraft", |app| app.ui.about = true)]
+            {
+                let case = format!("{title} in {w}x{h} px at {native}x, size {size}");
+                let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+                assert!(app.run("pref.uiScale", json!({"scale": size})).is_some(), "{case}");
+                open(&mut app);
+                let (dialog, screen) = dialog_in_window(&mut app, title, vec2(w, h), native);
+                let dialog = dialog.unwrap_or_else(|| panic!("{case}: the dialog is drawn"));
+                assert!(dialog.min.y >= screen.min.y - 0.5, "{case}: the title row is above the window ({dialog:?} in {screen:?})");
+                assert!(dialog.max.y <= screen.max.y + 0.5, "{case}: the dialog runs below the window ({dialog:?} in {screen:?})");
+                assert!(
+                    dialog.min.x >= screen.min.x - 0.5 && dialog.max.x <= screen.max.x + 0.5,
+                    "{case}: wider than the window ({dialog:?} in {screen:?})"
+                );
+            }
+        }
+    }
+}
+
+/// The height limit only holds a tall dialog back: a short one is as tall as its content, not the window.
+#[test]
+fn a_short_dialog_keeps_its_own_height() {
+    use crate::{FigApp, NoServices};
+    let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+    app.ui.about = true;
+    let (dialog, screen) = dialog_in_window(&mut app, "About FigCraft", egui::vec2(2560.0, 1400.0), 1.0);
+    let dialog = dialog.expect("About is drawn");
+    assert!(dialog.height() < screen.height() / 2.0, "About is {} pt tall in a {} pt window", dialog.height(), screen.height());
+}

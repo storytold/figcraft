@@ -110,6 +110,68 @@ fn windows_hold_tabs_and_close_with_their_files() {
     assert_eq!(app.session.ds().unwrap().doc.name, "A");
 }
 
+/// The viewport builder one main-window frame gives window `id`.
+fn builder_of(ctx: &egui::Context, app: &mut FigApp, id: u64) -> egui::ViewportBuilder {
+    app.before_input(ctx);
+    let mut out = ctx.run_ui(RawInput::default(), |ui| app.ui(ui));
+    out.textures_delta.clear();
+    out.viewport_output.remove(&crate::windows::viewport(id)).expect("the window is shown").builder
+}
+
+/// Asserts another window opens where it is placed and then is never moved or resized by the app
+/// as the person moves it: the place it reports, a frame late and in the points of the screen it
+/// was on, used to go back to it as a move, which fought a drag and, between screens of different
+/// scales, threw the window back across (#1318).
+#[test]
+fn another_window_moved_by_the_person_gets_no_move_or_resize_back() {
+    use egui::{ViewportCommand, pos2, vec2};
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let a = app.session.docs[0].uid;
+    let at = crate::restore::Geometry {
+        pos: Some(pos2(300.0, 200.0)),
+        size: vec2(1000.0, 700.0),
+        maximized: false,
+        fullscreen: false,
+        ..Default::default()
+    };
+    let w = crate::windows::push(&mut app, crate::UiState::default(), at);
+    crate::windows::take_tabs(&mut app, w, &[a], Some(a));
+    let opened = builder_of(&ctx, &mut app, w);
+    assert_eq!((opened.position, opened.inner_size), (at.pos, Some(at.size)), "it opens where it was placed");
+
+    // The person drags it onto another screen, resizes it and maximizes it; the window reports it.
+    let moved = crate::restore::Geometry {
+        pos: Some(pos2(-1500.0, 400.0)),
+        size: vec2(1200.0, 800.0),
+        maximized: true,
+        fullscreen: false,
+        ..Default::default()
+    };
+    app.windows.list.iter_mut().find(|x| x.id == w).unwrap().geo = moved;
+    for _ in 0..2 {
+        // As eframe does: the change from the window's current builder is what it sends the window.
+        let (sent, recreate) = opened.clone().patch(builder_of(&ctx, &mut app, w));
+        let moves = sent.iter().filter(|c| {
+            matches!(
+                c,
+                ViewportCommand::OuterPosition(_) | ViewportCommand::InnerSize(_) | ViewportCommand::Maximized(_) | ViewportCommand::Fullscreen(_)
+            )
+        });
+        assert_eq!(moves.count(), 0, "no move or resize back: {sent:?}");
+        assert!(!recreate);
+    }
+    // Where it is now is still what the session keeps.
+    let rect = crate::windows::list(&app).as_array().unwrap().iter().find(|x| x["id"] == json!(w)).unwrap()["rect"].clone();
+    assert_eq!(rect, json!([-1500.0, 400.0, 1200.0, 800.0]));
+}
+
 /// Asserts a hidden other window answers edits and inspection in its own file while the main
 /// window keeps its file, and a capture parks with a deadline and times out once.
 #[test]
@@ -160,6 +222,127 @@ fn another_hidden_window_answers_requests_that_need_no_frame_in_its_own_file() {
     assert!(shot.try_recv().expect("answered").result.unwrap_err().contains("didn't deliver a screenshot"));
     assert!(app.capture.shots.is_empty(), "released after its deadline");
     app.clock.set_test_now(None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_agent_edit_is_checked_against_the_mode_of_the_window_it_runs_in() {
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 0})).unwrap()["window"].as_u64().unwrap();
+    frame(&ctx, &mut app, false);
+    let other = crate::windows::viewport(w);
+    let dirty = |app: &FigApp, name: &str| app.session.docs.iter().find(|d| d.doc.name == name).unwrap().is_dirty();
+    let set_mode = |app: &mut FigApp, inspect: bool| {
+        crate::windows::as_window(app, w, |app| app.ui.right_tab = if inspect { crate::RightTab::Inspect } else { crate::RightTab::Design });
+    };
+    // An agent edit, as the Agent tab queues it: `turn` is whether its turn was sent in Developer Mode.
+    let edit = |window: u64, turn: bool| json!({"window": window, "command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}, crate::chat::READ_ONLY_MARK: turn});
+
+    // Queued while the other window designs, run after it switched to Developer Mode: refused there.
+    set_mode(&mut app, false);
+    let queued = request(&mut app, "engine.execute", edit(w, false));
+    set_mode(&mut app, true);
+    logic(&ctx, &mut app, &[other]);
+    assert!(queued.try_recv().expect("answered").result.unwrap_err().contains("Developer Mode only inspects"));
+    assert!(!dirty(&app, "A"), "nothing changed in the other window's file");
+
+    // The main window still designs: the same edit, run in its next frame, changes its file.
+    assert!(!crate::chat::developer_mode(&app));
+    let main = request(&mut app, "engine.execute", edit(0, false));
+    logic(&ctx, &mut app, &[other]);
+    frame(&ctx, &mut app, false);
+    assert!(main.try_recv().expect("answered").result.is_ok());
+    assert!(dirty(&app, "B"));
+
+    // A turn sent in Developer Mode stays read-only in a window that designs.
+    set_mode(&mut app, false);
+    let read_only = request(&mut app, "engine.execute", edit(w, true));
+    logic(&ctx, &mut app, &[other]);
+    assert!(read_only.try_recv().expect("answered").result.is_err());
+    assert!(!dirty(&app, "A"));
+    // And a read runs in Developer Mode.
+    set_mode(&mut app, true);
+    let read = request(&mut app, "document.inspect", json!({"window": w, "depth": 0, crate::chat::READ_ONLY_MARK: true}));
+    logic(&ctx, &mut app, &[other]);
+    assert_eq!(read.try_recv().expect("answered").result.unwrap()["name"], json!("A"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_agent_save_queued_in_design_writes_nothing_once_its_window_is_in_developer_mode() {
+    let dir = std::env::temp_dir().join(format!("figcraft-agent-save-mode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("doc.figcraft");
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": file.to_string_lossy()})).unwrap();
+    let saved = std::fs::read(&file).unwrap();
+    let ctx = crate::framework::headless_context();
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    app.session.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap();
+
+    // Queued while the window designs; it switches to Developer Mode before its frame runs it.
+    let save = request(&mut app, "engine.execute", json!({"window": 0, "command": "file.save", "params": {}, crate::chat::READ_ONLY_MARK: false}));
+    app.ui.right_tab = crate::RightTab::Inspect;
+    logic(&ctx, &mut app, &[]);
+    frame(&ctx, &mut app, false);
+    crate::control_async::finish_saves(&mut app);
+    assert!(save.try_recv().expect("answered").result.unwrap_err().contains("Developer Mode only inspects"));
+    assert!(app.session.ds().unwrap().is_dirty(), "not saved");
+    assert_eq!(std::fs::read(&file).unwrap(), saved, "the file is untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_agents_calls_follow_the_mode_of_the_window_its_turn_works_in_not_the_main_one() {
+    use std::time::{Duration, Instant};
+    for main_inspects in [true, false] {
+        let mut s = Session::empty();
+        for n in ["A", "B"] {
+            s.execute("file.new", &json!({"name": n})).unwrap();
+        }
+        let ctx = crate::framework::headless_context();
+        ctx.set_embed_viewports(false);
+        let mut app = FigApp::new(s, Box::new(NoServices));
+        frame(&ctx, &mut app, false);
+        let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 0})).unwrap()["window"].as_u64().unwrap();
+        frame(&ctx, &mut app, false);
+        let other = crate::windows::viewport(w);
+        let tab = |inspect: bool| if inspect { crate::RightTab::Inspect } else { crate::RightTab::Design };
+        app.ui.right_tab = tab(main_inspects);
+        crate::windows::as_window(&mut app, w, |app| app.ui.right_tab = tab(!main_inspects));
+        // A turn sent from the other window, in its mode then (Design or not), working there.
+        let (bridge, remote) = figcraft_agent::bridge::pair("Test Agent", std::sync::Arc::new(|| {}));
+        app.chat.bridge = Some(bridge);
+        app.chat.running = true;
+        app.chat.window = Some(w);
+        let agent = std::thread::spawn(move || {
+            remote.request("engine.execute", json!({"command": "shape.rectangle", "params": {"width": 10, "height": 10}}))
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !agent.is_finished() && Instant::now() < deadline {
+            logic(&ctx, &mut app, &[other]);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let answer = agent.join().expect("the agent thread");
+        let a_dirty = app.session.docs.iter().find(|d| d.doc.name == "A").unwrap().is_dirty();
+        assert_eq!(app.chat.live_read_only, !main_inspects, "main inspects: {main_inspects}: the agent's flag is the other window's mode");
+        if main_inspects {
+            assert!(answer.is_ok(), "the other window designs: the edit runs there: {answer:?}");
+            assert!(a_dirty);
+        } else {
+            assert!(answer.is_err_and(|e| e.contains("Developer Mode only inspects")), "the other window inspects");
+            assert!(!a_dirty);
+        }
+    }
 }
 
 #[test]
@@ -527,6 +710,89 @@ fn a_quit_with_unsaved_changes_waits_for_the_answer() {
     assert!(app.ui.quit && sent.contains(&egui::ViewportCommand::Close), "Don't Save quits: {sent:?}");
 }
 
+/// The desktop app, which keeps recovery copies; `writes`: whether writing them now succeeds
+/// (a full disk or a folder it can't write to: not).
+struct KeepsCopies {
+    writes: bool,
+}
+
+impl crate::Services for KeepsCopies {
+    fn keeps_unsaved(&self) -> bool {
+        true
+    }
+    fn copy_unsaved(&mut self, _session: &Session) -> bool {
+        self.writes
+    }
+}
+
+/// Preferences ▸ Keep unsaved files when quitting: the quit doesn't ask, and the unsaved file is
+/// left as it is for the copies the next start reopens. Closing a window that isn't the last
+/// still asks (its files close), and so does a quit where no copies can be kept or a copy can't
+/// be written: then nothing is lost without the person's answer.
+#[test]
+fn keeping_unsaved_files_quits_without_asking() {
+    let unsaved = |services: Box<dyn crate::Services>| {
+        let mut s = Session::new();
+        s.execute("pref.keepUnsaved", &json!({"on": true})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        let ctx = crate::framework::headless_context();
+        ctx.set_embed_viewports(false);
+        let mut app = FigApp::new(s, services);
+        frame(&ctx, &mut app, false);
+        (ctx, app)
+    };
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: true }));
+    let sent = frame(&ctx, &mut app, true);
+    assert!(!app.ui.confirm_close, "not asked");
+    assert!(app.ui.quit && sent.contains(&egui::ViewportCommand::Close), "quits: {sent:?}");
+    assert!(app.ui.kept_unsaved, "and the copies are kept");
+    assert!(app.session.ds().unwrap().is_dirty(), "the changes stay for the recovery copy");
+
+    // Without the preference, or where copies can't be kept, the quit asks.
+    let (ctx, mut app) = unsaved(Box::new(NoServices));
+    frame(&ctx, &mut app, true);
+    assert!(app.ui.confirm_close && !app.ui.quit, "no copies: asked");
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: false }));
+    frame(&ctx, &mut app, true);
+    assert!(app.ui.confirm_close && !app.ui.quit && !app.ui.kept_unsaved, "a copy couldn't be written: asked");
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: true }));
+    app.session.execute("pref.keepUnsaved", &json!({"on": false})).unwrap();
+    frame(&ctx, &mut app, true);
+    assert!(app.ui.confirm_close && !app.ui.quit, "preference off: asked");
+
+    // With another window open, closing the main window closes its files: asked.
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: true }));
+    app.session.execute("file.new", &json!({"name": "Other"})).unwrap();
+    let other = app.session.active;
+    crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": other})).unwrap();
+    frame(&ctx, &mut app, false);
+    assert!(!app.windows.list.is_empty());
+    frame(&ctx, &mut app, true);
+    assert!(app.ui.confirm_close && !app.ui.quit, "not the last window: asked");
+}
+
+/// The control channel's `app.quit` with Keep unsaved files when quitting on: a copy that can't be
+/// written refuses the quit and leaves the files open; once it can be, the quit goes and keeps
+/// the copies.
+#[test]
+fn app_quit_refuses_when_unsaved_files_cant_be_kept() {
+    let ctx = crate::framework::headless_context();
+    let quit_with = |writes: bool| {
+        let mut s = Session::new();
+        s.execute("pref.keepUnsaved", &json!({"on": true})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        let mut app = FigApp::new(s, Box::new(KeepsCopies { writes }));
+        let out = crate::control::handle(&mut app, &ctx, "app.quit", &json!({}));
+        (app, out)
+    };
+    let (app, out) = quit_with(false);
+    assert!(out.is_err(), "refused: {out:?}");
+    assert!(!app.ui.quit && !app.ui.kept_unsaved, "the app stays open");
+    assert!(app.session.ds().unwrap().is_dirty(), "with its unsaved changes");
+    let (app, out) = quit_with(true);
+    assert!(out.is_ok() && app.ui.quit && app.ui.kept_unsaved, "copied: quits and keeps them: {out:?}");
+}
+
 /// A quit while the main window is hidden reaches only the app's logic, which runs without the
 /// frame that acts on it; a second quit before the window draws again must not count twice. The
 /// main window has no unsaved changes and another window has: one quit lets the main window take
@@ -572,6 +838,8 @@ struct Desk {
     closing: Vec<ViewportId>,
     /// The unsaved-changes question was on screen in the last pass.
     asks: bool,
+    /// The screen-reader tree the other window published in its last pass, while one runs.
+    tree: Option<egui::accesskit::TreeUpdate>,
 }
 
 impl Desk {
@@ -594,7 +862,7 @@ impl Desk {
             assert_eq!(drawn, Some(true));
         }
         crate::windows::install(app);
-        let mut desk = Desk { ctx, other: crate::windows::viewport(w), draw_other: None, closing: vec![], asks: false };
+        let mut desk = Desk { ctx, other: crate::windows::viewport(w), draw_other: None, closing: vec![], asks: false, tree: None };
         desk.frames(2);
         (desk, w)
     }
@@ -627,6 +895,8 @@ impl Desk {
         self.closing.extend(closing.map(|(window, _)| *window));
         if id == ViewportId::ROOT {
             self.draw_other = out.viewport_output.get(&self.other).and_then(|window| window.viewport_ui_cb.clone());
+        } else {
+            self.tree = out.platform_output.accesskit_update;
         }
     }
 
@@ -675,4 +945,90 @@ fn ctrl_q_in_another_window_asks_about_its_own_files_and_closes_only_it() {
         assert_eq!(names(app), ["B"], "with its file, and the main window keeps its own");
         assert!(!app.ui.quit);
     });
+}
+
+/// With a screen reader running, a file opens in a window of its own (not a tab of the main one),
+/// and that window publishes its own screen-reader tree: its tab strip, its panels and the control
+/// with the keyboard, named.
+#[test]
+fn another_window_publishes_its_own_screen_reader_tree() {
+    use egui::accesskit::Role;
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    ctx.enable_accesskit();
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    // Opened from a frame that builds the tree, as File ▸ New window does.
+    let mut opened = None;
+    app.before_input(&ctx);
+    let mut out = ctx.run_ui(RawInput::default(), |ui| {
+        app.ui(ui);
+        assert!(crate::a11y::active(ui.ctx()), "a screen reader reads the tree");
+        opened = Some(crate::windows::open(&mut app, ui.ctx(), Some(0), None, None));
+    });
+    out.textures_delta.clear();
+    let w = opened.unwrap().expect("a window of its own");
+    crate::windows::install(app);
+    let mut desk = Desk { ctx, other: crate::windows::viewport(w), draw_other: None, closing: vec![], asks: false, tree: None };
+    desk.frames(2);
+    // F6 in the other window gives a control there the keyboard.
+    let f6 = |pressed| egui::Event::Key { key: egui::Key::F6, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    desk.pass(desk.other, vec![f6(true), f6(false)]);
+    desk.frames(2);
+
+    let tree = desk.tree.take().expect("the other window's own AccessKit update");
+    let named = |role: Role, label: &str| tree.nodes.iter().any(|(_, n)| n.role() == role && n.label() == Some(label));
+    assert!(named(Role::Tab, "A"), "its tab strip shows its file");
+    assert!(!named(Role::Tab, "B"), "not the main window's");
+    assert!(named(Role::Pane, "Layers") && named(Role::Pane, "Design"), "its panels");
+    let focused = tree.nodes.iter().find(|(id, _)| *id == tree.focus).map(|(_, n)| n).expect("the focused node is in the tree");
+    assert!(focused.role() != Role::Window && focused.label().is_some_and(|l| !l.is_empty()), "the control with the keyboard is named: {focused:?}");
+}
+
+/// Asserts another window drawing its own file, or showing Home, leaves "Return to instance"
+/// on offer in the window that holds the main.
+#[test]
+fn another_window_drawing_keeps_return_to_instance() {
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    s.active = 0;
+    let id = |v: Value| crate::present_tests::id(&v);
+    let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})).unwrap());
+    let comp = id(s.execute("component.create", &json!({"ids": [f]})).unwrap());
+    let inst = id(s.execute("instance.create", &json!({"component": comp, "x": 0, "y": 400})).unwrap());
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 1})).unwrap()["window"].as_u64().unwrap();
+    frame(&ctx, &mut app, false);
+    let a = app.session.docs[0].uid;
+    assert_eq!(app.session.ds().unwrap().uid, a, "the main window shows A");
+    app.run("component.goToMain", json!({"id": inst}));
+    frame(&ctx, &mut app, false);
+    assert!(app.session.can_return_to_instance());
+
+    // The other window draws B, then shows Home: neither is the main window going anywhere.
+    let other = crate::framework::headless_context();
+    for home in [false, true] {
+        crate::windows::as_window(&mut app, w, |app| {
+            app.ui.home = home;
+            let mut out = other.run_ui(egui::RawInput::default(), |ui| {
+                app.viewport_setup(ui.ctx());
+                app.frame(ui);
+            });
+            out.textures_delta.clear();
+        });
+        frame(&ctx, &mut app, false);
+        assert_eq!(app.session.ds().unwrap().uid, a);
+        assert!(app.session.can_return_to_instance(), "the way back stands after the other window drew (home: {home})");
+    }
+    app.run("component.returnToInstance", json!({}));
+    assert_eq!(app.session.ds().unwrap().selection, vec![inst]);
 }

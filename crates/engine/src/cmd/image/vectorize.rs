@@ -91,14 +91,25 @@ fn traced(doc: &Document, id: NodeId, colors: usize, detail: f64) -> Result<Vec<
     copy.corners = n.corners;
     copy.fills = n.fills.iter().filter(|f| f.visible && matches!(f.kind, PaintKind::Image(_))).cloned().collect();
     for f in &copy.fills {
-        if let PaintKind::Image(img) = &f.kind
-            && let Some(data) = doc.images.get(&img.image)
-        {
-            scratch.images.insert(img.image.clone(), data.clone());
+        if let PaintKind::Image(img) = &f.kind {
+            for hash in img.assets() {
+                if let Some(data) = doc.images.get(hash) {
+                    scratch.images.insert(hash.to_owned(), data.clone());
+                }
+            }
         }
     }
     // The image's own pixels, at most: past them the trace would follow each enlarged pixel's steps.
-    let native = scratch.images.values().map(|d| d.width.max(d.height)).max().unwrap_or(0);
+    let native = copy
+        .fills
+        .iter()
+        .filter_map(|f| {
+            let PaintKind::Image(img) = &f.kind else { return None };
+            let data = doc.images.get(doc.rendered_image(img).0)?;
+            Some(data.width.max(data.height))
+        })
+        .max()
+        .unwrap_or(0);
     let cid = scratch.insert(copy, page, None)?;
     // Finer detail: more pixels, smaller specks kept, outlines held closer to the pixels.
     let side = (256.0 + 768.0 * detail).min(f64::from(native.max(64)));

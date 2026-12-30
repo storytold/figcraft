@@ -431,6 +431,45 @@ fn resized_instances_follow_constraints_and_auto_layout() {
     healthy(&s);
 }
 
+#[test]
+fn nested_instance_layers_follow_constraints_after_rebuilds() {
+    let mut s = Session::new();
+    // Graph: no auto layout, a bottom-pinned Base and a scaling Ramp.
+    let g = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 320, "height": 96, "name": "Graph"})));
+    let pts = |p: Value| json!({"points": p, "closed": true, "parent": g});
+    let base = idv(&ex(&mut s, "vector.create", pts(json!([[0, 86], [320, 86], [320, 96], [0, 96]]))));
+    let ramp = idv(&ex(&mut s, "vector.create", pts(json!([[0, 96], [320, 10], [320, 96]]))));
+    ex(&mut s, "node.set", json!({"id": base, "props": {"constraints": {"horizontal": "scale", "vertical": "bottom"}}}));
+    ex(&mut s, "node.set", json!({"id": ramp, "props": {"constraints": {"horizontal": "scale", "vertical": "scale"}}}));
+    let graph = idv(&ex(&mut s, "component.create", json!({"ids": [g]})));
+    // Readout: vertical auto layout, a header and a Graph that fills it.
+    let r = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 400, "width": 398, "height": 300, "name": "Readout"})));
+    let head = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 398, "height": 60, "parent": r})));
+    let ng = idv(&ex(&mut s, "instance.create", json!({"component": graph, "x": 0, "y": 60, "parent": r})));
+    ex(&mut s, "node.set", json!({"id": r, "props": {"layout": "vertical", "padding": 0, "gap": 0}}));
+    ex(&mut s, "node.set", json!({"id": ng, "props": {"sizingH": "fill", "sizingV": "fill"}}));
+    let readout = idv(&ex(&mut s, "component.create", json!({"ids": [r]})));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": readout, "x": 600, "y": 400})));
+    ex(&mut s, "node.set", json!({"id": i, "props": {"height": 400}}));
+    let (main_ramp_h, main_h) = (node(&s, ramp).height, node(&s, graph).height);
+    let check = |s: &Session, when: &str| {
+        let nested = copy_of(s, i, ng);
+        let (b, rp) = (copy_of(s, nested, copy_of(s, ng, base)), copy_of(s, nested, copy_of(s, ng, ramp)));
+        let h = node(s, nested).height;
+        assert!(h > main_h + 1.0, "{when}: the nested graph grew ({h})");
+        let bottom = node(s, b).transform.as_coeffs()[5] + node(s, b).height;
+        assert!((bottom - h).abs() < 0.5, "{when}: Base on the bottom edge ({bottom} of {h})");
+        let share = node(s, rp).height / h;
+        assert!((share - main_ramp_h / main_h).abs() < 0.01, "{when}: Ramp scaled with the box ({share})");
+    };
+    check(&s, "after the instance resize");
+    ex(&mut s, "node.set", json!({"id": head, "props": {"fill": "#ff0000"}}));
+    check(&s, "after a Readout main edit");
+    ex(&mut s, "node.set", json!({"id": ramp, "props": {"x": 70}}));
+    check(&s, "after a Graph main edit");
+    healthy(&s);
+}
+
 /// The tail of `component_properties_apply_to_instances`: unbind, delete, then a variant property.
 fn unbind_delete_and_vary(s: &mut Session, c: NodeId, i: NodeId, title: NodeId, dot: NodeId) {
     // Unbind and delete.
@@ -1016,4 +1055,99 @@ fn an_absolutely_positioned_variants_copy_is_placed_off_it_in_an_auto_layout_set
     let (b, c) = (world(&s, v[2]), world(&s, copy));
     assert!(c.x0 >= b.x1 || c.y0 >= b.y1, "out of the flow like its variant, but not on top of it");
     healthy(&s);
+}
+
+#[test]
+fn return_to_instance_goes_back_until_something_else_is_selected() {
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let kit = s.page().unwrap();
+    let screens = idv(&ex(&mut s, "page.add", json!({"name": "Screens"})));
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 900, "y": 700})));
+    let refused = |s: &mut Session| matches!(s.execute("component.returnToInstance", &json!({})), Err(EngineError::Disabled(_, _)));
+    assert!(refused(&mut s), "nothing to return to before Go to main component");
+
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    assert_eq!((s.page().unwrap(), s.ds().unwrap().selection.clone()), (kit, vec![main]));
+    assert!(s.can_return_to_instance());
+    let r = ex(&mut s, "component.returnToInstance", json!({}));
+    assert_eq!(idv(&r), inst);
+    let ds = s.ds().unwrap();
+    assert_eq!((ds.page, ds.selection.clone()), (screens, vec![inst]), "back on the instance's page, the instance selected");
+    let shown = ds.doc.world_bounds(inst).unwrap().center();
+    assert_eq!((ds.view.cx, ds.view.cy), (shown.x, shown.y), "zoomed to the instance");
+    assert!(refused(&mut s), "the way back is used once");
+
+    // Selecting something else ends it, even when the main is selected again.
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    ex(&mut s, "select.none", json!({}));
+    ex(&mut s, "select.set", json!({"ids": [main]}));
+    assert!(refused(&mut s), "another selection ends the way back");
+
+    // So does going to another page and coming back.
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    ex(&mut s, "page.select", json!({"id": screens}));
+    ex(&mut s, "page.select", json!({"id": kit}));
+    ex(&mut s, "select.set", json!({"ids": [main]}));
+    assert!(refused(&mut s), "another page ends the way back");
+
+    // An instance deleted since has nowhere to go back to.
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    ex(&mut s, "edit.delete", json!({"ids": [inst]}));
+    assert!(refused(&mut s), "the instance is gone");
+}
+
+#[test]
+fn a_canvas_selection_ends_return_to_instance_while_nothing_checks_it() {
+    // A click on the canvas selects without a command, and with the interface hidden nothing asks
+    // whether the button is on offer: picking another layer and then the main again still ends it.
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let other = idv(&ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 50, "height": 50})));
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 400})));
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    s.set_selection(vec![main]);
+    assert!(s.can_return_to_instance(), "selecting the main again changes nothing");
+    s.set_selection(vec![other]);
+    s.set_selection(vec![main]);
+    assert!(!s.can_return_to_instance(), "another layer was selected in between");
+}
+
+#[test]
+fn return_to_instance_outlives_background_commands_and_failed_batches() {
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 400})));
+    let shown = s.ds().unwrap().uid;
+    ex(&mut s, "file.new", json!({"name": "Other"}));
+    let other = s.ds().unwrap().uid;
+    s.active = 0;
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+
+    // A request routed to the other file, in the background, leaves the tab on screen alone.
+    let forward = s.bring_forward(&json!(other)).unwrap();
+    ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 50, "height": 50}));
+    s.put_back(forward);
+    assert_eq!(s.ds().unwrap().uid, shown);
+    assert!(s.can_return_to_instance(), "a background command keeps the way back");
+
+    // A batch that selects something else and then fails is undone, the way back with it.
+    let r = s.execute(
+        "command.batch",
+        &json!({"commands": [
+            {"command": "select.set", "params": {"ids": [inst]}},
+            {"command": "node.set", "params": {"id": 999999, "props": {"name": "must fail"}}}
+        ]}),
+    );
+    assert!(r.is_err());
+    assert_eq!(s.ds().unwrap().selection, vec![main]);
+    assert!(s.can_return_to_instance(), "a failed batch keeps the way back");
+
+    // Bringing the other file to the front is going elsewhere, even after coming back.
+    ex(&mut s, "doc.switch", json!({"index": 1}));
+    ex(&mut s, "doc.switch", json!({"index": 0}));
+    assert!(!s.can_return_to_instance(), "another tab ends the way back");
 }

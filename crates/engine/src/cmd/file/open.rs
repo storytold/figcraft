@@ -7,12 +7,66 @@ use super::*;
 /// How many files File ▸ Open recent keeps.
 pub const MAX_RECENT: usize = 20;
 
-/// Put `path` at the top of the recent files.
+/// How many closed tabs File ▸ Reopen closed tab can bring back.
+pub(crate) const MAX_CLOSED_TABS: usize = 25;
+
+/// Note that the tab of `path` was closed, the last on the list.
+pub(super) fn remember_closed(s: &mut Session, path: String) {
+    let closed = &mut s.closed_tabs;
+    closed.retain(|c| *c != path);
+    closed.push(path);
+    let over = closed.len().saturating_sub(MAX_CLOSED_TABS);
+    closed.drain(..over);
+}
+
+/// `file.reopenClosed`: the file of the last closed tab that isn't open again, on the page and at
+/// the view it was left at (`file.open` restores them). Confined to automation roots, files outside
+/// them are neither opened nor named, and stay on the list.
+pub(super) fn reopen_closed(s: &mut Session, _: &Value) -> Result<Value> {
+    use crate::file_access::{Access, allowed, is_gone, same_file};
+    const CMD: &str = "file.reopenClosed";
+    let mut outside = Vec::new();
+    let mut next = None;
+    while let Some(path) = s.closed_tabs.pop() {
+        if !allowed(&path, Access::Read) {
+            outside.push(path);
+        } else if !s.docs.iter().any(|d| d.path.as_deref().is_some_and(|p| same_file(p, &path))) {
+            next = Some(path);
+            break;
+        }
+        // Open again since it was closed: reopening it would only switch tabs, so it is dropped.
+    }
+    s.closed_tabs.extend(outside.into_iter().rev());
+    let path = next.ok_or_else(|| EngineError::Disabled(CMD.into(), "no closed tab to reopen".into()))?;
+    if is_gone(&path) {
+        return Err(bad(CMD, format!("{path} no longer exists")));
+    }
+    // A file that can't be reached or read now (no permission, locked, damaged, too large) stays on
+    // the list, to try again.
+    let opened = open(s, &json!({"path": path}));
+    if opened.is_err() {
+        s.closed_tabs.push(path);
+    }
+    opened
+}
+
+/// Put `path` at the top of the recent files. A design file joins the project library too, where
+/// it stays when it drops off the recent files.
 pub(super) fn remember(s: &mut Session, path: &str) {
     let r = &mut s.prefs.recent_files;
     r.retain(|p| p != path);
     r.insert(0, path.to_string());
     r.truncate(MAX_RECENT);
+    if crate::cmd::projects::is_project_file(std::path::Path::new(path)) {
+        s.projects.touch(path, None, crate::cmd::comment::now_secs());
+    }
+}
+
+/// Take the recent files `drop` picks off the list, noting them as forgotten.
+fn forget(s: &mut Session, drop: impl Fn(&String) -> bool) {
+    let (gone, kept): (Vec<_>, _) = std::mem::take(&mut s.prefs.recent_files).into_iter().partition(|r| drop(r));
+    s.prefs.recent_files = kept;
+    s.prefs.forgotten_recents.extend(gone);
 }
 
 pub(super) fn open_recent(s: &mut Session, p: &Value) -> Result<Value> {
@@ -22,10 +76,10 @@ pub(super) fn open_recent(s: &mut Session, p: &Value) -> Result<Value> {
     // or named: `index` counts the files listed.
     let listed = |r: &String| allowed(r, Access::Read);
     if p.get("clear").and_then(Value::as_bool) == Some(true) {
-        s.prefs.recent_files.retain(|r| !listed(r));
+        forget(s, listed);
     }
     if let Some(gone) = string(p, "remove") {
-        s.prefs.recent_files.retain(|r| *r != gone || !listed(r));
+        forget(s, |r| *r == gone && listed(r));
     }
     let path = match (string(p, "path"), num(p, "index")) {
         (Some(path), _) => {
@@ -40,7 +94,7 @@ pub(super) fn open_recent(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(path) = path {
         if !crate::file_access::exists(&path) {
-            s.prefs.recent_files.retain(|r| *r != path);
+            forget(s, |r| *r == path);
             return Err(bad(CMD, format!("{path} no longer exists")));
         }
         return open(s, &json!({"path": path, "higherFigLimits": boolean(p, "higherFigLimits").unwrap_or(false)}));
@@ -64,6 +118,9 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(d) = string(p, "data")
     {
         return open_data(s, &d, p, variables.as_ref());
+    }
+    if whole(p) {
+        return Err(bad("file.open", "`whole` goes with `data`"));
     }
     let path = req_string("file.open", p, "path")?;
     crate::file_access::allow(&path, crate::file_access::Access::Read)?;
@@ -90,7 +147,8 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Stamped before reading: a change made during the read makes the next save refuse.
     let on_disk = crate::library::stat(&path).ok();
-    let (loaded, rest, retryable) = load_path_with_budget(&path, variables.as_ref(), boolean(p, "higherFigLimits").unwrap_or(false))?;
+    let (mut loaded, rest, retryable) = load_path_with_budget(&path, variables.as_ref(), boolean(p, "higherFigLimits").unwrap_or(false))?;
+    theme_pages(s, &mut loaded);
     remember(s, &path);
     let native = !rest && matches!(ext(&path).as_str(), "figcraft" | "json");
     let warnings = rest || matches!(ext(&path).as_str(), "svg" | "penpot");
@@ -102,12 +160,14 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         });
     }
     let summary = import_summary(&loaded.doc);
+    let awaits_theme = loaded.uncoloured_pages && s.ui_dark.is_none();
     let images_left_out = if native { loaded.images_past_budget } else { 0 };
     let mut ds = DocState::new(loaded.doc, native.then(|| path.clone()))
         .with_versions(loaded.versions)
         .with_branches(loaded.branches)
         .with_images_left_in_file(&path, images_left_out);
     ds.on_disk = on_disk.filter(|_| native);
+    ds.awaits_theme = awaits_theme;
     s.docs.push(ds);
     s.active = s.docs.len() - 1;
     s.restore_view();
@@ -144,6 +204,9 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
     let mut errors = Vec::new();
     let mut replacements = Vec::new();
     let mut failures = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut conflict_messages = Vec::new();
+    let mut new_conflicts = Vec::new();
     for i in 0..s.docs.len() {
         let Some(ds) = s.docs.get(i) else { continue };
         let (Some(path), Some(was)) = (&ds.path, &ds.on_disk) else {
@@ -166,18 +229,33 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
         };
         if stamp == *was {
             failures.push((i, None));
+            conflicts.push((i, None));
             continue;
         }
         let previous = ds.refresh_failure.as_ref().filter(|f| f.path == *path && f.stamp.as_ref() == Some(&stamp));
-        if ds.branch_of.is_some()
+        // Undo/normalisation can copy the saved document without changing its contents.
+        let edited = ds.is_dirty() && (ds.versions_changed || ds.doc != ds.saved_doc);
+        if edited {
+            // Both versions stand: say so, rather than letting a later save be the first notice.
+            let message = format!(
+                "{} changed on disk (another app or figcraft-cli saved it) while it has unsaved changes here, so it wasn't reloaded. Revert to saved to load that version, or Save as to keep this one as well.",
+                file_stem(path)
+            );
+            // The app tells the user once per external save, not on every refresh.
+            if ds.disk_conflict.as_ref() != Some(&stamp) {
+                new_conflicts.push(message.clone());
+            }
+            conflict_messages.push(message);
+            conflicts.push((i, Some(stamp.clone())));
+        }
+        if edited
+            || ds.branch_of.is_some()
             || ds.interaction.is_some()
             || ds.text_edit.is_some()
             || ds.text_preview.is_some()
             || ds.preview.is_some()
             || s.live_of(ds.uid).doc_uid.is_some()
             || s.docs.iter().any(|b| b.branch_of.as_ref().is_some_and(|(uid, _)| *uid == ds.uid))
-            // Undo/normalisation can copy the saved document without changing its contents.
-            || (ds.is_dirty() && (ds.versions_changed || ds.doc != ds.saved_doc))
         {
             // Keep the warning's identity while busy, but never leave an expired deadline that
             // would make the desktop spin. Finishing the edit also triggers another check.
@@ -237,12 +315,20 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
             slot.refresh_failure = failure;
         }
     }
+    for (i, conflict) in conflicts {
+        if let Some(slot) = s.docs.get_mut(i) {
+            slot.disk_conflict = conflict;
+        }
+    }
+    if !new_conflicts.is_empty() {
+        s.message = Some(new_conflicts.join("\n"));
+    }
     for (i, replacement) in replacements {
         if let Some(slot) = s.docs.get_mut(i) {
             *slot = replacement;
         }
     }
-    Ok(json!({"refreshed": refreshed, "errors": errors}))
+    Ok(json!({"refreshed": refreshed, "errors": errors, "conflicts": conflict_messages}))
 }
 
 /// Replace the active tab's document with its file as saved (`file.revert`, `file.open {reload}`).
@@ -261,6 +347,10 @@ pub(super) fn revert(s: &mut Session) -> Result<()> {
             .with_images_left_in_file(&path, loaded.images_past_budget);
         slot.on_disk = on_disk;
     }
+    // The file stays in its tab's group.
+    if let Some(new) = s.docs.get(i).map(|d| d.uid) {
+        s.tab_groups.replace(uid, new);
+    }
     // Edits on its branch tabs are reverted too.
     crate::branches::close_tabs(s, uid, None);
     Ok(())
@@ -268,15 +358,23 @@ pub(super) fn revert(s: &mut Session) -> Result<()> {
 
 /// [`open`] for a file given as base64 `data` (a file dropped without a path on disk): `name` tells
 /// the format. It opens as a new document with no path, so the first save asks where to put it.
+/// With `whole`, a file that wouldn't open in full opens nothing ([`refuse_incomplete`]).
 fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) -> Result<Value> {
     let name = req_string("file.open", p, "name")?;
     let data = data.split_once(',').map_or(data, |(_, b)| b);
     let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| bad("file.open", e.to_string()))?;
-    let (loaded, rest, retryable) =
+    let (mut loaded, rest, retryable) =
         load_with(&bytes, &name, variables, &figcraft_format::rest::no_images, boolean(p, "higherFigLimits").unwrap_or(false))?;
+    if whole(p) {
+        refuse_incomplete(&loaded)?;
+    }
+    theme_pages(s, &mut loaded);
     let warnings = rest || matches!(ext(&name).as_str(), "svg" | "penpot");
     let summary = import_summary(&loaded.doc);
-    s.docs.push(DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches));
+    let awaits_theme = loaded.uncoloured_pages && s.ui_dark.is_none();
+    let mut ds = DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches);
+    ds.awaits_theme = awaits_theme;
+    s.docs.push(ds);
     s.active = s.docs.len() - 1;
     let mut out = json!({"index": s.active, "summary": summary});
     out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
@@ -286,25 +384,120 @@ fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) 
     Ok(out)
 }
 
+/// Give the pages of a file whose reader found no page colours (`.sketch`, `.xd`) the colour a new
+/// file's pages get. The reader says so, not the file's name: a `.fig` named `.sketch` keeps its
+/// colours. Drawings and pictures stay on the light page, where dark artwork shows.
+fn theme_pages(s: &Session, loaded: &mut figcraft_format::Loaded) {
+    if !loaded.uncoloured_pages {
+        return;
+    }
+    for page in loaded.doc.pages.clone() {
+        if let Some(NodeKind::Page { background, .. }) = loaded.doc.node_mut(page).map(|n| &mut n.kind) {
+            *background = s.new_page_background();
+        }
+    }
+}
+
+/// `file.open {whole: true}`.
+fn whole(p: &Value) -> bool {
+    boolean(p, "whole") == Some(true)
+}
+
+/// Refuse a file read without some of its content: saving it again would lose that content. One that
+/// was only repaired, with nothing removed, is whole.
+fn refuse_incomplete(loaded: &figcraft_format::Loaded) -> Result<()> {
+    let figcraft_format::LeftOut { layers, images, versions, branches, library } = loaded.left_out;
+    if layers + images + versions + branches + library == 0 {
+        return Ok(());
+    }
+    Err(EngineError::Incomplete(format!(
+        "the file doesn't open in full (left out: layers {layers}, images {images}, versions {versions}, branches {branches}, published library {library})"
+    )))
+}
+
+/// Whether `file.import` places the file `name` as an image layer (pictures, camera raw files and
+/// videos), not as an SVG frame or a design file's pages.
+fn places_as_image(name: &str) -> bool {
+    !matches!(ext(name).as_str(), "csv" | "svg" | "figcraft" | "json" | "fig" | "jam" | "sketch" | "penpot" | "xd")
+}
+
+/// Space between the files `file.import {files}` places side by side.
+const PLACE_ALL_GAP: f64 = 20.0;
+
+/// `file.import {files}`: each file imported in turn, side by side from `x`, `y` (default the view's
+/// centre), all in the one command (one undo step). Returns the placed layers' `ids`, and the
+/// `warnings` of all of them.
+fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
+    const CMD: &str = "file.import";
+    let files = files.as_array().filter(|f| !f.is_empty()).ok_or_else(|| bad(CMD, "`files` must be a non-empty array"))?;
+    if ["path", "data", "target", "width", "drag"].iter().any(|k| p.get(*k).is_some()) {
+        return Err(bad(CMD, "pass `files`, or `path` or `data` for one file"));
+    }
+    // Every entry is checked before any is imported: a refused list changes nothing.
+    for f in files {
+        let entry = f.as_object().ok_or_else(|| bad(CMD, "each of `files` is {path} or {data, name}"))?;
+        if let Some(k) = entry.keys().find(|k| !matches!(k.as_str(), "path" | "data" | "name")) {
+            return Err(bad(CMD, format!("`files` entries take path, data and name, not `{k}`")));
+        }
+        let name = string(f, "path").or_else(|| string(f, "name")).unwrap_or_else(|| "import.png".into());
+        if !places_as_image(&name) {
+            return Err(bad(CMD, format!("`files` takes images only, not {}", file_stem(&name))));
+        }
+    }
+    let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
+    let (mut x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
+    let (mut ids, mut warnings) = (Vec::new(), Vec::new());
+    for f in files {
+        let mut one = f.clone();
+        one["x"] = json!(x);
+        one["y"] = json!(y);
+        let out = import(s, &one)?;
+        warnings.extend(out.get("warnings").and_then(Value::as_array).into_iter().flatten().cloned());
+        if let Some(id) = out.get("id").and_then(crate::params::id_of) {
+            ids.push(id);
+            x = s.doc()?.world_bounds(id).map_or(x, |b| b.x1 + PLACE_ALL_GAP);
+        }
+    }
+    s.set_selection(ids.clone());
+    let mut out = json!({"ids": ids});
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
+}
+
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
+    if let Some(files) = p.get("files") {
+        return import_all(s, p, files);
+    }
     let path = string(p, "path");
     let variables = variables_param("file.import", p, false)?;
     let (bytes, name) = if let Some(path) = &path {
-        (read(path)?, path.clone())
+        let bytes = if ext(path) == "csv" { super::load::read_capped(path, crate::board_table::MAX_CSV_BYTES)? } else { read(path)? };
+        (bytes, path.clone())
     } else if let Some(d) = string(p, "data") {
         let d = d.split_once(',').map(|(_, b)| b.to_string()).unwrap_or(d);
-        (
-            base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| bad("file.import", e.to_string()))?,
-            string(p, "name").unwrap_or_else(|| "import.png".into()),
-        )
+        let name = string(p, "name").unwrap_or_else(|| "import.png".into());
+        // Every 4 base64 characters decode to 3 bytes, less the final padding: a CSV too large isn't decoded.
+        let t = d.trim();
+        let padding = t.bytes().rev().take(2).filter(|&b| b == b'=').count() as u64;
+        if ext(&name) == "csv" && (t.len() as u64 / 4 * 3).saturating_sub(padding) > crate::board_table::MAX_CSV_BYTES {
+            return Err(crate::board_table::csv_too_large());
+        }
+        (base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| bad("file.import", e.to_string()))?, name)
     } else {
         return Err(bad("file.import", "pass `path` or `data`"));
     };
     let page = s.page()?;
     let (x, y) = (num(p, "x"), num(p, "y"));
     let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
+    if !places_as_image(&name) && ["target", "width", "drag"].iter().any(|k| p.get(*k).is_some()) {
+        return Err(bad("file.import", "`target`, `width` and `drag` are for images"));
+    }
     match ext(&name).as_str() {
+        "csv" => crate::board_table::import_csv(s, &bytes, p),
         "svg" => {
+            let as_group = s.prefs.import_assets_as_groups;
             let doc = s.doc_mut()?;
             let (x, y) = (x.unwrap_or(center.0), y.unwrap_or(center.1));
             let imported =
@@ -315,6 +508,9 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 && let Some(n) = doc.node_mut(id)
             {
                 n.transform = figcraft_geom::Affine::translate(((x - n.width / 2.0).round(), (y - n.height / 2.0).round()));
+            }
+            if as_group && !doc.get(id)?.children.is_empty() {
+                crate::cmd::structure::frame_to_group(doc, id)?;
             }
             s.set_selection(vec![id]);
             let mut out = json!({"id": id});
@@ -331,7 +527,8 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let sibling = if variables.is_none() { path.as_deref().and_then(sibling_variables) } else { None };
             let higher = boolean(p, "higherFigLimits").unwrap_or(false);
-            let (other, rest, retryable) = load_with(&bytes, &name, variables.as_ref().or(sibling.as_ref()), images, higher)?;
+            let (mut other, rest, retryable) = load_with(&bytes, &name, variables.as_ref().or(sibling.as_ref()), images, higher)?;
+            theme_pages(s, &mut other);
             let summary = import_summary(&other.doc);
             let pages = append_pages(s.doc_mut()?, &other.doc)?;
             if !other.issues.is_empty() {
@@ -351,10 +548,13 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            crate::cmd::create::place_image(
-                s,
-                &json!({"data": b64, "x": x.unwrap_or(center.0), "y": y.unwrap_or(center.1), "name": file_stem(&name)}),
-            )
+            let mut place = json!({"data": b64, "x": x.unwrap_or(center.0), "y": y.unwrap_or(center.1), "name": file_stem(&name)});
+            for key in ["target", "width", "drag"] {
+                if let Some(v) = p.get(key) {
+                    place[key] = v.clone();
+                }
+            }
+            crate::cmd::create::place_image(s, &place)
         }
     }
 }

@@ -24,6 +24,7 @@ fn prototype() -> Document {
         duration_ms: 0,
         easing: Easing::Linear,
         delay_ms: 0,
+        bound: Default::default(),
     });
     doc
 }

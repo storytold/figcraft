@@ -768,8 +768,9 @@ first-pass guard is used only for `ui_setup`; it is not a command or queue guard
   follow the explicit direction policy in 6.5.
 - Child windows: keep `windows.rs` deferred viewports and pane swapping. 0.37 adds
   `RequestPaintWhileHidden`; use only for reconciliation when a child must appear/update/disappear
-  while the root is hidden. Keep `embed_viewports` and the screen-reader tab fallback until
-  per-viewport AccessKit is proven.
+  while the root is hidden. Keep `embed_viewports` for the one-window browser build. The
+  screen-reader tab fallback is gone: the pinned fork gives every viewport an AccessKit adapter
+  (see item 13 in section 10).
 - Title bars: `craft-window` decides `TitleBar::Native/Inset/Custom`; `window_chrome` maps to
   `ViewportBuilder`. 0.37 keeps these builder methods. macOS traffic-light positioning is not
   changed without a Mac; `Frame::set_traffic_lights_position` is available if later measured.
@@ -1088,10 +1089,13 @@ agent/model/tool signature; contributor credit remains username-only (`@skylarta
     real evidence exists.
 12. **Lockfile resolution:** one egui family, one winit, one wgpu, one craft-window. If
     Cargo chooses two versions, stop and fix the pins rather than accepting a duplicate.
-13. **AccessKit per-viewport:** the pinned 0.37 fork initializes the native AccessKit adapter only
-    for the root viewport; creating a secondary viewport does not initialize an adapter. The
-    “main window only” limitation remains, and no real screen-reader qualification is claimed.
-    Keep the tab fallback until secondary-window accessibility is implemented and tested.
+13. **AccessKit per-viewport:** resolved in the fork. The pinned `c4550042` eframe initializes an
+    AccessKit adapter for every window it creates (deferred, immediate and recreated viewports, in
+    both the wgpu and glow integrations), routes each adapter's events to its own viewport, and
+    keeps the tree on while any window's adapter is active (`AccessKitActivation`). egui builds a
+    tree per viewport pass. FigCraft dropped its tab fallbacks (`windows::open`, `restore`,
+    `present::pops_out`); `windows_tests`, `present_window_tests` and `preview_window_tests` drive
+    a second window and check its tree. No real screen-reader qualification is claimed.
 14. **Automation screenshot thread:** the callback must not write files outside `file_access`
     confinement. The shared completion-slot design in 6.3 is required, not optional.
 

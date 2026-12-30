@@ -15,7 +15,7 @@ use crate::a11y::Tip;
 use crate::i18n::{tr, tr_noop};
 use crate::icons::{self, Icon};
 use crate::right::{block, common, menu_item, menu_popup, row};
-use crate::theme::{ACCENT, Tokens, regular};
+use crate::theme::{Tokens, regular};
 use crate::widgets::{self, FIELD_H, FieldEdit, Lead};
 
 /// Most tracks listed in the panel (the rest are still laid out; edit them through commands).
@@ -168,9 +168,9 @@ fn dimensions(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], has
     widgets::sublabels(ui, tr("Dimensions"), None);
     row(ui, 32.0, |ui| {
         let e = crate::variable_ui::number_field_mixed(app, ui, &ids, "width", Id::unique("lay_w"), Lead::Text("W"), w, "", col);
-        app.field_of(&ids, "width", e, w_of, |v| json!(v.max(0.0)));
+        app.field_of(&ids, "width", e, |_, n| w_of(n), |v| json!(v.max(0.0)));
         let e = crate::variable_ui::number_field_mixed(app, ui, &ids, "height", Id::unique("lay_h"), Lead::Text("H"), h, "", col);
-        app.field_of(&ids, "height", e, h_of, |v| json!(v.max(0.0)));
+        app.field_of(&ids, "height", e, |_, n| h_of(n), |v| json!(v.max(0.0)));
         let locked = common(doc, sel, |n| n.constrain_proportions).unwrap_or(false);
         let link = ui
             .add_enabled_ui(!nested, |ui| {
@@ -328,14 +328,16 @@ fn alignment(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
                 let resp = ui.interact(r, Id::unique(("al_grid", xi, yi)), Sense::click());
                 let (main_i, cross_i) = if horizontal { (xi, yi) } else { (yi, xi) };
                 let on = (cur_main == main_i || cur_main == 9) && (cur_cross == cross_i || cur_cross == 9);
+                // The marks sit on the grid's field colour.
+                let mark = crate::theme::accent_over(&t, t.field);
                 if on {
                     ui.painter().rect_filled(
                         Rect::from_center_size(c, vec2(if horizontal { 4.0 } else { 12.0 }, if horizontal { 12.0 } else { 4.0 })),
                         CornerRadius::same(1),
-                        ACCENT,
+                        mark,
                     );
                 } else {
-                    ui.painter().circle_filled(c, if resp.hovered() { 2.5 } else { 1.5 }, if resp.hovered() { ACCENT } else { t.text_tertiary });
+                    ui.painter().circle_filled(c, if resp.hovered() { 2.5 } else { 1.5 }, if resp.hovered() { mark } else { t.text_tertiary });
                 }
                 let m = ["min", "center", "max"][main_i];
                 let cr = ["min", "center", "max"][cross_i];

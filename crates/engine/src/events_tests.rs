@@ -253,3 +253,25 @@ fn restoring_after_an_internal_error_keeps_the_outer_group_context() {
     assert_eq!(r.events.len(), 1);
     assert_eq!(r.events[0].kind, "comment.added");
 }
+
+// An event is bound to the file its document was saved to (or read from), which agents' roots are
+// checked against, not to whatever its path leads to later: another file there gets no location.
+#[test]
+fn an_event_locates_only_the_file_its_document_came_from() {
+    let dir = std::env::temp_dir().join(format!("figcraft-events-located-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (doc, other) = (dir.join("doc.figcraft"), dir.join("other.figcraft"));
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": doc})).unwrap();
+    s.execute("comment.add", &json!({"x": 1, "y": 2, "text": "Saved"})).unwrap();
+    std::fs::copy(&doc, &other).unwrap();
+    std::fs::rename(&other, &doc).unwrap();
+    s.execute("comment.add", &json!({"x": 3, "y": 4, "text": "Replaced"})).unwrap();
+    let r = s.events.poll(0, &comments(), 10, Duration::ZERO);
+    assert_eq!(r.events.len(), 2);
+    assert_eq!(r.events[0].located, Some(crate::file_access::resolved(&doc).unwrap()));
+    assert_eq!(r.events[1].located, None, "the path now leads to a file the document didn't come from");
+    assert_eq!(r.events[1].path, r.events[0].path, "the path it reports stays the document's");
+    let _ = std::fs::remove_dir_all(&dir);
+}

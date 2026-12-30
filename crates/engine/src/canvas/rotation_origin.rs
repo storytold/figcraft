@@ -64,7 +64,7 @@ impl DocState {
     /// The selection's origin state, started for it if it has none.
     fn origin_mut(&mut self, cmd: &str) -> Result<&mut RotationOrigin> {
         if self.selection.is_empty() {
-            return Err(EngineError::Disabled(cmd.to_string(), "nothing is selected".into()));
+            return Err(EngineError::selection_needed(cmd));
         }
         self.revision += 1;
         let ids = &self.selection;

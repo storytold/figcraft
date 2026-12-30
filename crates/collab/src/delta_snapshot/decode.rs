@@ -84,6 +84,7 @@ fn est_kind_bytes(kind: &NodeKind) -> usize {
         NodeKind::Component { description, props, prop_order } => {
             description.len().saturating_add(props.len().saturating_mul(96)).saturating_add(prop_order.len().saturating_mul(32))
         }
+        NodeKind::ComponentSet { description } => description.len(),
         NodeKind::Instance { props, .. } => props.len().saturating_mul(96),
         _ => 0,
     }
@@ -94,6 +95,7 @@ pub(super) fn est_node_bytes(n: &Node) -> usize {
     size_of::<Node>()
         .saturating_add(n.name.len())
         .saturating_add(n.dev_note.len())
+        .saturating_add(n.docs_url().len())
         .saturating_add(n.fills.len().saturating_mul(size_of::<Paint>()))
         .saturating_add(n.strokes.len().saturating_mul(size_of::<Paint>()))
         .saturating_add(n.effects.len().saturating_mul(size_of::<Effect>()))
@@ -113,17 +115,29 @@ pub(super) fn est_node_bytes(n: &Node) -> usize {
         .saturating_add(est_str_map(&n.prop_refs))
 }
 
+/// What a mirror's field deltas add to its source's size: every list, map and string
+/// [`est_node_bytes`] counts. The encoder keeps a mirror's size as its source's plus this, and
+/// the decoder measures the mirror it built with `est_node_bytes`; a mirror of that mirror is
+/// charged against it, so a field left out here would let the encoder promise less than the
+/// decoder charges.
 pub(super) fn est_deltas_extra_bytes(deltas: &[FieldDelta], vector_sizes: &[usize]) -> usize {
     deltas.iter().fold(0usize, |acc, d| {
         let extra = match d {
             FieldDelta::Name(s) | FieldDelta::DevNote(s) => s.len(),
+            FieldDelta::DocsUrl(s) => s.as_deref().map_or(0, String::len),
             FieldDelta::Kind(k) => est_kind_bytes(k),
             FieldDelta::VectorRef(idx) => usize::try_from(*idx).ok().and_then(|i| vector_sizes.get(i).copied()).unwrap_or(0),
             FieldDelta::Fills(v) | FieldDelta::Strokes(v) => v.len().saturating_mul(size_of::<Paint>()),
             FieldDelta::Effects(v) => v.len().saturating_mul(size_of::<Effect>()),
+            FieldDelta::Grids(v) => v.len().saturating_mul(size_of::<LayoutGrid>()),
+            FieldDelta::Guides(v) => v.len().saturating_mul(size_of::<Guide>()),
+            FieldDelta::Exports(v) => v.len().saturating_mul(size_of::<ExportSetting>()),
+            FieldDelta::Interactions(v) => v.len().saturating_mul(size_of::<Interaction>()),
             FieldDelta::Bound(m) | FieldDelta::VarModes(m) | FieldDelta::PluginData(m) | FieldDelta::PropRefs(m) => est_str_map(m),
             FieldDelta::Annotations(v) => v.len().saturating_mul(size_of::<Annotation>()),
             FieldDelta::CodeLinks(v) => v.len().saturating_mul(size_of::<CodeLink>()),
+            FieldDelta::DevResources(v) => v.len().saturating_mul(size_of::<DevResource>()),
+            FieldDelta::Measurements(v) => v.len().saturating_mul(size_of::<Measurement>()),
             _ => 0,
         };
         acc.saturating_add(extra)
@@ -146,6 +160,10 @@ pub(super) fn est_meta_bytes(meta: &WireMeta) -> usize {
         .iter()
         .flatten()
         .fold(0usize, |a, c| a.saturating_add(c.id.len()).saturating_add(c.name.len()).saturating_add(128));
+    let plugin_data = meta.plugin_data.iter().fold(0usize, |a, (id, data)| {
+        data.iter()
+            .fold(a.saturating_add(id.len()).saturating_add(64), |b, (k, v)| b.saturating_add(k.len()).saturating_add(v.len()).saturating_add(64))
+    });
     meta.name
         .len()
         .saturating_add(images)
@@ -156,6 +174,7 @@ pub(super) fn est_meta_bytes(meta: &WireMeta) -> usize {
         .saturating_add(libs)
         .saturating_add(votes)
         .saturating_add(categories)
+        .saturating_add(plugin_data)
         .saturating_add(meta.vote_history.len().saturating_mul(128))
         .saturating_add(meta.image_presets.len().saturating_mul(64))
         .saturating_add(meta.document_colors.len().saturating_mul(32))
@@ -413,6 +432,8 @@ fn apply_meta(doc: &mut Document, mut meta: WireMeta) {
     doc.vote = meta.vote;
     doc.votes = meta.votes;
     doc.vote_history = meta.vote_history;
+    doc.plugin_data = meta.plugin_data;
+    figcraft_doc::plugin_store::clamp_store(&mut doc.plugin_data);
     for wi in meta.images {
         // Leave out images that fail validation or attempt to replace bytes under an existing
         // key, matching legacy `Replica::from_snapshot_leaving_out`.

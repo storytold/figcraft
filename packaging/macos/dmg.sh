@@ -10,12 +10,45 @@ create_dmg() {
     -format UDZO -imagekey zlib-level=9 "$image"
 }
 
+# Assert that a Mach-O binary contains the exact architecture set for $2 (universal|aarch64|x86_64).
+assert_macho_archs() {
+  local bin="$1" arch="$2" want_archs have_archs
+  case "$arch" in
+    universal) want_archs="arm64 x86_64" ;;
+    aarch64)   want_archs="arm64" ;;
+    x86_64)    want_archs="x86_64" ;;
+    *)
+      echo "error: unsupported macOS arch for lipo check: $arch" >&2
+      return 1
+      ;;
+  esac
+  have_archs="$(lipo -archs "$bin" | tr ' ' '\n' | awk 'NF' | sort | paste -sd ' ' -)"
+  if [[ "$have_archs" != "$want_archs" ]]; then
+    echo "error: $(basename "$bin") architectures mismatch (want: $want_archs, has: $have_archs)" >&2
+    return 1
+  fi
+}
+
+# Smoke-test a built binary with --version when the host can execute $2 (natively or via Rosetta).
+smoke_version() {
+  local bin="$1" arch="${2:-${ARCH:-universal}}" host_arch
+  host_arch="$(uname -m)"
+  if [[ "$arch" = universal || ( "$arch" = aarch64 && "$host_arch" = arm64 ) || ( "$arch" = x86_64 && "$host_arch" = x86_64 ) ]]; then
+    "$bin" --version
+  elif [[ "$arch" = x86_64 ]] && arch -x86_64 /usr/bin/true 2>/dev/null; then
+    arch -x86_64 "$bin" --version
+  else
+    warn "macOS: skipped $(basename "$bin") --version (cannot execute $arch binary on $host_arch host without Rosetta)"
+  fi
+}
+
 # Check the finished, read-only image and a normal installation copy, without repairing either.
 # Integrity is mandatory for ad-hoc builds too; notarization is checked only when requested.
 verify_dmg_app() (
   set -euo pipefail
   image="$1"
   notarized="${2:-0}"
+  arch="${3:-${ARCH:-}}"
   check_work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/figcraft-dmg-check.XXXXXX")"
   mounted=0
   # Invoked by the EXIT trap, including failures under errexit. ShellCheck 0.9 calls the
@@ -46,6 +79,9 @@ verify_dmg_app() (
       return 1
     fi
     codesign --verify --deep --strict --verbose=2 "$app"
+    if [[ -n "$arch" ]]; then
+      assert_macho_archs "$app/Contents/MacOS/FigCraft" "$arch"
+    fi
     if [[ "$notarized" = 1 ]]; then
       retry xcrun stapler validate "$app"
       retry spctl --assess --type execute -vvv "$app"
@@ -57,7 +93,10 @@ verify_dmg_app() (
         echo "error: FigCraft.app has no executable Contents/MacOS/figcraft-cli: $app" >&2
         return 1
       fi
-      "$cli" --version
+      if [[ -n "$arch" ]]; then
+        assert_macho_archs "$cli" "$arch"
+      fi
+      smoke_version "$cli" "$arch"
     fi
   }
 

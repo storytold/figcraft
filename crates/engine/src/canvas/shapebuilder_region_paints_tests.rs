@@ -263,7 +263,7 @@ fn removal_preserves_holes_and_transformed_gradient_frames() {
         loops: vec![outer_loop, inner_loop],
         winding: WindingRule::EvenOdd,
         fills: Some(vec![Paint::gradient(Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap()))]),
-        paint_space: None,
+        ..Default::default()
     }];
     let transform = Affine::translate((120.0, 20.0)) * Affine::rotate(0.2);
     {

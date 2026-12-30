@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use figcraft_collab::message::{self, Admin, AdminReply, ClientMsg, OpenHosting, PROTOCOL, ServerMsg};
 use figcraft_collab_net::{Endpoint, Invite, NetLimits, manage};
+use figcraft_doc::{NodeGuid, NodeId};
 use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::{Bytes, Message};
@@ -326,11 +327,29 @@ fn participants_report_files_to_the_operator() {
     let mut server = crate::start(&cfg).unwrap();
     let url = format!("ws://{}/", server.addr());
     let mut a = session("Ada");
+    // Two layers with known tokens ride along in the upload: a freshly minted rectangle's token
+    // and the page's explicit zero. A negotiation that dropped them would still pass a plain
+    // rejoin check (the server derives stand-ins), so their exact values are pinned below.
+    let made = ex(&mut a, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 30}));
+    let minted_id = NodeId(made["id"].as_u64().unwrap());
+    let minted = a.doc().unwrap().node(minted_id).unwrap().guid;
+    assert!(!minted.is_zero(), "a known minted token to track");
+    let zero_id = {
+        let d = a.doc_mut().unwrap();
+        let page = d.first_page().unwrap();
+        d.node_mut(page).unwrap().guid = NodeGuid::ZERO;
+        page
+    };
+    assert_eq!(a.doc().unwrap().node(zero_id).unwrap().guid, NodeGuid::ZERO);
     ex(&mut a, "collab.publish", json!({"server": url, "name": "Flyer"}));
     pump(&mut [&mut a], "the publish", |s| live(s[0]) && s[0].live().published.is_some());
     let p = a.live().published.clone().unwrap();
     let mut b = join(&p.view, "Bo");
     pump(&mut [&mut a, &mut b], "Bo in", |s| live(s[1]) && s[1].live().hosting.is_some());
+    // Rejoined from the server's copy: both tokens are byte-for-byte the published ones (the
+    // zero stays zero; neither was dropped in negotiation and reminted by the server).
+    assert_eq!(b.doc().unwrap().node(minted_id).unwrap().guid, minted, "the minted token survives keyless publish + rejoin");
+    assert_eq!(b.doc().unwrap().node(zero_id).unwrap().guid, NodeGuid::ZERO, "an explicit zero survives as zero");
     assert!(b.execute("collab.report", &json!({"reason": "   "})).is_err());
     ex(&mut b, "collab.report", json!({"reason": "Spam\nwith a link"}));
     pump(&mut [&mut b], "the answer", |s| s[0].message.as_deref().is_some_and(|m| m.contains("operator")));
@@ -504,6 +523,10 @@ fn open_mode_has_safe_defaults_and_warns_the_operator() {
     assert!(w.contains("operator_contact is empty") && w.contains("trusted_proxy"), "{w}");
     let set = Config { operator_contact: "abuse@example.com".into(), trusted_proxy: Some("127.0.0.1".into()), max_file_mb: Some(8), ..open };
     assert!(set.warnings().is_empty(), "{:?}", set.warnings());
+    let listed = Config { team_files: "edit".into(), ..set.clone() };
+    assert!(listed.check().is_ok(), "the operator may still list them");
+    assert!(listed.warnings().iter().any(|w| w.contains("team_files = \"edit\"")), "{:?}", listed.warnings());
+    assert!(Config { open_publish: false, ..listed }.warnings().is_empty(), "a server only the team reaches");
     assert_eq!(set.file_mb(), 8);
     assert!(Config { trusted_proxy: Some("localhost".into()), ..set.clone() }.check().is_err());
     assert!(Config { trusted_proxy: Some("10.0.0.0/8".into()), ..set.clone() }.check().is_ok(), "a proxy in a container network");

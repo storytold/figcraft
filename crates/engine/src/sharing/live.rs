@@ -36,6 +36,8 @@
 //! Cursor chat (`collab.cursorChat`) and spotlights (`collab.spotlight`) travel as signals:
 //! short-lived presence the host passes on to everyone, never stored. A spotlight makes everyone
 //! follow the person who started it; moving your own view stops following, as with any follow.
+//! High-fives (`collab.highFive`, or a wave of the pointer next to someone's cursor) travel the
+//! same way.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -59,31 +61,46 @@ use crate::params::{get, num, req_string, string};
 use crate::tools::ToolId;
 use crate::{DocState, EngineError, Result, Session, TextEdit, ViewState, bad, spec};
 
+mod branch_versions;
 mod branches;
+mod embed;
 mod events;
+mod high_five;
 mod host;
 mod join;
+mod kept;
+mod options;
+mod private;
 mod sync;
+mod transport;
 mod types;
 
-use host::unavailable;
+pub use high_five::{HIGH_FIVE_CLAP, HIGH_FIVE_FADE, HIGH_FIVE_WAIT, Hand, Hands, WAVE_NEAR, Wave};
 pub use host::{MAX_REPORT, hosting_json, with_key};
 pub(crate) use host::{clean_shared, share_answer};
-pub(crate) use join::start_join;
 pub use join::{can_remove_people, specs};
+pub(crate) use join::{join_library_main, start_join};
+pub use options::{Bind, HostOptions, PublishOptions};
+pub use private::{Invitation, Kept, Knock, Opened, Outside, Private};
 pub use types::{
-    Bind, DEFAULT_SERVER, Event, HostOptions, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP,
-    NO_SESSION, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared,
-    SharedLink, Status, TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
+    DEFAULT_SERVER, Event, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP, NO_SESSION, NO_WEB,
+    NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, Published, Role, SessionId, SessionInfo, Share, Shared, SharedLink, Status,
+    TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
 };
 
-/// The view a follow last applied: any other view means the user moved.
+/// The view a follow last applied, and the canvas size it was fitted to: any other view means the
+/// user moved; another size (the canvas got its first size, or the window was resized) fits it again.
+/// `from` is the peer's viewport it showed: until that changes, news from the session (a cursor,
+/// a selection) leaves the view as it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FollowedView {
+    from: (NodeId, f64, f64, f64, f64),
     page: NodeId,
     cx: f64,
     cy: f64,
     zoom: f64,
+    vw: f64,
+    vh: f64,
 }
 
 /// One live session (see the module docs): a document's, or a join on its way to its own tab.
@@ -125,6 +142,10 @@ pub struct Live {
     pub published: Option<Published>,
     /// The session was started by sharing with a join code (`collab.share`): how, and its codes.
     pub share: Option<Share>,
+    /// A private session this app hosts: who waits to be let in, and its unused invites.
+    pub private: Option<Private>,
+    /// Joining a host on its own certificate: the code to read to them if they ask who you are.
+    pub code: Option<String>,
     /// What the server of the file you're in says about its hosting (operator, terms, expiry);
     /// a server that says it takes reports (`collab.report`).
     pub hosting: Option<HostInfo>,
@@ -138,6 +159,23 @@ pub struct Live {
     pub spotlight: Option<u32>,
     /// You spotlight: everyone follows you.
     pub spotlighting: bool,
+    /// You already followed the spotlighter by hand when their spotlight started (with
+    /// `pref.followSpotlight` off): that follow outlasts the spotlight.
+    follow_kept: bool,
+    /// The host passes high-fives on (it said so after its `ready`; a host that reads signals but
+    /// is older than high-fives doesn't).
+    pub high_fives: bool,
+    /// The host reads layer tokens (it said so with `ready_for(nodeGuid)`): this session's sync
+    /// client sends token properties from then on. Kept on the session, not just the client, so
+    /// a client replaced by a welcome inherits it for the same connection (and a signal that
+    /// lands before its welcome isn't lost).
+    pub server_reads_guid: bool,
+    /// The host reads groups' repeats (it said so with `ready_for(repeat)`), kept as
+    /// [`server_reads_guid`](Self::server_reads_guid) is: until then a repeat edit couldn't reach
+    /// it, so the app refuses one.
+    pub server_reads_repeat: bool,
+    /// The hands raised for high-fives, yours among them (under your client id).
+    pub hands: Hands,
     /// The branches of the session's file made or last updated from main in this session: every
     /// layer of their base was in it (see [`crate::branches`]).
     branch_bases: BTreeSet<String>,
@@ -145,6 +183,10 @@ pub struct Live {
     pub shared_branches: bool,
     /// Synced replicas of each shared branch on this client.
     branch_replicas: BTreeMap<String, branches::SyncedBranch>,
+    /// The server syncs shared branches' version histories (it said so after the welcome).
+    pub shared_versions: bool,
+    /// What this client knows of each shared branch's history on the server.
+    branch_histories: BTreeMap<String, branch_versions::KnownHistory>,
     /// Shared-branch merges waiting for their main `ClientMsg::Changes` batch (`batch_id`) to be
     /// accepted by the server before marking the branch `Merged` (`batch_id` -> `branch_id`).
     pending_merges: BTreeMap<u64, String>,
@@ -160,6 +202,18 @@ pub struct Live {
     unconfirmed_since: Option<web_time::Instant>,
     /// A publish stopped before the server had the file: its failure is the upload's.
     publish_failed: bool,
+    /// The layer the join link named (`&node=`): the file opens on it when it first arrives.
+    open_on: Option<NodeId>,
+    /// Go to main component started this join on a team library's main (`open_on`).
+    library_main: Option<LibraryMain>,
+}
+
+/// Where Go to main component on a team library's instance came from: the instance in the tab
+/// with uid `from`, and the library's name, for a main the file no longer has.
+struct LibraryMain {
+    from: u64,
+    instance: NodeId,
+    name: String,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work
@@ -187,13 +241,28 @@ impl Live {
         let info = self.info.as_ref();
         match &self.share {
             Some(sh) if sh.via == Via::Local => info.and_then(|i| i.way_in(sh.access)).unzip(),
+            // Each invite is one person's: the latest one nobody has used.
+            Some(sh) if sh.via == Via::Private => {
+                self.private.as_ref().and_then(|p| p.invites.last()).map(|i| (i.way.link.as_str(), i.way.url.as_str())).unzip()
+            }
             _ => (info.map(|i| i.link.as_str()), info.map(|i| i.url.as_str())),
+        }
+    }
+
+    /// What the way in that [`invite`](Self::invite) gives lets people do. Privately that is the
+    /// latest unused invite's own access, and `None` once every invite is used.
+    pub fn shared_access(&self) -> Option<Access> {
+        let share = self.share.as_ref()?;
+        match &self.private {
+            Some(p) if share.via == Via::Private => p.invites.last().map(|i| i.access),
+            _ => Some(share.access),
         }
     }
 
     /// Stop following. False when you weren't following anyone.
     fn unfollow(&mut self) -> bool {
         self.followed = None;
+        self.follow_kept = false;
         self.follow.take().is_some()
     }
 
@@ -309,7 +378,7 @@ impl Live {
     /// yours on a server that only you get into now, `None` no session (or one still on its way).
     pub fn shared(&self) -> Option<bool> {
         let there = matches!(self.status, Status::Live | Status::Reconnecting { .. });
-        there.then(|| self.share.as_ref().is_none_or(|s| s.links.is_some()))
+        there.then(|| self.share.as_ref().is_none_or(|s| s.links.is_some() || s.via == Via::Private))
     }
 
     /// The name of the session's file, once known.
@@ -322,7 +391,7 @@ impl Live {
 /// the invite-link registration.
 #[derive(Default)]
 pub struct Lives {
-    link: Option<Box<dyn LiveLink>>,
+    link: transport::Transport,
     sessions: BTreeMap<SessionId, Live>,
     /// The last session id handed out.
     last: SessionId,
@@ -345,27 +414,33 @@ pub struct Lives {
     /// Recovery copies of your online files waiting for their file to arrive from its server
     /// (`collab.recoverFile`).
     pub(crate) recovering: Vec<crate::online::Recovering>,
+    /// Team library fetches a server's notice asked for that waited for an earlier check to finish
+    /// (sent from [`Session::live_poll`]).
+    pub(crate) library_notices: Vec<(String, LibraryReq)>,
+    /// Ports routers kept open, of every private session ([`kept`]).
+    pub(crate) kept: kept::KeptPorts,
 }
 
 impl Lives {
     /// Install the networking (the app does this once at startup).
     pub fn install(&mut self, link: Box<dyn LiveLink>) {
-        self.link = Some(link);
+        self.link.install(link);
     }
 
-    /// The installed networking, if any.
+    /// The installed networking, if any, for callers that check what automation roots allow
+    /// themselves (`file_access::network_refused`).
     pub(crate) fn link(&mut self) -> Option<&mut (dyn LiveLink + 'static)> {
-        self.link.as_deref_mut()
+        self.link.unchecked()
     }
 
     /// A link is installed: sessions can be joined (and hosted, when [`can_host`](Self::can_host)).
     pub fn available(&self) -> bool {
-        self.link.is_some()
+        self.link.get().is_some()
     }
 
     /// Sessions can be hosted from here (a link is installed and it isn't the browser's).
     pub fn can_host(&self) -> bool {
-        self.link.as_ref().is_some_and(|l| l.can_host())
+        self.link.get().is_some_and(LiveLink::can_host)
     }
 
     /// Session `id`, while it runs or shows why it failed.
@@ -414,28 +489,9 @@ impl Lives {
     /// roots confine the work, only one on a server they allow may be reached.
     fn start<T>(&mut self, cmd: &str, target: Option<&str>, start: impl FnOnce(&mut dyn LiveLink, SessionId) -> Result<T>) -> Result<(SessionId, T)> {
         let id = self.last.saturating_add(1);
-        let link = self.reach(cmd, target)?;
-        let out = start(link, id)?;
+        let out = start(self.link.reach(cmd, target)?, id)?;
         self.last = id;
         Ok((id, out))
-    }
-
-    /// The link, for command `cmd` to reach `target` (the invite link of a join or of a session
-    /// joined again, the server address a file is published to). While automation roots confine
-    /// the work, only one on a server they allow may be reached.
-    fn reach(&mut self, cmd: &str, target: Option<&str>) -> Result<&mut dyn LiveLink> {
-        let link = self.link.as_deref_mut().ok_or_else(|| unavailable(cmd))?;
-        if let Some(roots) = crate::file_access::current() {
-            let allowed = target.is_some_and(|t| match cmd {
-                "collab.join" | "collab.reconnect" => link.automation_join_allowed(t, roots.allowed_servers()),
-                "collab.publish" | "collab.share" => link.automation_server_allowed(t, roots.allowed_servers()),
-                _ => false,
-            });
-            if !allowed {
-                return Err(EngineError::Disabled(cmd.to_string(), crate::file_access::NETWORK_REFUSED.into()));
-            }
-        }
-        Ok(link)
     }
 
     /// Session `live` started on the link: it takes its tab over from what was there (a session
@@ -457,16 +513,52 @@ impl Lives {
         self.sessions.remove(&id)
     }
 
+    /// The app is quitting: end every session and wait, for a limited time, until nothing they
+    /// opened on a router is left behind. Gives back the ports a router kept all the same, which
+    /// nobody has been told of: the app keeps them ([`crate::Prefs::kept_ports`]) and the next
+    /// start says so ([`Session::live_kept_ports`]).
+    pub fn finish(&mut self) -> Vec<Kept> {
+        for id in self.sessions.keys().copied().collect::<Vec<_>>() {
+            self.end(id);
+        }
+        let mut kept = self.kept.unsaid();
+        if let Some(l) = self.link.unchecked() {
+            l.finish();
+            kept.extend(l.poll().into_iter().filter_map(|(_, e)| if let Event::OutsideKept { kept, .. } = e { Some(kept) } else { None }));
+        }
+        // A router that answered just as the wait ended is told of twice: by its forward, and as one
+        // that hadn't finished.
+        let mut seen = Vec::new();
+        kept.retain(|k| {
+            let new = !seen.contains(&(k.router.clone(), k.port));
+            seen.push((k.router.clone(), k.port));
+            new
+        });
+        kept
+    }
+
     /// Tell the link session `id` is over.
     fn leave(&mut self, id: SessionId) {
-        if let Some(l) = self.link.as_mut() {
+        if let Some(l) = self.link.unchecked() {
             l.leave(id);
         }
     }
 
-    /// Messages for session `id`'s server, in order.
+    /// Messages for session `id`'s server, in order. Every message goes through the session
+    /// client's outgoing negotiation first (token properties stripped until the server said it
+    /// reads them), so branch and branch-version sends — which bypass the client's own flush —
+    /// are covered too.
     fn send(&mut self, id: SessionId, msgs: impl IntoIterator<Item = ClientMsg>) {
-        if let Some(l) = self.link.as_mut() {
+        let msgs: Vec<ClientMsg> = {
+            let client = self.sessions.get(&id).and_then(|l| l.client.as_ref());
+            msgs.into_iter()
+                .map(|m| match client {
+                    Some(c) => c.outgoing(m),
+                    None => m,
+                })
+                .collect()
+        };
+        if let Some(l) = self.link.unchecked() {
             for m in msgs {
                 l.send(id, m);
             }
@@ -501,7 +593,7 @@ pub fn sanitize(mut p: Presence) -> Presence {
 /// host replaces.
 pub fn display_name(prefs: &crate::Prefs) -> String {
     let n = prefs.user_name.trim();
-    if n == crate::cmd::comment::DEFAULT_AUTHOR { String::new() } else { n.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect() }
+    if n == crate::cmd::comment::DEFAULT_AUTHOR { String::new() } else { figcraft_collab::clean_name(n, MAX_NAME) }
 }
 
 /// Initials for an avatar ("Ada Lovelace" → "AL"; "Claude (agent)" → "C": words that start with a
@@ -541,6 +633,10 @@ pub fn editing_hint(names: &[&str]) -> Option<String> {
         [first, rest @ ..] => format!("{first} and {} others are {verb}", rest.len()),
     })
 }
+
+/// The end of the message saying someone started a spotlight you don't follow
+/// (`pref.followSpotlight` off): their name comes before it, and the UI says it in its language.
+pub const SPOTLIGHTING_SUFFIX: &str = " is spotlighting";
 
 /// Why team libraries aren't available (no network link, or the browser build).
 pub const NO_TEAM_LIBRARIES: &str = "team libraries on a server need the desktop app or the MCP server";

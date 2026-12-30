@@ -4,7 +4,14 @@ fn pending(styles: &[&str]) -> FontDb {
     let mut db = FontDb::default();
     let entries = styles
         .iter()
-        .map(|s| Pending { path: format!("no-such-dir/{s}.ttf").into(), index: 0, style: (*s).into(), postscript: None, local: None })
+        .map(|s| Pending {
+            path: format!("no-such-dir/{s}.ttf").into(),
+            index: 0,
+            style: (*s).into(),
+            postscript: None,
+            local: None,
+            variable: false,
+        })
         .collect();
     db.pending.insert("cjk ui".into(), ("CJK UI".into(), entries));
     db
@@ -306,7 +313,8 @@ fn the_suite_font_store_is_scanned() {
 /// A rescan offers new families and the styles installed since, and never a file twice.
 #[test]
 fn a_rescan_offers_fonts_installed_since() {
-    let entry = |s: &str| Pending { path: format!("no-such-dir/{s}.ttf").into(), index: 0, style: s.into(), postscript: None, local: None };
+    let entry =
+        |s: &str| Pending { path: format!("no-such-dir/{s}.ttf").into(), index: 0, style: s.into(), postscript: None, local: None, variable: false };
     let mut db = pending(&["Regular"]);
     let found = |fams: &[(&str, &[&str])]| -> BTreeMap<String, (String, Vec<Pending>)> {
         fams.iter().map(|(f, styles)| (f.to_lowercase(), ((*f).to_string(), styles.iter().map(|s| entry(s)).collect()))).collect()
@@ -353,7 +361,8 @@ fn the_scan_offers_an_embedded_familys_installed_styles() {
     face.instances.clear();
     let mut db = FontDb::default();
     db.add(face);
-    let entry = |s: &str| Pending { path: format!("no-such-dir/{s}.ttf").into(), index: 0, style: s.into(), postscript: None, local: None };
+    let entry =
+        |s: &str| Pending { path: format!("no-such-dir/{s}.ttf").into(), index: 0, style: s.into(), postscript: None, local: None, variable: false };
     let found =
         |family: &str, styles: &[&str]| BTreeMap::from([(family.to_lowercase(), (family.to_string(), styles.iter().map(|s| entry(s)).collect()))]);
     db.merge_scan(found("Brand Sans", &["Regular", "SemiBold", "Medium"]));
@@ -439,7 +448,7 @@ fn apple_system_font_names_find_the_system_font() {
         "system font".into(),
         (
             "System Font".into(),
-            vec![Pending { path: "no-such-dir/SFNS.ttf".into(), index: 0, style: "Regular".into(), postscript: None, local: None }],
+            vec![Pending { path: "no-such-dir/SFNS.ttf".into(), index: 0, style: "Regular".into(), postscript: None, local: None, variable: false }],
         ),
     );
     for name in ["SF Pro", "SF Pro Text", "SF Pro Display", "SF UI Text", "SF UI Display", ".SF NS Text", "San Francisco"] {
@@ -568,6 +577,68 @@ fn trak_tracking_by_size() {
     }
 }
 
+/// `font` (one face) with `tables` added.
+fn with_tables(font: &[u8], tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let u32_at = |o: usize| u32::from_be_bytes(font[o..o + 4].try_into().unwrap()) as usize;
+    let count = usize::from(u16::from_be_bytes([font[4], font[5]]));
+    let mut all: Vec<([u8; 4], Vec<u8>)> = (0..count)
+        .map(|i| 12 + i * 16)
+        .map(|r| (font[r..r + 4].try_into().unwrap(), font[u32_at(r + 8)..u32_at(r + 8) + u32_at(r + 12)].to_vec()))
+        .filter(|(tag, _)| tables.iter().all(|(t, _)| *t != tag))
+        .collect();
+    all.extend(tables.iter().map(|(tag, data)| (**tag, data.clone())));
+    all.sort();
+    let mut out = font[..4].to_vec();
+    out.extend((all.len() as u16).to_be_bytes());
+    out.extend([0; 6]);
+    let mut at = 12 + all.len() * 16;
+    for (tag, data) in &all {
+        out.extend(tag);
+        out.extend([0; 4]);
+        out.extend((at as u32).to_be_bytes());
+        out.extend((data.len() as u32).to_be_bytes());
+        at += data.len().next_multiple_of(4);
+    }
+    for (_, data) in &all {
+        out.extend(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    out
+}
+
+/// The advances the shaper gives the letters of `text` in `face`, in font units.
+fn shaped_advances(face: &Face, text: &str) -> Vec<i32> {
+    let hb = face.hb().unwrap();
+    let mut buf = harfrust::UnicodeBuffer::new();
+    buf.push_str(text);
+    buf.guess_segment_properties();
+    let shaped = face.shaper.shaper(&hb).build().shape(buf, harfrust::ShapeOptions::new());
+    shaped.glyph_positions().iter().map(|p| p.x_advance).collect()
+}
+
+/// Shaping leaves a font's own tracking out ([`Face::tracking`] tells it), whatever other tables
+/// say the font is a modern one, and a font inside a collection's too.
+#[test]
+fn shaping_adds_no_tracking() {
+    let font = super::fallback_tests::synthetic_font_with_advance("Tracked", 500);
+    let mut stat = vec![0; 20];
+    stat[..4].copy_from_slice(&0x0001_0001u32.to_be_bytes());
+    let tracked = with_tables(&font, &[(b"STAT", stat), (b"trak", synthetic_trak())]);
+    // A collection of it alone: every table 16 bytes on.
+    let mut collection = b"ttcf\0\x01\0\0\0\0\0\x01\0\0\0\x10".to_vec();
+    collection.extend(&tracked);
+    for i in 0..usize::from(u16::from_be_bytes([tracked[4], tracked[5]])) {
+        let at = 16 + 12 + i * 16 + 8;
+        let offset = u32::from_be_bytes(collection[at..at + 4].try_into().unwrap()) + 16;
+        collection[at..at + 4].copy_from_slice(&offset.to_be_bytes());
+    }
+    for bytes in [tracked, collection] {
+        let face = Face::from_bytes(FontBytes::Shared(std::sync::Arc::new(bytes)), 0, None, None).unwrap();
+        assert!((face.tracking(10.0) + 0.08).abs() < 1e-9, "{}", face.tracking(10.0));
+        assert_eq!(shaped_advances(&face, "Wide"), [500; 4]);
+    }
+}
+
 /// A face is found by its PostScript name (ignoring case), loaded or only scanned: the family and
 /// style it is offered under.
 #[test]
@@ -583,6 +654,7 @@ fn faces_by_postscript_name() {
                 style: "Bold".into(),
                 postscript: Some("BrandSans-Bold".into()),
                 local: None,
+                variable: false,
             }],
         ),
     );
@@ -621,8 +693,17 @@ fn every_embeddable_script_face_is_a_document_fallback() {
     for face in [
         "Noto Sans Arabic",
         "Noto Sans Thai",
+        "Noto Sans Lao",
         "Noto Sans Hebrew",
         "Noto Sans Devanagari",
+        "Noto Sans Bengali",
+        "Noto Sans Gurmukhi",
+        "Noto Sans Gujarati",
+        "Noto Sans Oriya",
+        "Noto Sans Tamil",
+        "Noto Sans Telugu",
+        "Noto Sans Kannada",
+        "Noto Sans Malayalam",
         "Noto Sans Georgian",
         "Noto Sans JP",
         "Noto Sans Symbols",
@@ -704,4 +785,31 @@ fn a_collection_header_naming_billions_of_faces_loads_a_bounded_few() {
     let faces = FontDb::default().add_bytes(bytes);
     assert!(faces.len() <= 64, "{}", faces.len());
     assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+}
+
+/// The font picker's filters: a family with a variable face is variable while only scanned too, a
+/// scanned family is installed, and a family only the app embeds isn't.
+#[test]
+fn families_are_told_variable_and_installed() {
+    let mut db = pending(&["Regular"]);
+    let face = |variable| Pending { path: "no-such-dir/v.ttf".into(), index: 0, style: "Regular".into(), postscript: None, local: None, variable };
+    db.pending.insert("brand sans".into(), ("Brand Sans".into(), vec![face(false), face(true)]));
+    assert_eq!(db.variable_families(), ["Brand Sans"]);
+    assert_eq!(db.installed_families(), ["Brand Sans", "CJK UI"]);
+    let Some(embedded) = CRAFT_FONTS.iter().find_map(|f| Face::from_bytes(FontBytes::Static(f.bytes), 0, Some(f.family), Some(f.style))) else {
+        return;
+    };
+    let family = embedded.family.clone();
+    db.add(embedded);
+    assert!(db.families().contains(&family) && !db.installed_families().contains(&family));
+}
+
+/// The scan tells a variable face from its table directory as reading the face does.
+#[test]
+fn the_scan_tells_variable_faces_as_reading_them_does() {
+    for f in CRAFT_FONTS.iter() {
+        let Some(read) = Face::from_bytes(FontBytes::Static(f.bytes), 0, None, None) else { continue };
+        let scanned = faces_in(f.bytes).first().map(|s| s.4);
+        assert_eq!(scanned, Some(read.is_variable()), "{} {}", f.family, f.style);
+    }
 }

@@ -41,6 +41,7 @@ fn a_closed_file_forgets_whom_it_barred() {
         conns: HashMap::new(),
         local: None,
         outbox: Vec::new(),
+        lobby: None,
         barred: HashMap::new(),
     };
     let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7));
@@ -87,9 +88,10 @@ fn a_kicked_connection_with_a_full_queue_is_shut() {
         in_flight: InFlight(Default::default()),
         backend: Closes,
         rooms: HashMap::new(),
-        conns: HashMap::from([(1, Conn { out, sock: server_side, kind: Kind::Managing { comments: true }, ip })]),
+        conns: HashMap::from([(1, Conn { out, sock: server_side, kind: Kind::Managing { comments: true, expiry: true }, ip })]),
         local: None,
         outbox: Vec::new(),
+        lobby: None,
         barred: HashMap::new(),
     };
     hub.kick(&[1], "kicked");

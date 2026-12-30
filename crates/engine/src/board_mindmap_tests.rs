@@ -37,7 +37,7 @@ fn text_data(s: &Session, n: NodeId) -> figcraft_doc::TextData {
 }
 
 fn is_mind_node(s: &Session, n: NodeId) -> bool {
-    node(s, n).board == Some(BoardItem::MindNode)
+    matches!(node(s, n).board, Some(BoardItem::MindNode { .. }))
 }
 
 /// The nodes hanging off `parent`, top to bottom, in `doc`.
@@ -100,7 +100,7 @@ fn a_mind_map_is_a_first_node_with_three_children_on_branches() {
     let before = s.doc().unwrap().ids().count();
     let depth = s.undo_depth().0;
     let (root, kids, lines) = map(&mut s);
-    assert_eq!(node(&s, root).board, Some(BoardItem::MindNode));
+    assert_eq!(node(&s, root).board, Some(BoardItem::MindNode { folded: false, kept_hidden: Default::default() }));
     assert!(node(&s, root).is_board_atom());
     let r = bx(&s, root);
     assert_eq!((r.x0, r.y0), (100.0, 200.0));
@@ -338,7 +338,7 @@ fn refusals_saved_files_and_a_second_pass_changes_nothing() {
     assert!(s.execute("board.mindMap", &json!({"children": "x"})).is_err());
     let doc = s.doc().unwrap();
     let (back, _) = figcraft_format::from_json(&figcraft_format::to_json(doc).unwrap().to_string()).unwrap();
-    assert_eq!(back.nodes().filter(|n| n.board == Some(BoardItem::MindNode)).count(), 4);
+    assert_eq!(back.nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).count(), 4);
     assert_eq!(back.nodes().filter(|n| matches!(&n.board, Some(BoardItem::Connector(c)) if c.branch)).count(), 3);
     // An ordinary connector writes no `branch`; a file without it reads `false`.
     let mut plain = board();
@@ -520,7 +520,7 @@ fn the_mind_map_tool_starts_the_first_nodes_text_at_the_click() {
     assert_eq!(s.tool.tool, ToolId::MindMap);
     s.pointer(&PointerEvent::at(PointerKind::Down, 300.0, 200.0, 1.0)).unwrap();
     s.pointer(&PointerEvent::at(PointerKind::Up, 300.0, 200.0, 1.0)).unwrap();
-    let nodes: Vec<NodeId> = s.doc().unwrap().nodes().filter(|n| n.board == Some(BoardItem::MindNode)).map(|n| n.id).collect();
+    let nodes: Vec<NodeId> = s.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).map(|n| n.id).collect();
     assert_eq!((nodes.len(), branches(&s).len()), (4, 3));
     let root = *nodes.iter().find(|n| arrives_from(&s, **n).is_none()).unwrap();
     assert_eq!(bx(&s, root).x0, 300.0);
@@ -538,7 +538,7 @@ fn the_mind_map_tool_starts_the_first_nodes_text_at_the_click() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(text_data(&s, root).characters, "Topic");
     s.execute("edit.undo", &json!({})).unwrap();
-    assert!(s.doc().unwrap().nodes().all(|n| n.board != Some(BoardItem::MindNode)));
+    assert!(s.doc().unwrap().nodes().all(|n| !matches!(n.board, Some(BoardItem::MindNode { .. }))));
     // Tools kept on.
     s.prefs.keep_tool = true;
     s.execute("tool.mindMap", &json!({})).unwrap();
@@ -546,7 +546,7 @@ fn the_mind_map_tool_starts_the_first_nodes_text_at_the_click() {
         s.pointer(&PointerEvent::at(PointerKind::Down, 300.0, y, 1.0)).unwrap();
         s.pointer(&PointerEvent::at(PointerKind::Up, 300.0, y, 1.0)).unwrap();
     }
-    assert_eq!(s.doc().unwrap().nodes().filter(|n| n.board == Some(BoardItem::MindNode)).count(), 8);
+    assert_eq!(s.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).count(), 8);
     assert_eq!(s.tool.tool, ToolId::MindMap);
     // Refusals and names.
     let mut d = Session::new();

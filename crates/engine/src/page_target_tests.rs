@@ -109,3 +109,18 @@ fn page_duplicate_rejects_a_frame() {
     assert!(err.to_string().contains("is not a page"), "{err}");
     assert_eq!(s.doc().unwrap().pages, pages, "no page was added");
 }
+
+/// A page id as `parent` puts a new layer on that page whichever page is shown, so an agent
+/// whose user switched pages meanwhile still builds where it meant to (#3930).
+#[test]
+fn a_page_as_parent_creates_there_whichever_page_is_shown() {
+    let mut s = Session::new();
+    let shown = s.page().unwrap();
+    let other = id_of(&ex(&mut s, "page.add", json!({"name": "Components"})));
+    ex(&mut s, "page.select", json!({"id": shown}));
+    let main = id_of(&ex(&mut s, "node.create", json!({"type": "component", "parent": other})));
+    let copy = id_of(&ex(&mut s, "instance.create", json!({"component": main, "parent": other})));
+    let doc = s.doc().unwrap();
+    assert_eq!((doc.page_of(main), doc.page_of(copy)), (Some(other), Some(other)));
+    assert_eq!(s.page().unwrap(), shown, "the page shown stays");
+}

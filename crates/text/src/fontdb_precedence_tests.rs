@@ -59,7 +59,7 @@ fn an_installed_style_is_discovered_without_overriding_the_built_in_face() {
     std::fs::write(&path, bytes).expect("font file");
     let mut db = FontDb::default();
     db.add(face(bytes, true, "Regular", "Built-in-Regular"));
-    let installed = |style: &str| Pending { path: path.clone(), index: 0, style: style.into(), postscript: None, local: None };
+    let installed = |style: &str| Pending { path: path.clone(), index: 0, style: style.into(), postscript: None, local: None, variable: false };
     db.merge_scan(BTreeMap::from([("brand sans".into(), ("Brand Sans".into(), vec![installed("Regular"), installed("Semi Bold")]))]));
     assert!(db.styles("Brand Sans").iter().any(|s| s == "Semi Bold"));
     let f = db.find("Brand Sans", "Regular").expect("a face");

@@ -44,6 +44,11 @@ impl Inbox {
         Self { state: Arc::default(), wake }
     }
 
+    /// Wake the UI without handing it anything (something it waited for is over).
+    pub fn wake(&self) {
+        (self.wake)();
+    }
+
     fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         let r = f(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner));
         (self.wake)();
@@ -87,6 +92,15 @@ impl Inbox {
     /// How far the connection's upload is: `sent` of `total` bytes (replaces one not taken yet).
     pub fn upload(&self, sent: u64, total: u64) {
         self.with(|s| s.upload = Some((sent, total)));
+    }
+
+    /// Take out the waiting events `which` picks, in order: the rest stay for the next drain.
+    /// Never an [`Event::Sync`], which is the sync client's alone.
+    pub(crate) fn take(&self, which: impl Fn(&Event) -> bool) -> Vec<Event> {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (taken, left): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut s.others).into_iter().partition(|(_, e)| which(e));
+        s.others = left;
+        taken.into_iter().map(|(_, e)| e).collect()
     }
 
     /// Everything since the last drain: the events in order, then the latest presence of each

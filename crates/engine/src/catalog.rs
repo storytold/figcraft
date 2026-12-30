@@ -20,7 +20,7 @@ pub const SEP: &str = "-";
 
 /// Extra search terms the Actions palette reads, by command id: a name a feature had before it was
 /// renamed, so people who know the old name still find the command. Never shown.
-pub static SEARCH_ALIASES: &[(&str, &str)] = &[("view.devMode", "Dev Mode")];
+pub static SEARCH_ALIASES: &[(&str, &str)] = &[("view.devMode", "Dev Mode"), ("designSystem.open", "Component dependencies")];
 
 pub static MENU: &[MenuItem] = &[
     // File
@@ -49,13 +49,24 @@ pub static MENU: &[MenuItem] = &[
     m!("File", "Export frames to PDF…", "file.exportFramesPdf"),
     // FigCraft's own (in `OWN`): the prototype as one HTML file to open offline.
     m!("File", "Export prototype as HTML…", "file.exportPrototypeHtml"),
+    // In `OWN`: the page's Motion timeline as a video (the UI asks where to save it).
+    m!("File", "Export animation as MP4…", "motion.export"),
+    // In `OWN`: the page's Motion timeline as a GIF (`motion.export {format: "gif"}`; the UI asks
+    // where to save it, and for a lower frame rate when the timeline is faster than a GIF plays).
+    m!("File", "Export animation as GIF…", "motion.exportGif"),
+    // In `OWN`: where the reference menu has it isn't recorded here.
+    m!("File", "Export document as Markdown…", "file.exportMarkdown"),
     m!("File", "Export selection as SVG…", "file.exportSvg"),
     m!("File", SEP, ""),
     m!("File", "Duplicate", "file.duplicate"),
     m!("File", "Rename", "file.rename"),
+    // FigCraft's own (in `OWN`): the file's link for an agent, as a file tab's menu copies it.
+    m!("File", "Copy file ID", "file.copyId"),
     m!("File", "Color profile…", "file.colorProfile"),
     m!("File", "Revert to saved", "file.revert"),
     m!("File", "Close tab", "file.close"),
+    // FigCraft's own (in `OWN`): the last closed tabs, one at a time.
+    m!("File", "Reopen closed tab", "file.reopenClosed"),
     m!("File", "Open recent", "file.openRecent"),
     // Edit
     m!("Edit", "Undo", "edit.undo"),
@@ -179,10 +190,14 @@ pub static MENU: &[MenuItem] = &[
     m!("Object", SEP, ""),
     m!("Object", "Flatten", "vector.flatten"),
     m!("Object", "Outline stroke", "vector.outlineStroke"),
+    m!("Object", "Split vector", "vector.split"),
     m!("Object/Boolean groups", "Union", "bool.union"),
     m!("Object/Boolean groups", "Subtract", "bool.subtract"),
     m!("Object/Boolean groups", "Intersect", "bool.intersect"),
     m!("Object/Boolean groups", "Exclude", "bool.exclude"),
+    // FigCraft's own (in `OWN`): the top layer cuts each layer beneath it in a group of its own.
+    m!("Object/Boolean groups", "Subtract top layer from each", "bool.subtractEach"),
+    m!("Object/Boolean groups", "Intersect each with top layer", "bool.intersectEach"),
     m!("Object/Boolean groups", "Flatten", "bool.flatten"),
     m!("Object", "Rasterize selection", "object.rasterize"),
     m!("Object", SEP, ""),
@@ -303,6 +318,8 @@ pub static MENU: &[MenuItem] = &[
     m!("Tools", "Pen", "tool.pen"),
     m!("Tools", "Pencil", "tool.pencil"),
     m!("Tools", "Text", "tool.text"),
+    // In `OWN`: where the reference menu has it isn't recorded here.
+    m!("Tools", "Document", "tool.document"),
     m!("Tools", "Comment", "tool.comment"),
     m!("Tools", "Annotation", "tool.annotation"),
     m!("Tools", "Shape builder", "tool.shapeBuilder"),
@@ -315,9 +332,14 @@ pub fn items() -> impl Iterator<Item = &'static MenuItem> {
 }
 
 /// Items the parity count leaves out (as it does the `collab.` ones): FigCraft's own, and the
-/// navigation bar's auto-hide, whose place in the reference menu isn't recorded here.
-const OWN: [&str; 12] = [
+/// navigation bar's auto-hide and the document tool and export, whose places in the reference menu
+/// aren't recorded here.
+const OWN: [&str; 20] = [
     "edit.duplicateAsInstances",
+    "bool.subtractEach",
+    "bool.intersectEach",
+    "file.reopenClosed",
+    "file.copyId",
     "file.exportPrototypeHtml",
     "file.newFromTemplate",
     "file.newBoard",
@@ -329,6 +351,10 @@ const OWN: [&str; 12] = [
     "text.directionAuto",
     "view.autoHideNavBar",
     "pref.liveDrag",
+    "tool.document",
+    "file.exportMarkdown",
+    "motion.export",
+    "motion.exportGif",
 ];
 
 /// Coverage: (implemented, total, missing ids). `extra` lists ids implemented by the UI layer.

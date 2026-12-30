@@ -19,7 +19,7 @@ fn app_with(cmd: &str, params: Value) -> (FigApp, NodeId) {
 fn export_settings_with_every_option_are_taken() {
     let (mut app, id) = app_with("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
     app.session.execute("export.add", &json!({"ids": [id]})).unwrap();
-    let print = PrintSettings { bleed: 3.0, crop_marks: true, bleed_marks: true, cmyk: true };
+    let print = PrintSettings { bleed: 3.0, crop_marks: true, bleed_marks: true, cmyk: true, output_intent: true };
     for format in ExportFormat::ALL {
         let setting = ExportSetting {
             format,

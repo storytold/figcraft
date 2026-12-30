@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use super::limits::Admission;
 use super::{Access, Admin, AdminReply, ClientMsg, HostInfo, IpAddr, LibraryReply, LibraryReq, PluginReply, PluginReq, Server};
 
@@ -68,6 +70,15 @@ pub trait Backend: Send + 'static {
         false
     }
 
+    /// When the backend next has something to do on its own (let go of a file it kept loaded):
+    /// the hub calls [`wake`](Self::wake) then, whether or not anyone connects.
+    fn wake_at(&self) -> Option<Instant> {
+        None
+    }
+
+    /// The time [`wake_at`](Self::wake_at) named came.
+    fn wake(&mut self) {}
+
     /// The hub is stopping: save the open files.
     fn stop(&mut self, _open: Vec<(&str, &mut Server)>) {}
 
@@ -92,6 +103,14 @@ pub trait Backend: Send + 'static {
     /// (checked by [`manage`](Self::manage)).
     fn plugins(&mut self, _ip: IpAddr, _publisher: bool, _req: PluginReq) -> PluginReply {
         PluginReply::Failed { reason: "this session is hosted by an app: plugin directories live on a figcraft-server".into() }
+    }
+
+    /// The bundle of plugin `id` that [`plugins`](Self::plugins) answered with was delivered to
+    /// `ip` ([`ip_key`]): written out in full and, from a client that says so, received. A
+    /// completed download (once per bundle sent; never one cut off on the way); the plugin's
+    /// install count after it, when the backend keeps one.
+    fn plugin_sent(&mut self, _ip: IpAddr, _id: &str) -> Option<u64> {
+        None
     }
 
     /// A new connection from `ip` ([`ip_key`]): whether it may go on (why not is shown to the

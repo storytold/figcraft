@@ -113,7 +113,8 @@ pub fn diff_groups(a: &Node, b: &Node) -> Vec<&'static str> {
     if a.exports != b.exports {
         out.push("exports");
     }
-    if a.interactions != b.interactions {
+    // Timing a variable sets follows the layer's modes: only the interactions themselves count.
+    if a.interactions.len() != b.interactions.len() || a.interactions.iter().zip(&b.interactions).any(|(x, y)| !x.same_definition(y)) {
         out.push("interactions");
     }
     if a.var_modes != b.var_modes {

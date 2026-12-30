@@ -2,7 +2,7 @@
 //! geometry, shared by the engine (board connectors that follow their layers) and the importers
 //! (connectors saved without their path).
 
-use figcraft_geom::{Point, Rect, Vec2};
+use figcraft_geom::{MAX_COORD, Point, Rect, Vec2};
 
 use crate::{ConnectorPath, Routing, Side};
 
@@ -52,6 +52,9 @@ pub fn route_points(from: RouteEnd, to: RouteEnd, routing: Routing) -> Option<Ve
 /// [`route_points`] for a connector whose `path` may have been reshaped by hand (a path that isn't
 /// for its `routing` is ignored).
 pub fn route_along(from: RouteEnd, to: RouteEnd, routing: Routing, path: Option<&ConnectorPath>) -> Option<Vec<Point>> {
+    if let (Routing::Straight, Some(ConnectorPath::Bends { at })) = (routing, path) {
+        return through_bends(from, to, at);
+    }
     let (p0, s0) = attach(from, to.centre());
     let (p1, s1) = attach(to, from.centre());
     let pts = match (routing, path) {
@@ -65,6 +68,25 @@ pub fn route_along(from: RouteEnd, to: RouteEnd, routing: Routing, path: Option<
         _ => return route_points(from, to, routing),
     };
     pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()).then_some(pts)
+}
+
+/// A straight line from `from` to `to` through its own bends `at` (see [`ConnectorPath::Bends`]):
+/// an end attached by its side takes the side facing the bend next to it, whichever side it names
+/// (one placed on its layer by hand stays where it was placed).
+fn through_bends(from: RouteEnd, to: RouteEnd, at: &[[f64; 2]]) -> Option<Vec<Point>> {
+    let mid = bends_origin(from, to);
+    let bends: Vec<Point> = at.iter().map(|&[x, y]| Point::new(mid.x + x, mid.y + y)).collect();
+    let (Some(&first), Some(&last)) = (bends.first(), bends.last()) else { return route_points(from, to, Routing::Straight) };
+    let facing = |e: RouteEnd| if let RouteEnd::Box(b, _) = e { RouteEnd::Box(b, Side::Auto) } else { e };
+    let (from, to) = (facing(from), facing(to));
+    let pts: Vec<Point> = std::iter::once(attach(from, first).0).chain(bends).chain(std::iter::once(attach(to, last).0)).collect();
+    pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()).then_some(pts)
+}
+
+/// Where a straight line's bends are measured from: the middle of its ends' centres, which no bend
+/// moves (the sides the ends leave by follow the bends).
+fn bends_origin(from: RouteEnd, to: RouteEnd) -> Point {
+    from.centre().midpoint(to.centre())
 }
 
 /// [`route_along`] keeping out of `obstacles` too, the boxes of other objects on the page (#1707):
@@ -109,21 +131,28 @@ pub fn attach_points(from: RouteEnd, to: RouteEnd) -> (Point, Point) {
 }
 
 /// The route's path handles: one for each run of an elbow and one for a curve, with the portion
-/// of the path each moves and where it sits.
+/// of the path each moves and where it sits. A straight line has one in the middle of each run
+/// (even portions: dragged, it adds a bend there) and one on each of its bends (odd portions,
+/// `2k + 1` for bend `k`), in order along the line.
 pub fn path_handles(pts: &[Point], routing: Routing) -> Vec<(usize, Point)> {
     match routing {
-        Routing::Straight => Vec::new(),
+        Routing::Straight => pts
+            .windows(2)
+            .enumerate()
+            .flat_map(|(k, w)| (k > 0).then(|| (2 * k - 1, w[0])).into_iter().chain([(2 * k, w[0].midpoint(w[1]))]))
+            .collect(),
         Routing::Curved => curve_middle(pts).map(|m| (0, m)).into_iter().collect(),
         Routing::Elbow => pts.windows(2).enumerate().map(|(i, w)| (i, w[0].midpoint(w[1]))).collect(),
     }
 }
 
 /// The path after dragging `portion`'s handle to `p`: an elbow's run moves there, and a first or
-/// last run stays on its end through an extra run; a curve's middle moves there. `None` for a
-/// straight connector, a portion it doesn't have, or a path of too many runs.
+/// last run stays on its end through an extra run; a curve's middle moves there; a straight line
+/// gains a bend there or moves one (see [`path_handles`]). `None` for a portion it doesn't have,
+/// or a path of too many runs.
 pub fn reshaped(from: RouteEnd, to: RouteEnd, routing: Routing, path: Option<&ConnectorPath>, portion: usize, p: Point) -> Option<ConnectorPath> {
     match routing {
-        Routing::Straight => None,
+        Routing::Straight => bent(from, to, path, portion, p),
         Routing::Curved => {
             let m = curve_middle(&route_points(from, to, routing)?)?;
             Some(ConnectorPath::Bow { x: p.x - m.x, y: p.y - m.y })
@@ -132,9 +161,35 @@ pub fn reshaped(from: RouteEnd, to: RouteEnd, routing: Routing, path: Option<&Co
     }
 }
 
+/// A straight line's bends after dragging `portion`'s handle to `p`: an even portion (the middle of
+/// run `portion / 2`) adds a bend there, an odd one moves bend `portion / 2` there. Bends a line
+/// was given in another style are replaced. `None` for a bend or run it doesn't have, a point off
+/// the canvas ([`MAX_COORD`]), or a line that would take more than [`MAX_RUNS`] runs.
+fn bent(from: RouteEnd, to: RouteEnd, path: Option<&ConnectorPath>, portion: usize, p: Point) -> Option<ConnectorPath> {
+    if !(p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD) {
+        return None;
+    }
+    let mid = bends_origin(from, to);
+    let q = [p.x - mid.x, p.y - mid.y];
+    let mut at = match path {
+        Some(ConnectorPath::Bends { at }) => at.clone(),
+        _ => Vec::new(),
+    };
+    let k = portion / 2;
+    if portion % 2 == 1 {
+        *at.get_mut(k)? = q;
+    } else if k <= at.len() && at.len() + 2 <= MAX_RUNS {
+        at.insert(k, q);
+    } else {
+        return None;
+    }
+    Some(ConnectorPath::Bends { at })
+}
+
 /// A path shaped by hand, carried over to line style `routing` (#2642): the point its bend runs
-/// through (a curve's middle, or halfway along an elbow) stays on the new route. A straight line
-/// keeps the path unused, so the bend comes back with a style that bends. `None` when the bend
+/// through (a curve's middle, or halfway along an elbow or a straight line's bends) stays on the
+/// new route. A straight line keeps the path unused, so the bend comes back with a style that
+/// bends. `None` when the bend
 /// can't be carried over (an end isn't finite, or an elbow would take too many runs).
 pub fn restyled(from: RouteEnd, to: RouteEnd, path: &ConnectorPath, routing: Routing) -> Option<ConnectorPath> {
     let shaped_in = path.routing();

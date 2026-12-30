@@ -288,6 +288,7 @@ pub fn type_name(name: &str) -> String {
 const RESERVED: &[&str] = &[
     "arguments",
     "as",
+    "associatedtype",
     "await",
     "body",
     "break",
@@ -298,6 +299,7 @@ const RESERVED: &[&str] = &[
     "continue",
     "default",
     "defer",
+    "deinit",
     "delete",
     "do",
     "else",
@@ -306,7 +308,9 @@ const RESERVED: &[&str] = &[
     "export",
     "extends",
     "extension",
+    "fallthrough",
     "false",
+    "fileprivate",
     "for",
     "fun",
     "func",
@@ -317,7 +321,9 @@ const RESERVED: &[&str] = &[
     "import",
     "in",
     "init",
+    "inout",
     "interface",
+    "internal",
     "is",
     "key",
     "let",
@@ -326,22 +332,27 @@ const RESERVED: &[&str] = &[
     "nil",
     "null",
     "object",
+    "open",
     "operator",
     "package",
+    "precedencegroup",
     "private",
     "protected",
     "protocol",
     "public",
     "ref",
     "repeat",
+    "rethrows",
     "return",
     "self",
     "static",
     "struct",
+    "subscript",
     "super",
     "switch",
     "this",
     "throw",
+    "throws",
     "true",
     "try",
     "typealias",
@@ -403,6 +414,7 @@ const TYPES: &[&str] = &[
     "Row",
     "Shape",
     "SizedBox",
+    "Spacer",
     "Stack",
     "StatelessWidget",
     "String",
@@ -428,6 +440,12 @@ const UNO_TYPES: &[&str] = &[
     "AutoLayoutPrimaryAlignment",
     "Canvas",
     "CornerRadius",
+    "DependencyProperty",
+    "FlexAlign",
+    "FlexDirection",
+    "FlexJustify",
+    "FlexPanel",
+    "FlexWrap",
     "FontWeights",
     "FrameworkElement",
     "Func",
@@ -439,6 +457,7 @@ const UNO_TYPES: &[&str] = &[
     "Microsoft",
     "MyApp",
     "Orientation",
+    "Point",
     "RectangleGeometry",
     "RotateTransform",
     "Run",
@@ -449,6 +468,7 @@ const UNO_TYPES: &[&str] = &[
     "TextTrimming",
     "TextWrapping",
     "Thickness",
+    "UIElement",
     "Uno",
     "UserControl",
     "VerticalAlignment",
@@ -479,7 +499,7 @@ fn enum_ident(prop: &str, used: &mut Vec<String>) -> String {
 }
 
 /// A parameter name: "Show icon" → `showIcon`, unique in `used`.
-fn ident(name: &str, used: &mut Vec<String>) -> String {
+pub(crate) fn ident(name: &str, used: &mut Vec<String>) -> String {
     let mut base = String::new();
     for (i, w) in words(name).into_iter().enumerate() {
         base.push_str(&if i == 0 { w.to_ascii_lowercase() } else { capitalized(w) });
@@ -907,7 +927,7 @@ fn web(doc: &Document, c: &Component, lang: CodeLang) -> (String, String, String
         let mut m = Markup::new(&vctx, lang);
         m.root_class = Some(root_class.clone());
         m.node(root, None, 2, "");
-        m.rules
+        (m.rules, m.left_out)
     };
     let mut m = Markup::new(&ctx, lang);
     m.root_class = Some(root_class.clone());
@@ -932,7 +952,19 @@ fn web(doc: &Document, c: &Component, lang: CodeLang) -> (String, String, String
             .zip(&attr_names)
             .filter_map(|(p, attr)| pairs.get(&p.prop).map(|val| format!("[{attr}=\"{}\"]", val.replace(['"', '\\'], ""))))
             .collect();
-        for (path, _, decls) in pass(v) {
+        let (rules, notes) = pass(v);
+        // What CSS can't draw in this variant and not in the default one is said too: it may be
+        // the only difference, with no declaration to show it.
+        for (path, note) in notes.iter().filter(|n| !m.left_out.contains(n)) {
+            let sel = match m.rules.iter().find(|(p, _, _)| p == path) {
+                _ if path.is_empty() => format!(".{root_class}{attrs}"),
+                Some((_, class, _)) => format!(".{root_class}{attrs} .{class}"),
+                // A layer only this variant has: no class to name, so its place in the tree.
+                None => format!(".{root_class}{attrs}, layer {}", path.replace("*/", "* /")),
+            };
+            variant_rules.push_str(&format!("/* {sel}: */\n{note}"));
+        }
+        for (path, _, decls) in rules {
             let Some((_, class, base)) = m.rules.iter().find(|(p, _, _)| *p == path) else { continue };
             let base_lines: Vec<&str> = base.lines().collect();
             let diff: Vec<&str> = decls.lines().filter(|l| !base_lines.contains(l)).collect();

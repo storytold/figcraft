@@ -21,7 +21,7 @@ fn a_team_list_link_adds_the_files_library_and_the_document_keeps_no_token() {
     ex(&mut a, "component.create", json!({"ids": [f["id"]]}));
     let file = publish(&mut a, dir.path(), addr).file;
     let server_at = Endpoint::plain(addr.to_string());
-    manage::share(&server_at, Some(&key(dir.path())), &file, "", &[], true, &NetLimits::default(), Duration::from_secs(5)).unwrap();
+    manage::share(&server_at, Some(&key(dir.path())), &file, "", &[], true, None, &NetLimits::default(), Duration::from_secs(5)).unwrap();
     ex(&mut a, "library.publishToServer", json!({}));
 
     let link = format!("figcraft://join?host={addr}&file={file}&team=1");

@@ -274,8 +274,8 @@ fn curve_graph(ui: &mut Ui, rect: Rect, salt: &str, ease: Ease, t: &Tokens) -> E
     }
     let c = ease.control_points().filter(|_| !matches!(ease, Ease::Hold));
     if let Some(c) = c {
-        p.line_segment([to_s(0.0, 0.0), to_s(c[0], c[1])], Stroke::new(1.0, t.accent));
-        p.line_segment([to_s(1.0, 1.0), to_s(c[2], c[3])], Stroke::new(1.0, t.accent));
+        p.line_segment([to_s(0.0, 0.0), to_s(c[0], c[1])], Stroke::new(1.0, crate::theme::accent_mark(t, t.field)));
+        p.line_segment([to_s(1.0, 1.0), to_s(c[2], c[3])], Stroke::new(1.0, crate::theme::accent_mark(t, t.field)));
     }
     let pts: Vec<egui::Pos2> = ease.sample(64).iter().map(|q| to_s(q[0], q[1])).collect();
     p.add(Shape::line(pts, Stroke::new(1.5, t.text)));
@@ -302,9 +302,9 @@ fn curve_graph(ui: &mut Ui, rect: Rect, salt: &str, ease: Ease, t: &Tokens) -> E
             out.ease = Some(Ease::bezier(nc[0], nc[1], nc[2], nc[3]));
         }
         p.circle_filled(pos, 4.5, t.field);
-        p.circle_stroke(pos, 4.0, Stroke::new(1.5, t.accent));
+        p.circle_stroke(pos, 4.0, Stroke::new(1.5, crate::theme::accent_mark(t, t.field)));
         if resp.hovered() || resp.dragged() {
-            p.circle_filled(pos, 2.0, t.accent);
+            p.circle_filled(pos, 2.0, crate::theme::accent_mark(t, t.field));
         }
     }
     out
@@ -356,9 +356,9 @@ fn spring_graph(ui: &mut Ui, rect: Rect, salt: &str, ease: Ease, t: &Tokens) -> 
         out.stopped = true;
     }
     p.circle_filled(pos, 4.5, t.field);
-    p.circle_stroke(pos, 4.0, Stroke::new(1.5, t.accent));
+    p.circle_stroke(pos, 4.0, Stroke::new(1.5, crate::theme::accent_mark(t, t.field)));
     if resp.hovered() || resp.dragged() {
-        p.circle_filled(pos, 2.0, t.accent);
+        p.circle_filled(pos, 2.0, crate::theme::accent_mark(t, t.field));
     }
     out
 }

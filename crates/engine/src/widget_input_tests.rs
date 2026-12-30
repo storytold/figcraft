@@ -15,7 +15,7 @@ use figcraft_doc::NodeId;
 
 const ID: &str = "org.test.note";
 
-fn manifest(id: &str, api: u32) -> Value {
+pub(crate) fn manifest(id: &str, api: u32) -> Value {
     json!({"id": id, "name": "Note", "version": "1.0.0", "main": "n.wasm", "api": api, "widget": true, "permissions": {"access": "read"}})
 }
 
@@ -36,7 +36,7 @@ fn look(bare: bool) -> Value {
 }
 
 /// The note plugin's module; `on_field` runs on a field edit (default: return without drawing).
-fn note(on_field: &str) -> Vec<u8> {
+pub(crate) fn note(on_field: &str) -> Vec<u8> {
     let mut w = W::default();
     let (field, reset) = (w.has(r#""field":"label""#), w.has(r#""menu":"reset""#));
     let (bare, full) = (w.render(&look(true)), w.render(&look(false)));
@@ -208,4 +208,20 @@ fn a_field_edit_syncs_in_a_live_session() {
     let theirs = server.document().node(w).unwrap();
     assert_eq!(theirs.plugin_data.get("figcraft.widget.state").map(String::as_str), Some(r#"{"label":"Shared"}"#));
     assert!(theirs.plugin_data.contains_key("figcraft.widget.menu"), "the menu travels with the widget");
+}
+
+/// A field's editing can't be cut into steps (a checkpoint, as an opacity edit beside the typing
+/// asks for): what was typed still goes to the plugin when editing ends, as one undo step.
+#[test]
+fn a_checkpoint_leaves_a_fields_typing_to_reach_the_plugin() {
+    let (mut s, w) = session();
+    let field = node(&s, w).children[0];
+    textedit::begin(&mut s, field, None, false).unwrap();
+    assert!(textedit::is_widget_field(&s));
+    textedit::insert(&mut s, "Hi").unwrap();
+    let undo = undo_len(&s);
+    assert!(!textedit::checkpoint(&mut s).unwrap(), "nothing is cut");
+    assert_eq!(undo_len(&s), undo);
+    textedit::end(&mut s).unwrap();
+    assert_eq!((state(&mut s, w), label(&s, w), undo_len(&s)), (json!({"label": "Hi"}), "Hi".into(), undo + 1));
 }

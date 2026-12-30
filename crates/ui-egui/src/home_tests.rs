@@ -223,6 +223,61 @@ fn home_search_finds_known_files_and_opens_an_existing_tab() {
 }
 
 #[test]
+fn home_search_finds_current_text_on_other_pages_once_per_design() {
+    let mut session = Session::new();
+    session.execute("file.rename", &json!({"name": "Wireframes"})).unwrap();
+    let first = session.page().unwrap();
+    session.execute("page.add", &json!({})).unwrap();
+    let labels = ["Visit Maple Harbor", "Maple Harbor map"]
+        .map(|text| session.execute("node.create", &json!({"type": "text", "text": text})).unwrap()["id"].clone());
+    session.execute("page.select", &json!({"id": first})).unwrap();
+    session.execute("file.new", &json!({"name": "Other tab"})).unwrap();
+    let mut u = Ui::new(session);
+    u.app.ui.home = true;
+    u.app.ui.home_view.file_query = "  MAPLE harbor  ".into();
+    let s = settle(&mut u);
+    let rows: Vec<_> = texts(&s).into_iter().filter(|(name, pos, _)| name == "Wireframes" && pos.y > 90.0).collect();
+    assert_eq!(rows.len(), 1);
+    let (_, pos, size) = rows[0];
+    click(&mut u, pos + size / 2.0);
+    assert!(!u.app.ui.home);
+    assert_eq!(u.app.session.active, 0);
+    assert_eq!(u.app.session.docs.len(), 2);
+
+    for id in labels {
+        u.app.run("text.set", json!({"id": id, "characters": "Cedar Cove"})).unwrap();
+    }
+    u.app.ui.home = true;
+    u.app.ui.home_view.file_query = "maple harbor".into();
+    assert!(has_text(&shapes(&mut u), "No files or templates match your search"));
+    u.app.ui.home_view.file_query = "cedar cove".into();
+    assert!(has_text(&shapes(&mut u), "Open files"));
+}
+
+/// Text kept only in the library store (an imported component on no canvas) doesn't find its design;
+/// once it is on a page, the design is listed once.
+#[test]
+fn home_search_skips_text_held_only_in_the_library_store() {
+    let mut session = Session::new();
+    session.execute("file.rename", &json!({"name": "Wireframes"})).unwrap();
+    session.execute("page.add", &json!({})).unwrap();
+    let second = session.page().unwrap();
+    let label = session.execute("node.create", &json!({"type": "text", "text": "Juniper Quay"})).unwrap();
+    let label = figcraft_engine::params::id_of(&label["id"]).unwrap();
+    let doc = session.doc_mut().unwrap();
+    let store = doc.ensure_library_store();
+    doc.reparent(label, store, None).unwrap();
+    let mut u = Ui::new(session);
+    u.app.ui.home = true;
+    u.app.ui.home_view.file_query = "juniper quay".into();
+    assert!(has_text(&settle(&mut u), "No files or templates match your search"));
+
+    u.app.session.doc_mut().unwrap().reparent(label, second, None).unwrap();
+    let s = shapes(&mut u);
+    assert_eq!(texts(&s).into_iter().filter(|(name, pos, _)| name == "Wireframes" && pos.y > 90.0).count(), 1);
+}
+
+#[test]
 fn home_search_shows_a_saved_files_preview() {
     let dir = std::env::temp_dir().join(format!("figcraft-home-search-preview-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -598,6 +653,7 @@ fn a_dropped_file_whose_contents_arrive_later_opens_once_they_do() {
         command: "file.open",
         target: None,
         read: Some(later(&arrived)),
+        opened: None,
     });
     // egui lays a new card out invisibly on its first frame.
     u.frame(vec![]);
@@ -629,6 +685,7 @@ fn a_dropped_file_that_cannot_be_read_says_so_and_opens_nothing() {
         command: "file.open",
         target: None,
         read: Some(later(&arrived)),
+        opened: None,
     });
     for _ in 0..3 {
         u.frame(vec![]);
@@ -922,6 +979,7 @@ fn a_jam_file_is_a_document_open_and_drops_take() {
 /// the `Cmd/Ctrl + ,` shortcut as well as by clicking Preferences in the sidebar.
 #[test]
 fn home_screen_preferences_shortcut_and_sidebar_access() {
+    let _keys = crate::shortcuts_tests::user_keys();
     let mut u = first_run();
     u.app.ui.home = true;
     u.frame(vec![]);
@@ -947,4 +1005,92 @@ fn home_screen_preferences_shortcut_and_sidebar_access() {
     let s = shapes(&mut u);
     click(&mut u, text_center(&s, "Preferences"));
     assert!(!u.app.ui.preferences, "Clicking Preferences in sidebar again should close it");
+}
+
+/// Closing the only tab shows the home screen; Shift+Cmd/Ctrl+T there opens its file again, in
+/// front of the home screen.
+#[test]
+fn the_reopen_closed_tab_shortcut_works_on_the_home_screen() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let dir = std::env::temp_dir().join(format!("figcraft-home-reopen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("only.figcraft").to_string_lossy().into_owned();
+    let mut u = Ui::new(Session::new());
+    u.app.run("file.save", json!({"path": path})).unwrap();
+    u.app.run("file.close", json!({})).unwrap();
+    u.frame(vec![]);
+    assert!(u.app.session.docs.is_empty(), "the home screen, nothing open");
+
+    let t = |pressed| Event::Key { key: Key::T, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT | Modifiers::COMMAND };
+    u.frame(vec![t(true), t(false)]);
+    u.frame(vec![]);
+    let reopened: Vec<_> = u.app.session.docs.iter().map(|d| d.path.clone()).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(reopened, vec![Some(path)]);
+    assert!(!u.app.ui.home, "the reopened file is in front");
+}
+
+/// Puts the default keys of these commands back when the test ends, a failing one too.
+struct DefaultKeys<'a>(&'a mut Ui, &'static [&'static str]);
+
+impl Drop for DefaultKeys<'_> {
+    fn drop(&mut self) {
+        for id in self.1 {
+            self.0.app.run("pref.shortcut", json!({"id": id, "reset": true}));
+        }
+    }
+}
+
+/// Cmd/Ctrl+, given to Reopen closed tab (taken from Preferences) reopens the closed file on the
+/// home screen too, instead of opening Preferences.
+#[test]
+fn a_key_taken_from_preferences_runs_its_new_command_on_the_home_screen() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let dir = std::env::temp_dir().join(format!("figcraft-home-reopen-comma-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("only.figcraft").to_string_lossy().into_owned();
+    let mut u = Ui::new(Session::new());
+    let u = DefaultKeys(&mut u, &["file.reopenClosed", "app.preferences"]);
+    u.0.app.run("pref.shortcut", json!({"id": "file.reopenClosed", "keys": ["Shift+Cmd+T", "Cmd+,"], "replace": true})).unwrap();
+    u.0.app.run("file.save", json!({"path": path})).unwrap();
+    u.0.app.run("file.close", json!({})).unwrap();
+    u.0.frame(vec![]);
+    assert!(u.0.app.session.docs.is_empty(), "the home screen, nothing open");
+
+    let comma = |pressed| Event::Key { key: Key::Comma, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND };
+    u.0.frame(vec![comma(true), comma(false)]);
+    u.0.frame(vec![]);
+    let reopened: Vec<_> = u.0.app.session.docs.iter().map(|d| d.path.clone()).collect();
+    let preferences = u.0.app.ui.preferences;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(reopened, vec![Some(path)], "the key's new command ran");
+    assert!(!preferences, "Preferences no longer has the key");
+}
+
+/// One press is one step back through the closed tabs, also when egui reruns the frame: with the
+/// last closed file gone, the press only reports it and the file closed before stays closed.
+#[test]
+fn a_discarded_pass_does_not_reopen_a_second_tab_on_the_home_screen() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let dir = std::env::temp_dir().join(format!("figcraft-home-reopen-discard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("first.figcraft").to_string_lossy().into_owned();
+    let gone = dir.join("gone.figcraft").to_string_lossy().into_owned();
+    let mut u = Ui::new(Session::new());
+    u.app.run("file.save", json!({"path": first})).unwrap();
+    u.app.run("file.new", json!({})).unwrap();
+    u.app.run("file.save", json!({"path": gone})).unwrap();
+    // First, then the one that will be gone: that is the last closed.
+    u.app.run("file.close", json!({"index": 0})).unwrap();
+    u.app.run("file.close", json!({"index": 0})).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    u.frame(vec![]);
+    assert!(u.app.session.docs.is_empty(), "the home screen, nothing open");
+
+    let t = |pressed| Event::Key { key: Key::T, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT | Modifiers::COMMAND };
+    u.frame_raw_with_discard(egui::RawInput { events: vec![t(true), t(false)], ..Default::default() });
+    u.frame(vec![]);
+    let opened = u.app.session.docs.len();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(opened, 0, "the missing file is reported; the one closed before it waits for the next press");
 }

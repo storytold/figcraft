@@ -169,3 +169,72 @@ fn nothing_selected_is_refused() {
     assert!(err.to_string().contains("select points"), "{err}");
     assert_eq!((xs(&s, id), undo_steps(&s)), (before, steps));
 }
+
+/// Two open paths edited at once, point 0 of each selected (x 0 and 300, y 50 both).
+fn two_layers(s: &mut Session) -> (NodeId, NodeId) {
+    let mut line = |p: serde_json::Value| crate::params::id_of(&ex(s, "vector.create", json!({"points": p, "closed": false}))["id"]).unwrap();
+    let (a, b) = (line(json!([[0, 50], [100, 80]])), line(json!([[300, 50], [400, 90]])));
+    ex(s, "vector.edit.begin", json!({"ids": [a, b]}));
+    ex(s, "vector.edit.select", json!({"id": a, "vertices": [0]}));
+    ex(s, "vector.edit.select", json!({"id": b, "vertices": [0], "add": true}));
+    (a, b)
+}
+
+#[test]
+fn the_points_of_every_edited_layer_are_read_and_set_in_one_step() {
+    let mut s = Session::new();
+    let (a, b) = two_layers(&mut s);
+    // The active layer's points come first; selecting in b made b the active one.
+    let mut read = parent_xy(&s);
+    read.sort_by(|p, q| p.0.total_cmp(&q.0));
+    assert_eq!(read.len(), 2, "{read:?}");
+    assert!(near(read[0].0, 0.0) && near(read[1].0, 300.0) && near(read[0].1, 50.0) && near(read[1].1, 50.0), "{read:?}");
+    let (ba, bb, steps) = (xs(&s, a), xs(&s, b), undo_steps(&s));
+    ex(&mut s, "vector.edit.position", json!({"x": 20}));
+    let (na, nb) = (xs(&s, a), xs(&s, b));
+    assert!(near(na[0].0, 20.0) && near(nb[0].0, 20.0), "{na:?} {nb:?}");
+    assert!(near(na[0].1, 50.0) && near(nb[0].1, 50.0));
+    assert!(near(na[1].0, 100.0) && near(nb[1].0, 400.0), "unselected points stay");
+    assert_eq!(undo_steps(&s), steps + 1);
+    assert!(s.undo().unwrap());
+    assert_eq!((xs(&s, a), xs(&s, b)), (ba, bb), "one undo restores both layers");
+}
+
+#[test]
+fn relative_edits_apply_to_each_point_in_every_layer() {
+    let mut s = Session::new();
+    let (a, b) = two_layers(&mut s);
+    ex(&mut s, "vector.edit.position", json!({"x": {"add": 10}}));
+    assert!(near(xs(&s, a)[0].0, 10.0) && near(xs(&s, b)[0].0, 310.0));
+    ex(&mut s, "vector.edit.position", json!({"x": {"mul": 2}}));
+    assert!(near(xs(&s, a)[0].0, 20.0) && near(xs(&s, b)[0].0, 620.0));
+}
+
+#[test]
+fn only_another_layers_points_are_still_set() {
+    let mut s = Session::new();
+    let (a, b) = two_layers(&mut s);
+    ex(&mut s, "vector.edit.select", json!({"id": a, "vertices": []}));
+    ex(&mut s, "vector.edit.select", json!({"id": b, "vertices": [1], "add": true}));
+    // Make a active again, keeping b's selection: only the layer that isn't active has points.
+    ex(&mut s, "vector.edit.select", json!({"id": a, "add": true}));
+    let ve = s.ds().unwrap().vector_edit.clone().unwrap();
+    assert!(ve.id == a && ve.vertices.is_empty() && ve.segments.is_empty(), "a is active with nothing selected");
+    assert_eq!(parent_xy(&s), vec![(400.0, 90.0)], "b's point is read");
+    ex(&mut s, "vector.edit.position", json!({"y": 70}));
+    assert!(near(xs(&s, b)[1].1, 70.0));
+    assert_eq!(xs(&s, a), vec![(0.0, 50.0), (100.0, 80.0)]);
+}
+
+#[test]
+fn a_value_refused_in_one_layer_changes_no_layer() {
+    let mut s = Session::new();
+    let (a, b) = two_layers(&mut s);
+    // Make a active (keeping both selections) so its valid point is worked out before b's.
+    ex(&mut s, "vector.edit.select", json!({"id": a, "add": true}));
+    assert_eq!(s.ds().unwrap().vector_edit.as_ref().unwrap().id, a);
+    let (ba, bb, steps) = (xs(&s, a), xs(&s, b), undo_steps(&s));
+    // Layer b's x of 300 overflows; layer a's 0 alone would not.
+    assert!(s.execute("vector.edit.position", &json!({"x": {"mul": 1e308}})).is_err());
+    assert_eq!((xs(&s, a), xs(&s, b), undo_steps(&s)), (ba, bb, steps));
+}

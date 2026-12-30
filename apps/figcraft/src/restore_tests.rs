@@ -209,8 +209,14 @@ fn after_a_crash_unsaved_documents_come_back_beside_the_restored_tabs_and_a_quit
     let mut killed = next(&dir);
     assert_eq!(recover(&recovery, &mut killed), 2);
     assert_eq!(start_session(Some(&dir), &mut killed, false), Start::Restore);
-    assert_eq!(killed.docs.iter().filter(|d| d.is_dirty() && d.path.is_none()).count(), 2, "the recovered copies, unsaved");
-    assert_eq!(killed.docs.iter().filter(|d| d.path.as_deref() == Some(paths[0].as_str()) && !d.is_dirty()).count(), 1, "the tab, as saved");
+    // A's copy is A's tab, unsaved and saving to A (#3470); the document never saved has no path.
+    assert_eq!(killed.docs.len(), 2, "no second tab of A beside its copy");
+    assert_eq!(killed.docs.iter().filter(|d| d.is_dirty() && d.path.is_none()).count(), 1, "Scratch, unsaved");
+    let a = killed.docs.iter().position(|d| d.path.as_deref() == Some(paths[0].as_str())).expect("A's tab");
+    assert!(killed.docs[a].is_dirty(), "with the change it had");
+    killed.active = a;
+    killed.execute("file.save", &json!({})).expect("saves to A without asking where");
+    assert!(!killed.ds().unwrap().is_dirty());
     mark_restoring(&dir, false);
     // A normal quit instead (Don't save was the answer, or there was nothing to ask): the
     // copies go, and the saved file is all that comes back. (This run takes back the folder the
@@ -223,5 +229,74 @@ fn after_a_crash_unsaved_documents_come_back_beside_the_restored_tabs_and_a_quit
     assert_eq!(recover(&recovery, &mut quit), 0);
     assert_eq!(start_session(Some(&dir), &mut quit, false), Start::Restore);
     assert_eq!((names(&quit), quit.ds().unwrap().is_dirty()), (vec!["A".to_string()], false));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A run of the app with its preferences in `dir`, its recovery folder under `recovery`, and one
+/// new document with a change that isn't saved; `keep`: Preferences ▸ Keep unsaved files when
+/// quitting.
+fn unsaved_run(dir: &Path, recovery: &Path, keep: bool) -> (FigApp, crate::recovery::Shared) {
+    let mut s = Session::empty();
+    s.execute("file.new", &json!({"name": "Scratch"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    s.prefs.keep_unsaved = keep;
+    wait_for_ended_runs(recovery);
+    let shared: crate::recovery::Shared = Arc::new(Mutex::new(Recovery::start(recovery)));
+    let app = FigApp::new(s, Box::new(Desktop::load_from(Some(dir.to_path_buf()), shared.clone())));
+    (app, shared)
+}
+
+/// Preferences ▸ Keep unsaved files when quitting: the quit goes without asking once the unsaved
+/// documents' copies are written, keeps them, and the next start opens them again; with the
+/// preference off the quit (Don't Save was the answer) keeps none.
+#[test]
+fn a_quit_that_keeps_unsaved_files_brings_them_back_at_the_next_start() {
+    let dir = root("keep-unsaved");
+    let recovery = dir.join("Recovery");
+    for keep in [false, true] {
+        let (mut app, shared) = unsaved_run(&dir, &recovery, keep);
+        assert_eq!(app.quit_keeps_unsaved(), keep, "the quit goes without asking: {keep}");
+        app.ui.quit = true;
+        let r = crate::recovery::lock(&shared).take();
+        crate::services::shutdown(&mut app, Some(&dir), r);
+        wait_for_ended_runs(&recovery);
+        let mut after = next(&dir);
+        let back = recover(&recovery, &mut after);
+        assert_eq!(back > 0, keep, "kept: {keep}");
+        if keep {
+            assert_eq!(names(&after), ["Scratch"]);
+            assert!(after.ds().unwrap().is_dirty(), "still unsaved");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// With Keep unsaved files when quitting on, a copy that can't be written (here a folder stands
+/// where it goes; a full disk or a lost permission alike) means the quit asks about the unsaved
+/// changes instead of going and losing them; so does one whose newest change can't be copied
+/// after an earlier copy was.
+#[test]
+fn a_copy_that_cant_be_written_makes_the_quit_ask() {
+    let dir = root("keep-unsaved-blocked");
+    let recovery = dir.join("Recovery");
+    let (mut app, shared) = unsaved_run(&dir, &recovery, true);
+    let uid = app.session.docs[0].uid;
+    let blocked = recovery.join(std::process::id().to_string()).join(format!("{uid}.figcraft"));
+    std::fs::create_dir_all(&blocked).unwrap();
+    std::fs::write(blocked.join("in the way"), b"x").unwrap();
+    assert!(!app.quit_keeps_unsaved(), "the copy wasn't written: the quit asks");
+    assert!(!app.ui.kept_unsaved);
+    // Once the copy can be written, the quit may go without asking.
+    std::fs::remove_dir_all(&blocked).unwrap();
+    assert!(app.quit_keeps_unsaved());
+    // A later change whose copy can't be written: the earlier copy doesn't have it, so the quit
+    // asks again.
+    std::fs::remove_file(&blocked).unwrap();
+    std::fs::create_dir_all(&blocked).unwrap();
+    std::fs::write(blocked.join("in the way"), b"x").unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
+    assert!(!app.quit_keeps_unsaved(), "the newest change wasn't copied: the quit asks");
+    assert!(!app.ui.kept_unsaved);
+    drop(crate::recovery::lock(&shared).take());
     let _ = std::fs::remove_dir_all(dir);
 }

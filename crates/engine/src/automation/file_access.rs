@@ -105,6 +105,14 @@ impl Roots {
         Err(outside(&asked, &roots, what))
     }
 
+    /// Whether `resolved`, a path already resolved (links followed, as [`resolved`] gives it), lies
+    /// in a folder that may be accessed so. Nothing is resolved again: a link made there since
+    /// can't move it into a root.
+    pub fn holds(&self, resolved: &Path, access: Access) -> bool {
+        let write = self.write.iter().any(|r| resolved.starts_with(r));
+        write || (access == Access::Read && self.read.iter().any(|r| resolved.starts_with(r)))
+    }
+
     /// The folders as JSON, resolved: `{read: [every folder that may be read], write: [the write roots]}`.
     pub fn to_json(&self) -> serde_json::Value {
         let list = |v: &[PathBuf]| v.iter().map(|p| shown(p)).collect::<Vec<_>>();
@@ -125,7 +133,8 @@ impl Roots {
 
 /// The `agent_folders` answer (`agent.folders`) for requests confined to `roots`: the suite's
 /// `{read_folder, write_folder}` (`null` for a direction they may not use) with `confined`
-/// (`false`: not confined, as on the `--control` channel of an app started without roots).
+/// (`false`: not confined, as on the `--control` channel of an app started without roots) and
+/// `roots`, every folder they may read and write ([`Roots::to_json`], `null` when not confined).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn folders_answer(roots: Option<&Roots>) -> serde_json::Value {
     let mut folders = craft_control::agents::AgentFolders::default();
@@ -136,7 +145,79 @@ pub fn folders_answer(roots: Option<&Roots>) -> serde_json::Value {
     }
     let mut answer = craft_control::agents::folders_answer(&folders);
     answer["confined"] = serde_json::json!(roots.is_some());
+    answer["roots"] = roots.map_or(serde_json::Value::Null, Roots::to_json);
     answer
+}
+
+/// The key under which `figcraft-cli mcp` sends the open window the roots it was given, with the
+/// request's own parameters under [`WITHIN_PARAMS`]: only `method` and `params` reach the window's
+/// agents forwarder, which takes them apart again ([`unwrap_within`]).
+pub const WITHIN: &str = "automationWithin";
+/// The request's own parameters beside [`WITHIN`].
+pub const WITHIN_PARAMS: &str = "automationParams";
+/// What `figcraft-cli mcp` asks the open window right after signing in, before it sends a call
+/// with its roots ([`wrap_within`]): only a window whose agents forwarder checks them
+/// ([`lies_within`]) answers `{"within": true}`. An older one doesn't know the request, and gets no
+/// call, as it would run the wrapped parameters as they are and confine nothing to the roots.
+pub const WITHIN_PROBE: &str = "agent.within";
+
+/// `params` sent with `within` (a [`Roots::to_json`]): the window runs the request only while the
+/// folders it confines the request to lie inside them ([`lies_within`]).
+pub fn wrap_within(params: serde_json::Value, within: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ WITHIN: within, WITHIN_PARAMS: params })
+}
+
+/// `params` as [`wrap_within`] sent them, and the roots they came with; anything else as it is.
+pub fn unwrap_within(params: serde_json::Value) -> (serde_json::Value, Option<serde_json::Value>) {
+    match params {
+        serde_json::Value::Object(mut fields) if fields.len() == 2 && fields.contains_key(WITHIN) && fields.contains_key(WITHIN_PARAMS) => {
+            let within = fields.remove(WITHIN);
+            (fields.remove(WITHIN_PARAMS).unwrap_or_default(), within)
+        }
+        other => (other, None),
+    }
+}
+
+/// Whether a request confined to `roots` (`None`: not confined) stays inside `within`, the roots
+/// the sender was given ([`wrap_within`]): every folder it may read inside one `within` may read,
+/// every folder it may write inside one `within` may write. Checked with the very roots the request
+/// then runs under, so nothing can change them between the check and the run (rule 18). The folders
+/// in `within` come with the request, so they are compared by name and never looked up on disk
+/// (a lookup of a network path would contact that computer, #1094): each must be absolute, without
+/// `.` or `..`, as the sender's own resolved roots are, and anything else is refused.
+pub fn lies_within(roots: Option<&Roots>, within: &serde_json::Value) -> std::result::Result<(), String> {
+    let refuse = |why: String| Err(format!("this request may reach files outside the folders `figcraft-cli mcp` was given: {why}"));
+    let Some(roots) = roots else {
+        return refuse("the window doesn't confine it to any folder".into());
+    };
+    let list = |key: &str| -> Option<Vec<String>> { within.get(key)?.as_array()?.iter().map(|p| p.as_str().map(str::to_string)).collect() };
+    let (Some(read), Some(write)) = (list("read"), list("write")) else {
+        return refuse(format!("no folders came with it ({within})"));
+    };
+    let named = |dirs: Vec<String>| -> std::result::Result<Vec<PathBuf>, String> {
+        dirs.into_iter()
+            .map(|d| {
+                let path = PathBuf::from(&d);
+                let plain = path.is_absolute() && path.components().all(|c| !matches!(c, Component::CurDir | Component::ParentDir));
+                if plain { Ok(path) } else { Err(format!("{d}: not an absolute folder")) }
+            })
+            .collect()
+    };
+    let (given_read, given_write) = match (named(read), named(write)) {
+        (Ok(read), Ok(write)) => (read, write),
+        (Err(e), _) | (_, Err(e)) => return refuse(e),
+    };
+    let given_any = [given_read.as_slice(), given_write.as_slice()].concat();
+    let inside = |folder: &Path, given: &[PathBuf]| given.iter().any(|g| Path::new(&shown(folder)).starts_with(g));
+    let reads = roots.read.iter().chain(&roots.write).all(|f| inside(f, &given_any));
+    let writes = roots.write.iter().all(|f| inside(f, &given_write));
+    if reads && writes {
+        return Ok(());
+    }
+    refuse(format!(
+        "the window's folders are {}, those it was given {within}; give it automation roots that hold FigCraft's agent folders (Preferences › AI agents), or the roots FigCraft was started with",
+        roots.to_json()
+    ))
 }
 
 /// `path` as a refusal names it. A relative path also says what it was taken as: it is made absolute
@@ -443,7 +524,7 @@ fn plain_name(name: &OsStr) -> std::result::Result<(), String> {
 /// Whether Windows opens a device for file or folder name `n`: `CON`, `PRN`, `AUX`, `NUL`,
 /// `CONIN$`, `CONOUT$`, `COM1`…`COM9` and `LPT1`…`LPT9` (also with `¹`, `²` or `³`), in any case,
 /// and with anything after a dot or a colon or trailing spaces (`nul.txt`, `COM1 .png`, `con:x`).
-fn device_name(n: &str) -> bool {
+pub(crate) fn device_name(n: &str) -> bool {
     let stem = n.split(['.', ':']).next().unwrap_or_default().trim_end().to_ascii_uppercase();
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || ((stem.starts_with("COM") || stem.starts_with("LPT"))
@@ -494,6 +575,45 @@ pub fn current() -> Option<Arc<Roots>> {
     ROOTS.with(|r| r.borrow().clone())
 }
 
+thread_local! {
+    static AUTOMATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BY_PERSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the thread-local `flag` set, putting the outer value back, also when `f` panics.
+fn with_flag<R>(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>, f: impl FnOnce() -> R) -> R {
+    struct Restore(&'static std::thread::LocalKey<std::cell::Cell<bool>>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.with(|a| a.set(self.1));
+        }
+    }
+    let _restore = Restore(flag, flag.with(|a| a.replace(true)));
+    f()
+}
+
+/// Run `f` as a request from outside the person's own hands: the control channel (`--control`,
+/// `--attach`), an agent in the open window, the in-app agent. What only the person may choose
+/// ([`automated`]) is refused inside it, with or without automation roots, also within
+/// [`by_person`].
+pub fn from_automation<R>(f: impl FnOnce() -> R) -> R {
+    with_flag(&AUTOMATED, f)
+}
+
+/// Run `f` as the person's own input in the window (their pointer and keys), which a window
+/// started with automation roots confines too: there the roots alone don't make it automation, so
+/// the person still changes what only they may choose. [`from_automation`] inside it still counts.
+pub fn by_person<R>(f: impl FnOnce() -> R) -> R {
+    with_flag(&BY_PERSON, f)
+}
+
+/// Whether this thread runs a request from automation now ([`from_automation`]) or confined to
+/// automation roots outside the person's own input ([`by_person`]): then nothing may grant agents
+/// more, such as letting them into the window.
+pub fn automated() -> bool {
+    AUTOMATED.with(std::cell::Cell::get) || (current().is_some() && !BY_PERSON.with(std::cell::Cell::get))
+}
+
 /// Why this thread's work may not reach the network now, if it may not (#1095): the automation
 /// roots keep an agent to the folders it was given, so while they confine it nothing is published,
 /// hosted, joined or fetched from a server either. The engine reaches the network only through the
@@ -512,6 +632,11 @@ pub fn allow(path: impl AsRef<Path>, access: Access) -> Result<PathBuf> {
         Some(roots) => roots.check(path, access).map_err(EngineError::Other),
         None => Ok(path.to_path_buf()),
     }
+}
+
+/// `path` with its links followed, when it may be read now.
+pub fn resolved(path: impl AsRef<Path>) -> Result<PathBuf> {
+    resolve(&allow(path, Access::Read)?).map_err(EngineError::Other)
 }
 
 /// Whether `path` may be accessed so now.
@@ -597,6 +722,12 @@ pub fn exists(path: impl AsRef<Path>) -> bool {
     metadata(path).is_ok()
 }
 
+/// Whether the file system says `path` isn't there: not when it may not be read, or when looking
+/// fails another way (no permission now, a drive not ready), which may pass.
+pub fn is_gone(path: impl AsRef<Path>) -> bool {
+    allow(path.as_ref(), Access::Read).is_ok_and(|p| std::fs::metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+}
+
 /// The paths of the entries of folder `path`.
 pub fn read_dir(path: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
     let path = path.as_ref();
@@ -676,11 +807,35 @@ pub fn save_native_file<Held>(
     refused.map_or_else(|| written.map_err(|e| EngineError::Other(e.to_string())), Err)
 }
 
+/// The first folder on the way to `path` that does not exist yet (`None` when its parent folder
+/// exists, or when it can't be looked at, so the OS error speaks for itself). A file where a
+/// folder should be is not a missing folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn missing_folder(path: &Path) -> Option<PathBuf> {
+    let abs = std::path::absolute(path).ok()?;
+    let mut at = abs.parent()?;
+    let mut first = None;
+    loop {
+        match std::fs::metadata(at) {
+            Ok(meta) => return if meta.is_dir() { first } else { None },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => first = Some(at.to_path_buf()),
+            Err(_) => return None,
+        }
+        at = at.parent()?;
+    }
+}
+
 /// Write `bytes` to `path` through a uniquely named staging file and one atomic rename (see
-/// [`figcraft_format::write_file_atomic`]).
+/// [`figcraft_format::write_file_atomic`]). A missing parent folder is named in the error instead
+/// of leaving the caller with a raw OS error (#3559); nothing is created for it.
 pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     let path = path.as_ref();
-    write_atomic(&allow(path, Access::Write)?, bytes).map_err(io(path))
+    let resolved = allow(path, Access::Write)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(missing) = missing_folder(&resolved) {
+        return Err(EngineError::Other(format!("{}: folder does not exist: {} (create it first)", shown(path), shown(&missing))));
+    }
+    write_atomic(&resolved, bytes).map_err(io(path))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -700,6 +855,38 @@ pub struct Stamp {
     pub(crate) len: u64,
     pub(crate) modified: Option<std::time::SystemTime>,
     pub(crate) identity: Option<u64>,
+}
+
+impl Stamp {
+    /// As one line of text, kept beside a recovery copy so the next run knows which saved file
+    /// the copy's changes were made on (#3470); [`Self::parse`] reads it back.
+    pub fn to_text(&self) -> String {
+        let modified = self.modified.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
+        let or_dash = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+        format!("{} {} {}", self.len, or_dash(modified.map(|m| m.to_string())), or_dash(self.identity.map(|i| i.to_string())))
+    }
+
+    /// A stamp written by [`Self::to_text`] (`None` when it isn't one).
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.trim().split(' ');
+        let len = parts.next()?.parse().ok()?;
+        let field = |p: Option<&str>| -> Option<Option<u128>> {
+            match p? {
+                "-" => Some(None),
+                v => v.parse().ok().map(Some),
+            }
+        };
+        let modified = field(parts.next())?;
+        let identity = field(parts.next())?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let modified = match modified {
+            Some(n) => Some(std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(u64::try_from(n).ok()?))?),
+            None => None,
+        };
+        Some(Self { len, modified, identity: identity.map(u64::try_from).transpose().ok()? })
+    }
 }
 
 /// Read a confined file's size, modification time and native identity without retaining an open
@@ -738,6 +925,162 @@ pub fn remove_dir_all(path: impl AsRef<Path>) -> Result<()> {
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     let from = from.as_ref();
     std::fs::rename(allow(from, Access::Write)?, allow(to, Access::Write)?).map_err(io(from))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub struct WatchfacePublish {
+    /// The complete destination is already present. Only staging cleanup was not confirmed.
+    pub cleanup_warning: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn watchface_new_path(path: &Path, captured: Option<&Arc<Roots>>) -> Result<(PathBuf, PathBuf)> {
+    let reject = || EngineError::Other("Watchface export requires a new local .zip file in an existing authorized folder".into());
+    let spelling = path.to_str().ok_or_else(reject)?;
+    let leaf = path.file_name().and_then(OsStr::to_str).ok_or_else(reject)?;
+    if !path.is_absolute()
+        || spelling.ends_with(['/', '\\'])
+        || spelling.ends_with("/.")
+        || spelling.ends_with("\\.")
+        || spelling.contains('\0')
+        || leaf.contains([':', '/', '\\'])
+        || leaf.ends_with(['.', ' '])
+        || device_name(leaf)
+        || path.extension().and_then(OsStr::to_str).is_none_or(|e| !e.eq_ignore_ascii_case("zip"))
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(reject());
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+            || path.components().any(|c| matches!(c, Component::Normal(n) if n.to_string_lossy().contains(':') || device_name(&n.to_string_lossy())))
+            || has_trimmed_name(path)
+            || refused_spelling(spelling, &[]).is_some()
+        {
+            return Err(reject());
+        }
+    }
+    #[cfg(windows)]
+    if refused_unresolved(path, &[]).is_some() {
+        return Err(reject());
+    }
+    let asked_parent = path.parent().ok_or_else(reject)?;
+    let live = current();
+    // Independently enforce both scopes. Never let a delayed callback replace its captured roots.
+    let mut checked = Vec::new();
+    for roots in [captured, live.as_ref()].into_iter().flatten() {
+        checked.push((
+            roots.check(asked_parent, Access::Write).map_err(EngineError::Other)?,
+            roots.check(path, Access::Write).map_err(EngineError::Other)?,
+        ));
+    }
+    let parent = std::fs::canonicalize(asked_parent).map_err(io(path))?;
+    if !std::fs::metadata(&parent).map_err(io(path))?.is_dir() {
+        return Err(reject());
+    }
+    let target = parent.join(leaf);
+    if checked.iter().any(|(p, t)| p != &parent || t != &target) {
+        return Err(reject());
+    }
+    match std::fs::symlink_metadata(&target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((parent, target)),
+        Ok(_) => Err(EngineError::Other("Watchface export destination already exists; choose a new file".into())),
+        Err(e) => Err(io(path)(e)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn watchface_parent_handle(parent: &Path) -> std::io::Result<same_file::Handle> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Pin the selected directory against rename/removal while publishing.
+        opts.share_mode(0x1 | 0x2).custom_flags(0x0200_0000);
+    }
+    same_file::Handle::from_file(opts.open(parent)?)
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn watchface_same_entry(path: &Path, id: &same_file::Handle, dir: bool) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| if dir { m.is_dir() } else { m.is_file() })
+        && same_file::Handle::from_path(path).is_ok_and(|h| &h == id)
+}
+
+/// Publish prevalidated Stage A ZIP bytes produced by the native kit engine. The signature and
+/// size checks are only sanity checks, not a general ZIP parser. There is no replacement, direct-write
+/// or copy fallback. A filesystem without same-directory hard links is an ordinary error. The user
+/// selects a trusted local directory (including its Windows ACL); mapped-drive locality is not proved
+/// by spelling. This is not a hostile-directory or power-loss durability guarantee.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_watchface_zip_new(path: &Path, bytes: &[u8], captured: Option<&Arc<Roots>>) -> Result<WatchfacePublish> {
+    watchface_publish_with(path, bytes, captured, |_, _| Ok(()), |s, t| std::fs::hard_link(s, t))
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn watchface_publish_with(
+    path: &Path,
+    bytes: &[u8],
+    captured: Option<&Arc<Roots>>,
+    before_link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<WatchfacePublish> {
+    use std::io::{self, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    if automated() {
+        return Err(EngineError::Other("Only a person's native save dialog may publish a watchface ZIP".into()));
+    }
+    if !bytes.starts_with(b"PK\x03\x04") || bytes.len() > 32 * 1024 * 1024 {
+        return Err(EngineError::Other("Invalid or oversized watchface resource ZIP".into()));
+    }
+    let (parent, target) = watchface_new_path(path, captured)?;
+    let parent_id = watchface_parent_handle(&parent).map_err(self::io(path))?;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut stage_file = None;
+    for _ in 0..3 {
+        let stage = parent.join(format!(".figcraft-watchface-stage-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&stage) {
+            Ok(file) => {
+                stage_file = Some((stage, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(self::io(path)(e)),
+        }
+    }
+    let (stage, mut file) = stage_file.ok_or_else(|| EngineError::Other("Couldn't reserve a private watchface staging file".into()))?;
+    let stage_id = match file.try_clone().and_then(same_file::Handle::from_file) {
+        Ok(id) => id,
+        Err(e) => return Err(EngineError::Other(format!("{}: {e}; staging cleanup unconfirmed", path.display()))), // identity unknown; do not delete a possibly replaced path
+    };
+    let owns_stage = || watchface_same_entry(&parent, &parent_id, true) && watchface_same_entry(&stage, &stage_id, false);
+    let filled = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = filled.and_then(|()| before_link(&stage, &target)).and_then(|()| {
+        if !owns_stage() {
+            return Err(io::Error::other("Watchface staging file or parent changed"));
+        }
+        // Reapply the original spelling and scopes after staging too. This check alone is not
+        // the no-overwrite guarantee: hard_link is the single atomic exclusive publication.
+        if !matches!(watchface_new_path(path,captured), Ok((p,t)) if p==parent && t==target) {
+            return Err(io::Error::other("Watchface destination or authority changed"));
+        }
+        link(&stage, &target)
+    });
+    let cleanup = owns_stage() && std::fs::remove_file(&stage).is_ok();
+    match result {
+        Ok(()) => Ok(WatchfacePublish { cleanup_warning: !cleanup }),
+        Err(e) if !cleanup => Err(EngineError::Other(format!("{}: {e}; staging cleanup unconfirmed", path.display()))),
+        Err(e) => Err(self::io(path)(e)),
+    }
 }
 
 #[cfg(test)]

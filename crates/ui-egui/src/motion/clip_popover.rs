@@ -1,8 +1,8 @@
 //! The clip settings window: a card floating over the canvas, anchored to the inspector's left
 //! edge. It opens from the Animations list or when a clip is added.
 //!
-//! It holds the clip's kind, Type (in / out / custom), Direction and Amount (or the custom From /
-//! To values), Delay, Duration and the easing editor. The right panel keeps the layer's own
+//! It holds the clip's animation style (see `style_menu`), kind, Type (in / out / custom),
+//! Direction and Amount (or the custom From / To values), Delay, Duration and the easing editor. The right panel keeps the layer's own
 //! fields; the clip's settings are not one of its sections.
 
 use egui::{Align, Align2, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
@@ -293,6 +293,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context, region: Rect, t: &Tokens) {
     if std::mem::take(&mut app.ui.motion.clip_just_opened) {
         pop = pop.close_on_outside(false);
     }
+    let styles = app.session.doc().ok().map(|d| crate::motion::style_menu::styles(app, d, &orig));
+    let still = app.reduce_motion();
+    let mut pick = None;
     let mut new = orig.clone();
     let mut changed = false;
     let mut drag = crate::motion::easing::EaseChange::default();
@@ -302,6 +305,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context, region: Rect, t: &Tokens) {
     let held: Vec<Rect> = anchor.into_iter().collect();
     let close = pop.show(ctx, Open::Anchor(pos2(region.left() - 8.0, y)), Hold { rects: &held, escape: false }, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+        if let Some(styles) = &styles {
+            field(ui, t, tr("Style"), |ui| pick = crate::motion::style_menu::dropdown(ui, styles, still));
+        }
         let mut row = Row { orig: &orig, new: &mut new };
         changed |= kind_row(ui, t, &mut row);
         changed |= type_row(ui, t, &mut row);
@@ -321,6 +327,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context, region: Rect, t: &Tokens) {
         drag = reported;
     });
 
+    if let (Some(p), Some(styles)) = (pick, &styles) {
+        crate::motion::style_menu::apply(app, layer, cid, styles, p);
+    }
     // A preset, a field or a dropdown is one undo step; a handle drag stays open until release.
     if let Some(e) = drag.ease {
         new.easing = e;

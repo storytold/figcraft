@@ -17,7 +17,7 @@ fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
 
 /// A 64×32 HEIC whose left half is white and right half black, stored turned a quarter
 /// counter-clockwise (`irot` 1): it shows 32 wide and 64 tall, black above and white below.
-fn turned_photo() -> String {
+pub(crate) fn turned_photo() -> String {
     let sample = |x: u32, _y: u32| if x < 32 { [235, 128, 128] } else { [16, 128, 128] };
     let mut spec = craft_heif::testdata::Spec::new(64, 32, &sample);
     spec.props.push(craft_heif::testdata::Prop::Irot(1));

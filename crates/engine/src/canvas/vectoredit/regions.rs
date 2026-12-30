@@ -250,22 +250,27 @@ pub fn region_hatch(doc: &Document, ve: &VectorEdit, regions: &[usize], view: Af
 }
 
 impl crate::Session {
-    /// Vector edit mode: the hatch to draw over the active layer's selected regions and the hovered
-    /// one (not while a drag is on), in screen space (`view`: page → screen; `clip`: the visible
-    /// part of the canvas, screen).
+    /// Vector edit mode: the hatch to draw over every edited layer's selected regions and the
+    /// hovered one (not while a drag is on), in screen space (`view`: page → screen; `clip`: the
+    /// visible part of the canvas, screen).
     pub fn vector_region_hatch(&self, view: Affine, clip: Option<Rect>) -> Vec<[Point; 2]> {
         let Ok(ds) = self.ds() else { return Vec::new() };
         let Some(ve) = ds.vector_edit.as_ref() else { return Vec::new() };
-        region_hatch(&ds.doc, ve, &hatched_regions(ve, self.tool.busy()), view, clip)
+        let busy = self.tool.busy();
+        let mut out = region_hatch(&ds.doc, ve, &hatched_regions(ve, busy), view, clip);
+        for o in &ve.others {
+            let v = ve.view(o);
+            out.extend(region_hatch(&ds.doc, &v, &hatched_regions(&v, busy), view, clip));
+        }
+        out
     }
 
     /// The pointer left the canvas: nothing is hovered any more.
     pub fn vector_pointer_left(&mut self) {
         if let Ok(ds) = self.ds_mut()
             && let Some(ve) = ds.vector_edit.as_mut()
-            && ve.region_hover.is_some()
+            && ve.set_region_hover(None, 0)
         {
-            ve.region_hover = None;
             ds.revision += 1;
         }
     }

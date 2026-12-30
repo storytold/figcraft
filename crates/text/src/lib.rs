@@ -15,13 +15,14 @@ pub mod fontdb;
 mod layout;
 mod onpath;
 
-pub use breaks::{backspace_step, grapheme_step, keep_all_matches_css};
+pub use breaks::{backspace_step, caret_step, chars_before, grapheme_step, keep_all_matches_css};
 pub use color::{ColorBitmap, ColorInk, ColorLayer};
 pub use fontdb::{
-    Axis, CRAFT_FONTS, Coords, EMOJI_FAMILIES, Face, FaceIdentity, FontDb, LocalFont, NamedInstance, Rescan, add_local_fonts, axis_label, db,
-    face_identity, face_with_char, family_names, family_style_weights, family_styles, find_face, has_family, installed_fonts_known, load_font_bytes,
-    load_local_font, local_only, no_coords, opt_out_of_system_fonts, rescan_system_fonts, scan_system_fonts, scan_system_fonts_on_demand,
-    system_fonts_scanned, take_wanted_local_fonts,
+    Axis, CRAFT_FONTS, Coords, EMOJI_FAMILIES, Face, FaceIdentity, FontDb, LocalFont, NamedInstance, Rescan, StandIn, add_local_fonts, axis_label,
+    clear_stand_ins, db, face_identity, face_with_char, family_names, family_style_weights, family_styles, find_face, has_family,
+    has_unread_browser_fonts, installed_families, installed_fonts_known, load_font_bytes, load_local_font, local_only, no_coords,
+    opt_out_of_system_fonts, rescan_system_fonts, restore_stand_in, scan_system_fonts, scan_system_fonts_on_demand, set_stand_in, stand_in_family,
+    stand_in_key, system_fonts_scanned, take_wanted_local_fonts, user_stand_in, user_stand_ins, variable_families,
 };
 pub use layout::{Decoration, Glyph, Line, TextLayout, layout};
 pub use onpath::OnPath;
@@ -196,6 +197,8 @@ mod onpath_tests;
 mod rtl_list_tests;
 #[cfg(test)]
 mod saved_breaks_tests;
+#[cfg(test)]
+mod soft_hyphen_tests;
 #[cfg(test)]
 mod tail_tests;
 #[cfg(test)]

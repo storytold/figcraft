@@ -59,6 +59,35 @@ fn failed_group_reopens_documents_closed_inside_it() {
     assert!(s.closed_in_group.is_empty());
 }
 
+/// A closed tab reopened inside a group that then fails is closed again and can still be reopened.
+#[test]
+fn failed_group_keeps_the_closed_tab_it_reopened() {
+    let dir = std::env::temp_dir().join(format!("figcraft-batch-reopen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("closed.figcraft").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"name": "Closed"})).unwrap();
+    s.execute("file.save", &json!({"path": path})).unwrap();
+    s.execute("file.close", &json!({})).unwrap();
+
+    let result = s.execute(
+        "command.batch",
+        &json!({
+            "commands": [
+                {"command": "file.reopenClosed", "params": {}},
+                {"command": "node.set", "params": {"id": 999999, "props": {"name": "must fail"}}}
+            ]
+        }),
+    );
+    assert!(result.is_err());
+    assert_eq!(s.docs.len(), 1, "the reopened tab closed again");
+
+    let reopened = s.execute("file.reopenClosed", &json!({}));
+    let _ = std::fs::remove_dir_all(&dir);
+    reopened.unwrap();
+    assert_eq!(s.ds().unwrap().path.as_deref(), Some(path.as_str()));
+}
+
 #[test]
 fn failed_group_restores_each_tabs_history_after_undo_close_and_open() {
     let mut s = Session::new();

@@ -37,6 +37,16 @@ impl ApiKind {
         matches!(self, ApiKind::ClaudeCode | ApiKind::Codex | ApiKind::OpenCode)
     }
 
+    /// The command-line agent this connection runs (craft-agent's name for it).
+    pub fn cli_kind(self) -> Option<craft_agent::CliKind> {
+        match self {
+            ApiKind::ClaudeCode => Some(craft_agent::CliKind::ClaudeCode),
+            ApiKind::Codex => Some(craft_agent::CliKind::Codex),
+            ApiKind::OpenCode => Some(craft_agent::CliKind::OpenCode),
+            ApiKind::OpenAiCompletions | ApiKind::AnthropicMessages => None,
+        }
+    }
+
     /// The program a command-line connection runs.
     pub fn program(self) -> Option<&'static str> {
         match self {
@@ -48,6 +58,16 @@ impl ApiKind {
     }
 }
 
+impl From<craft_agent::CliKind> for ApiKind {
+    fn from(kind: craft_agent::CliKind) -> Self {
+        match kind {
+            craft_agent::CliKind::ClaudeCode => ApiKind::ClaudeCode,
+            craft_agent::CliKind::Codex => ApiKind::Codex,
+            craft_agent::CliKind::OpenCode => ApiKind::OpenCode,
+        }
+    }
+}
+
 /// How much a reasoning model may think before answering (OpenAI-compatible endpoints; the
 /// Anthropic adapter leaves its provider default alone).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +75,9 @@ impl ApiKind {
 pub enum Reasoning {
     #[default]
     Auto,
+    /// No reasoning (`"none"`): what some reasoning models require to call tools on Chat
+    /// Completions.
+    Off,
     Low,
     Medium,
     High,
@@ -64,6 +87,7 @@ impl Reasoning {
     pub fn label(self) -> &'static str {
         match self {
             Reasoning::Auto => "Auto",
+            Reasoning::Off => "None",
             Reasoning::Low => "Low",
             Reasoning::Medium => "Medium",
             Reasoning::High => "High",
@@ -74,13 +98,14 @@ impl Reasoning {
     pub fn effort(self) -> Option<&'static str> {
         match self {
             Reasoning::Auto => None,
+            Reasoning::Off => Some("none"),
             Reasoning::Low => Some("low"),
             Reasoning::Medium => Some("medium"),
             Reasoning::High => Some("high"),
         }
     }
 
-    pub const CHOICES: &'static [Reasoning] = &[Reasoning::Auto, Reasoning::Low, Reasoning::Medium, Reasoning::High];
+    pub const CHOICES: &'static [Reasoning] = &[Reasoning::Auto, Reasoning::Off, Reasoning::Low, Reasoning::Medium, Reasoning::High];
 }
 
 /// How much the agent does without asking.
@@ -91,13 +116,13 @@ pub enum Permission {
     /// waits for the person's Allow.
     #[default]
     AskFiles,
-    /// Everything runs at once. File access is confined only when the app was started with
-    /// automation roots; a window opened normally has none.
+    /// Everything runs at once. Files open from and save to the agent folders only (Preferences ›
+    /// AI agents), or the automation roots the app was started with (#3866).
     Auto,
 }
 
 /// One connected model endpoint.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
     pub name: String,
@@ -118,6 +143,11 @@ pub struct Provider {
     pub context_window: u32,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    /// The output limit an OpenAI-compatible request asks for (`max_tokens`). Set for a request
+    /// only from the limit the endpoint reports for the model, so an endpoint that reports none
+    /// (and may refuse the field) never gets it; never stored.
+    #[serde(skip)]
+    pub output_limit: Option<u32>,
     /// Whether the model reads images (screenshots of the canvas).
     #[serde(default = "default_true")]
     pub vision: bool,
@@ -143,6 +173,26 @@ fn default_true() -> bool {
     true
 }
 
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Provider")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("base_url", &self.base_url)
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "<hidden>" })
+            .field("model", &self.model)
+            .field("models", &self.models)
+            .field("context_window", &self.context_window)
+            .field("max_tokens", &self.max_tokens)
+            .field("output_limit", &self.output_limit)
+            .field("vision", &self.vision)
+            .field("reasoning", &self.reasoning)
+            .field("price_in", &self.price_in)
+            .field("price_out", &self.price_out)
+            .finish()
+    }
+}
+
 impl Provider {
     pub fn new(name: &str, kind: ApiKind, base_url: &str) -> Self {
         Self {
@@ -154,6 +204,7 @@ impl Provider {
             models: Vec::new(),
             context_window: default_context(),
             max_tokens: default_max_tokens(),
+            output_limit: None,
             vision: true,
             reasoning: Reasoning::Auto,
             price_in: 0.0,
@@ -289,6 +340,8 @@ pub struct CliPreset {
     pub blurb: &'static str,
     /// How to install it, shown when it is missing.
     pub install: &'static str,
+    /// How to install it on Windows, when that differs ([`CliPreset::install_command`]).
+    pub install_windows: Option<&'static str>,
     /// How to sign in, shown when it is installed but signed out.
     pub login: &'static str,
     /// Models offered before the program is asked for its own list (empty: its default only).
@@ -301,6 +354,7 @@ pub const SUBSCRIPTIONS: &[CliPreset] = &[
         kind: ApiKind::ClaudeCode,
         blurb: "Use your Claude Pro or Max plan",
         install: "curl -fsSL https://claude.ai/install.sh | bash",
+        install_windows: None,
         login: "claude auth login",
         models: &["sonnet", "opus", "haiku"],
     },
@@ -309,6 +363,7 @@ pub const SUBSCRIPTIONS: &[CliPreset] = &[
         kind: ApiKind::Codex,
         blurb: "Use your ChatGPT plan",
         install: "brew install codex",
+        install_windows: Some(r#"powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex""#),
         login: "codex login",
         models: &[],
     },
@@ -317,10 +372,18 @@ pub const SUBSCRIPTIONS: &[CliPreset] = &[
         kind: ApiKind::OpenCode,
         blurb: "Use the providers OpenCode is signed in to",
         install: "curl -fsSL https://opencode.ai/install | bash",
+        install_windows: None,
         login: "opencode auth login",
         models: &[],
     },
 ];
+
+impl CliPreset {
+    /// How to install it on this computer: on Windows when `windows`, else on macOS or Linux.
+    pub fn install_command(&self, windows: bool) -> &'static str {
+        if windows { self.install_windows.unwrap_or(self.install) } else { self.install }
+    }
+}
 
 /// The model to start with once an endpoint listed its models: the first id that matches one of
 /// `prefer` (newest first, skipping small and non-chat models), else the first chat model.
@@ -400,7 +463,7 @@ impl AgentsFile {
     pub fn save(&self, path: Option<&Path>) -> Result<(), String> {
         let Some(path) = path else { return Err("this build has no settings folder to keep providers in".into()) };
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir).map_err(|e| format!("can't make the settings folder: {}", e.kind()))?;
         }
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| format!("can't encode the agent settings: {e}"))?;
         write_private(path, &bytes)
@@ -411,7 +474,7 @@ impl AgentsFile {
 /// platform has permissions.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("can't make the settings folder: {}", e.kind()))?;
     }
     let mut tmp = path.to_path_buf();
     tmp.set_extension("json.tmp");
@@ -423,17 +486,31 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
         }
-        let mut file = opts.open(&tmp).map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
+        let mut file = opts.open(&tmp).map_err(|e| format!("can't write the file: {}", e.kind()))?;
         use std::io::Write as _;
-        file.write_all(bytes).map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
-        file.flush().map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
+        file.write_all(bytes).map_err(|e| format!("can't write the file: {}", e.kind()))?;
+        file.flush().map_err(|e| format!("can't write the file: {}", e.kind()))?;
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("can't replace {}: {e}", path.display()))
+    std::fs::rename(&tmp, path).map_err(|e| format!("can't replace the file: {}", e.kind()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_hides_the_api_key() {
+        let mut p = Provider::new("Mine", ApiKind::OpenAiCompletions, "https://example.invalid");
+        p.api_key = "sk-secret-value".into();
+        let shown = format!("{p:?}");
+        assert!(shown.contains("<hidden>"));
+        assert!(!shown.contains("sk-secret-value"));
+        // No key is shown as empty, so the panel can tell it from a stored one.
+        p.api_key.clear();
+        let shown = format!("{p:?}");
+        assert!(!shown.contains("<hidden>"));
+        assert!(shown.contains("api_key: \"\""));
+    }
 
     #[test]
     fn endpoints_follow_the_dialect() {
@@ -464,6 +541,17 @@ mod tests {
         assert!(p.ready());
         assert!(p.kind.is_cli());
         assert!(!p.models.is_empty());
+    }
+
+    #[test]
+    fn the_install_command_fits_the_platform() {
+        let codex = SUBSCRIPTIONS.iter().find(|s| s.kind == ApiKind::Codex).expect("Codex");
+        assert_eq!(codex.install_command(false), "brew install codex");
+        let windows = codex.install_command(true);
+        assert!(windows.starts_with("powershell ") && windows.contains("https://chatgpt.com/codex/install.ps1"), "{windows}");
+        assert!(!windows.contains("brew"));
+        let claude = SUBSCRIPTIONS.iter().find(|s| s.kind == ApiKind::ClaudeCode).expect("Claude Code");
+        assert_eq!(claude.install_command(true), claude.install, "no Windows command of its own");
     }
 
     #[test]

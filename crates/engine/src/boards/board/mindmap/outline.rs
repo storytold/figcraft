@@ -7,15 +7,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use figcraft_doc::{BoardItem, Document, MIND_MAX_NODES, NodeId};
 use serde_json::{Value, json};
 
-use super::super::{Result, Session, bad, id, is_board, num, require, text_of};
+use super::super::{Result, Session, bad, get, id, is_board, require, text_of};
 use super::{
     Branch, Grow, arriving, branches, child_side, children_of, hangs_under, lay_out_ranked, map_children, map_root, set_routing, set_side, target,
     under,
 };
 use crate::EngineError;
+use crate::params::f64_of;
 
 /// The ways a node's children grow, in outline order.
-const GROWS: [Grow; 3] = [Grow::Right, Grow::Left, Grow::Down];
+pub(super) const GROWS: [Grow; 3] = [Grow::Right, Grow::Left, Grow::Down];
 
 /// One row of a map's outline: a node, how deep it is (the first node: 0) and its text.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,7 +30,7 @@ pub struct OutlineRow {
 /// first, siblings in the map's order (the right side top to bottom, then the left side, then an
 /// org chart's row left to right). Empty when `node` isn't a mind map node.
 pub fn mind_outline(doc: &Document, node: NodeId) -> Vec<OutlineRow> {
-    if !is_board(doc) || doc.node(node).is_none_or(|n| n.board != Some(BoardItem::MindNode)) {
+    if !is_board(doc) || doc.node(node).is_none_or(|n| !matches!(n.board, Some(BoardItem::MindNode { .. }))) {
         return Vec::new();
     }
     let bs = branches(doc);
@@ -146,21 +147,30 @@ pub(in super::super) fn mind_map_move(s: &mut Session, p: &Value) -> Result<Valu
     require(s, cmd)?;
     let node = id(p, "id").ok_or_else(|| bad(cmd, "`id` is the mind map node to move"))?;
     let doc = s.doc()?;
-    if doc.get(node)?.board != Some(BoardItem::MindNode) {
+    if !matches!(doc.get(node)?.board, Some(BoardItem::MindNode { .. })) {
         return Err(bad(cmd, "that isn't a mind map node"));
     }
     let bs = branches(doc);
     let a = arriving(&bs, node).ok_or_else(|| bad(cmd, "a first node hangs from nothing: move it on the canvas"))?;
     let parent = id(p, "parent").unwrap_or(a.parent);
-    if doc.get(parent)?.board != Some(BoardItem::MindNode) || doc.page_of(parent) != doc.page_of(node) {
+    if !matches!(doc.get(parent)?.board, Some(BoardItem::MindNode { .. })) || doc.page_of(parent) != doc.page_of(node) {
         return Err(bad(cmd, "`parent` is a mind map node on the same page"));
     }
     if parent == node || hangs_under(&bs, parent, node) {
         return Err(bad(cmd, "a node can't hang from itself or from a node under it"));
     }
+    if map_root(&bs, parent) != map_root(&bs, node) {
+        return Err(bad(cmd, "`parent` is a node of the same mind map"));
+    }
     let sibs: Vec<(NodeId, Grow)> =
         GROWS.into_iter().flat_map(|g| map_children(doc, &bs, parent, g).into_iter().map(move |c| (c, g))).filter(|(c, _)| *c != node).collect();
-    let index = num(p, "index").map_or(sibs.len(), |i| if i.is_finite() { i.max(0.0).min(sibs.len() as f64) as usize } else { sibs.len() });
+    let index = match get(p, "index") {
+        None => sibs.len(),
+        Some(v) => match f64_of(v) {
+            Some(i) if i.fract() == 0.0 && (0.0..=sibs.len() as f64).contains(&i) => i as usize,
+            _ => return Err(bad(cmd, format!("`index` is a whole number from 0 to {} (the parent's other children)", sibs.len()))),
+        },
+    };
     let near = sibs.get(index).or_else(|| index.checked_sub(1).and_then(|k| sibs.get(k)));
     let grow = near.map_or_else(|| if parent == a.parent { a.grow } else { child_side(&bs, parent) }, |s| s.1);
     let (before, after) = sibs.split_at(index);
@@ -171,7 +181,12 @@ pub(in super::super) fn mind_map_move(s: &mut Session, p: &Value) -> Result<Valu
     let (_, kids) = children_of(&bs);
     let below: Vec<NodeId> = under(doc, &kids, node, a.grow, &mut BTreeSet::from([node])).into_iter().map(|(k, _)| k.line).collect();
     let (root, turn) = (map_root(&bs, parent), (a.grow == Grow::Down) != (grow == Grow::Down));
+    // A node in sight moved under a folded one opens it; one a fold hides moves among the hidden.
+    let in_sight = !super::fold::folded_away(doc, &bs).contains_key(&node);
     let doc = s.doc_mut()?;
+    if in_sight {
+        super::fold::unfold_to(doc, &bs, parent);
+    }
     for (k, line) in std::iter::once(a.line).chain(below).enumerate() {
         let Some(BoardItem::Connector(c)) = doc.node_mut(line).and_then(|n| n.board.as_mut()) else { continue };
         let (out, back) = grow.sides();

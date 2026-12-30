@@ -1,7 +1,8 @@
 //! Alt in vector edit mode: on a point (Move tool, or a pen not drawing a path) the cursor is the
 //! pen with a minus and a click deletes the point, its neighbours joined; on a Bezier handle the
 //! cursor is an outlined arrow and a drag moves that handle alone, where without Alt it is a filled
-//! arrow and the handle across the point follows.
+//! arrow and the handle across the point follows. Alt-hover with the Move tool measures from the
+//! selected points to the hovered point or segment.
 
 use serde_json::json;
 
@@ -113,6 +114,36 @@ fn a_handle_shows_an_arrow_and_alt_drags_it_alone() {
     let other = net(&s, id).handle(s1, st1).unwrap();
     drag(&mut s, (e0.x, e0.y), (e0.x + 15.0, e0.y), true);
     assert_ne!(net(&s, id).handle(s1, st1).unwrap(), other, "the other selected handle moved too");
+}
+
+/// The labelled lines Alt-hover shows, as (horizontal length, vertical length) of each.
+fn measured(s: &Session) -> Vec<(f64, f64)> {
+    s.tool.overlay.guides.iter().filter(|g| g.label.is_some()).map(|g| ((g.x1 - g.x0).abs(), (g.y1 - g.y0).abs())).collect()
+}
+
+#[test]
+fn alt_hover_measures_from_the_selected_point_to_a_point_or_segment() {
+    let mut s = Session::new();
+    let id = square(&mut s, "move");
+    let corner = vertex_at(&net(&s, id), 0.0, 0.0);
+    ex(&mut s, "vector.edit.select", json!({"vertices": [corner]}));
+    hover(&mut s, 100.0, 100.0, false);
+    assert!(measured(&s).is_empty(), "nothing without Alt");
+    // To the opposite corner: across and down, as far as it lies each way.
+    hover(&mut s, 100.0, 100.0, true);
+    let m = measured(&s);
+    assert!(m.contains(&(100.0, 0.0)) && m.contains(&(0.0, 100.0)) && m.len() == 2, "{m:?}");
+    // To the place under the pointer on the right side's segment.
+    hover(&mut s, 100.0, 40.0, true);
+    let m = measured(&s);
+    assert!(m.iter().any(|(dx, dy)| *dy == 0.0 && (*dx - 100.0).abs() < 1e-6), "{m:?}");
+    assert!(m.iter().any(|(dx, dy)| *dx == 0.0 && (*dy - 40.0).abs() < 1.0), "{m:?}");
+    // Over the selected point itself, or with nothing selected: no lines.
+    hover(&mut s, 0.0, 0.0, true);
+    assert!(measured(&s).is_empty(), "over the selected point");
+    ex(&mut s, "vector.edit.select", json!({"vertices": []}));
+    hover(&mut s, 100.0, 100.0, true);
+    assert!(measured(&s).is_empty(), "nothing selected");
 }
 
 #[test]

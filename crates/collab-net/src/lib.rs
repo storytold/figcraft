@@ -45,12 +45,16 @@ pub mod manage;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod net;
 #[cfg(not(target_arch = "wasm32"))]
+mod portmap;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod tls;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod token;
 
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(target_arch = "wasm32")]
+mod web_images;
 
 pub use inbox::{Inbox, Waker};
 pub use invite::{Endpoint, Invite, Lookup};
@@ -69,11 +73,15 @@ mod driver_tests;
 #[cfg(test)]
 mod exchange_tests;
 #[cfg(test)]
+mod image_cache_tests;
+#[cfg(test)]
 mod invite_tests;
 #[cfg(test)]
 mod links_tests;
 #[cfg(test)]
 mod loopback_tests;
+#[cfg(test)]
+mod private_tests;
 #[cfg(test)]
 mod rename_tests;
 #[cfg(test)]

@@ -63,6 +63,16 @@ fn a_line_that_leaves_the_fill_is_drawn_with_an_inside_stroke() {
 }
 
 #[test]
+fn a_dynamic_inside_stroke_still_draws_the_line_that_leaves_the_fill() {
+    let net = crossed_square(false, true);
+    let dynamic = Some(Box::new(figcraft_doc::DynamicStroke { frequency: 10.0, wiggle: 1.0, smoothing: 0.5 }));
+    let props = StrokeProps { weight: 4.0, align: StrokeAlign::Inside, dynamic, ..Default::default() };
+    let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
+    let bb = area.bounding_box();
+    assert!(bb.x1 > 150.0 && bb.y0 < -50.0, "the tail is drawn: {bb:?}");
+}
+
+#[test]
 fn a_line_ending_on_the_outline_does_not_show_past_it_with_an_inside_stroke() {
     // Beside the bottom left corner, where the square end of the line from it would lie.
     let area = stroke(&crossed_square(false, false), StrokeAlign::Inside);

@@ -1,0 +1,1929 @@
+[
+ {
+  "command": "file.rename",
+  "params": {
+   "name": "FigCraft UI kit"
+  }
+ },
+ {
+  "command": "page.rename",
+  "params": {
+   "name": "Components"
+  }
+ },
+ {
+  "command": "variable.createCollection",
+  "params": {
+   "name": "Kit colours",
+   "modes": [
+    "Light",
+    "Dark"
+   ]
+  },
+  "as": "colours"
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "colours"
+   },
+   "name": "color/primary",
+   "type": "color",
+   "values": {
+    "Light": "#4F46E5",
+    "Dark": "#818CF8"
+   }
+  }
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "colours"
+   },
+   "name": "color/on-primary",
+   "type": "color",
+   "values": {
+    "Light": "#FFFFFF",
+    "Dark": "#111827"
+   }
+  }
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "colours"
+   },
+   "name": "color/surface",
+   "type": "color",
+   "values": {
+    "Light": "#FFFFFF",
+    "Dark": "#1F2937"
+   }
+  }
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "colours"
+   },
+   "name": "color/surface-muted",
+   "type": "color",
+   "values": {
+    "Light": "#F3F4F6",
+    "Dark": "#374151"
+   }
+  }
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "colours"
+   },
+   "name": "color/text",
+   "type": "color",
+   "values": {
+    "Light": "#111827",
+    "Dark": "#F9FAFB"
+   }
+  }
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "colours"
+   },
+   "name": "color/text-muted",
+   "type": "color",
+   "values": {
+    "Light": "#6B7280",
+    "Dark": "#9CA3AF"
+   }
+  }
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "colours"
+   },
+   "name": "color/border",
+   "type": "color",
+   "values": {
+    "Light": "#D1D5DB",
+    "Dark": "#4B5563"
+   }
+  }
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "colours"
+   },
+   "name": "color/danger",
+   "type": "color",
+   "values": {
+    "Light": "#DC2626",
+    "Dark": "#F87171"
+   }
+  }
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "colours"
+   },
+   "name": "color/control-border",
+   "type": "color",
+   "values": {
+    "Light": "#6B7280",
+    "Dark": "#9CA3AF"
+   }
+  }
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "colours"
+   },
+   "name": "color/toggle-thumb",
+   "type": "color",
+   "values": {
+    "Light": "#FFFFFF",
+    "Dark": "#111827"
+   }
+  }
+ },
+ {
+  "command": "variable.createCollection",
+  "params": {
+   "name": "Kit sizes"
+  },
+  "as": "sizes"
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "sizes"
+   },
+   "name": "radius/sm",
+   "type": "number",
+   "value": 4
+  },
+  "as": "radius/sm"
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "sizes"
+   },
+   "name": "radius/md",
+   "type": "number",
+   "value": 8
+  },
+  "as": "radius/md"
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "sizes"
+   },
+   "name": "radius/lg",
+   "type": "number",
+   "value": 12
+  },
+  "as": "radius/lg"
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "sizes"
+   },
+   "name": "space/sm",
+   "type": "number",
+   "value": 8
+  },
+  "as": "space/sm"
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "sizes"
+   },
+   "name": "space/md",
+   "type": "number",
+   "value": 12
+  },
+  "as": "space/md"
+ },
+ {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "sizes"
+   },
+   "name": "space/lg",
+   "type": "number",
+   "value": 16
+  },
+  "as": "space/lg"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "Type=Primary, State=Default",
+   "select": false,
+   "x": 0,
+   "y": 0,
+   "props": {
+    "layout": "horizontal",
+    "sizingH": "hug",
+    "sizingV": "hug",
+    "crossAlign": "center",
+    "padding": [
+     10,
+     16,
+     10,
+     16
+    ],
+    "gap": 8,
+    "cornerRadius": 8,
+    "fill": {
+     "$var": "color/primary"
+    }
+   }
+  },
+  "as": "n1"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Label",
+   "select": false,
+   "parent": {
+    "$ref": "n1"
+   },
+   "characters": "Button",
+   "props": {
+    "fontSize": 14,
+    "fill": {
+     "$var": "color/on-primary"
+    },
+    "fontWeight": 600
+   }
+  },
+  "as": "n2"
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n1"
+    }
+   ],
+   "field": "cornerRadius",
+   "variable": {
+    "$ref": "radius/md"
+   }
+  }
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n1"
+    }
+   ],
+   "field": "gap",
+   "variable": {
+    "$ref": "space/sm"
+   }
+  }
+ },
+ {
+  "command": "component.create",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n1"
+    }
+   ]
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "Type=Primary, State=Disabled",
+   "select": false,
+   "x": 140,
+   "y": 0,
+   "props": {
+    "layout": "horizontal",
+    "sizingH": "hug",
+    "sizingV": "hug",
+    "crossAlign": "center",
+    "padding": [
+     10,
+     16,
+     10,
+     16
+    ],
+    "gap": 8,
+    "cornerRadius": 8,
+    "fill": {
+     "$var": "color/primary"
+    },
+    "opacity": 0.4
+   }
+  },
+  "as": "n3"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Label",
+   "select": false,
+   "parent": {
+    "$ref": "n3"
+   },
+   "characters": "Button",
+   "props": {
+    "fontSize": 14,
+    "fill": {
+     "$var": "color/on-primary"
+    },
+    "fontWeight": 600
+   }
+  },
+  "as": "n4"
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n3"
+    }
+   ],
+   "field": "cornerRadius",
+   "variable": {
+    "$ref": "radius/md"
+   }
+  }
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n3"
+    }
+   ],
+   "field": "gap",
+   "variable": {
+    "$ref": "space/sm"
+   }
+  }
+ },
+ {
+  "command": "component.create",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n3"
+    }
+   ]
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "Type=Secondary, State=Default",
+   "select": false,
+   "x": 280,
+   "y": 0,
+   "props": {
+    "layout": "horizontal",
+    "sizingH": "hug",
+    "sizingV": "hug",
+    "crossAlign": "center",
+    "padding": [
+     10,
+     16,
+     10,
+     16
+    ],
+    "gap": 8,
+    "cornerRadius": 8,
+    "fill": {
+     "$var": "color/surface"
+    },
+    "stroke": {
+     "$var": "color/border"
+    },
+    "strokeWeight": 1
+   }
+  },
+  "as": "n5"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Label",
+   "select": false,
+   "parent": {
+    "$ref": "n5"
+   },
+   "characters": "Button",
+   "props": {
+    "fontSize": 14,
+    "fill": {
+     "$var": "color/text"
+    },
+    "fontWeight": 600
+   }
+  },
+  "as": "n6"
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n5"
+    }
+   ],
+   "field": "cornerRadius",
+   "variable": {
+    "$ref": "radius/md"
+   }
+  }
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n5"
+    }
+   ],
+   "field": "gap",
+   "variable": {
+    "$ref": "space/sm"
+   }
+  }
+ },
+ {
+  "command": "component.create",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n5"
+    }
+   ]
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "Type=Secondary, State=Disabled",
+   "select": false,
+   "x": 420,
+   "y": 0,
+   "props": {
+    "layout": "horizontal",
+    "sizingH": "hug",
+    "sizingV": "hug",
+    "crossAlign": "center",
+    "padding": [
+     10,
+     16,
+     10,
+     16
+    ],
+    "gap": 8,
+    "cornerRadius": 8,
+    "fill": {
+     "$var": "color/surface"
+    },
+    "stroke": {
+     "$var": "color/border"
+    },
+    "strokeWeight": 1,
+    "opacity": 0.4
+   }
+  },
+  "as": "n7"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Label",
+   "select": false,
+   "parent": {
+    "$ref": "n7"
+   },
+   "characters": "Button",
+   "props": {
+    "fontSize": 14,
+    "fill": {
+     "$var": "color/text"
+    },
+    "fontWeight": 600
+   }
+  },
+  "as": "n8"
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n7"
+    }
+   ],
+   "field": "cornerRadius",
+   "variable": {
+    "$ref": "radius/md"
+   }
+  }
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n7"
+    }
+   ],
+   "field": "gap",
+   "variable": {
+    "$ref": "space/sm"
+   }
+  }
+ },
+ {
+  "command": "component.create",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n7"
+    }
+   ]
+  }
+ },
+ {
+  "command": "component.combineVariants",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n1"
+    },
+    {
+     "$ref": "n3"
+    },
+    {
+     "$ref": "n5"
+    },
+    {
+     "$ref": "n7"
+    }
+   ]
+  },
+  "as": "Button"
+ },
+ {
+  "command": "node.set",
+  "params": {
+   "ids": [
+    {
+     "$ref": "Button"
+    }
+   ],
+   "props": {
+    "name": "Button"
+   }
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "State=Default",
+   "select": false,
+   "x": 0,
+   "y": 120,
+   "width": 240,
+   "height": 40,
+   "props": {
+    "layout": "horizontal",
+    "sizingH": "fixed",
+    "sizingV": "fixed",
+    "crossAlign": "center",
+    "padding": [
+     0,
+     12,
+     0,
+     12
+    ],
+    "cornerRadius": 8,
+    "fill": {
+     "$var": "color/surface"
+    },
+    "stroke": {
+     "$var": "color/control-border"
+    },
+    "strokeWeight": 1
+   }
+  },
+  "as": "n9"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Value",
+   "select": false,
+   "parent": {
+    "$ref": "n9"
+   },
+   "characters": "Placeholder",
+   "props": {
+    "fontSize": 14,
+    "fill": {
+     "$var": "color/text-muted"
+    }
+   }
+  },
+  "as": "n10"
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n9"
+    }
+   ],
+   "field": "cornerRadius",
+   "variable": {
+    "$ref": "radius/md"
+   }
+  }
+ },
+ {
+  "command": "component.create",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n9"
+    }
+   ]
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "State=Focused",
+   "select": false,
+   "x": 260,
+   "y": 120,
+   "width": 240,
+   "height": 40,
+   "props": {
+    "layout": "horizontal",
+    "sizingH": "fixed",
+    "sizingV": "fixed",
+    "crossAlign": "center",
+    "padding": [
+     0,
+     12,
+     0,
+     12
+    ],
+    "cornerRadius": 8,
+    "fill": {
+     "$var": "color/surface"
+    },
+    "stroke": {
+     "$var": "color/primary"
+    },
+    "strokeWeight": 2
+   }
+  },
+  "as": "n11"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Value",
+   "select": false,
+   "parent": {
+    "$ref": "n11"
+   },
+   "characters": "Placeholder",
+   "props": {
+    "fontSize": 14,
+    "fill": {
+     "$var": "color/text-muted"
+    }
+   }
+  },
+  "as": "n12"
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n11"
+    }
+   ],
+   "field": "cornerRadius",
+   "variable": {
+    "$ref": "radius/md"
+   }
+  }
+ },
+ {
+  "command": "component.create",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n11"
+    }
+   ]
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "State=Error",
+   "select": false,
+   "x": 520,
+   "y": 120,
+   "width": 240,
+   "height": 40,
+   "props": {
+    "layout": "horizontal",
+    "sizingH": "fixed",
+    "sizingV": "fixed",
+    "crossAlign": "center",
+    "padding": [
+     0,
+     12,
+     0,
+     12
+    ],
+    "cornerRadius": 8,
+    "fill": {
+     "$var": "color/surface"
+    },
+    "stroke": {
+     "$var": "color/danger"
+    },
+    "strokeWeight": 2
+   }
+  },
+  "as": "n13"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Value",
+   "select": false,
+   "parent": {
+    "$ref": "n13"
+   },
+   "characters": "Placeholder",
+   "props": {
+    "fontSize": 14,
+    "fill": {
+     "$var": "color/text-muted"
+    }
+   }
+  },
+  "as": "n14"
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n13"
+    }
+   ],
+   "field": "cornerRadius",
+   "variable": {
+    "$ref": "radius/md"
+   }
+  }
+ },
+ {
+  "command": "component.create",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n13"
+    }
+   ]
+  }
+ },
+ {
+  "command": "component.combineVariants",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n9"
+    },
+    {
+     "$ref": "n11"
+    },
+    {
+     "$ref": "n13"
+    }
+   ]
+  },
+  "as": "Input"
+ },
+ {
+  "command": "node.set",
+  "params": {
+   "ids": [
+    {
+     "$ref": "Input"
+    }
+   ],
+   "props": {
+    "name": "Input"
+   }
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "Checked=False",
+   "select": false,
+   "x": 0,
+   "y": 240,
+   "width": 20,
+   "height": 20,
+   "props": {
+    "cornerRadius": 4,
+    "fill": {
+     "$var": "color/surface"
+    },
+    "stroke": {
+     "$var": "color/control-border"
+    },
+    "strokeWeight": 1
+   }
+  },
+  "as": "n15"
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n15"
+    }
+   ],
+   "field": "cornerRadius",
+   "variable": {
+    "$ref": "radius/sm"
+   }
+  }
+ },
+ {
+  "command": "component.create",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n15"
+    }
+   ]
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "Checked=True",
+   "select": false,
+   "x": 60,
+   "y": 240,
+   "width": 20,
+   "height": 20,
+   "props": {
+    "cornerRadius": 4,
+    "fill": {
+     "$var": "color/primary"
+    }
+   }
+  },
+  "as": "n16"
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n16"
+    }
+   ],
+   "field": "cornerRadius",
+   "variable": {
+    "$ref": "radius/sm"
+   }
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "vector",
+   "name": "Check",
+   "select": false,
+   "parent": {
+    "$ref": "n16"
+   },
+   "x": 4,
+   "y": 5,
+   "width": 12,
+   "height": 10,
+   "path": "M0 5 L4 9 L12 0",
+   "props": {
+    "stroke": {
+     "$var": "color/on-primary"
+    },
+    "strokeWeight": 2,
+    "fill": null,
+    "strokeCap": "round",
+    "strokeJoin": "round"
+   }
+  },
+  "as": "n17"
+ },
+ {
+  "command": "component.create",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n16"
+    }
+   ]
+  }
+ },
+ {
+  "command": "component.combineVariants",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n15"
+    },
+    {
+     "$ref": "n16"
+    }
+   ]
+  },
+  "as": "Checkbox"
+ },
+ {
+  "command": "node.set",
+  "params": {
+   "ids": [
+    {
+     "$ref": "Checkbox"
+    }
+   ],
+   "props": {
+    "name": "Checkbox"
+   }
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "On=False",
+   "select": false,
+   "x": 0,
+   "y": 320,
+   "width": 40,
+   "height": 24,
+   "props": {
+    "cornerRadius": 12,
+    "fill": {
+     "$var": "color/control-border"
+    }
+   }
+  },
+  "as": "n18"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "ellipse",
+   "name": "Knob",
+   "select": false,
+   "parent": {
+    "$ref": "n18"
+   },
+   "x": 2,
+   "y": 2,
+   "width": 20,
+   "height": 20,
+   "props": {
+    "fill": {
+     "$var": "color/toggle-thumb"
+    }
+   }
+  },
+  "as": "n19"
+ },
+ {
+  "command": "component.create",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n18"
+    }
+   ]
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "On=True",
+   "select": false,
+   "x": 80,
+   "y": 320,
+   "width": 40,
+   "height": 24,
+   "props": {
+    "cornerRadius": 12,
+    "fill": {
+     "$var": "color/primary"
+    }
+   }
+  },
+  "as": "n20"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "ellipse",
+   "name": "Knob",
+   "select": false,
+   "parent": {
+    "$ref": "n20"
+   },
+   "x": 18,
+   "y": 2,
+   "width": 20,
+   "height": 20,
+   "props": {
+    "fill": {
+     "$var": "color/toggle-thumb"
+    }
+   }
+  },
+  "as": "n21"
+ },
+ {
+  "command": "component.create",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n20"
+    }
+   ]
+  }
+ },
+ {
+  "command": "component.combineVariants",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n18"
+    },
+    {
+     "$ref": "n20"
+    }
+   ]
+  },
+  "as": "Toggle"
+ },
+ {
+  "command": "node.set",
+  "params": {
+   "ids": [
+    {
+     "$ref": "Toggle"
+    }
+   ],
+   "props": {
+    "name": "Toggle"
+   }
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "Elevation=Flat",
+   "select": false,
+   "x": 0,
+   "y": 400,
+   "width": 280,
+   "props": {
+    "layout": "vertical",
+    "sizingH": "fixed",
+    "sizingV": "hug",
+    "padding": 16,
+    "gap": 8,
+    "cornerRadius": 12,
+    "fill": {
+     "$var": "color/surface"
+    },
+    "stroke": {
+     "$var": "color/border"
+    },
+    "strokeWeight": 1
+   }
+  },
+  "as": "n22"
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n22"
+    }
+   ],
+   "field": "cornerRadius",
+   "variable": {
+    "$ref": "radius/lg"
+   }
+  }
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n22"
+    }
+   ],
+   "field": "gap",
+   "variable": {
+    "$ref": "space/sm"
+   }
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Title",
+   "select": false,
+   "parent": {
+    "$ref": "n22"
+   },
+   "characters": "Card title",
+   "props": {
+    "fontSize": 16,
+    "fill": {
+     "$var": "color/text"
+    },
+    "fontWeight": 600
+   }
+  },
+  "as": "n23"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Body",
+   "select": false,
+   "parent": {
+    "$ref": "n22"
+   },
+   "characters": "Supporting text that describes the card's content.",
+   "props": {
+    "fontSize": 14,
+    "fill": {
+     "$var": "color/text-muted"
+    }
+   }
+  },
+  "as": "n24"
+ },
+ {
+  "command": "node.set",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n24"
+    }
+   ],
+   "props": {
+    "sizingH": "fill",
+    "textAutoResize": "height"
+   }
+  }
+ },
+ {
+  "command": "component.create",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n22"
+    }
+   ]
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "Elevation=Raised",
+   "select": false,
+   "x": 320,
+   "y": 400,
+   "width": 280,
+   "props": {
+    "layout": "vertical",
+    "sizingH": "fixed",
+    "sizingV": "hug",
+    "padding": 16,
+    "gap": 8,
+    "cornerRadius": 12,
+    "fill": {
+     "$var": "color/surface"
+    },
+    "stroke": {
+     "$var": "color/border"
+    },
+    "strokeWeight": 1,
+    "effects": [
+     {
+      "type": "dropShadow",
+      "color": "#0000001F",
+      "offset": [
+       0,
+       4
+      ],
+      "radius": 12
+     }
+    ]
+   }
+  },
+  "as": "n25"
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n25"
+    }
+   ],
+   "field": "cornerRadius",
+   "variable": {
+    "$ref": "radius/lg"
+   }
+  }
+ },
+ {
+  "command": "variable.bind",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n25"
+    }
+   ],
+   "field": "gap",
+   "variable": {
+    "$ref": "space/sm"
+   }
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Title",
+   "select": false,
+   "parent": {
+    "$ref": "n25"
+   },
+   "characters": "Card title",
+   "props": {
+    "fontSize": 16,
+    "fill": {
+     "$var": "color/text"
+    },
+    "fontWeight": 600
+   }
+  },
+  "as": "n26"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Body",
+   "select": false,
+   "parent": {
+    "$ref": "n25"
+   },
+   "characters": "Supporting text that describes the card's content.",
+   "props": {
+    "fontSize": 14,
+    "fill": {
+     "$var": "color/text-muted"
+    }
+   }
+  },
+  "as": "n27"
+ },
+ {
+  "command": "node.set",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n27"
+    }
+   ],
+   "props": {
+    "sizingH": "fill",
+    "textAutoResize": "height"
+   }
+  }
+ },
+ {
+  "command": "component.create",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n25"
+    }
+   ]
+  }
+ },
+ {
+  "command": "component.combineVariants",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n22"
+    },
+    {
+     "$ref": "n25"
+    }
+   ]
+  },
+  "as": "Card"
+ },
+ {
+  "command": "node.set",
+  "params": {
+   "ids": [
+    {
+     "$ref": "Card"
+    }
+   ],
+   "props": {
+    "name": "Card"
+   }
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "Style=Light",
+   "select": false,
+   "x": 0,
+   "y": 600,
+   "width": 640,
+   "height": 56,
+   "props": {
+    "layout": "horizontal",
+    "sizingH": "fixed",
+    "sizingV": "fixed",
+    "crossAlign": "center",
+    "mainAlign": "spaceBetween",
+    "padding": [
+     0,
+     24,
+     0,
+     24
+    ],
+    "fill": "#FFFFFF",
+    "stroke": "#D1D5DB",
+    "strokeSides": [
+     0,
+     0,
+     1,
+     0
+    ]
+   }
+  },
+  "as": "n28"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Title",
+   "select": false,
+   "parent": {
+    "$ref": "n28"
+   },
+   "characters": "Product",
+   "props": {
+    "fontSize": 16,
+    "fontWeight": 700,
+    "fill": "#111827"
+   }
+  },
+  "as": "n29"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "Links",
+   "select": false,
+   "parent": {
+    "$ref": "n28"
+   },
+   "props": {
+    "layout": "horizontal",
+    "sizingH": "hug",
+    "sizingV": "hug",
+    "gap": 24,
+    "fill": null
+   }
+  },
+  "as": "n30"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Home",
+   "select": false,
+   "parent": {
+    "$ref": "n30"
+   },
+   "characters": "Home",
+   "props": {
+    "fontSize": 14,
+    "fill": "#111827"
+   }
+  },
+  "as": "n31"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Features",
+   "select": false,
+   "parent": {
+    "$ref": "n30"
+   },
+   "characters": "Features",
+   "props": {
+    "fontSize": 14,
+    "fill": "#111827"
+   }
+  },
+  "as": "n32"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Pricing",
+   "select": false,
+   "parent": {
+    "$ref": "n30"
+   },
+   "characters": "Pricing",
+   "props": {
+    "fontSize": 14,
+    "fill": "#111827"
+   }
+  },
+  "as": "n33"
+ },
+ {
+  "command": "component.create",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n28"
+    }
+   ]
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "Style=Dark",
+   "select": false,
+   "x": 0,
+   "y": 680,
+   "width": 640,
+   "height": 56,
+   "props": {
+    "layout": "horizontal",
+    "sizingH": "fixed",
+    "sizingV": "fixed",
+    "crossAlign": "center",
+    "mainAlign": "spaceBetween",
+    "padding": [
+     0,
+     24,
+     0,
+     24
+    ],
+    "fill": "#111827"
+   }
+  },
+  "as": "n34"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Title",
+   "select": false,
+   "parent": {
+    "$ref": "n34"
+   },
+   "characters": "Product",
+   "props": {
+    "fontSize": 16,
+    "fontWeight": 700,
+    "fill": "#F9FAFB"
+   }
+  },
+  "as": "n35"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "frame",
+   "name": "Links",
+   "select": false,
+   "parent": {
+    "$ref": "n34"
+   },
+   "props": {
+    "layout": "horizontal",
+    "sizingH": "hug",
+    "sizingV": "hug",
+    "gap": 24,
+    "fill": null
+   }
+  },
+  "as": "n36"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Home",
+   "select": false,
+   "parent": {
+    "$ref": "n36"
+   },
+   "characters": "Home",
+   "props": {
+    "fontSize": 14,
+    "fill": "#F9FAFB"
+   }
+  },
+  "as": "n37"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Features",
+   "select": false,
+   "parent": {
+    "$ref": "n36"
+   },
+   "characters": "Features",
+   "props": {
+    "fontSize": 14,
+    "fill": "#F9FAFB"
+   }
+  },
+  "as": "n38"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Pricing",
+   "select": false,
+   "parent": {
+    "$ref": "n36"
+   },
+   "characters": "Pricing",
+   "props": {
+    "fontSize": 14,
+    "fill": "#F9FAFB"
+   }
+  },
+  "as": "n39"
+ },
+ {
+  "command": "component.create",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n34"
+    }
+   ]
+  }
+ },
+ {
+  "command": "component.combineVariants",
+  "params": {
+   "ids": [
+    {
+     "$ref": "n28"
+    },
+    {
+     "$ref": "n34"
+    }
+   ]
+  },
+  "as": "Navigation bar"
+ },
+ {
+  "command": "node.set",
+  "params": {
+   "ids": [
+    {
+     "$ref": "Navigation bar"
+    }
+   ],
+   "props": {
+    "name": "Navigation bar"
+   }
+  }
+ },
+ {
+  "command": "page.add",
+  "params": {
+   "name": "Styles"
+  },
+  "as": "styles_page"
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Heading",
+   "select": false,
+   "y": 0,
+   "characters": "Heading",
+   "props": {
+    "fontSize": 24,
+    "fontWeight": 700
+   }
+  },
+  "as": "n40"
+ },
+ {
+  "command": "style.create",
+  "params": {
+   "type": "text",
+   "name": "Heading",
+   "from": {
+    "$ref": "n40"
+   }
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Body",
+   "select": false,
+   "y": 40,
+   "characters": "Body",
+   "props": {
+    "fontSize": 14
+   }
+  },
+  "as": "n41"
+ },
+ {
+  "command": "style.create",
+  "params": {
+   "type": "text",
+   "name": "Body",
+   "from": {
+    "$ref": "n41"
+   }
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "text",
+   "name": "Label",
+   "select": false,
+   "y": 80,
+   "characters": "Label",
+   "props": {
+    "fontSize": 12,
+    "fontWeight": 600
+   }
+  },
+  "as": "n42"
+ },
+ {
+  "command": "style.create",
+  "params": {
+   "type": "text",
+   "name": "Label",
+   "from": {
+    "$ref": "n42"
+   }
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "rectangle",
+   "name": "Primary",
+   "select": false,
+   "x": 200,
+   "width": 40,
+   "height": 40,
+   "props": {
+    "fill": "#4F46E5"
+   }
+  },
+  "as": "n43"
+ },
+ {
+  "command": "style.create",
+  "params": {
+   "type": "paint",
+   "name": "Primary",
+   "from": {
+    "$ref": "n43"
+   }
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "rectangle",
+   "name": "Surface",
+   "select": false,
+   "x": 260,
+   "width": 40,
+   "height": 40,
+   "props": {
+    "fill": "#FFFFFF"
+   }
+  },
+  "as": "n44"
+ },
+ {
+  "command": "style.create",
+  "params": {
+   "type": "paint",
+   "name": "Surface",
+   "from": {
+    "$ref": "n44"
+   }
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "rectangle",
+   "name": "Text",
+   "select": false,
+   "x": 320,
+   "width": 40,
+   "height": 40,
+   "props": {
+    "fill": "#111827"
+   }
+  },
+  "as": "n45"
+ },
+ {
+  "command": "style.create",
+  "params": {
+   "type": "paint",
+   "name": "Text",
+   "from": {
+    "$ref": "n45"
+   }
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "rectangle",
+   "name": "Border",
+   "select": false,
+   "x": 380,
+   "width": 40,
+   "height": 40,
+   "props": {
+    "fill": "#D1D5DB"
+   }
+  },
+  "as": "n46"
+ },
+ {
+  "command": "style.create",
+  "params": {
+   "type": "paint",
+   "name": "Border",
+   "from": {
+    "$ref": "n46"
+   }
+  }
+ },
+ {
+  "command": "node.create",
+  "params": {
+   "type": "rectangle",
+   "name": "Danger",
+   "select": false,
+   "x": 440,
+   "width": 40,
+   "height": 40,
+   "props": {
+    "fill": "#DC2626"
+   }
+  },
+  "as": "n47"
+ },
+ {
+  "command": "style.create",
+  "params": {
+   "type": "paint",
+   "name": "Danger",
+   "from": {
+    "$ref": "n47"
+   }
+  }
+ },
+ {
+  "command": "library.publish",
+  "params": {
+   "description": "Buttons, inputs, checkboxes, toggles, cards and navigation bars with colour and text styles and variables, ready to use in any file."
+  }
+ }
+]

@@ -32,7 +32,7 @@ fn a_server_that_doesnt_count_a_kind_has_no_totals_for_it() {
 }
 
 /// The texts Show usage draws for the answer `v` with the Type choice at `kind` (0 components,
-/// 1 styles, 2 variables).
+/// 1 styles, 2 variables, 3 variable modes).
 fn drawn(v: &serde_json::Value, kind: usize) -> Vec<egui::Shape> {
     let ctx = egui::Context::default();
     let id = egui::Id::unique("usage_summary_tests");
@@ -76,6 +76,20 @@ fn show_usage_draws_the_totals_the_period_and_the_list_chosen() {
 }
 
 #[test]
+fn unused_inventory_rows_distinguish_zero_from_unavailable_reporting() {
+    for (kind, list) in [(1, "styles"), (2, "variables")] {
+        for (known, count, expected, absent) in
+            [(true, Some(0), "0 layers in 0 files", "Usage unavailable"), (false, None, "Usage unavailable", "0 layers in 0 files")]
+        {
+            let shapes = drawn(&json!({"assetsKnown": known, (list): [{"name": "Muted", "layers": count, "files": count}]}), kind);
+            assert!(has_text(&shapes, "Muted"));
+            assert!(has_text(&shapes, expected));
+            assert!(!has_text(&shapes, absent));
+        }
+    }
+}
+
+#[test]
 fn show_usage_from_an_older_server_says_what_it_doesnt_count() {
     let shapes = drawn(&json!({"files": [{}, {}], "instances": 5, "components": []}), 0);
     for text in [
@@ -86,4 +100,22 @@ fn show_usage_from_an_older_server_says_what_it_doesnt_count() {
     ] {
         assert!(has_text(&shapes, text), "{text}");
     }
+}
+
+#[test]
+fn variable_modes_are_named_with_their_collection_and_count_insertions_alone() {
+    let v = json!({
+        "days": 30,
+        "files": [{}],
+        "instances": 0,
+        "assetActionsKnown": true,
+        "assetsKnown": true,
+        "components": [],
+        "modes": [{"name": "Dark", "collection": "Theme", "layers": 2, "files": 1, "insertions": 3}, {"layers": 1, "files": 1}],
+    });
+    let modes = drawn(&v, 3);
+    for text in ["Theme · Dark", "2 layers in 1 file · 3 inserted", "Past 30 days: 3 inserted", "(no longer published)"] {
+        assert!(has_text(&modes, text), "{text}");
+    }
+    assert!(!has_text(&modes, "Past 30 days: 3 inserted · 0 detached"), "a mode is never detached");
 }

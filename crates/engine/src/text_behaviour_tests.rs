@@ -780,6 +780,11 @@ fn test_mono_font() -> &'static str {
 
 /// The bytes of a synthetic monospaced font named `family`: a font file no other text uses.
 pub(crate) fn synthetic_mono_font(family: &str) -> Vec<u8> {
+    synthetic_mono_font_with_advance(family, 500)
+}
+
+/// [`synthetic_mono_font`] with every glyph `advance` units (of 1000) wide.
+pub(crate) fn synthetic_mono_font_with_advance(family: &str, advance: u16) -> Vec<u8> {
     let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
     let glyphs: u16 = 1 + (0x7E - 0x20 + 1);
     let mut head = Vec::new();
@@ -793,7 +798,7 @@ pub(crate) fn synthetic_mono_font(family: &str) -> Vec<u8> {
         be16(&mut head, x); // bbox, macStyle, lowestRecPPEM, direction hint, short loca, glyph format
     }
     let mut hhea = 0x0001_0000u32.to_be_bytes().to_vec();
-    for x in [800u16, (-200i16) as u16, 0, 500, 0, 0, 500, 1, 0, 0, 0, 0, 0, 0, 0, glyphs] {
+    for x in [800u16, (-200i16) as u16, 0, advance, 0, 0, advance, 1, 0, 0, 0, 0, 0, 0, 0, glyphs] {
         be16(&mut hhea, x);
     }
     let mut maxp = 0x0001_0000u32.to_be_bytes().to_vec();
@@ -803,7 +808,7 @@ pub(crate) fn synthetic_mono_font(family: &str) -> Vec<u8> {
     }
     let mut hmtx = Vec::new();
     for _ in 0..glyphs {
-        be16(&mut hmtx, 500);
+        be16(&mut hmtx, advance);
         be16(&mut hmtx, 0);
     }
     let loca = vec![0; 2 * (usize::from(glyphs) + 1)];
@@ -1116,4 +1121,39 @@ fn left_aligned_auto_width_text_still_grows_to_the_right() {
     let left = s.doc().unwrap().world_transform(t);
     s.execute("node.set", &json!({"id": t, "props": {"characters": "abcdefghijklmnop"}})).unwrap();
     assert_eq!(s.doc().unwrap().world_transform(t), left);
+}
+
+/// A soft hyphen draws nothing, so the caret passes it with the letter beside it and it belongs to
+/// its word; the text, and so what is copied, keeps it (#3973).
+#[test]
+fn soft_hyphens_belong_to_their_word() {
+    let mut s = Session::new();
+    let src = "die Donau\u{AD}dampf fahrt";
+    let t = text(&mut s, src, json!({"fontSize": 24}));
+    begin(&mut s, t, Some(8), false).unwrap();
+    for (k, want) in [("Right", 10), ("Right", 11), ("Left", 10), ("Left", 8)] {
+        key(&mut s, k, false, false, false).unwrap();
+        assert_eq!(caret(&s), (want, want), "{k}");
+    }
+    select_word(&mut s, 6).unwrap();
+    assert_eq!(caret(&s), (4, 15), "the whole word");
+    key(&mut s, "Right", false, true, false).unwrap();
+    assert_eq!(caret(&s).1, 21, "on by whole words");
+    assert_eq!(chars(&s, t), src);
+}
+
+/// Where a line breaks at a soft hyphen, the arrows stop before its hyphen, and Shift selects it.
+#[test]
+fn arrows_reach_the_hyphen_a_line_ends_with() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let props = json!({"fontSize": 24, "textAutoResize": "height"});
+    let t = id(s.execute("text.create", &json!({"text": "Donau\u{AD}dampfschifffahrt", "x": 0, "y": 0, "width": 120, "props": props})).unwrap());
+    begin(&mut s, t, Some(4), false).unwrap();
+    for (k, want) in [("Right", 5), ("Right", 6), ("Left", 5), ("Left", 4), ("Right", 5)] {
+        key(&mut s, k, false, false, false).unwrap();
+        assert_eq!(caret(&s), (want, want), "{k}");
+    }
+    key(&mut s, "Right", true, false, false).unwrap();
+    assert_eq!(caret(&s), (5, 6), "the hyphen alone");
 }

@@ -123,9 +123,14 @@ impl ListDrag {
     /// After the rows: while dragging, the insertion line and the dragged label; on release over
     /// the list, the move as `(from, to)` model indices (for `fill.move` and friends).
     pub fn finish(self, ui: &mut Ui) -> Option<(usize, usize)> {
+        self.finish_if(ui, |_| true)
+    }
+
+    /// As `finish`, accepting a drop only when the dragged item can land at the pointer.
+    pub(crate) fn finish_if(self, ui: &mut Ui, accepts: impl FnOnce(usize) -> bool) -> Option<(usize, usize)> {
         let from = self.dragging?;
         let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
-        let target = pos.and_then(|p| drop_slot(&self.rows, from, p, self.reversed));
+        let target = pos.filter(|_| accepts(from)).and_then(|p| drop_slot(&self.rows, from, p, self.reversed));
         if let Some((_, y)) = target
             && let Some(span) = self.span()
         {

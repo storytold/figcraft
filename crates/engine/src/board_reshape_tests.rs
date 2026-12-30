@@ -119,11 +119,15 @@ fn a_curves_middle_goes_where_it_is_dragged_and_keeps_its_bow() {
     assert!(near(the_curves_middle(&s, k), pt(200.0, 300.0)));
 }
 
+/// A straight line has no runs to move: its one handle, in its middle, adds a bend of its own
+/// (`board_bend_tests`), and there is no bend yet to move.
 #[test]
-fn a_straight_connector_has_no_path_to_reshape() {
+fn a_straight_connectors_only_handle_adds_a_bend() {
     let (mut s, _, _, k) = joined("straight");
-    assert!(selected_connector_handles(s.doc().unwrap(), &[k], 1.0).is_empty());
-    assert!(reshape(&mut s, k, 0.0, 10.0, 10.0).is_err());
+    assert_eq!(selected_connector_handles(s.doc().unwrap(), &[k], 1.0), [(0, A.midpoint(B))]);
+    assert!(reshape(&mut s, k, 1.0, 10.0, 10.0).is_err(), "no bend to move");
+    reshape(&mut s, k, 0.0, 10.0, 10.0).unwrap();
+    assert_eq!(drawn(&s, k).len(), 3);
 }
 
 #[test]
@@ -206,7 +210,7 @@ fn a_straight_line_keeps_the_bend_for_later() {
     let (bent, path) = (drawn(&s, k), connector(&s, k).path);
     set_style(&mut s, k, "straight");
     assert_eq!(drawn(&s, k), [A, B], "straight");
-    assert!(selected_connector_handles(s.doc().unwrap(), &[k], 1.0).is_empty(), "no path handles");
+    assert_eq!(selected_connector_handles(s.doc().unwrap(), &[k], 1.0).len(), 1, "only the handle that adds a bend");
     s.undo().unwrap();
     assert_eq!(drawn(&s, k), bent, "undone");
     s.redo().unwrap();

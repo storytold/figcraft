@@ -12,7 +12,7 @@ use figcraft_geom::Point;
 use crate::FigApp;
 use crate::canvas::status_badge;
 use crate::i18n::tr;
-use crate::theme::{ACCENT, COMPONENT, Tokens, regular, semibold};
+use crate::theme::{COMPONENT, Tokens, regular, semibold};
 
 /// Where a label goes on screen: the corner it starts at, the angle it reads along (radians,
 /// clockwise on screen) and the length of the frame's edge along that direction.
@@ -124,7 +124,9 @@ pub fn draw(app: &FigApp, painter: &Painter, t: &Tokens, doc: &Document, id: Nod
         let eye = if hidden { 16.0 } else { 0.0 };
         let galley = crate::bidi::name_galley(painter, &n.name, semibold(11.0), fg, (edge.len - 16.0 - eye).clamp(20.0, 480.0));
         let r = Rect::from_min_size(tl, galley.size() + vec2(16.0 + eye, 8.0));
-        painter.rect_filled(r, CornerRadius::same(4), if selected { ACCENT } else { t.hover });
+        // Selected: white text on a fill that carries it and stands out from the page.
+        let fill = if selected { crate::theme::accent_fill(t, crate::theme::canvas_page(painter.ctx())) } else { t.hover };
+        painter.rect_filled(r, CornerRadius::same(4), fill);
         if hidden {
             let ir = Rect::from_center_size(pos2(r.min.x + 14.0, r.center().y), vec2(12.0, 12.0));
             crate::icons::paint(painter, ir, crate::icons::Icon::EyeOff, fg);
@@ -173,9 +175,29 @@ pub fn rename_field(app: &mut FigApp, ui: &mut egui::Ui) {
     let font = regular(11.0);
     let text_w = ui.painter().layout_no_wrap(name.clone(), font.clone(), Color32::WHITE).size().x;
     let rect = Rect::from_min_size(pos2(area.min.x, area.max.y - 16.0), vec2((text_w + 24.0).max(area.width()).clamp(80.0, 480.0), 16.0));
-    let (done, open) = crate::widgets::rename_field(ui, egui::Id::unique(("frame_label_rename", r.id)), &name, rect, font, r.start);
+    let (done, open) = crate::widgets::rename_field(ui, field_id(r.id), &name, rect, font, r.start);
     app.ui.rename_label = open.then_some(crate::layers::Rename { id: r.id, start: false });
     if let Some(new) = done {
+        app.run("object.rename", serde_json::json!({"ids": [r.id], "name": new}));
+    }
+}
+
+/// The rename field of `id`'s label.
+fn field_id(id: NodeId) -> egui::Id {
+    egui::Id::unique(("frame_label_rename", id))
+}
+
+/// A label rename that a press on the canvas took the keyboard from commits before the canvas
+/// passes the press on: the field draws after that, and a press inside the frame begins a move
+/// whose unmoved release puts back the document it began with, the old name too (#3335).
+pub fn commit_released_rename(app: &mut FigApp, ctx: &egui::Context) {
+    let Some(r) = app.ui.rename_label else { return };
+    // Escape lets go of the keyboard too, and keeps the name: the field sees to it.
+    if !ctx.input(|i| i.pointer.any_pressed() && !i.key_pressed(egui::Key::Escape)) {
+        return;
+    }
+    let Some(name) = app.session.doc().ok().and_then(|d| d.node(r.id)).map(|n| n.name.clone()) else { return };
+    if let Some(new) = crate::widgets::take_released_rename(ctx, field_id(r.id), &name) {
         app.run("object.rename", serde_json::json!({"ids": [r.id], "name": new}));
     }
 }

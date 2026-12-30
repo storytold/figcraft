@@ -239,6 +239,117 @@ fn layers_that_are_not_their_outline_cast_from_their_pixels() {
     }));
 }
 
+/// A page with a 120 × 160 rectangle at (40, 30) filled with a `w` × `h` image (`hash`, mode
+/// `mode`) whose pixels have alpha `alpha`, under drop shadows blurred 12 and 80.
+fn picture(hash: &str, w: u32, h: u32, alpha: u8, mode: figcraft_color::ImageScaleMode) -> (figcraft_doc::Document, NodeId, NodeId) {
+    let img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 255 / w) as u8, (y * 255 / h) as u8, 120, alpha]));
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut d = figcraft_doc::Document::new("picture");
+    d.images.insert(hash.into(), figcraft_doc::ImageData::new(std::sync::Arc::new(png), w, h));
+    let page = d.first_page().unwrap();
+    let r = d.create(page, figcraft_doc::NodeKind::Rectangle, "Picture", 40.0, 30.0, 120.0, 160.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills = vec![Paint::image(hash, mode)];
+    for radius in [12.0, 80.0] {
+        n.effects.push(figcraft_doc::Effect {
+            kind: EffectKind::DropShadow(Shadow { radius, offset: (0.0, 6.0), color: Color { a: 0.6, ..Color::BLACK }, ..Shadow::default() }),
+            visible: true,
+        });
+    }
+    (d, page, r)
+}
+
+/// An image without transparent pixels that covers its layer is that layer's outline, filled: its
+/// shadows are cast from the outline and look as the ones cast from its pixels.
+#[test]
+fn an_opaque_image_casts_its_shadows_from_its_outline() {
+    use figcraft_color::ImageScaleMode;
+    let (d, page, r) = picture("outline-opaque-image", 60, 90, 255, ImageScaleMode::Fill);
+    assert!(crate::shadow::outline_caster(&d, d.node(r).unwrap()).is_some(), "an opaque image casts from its outline");
+    for scale in [1.0, 2.5] {
+        let v = View { origin: (-160.0, -160.0), scale, width: (520.0 * scale) as u32, height: (560.0 * scale) as u32 };
+        let new = render_view_single(&d, page, &v, &white()).unwrap();
+        FROM_PIXELS.with(|f| f.set(true));
+        let old = render_view_single(&d, page, &v, &white());
+        FROM_PIXELS.with(|f| f.set(false));
+        let old = old.unwrap();
+        assert!(darkest(&new) < 200, "a shadow shows at {scale}");
+        let far = new.data().iter().zip(old.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(far <= 4, "at {scale}: {far} apart");
+    }
+    // Cropped to inside the image, it still covers its box.
+    let (mut d, _, r) = picture("outline-opaque-image", 60, 90, 255, ImageScaleMode::Crop);
+    assert!(crate::shadow::outline_caster(&d, d.node(r).unwrap()).is_some(), "a crop that covers the box");
+    // A fill faded or blended paints less than the whole box.
+    d.get_mut(r).unwrap().fills[0].opacity = 0.5;
+    assert!(crate::shadow::outline_caster(&d, d.node(r).unwrap()).is_none(), "a faded image");
+}
+
+/// Images with transparent pixels, or that leave part of the box bare, cast their shadows from
+/// their pixels: the shadows follow their alpha.
+#[test]
+fn an_image_with_transparency_casts_its_shadows_from_its_pixels() {
+    use figcraft_color::ImageScaleMode;
+    let (d, _, r) = picture("outline-see-through-image", 60, 90, 128, ImageScaleMode::Fill);
+    assert!(crate::shadow::outline_caster(&d, d.node(r).unwrap()).is_none(), "a see-through image");
+    // Fit leaves bands of the box bare (the image is narrower than the box).
+    let (d, page, r) = picture("outline-fit-image", 40, 160, 255, ImageScaleMode::Fit);
+    assert!(crate::shadow::outline_caster(&d, d.node(r).unwrap()).is_none(), "an image that leaves its box bare");
+    // Its shadow follows the image: none under the bare band at the box's left, at the image's
+    // height (the right shadow of the image is far off, the blur-12 one is light there).
+    let v = View { origin: (40.0, 100.0), scale: 1.0, width: 4, height: 4 };
+    let pix = render_view_single(&d, page, &v, &white()).unwrap();
+    let (mut full, _, _) = picture("outline-fit-image", 40, 160, 255, ImageScaleMode::Fill);
+    full.get_mut(r).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    let covered = render_view_single(&full, page, &v, &white()).unwrap();
+    assert!(darkest(&pix) < 255, "the bare band shows some shadow from the image");
+    assert_eq!(darkest(&covered), 255, "a filled box hides its shadows");
+    // An opaque colour under the see-through image fills the box: its outline casts.
+    let (mut d, _, r) = picture("outline-see-through-image", 60, 90, 128, ImageScaleMode::Fill);
+    d.get_mut(r).unwrap().fills.insert(0, Paint::solid(Color::WHITE));
+    assert!(crate::shadow::outline_caster(&d, d.node(r).unwrap()).is_some(), "a colour under the image");
+}
+
+/// A GIF whose first frame is opaque and whose second is half transparent can show a see-through
+/// frame in the presenter: its shadows come from the frame drawn, not from its outline.
+#[test]
+fn an_animated_image_casts_its_shadows_from_its_pixels() {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    let mut bytes = Vec::new();
+    {
+        let mut enc = GifEncoder::new(&mut bytes);
+        enc.set_repeat(Repeat::Infinite).unwrap();
+        let frame = |c: [u8; 4]| {
+            image::Frame::from_parts(image::RgbaImage::from_pixel(8, 8, image::Rgba(c)), 0, 0, image::Delay::from_numer_denom_ms(100, 1))
+        };
+        enc.encode_frames([frame([255, 0, 0, 255]), frame([0, 255, 0, 0])]).unwrap();
+    }
+    let (mut d, _, r) = picture("outline-animated-image", 60, 90, 255, figcraft_color::ImageScaleMode::Fill);
+    d.images.insert("outline-animated-image".into(), figcraft_doc::ImageData::new(std::sync::Arc::new(bytes), 8, 8));
+    assert!(
+        matches!(&d.node(r).unwrap().fills[0].kind,
+            figcraft_color::PaintKind::Image(img) if crate::paint::fills_box_opaque(&d, img, 120.0, 160.0)),
+        "the first frame is opaque"
+    );
+    assert!(crate::shadow::outline_caster(&d, d.node(r).unwrap()).is_none(), "a GIF casts from the frame drawn");
+}
+
+/// Without a drop shadow there's nothing to cast: an image layer (here one faded, so it is drawn
+/// in a layer of its own) isn't looked at in full for its opacity.
+#[test]
+fn an_image_without_shadows_is_not_scanned_for_transparency() {
+    let hash = "outline-unshadowed-image";
+    let (mut d, page, r) = picture(hash, 60, 90, 255, figcraft_color::ImageScaleMode::Fill);
+    let n = d.get_mut(r).unwrap();
+    n.effects.clear();
+    n.opacity = 0.5;
+    assert!(crate::shadow::outline_caster(&d, d.node(r).unwrap()).is_none());
+    let v = View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 200 };
+    render_view_single(&d, page, &v, &white()).unwrap();
+    assert!(crate::images::known_opaque(hash).is_none(), "the image was scanned for its opacity");
+}
+
 /// A linear gradient from opaque black to black at alpha `to`.
 fn fade(to: f32) -> Vec<Paint> {
     let mut g = figcraft_color::Gradient::default_for(figcraft_color::GradientKind::Linear, Color::BLACK);

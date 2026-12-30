@@ -59,6 +59,17 @@ pub enum Command {
     Perf(PerfArgs),
 }
 
+/// `run --help` ends with this; a test runs the script in it.
+const RUN_EXAMPLE: &str = r#"Using an earlier step's result:
+  Name a step with "as"; in a later step, {"$ref": "name"} is the id that step returned.
+
+[
+  {"command": "node.create", "as": "card",
+   "params": {"type": "frame", "width": 200, "height": 100}},
+  {"command": "node.create",
+   "params": {"type": "rectangle", "parent": {"$ref": "card"}, "width": 40, "height": 40}}
+]"#;
+
 /// The folders a file subcommand may touch. Without either flag it reads and writes as the user
 /// who started it; with one, reads are allowed only inside a read or write root and writes only
 /// inside a write root, so a read root alone denies writing altogether.
@@ -109,9 +120,12 @@ pub struct DiffArgs {
 ///
 /// <OUT> is a folder: one file per top-level frame of the page. An <OUT> with an image extension,
 /// or --node, writes one file. `fig` (or an <OUT> ending in .fig) writes the whole file as .fig,
-/// experimental: other apps may not open every file. `penpot` (or an <OUT> ending in .penpot)
-/// writes the whole file as a Penpot 2.x archive. The format comes from --format, else <OUT>'s
-/// extension, else png.
+/// experimental: other apps may not open every file. `jam` (or an <OUT> ending in .jam) writes a
+/// board as a FigJam whiteboard, experimental too; a design file is refused. `penpot` (or an <OUT> ending in .penpot)
+/// writes the whole file as a Penpot 2.x archive. `mp4` (or an <OUT> ending in .mp4) writes the
+/// page's Motion timeline, or --node's part of it, as an H.264 video at --scale, and `webm` (or an
+/// <OUT> ending in .webm) as a VP9 video. The format comes from --format, else <OUT>'s extension,
+/// else png.
 #[derive(Args)]
 pub struct ExportArgs {
     /// The document to read
@@ -120,7 +134,7 @@ pub struct ExportArgs {
     /// The folder or file to write
     #[arg(short = 'o', long = "out", value_name = "OUT")]
     pub out: String,
-    /// png, jpg, svg, webp, pdf, xml (Android Vector Drawable), fig or penpot
+    /// png, jpg, svg, webp, pdf, xml (Android Vector Drawable), fig, jam, penpot, mp4 or webm (the Motion timeline)
     #[arg(long, value_name = "FORMAT", value_parser = format)]
     pub format: Option<String>,
     #[command(flatten)]
@@ -143,12 +157,15 @@ pub struct ExportArgs {
     /// PDF: write CMYK colour
     #[arg(long)]
     pub cmyk: bool,
+    /// PDF: write CMYK colour with the profile of its conversion as the output intent (implies --cmyk)
+    #[arg(long)]
+    pub output_intent: bool,
     /// Android Vector Drawable: what the format can't draw is approximated (bestEffort), left out
     /// (exact) or dropped without notes (ignore)
     #[arg(long, value_name = "bestEffort|exact|ignore", value_parser = vd_compat, default_value = "bestEffort")]
     pub vd_compat: VdCompat,
     /// Write nothing and fail (exit 1, listing why) when the export would leave out or change
-    /// content. For fig, penpot and xml, the formats that report what they can't hold
+    /// content. For fig, jam, penpot, xml, mp4 and webm, the formats that report what they can't hold
     #[arg(long)]
     pub strict: bool,
     /// Write PNGs in the folders an app project reads, at the scales it wants: flat (one file per
@@ -163,7 +180,13 @@ pub struct ExportArgs {
 impl ExportArgs {
     /// The PDF print options.
     pub fn print(&self) -> PrintSettings {
-        PrintSettings { bleed: self.bleed, crop_marks: self.crop_marks, bleed_marks: self.bleed_marks, cmyk: self.cmyk }
+        PrintSettings {
+            bleed: self.bleed,
+            crop_marks: self.crop_marks,
+            bleed_marks: self.bleed_marks,
+            cmyk: self.cmyk || self.output_intent,
+            output_intent: self.output_intent,
+        }
     }
 }
 
@@ -176,7 +199,7 @@ pub struct ScaleArg {
     pub scale: f64,
 }
 
-/// Convert by extension (.figcraft, .json, .svg, .png, .jpg, .webp, .pdf, .fig, .penpot)
+/// Convert by extension (.figcraft, .json, .svg, .png, .jpg, .webp, .pdf, .fig, .jam (boards only), .penpot)
 #[derive(Args)]
 pub struct ConvertArgs {
     /// The document to read
@@ -189,9 +212,14 @@ pub struct ConvertArgs {
     #[arg(long)]
     pub in_place: bool,
     /// Write nothing and fail (exit 1, listing why) when OUT would leave out or change content.
-    /// For .fig and .penpot, which report what they can't hold, and .figcraft, which holds everything
+    /// For .fig, .jam and .penpot, which report what they can't hold, and .figcraft, which holds everything.
+    /// With --library, also when frames stay unlinked
     #[arg(long)]
     pub strict: bool,
+    /// Enable this .figcraft library and link the frames a REST JSON import made of its components'
+    /// instances back into instances, before writing OUT (repeatable)
+    #[arg(long, value_name = "PATH", value_parser = library_path)]
+    pub library: Vec<String>,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -219,6 +247,7 @@ pub struct RenderArgs {
 /// The script is a JSON array (or JSON lines) of {"command": id, "params": {...}}, run as one
 /// all-or-nothing undo step.
 #[derive(Args)]
+#[command(after_help = RUN_EXAMPLE)]
 pub struct RunArgs {
     /// The script to run
     #[arg(value_name = "SCRIPT.json|SCRIPT.jsonl")]
@@ -233,36 +262,47 @@ pub struct RunArgs {
     #[arg(long, requires_all = ["input", "out"])]
     pub in_place: bool,
     /// Write nothing and fail (exit 1, listing why) when --out would leave out or change content.
-    /// For .fig and .penpot, which report what they can't hold, and .figcraft, which holds everything
+    /// For .fig, .jam and .penpot, which report what they can't hold, and .figcraft, which holds everything
     #[arg(long, requires = "out")]
     pub strict: bool,
     #[command(flatten)]
     pub roots: RootArgs,
 }
 
-/// List every command with its label, shortcut, undoable flag (*) and parameters
+/// List command ids and labels by prefix, or show commands with their label, shortcut, undoable
+/// flag (*) and parameters
 #[derive(Args)]
 pub struct CommandsArgs {
-    /// Print JSON
+    /// Show these commands with their parameters (exit 1 for an unknown id)
+    #[arg(value_name = "ID", conflicts_with_all = ["filter", "all"])]
+    pub ids: Vec<String>,
+    /// Every command with its parameters
+    #[arg(long)]
+    pub all: bool,
+    /// Print JSON: every command with its parameters, or the IDs given
     #[arg(long)]
     pub json: bool,
-    /// Only the commands whose id, label or parameters contain this text
+    /// Only the commands whose id or label contains this text (else whose parameters do); a few
+    /// matches show their parameters. With --all or --json, the parameters always count
     #[arg(long, value_name = "TEXT")]
     pub filter: Option<String>,
 }
 
 /// Serve MCP on stdio: the open app, headless, or attached to a running app
 ///
-/// While the ArtCraft Launcher's AI agents switch lets agents use FigCraft, each call goes to the
-/// open FigCraft window (started when it is closed), otherwise to a session without a window, which
-/// uses the automation roots or else the agent folders. Without the switch, the automation roots
-/// confine the headless session's file access and are required. A server started with --attach is
-/// confined by the app it attaches to: start that app with `figcraft --control PORT` and the same
-/// roots.
+/// Both automation roots are required, except with --attach. While agents may use FigCraft
+/// (Preferences › AI agents, or the ArtCraft Launcher's switch with the suite's AI-MCP flag), each
+/// call goes to the open FigCraft window (while it is closed, --when-closed or the app's When FigCraft
+/// is closed setting starts it, serves a session without a window, or fails), which runs it only while its
+/// agent folders lie inside the roots and otherwise refuses it with an error (no fallback to a
+/// session without a window); while agents may not use FigCraft, calls go to a session without a
+/// window confined to the roots. A server
+/// started with --attach is confined by the app it attaches to: start that app with `figcraft
+/// --control PORT` and the same roots.
 #[derive(Args)]
 pub struct McpArgs {
-    /// Deprecated, goes in a future release: plain `mcp` finds the open window while the ArtCraft
-    /// Launcher lets agents use FigCraft. Attaches to the app started with `figcraft --control
+    /// Deprecated, goes in a future release: `mcp` with the automation roots finds the open window
+    /// while agents may use FigCraft. Attaches to the app started with `figcraft --control
     /// PORT`; a bare port means 127.0.0.1:PORT. Refuses the automation roots
     #[arg(long, value_name = "PORT", value_parser = attach, conflicts_with_all = ["automation_read_root", "automation_write_root"])]
     pub attach: Option<String>,
@@ -276,7 +316,8 @@ pub struct McpArgs {
     /// How long the attached app may take over each request, in seconds (1–600; default 60)
     #[arg(long, value_name = "SECONDS", requires = "attach", value_parser = clap::value_parser!(u64).range(1..=600))]
     pub timeout: Option<u64>,
-    /// Allow a confined headless MCP session to join links on this server and publish to it (repeatable)
+    /// Allow a confined headless MCP session to join links on this server and publish to it (repeatable).
+    /// For a session an app hosts with its own certificate, add the link's pin: wss://host:port/?cert=PIN
     #[arg(long = "automation-allow-server", value_name = "URL", conflicts_with = "attach")]
     pub automation_allow_servers: Vec<String>,
     #[command(flatten)]
@@ -351,7 +392,7 @@ enum ValueError {
     Bleed,
     #[error("expected bestEffort, exact or ignore")]
     VdCompat,
-    #[error("expected png, jpg, svg, webp, pdf, xml, fig or penpot")]
+    #[error("expected png, jpg, svg, webp, pdf, xml, fig, jam, penpot, mp4 or webm")]
     Format,
     #[error("expected flat, flutter, ios or android")]
     Layout,
@@ -396,7 +437,7 @@ fn vd_compat(s: &str) -> Result<VdCompat, ValueError> {
 fn format(s: &str) -> Result<String, ValueError> {
     let f = s.to_ascii_lowercase();
     match f.as_str() {
-        "png" | "jpg" | "jpeg" | "svg" | "webp" | "pdf" | "xml" | "fig" | "penpot" => Ok(f),
+        "png" | "jpg" | "jpeg" | "svg" | "webp" | "pdf" | "xml" | "fig" | "jam" | "penpot" | "mp4" | "webm" => Ok(f),
         _ => Err(ValueError::Format),
     }
 }
@@ -405,6 +446,12 @@ fn format(s: &str) -> Result<String, ValueError> {
 fn layout(s: &str) -> Result<String, ValueError> {
     let l = s.to_ascii_lowercase();
     matches!(l.as_str(), "flat" | "flutter" | "ios" | "android").then_some(l).ok_or(ValueError::Layout)
+}
+
+/// `convert --library`: the path as `library.add` opens it (trimmed), so the check that OUT doesn't
+/// replace a library compares the file that is read.
+fn library_path(s: &str) -> Result<String, std::convert::Infallible> {
+    Ok(s.trim().to_owned())
 }
 
 fn whole_number(s: &str) -> Result<usize, ValueError> {
@@ -515,7 +562,7 @@ mod tests {
             "3mm",
             "--crop-marks",
             "--bleed-marks",
-            "--cmyk",
+            "--output-intent",
             "--vd-compat",
             "exact",
         ]) else {
@@ -525,7 +572,7 @@ mod tests {
         assert_eq!((a.scale.scale, a.page.as_deref(), a.node.as_deref()), (2.0, Some("Screens"), Some("Poster")));
         let print = a.print();
         assert!((print.bleed - 3.0 * 72.0 / 25.4).abs() < 1e-9, "{}", print.bleed);
-        assert!(print.crop_marks && print.bleed_marks && print.cmyk);
+        assert!(print.crop_marks && print.bleed_marks && print.cmyk && print.output_intent, "--output-intent implies --cmyk");
         assert_eq!(a.vd_compat, figcraft_doc::VdCompat::Exact);
         // The defaults, and `--out` for `-o`.
         let Command::Export(a) = ok(&["export", "app.figcraft", "--out=exports/"]) else { panic!("export") };
@@ -539,6 +586,14 @@ mod tests {
     fn convert_render_run_commands_perf() {
         let Command::Convert(a) = ok(&["convert", "in.svg", "out.figcraft"]) else { panic!("convert") };
         assert_eq!((a.input.as_str(), a.output.as_str()), ("in.svg", "out.figcraft"));
+        assert!(a.library.is_empty());
+        let Command::Convert(a) = ok(&["convert", "screen.json", "out.figcraft", "--library", "kit.figcraft", "--library=icons.figcraft"]) else {
+            panic!("convert")
+        };
+        assert_eq!(a.library, ["kit.figcraft", "icons.figcraft"]);
+        // Trimmed as `library.add` trims it, so OUT is checked against the file that is read.
+        let Command::Convert(a) = ok(&["convert", "screen.json", "out.figcraft", "--library", " kit.figcraft\t"]) else { panic!("convert") };
+        assert_eq!(a.library, ["kit.figcraft"]);
         let Command::Render(a) = ok(&["render", "doc.figcraft", "--out", "doc.png", "--scale=0.5", "--page", "P"]) else { panic!("render") };
         assert_eq!((a.out.as_str(), a.scale.scale, a.page.as_deref()), ("doc.png", 0.5, Some("P")));
         let Command::Run(a) = ok(&["run", "s.jsonl", "--in", "a.figcraft", "--out", "b.figcraft", "--automation-write-root", "."]) else {

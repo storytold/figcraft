@@ -10,6 +10,8 @@ impl Session {
 
     /// A session with no documents (the home screen).
     pub fn empty() -> Self {
+        // Before any pick, hover or tool tests a vector mask.
+        crate::booleans::register_mask_outline();
         Self {
             docs: Vec::new(),
             active: 0,
@@ -18,12 +20,17 @@ impl Session {
             default_props: Default::default(),
             prefs: Prefs::default(),
             prefs_unsaved: false,
+            template_store: None,
             tool: tools::ToolState { scale_anchor: (1, 1), ..tools::ToolState::default() },
             ui_requests: Vec::new(),
             ui_dark: None,
             journal: Vec::new(),
             group_depth: 0,
+            exec_depth: 0,
+            in_gesture: false,
+            stand_in_change: None,
             closed_in_group: Vec::new(),
+            closed_tabs: Vec::new(),
             recent_colors: Vec::new(),
             last_command: None,
             message: None,
@@ -31,12 +38,19 @@ impl Session {
             plugins: plugins::Runtime::default(),
             live: live::Lives::default(),
             background: background::Background::default(),
+            projects: crate::projects::Projects::default(),
             restore: crate::restore::State::default(),
+            tab_groups: crate::tab_groups::TabGroups::default(),
             events: Arc::new(events::EventLog::default()),
             pending_events: Vec::new(),
             save_gates: Vec::new(),
             agent: None,
             agent_presence: None,
+            agent_model: Default::default(),
+            vector_generating: false,
+            behind_front: false,
+            return_point: None,
+            agent_follow: None,
         }
     }
 
@@ -47,7 +61,8 @@ impl Session {
 
     /// Tell the engine the interface's theme (the UI does, every frame). The first time, a new
     /// file nothing was done to yet (the one the app opened with, made before the theme was
-    /// known) takes the theme's page colour; later changes of theme leave existing pages alone.
+    /// known) takes the theme's page colour, and so does a file without page colours of its own that
+    /// the app was started with; later changes of theme leave existing pages alone.
     pub fn set_ui_dark(&mut self, dark: bool) {
         if self.ui_dark.replace(dark).is_some() || !dark {
             return;
@@ -61,7 +76,7 @@ impl Session {
                         && matches!(n.kind, figcraft_doc::NodeKind::Page { background, .. } if background == figcraft_color::Color::DEFAULT_PAGE)
                 })
             });
-            if !(untouched && blank) {
+            if !(untouched && (blank || ds.awaits_theme)) {
                 continue;
             }
             let mut doc = (*ds.doc).clone();

@@ -81,12 +81,19 @@ fn only_a_comment_link_leaves_the_comment_tool() {
     assert!(!tool_left(crate::live::PUBLISHING, ToolId::Comment));
 }
 
-/// A local network share has edit and view-only codes, not a comment code, and says where one is.
+/// A local network share can start with its comment code shown: the session it hosts is asked for
+/// a comment secret beside the view-only one, and an access level that isn't one is refused.
 #[test]
-fn a_local_share_has_no_comment_code() {
-    let (mut s, _) = session();
-    let e = s.execute("collab.share", &json!({"via": "local", "access": "comment"})).unwrap_err().to_string();
-    assert!(e.contains("share it online for a comment code"), "{e}");
+fn a_local_share_can_show_a_comment_code() {
+    let (mut s, script) = session();
+    let r = s.execute("collab.share", &json!({"via": "local", "access": "comment"})).unwrap();
+    assert_eq!((&r["share"]["via"], &r["share"]["access"]), (&json!("local"), &json!("comment")));
+    {
+        let sc = script.lock().unwrap();
+        let [h] = sc.hosted.as_slice() else { panic!("hosted {}", sc.hosted.len()) };
+        assert!(h.short && h.view && h.comment, "edit, view-only and comment secrets");
+    }
+    s.execute("collab.stop", &json!({})).unwrap();
     let e = s.execute("collab.share", &json!({"access": "owner"})).unwrap_err().to_string();
     assert!(e.contains("\"comment\""), "{e}");
 }

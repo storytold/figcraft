@@ -21,11 +21,25 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "variable.update",
             "Edit variable",
-            "{variable, name?, description?, scopes? ([scope ids]; null or [\"ALL_SCOPES\"] = every supported property, [] = hidden from pickers), hiddenFromPublishing? (left out when the file is published as a library), codeSyntax? {WEB?, iOS?, ANDROID?: name code uses (\"\" clears)}}",
+            "{variable, name?, description?, scopes? ([scope ids]; null or [\"ALL_SCOPES\"] = every supported property, [] = hidden from pickers), hiddenFromPublishing? (left out when the file is published as a library), codeSyntax? {WEB?, iOS?, ANDROID?: name code uses (\"\" clears)}}; an inherited variable takes its name, description and scopes from the variable it extends",
             true,
             update
         ),
         spec!("variable.duplicate", "Duplicate variable", "{variable} → {id}", true, duplicate),
+        spec!(
+            "variable.copy",
+            "Copy variables",
+            "{variables [ids or names, in the order to paste them]}  → {text}: the variables (name, type, description and the value each mode shows, aliases and colour calculations resolved) as text that variable.paste reads, in this file or another",
+            false,
+            copy_variables
+        ),
+        spec!(
+            "variable.paste",
+            "Paste variables",
+            "{collection (this file's, not a library's), variables (the text variable.copy returned)}  → {ids}: a new variable per copied one; each mode takes the value of the copied mode of its name, else of the copied default mode; a name the collection has already gets \" copy\" (\" copy 2\"…)",
+            true,
+            paste_variables
+        ),
         spec!(
             "variable.move",
             "Move variables",
@@ -46,6 +60,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{descending? (Z to A)}  this file's collections by name, numbers by value; their variables keep their order",
             true,
             sort_collections
+        ),
+        spec!(
+            "variable.moveCollection",
+            "Move collection",
+            "{collection, before? (another of this file's collections; default: the end)}  the order the Variables window lists this file's collections in; copies of library collections don't move",
+            true,
+            move_collection
         ),
         spec!("variable.renameMode", "Rename mode", "{collection, mode, name}", true, rename_mode),
         spec!("variable.removeMode", "Delete mode", "{collection, mode} (a collection keeps at least one mode)", true, remove_mode),
@@ -124,11 +145,19 @@ pub(crate) fn check_modes_editable(doc: &Document, cmd: &str, collection: &str) 
     }
 }
 
+/// The most characters a variable's name keeps: a longer one is cut to this many.
+pub const NAME_MAX: usize = 500;
+
+/// A variable name with each `/`-separated group part trimmed and empty parts dropped: the name
+/// `variable.update` keeps, before it cuts a long one.
+pub fn tidy_name(name: &str) -> String {
+    name.split('/').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+}
+
 /// A variable name with each `/`-separated group part trimmed; None when nothing is left.
 pub(crate) fn clean_name(name: &str) -> Option<String> {
-    let parts: Vec<&str> = name.split('/').map(str::trim).filter(|s| !s.is_empty()).collect();
-    let out = parts.join("/");
-    (!out.is_empty()).then(|| out.chars().take(500).collect())
+    let out = tidy_name(name);
+    (!out.is_empty()).then(|| out.chars().take(NAME_MAX).collect())
 }
 
 fn update(s: &mut Session, p: &Value) -> Result<Value> {
@@ -147,6 +176,14 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => None,
     };
+    if var.extends.is_some() {
+        if p.get("description").is_some() {
+            return Err(inherited(cmd, "an inherited variable's description"));
+        }
+        if p.get("scopes").is_some() {
+            return Err(inherited(cmd, "an inherited variable's scopes"));
+        }
+    }
     let scopes = match p.get("scopes") {
         None => None,
         Some(Value::Null) => Some(None),
@@ -211,10 +248,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let vars = &doc.variables.variables;
     let pos = vars.iter().position(|x| x.id == v).or_else(|| vars.iter().position(|x| x.name == v)).ok_or_else(|| bad(cmd, "no such variable"))?;
     let mut copy = doc.variables.variables.get(pos).cloned().ok_or_else(|| bad(cmd, "no such variable"))?;
-    let taken = |n: &str| doc.variables.variables.iter().any(|x| x.collection == copy.collection && x.name == n);
-    let name = (1..1000)
-        .map(|k| if k == 1 { format!("{} copy", copy.name) } else { format!("{} copy {k}", copy.name) })
-        .find(|n| !taken(n))
+    let name = copy_name(&copy.name, |n| doc.variables.variables.iter().any(|x| x.collection == copy.collection && x.name == n))
         .ok_or_else(|| bad(cmd, "too many copies"))?;
     copy.id = doc.new_variable_id();
     copy.name = name;
@@ -224,6 +258,107 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let id = copy.id.clone();
     doc.variables.variables.insert(pos + 1, copy);
     Ok(json!({"id": id}))
+}
+
+/// The first of `<name> copy`, `<name> copy 2`… that `taken` doesn't hold.
+fn copy_name(name: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
+    (1..1000).map(|k| if k == 1 { format!("{name} copy") } else { format!("{name} copy {k}") }).find(|n| !taken(n))
+}
+
+/// The key of the list in the text `variable.copy` writes.
+const COPIED: &str = "figcraftVariables";
+
+/// At most this many variables are read from a paste.
+const MAX_PASTE: usize = 10_000;
+
+/// The copied variables in `v`: the text `variable.copy` returned (or that text read as JSON).
+fn copied(v: &Value) -> Option<Vec<Value>> {
+    let parsed;
+    let v = match v {
+        Value::String(t) => {
+            parsed = serde_json::from_str::<Value>(t).ok()?;
+            &parsed
+        }
+        v => v,
+    };
+    v.get(COPIED)?.as_array().cloned()
+}
+
+/// Whether `text` is variables `variable.copy` wrote, which `variable.paste` reads.
+pub fn is_copied_variables(text: &str) -> bool {
+    text.contains(COPIED) && copied(&Value::String(text.to_string())).is_some()
+}
+
+/// A resolved value as `variable.create` reads it.
+fn plain_value(v: &VariableValue) -> Option<Value> {
+    match v {
+        VariableValue::Color(c) => serde_json::to_value(c).ok(),
+        VariableValue::Number(x) => Some(json!(x)),
+        VariableValue::String(t) => Some(json!(t)),
+        VariableValue::Boolean(b) => Some(json!(b)),
+        VariableValue::Easing(e) => serde_json::to_value(e).ok(),
+        VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => None,
+    }
+}
+
+fn copy_variables(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "variable.copy";
+    let vars = &s.doc()?.variables;
+    let keys = get(p, "variables").and_then(Value::as_array).filter(|a| !a.is_empty()).ok_or_else(|| bad(cmd, "variables: [ids or names]"))?;
+    let mut list = Vec::with_capacity(keys.len());
+    for k in keys {
+        let v = k.as_str().and_then(|k| vars.get(k)).ok_or_else(|| bad(cmd, format!("no variable {k}")))?;
+        let coll = vars.collection_by_id(&v.collection).ok_or_else(|| bad(cmd, "variable has no collection"))?;
+        // The value each mode shows: aliases and calculations read variables the paste's file may lack.
+        let mut values = serde_json::Map::new();
+        let mut default_value = None;
+        for (i, m) in coll.modes.iter().enumerate() {
+            if let Some(value) =
+                vars.resolve(&v.id, &std::collections::BTreeMap::from([(coll.id.clone(), m.id.clone())])).and_then(|v| plain_value(&v))
+            {
+                if i == 0 {
+                    default_value = Some(value.clone());
+                }
+                values.insert(m.name.clone(), value);
+            }
+        }
+        list.push(json!({"name": v.name, "type": v.kind.id(), "description": v.description, "defaultValue": default_value, "values": values}));
+    }
+    Ok(json!({"text": json!({COPIED: list}).to_string()}))
+}
+
+fn paste_variables(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "variable.paste";
+    let c = req_string(cmd, p, "collection")?;
+    let list = get(p, "variables").and_then(copied).ok_or_else(|| bad(cmd, "variables: the text variable.copy returned"))?;
+    if list.len() > MAX_PASTE {
+        return Err(bad(cmd, format!("at most {MAX_PASTE} variables paste at once")));
+    }
+    let doc = s.doc()?;
+    let coll = doc
+        .variables
+        .collection(&c)
+        .filter(|x| !crate::library::is_remote_collection(doc, &x.id))
+        .cloned()
+        .ok_or_else(|| bad(cmd, "no such collection of this file"))?;
+    let mut ids = Vec::with_capacity(list.len());
+    for v in &list {
+        let name = v.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).ok_or_else(|| bad(cmd, "a copied variable has no name"))?;
+        let vars = &s.doc()?.variables.variables;
+        let taken = |n: &str| vars.iter().any(|x| x.collection == coll.id && x.name == n);
+        let name = if taken(name) { copy_name(name, taken).ok_or_else(|| bad(cmd, "too many copies"))? } else { name.to_owned() };
+        let copied = v.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
+        let values: serde_json::Map<String, Value> =
+            copied.iter().filter(|(k, _)| coll.modes.iter().any(|m| &m.name == *k)).map(|(k, x)| (k.clone(), x.clone())).collect();
+        let mut params = json!({"collection": coll.id, "name": name, "type": v["type"], "description": v["description"], "values": values});
+        if let Some(d) =
+            v.get("defaultValue").filter(|d| !d.is_null()).or_else(|| v.get("default").and_then(Value::as_str).and_then(|d| copied.get(d)))
+        {
+            params["value"] = d.clone();
+        }
+        ids.push(super::styles::var_create(s, &params)?["id"].clone());
+    }
+    Ok(json!({"ids": ids}))
 }
 
 /// Rearrange the variables at list positions `slots` (in list order) with `order`; each slot takes
@@ -306,18 +441,62 @@ fn sort_variables(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn sort_collections(s: &mut Session, p: &Value) -> Result<Value> {
     let descending = boolean(p, "descending").unwrap_or(false);
-    let doc = s.doc_mut()?;
-    // This file's own collections only: copies of library collections keep their places.
+    reorder_own_collections(s.doc_mut()?, |own| {
+        own.sort_by(|a, b| {
+            let o = natural_cmp(&a.name, &b.name);
+            if descending { o.reverse() } else { o }
+        });
+        Ok(())
+    })?;
+    ok()
+}
+
+/// Reorder this file's own collections with `order`, among the slots they hold: copies of library
+/// collections keep their places. Nothing changes when `order` fails.
+fn reorder_own_collections(doc: &mut Document, order: impl FnOnce(&mut Vec<Collection>) -> Result<()>) -> Result<()> {
     let slots: Vec<usize> =
         (0..doc.variables.collections.len()).filter(|&i| !crate::library::is_remote_collection(doc, &doc.variables.collections[i].id)).collect();
-    let mut own: Vec<Collection> = slots.iter().map(|&i| doc.variables.collections[i].clone()).collect();
-    own.sort_by(|a, b| {
-        let o = natural_cmp(&a.name, &b.name);
-        if descending { o.reverse() } else { o }
-    });
+    let mut own: Vec<Collection> = slots.iter().filter_map(|&i| doc.variables.collections.get(i).cloned()).collect();
+    order(&mut own)?;
     for (i, c) in slots.into_iter().zip(own) {
-        doc.variables.collections[i] = c;
+        if let Some(slot) = doc.variables.collections.get_mut(i) {
+            *slot = c;
+        }
     }
+    Ok(())
+}
+
+fn move_collection(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "variable.moveCollection";
+    let doc = s.doc_mut()?;
+    // This file's own collection, by exact id first, then by name (a name can look like another
+    // collection's id); copies of library collections have no place of their own.
+    let own = |doc: &Document, c: &str| {
+        let id = doc.variables.collection(c).map(|x| x.id.clone()).ok_or_else(|| bad(cmd, "no such collection"))?;
+        if crate::library::is_remote_collection(doc, &id) {
+            return Err(bad(cmd, format!("`{c}` is a copy of a library collection, which keeps its place")));
+        }
+        Ok(id)
+    };
+    let id = own(doc, &req_string(cmd, p, "collection")?)?;
+    let before = match string(p, "before") {
+        Some(b) => {
+            let b = own(doc, &b)?;
+            if b == id {
+                return Err(bad(cmd, "`before` can't be the collection moved"));
+            }
+            Some(b)
+        }
+        None => None,
+    };
+    // Only this file's collections change places, as in a sort.
+    reorder_own_collections(doc, |own| {
+        let from = own.iter().position(|x| x.id == id).ok_or_else(|| bad(cmd, "no such collection"))?;
+        let c = own.remove(from);
+        let at = before.and_then(|b| own.iter().position(|x| x.id == b)).unwrap_or(own.len());
+        own.insert(at, c);
+        Ok(())
+    })?;
     ok()
 }
 
@@ -397,12 +576,19 @@ fn remove_mode(s: &mut Session, p: &Value) -> Result<Value> {
     for v in doc.variables.variables.iter_mut().filter(|v| v.collection == cid) {
         v.values.remove(&mode);
     }
-    // Layers set to the deleted mode go back to the default.
-    let users: Vec<NodeId> = doc.nodes().filter(|n| n.var_modes.get(&cid) == Some(&mode)).map(|n| n.id).collect();
-    for id in users {
-        doc.get_mut(id)?.var_modes.remove(&cid);
-    }
+    clear_retired_modes(doc, &cid);
     ok()
+}
+
+/// Layers set to a mode collection `cid` no longer has go back to the mode they inherit.
+pub(crate) fn clear_retired_modes(doc: &mut Document, cid: &CollectionId) {
+    let Some(modes) = doc.variables.collection_by_id(cid).map(|c| c.modes.iter().map(|m| m.id.clone()).collect::<BTreeSet<_>>()) else { return };
+    let users: Vec<NodeId> = doc.nodes().filter(|n| n.var_modes.get(cid).is_some_and(|m| !modes.contains(m))).map(|n| n.id).collect();
+    for id in users {
+        if let Ok(n) = doc.get_mut(id) {
+            n.var_modes.remove(cid);
+        }
+    }
 }
 
 fn move_mode(s: &mut Session, p: &Value) -> Result<Value> {
@@ -496,13 +682,21 @@ pub(crate) fn forget_variables(doc: &mut Document, gone: &BTreeSet<VariableId>) 
         }
     }
     doc.variables.variables.retain(|v| !gone.contains(&v.id));
-    let users: Vec<NodeId> = doc.nodes().filter(|n| n.bound.values().any(|v| gone.contains(v))).map(|n| n.id).collect();
+    let users: Vec<NodeId> = doc.nodes().filter(|n| n.bound_variables().any(|v| gone.contains(v))).map(|n| n.id).collect();
     for id in users {
         let n = doc.get_mut(id)?;
         for (field, _) in n.bound.iter().filter(|(_, v)| gone.contains(*v)) {
             super::styles::rebind_paint_alpha(&mut n.fills, &mut n.strokes, field, false);
         }
         n.bound.retain(|_, v| !gone.contains(v));
+        // Interactions keep the timing the variables gave them.
+        n.map_interaction_variables(|v| (!gone.contains(v)).then(|| v.to_string()));
+        // Region paints keep the colours the variables gave them.
+        if let figcraft_doc::NodeKind::Vector { network } = &mut n.kind {
+            for region in network.regions.iter_mut().filter(|r| r.bound.values().any(|v| gone.contains(v))) {
+                super::styles::unbind_region(region, |v| gone.contains(v));
+            }
+        }
     }
     Ok(())
 }
@@ -566,6 +760,8 @@ pub fn sync_extensions(doc: &mut Document) {
                         v.overrides.clear();
                     }
                     v.name.clone_from(&p.name);
+                    v.description.clone_from(&p.description);
+                    v.scopes.clone_from(&p.scopes);
                     v.overrides.retain(|m| modes.contains(m));
                     let own = std::mem::take(&mut v.values);
                     v.values =
@@ -595,6 +791,7 @@ pub fn sync_extensions(doc: &mut Document) {
             && c.modes != parent.modes
         {
             c.modes = parent.modes.clone();
+            clear_retired_modes(doc, &cid);
         }
         for p in missing {
             let id = doc.new_variable_id();

@@ -10,6 +10,65 @@ if grep -rniE 'photoshop|psd|photocraft|vectorcraft|illustrator|adobe|figma' pac
   exit 1
 fi
 
+# The Linux MIME package claims FigCraft's types only, never every zip on the system: its <magic>
+# rules are evaluated directly (string matches, nested ones as "and"), no update-mime-database.
+python3 -I - <<'PYEOF'
+import io
+import xml.etree.ElementTree as ET
+import zipfile
+
+NS = {"m": "http://www.freedesktop.org/standards/shared-mime-info"}
+TYPES = ET.parse("packaging/linux/ai.storyteller.figcraft.mime.xml").getroot().findall("m:mime-type", NS)
+ZIP_SIGNATURE = b"PK\x03\x04"
+
+def value_of(match):
+    # The C-style escapes (\ooo, \xhh, \n) a string match may use.
+    return match.get("value").encode("utf-8").decode("unicode_escape").encode("latin-1")
+
+def hits(match, data):
+    assert match.get("type") == "string", "unexpected match type; extend this check"
+    value = value_of(match)
+    start, _, end = match.get("offset").partition(":")
+    found = any(data[at:at + len(value)] == value for at in range(int(start), int(end or start) + 1))
+    children = match.findall("m:match", NS)
+    return found and (not children or any(hits(child, data) for child in children))
+
+def claimed_by(data):
+    return {mime.get("type") for mime in TYPES for match in mime.findall("m:magic/m:match", NS)
+            if hits(match, data)}
+
+def zip_of(*names):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name in names:
+            archive.writestr(name, b"data")
+    return buffer.getvalue()
+
+for label, data in (
+    ("empty-entry zip", ZIP_SIGNATURE + b"\0" * 64),
+    ("plain zip", zip_of("readme.txt")),
+    ("docx", zip_of("[Content_Types].xml", "word/document.xml")),
+    ("xlsx", zip_of("[Content_Types].xml", "xl/workbook.xml")),
+    ("jar", zip_of("META-INF/MANIFEST.MF", "Main.class")),
+    ("apk", zip_of("AndroidManifest.xml", "classes.dex")),
+    ("xfig drawing", b"#FIG 3.2  Produced by xfig\n"),
+):
+    assert not claimed_by(data), f"the MIME package claims a {label}: {claimed_by(data)}"
+assert claimed_by(b"fig-kiwi\x0f\0\0\0rest") == {"application/x-fig-design"}
+assert claimed_by(b"fig-jam.\x0f\0\0\0rest") == {"application/x-jam-board"}
+for mime in TYPES:
+    for match in mime.findall("m:magic/m:match", NS):
+        assert value_of(match) != ZIP_SIGNATURE or match.findall("m:match", NS), \
+            f"{mime.get('type')} matches the bare zip signature"
+# A zip-based .fig, .jam or .sketch is claimed by its extension; being a sub-class of
+# application/zip keeps that answer when content sniffing finds a zip.
+parents = {mime.get("type"): {sub.get("type") for sub in mime.findall("m:sub-class-of", NS)}
+           for mime in TYPES}
+for name in ("application/x-fig-design", "application/x-jam-board", "application/x-sketch"):
+    assert "application/zip" in parents[name], f"{name} is not a sub-class of application/zip"
+print("FigCraft MIME package ok")
+PYEOF
+
 # The Nightly's app-side synthetic suites: the icon containers and provenance, the macOS metadata
 # and signing scripts against stand-in Apple tools, the caller contracts, and the Arch tarball. No
 # app build, no signing material and no network.

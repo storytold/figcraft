@@ -24,9 +24,10 @@ use figcraft_doc::{Document, Node, NodeId, NodeKind, Sizing, TextAutoResize};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::Error;
 use crate::change::{Change, DocProp, Entry, Json, Prop};
-use crate::replica::{Mode, Positions, Replica, create_change};
-use crate::{Error, diff};
+use crate::diff::diff_restoring;
+use crate::replica::{Mode, Positions, Replica, create_change_restoring};
 
 /// One side of a merge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +106,7 @@ impl fmt::Display for Key {
                 Entry::Image(k) => write!(f, "image/{k}"),
                 Entry::Ballot(k) => write!(f, "ballot/{k}"),
                 Entry::Timeline(k) => write!(f, "timeline/{k}"),
+                Entry::PluginData(id, k) => write!(f, "pluginData/{id}/{k}"),
             },
         }
     }
@@ -389,8 +391,12 @@ fn touching(gone: &BTreeSet<NodeId>, changes: &[Change]) -> Vec<usize> {
 /// last updated), and their conflicts.
 pub fn plan(base: &Document, branch: &Document, main: &Document) -> Result<Plan, Error> {
     let base_r = Replica::new(base.clone());
-    let b = diff(&base_r, branch)?;
-    let m = diff(&base_r, main)?;
+    // Restoring diffs: a creation merged from the other side carries its source token
+    // explicitly (zero included), so applying it here reproduces the layer's identity instead
+    // of deriving a fresh one — a branch that never held the layer has no tombstone to rejoin
+    // the token from on the server either. Derivation stays for genuinely tokenless input.
+    let b = diff_restoring(&base_r, branch)?;
+    let m = diff_restoring(&base_r, main)?;
     let mut bc: Vec<Change> = b.changes.into_iter().filter(merges).collect();
     let mut mc: Vec<Change> = m.changes.into_iter().filter(merges).collect();
     let mut conflicts = Vec::new();
@@ -549,10 +555,10 @@ impl Plan {
                 && by != from
             {
                 // `into` deleted the layer and `from`'s edits win: bring back what it deleted (as
-                // it was in the base), then `from`'s edits apply to it.
+                // it was in the base, identity and token included), then `from`'s edits apply.
                 for n in self.base.document().subtree(*id) {
                     if let Some(node) = self.base.document().node(n).filter(|_| !into.contains(n)) {
-                        batch.push(create_change(node, self.base.key(n))?);
+                        batch.push(create_change_restoring(node, self.base.key(n))?);
                     }
                 }
             }

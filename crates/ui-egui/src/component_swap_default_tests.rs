@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::layers_drag_tests::Ui;
 
-fn id(v: serde_json::Value) -> NodeId {
+pub(crate) fn id(v: serde_json::Value) -> NodeId {
     NodeId(v["id"].as_u64().unwrap())
 }
 

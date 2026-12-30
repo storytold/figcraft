@@ -86,7 +86,18 @@ fn instantiate(doc: &mut Document, comp: NodeId, parent: NodeId, x: f64) -> Opti
 }
 
 fn comment(id: u64, page: NodeId, text: &str) -> Comment {
-    Comment { id, page, x: 10.0, y: 20.0, anchor: None, first: Message::new("DST", text, 0), resolved: false, replies: Vec::new(), read_by: None }
+    Comment {
+        id,
+        page,
+        x: 10.0,
+        y: 20.0,
+        anchor: None,
+        area: None,
+        first: Message::new("DST", text, 0),
+        resolved: false,
+        replies: Vec::new(),
+        read_by: None,
+    }
 }
 
 /// A number variable in the first collection, `value` in every mode.

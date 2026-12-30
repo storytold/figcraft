@@ -87,7 +87,8 @@ fn cmd_drag_from_a_background_marks_out_nested_layers_and_cmd_click_still_picks_
     let mut s = Session::new();
     let k = scene(&mut s);
     assert_eq!(drag(&mut s, (60.0, 60.0), (110.0, 110.0), true), vec![k.in_left[0]]);
-    assert_eq!(drag(&mut s, (20.0, 400.0), (480.0, 80.0), true), sorted(vec![k.in_left[0], k.in_left[1], k.in_right]));
+    assert_eq!(drag(&mut s, (20.0, 400.0), (480.0, 60.0), true), sorted(vec![k.in_left[0], k.in_left[1], k.in_right]));
+    assert_eq!(drag(&mut s, (20.0, 400.0), (480.0, 80.0), true), vec![k.in_left[1]], "layers it only partly covers are left out");
     assert_eq!((x_of(&s, k.section), x_of(&s, k.left)), (0.0, 50.0), "nothing moved");
     assert_eq!(drag(&mut s, (300.0, 300.0), (300.0, 300.0), true), vec![k.left]);
     assert_eq!(drag(&mut s, (900.0, 500.0), (900.0, 500.0), true), vec![k.section]);
@@ -98,9 +99,9 @@ fn cmd_drag_inside_a_selected_artboard_or_section_marks_out_nested_layers_instea
     let mut s = Session::new();
     let k = scene(&mut s);
     s.execute("select.set", &json!({"ids": [k.left]})).unwrap();
-    assert_eq!(drag(&mut s, (130.0, 75.0), (90.0, 90.0), true), vec![k.in_left[0]]);
+    assert_eq!(drag(&mut s, (130.0, 65.0), (65.0, 115.0), true), vec![k.in_left[0]]);
     s.execute("select.set", &json!({"ids": [k.section]})).unwrap();
-    assert_eq!(drag(&mut s, (20.0, 400.0), (480.0, 80.0), true), sorted(vec![k.in_left[0], k.in_left[1], k.in_right]));
+    assert_eq!(drag(&mut s, (20.0, 400.0), (480.0, 60.0), true), sorted(vec![k.in_left[0], k.in_left[1], k.in_right]));
     assert_eq!((x_of(&s, k.section), x_of(&s, k.left)), (0.0, 50.0), "nothing moved");
     s.execute("select.set", &json!({"ids": [k.left]})).unwrap();
     assert_eq!(drag(&mut s, (300.0, 300.0), (300.0, 300.0), true), vec![k.left], "a Cmd click keeps the artboard");
@@ -110,6 +111,22 @@ fn cmd_drag_inside_a_selected_artboard_or_section_marks_out_nested_layers_instea
     let board = ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 400}));
     let inner = [rect(&mut s, 20.0, 20.0, board), rect(&mut s, 200.0, 200.0, board)];
     s.execute("select.set", &json!({"ids": [board]})).unwrap();
-    assert_eq!(drag(&mut s, (330.0, 30.0), (10.0, 300.0), true), sorted(inner.to_vec()), "a top-level artboard too");
+    assert_eq!(drag(&mut s, (330.0, 10.0), (10.0, 300.0), true), sorted(inner.to_vec()), "a top-level artboard too");
     assert_eq!(x_of(&s, board), 0.0);
+}
+
+#[test]
+fn a_shift_cmd_click_on_a_boards_background_toggles_the_board() {
+    let mut s = Session::new();
+    let k = scene(&mut s);
+    let click = |s: &mut Session, p: (f64, f64)| {
+        for kind in [PointerKind::Down, PointerKind::Move, PointerKind::Up] {
+            s.pointer(&PointerEvent { shift: true, ..ev(kind, p, true) }).unwrap();
+        }
+        sorted(s.selection())
+    };
+    s.execute("select.set", &json!({"ids": [k.in_right]})).unwrap();
+    assert_eq!(click(&mut s, (300.0, 300.0)), sorted(vec![k.in_right, k.left]));
+    assert_eq!(click(&mut s, (300.0, 300.0)), vec![k.in_right], "a second click takes it out");
+    assert_eq!(drag(&mut s, (20.0, 400.0), (480.0, 60.0), true), sorted(vec![k.in_left[0], k.in_left[1], k.in_right]), "a drag still marks out");
 }

@@ -25,7 +25,18 @@ pub fn missing() -> bool {
 #[cfg(target_os = "linux")]
 fn theme_has(name: &str) -> impl Fn(&str) -> bool + use<> {
     let theme = xcursor::CursorTheme::load(name);
-    move |icon| theme.load_icon(icon).and_then(|p| std::fs::read(p).ok()).is_some_and(|d| usable(&d))
+    move |icon| {
+        theme
+            .load_icon(icon)
+            .and_then(|p| match std::fs::read(&p) {
+                Ok(data) => Some(data),
+                Err(error) => {
+                    log::debug!("cursor theme: can't read {}: {error}", p.display());
+                    None
+                }
+            })
+            .is_some_and(|d| usable(&d))
+    }
 }
 
 /// Can winit show the cursor file `data`? One that doesn't parse fails there too, and one with no
@@ -59,7 +70,13 @@ fn shapes_offered(connect: impl FnOnce() -> Option<wayland_client::Connection> +
     };
     // A stalled compositor mustn't hold up startup.
     std::thread::Builder::new().name("cursor-shape-probe".into()).spawn(probe).is_ok()
-        && receive.recv_timeout(std::time::Duration::from_millis(500)).unwrap_or(false)
+        && match receive.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(offered) => offered,
+            Err(error) => {
+                log::debug!("cursor-shape probe gave no answer: {error}");
+                false
+            }
+        }
 }
 
 /// Elsewhere the system pointer always comes back.

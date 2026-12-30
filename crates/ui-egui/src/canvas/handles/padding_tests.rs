@@ -24,14 +24,15 @@ fn scene() -> (Ui, NodeId) {
     (Ui::new(s), f)
 }
 
-/// The four visible grips in paint order, without relying on the hit-test geometry.
+/// The four visible grips in paint order, without relying on the hit-test geometry: 4:1 bars in
+/// the grip colour, whatever size the zoom gives them.
 fn painted_grips(output: &egui::FullOutput) -> Vec<Rect> {
     crate::live_tests::flat(&output.shapes)
         .iter()
         .filter_map(|shape| match shape {
             egui::Shape::Rect(r)
                 if r.fill == super::PINK.gamma_multiply(0.6)
-                    && ((r.rect.width() == 16.0 && r.rect.height() == 4.0) || (r.rect.width() == 4.0 && r.rect.height() == 16.0)) =>
+                    && (r.rect.width().max(r.rect.height()) - 4.0 * r.rect.width().min(r.rect.height())).abs() < 1e-3 =>
             {
                 Some(r.rect)
             }
@@ -40,17 +41,17 @@ fn painted_grips(output: &egui::FullOutput) -> Vec<Rect> {
         .collect()
 }
 
-/// Even collapsed content boxes and reduced zoom leave each painted grip independently usable.
+/// Small frames, and frames the zoom makes small, leave each painted grip independently usable.
 #[test]
-fn tiny_frames_keep_every_painted_padding_grip_reachable() {
+fn small_frames_keep_every_painted_padding_grip_reachable() {
     for (width, height, zoom, stroke) in [
-        (300.0, 4.0, 1.0, 0.0),
-        (300.0, 6.0, 1.0, 0.0),
-        (300.0, 10.0, 1.0, 0.0),
-        (300.0, 20.0, 0.25, 0.0),
-        (300.0, 20.0, 1.0, 8.0),
-        (4.0, 200.0, 1.0, 0.0),
-        (4.0, 4.0, 0.25, 0.0),
+        (300.0, 24.0, 1.0, 0.0),
+        (300.0, 30.0, 1.0, 0.0),
+        (300.0, 30.0, 1.0, 8.0),
+        (300.0, 100.0, 0.25, 0.0),
+        (24.0, 200.0, 1.0, 0.0),
+        (24.0, 24.0, 1.0, 0.0),
+        (100.0, 100.0, 0.25, 0.0),
     ] {
         for side in 0_usize..4 {
             let (mut u, f) = scene();
@@ -81,26 +82,57 @@ fn tiny_frames_keep_every_painted_padding_grip_reachable() {
     }
 }
 
-/// A painted side grip wins over a neighbouring grip's enlarged, overlapping hit target.
+/// The grips follow the frame's size on screen: full size while it is large, smaller as zooming
+/// out shrinks it, and gone, with their targets and the gap bands, once they would cover it.
 #[test]
-fn overlapping_padding_targets_use_the_nearest_grip_for_hover_and_press() {
+fn padding_grips_shrink_with_the_zoom_and_hide_on_small_frames() {
+    let (mut u, f) = scene();
+    for _ in 0..2 {
+        u.app.run("shape.rectangle", json!({"parent": f, "width": 40, "height": 20}));
+    }
+    u.app.run("node.set", json!({"ids": [f], "props": {"gap": 100}}));
+    u.app.run("select.set", json!({"ids": [f]}));
+    // The frame is 300 x 200: its shorter side is 200 * zoom pixels on screen.
+    for (zoom, long) in [(2.0, Some(16.0)), (1.0, Some(16.0)), (0.24, Some(16.0)), (0.18, Some(12.0)), (0.15, Some(10.0)), (0.11, None), (0.02, None)]
+    {
+        u.app.session.ds_mut().unwrap().view.zoom = zoom;
+        let grips = painted_grips(&u.frame_output(vec![Event::PointerGone]));
+        match long {
+            Some(long) => {
+                assert_eq!(grips.len(), 4, "zoom {zoom}");
+                for (side, grip) in grips.iter().enumerate() {
+                    let size = if side.is_multiple_of(2) { vec2(long, long / 4.0) } else { vec2(long / 4.0, long) };
+                    assert!((grip.size() - size).length() < 1e-3, "zoom {zoom}, side {side}: {:?}", grip.size());
+                }
+            }
+            None => {
+                assert!(grips.is_empty(), "zoom {zoom}");
+                // Neither a padding grip nor the gap band takes a press.
+                let zones = al_zones(&u.app).unwrap();
+                for at in [zones.bands[0].1.center(), zones.gaps[0].rect.center()] {
+                    u.frame(vec![Event::PointerMoved(at)]);
+                    u.button(at, true);
+                    assert!(u.ctx.data(|d| d.get_temp::<Drag>(drag_id())).is_none(), "zoom {zoom}");
+                    u.button(at, false);
+                    u.app.run("select.set", json!({"ids": [f]}));
+                }
+            }
+        }
+    }
+}
+
+/// Where the targets of two grips overlap, the grip nearest the pointer takes it.
+#[test]
+fn overlapping_padding_targets_use_the_nearest_grip() {
     let (mut u, f) = scene();
     u.app.run("node.set", json!({"ids": [f], "props": {"width": 4, "height": 4, "padding": 0, "strokeWeight": 0}}));
-    let grips = painted_grips(&u.frame_output(vec![Event::PointerGone]));
-    assert_eq!(grips.len(), 4);
+    let handles = super::padding_handles(&al_zones(&u.app).unwrap().bands, 1.0);
+    let grips: Vec<Rect> = handles.iter().map(|(side, r, _)| super::padding_grip(*side, *r, 1.0)).collect();
     // On the upper part of the right bar, also inside the top grip's larger hit target.
     let point = egui::pos2(grips[1].center().x - 1.0, grips[0].center().y + 5.0);
     assert!(grips[1].contains(point));
-    let handles = super::padding_handles(&al_zones(&u.app).unwrap().bands);
     assert_eq!(handles.iter().filter(|(_, r, _)| r.contains(point)).count(), 2);
-    let output = u.frame_output(vec![Event::PointerMoved(point)]);
-    assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal);
-    let shapes = crate::live_tests::flat(&output.shapes);
-    assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r) if r.rect == grips[1] && r.fill == super::PINK)));
-    assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r) if r.rect == grips[0] && r.fill == super::PINK)));
-    u.button(point, true);
-    assert!(matches!(u.ctx.data(|d| d.get_temp::<Drag>(drag_id())), Some(Drag::Padding { side: 1, .. })));
-    u.button(point, false);
+    assert_eq!(super::padding_at(&handles, point).map(|(side, _, _)| side), Some(1));
 }
 
 #[test]

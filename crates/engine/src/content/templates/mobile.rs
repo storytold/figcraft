@@ -37,10 +37,12 @@ pub(super) fn build(k: &mut Kit) -> Result<()> {
     let (explore, first_card, explore_tabs) = explore(k, screens, &parts)?;
     let (detail, back) = detail(k, screens, &parts)?;
     let (profile, profile_tabs) = profile(k, screens, &parts)?;
+    // Named before wiring: the first wire would start an unnamed flow at Welcome.
+    k.flow(welcome, "Onboarding")?;
     for (from, to) in [(start, explore), (first_card, detail), (back, explore), (explore_tabs, profile), (profile_tabs, explore)] {
         k.link(from, to)?;
     }
-    k.flow(welcome, "Onboarding")
+    Ok(())
 }
 
 fn button(k: &mut Kit, page: NodeId) -> Result<NodeId> {

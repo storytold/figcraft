@@ -1,6 +1,8 @@
+use super::options::{HostOptions, PublishOptions};
+use super::private::{Invitation, Kept, Knock, Opened};
 use super::{
-    Access, Admin, AdminReply, Arc, ClientMsg, Code, Document, HostInfo, IpAddr, LibraryReply, LibraryReq, NO_TEAM_LIBRARIES, Peer, PluginReply,
-    PluginReq, Presence, Resume, Serialize, ServerMsg, Signal, code,
+    Access, Admin, AdminReply, ClientMsg, Code, HostInfo, LibraryReply, LibraryReq, NO_TEAM_LIBRARIES, Peer, PluginReply, PluginReq, Presence,
+    Resume, Serialize, ServerMsg, Signal, code,
 };
 
 /// The server files are shared through online unless Preferences name another: the only place
@@ -149,6 +151,10 @@ pub struct SessionInfo {
     /// invite link and WebSocket URL, which carry the view secret (`None`: everyone who joins
     /// edits, or you joined).
     pub view: Option<WayIn>,
+    /// A session this app hosts with a way in for looking and commenting
+    /// ([`HostOptions::comment`]): its invite link and WebSocket URL, which carry the comment
+    /// secret (`None`: there is none, or you joined).
+    pub comment: Option<WayIn>,
 }
 
 impl SessionInfo {
@@ -158,7 +164,7 @@ impl SessionInfo {
         match access {
             Access::Edit => Some((&self.link, &self.url)),
             Access::View => self.view.as_ref().map(|v| (v.link.as_str(), v.url.as_str())),
-            Access::Comment => None,
+            Access::Comment => self.comment.as_ref().map(|c| (c.link.as_str(), c.url.as_str())),
         }
     }
 }
@@ -199,6 +205,8 @@ pub enum Via {
     Online,
     /// From this app, to people on the same network.
     Local,
+    /// From this app, to people with an invite of their own whom you let in one by one.
+    Private,
 }
 
 /// One way into a shared file: an invite link, and the join code that stands for it.
@@ -223,6 +231,9 @@ pub struct Shared {
     pub view: Option<SharedLink>,
     /// `None`: a server older than comment links, or a share made before them.
     pub comment: Option<SharedLink>,
+    /// When the links stop opening (seconds since 1970, UTC); `None`: never.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires: Option<u64>,
 }
 
 impl Shared {
@@ -249,7 +260,8 @@ pub struct Share {
     pub via: Via,
     /// Online: the server's address as it was given (it may carry the server's key: never shown).
     pub server: String,
-    /// What the code shown lets people do.
+    /// What the code shown lets people do. Privately each invite has its own instead: ask
+    /// [`Live::shared_access`](super::Live::shared_access).
     pub access: Access,
     /// What others join with now. `None`: on its way, or (online) not shared at the moment: the
     /// file is on the server, open only to its owner.
@@ -257,6 +269,11 @@ pub struct Share {
 }
 
 impl Share {
+    /// Others can get in now: with its links, or (privately) by asking the host.
+    pub fn is_shared(&self) -> bool {
+        self.links.is_some() || self.via == Via::Private
+    }
+
     /// The way in to show: the one for [`access`](Self::access).
     fn shown(&self) -> Option<&SharedLink> {
         self.links.as_ref()?.of(self.access)
@@ -306,6 +323,35 @@ pub enum Event {
         peers: Vec<Peer>,
     },
     PeerJoined(Peer),
+    /// A private session this app hosts: everyone waiting to be let in now, and the invites that
+    /// let nobody in any more.
+    Lobby {
+        waiting: Vec<Knock>,
+        closed: Vec<u32>,
+    },
+    /// A private session this app hosts: where people on other networks reach it now, or why they
+    /// can't. `attempt` is the number [`LiveLink::outside`] gave when it was asked for: news of an
+    /// earlier attempt is out of date.
+    Outside {
+        attempt: u32,
+        result: std::result::Result<Opened, String>,
+    },
+    /// A private session this app hosts: the address people on other networks reach it at is dead
+    /// (attempt `attempt`), so no invite is to name it. [`Event::Outside`] says why once the router
+    /// was asked to close the port.
+    OutsideLost {
+        attempt: u32,
+    },
+    /// A private session this app hosts stopped letting other networks in (attempt `attempt`), and
+    /// the router didn't remove an outside port, or didn't say whether it had opened it or whose
+    /// it is now. People outside may still reach it.
+    OutsideKept {
+        attempt: u32,
+        kept: Kept,
+    },
+    /// The code of your connection to a host on its own certificate, to read to them when they let
+    /// people in one by one.
+    Code(String),
     PeerLeft(u32),
     Presence(u32, Presence),
     /// Someone's cursor chat or spotlight, or (about you) the host's [`Signal::READY`].
@@ -332,6 +378,13 @@ pub enum Event {
     Hosting(HostInfo),
     /// The server's answer to `collab.report`: kept, or why not.
     Reported(Option<String>),
+    /// The server says the team library the session's document enables as `library` (its id) was
+    /// published at `version`: when it is a library you added or checked and older here, it is
+    /// fetched at once in the background, without waiting for the next check.
+    LibraryPublished {
+        library: String,
+        version: u64,
+    },
     /// The answer to a team library request sent in the background
     /// ([`LiveLink::library_background`]) about the file behind share link `link`.
     Library {
@@ -358,17 +411,18 @@ pub enum NetRequest {
     Upload(PublishOptions),
     /// Change who else gets into `file` on the server at `server` (its address, with `?key=…`, or
     /// the file's `owner` token): revoke the links with these ids, then, to `create`, make a new
-    /// edit link and view link with their join codes ([`LiveLink::share`]).
-    Share { server: String, file: String, owner: String, revoke: Vec<String>, create: bool },
+    /// edit link and view link with their join codes ([`LiveLink::share`]), which stop opening at
+    /// `expires` (seconds since 1970; `None`: never).
+    Share { server: String, file: String, owner: String, revoke: Vec<String>, create: bool, expires: Option<u64> },
     /// Ask the server at `server` about its hosting and, with a file's owner token, manage that
     /// file ([`LiveLink::hosting`]).
     Hosting { server: String, file: String, owner: String, req: Option<Admin> },
     /// A web page or picture at `url` (`http` or `https`), for a link card's preview
     /// ([`LiveLink::web`]).
     Web { url: String },
-    /// A plugin's request to an address its manifest allows (`https`, `GET` or `HEAD`), with no
-    /// redirects followed ([`LiveLink::http`]).
-    Http { url: String, method: String },
+    /// A plugin's request to an address its manifest allows (`https`, one of its methods), with
+    /// the headers and body it checked, and no redirects followed ([`LiveLink::http`]).
+    Http { url: String, method: String, headers: Vec<(String, String)>, body: Vec<u8> },
 }
 
 impl NetRequest {
@@ -411,7 +465,10 @@ impl NetRequest {
                 a == b && f == g && x == y
             }
             (NetRequest::Web { url: a }, NetRequest::Web { url: b }) => a == b,
-            (NetRequest::Http { url: a, method: x }, NetRequest::Http { url: b, method: y }) => a == b && x == y,
+            // What a plugin sends decides the answer: only the very same request stands for it.
+            (NetRequest::Http { url: a, method: x, headers: h, body: d }, NetRequest::Http { url: b, method: y, headers: i, body: e }) => {
+                a == b && x == y && h == i && d == e
+            }
             _ => false,
         }
     }
@@ -431,6 +488,8 @@ pub enum NetReply {
     Http(std::result::Result<HttpResponse, String>),
 }
 
+/// What a link that can't host private sessions says.
+pub const NO_PRIVATE: &str = "private sessions need the desktop app or the MCP server";
 /// What a session without the network says about servers' hosting.
 pub const NO_HOSTING: &str = "publishing to a server needs the desktop app or the MCP server";
 /// What a session that doesn't fetch web pages says (the browser build, scripts without the network).
@@ -459,53 +518,6 @@ pub struct WebPage {
     pub url: String,
     pub content_type: String,
     pub body: Vec<u8>,
-}
-
-/// Which network interface a hosted session listens on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Bind {
-    /// This machine only (127.0.0.1): the default.
-    Local,
-    /// The machine's address on the local network (only when the user chooses to share there).
-    Lan,
-    /// A given interface address (e.g. a VPN's).
-    Addr(IpAddr),
-}
-
-/// What [`LiveLink::host`] needs to start a session for the open file.
-#[derive(Clone, Debug)]
-pub struct HostOptions {
-    /// `None`: the default port, or any free one when it's taken.
-    pub port: Option<u16>,
-    pub bind: Bind,
-    /// Your name (empty: the host picks one).
-    pub name: String,
-    /// The shared file (the session's authoritative copy starts from it).
-    pub doc: Arc<Document>,
-    /// Shared with a join code (`collab.share`): the session's secret is short enough to type.
-    pub short: bool,
-    /// Also make a second secret whose holders only look: they see every change, and the session
-    /// refuses theirs ([`SessionInfo::view`]).
-    pub view: bool,
-}
-
-/// What [`LiveLink::publish`] needs to put the open file on a server.
-#[derive(Clone, Debug)]
-pub struct PublishOptions {
-    /// The server's address (`ws://host:port/`, `wss://host/path/`), which may carry its key
-    /// (`?key=…`).
-    pub server: String,
-    /// The server's key, when the address doesn't carry it. Without one the file is published
-    /// as anyone may, on a server open to the public (with an owner token).
-    pub key: Option<String>,
-    /// The file's name on the server.
-    pub name: String,
-    /// Your name in the session (empty: the server picks one).
-    pub me: String,
-    pub doc: Arc<Document>,
-    /// Share the file once it is there: links and join codes for others ([`Event::Shared`];
-    /// `collab.share`).
-    pub share: bool,
 }
 
 /// The networking behind live sessions, installed by the app ([`Lives::install`]). It carries
@@ -558,8 +570,11 @@ pub trait LiveLink: Send {
         Err(NO_TEAM_LIBRARIES.into())
     }
     /// Send library requests `(link, request)` in the background, in order; each answer arrives as
-    /// [`Event::Library`]. Ignored while an earlier call's requests are still out.
-    fn library_background(&mut self, _jobs: Vec<(String, LibraryReq)>) {}
+    /// [`Event::Library`]. Ignored while an earlier call's requests are still out: then false, and
+    /// a caller that must be answered calls again later.
+    fn library_background(&mut self, _jobs: Vec<(String, LibraryReq)>) -> bool {
+        true
+    }
     /// One request to the plugin directory of the server at `server` (`ws://host:port/`, with
     /// `?key=…` to publish); waits for the answer (a few seconds at most when it can't be
     /// reached). Errors never echo the key.
@@ -570,9 +585,9 @@ pub trait LiveLink: Send {
     fn web(&mut self, _url: &str) -> std::result::Result<WebPage, String> {
         Err(NO_WEB.into())
     }
-    /// A plugin's `method` request to `url` ([`NetRequest::Http`]); waits, a few seconds at most.
-    /// The caller has checked both against the plugin's manifest.
-    fn http(&mut self, _url: &str, _method: &str) -> std::result::Result<HttpResponse, String> {
+    /// A plugin's `method` request to `url` with its `headers` and `body` ([`NetRequest::Http`]);
+    /// waits, a few seconds at most. The caller has checked them against the plugin's manifest.
+    fn http(&mut self, _url: &str, _method: &str, _headers: &[(String, String)], _body: &[u8]) -> std::result::Result<HttpResponse, String> {
         Err(NO_HTTP.into())
     }
     /// What the server at `server` says about its hosting, and with a file's owner token
@@ -588,19 +603,29 @@ pub trait LiveLink: Send {
         Err(NO_HOSTING.into())
     }
     /// See [`NetRequest::Share`]; waits for the server. Errors never echo the key or the token.
-    fn share(&mut self, _server: &str, _file: &str, _owner: &str, _revoke: &[String], _create: bool) -> std::result::Result<Option<Shared>, String> {
+    fn share(
+        &mut self,
+        _server: &str,
+        _file: &str,
+        _owner: &str,
+        _revoke: &[String],
+        _create: bool,
+        _expires: Option<u64>,
+    ) -> std::result::Result<Option<Shared>, String> {
         Err(NO_HOSTING.into())
     }
     /// Send `req` and wait for the answer (through the methods above).
     fn request(&mut self, req: NetRequest) -> NetReply {
         match req {
-            NetRequest::Share { server, file, owner, revoke, create } => NetReply::Share(self.share(&server, &file, &owner, &revoke, create)),
+            NetRequest::Share { server, file, owner, revoke, create, expires } => {
+                NetReply::Share(self.share(&server, &file, &owner, &revoke, create, expires))
+            }
             NetRequest::Plugins { server, req } => NetReply::Plugins(self.plugins(&server, req)),
             NetRequest::Library { link, req } => NetReply::Library(self.library(&link, req)),
             NetRequest::Upload(o) => NetReply::Upload(self.upload(o)),
             NetRequest::Hosting { server, file, owner, req } => NetReply::Hosting(self.hosting(&server, &file, &owner, req)),
             NetRequest::Web { url } => NetReply::Web(self.web(&url)),
-            NetRequest::Http { url, method } => NetReply::Http(self.http(&url, &method)),
+            NetRequest::Http { url, method, headers, body } => NetReply::Http(self.http(&url, &method, &headers, &body)),
         }
     }
     /// Send `req` on a thread of its own and return at once: the answer arrives as [`Event::Net`]
@@ -612,6 +637,29 @@ pub trait LiveLink: Send {
     /// disconnected and can't join again from their address while it runs. Returns at once.
     fn remove(&mut self, _session: SessionId, _client: u32) -> std::result::Result<(), String> {
         Err("removing people needs the desktop app or the MCP server".into())
+    }
+    /// A new invite, for one person, to private session `session`, which this link hosts.
+    fn invite(&mut self, _session: SessionId, _access: Access) -> std::result::Result<Invitation, String> {
+        Err(NO_PRIVATE.into())
+    }
+    /// Let people on other networks reach private session `session`, which this link hosts (or no
+    /// longer): the home router is asked for the port. Returns at once with the number of this
+    /// attempt; [`Event::Outside`] follows with the same number.
+    fn outside(&mut self, _session: SessionId, _open: bool) -> std::result::Result<u32, String> {
+        Err(NO_PRIVATE.into())
+    }
+    /// Invite `link` of private session `session` with the address people reach it at now, and as
+    /// [`Invitation::near`].
+    fn readdress(&mut self, _session: SessionId, _link: &str) -> Option<(WayIn, Option<WayIn>)> {
+        None
+    }
+    /// Let in, or turn away, who waits as `request` in private session `session`. An error says
+    /// why someone who was to be let in didn't get in (they stopped waiting, their address was
+    /// removed, the session is full), or that nothing was done: they had stopped waiting before
+    /// they were turned away (their invite stays), or the session didn't answer in time (then it
+    /// never acts on it later either).
+    fn answer(&mut self, _session: SessionId, _request: u32, _admit: bool) -> std::result::Result<(), String> {
+        Err(NO_PRIVATE.into())
     }
     /// End session `session` (stop hosting or leave); the others go on. Nothing for a session
     /// that is over already.
@@ -625,4 +673,8 @@ pub trait LiveLink: Send {
     /// Events since the last call, each with its session ([`NO_SESSION`] for answers to
     /// background requests); never blocks.
     fn poll(&mut self) -> Vec<(SessionId, Event)>;
+    /// The app is quitting and every session was left: wait, for a limited time, for what ended
+    /// sessions still have to undo elsewhere (a port on the home router). What came of it is in
+    /// the next [`poll`](Self::poll).
+    fn finish(&mut self) {}
 }

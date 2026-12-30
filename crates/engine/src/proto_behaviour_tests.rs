@@ -77,6 +77,10 @@ fn key_triggers_fire_for_their_key_or_combination() {
         assert_eq!(t.fires_on_key(key, mods), fires, "{want:?} vs {mods:?}+{key}: {why}");
     }
     assert!(!Trigger::OnClick.fires_on_key("K", none), "only key triggers take keys");
+    // A release takes the same keys, as they come up; a press is not a release nor the reverse.
+    let (press, release) = (Trigger::KeyPress { key: "Shift+K".into() }, Trigger::KeyRelease { key: "Shift+K".into() });
+    assert!(release.fires_on_key_release("K", shift) && !release.fires_on_key_release("K", none));
+    assert!(!release.fires_on_key("K", shift) && !press.fires_on_key_release("K", shift));
     // Combinations are stored in one order and read back exactly.
     for bits in 0..16u8 {
         let m = KeyMods { ctrl: bits & 1 != 0, alt: bits & 2 != 0, shift: bits & 4 != 0, cmd: bits & 8 != 0 };
