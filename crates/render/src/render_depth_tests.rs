@@ -32,7 +32,7 @@ fn pattern_of(source: NodeId) -> Paint {
 
 /// A page whose `outer`-deep chain ends in a frame filled with a pattern of another chain,
 /// `inner` deep and ending in red (kept on a second page).
-fn pattern_at_depth(outer: usize, inner: usize) -> (Document, NodeId) {
+fn pattern_at_depth(outer: usize, inner: usize) -> (Document, NodeId, NodeId) {
     let mut d = Document::new("depth");
     let page = d.first_page().unwrap();
     let sources = d.add_page("Sources");
@@ -40,7 +40,7 @@ fn pattern_at_depth(outer: usize, inner: usize) -> (Document, NodeId) {
     d.get_mut(red).unwrap().fills = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
     let (_, filled) = chain(&mut d, page, outer, false);
     d.get_mut(filled).unwrap().fills = vec![pattern_of(source)];
-    (d, page)
+    (d, page, source)
 }
 
 fn red_at_centre(pix: &Pixmap) -> bool {
@@ -55,20 +55,20 @@ fn render(d: &Document, page: NodeId) -> Pixmap {
 #[test]
 fn a_pattern_source_goes_on_from_the_depth_of_the_layer_it_fills() {
     // 200 levels, then 40 more in the pattern's source: within the cap, so the red shows.
-    let (d, page) = pattern_at_depth(200, 40);
+    let (d, page, _) = pattern_at_depth(200, 40);
     assert!(red_at_centre(&render(&d, page)));
     // 200, then 100 more: past the cap. The source used to start again at depth 0 and draw.
-    let (d, page) = pattern_at_depth(200, 100);
+    let (d, page, _) = pattern_at_depth(200, 100);
     const { assert!(200 + 100 > MAX_EXPORT_DEPTH) };
     assert!(!red_at_centre(&render(&d, page)), "the levels past the cap are not drawn");
     // A pattern at the top of the page still draws its whole source.
-    let (d, page) = pattern_at_depth(1, 100);
+    let (d, page, _) = pattern_at_depth(1, 100);
     assert!(red_at_centre(&render(&d, page)));
 }
 
 #[test]
 fn a_layer_drawn_alone_for_an_exporter_goes_on_from_the_exporters_depth() {
-    let (d, page) = pattern_at_depth(1, 100);
+    let (d, page, _) = pattern_at_depth(1, 100);
     let filled = d.node(page).unwrap().children[0];
     let view = View { origin: (0.0, 0.0), scale: 1.0, width: 100, height: 100 };
     let alone = |depth| at_layer_depth(depth, || render_alone(&d, filled, &view, Alone::Plain, false)).unwrap();
@@ -115,4 +115,12 @@ fn patterns_in_patterns_as_deep_as_the_cap_render_on_a_render_threads_stack() {
         .join()
         .unwrap();
     assert_eq!(drawn, (false, true), "rendered, and the red 750 levels down is past the cap");
+}
+
+#[test]
+fn raster_skips_a_pattern_source_that_is_already_active() {
+    let (d, page, source) = pattern_at_depth(1, 1);
+    let red = || Some(red_at_centre(&render(&d, page)));
+    assert_eq!(crate::pattern::nested_source(page.0, red), Some(true));
+    assert_eq!(crate::pattern::nested_source(source.0, red), Some(false));
 }

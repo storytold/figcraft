@@ -24,9 +24,9 @@ fn chain(d: &mut Document, parent: NodeId, levels: usize, shadowed: bool) -> (No
     (first.unwrap(), at)
 }
 
-/// The export of an `outer`-deep chain ending in a frame filled with a pattern of another chain,
+/// An `outer`-deep chain ending in a frame filled with a pattern of another chain,
 /// `inner` deep and ending in red.
-fn export(outer: usize, inner: usize, shadowed: bool) -> String {
+fn fixture(outer: usize, inner: usize, shadowed: bool) -> (Document, NodeId, NodeId) {
     let mut d = Document::new("depth");
     let page = d.first_page().unwrap();
     let sources = d.add_page("Sources");
@@ -34,6 +34,11 @@ fn export(outer: usize, inner: usize, shadowed: bool) -> String {
     d.get_mut(red).unwrap().fills = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
     let (root, filled) = chain(&mut d, page, outer, false);
     d.get_mut(filled).unwrap().fills = vec![Paint { kind: PaintKind::Pattern(PatternPaint::new(source.0)), ..Paint::solid(Color::WHITE) }];
+    (d, root, source)
+}
+
+fn export(outer: usize, inner: usize, shadowed: bool) -> String {
+    let (d, root, _) = fixture(outer, inner, shadowed);
     export_svg(&d, &[root], &SvgOptions::default()).unwrap()
 }
 
@@ -59,4 +64,12 @@ fn a_pattern_cell_drawn_as_an_image_goes_on_from_the_layers_depth() {
     // A source with effects is drawn by the renderer as an image of the cell.
     assert!(red_image(&export(1, 100, true)));
     assert!(!red_image(&export(200, 100, true)), "the renderer counts from the exporter's depth");
+}
+
+#[test]
+fn svg_skips_a_pattern_source_that_is_already_active() {
+    let (d, root, source) = fixture(1, 1, false);
+    let red = || Some(export_svg(&d, &[root], &SvgOptions::default()).unwrap().contains("#FF0000"));
+    assert_eq!(figcraft_render::pattern::nested_source(root.0, red), Some(true));
+    assert_eq!(figcraft_render::pattern::nested_source(source.0, red), Some(false));
 }
