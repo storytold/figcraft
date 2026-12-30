@@ -178,6 +178,76 @@ fn an_edited_text_in_a_nested_instance_survives_a_fig_round_trip() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// #4339: a Button inside a Row instance selects its own icon. The shapes are built here
+/// so a stale layer name cannot hide a swap back to the default.
+#[test]
+fn a_nested_icon_property_survives_a_fig_round_trip() {
+    nested_icon_round_trip(true);
+}
+
+/// A direct swap overrides the bound icon on this layer, leaving the property alone.
+#[test]
+fn a_direct_swap_of_a_bound_icon_survives_a_fig_round_trip() {
+    nested_icon_round_trip(false);
+}
+
+fn nested_icon_round_trip(set_property: bool) {
+    let mut s = Session::empty();
+    s.execute("file.new", &json!({})).unwrap();
+    let mut component = |name: &str, children: Value| {
+        id(&s.execute("node.create", &json!({"type": "component", "name": name, "width": 24, "height": 24, "children": children})).unwrap())
+    };
+    let square = component("Square", json!([{"type": "rectangle", "width": 16, "height": 16}]));
+    let circle = component("Circle", json!([{"type": "ellipse", "width": 16, "height": 16}]));
+    let button = component("Button", json!([]));
+    let row = component("Row", json!([]));
+    let toolbar = component("Toolbar", json!([]));
+    let icon = id(&s.execute("instance.create", &json!({"component": square, "parent": button})).unwrap());
+    s.execute("component.addProperty", &json!({"id": button, "layer": icon, "name": "Icon", "type": "instanceSwap", "default": square})).unwrap();
+    s.execute("instance.create", &json!({"component": button, "parent": row})).unwrap();
+    let placed = id(&s.execute("instance.create", &json!({"component": row, "parent": toolbar})).unwrap());
+    let nested = s.doc().unwrap().node(figcraft_doc::NodeId(placed)).unwrap().children[0];
+    if set_property {
+        s.execute("instance.setProperties", &json!({"ids": [nested.0], "properties": {"Icon": circle}})).unwrap();
+    } else {
+        let icon = s.doc().unwrap().node(nested).unwrap().children[0];
+        s.execute("instance.swap", &json!({"ids": [icon.0], "component": circle})).unwrap();
+    }
+
+    // In a copy of the toolbar, hide only the shape inside the chosen icon.
+    let copy = id(&s.execute("instance.create", &json!({"component": toolbar})).unwrap());
+    let doc = s.doc().unwrap();
+    let glyph = doc.subtree(figcraft_doc::NodeId(copy)).into_iter().find(|i| matches!(doc.node(*i).unwrap().kind, NodeKind::Ellipse { .. })).unwrap();
+    s.execute("node.set", &json!({"ids": [glyph.0], "props": {"visible": false}})).unwrap();
+
+    let check = |doc: &Document| {
+        let main = |name: &str| doc.nodes().find(|n| n.name == name && matches!(n.kind, NodeKind::Component { .. })).unwrap();
+        let toolbar = main("Toolbar");
+        let copy = doc.nodes().find(|n| matches!(n.kind, NodeKind::Instance { component, .. } if component == toolbar.id)).unwrap();
+        let child = |n: &figcraft_doc::Node| doc.node(n.children[0]).unwrap();
+        for (row, expected, visible) in
+            [(main("Row"), main("Square"), true), (child(toolbar), main("Circle"), true), (child(copy), main("Circle"), false)]
+        {
+            let button = child(row);
+            let NodeKind::Instance { props, .. } = &button.kind else { panic!("expected a button instance") };
+            let selected = if set_property { expected } else { main("Square") };
+            assert_eq!(props["Icon"], selected.id.0);
+            let icon = child(button);
+            assert!(matches!(icon.kind, NodeKind::Instance { component, .. } if component == expected.id));
+            assert_eq!(child(icon).kind.type_name(), child(expected).kind.type_name());
+            assert_eq!(child(icon).visible, visible);
+        }
+        copy.id
+    };
+    check(s.doc().unwrap());
+    let (bytes, warnings) = figcraft_format::fig::export(s.doc().unwrap(), None).unwrap();
+    let mut reopened = crate::cmd::file::load_fig(&bytes, "nested-icon").unwrap().unwrap().doc;
+    let copy = check(&reopened);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    crate::components::sync_instance(&mut reopened, copy);
+    check(&reopened);
+}
+
 /// #2045: only a `.fig` file marks an instance layer without its main's binding as edited. A REST
 /// API file that doesn't list an instance layer's bindings opens with the layer still following
 /// the instance's property.

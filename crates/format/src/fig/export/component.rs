@@ -222,7 +222,7 @@ impl<'d> Exporter<'d> {
             let (mut mine, mut theirs) = (Vec::new(), Vec::new());
             self.layer(d, doc.node(parent), &mut mine, true);
             self.layer(src, src.parent.and_then(|p| doc.node(p)), &mut theirs, true);
-            // A text or visibility bound to a component property and edited on this layer keeps the
+            // Text, visibility or a symbol bound to a component property but edited here keeps the
             // edit over the property's value (#2045). A reader gives every bound layer the value, so
             // where the two differ the row drops that binding: the layer opens as edited, while the
             // instances' values and the other layers bound to it stay as they are. The binding can
@@ -231,6 +231,7 @@ impl<'d> Exporter<'d> {
             let shows = |l: &Node, field: &str| match (field, &l.kind) {
                 ("characters", NodeKind::Text(t)) => Some(Value::String(t.characters.clone())),
                 ("visible", _) => Some(Value::Bool(l.visible)),
+                ("mainComponent", NodeKind::Instance { component, .. }) => Some(Value::from(component.0)),
                 _ => None,
             };
             let bindings = self.bindings(src);
@@ -249,7 +250,8 @@ impl<'d> Exporter<'d> {
                 .filter(|(f, b, p)| {
                     let owner = self.component_of(b);
                     let set = enclosing.iter().find(|(c, _)| Some(*c) == owner).and_then(|(_, values)| values.get(*p)).cloned();
-                    d.overrides.contains(*f) && shows(d, f).is_some_and(|v| Some(v) != set.or_else(|| shows(src, f)))
+                    let override_key = if *f == "mainComponent" { "component" } else { *f };
+                    d.overrides.contains(override_key) && shows(d, f).is_some_and(|v| Some(v) != set.or_else(|| shows(src, f)))
                 })
                 .map(|(f, _, _)| *f)
                 .collect();
@@ -279,6 +281,16 @@ impl<'d> Exporter<'d> {
                 if matches!(*k, "parameterConsumptionMap" | "componentPropRefs") && !mine.iter().any(|(mk, _)| *mk == *k) {
                     mine.push((*k, v.clone()));
                 }
+            }
+            // A bound icon takes its value from the enclosing instance's property, even when
+            // its own override names a different symbol (#4339). A row replaces the whole list,
+            // so keep the other assignments, including inherited slot content.
+            if let (NodeKind::Instance { component, props }, NodeKind::Instance { component: was, props: old }) = (&d.kind, &src.kind)
+                && (component != was || props != old)
+            {
+                let slots = if component == was && !self.instance_slots.contains_key(&d.id) { src.id } else { d.id };
+                mine.push(("componentPropAssignments", arr(self.assignments(slots, *component, props))));
+                theirs.push(("componentPropAssignments", arr(self.assignments(src.id, *was, old))));
             }
             // A nested instance swapped for another component.
             let swap = match (&d.kind, &src.kind) {
@@ -359,6 +371,16 @@ impl<'d> Exporter<'d> {
         if !derived.is_empty() {
             f.push(("derivedSymbolData", arr(derived)));
         }
+        let assignments = self.assignments(n.id, main, props);
+        if !assignments.is_empty() {
+            f.push(("componentPropAssignments", arr(assignments)));
+        }
+        if n.children.iter().filter_map(|c| doc.node(*c)).any(|c| c.source.is_none() && !self.private_layers.contains(&c.id)) {
+            self.warn("instance layers that don't come from their main component were left out");
+        }
+    }
+
+    fn assignments(&self, instance: NodeId, main: NodeId, props: &BTreeMap<String, Value>) -> Vec<Kv<'static>> {
         let mut assignments = Vec::new();
         for (name, v) in props {
             let (ty, value, var) = match v {
@@ -379,8 +401,8 @@ impl<'d> Exporter<'d> {
         // A slot whose content is this instance's own names the private frame that holds it. The
         // frame's GUID was reserved in `assign`; the importer resolves the property definition
         // (a variant's copy included) and expands the frame's layers into the instance's slot.
-        for slot in self.instance_slots.get(&n.id).cloned().unwrap_or_default() {
-            let Some(info) = self.slot_frames.get(&slot) else { continue };
+        for slot in self.instance_slots.get(&instance).into_iter().flatten() {
+            let Some(info) = self.slot_frames.get(slot) else { continue };
             assignments.push(o(vec![
                 ("defID", guid(AUX, info.def)),
                 ("value", o(Vec::new())),
@@ -394,12 +416,7 @@ impl<'d> Exporter<'d> {
                 ),
             ]));
         }
-        if !assignments.is_empty() {
-            f.push(("componentPropAssignments", arr(assignments)));
-        }
-        if n.children.iter().filter_map(|c| doc.node(*c)).any(|c| c.source.is_none() && !self.private_layers.contains(&c.id)) {
-            self.warn("instance layers that don't come from their main component were left out");
-        }
+        assignments
     }
 
     /// A changed list-style link is at the instance row's scale (1), not the inherited main's.
@@ -466,14 +483,30 @@ impl<'d> Exporter<'d> {
             return None;
         }
         let doc = self.doc;
-        let nested = doc.ancestors(d.id).into_iter().take_while(|a| *a != inst).filter_map(|a| doc.node(a)).find_map(|a| match &a.kind {
-            NodeKind::Instance { component, .. } => Some((a, *component)),
-            _ => None,
-        });
-        let (outer, component) = nested?;
+        let enclosing = |id| {
+            doc.ancestors(id).into_iter().take_while(|a| *a != inst).filter_map(|a| doc.node(a)).find_map(|a| match &a.kind {
+                NodeKind::Instance { component, .. } => Some((a, *component)),
+                _ => None,
+            })
+        };
+        let (mut outer, component) = enclosing(d.id)?;
         let mut p = self.layer_path(outer, inst, main, depth + 1)?;
-        p.extend(self.path_in(src, component, 0)?);
-        Some(p)
+        // A copy of a swapped instance can point to the copy in its main before reaching
+        // the replacement's own layer. Follow only matching instance/source pairs.
+        let mut source = src;
+        for _ in 0..=32 {
+            if let Some(suffix) = self.path_in(source, component, 0) {
+                p.extend(suffix);
+                return Some(p);
+            }
+            let (owner, target) = enclosing(source)?;
+            if outer.source != Some(owner.id) || target != component {
+                return None;
+            }
+            outer = owner;
+            source = doc.node(source)?.source?;
+        }
+        None
     }
 
     /// The id path of layer `s` inside component `comp`: `s` itself, or through the nested
