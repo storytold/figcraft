@@ -303,3 +303,30 @@ fn shapes_on_a_filled_spot_stay_together_without_holes() {
     assert_eq!(both.regions.len(), 2);
     assert!(both.fill_contains(Point::new(80.0, 80.0)) && hole.fill_contains(Point::new(80.0, 80.0)));
 }
+
+/// A hole filled by a region of its own comes apart once that region draws nothing, and a dot in it
+/// is then a piece like any other.
+#[test]
+fn a_hole_whose_own_region_draws_nothing_comes_apart() {
+    let painted = Paint::solid(figcraft_color::Color::DEFAULT_SHAPE);
+    let hidden = Paint { visible: false, ..painted.clone() };
+    let cases = [
+        ("its layer's fills", None, true),
+        ("a fill", Some(vec![painted]), true),
+        ("no fill", Some(vec![]), false),
+        ("a hidden fill", Some(vec![hidden]), false),
+    ];
+    for (case, fills, filled) in cases {
+        let mut n = VectorNetwork::default();
+        let (outer, hole) = (square(&mut n, 0.0, 0.0, 100.0), square(&mut n, 20.0, 20.0, 60.0));
+        n.regions.push(Region { loops: vec![outer, hole.clone()], winding: WindingRule::EvenOdd, ..Default::default() });
+        n.regions.push(Region { loops: vec![hole], fills, ..Default::default() });
+        assert_eq!(n.islands().len(), 1, "{case}: a hole stays with its shape");
+        let widths = |pieces: Vec<VectorNetwork>| pieces.iter().filter_map(|p| p.bounds()).map(|b| b.width()).collect::<Vec<_>>();
+        assert_eq!(widths(n.without_holes()), if filled { vec![100.0] } else { vec![100.0, 60.0] }, "{case}");
+
+        let dot = square(&mut n, 40.0, 40.0, 20.0);
+        n.regions.push(Region { loops: vec![dot], ..Default::default() });
+        assert_eq!(widths(n.islands()), if filled { vec![100.0] } else { vec![100.0, 20.0] }, "{case}, with a dot");
+    }
+}

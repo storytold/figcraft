@@ -12,7 +12,8 @@
 //! - pieces that fill the same spot, in one region or in two.
 //!
 //! Each region is taken as filled on its own by its own rule, as the renderer fills a vector whose
-//! regions have paints or a paint frame of their own. Once pieces with crossing loops are joined,
+//! regions have paints or a paint frame of their own; one whose fills were removed or hidden leaves
+//! its spot empty. Once pieces with crossing loops are joined,
 //! the rest nest: each lies wholly inside or outside every loop of the others. They are placed
 //! outermost first, each read at one of its own points, so neither the order of the loops nor the
 //! size of the shapes changes the result. The reading is exact for loops that don't cross
@@ -254,8 +255,10 @@ impl VectorNetwork {
                     *windings.entry((l.region, sets.find(l.piece))).or_insert(0) += w;
                 }
             }
+            // A region that draws nothing counts only for the pieces of its own loops.
+            let counts = |r: usize| self.region_draws(r) || loops.iter().any(|l| l.piece == piece && l.region == r);
             let filling: Vec<usize> =
-                windings.into_iter().map(|((r, g), w)| (r, g, w)).filter(|(r, _, w)| self.region_fills(*r, *w)).map(|(_, g, _)| g).collect();
+                windings.into_iter().filter(|((r, _), w)| self.region_fills(*r, *w) && counts(*r)).map(|((_, g), _)| g).collect();
             // None: the piece is drawn in an empty spot and stands alone. One: it is a hole in that
             // group's fill or lies on it, and only together do they draw the same. (Placed groups
             // never fill a spot twice, so there is no more than one.)
@@ -276,6 +279,12 @@ impl VectorNetwork {
         if even_odd { winding % 2 != 0 } else { winding != 0 }
     }
 
+    /// Whether region `r` has something to draw: its fills weren't all removed or hidden.
+    fn region_draws(&self, r: usize) -> bool {
+        let own_fills = self.regions.get(r).and_then(|r| r.fills.as_ref());
+        own_fills.is_none_or(|fills| fills.iter().any(|paint| paint.visible))
+    }
+
     /// Whether `piece`, which lies on a filled spot, leaves the inside of each of its loops empty.
     /// Only the `placed` pieces count: one deeper in the hole doesn't fill it.
     fn is_hole(&self, piece: usize, loops: &[FillLoop], placed: &[bool]) -> bool {
@@ -286,7 +295,7 @@ impl VectorNetwork {
             for l in loops.iter().filter(counted).filter(|l| l.bbox.contains(inside)) {
                 *windings.entry(l.region).or_insert(0) += l.path.winding(inside);
             }
-            windings.into_iter().all(|(r, winding)| !self.region_fills(r, winding))
+            windings.into_iter().all(|(r, winding)| !self.region_fills(r, winding) || !self.region_draws(r))
         })
     }
 }
