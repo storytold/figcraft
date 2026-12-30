@@ -63,6 +63,8 @@ pub(crate) struct Exporter<'a> {
     /// pattern fills have walked: what keeps one export's repeated work within a budget.
     pub(crate) backdrop_px: std::rc::Rc<std::cell::Cell<u64>>,
     pub(crate) pattern_layers: std::rc::Rc<std::cell::Cell<u64>>,
+    /// Whether a layer's backdrop effect was left out because the budget was spent.
+    pub(crate) backdrop_left_out: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 /// Most pixels the backdrop renders of one export may total (a few hundred full-size glass or
@@ -313,6 +315,7 @@ impl<'a> Exporter<'a> {
             images: HashMap::new(),
             backdrop_px: Default::default(),
             pattern_layers: Default::default(),
+            backdrop_left_out: Default::default(),
         }
     }
 

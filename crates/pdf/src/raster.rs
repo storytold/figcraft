@@ -154,6 +154,7 @@ impl Exporter<'_> {
         let pixels = (u64::from(view.width) + padding).saturating_mul(u64::from(view.height) + padding);
         let used = self.backdrop_px.get().saturating_add(pixels);
         if used > crate::draw::MAX_BACKDROP_PIXELS {
+            self.backdrop_left_out.set(true);
             return false;
         }
         self.backdrop_px.set(used);

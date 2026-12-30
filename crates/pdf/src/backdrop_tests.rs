@@ -101,6 +101,10 @@ fn backdrop_renders_stop_once_the_export_budget_is_spent() {
     ex.page_rect = b;
     ex.page_ids = vec![f];
     assert!(ex.backdrop_pixels(pane).is_some());
-    ex.backdrop_px.set(crate::draw::MAX_BACKDROP_PIXELS);
+    let charged = ex.backdrop_px.get();
+    assert!(charged > 0, "a backdrop render uses some of the budget");
+    // Room for all but one pixel of a second, identical render.
+    ex.backdrop_px.set(crate::draw::MAX_BACKDROP_PIXELS - charged + 1);
     assert!(ex.backdrop_pixels(pane).is_none(), "no more backdrop renders once the budget is used");
+    assert!(ex.backdrop_left_out.get(), "the export records that a backdrop effect was left out");
 }

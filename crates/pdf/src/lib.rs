@@ -160,7 +160,7 @@ pub fn export_groups(doc: &Document, groups: &[Vec<NodeId>], opts: &PdfOptions) 
     // Both writer attempts spend the same three allowances, even if a backend
     // failure interrupts the first one. A missing raster cannot be fixed by fonts.
     let work = ExportWork::default();
-    figcraft_render::pattern::with_raster_budget(draw::MAX_PATTERN_LAYERS, || {
+    let out = figcraft_render::pattern::with_raster_budget(draw::MAX_PATTERN_LAYERS, || {
         let write = |options: &PdfOptions| craft_pdf::write::guard(|| write_inner(doc, &pages, options, &work));
         match write(opts) {
             Err(e) if !opts.outline_text && !figcraft_render::pattern::raster_refused() => {
@@ -170,7 +170,11 @@ pub fn export_groups(doc: &Document, groups: &[Vec<NodeId>], opts: &PdfOptions) 
             r => r,
         }
     })
-    .ok_or_else(|| PdfError::Write("raster pattern work limit exceeded".into()))?
+    .ok_or_else(|| PdfError::Write("raster pattern work limit exceeded".into()))?;
+    if work.backdrop_left_out.get() {
+        log::warn!("PDF export: backdrop effects past the export's render budget were left out");
+    }
+    out
 }
 
 /// Longest hyperlink kept (bytes).
@@ -201,6 +205,7 @@ fn rect_finite(r: Rect) -> bool {
 struct ExportWork {
     backdrop: std::rc::Rc<std::cell::Cell<u64>>,
     patterns: std::rc::Rc<std::cell::Cell<u64>>,
+    backdrop_left_out: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions, work: &ExportWork) -> Result<Vec<u8>, PdfError> {
@@ -219,6 +224,7 @@ fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions,
     let mut ex = draw::Exporter::new(doc, opts);
     ex.backdrop_px = work.backdrop.clone();
     ex.pattern_layers = work.patterns.clone();
+    ex.backdrop_left_out = work.backdrop_left_out.clone();
     for (ids, b) in pages {
         // Zero-area nodes (a line, an empty group) still get a (tiny) page.
         let (w, h) = (b.width().max(1.0), b.height().max(1.0));

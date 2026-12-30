@@ -150,6 +150,13 @@ impl Exporter<'_> {
         let bled = self.bleed_root.and_then(|(r, b)| with_bleed(self.doc, r, b));
         let doc = bled.as_ref().unwrap_or(self.doc);
         let view = self.raster_view(figcraft_render::raster_bounds(doc, id)?)?;
+        // The least this render charges (its own area, twice): when even that no longer fits, skip
+        // the scope scans below, so layers past the allowance stop walking the scene.
+        let least = u64::from(view.width).saturating_mul(u64::from(view.height)).saturating_mul(2);
+        if self.backdrop_px.get().saturating_add(least) > crate::draw::MAX_BACKDROP_PIXELS {
+            self.backdrop_left_out.set(true);
+            return None;
+        }
         let roots = self.scopes.last().map_or_else(|| self.page_ids.clone(), Scope::layers);
         // In a scope, a background blur or glass reads what lies under the scope through every
         // scope it is in, as on the canvas (not in soft masks or pattern tiles, which the PDF draws
@@ -190,6 +197,7 @@ impl Exporter<'_> {
         let pixels = u64::from(around.width).saturating_mul(u64::from(around.height)).saturating_mul(passes);
         let used = self.backdrop_px.get().saturating_add(pixels);
         if used > crate::draw::MAX_BACKDROP_PIXELS {
+            self.backdrop_left_out.set(true);
             return None;
         }
         self.backdrop_px.set(used);
