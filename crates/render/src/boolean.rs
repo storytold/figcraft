@@ -235,6 +235,11 @@ const MAX_RETAINED_PREFIX_ELEMENTS: usize = 4_000_000;
 /// The fold of two or more `operands` from the longest cached prefix (`keys`: [`fold_keys`]); the
 /// steps it computes count against one [`FoldBudget`].
 fn fold_from_cache(operands: &[(BezPath, BoolOp)], keys: &[u64]) -> Result<BezPath, PathOpsError> {
+    fold_from_cache_retaining(operands, keys, MAX_RETAINED_PREFIX_ELEMENTS)
+}
+
+/// [`fold_from_cache`], keeping prefixes while they hold at most `allowance` path elements together.
+fn fold_from_cache_retaining(operands: &[(BezPath, BoolOp)], keys: &[u64], allowance: usize) -> Result<BezPath, PathOpsError> {
     let hit = {
         let mut c = locked(cache());
         keys.iter().enumerate().skip(1).rev().find_map(|(i, k)| c.get(*k).map(|p| (i, p)))
@@ -259,7 +264,7 @@ fn fold_from_cache(operands: &[(BezPath, BoolOp)], keys: &[u64]) -> Result<BezPa
         budget.spend(&acc, p)?;
         acc = figcraft_pathops::boolean_step(&acc, p, *op)?;
         retained = retained.saturating_add(acc.elements().len());
-        if retained <= MAX_RETAINED_PREFIX_ELEMENTS || i == last {
+        if retained <= allowance || i == last {
             fresh.push((*key, Arc::new(acc.clone())));
         }
     }
@@ -268,4 +273,26 @@ fn fold_from_cache(operands: &[(BezPath, BoolOp)], keys: &[u64]) -> Result<BezPa
         c.insert(k, p);
     }
     Ok(acc)
+}
+
+#[cfg(test)]
+#[test]
+fn a_fold_past_the_prefix_allowance_keeps_only_its_result() {
+    use figcraft_geom::kurbo::Shape;
+    // Disjoint squares of sizes no other test folds, so no cache entry is shared with one.
+    let square = |i: usize| figcraft_geom::Rect::new(100.0 * i as f64, 0.0, 100.0 * i as f64 + 7.0 + 0.0137 * i as f64, 7.0).to_path(0.1);
+    let mut operands: Vec<(BezPath, BoolOp)> = (0..5).map(|i| (square(i), BoolOp::Union)).collect();
+    let steps = |operands: &[(BezPath, BoolOp)]| {
+        let before = boolean_steps();
+        let out = fold_from_cache_retaining(operands, &fold_keys(operands), 0).unwrap();
+        (boolean_steps() - before, out)
+    };
+    let (n, folded) = steps(&operands);
+    let area: f64 = operands.iter().map(|(p, _)| p.area().abs()).sum();
+    assert_eq!(n, 4, "the first time: every operand above the bottom one");
+    assert!((folded.area().abs() - area).abs() < 1e-3, "the result is the union of the squares: {}", folded.area());
+    assert_eq!(steps(&operands).0, 0, "the result is kept");
+    // Only the result was kept: a new top operand recombines from the bottom.
+    operands[4].0 = figcraft_geom::Rect::new(400.0, 0.0, 407.5, 7.0).to_path(0.1);
+    assert_eq!(steps(&operands).0, 4, "no intermediate prefix was kept");
 }

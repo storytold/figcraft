@@ -60,14 +60,14 @@ pub fn nested_source<T>(source: u64, f: impl FnOnce() -> Option<T>) -> Option<T>
 #[cfg(test)]
 #[test]
 fn source_and_depth_are_restored_after_an_unwind() {
-    let failed: std::thread::Result<Option<()>> = std::panic::catch_unwind(|| {
-        nested_source(1, || {
-            assert!(nested_source(1, || Some(())).is_none());
-            std::panic::resume_unwind(Box::new(()))
-        })
-    });
+    // A source already being drawn draws nothing; a different one nests (checked outside the
+    // unwind below, where a failed assertion would count as the unwind).
+    assert_eq!(nested_source(1, || Some(nested_source(1, || Some(())).is_none())), Some(true));
+    assert_eq!(nested_source(1, || nested_source(2, || Some(()))), Some(()));
+    let failed: std::thread::Result<Option<()>> = std::panic::catch_unwind(|| nested_source(1, || std::panic::resume_unwind(Box::new(()))));
     assert!(failed.is_err());
     assert_eq!(DEPTH.with(Cell::get), 0);
+    assert!(ACTIVE.with(|a| a.borrow().is_empty()));
     assert_eq!(nested_source(1, || Some(2)), Some(2));
 }
 
