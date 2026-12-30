@@ -132,7 +132,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "frame.addBeside",
             "Add frame beside",
-            "{id? (a frame placed on the page; default: the one selected), empty? (true: an empty frame of its size instead of a copy)} → {id}  the copy (edit.duplicate) or empty frame goes to its right and is selected: at the gap to its nearest neighbour in its row (right side first, else 100), the layers to its right that share its row moving right by its width plus that gap; or, when the gap on its right is at least as wide as the frame, inside it at the spacing of the frames around (at most 100), those layers moving only by what is missing; one undo step",
+            "{id? (a frame placed on the page; default: the one selected), empty? (true: an empty frame of its size instead of a copy)} → {id}  the copy (edit.duplicate) or empty frame goes to its right and is selected: at the gap to its nearest neighbour in its row (right side first, else 100), the layers to its right that share its row moving right by its width plus that gap; or, when the gap on its right is at least as wide as the frame, inside it at the spacing of the frames around (at most 100), or centred there with at least half that spacing, those layers moving only by what is missing for less; one undo step",
             true,
             add_beside
         ),
@@ -204,7 +204,8 @@ struct Room {
 }
 
 /// The room for a copy of the frame at `b` to its right. In a gap at least as wide as the frame the
-/// copy takes the spacing of the `frames` around it, and the `row` moves only by what is missing.
+/// copy takes the spacing of the `frames` around it, or down to half of that where it then fits;
+/// else the `row` moves only by what is missing.
 fn room_beside(b: figcraft_geom::Rect, row: &[figcraft_geom::Rect], frames: &[figcraft_geom::Rect]) -> Room {
     const DEFAULT: f64 = 100.0;
     let left_gap = |of: &[figcraft_geom::Rect]| of.iter().filter(|r| r.x1 <= b.x0).map(|r| b.x0 - r.x1).min_by(f64::total_cmp);
@@ -218,7 +219,10 @@ fn room_beside(b: figcraft_geom::Rect, row: &[figcraft_geom::Rect], frames: &[fi
     // Between the next two frames on the right: `next` may be another layer close to one of them.
     let next_frame = frames.iter().filter(|r| r.x0 >= b.x1).min_by(|p, q| p.x0.total_cmp(&q.x0));
     let past_next = next_frame.and_then(|f| frames.iter().filter(|r| r.x0 >= f.x1).map(|r| r.x0 - f.x1).min_by(f64::total_cmp));
-    let spacing = left_gap(frames).into_iter().chain(past_next).fold(gap.min(DEFAULT), f64::min);
+    let wanted = left_gap(frames).into_iter().chain(past_next).fold(gap.min(DEFAULT), f64::min);
+    // Room for at least half that spacing on both sides is enough: nothing moves.
+    let free = (gap - b.width()) / 2.0;
+    let spacing = if free < wanted / 2.0 { wanted } else { wanted.min(free) };
     let missing = b.width() + 2.0 * spacing - gap;
     // Less than this is rounding, which must not move a layer or stop at a locked one.
     Room { spacing, push: if missing > 1e-6 { missing } else { 0.0 } }

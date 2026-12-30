@@ -3796,8 +3796,9 @@ turned off 0°.
   placed on the page (`edit.duplicate`) to its right, at the gap to its nearest neighbour in its row
   (the one on its right, else on its left, else 100), and selects it; the layers to its right that
   share its row move right by its width plus that gap. A gap on its right at least as wide as the
-  frame is filled instead: the copy goes in at the spacing of the frames around (at most 100), and
-  those layers move only by what is missing, if anything. It is one undo step. Hidden layers neither
+  frame is filled instead: the copy goes in at the spacing of the frames around (at most 100), or
+  in the middle when that leaves at least half that spacing on both sides, and nothing moves. In a
+  tighter gap those layers move only by what is missing. It is one undo step. Hidden layers neither
   set the gap nor move; a locked layer that would have to move, or a layer that stays (it starts
   left of the frame's right edge) but reaches into the new frame's place, refuses it (Disabled).
   `empty: true` makes an empty frame there instead, with the frame's size and turn. In the app, a

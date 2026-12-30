@@ -65,11 +65,12 @@ fn add_beside_copies_at_the_spacing_and_pushes_the_row() {
 #[test]
 fn add_beside_uses_a_wide_gap_on_the_right() {
     // The 200 wide frames of a row, the one copied, where its copy goes and how far the frames after it move.
-    let rows: [(&str, &[f64], usize, f64, f64); 7] = [
+    let rows: [(&str, &[f64], usize, f64, f64); 8] = [
         ("a wide gap: at the spacing further on", &[0.0, 1000.0, 1230.0], 0, 230.0, 0.0),
         ("a wide gap without another spacing", &[0.0, 1000.0], 0, 300.0, 0.0),
         ("a wide gap among wider ones", &[0.0, 1000.0, 1700.0], 1, 1300.0, 0.0),
         ("the place of a removed frame", &[0.1, 240.1, 720.1, 960.1], 1, 480.1, 0.0),
+        ("room for a little less than the spacing further on", &[0.0, 550.0, 850.0], 0, 275.0, 0.0),
         ("a gap that is a little too narrow", &[0.0, 240.0, 660.0], 1, 480.0, 60.0),
         ("an even row", &[0.0, 350.0, 700.0], 0, 350.0, 350.0),
         ("frames that touch", &[0.0, 200.0, 400.0], 0, 200.0, 200.0),
