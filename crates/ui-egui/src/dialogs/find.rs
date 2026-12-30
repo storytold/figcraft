@@ -244,7 +244,8 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
                 return;
             }
             ui.add_space(6.0);
-            ui.caption(RichText::new(trn("{n} matches", n, &[])).color(t.text_secondary));
+            let count = ui.caption(RichText::new(trn("{n} matches", n, &[])).color(t.text_secondary));
+            let accessible = ui.ctx().has_accesskit_node(count.id);
             let row_h = crate::widgets::FIELD_H + ui.spacing().item_spacing.y + ui.spacing().interact_size.y;
             let spacing_y = ui.spacing().item_spacing.y;
             let stride = row_h + spacing_y;
@@ -260,13 +261,12 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
                     let y = content_rect.top() + k as f32 * stride;
                     let row_rect = egui::Rect::from_x_y_ranges(content_rect.x_range(), y..=(y + row_h));
                     let focused = focus.focused_row();
-                    let live = (vis_start..vis_end).contains(&k)
+                    let live = accessible
+                        || (vis_start..vis_end).contains(&k)
                         || k == 0
                         || k + 1 == n
                         || focused.is_some_and(|cur| cur < n && k >= cur.saturating_sub(1) && k <= cur + 1);
                     if !live {
-                        let resp = ui.interact(row_rect, list_id.with(("find-offscreen", k)), egui::Sense::hover());
-                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), r.describe()));
                         continue;
                     }
                     let start_candidate = focus.begin_row(ui);
@@ -362,8 +362,16 @@ mod tests {
             };
             results.push(FindResult { id: NodeId(100 + i), page: None, name, page_name, field, text: format!("Match excerpt {i}"), at: 0 });
         }
-        h.app.ui.find =
-            Some(FindUi { find: "Match".into(), searched: "Match".into(), scope: doc_scope, results: results.clone(), ..FindUi::default() });
+        let picked = &results[17];
+        h.app.ui.find = Some(FindUi {
+            find: "Match".into(),
+            searched: "Match".into(),
+            scope: doc_scope,
+            results: results.clone(),
+            picked: vec![picked.id],
+            current: Some(17),
+            ..FindUi::default()
+        });
 
         h.frames(4);
         let out = h.frame_output(vec![]);
@@ -393,11 +401,29 @@ mod tests {
         assert!((d01 - d23).abs() < 0.5 && (d12 - d23).abs() < 0.5, "newline names must not change row pitch: {d01}, {d12}, {d23}");
 
         // 2. Offscreen results (well past the 220 pt viewport) must remain discoverable in AccessKit.
-        let labels: Vec<String> = tree.nodes.iter().filter_map(|(_, n)| n.label().or(n.value()).map(str::to_owned)).collect();
-        for idx in [0usize, 12, 18, 23] {
+        for idx in [0usize, 12, 17, 18, 23] {
             let desc = results[idx].describe();
-            assert!(labels.contains(&desc), "Find result {idx} ({desc:?}) must be discoverable in AccessKit");
+            let (_, option) = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == AkRole::ListBoxOption && n.label() == Some(desc.as_str()))
+                .expect("result option");
+            assert_eq!(option.is_selected(), Some(idx == 17));
         }
+        assert!(!crate::live_tests::has_text(&shapes, &picked.text));
+        let (box_id, checkbox) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == AkRole::CheckBox && n.label() == Some(picked.name.as_str()))
+            .expect("offscreen checkbox");
+        assert_eq!(checkbox.toggled(), Some(egui::accesskit::Toggled::True));
+        h.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: AkAction::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *box_id,
+            data: None,
+        })]);
+        assert!(!h.app.ui.find.as_ref().unwrap().picked.contains(&picked.id), "AccessKit must unpick the offscreen result");
 
         // 3. Tab from the first result all the way to the last result's button.
         let first_desc = results[0].describe();
