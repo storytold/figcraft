@@ -453,3 +453,94 @@ fn text_becomes_text_layers() {
         assert!((o.y + l.lines[0].baseline - y).abs() < 0.01, "{name}: y {}", o.y);
     }
 }
+
+#[test]
+fn svg_central_baseline_keeps_editable_text_at_its_vertical_anchor() {
+    if figcraft_text::fontdb::find_face("Inter", "Regular").is_none() {
+        return; // As in text_becomes_text_layers, usvg needs a font to retain text.
+    }
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="128" viewBox="0 0 200 128">
+<rect width="200" height="128" fill="white"/>
+<text id="alphabetic" x="50" y="64" font-family="Inter" font-size="40" text-anchor="middle" dominant-baseline="alphabetic" fill="#ff0000">88</text>
+<text id="central" x="150" y="64" font-family="Inter" font-size="40" text-anchor="middle" dominant-baseline="central" fill="#0000ff">88</text>
+</svg>"##;
+    let (d, f) = import(svg);
+    let baseline = |name, x| {
+        let id = d.subtree(f).into_iter().find(|i| d.node(*i).is_some_and(|n| n.name == name)).unwrap();
+        let n = d.node(id).unwrap();
+        let td = n.kind.text().unwrap();
+        assert_eq!(td.characters, "88");
+        assert_eq!(td.align_h, figcraft_doc::TextAlignH::Center);
+        let (layout, _) = figcraft_text::layout_node(n).unwrap();
+        let o = d.world_transform(id).translation();
+        assert!((o.x + n.width * 0.5 - x).abs() < 0.01);
+        let glyph = &layout.glyphs[0];
+        let face = &glyph.face;
+        let centre_to_baseline = (face.ascent - face.descent) * glyph.size / (2.0 * face.upem);
+        (o.y + layout.lines[0].baseline, centre_to_baseline)
+    };
+    let (alphabetic, _) = baseline("alphabetic", 50.0);
+    let (central, offset) = baseline("central", 150.0);
+    assert!((alphabetic - 64.0).abs() < 0.01, "alphabetic baseline moved: {alphabetic}");
+    assert!(offset > 0.0, "expected a font with an ascent greater than its descent");
+    assert!((central - 64.0 - offset).abs() < 0.01, "central baseline {central}, expected {}", 64.0 + offset);
+    assert!(central > alphabetic, "central text must move below the alphabetic baseline");
+}
+
+#[test]
+fn svg_central_baseline_applies_the_folded_uniform_scale_once() {
+    if figcraft_text::fontdb::find_face("Inter", "Regular").is_none() {
+        return; // Same font prerequisite as text_becomes_text_layers.
+    }
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="256">
+<g transform="scale(2)">
+<text id="scaled_alphabetic" x="50" y="64" font-family="Inter" font-size="40" text-anchor="middle" dominant-baseline="alphabetic">88</text>
+<text id="scaled_central" x="150" y="64" font-family="Inter" font-size="40" text-anchor="middle" dominant-baseline="central">88</text>
+</g></svg>"##;
+    let (d, f) = import(svg);
+    let world_baseline = |name, x| {
+        let id = d.subtree(f).into_iter().find(|i| d.node(*i).is_some_and(|n| n.name == name)).unwrap();
+        let n = d.node(id).unwrap();
+        assert_eq!(n.kind.text().unwrap().characters, "88");
+        let (layout, _) = figcraft_text::layout_node(n).unwrap();
+        let glyph = &layout.glyphs[0];
+        let transform = d.world_transform(id);
+        let anchor = transform * figcraft_geom::Point::new(n.width * 0.5, layout.lines[0].baseline);
+        assert!((anchor.x - x).abs() < 0.01);
+        let offset = (glyph.face.ascent - glyph.face.descent) * glyph.size / (2.0 * glyph.face.upem);
+        (anchor.y, offset)
+    };
+    let (alphabetic, _) = world_baseline("scaled_alphabetic", 100.0);
+    let (central, offset) = world_baseline("scaled_central", 300.0);
+    assert!((alphabetic - 128.0).abs() < 0.01);
+    assert!(offset > 0.0);
+    assert!((central - 128.0 - offset).abs() < 0.01, "central {central}, expected {}", 128.0 + offset);
+}
+
+#[test]
+fn svg_central_baseline_does_not_adjust_unsupported_mixed_or_repositioned_text() {
+    if figcraft_text::fontdb::find_face("Inter", "Regular").is_none() {
+        return; // Same font prerequisite as text_becomes_text_layers.
+    }
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="280">
+<text id="smallcaps_a" x="40" y="55" font-family="Inter" font-size="40" font-variant="small-caps" dominant-baseline="alphabetic">aa</text>
+<text id="smallcaps_c" x="170" y="55" font-family="Inter" font-size="40" font-variant="small-caps" dominant-baseline="central">aa</text>
+<text id="mixed_a" x="40" y="120" font-family="Inter" font-size="40" dominant-baseline="alphabetic">8<tspan fill="blue">8</tspan></text>
+<text id="mixed_c" x="170" y="120" font-family="Inter" font-size="40" dominant-baseline="central">8<tspan fill="blue">8</tspan></text>
+<text id="dx_a" x="40" y="185" dx="0 2" font-family="Inter" font-size="40" dominant-baseline="alphabetic">88</text>
+<text id="dx_c" x="170" y="185" dx="0 2" font-family="Inter" font-size="40" dominant-baseline="central">88</text>
+<text id="dy_a" x="40" y="250" dy="0 3" font-family="Inter" font-size="40" dominant-baseline="alphabetic">88</text>
+<text id="dy_c" x="170" y="250" dy="0 3" font-family="Inter" font-size="40" dominant-baseline="central">88</text>
+</svg>"##;
+    let (d, f) = import(svg);
+    let world_baseline = |name| {
+        let id = d.subtree(f).into_iter().find(|i| d.node(*i).is_some_and(|n| n.name == name)).unwrap();
+        let n = d.node(id).unwrap();
+        assert!(n.kind.text().is_some(), "{name} should remain editable");
+        let (layout, _) = figcraft_text::layout_node(n).unwrap();
+        (d.world_transform(id) * figcraft_geom::Point::new(0.0, layout.lines[0].baseline)).y
+    };
+    for (a, c) in [("smallcaps_a", "smallcaps_c"), ("mixed_a", "mixed_c"), ("dx_a", "dx_c"), ("dy_a", "dy_c")] {
+        assert!((world_baseline(a) - world_baseline(c)).abs() < 0.01, "{c}: unsupported combination must retain existing placement");
+    }
+}
