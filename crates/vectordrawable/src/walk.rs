@@ -502,6 +502,46 @@ mod tests {
     }
 
     #[test]
+    fn written_fills_strokes_and_clips_share_the_element_limit() {
+        let (mut doc, page) = crate::tests::doc();
+        let id = crate::tests::rect(&mut doc, page, "Tile", 0.0, 0.0, 12.0, 12.0, "336699");
+        let n = doc.get_mut(id).unwrap();
+        n.strokes = vec![Paint::solid(crate::tests::hex("112233"))];
+        n.stroke.weight = 2.0;
+        n.stroke.align = figcraft_doc::StrokeAlign::Center;
+        let n = doc.get(id).unwrap();
+        let opts = VdOptions::default();
+        let mut w = Walker::new(&doc, &opts);
+        let cross = BezPath::from_svg("M0 0L10 10L0 10L10 0Z").unwrap();
+        let clip = Rect::new(0.0, 0.0, 12.0, 12.0).to_path(0.1);
+        let rewritten = nonzero(&cross).unwrap().elements().len();
+        assert!(rewritten > clip.elements().len());
+        let xf = Affine::IDENTITY;
+        let stroke = stroke::native(n, xf).unwrap().path.elements().len();
+        let allowance = stroke + rewritten + 2 * clip.elements().len();
+        w.elements = MAX_ELEMENTS - allowance;
+        let mut items = Vec::new();
+        w.strokes(n, Some(&clip), true, xf, &mut items);
+        w.fill(n, &n.fills[0], &cross, true, xf, &mut items);
+        let group = w.clipped(n, &clip, false, items).unwrap();
+        let mut items = vec![group];
+        w.fill(n, &n.fills[0], &cross, true, xf, &mut items);
+        assert_eq!(items.len(), 1);
+        w.fill(n, &n.fills[0], &clip, false, xf, &mut items);
+        assert_eq!(w.elements, MAX_ELEMENTS);
+        let xml = crate::xml::document(12.0, 12.0, items);
+        let els = crate::tests::elements(&xml);
+        let paths = crate::tests::tagged(&els, "path");
+        assert_eq!(paths.len(), 3);
+        assert!(paths[0].get("strokeWidth").is_some());
+        assert!(paths[1].get("fillType").is_none());
+        assert_eq!(crate::tests::tagged(&els, "clip-path").len(), 1);
+        let commands = els.iter().filter_map(|el| el.get("pathData")).map(|d| BezPath::from_svg(d).unwrap().elements().len()).sum::<usize>();
+        assert_eq!(commands, allowance);
+        assert!(w.finish().iter().any(|s| s.contains("path elements")));
+    }
+
+    #[test]
     fn an_exhausted_suffix_counter_still_finds_a_free_name() {
         let (doc, opts) = (Document::new("File"), VdOptions::default());
         let mut w = Walker::new(&doc, &opts);
