@@ -248,9 +248,19 @@ fn combined(cx: &mut Cx, l: &Value, kids: &[Value], parent: Affine, world: Affin
     // would be hundreds of levels deep, to clone, convert and drop. Past the limit the rest is
     // left out, and said.
     let mut wraps = 0usize;
+    // The operands sink one level per wrap, the first run's under all of them. Convert them at
+    // that depth, so the layer limit holds across nested groups too.
+    let mut changes = 0usize;
+    let mut prev = "UNION";
+    for run in runs.iter().skip(1) {
+        let this = run.first().map_or("UNION", |c| boolean_op(c));
+        changes += usize::from(this != prev);
+        prev = this;
+    }
+    let sunk = depth + 2 + changes.min(MAX_BOOLEAN_WRAPS);
     for (i, run) in runs.iter().enumerate() {
         let operands: Vec<Value> = match run.as_slice() {
-            [one] => layer(cx, one, world, depth + 2, false).into_iter().collect(),
+            [one] => layer(cx, one, world, sunk, false).into_iter().collect(),
             more => match compound(cx, more, winding) {
                 Some(net) => {
                     let mut node = base(more.first().copied().unwrap_or(l), "VECTOR", world, world, w, h, false);
@@ -260,7 +270,7 @@ fn combined(cx: &mut Cx, l: &Value, kids: &[Value], parent: Affine, world: Affin
                     vec![Value::Object(node)]
                 }
                 // Not all paths: each one an operand of its own.
-                None => more.iter().filter_map(|c| layer(cx, c, world, depth + 2, false)).collect(),
+                None => more.iter().filter_map(|c| layer(cx, c, world, sunk, false)).collect(),
             },
         };
         if operands.is_empty() {

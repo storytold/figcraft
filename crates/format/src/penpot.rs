@@ -3778,6 +3778,16 @@ fn text_node(v: &Value, warnings: &mut Vec<String>) -> TextData {
     fn style_cost(style: &Style) -> usize {
         style.iter().map(|(k, c)| k.len().saturating_add(weigh(c, 0))).fold(map_storage(style.len()), usize::saturating_add)
     }
+    /// The storage a resolved style's paints own. A fragment without fills of its own keeps a copy
+    /// of the inherited ones, which its formatting JSON (charged in `walk`) does not hold.
+    fn paint_storage(style: &TextStyle) -> usize {
+        style.fills.as_deref().map_or(0, |paints| {
+            paints.iter().fold(std::mem::size_of_val(paints), |n, p| match &p.kind {
+                PaintKind::Gradient(g) => n.saturating_add(std::mem::size_of_val(g.stops.as_slice())),
+                _ => n,
+            })
+        })
+    }
     /// The formatting copies the fragments of one text keep, together (inherited formatting is
     /// copied into each fragment: a large value shared by many leaves would be many large copies).
     const MAX_FRAGMENT_STYLE_BYTES: usize = 64 << 20;
@@ -3873,12 +3883,18 @@ fn text_node(v: &Value, warnings: &mut Vec<String>) -> TextData {
     // Keyed by `style_key` (TextStyle has no Hash), so counting stays linear in the fragments
     // however many distinct styles a file has: (first fragment, characters).
     let mut counts: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
+    let mut retained = 0usize;
     for (piece, props) in fragments {
         let size = piece.chars().count();
         if size == 0 || current.saturating_add(size) > 100_000 {
             continue;
         }
         let st = text_style(&props, &initial_style);
+        retained = retained.saturating_add(paint_storage(&st));
+        if retained > MAX_FRAGMENT_STYLE_BYTES {
+            warn(warnings, "Penpot text was truncated because its formatting exceeded the import limits".into());
+            break;
+        }
         counts.entry(style_key(&st)).or_insert((resolved.len(), 0)).1 += size;
         resolved.push((piece, size, st));
         current += size;
@@ -4814,6 +4830,28 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("truncated")));
         assert!(!t.characters.is_empty(), "the text before the limit is kept");
         assert!(t.characters.chars().filter(|c| *c == 't').count() < 80, "the fragments past the allowance are left out");
+    }
+
+    #[test]
+    fn inherited_paints_count_toward_the_formatting_allowance_through_import() {
+        // Root gradients are copied into every fragment without fills of its own: 32 gradients of
+        // 128 stops are about 80 KiB a fragment, while the fragments' own JSON is tiny.
+        let id = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let stops: Vec<Value> = (0..128).map(|i| serde_json::json!({"offset": f64::from(i) / 127.0, "color": "#ff0000"})).collect();
+        let fills: Vec<Value> = (0..32).map(|_| serde_json::json!({"fillColorGradient": {"type": "linear", "stops": stops}})).collect();
+        let leaves: Vec<Value> = (0..1_000).map(|_| serde_json::json!({"text": "t", "fills": []})).collect();
+        let text = serde_json::json!({
+            "id": id, "name": "Gradients", "type": "text",
+            "content": {"type": "root", "fills": fills, "children": [{"type": "paragraph-set", "children": [
+                {"type": "paragraph", "children": leaves}
+            ]}]}
+        });
+        let (doc, warnings) = import(&archive_with_shapes(&[(id, text)])).unwrap();
+        assert!(warnings.iter().any(|w| w.contains("truncated")), "{warnings:?}");
+        let n = doc.nodes().find(|n| n.name == "Gradients").unwrap();
+        let NodeKind::Text(t) = &n.kind else { panic!("expected text") };
+        assert!(!t.characters.is_empty(), "the text before the limit is kept");
+        assert!(t.characters.len() < 1_000, "the fragments past the allowance are left out: {}", t.characters.len());
     }
 
     #[test]

@@ -300,6 +300,13 @@ fn runs(cx: &mut Ctx, v: &Value, td: &TextData) -> Vec<StyleRun> {
             j += 1;
         }
         if id != 0 {
+            // A cached style the allowance can't take is not copied for a run that is left out anyway.
+            if let Some(Some((_, weight))) = styles.get(&id)
+                && kept.saturating_add(*weight) > MAX_RUN_STYLE_BYTES
+            {
+                cx.warn("text style overrides past what one text may keep were left out");
+                break;
+            }
             let style = match styles.get(&id) {
                 Some(None) => None,
                 Some(Some((index, weight))) => out.get(*index).map(|run| (run.style.clone(), *weight)),

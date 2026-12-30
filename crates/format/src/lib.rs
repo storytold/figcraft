@@ -1047,20 +1047,21 @@ pub fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
         let mut name = path.as_os_str().to_os_string();
         name.push(format!(".tmp-figcraft-{}-{}", std::process::id(), STAGING.fetch_add(1, Relaxed)));
         let tmp = std::path::PathBuf::from(name);
-        let old = std::fs::metadata(path).ok();
         let mut open = std::fs::OpenOptions::new();
         open.write(true).create_new(true);
         // The replacement is created with the destination's permissions (the process's mask only
         // takes bits away), so a private file's content is never readable under default ones, not
         // even before the exact permissions are set below.
         #[cfg(unix)]
-        if let Some(old) = &old {
+        if let Ok(old) = std::fs::metadata(path) {
             use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
             open.mode(old.permissions().mode() & 0o777);
         }
         match open.open(&tmp) {
             Ok(mut file) => {
-                if let Some(old) = &old {
+                // Looked up again now that the staging file exists: a destination that appeared
+                // in between keeps its permissions too.
+                if let Ok(old) = std::fs::metadata(path) {
                     let _ = file.set_permissions(old.permissions());
                 }
                 if let Err(e) = file.write_all(bytes) {

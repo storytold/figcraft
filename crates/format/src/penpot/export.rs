@@ -165,7 +165,8 @@ fn refuse_deep_nesting(doc: &Document) -> Result<(), FormatError> {
     while let Some((id, depth)) = stack.pop() {
         seen += 1;
         if depth > MAX_EXPORT_DEPTH || seen > doc.node_count().saturating_add(doc.pages.len()) {
-            return Err(FormatError::Corrupt(format!("layers nested deeper than {MAX_EXPORT_DEPTH} levels can't be exported to Penpot")));
+            // `Io` prints the message alone: `Corrupt` would call a valid, if deep, document damaged.
+            return Err(FormatError::Io(format!("layers nested deeper than {MAX_EXPORT_DEPTH} levels can't be exported to Penpot")));
         }
         if let Some(n) = doc.node(id) {
             stack.extend(n.children.iter().map(|c| (*c, depth + 1)));
