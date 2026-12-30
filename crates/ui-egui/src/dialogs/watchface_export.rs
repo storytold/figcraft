@@ -293,7 +293,7 @@ pub(super) fn show(app: &mut FigApp, ctx: &egui::Context) {
                     note(ui, tr("Choose a new ZIP filename in the native save dialog."));
                 }
                 Phase::Failed(e) => {
-                    note(ui, format!("{}: {e}", tr("Watchface export could not complete")));
+                    crate::controls::error_notice(ui, &format!("{}: {e}", tr("Watchface export could not complete")));
                 }
                 Phase::Abandoned { .. } => {}
             }

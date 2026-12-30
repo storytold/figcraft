@@ -13,7 +13,7 @@ pub(super) fn color_profile_dialog(app: &mut FigApp, ctx: &Context) {
     let mut open = true;
     let mut apply = None;
     window(tr("Color profile"), ctx).open(&mut open).show(ctx, |ui| {
-        ui.set_width(340.0);
+        ui.set_width(super::body_width(ctx, 340.0));
         ui.caption(RichText::new(tr("Color values in this file are in this color space.")).color(t.text_secondary).font(regular(11.0)));
         ui.add_space(8.0);
         for p in ColorProfile::ALL {
@@ -43,7 +43,7 @@ pub(super) fn color_profile_dialog(app: &mut FigApp, ctx: &Context) {
             );
         }
         ui.add_space(12.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if crate::widgets::button(ui, tr("Keep appearance"), true, true).clicked() {
                 apply = Some(true);
             }

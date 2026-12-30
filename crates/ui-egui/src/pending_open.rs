@@ -212,7 +212,7 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
             for p in pending {
                 ui.horizontal(|ui| {
                     Spinner::new().extent(SpinnerSize::Md).label(p.label.clone()).show(ui);
-                    ui.add(crate::controls::Caption::new(p.label.as_str()).truncate());
+                    ui.add(crate::controls::Caption::new(p.label.as_str()).wrap());
                 });
             }
             ui.add_space(16.0);

@@ -998,7 +998,7 @@ pub(crate) fn grid_spacing(zoom: f64, base: f64, major: u32, min_gap: f64) -> Op
 pub(crate) fn grid_settings(app: &mut FigApp, ui: &mut Ui) {
     let g = app.session.prefs.board_grid.clone().sanitized();
     let mut set = None;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.caption(tr("Board grid"));
         let styles = [
             (GridStyle::Dots, tr_noop("Dots")),
@@ -1013,34 +1013,60 @@ pub(crate) fn grid_settings(app: &mut FigApp, ui: &mut Ui) {
         }
     });
     if g.style != GridStyle::None {
-        ui.horizontal(|ui| {
-            let (mut spacing, mut major) = (g.spacing, g.major);
+        let narrow = ui.available_width() < 340.0;
+        let (mut spacing, mut major) = (g.spacing, g.major);
+        let draw_spacing = |ui: &mut Ui, spacing: &mut f64, set: &mut Option<serde_json::Value>| {
             ui.caption(tr("Spacing"));
             let (lo, hi) = figcraft_engine::board_grid::SPACING;
-            if crate::controls::number(ui, tr("Spacing"), &mut spacing, lo..=hi, 1.0).changed() {
-                set = Some(json!({"spacing": spacing}));
+            if crate::controls::number(ui, tr("Spacing"), spacing, lo..=hi, 1.0).changed() {
+                *set = Some(json!({"spacing": *spacing}));
             }
+        };
+        let draw_major = |ui: &mut Ui, major: &mut u32, set: &mut Option<serde_json::Value>| {
+            ui.caption(tr("Strong line every"));
+            let (lo, hi) = figcraft_engine::board_grid::MAJOR;
+            if crate::controls::number(ui, tr("Strong line every"), major, lo..=hi, 0.25).changed() {
+                *set = Some(json!({"major": *major}));
+            }
+        };
+        if narrow {
+            ui.horizontal_wrapped(|ui| draw_spacing(ui, &mut spacing, &mut set));
             if g.style == GridStyle::Graph {
-                ui.caption(tr("Strong line every"));
-                let (lo, hi) = figcraft_engine::board_grid::MAJOR;
-                if crate::controls::number(ui, tr("Strong line every"), &mut major, lo..=hi, 0.25).changed() {
-                    set = Some(json!({"major": major}));
-                }
+                ui.horizontal_wrapped(|ui| draw_major(ui, &mut major, &mut set));
             }
-        });
-        ui.horizontal(|ui| {
-            let (mut size, mut contrast) = (g.size, g.contrast);
+        } else {
+            ui.horizontal(|ui| {
+                draw_spacing(ui, &mut spacing, &mut set);
+                if g.style == GridStyle::Graph {
+                    draw_major(ui, &mut major, &mut set);
+                }
+            });
+        }
+        let (mut size, mut contrast) = (g.size, g.contrast);
+        let draw_size = |ui: &mut Ui, size: &mut f64, set: &mut Option<serde_json::Value>| {
             ui.caption(tr("Size"));
             let (lo, hi) = figcraft_engine::board_grid::SIZE;
-            if crate::controls::slider(ui, tr("Size"), &mut size, lo..=hi).changed() {
-                set = Some(json!({"size": size}));
+            if crate::controls::slider(ui, tr("Size"), size, lo..=hi).changed() {
+                *set = Some(json!({"size": *size}));
             }
+        };
+        let draw_contrast = |ui: &mut Ui, contrast: &mut f64, set: &mut Option<serde_json::Value>| {
             ui.caption(tr("Contrast"));
             let (lo, hi) = figcraft_engine::board_grid::CONTRAST;
-            if crate::controls::slider(ui, tr("Contrast"), &mut contrast, lo..=hi).changed() {
-                set = Some(json!({"contrast": contrast}));
+            if crate::controls::slider(ui, tr("Contrast"), contrast, lo..=hi).changed() {
+                *set = Some(json!({"contrast": *contrast}));
             }
-        });
+        };
+        let narrow_sliders = ui.available_width() < 410.0;
+        if narrow_sliders {
+            ui.horizontal_wrapped(|ui| draw_size(ui, &mut size, &mut set));
+            ui.horizontal_wrapped(|ui| draw_contrast(ui, &mut contrast, &mut set));
+        } else {
+            ui.horizontal(|ui| {
+                draw_size(ui, &mut size, &mut set);
+                draw_contrast(ui, &mut contrast, &mut set);
+            });
+        }
         if g != Default::default() && crate::widgets::button(ui, tr("Reset grid"), false, true).clicked() {
             set = Some(json!({"reset": true}));
         }
