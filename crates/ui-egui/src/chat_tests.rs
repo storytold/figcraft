@@ -486,6 +486,69 @@ fn stand_in(models: serde_json::Value) -> Option<(String, std::sync::mpsc::Recei
 }
 
 #[test]
+fn the_agent_sends_only_the_text_files_left_in_the_composer() {
+    use crate::component_swap_default_tests::{centre, click, tree};
+    use crate::devmode_tail_tests::DroppedBytes;
+    use std::path::PathBuf;
+
+    struct Picks(Vec<PathBuf>);
+    impl crate::Services for Picks {
+        fn pick_open_many(&mut self, _: &str, _: &[&str]) -> crate::ManyFuture {
+            Box::pin(std::future::ready(Some(std::mem::take(&mut self.0))))
+        }
+    }
+
+    let (base, received) = stand_in(json!({"data": []})).unwrap();
+    let mut provider = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
+    provider.model = "m".into();
+    provider.api_key = "k".into();
+    let mut u = crate::layers_drag_tests::Ui::new(figcraft_engine::Session::new());
+    u.app.chat.ensure_loaded(None);
+    u.app.chat.agents.providers.push(provider);
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let at = |u: &mut crate::layers_drag_tests::Ui, name: &str| centre(&tree(u).into_iter().find(|n| n.label() == Some(name)).expect(name));
+    let attach = at(&mut u, "Attach");
+    click(&mut u, attach);
+    let choose = at(&mut u, "Choose text files…");
+    let dir = std::env::temp_dir().join(format!("figcraft-private-brief-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let [brief, omit, bad, style] = ["brief.MD", "omit.txt", "binary.txt", "style.css"].map(|n| dir.join(n));
+    std::fs::write(&brief, "Keep the heading indigo").unwrap();
+    std::fs::write(&omit, "Removed material").unwrap();
+    std::fs::write(&bad, [0xff, 0x00]).unwrap();
+    std::fs::write(&style, ".title { color: indigo }").unwrap();
+    u.app.services = Box::new(Picks(vec![bad, brief, omit]));
+    click(&mut u, choose);
+    u.frame(vec![]);
+    let names_rejection = |n: &egui::accesskit::Node| n.label().is_some_and(|s| s.contains("binary.txt"));
+    let rejected = tree(&mut u).iter().any(names_rejection);
+    u.frame_raw(egui::RawInput {
+        events: vec![egui::Event::PointerMoved(attach)],
+        dropped_files: vec![Arc::new(DroppedBytes(style, vec![]))],
+        ..Default::default()
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(rejected);
+    let buttons = tree(&mut u);
+    assert!(!buttons.iter().any(names_rejection), "a successful drop clears the rejection");
+    let remove = buttons
+        .iter()
+        .find(|n| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|s| s.contains("omit.txt") && s.contains(" B")))
+        .expect("named removal button");
+    click(&mut u, centre(remove));
+    u.app.chat.draft = "Apply this brief".into();
+    u.frame(vec![]);
+    let send = at(&mut u, "Send");
+    click(&mut u, send);
+    let body = received.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(body.contains("Apply this brief") && body.contains("brief.MD") && body.contains("Keep the heading indigo"));
+    assert!(body.contains("style.css") && body.contains(".title { color: indigo }"));
+    assert!(!body.contains("figcraft-private-brief") && !body.contains("Removed material") && !body.contains("binary.txt"));
+}
+
+#[test]
 fn an_agent_tab_request_carries_the_documents_in_its_provider_payload() {
     let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
     node(&mut app.session, json!({"type": "document", "markdown": "# Voice\n\nNo exclamation marks, ever."})).expect("created");
