@@ -137,11 +137,12 @@ fn agent_folders_names_the_roots() {
 }
 
 /// A backend that runs in another process, under a policy of its own (as an attached app does).
-struct Elsewhere;
+struct Elsewhere(std::rc::Rc<std::cell::Cell<usize>>);
 
 impl figcraft_mcp::Backend for Elsewhere {
     fn call(&mut self, _: &str, _: Value) -> Result<Value, String> {
-        panic!("a request must not reach a backend the roots can't confine");
+        self.0.set(self.0.get() + 1);
+        Ok(Value::Null)
     }
     fn has_ui(&self) -> bool {
         false
@@ -149,16 +150,16 @@ impl figcraft_mcp::Backend for Elsewhere {
     fn describe(&self) -> String {
         "another app".into()
     }
-    fn applies_roots(&self) -> bool {
-        false
-    }
 }
 
 #[test]
 fn roots_over_a_backend_that_cannot_apply_them_refuse_every_request() {
-    let d = Dirs::new("elsewhere");
-    let mut s = Server::new(Box::new(Elsewhere)).with_roots(Some(Roots::new(&[d.p("in")], &[d.p("out")]).unwrap()));
-    let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).to_string();
-    let reply = s.handle_line(&line).unwrap();
-    assert!(reply.contains("can't be enforced"), "{reply}");
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut s = Server::new(Box::new(Elsewhere(calls.clone()))).with_roots(Some(Roots::none()));
+    for (method, params) in [("initialize", json!({})), ("tools/call", json!({"name": "agent_folders", "arguments": {}}))] {
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+        let reply: Value = serde_json::from_str(&s.handle_line(&line).unwrap()).unwrap();
+        assert!(reply["error"]["message"].as_str().unwrap().contains("can't be enforced"), "{reply}");
+    }
+    assert_eq!(calls.get(), 0);
 }
