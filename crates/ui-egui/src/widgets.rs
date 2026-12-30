@@ -2316,10 +2316,15 @@ pub fn note(ui: &mut Ui, text: &str, color: Color32) {
 /// A small grey label above a row of fields ("Position", "Dimensions"…). With two labels the
 /// second starts at the second field column.
 pub fn sublabels(ui: &mut Ui, a: &str, b: Option<&str>) {
+    let col = col_width(ui.available_width());
+    sublabels_at(ui, a, b, col);
+}
+
+/// [`sublabels`] over a row whose first column is `col` wide.
+pub fn sublabels_at(ui: &mut Ui, a: &str, b: Option<&str>, col: f32) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
     let (r, _) = ui.allocate_exact_size(vec2(w, 12.0), Sense::hover());
-    let col = col_width(w);
     // Each label fits its column on one line (long translations end with an ellipsis, in full on hover).
     let a_w = if b.is_some() { col } else { w - PAD - PAD_RIGHT };
     for (i, (text, x, max_w)) in [(a, PAD, a_w)].into_iter().chain(b.map(|b| (b, PAD + col + GUTTER, w - col - GUTTER - PAD - PAD_RIGHT))).enumerate()

@@ -59,6 +59,7 @@ pub fn layout_section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &
     }
     let from_main = tr("In an instance, this comes from the main component");
     if let Some(Some(l)) = &al {
+        widgets::sublabels(ui, tr("Flow"), None);
         ui.add_enabled_ui(!in_instance, |ui| direction(app, ui, &ids, l)).response.on_disabled_hover_text(from_main);
     }
     dimensions(app, ui, doc, sel, has_al, nested, from_main);
@@ -296,14 +297,18 @@ fn add_slot(ui: &mut Ui, label: &str, tip: &str, width: f32) -> egui::Response {
     resp
 }
 
+/// Width of the alignment picker, the first column of its row.
+const ALIGN_GRID_W: f32 = 72.0;
+
 /// Draw the 3×3 main/cross alignment grid, auto-gap modes, grid column/row gaps and the
 /// horizontal baseline checkbox. A click on a cell aligns there (an auto gap keeps its mode and
 /// takes the cell's cross alignment); a double-click switches between an auto gap and the cell.
 fn alignment(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
     let t = Tokens::get(ui.ctx());
     let grid_mode = l.mode == LayoutMode::Grid;
+    widgets::sublabels_at(ui, tr("Alignment"), Some(tr("Gap")), ALIGN_GRID_W);
     block(ui, 76.0, 6.0, |ui| {
-        let (grid, _) = ui.allocate_exact_size(vec2(72.0, 64.0), Sense::hover());
+        let (grid, _) = ui.allocate_exact_size(vec2(ALIGN_GRID_W, 64.0), Sense::hover());
         ui.painter().rect_filled(grid, CornerRadius::same(5), t.field);
         let horizontal = l.mode != LayoutMode::Vertical;
         let cur_main = match l.main_align {
@@ -499,6 +504,7 @@ fn spacing(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
     let col = widgets::col_width(ui.available_width());
     let [pt, pr, pb, pl] = l.padding;
     let open = ui.data(|d| d.get_temp::<bool>(Id::unique("indep_padding"))).unwrap_or(false);
+    widgets::sublabels(ui, tr("Padding"), None);
     let toggle = |ui: &mut Ui| {
         if icons::button(ui, Icon::IndependentPadding, 24.0, open, tr("Individual padding")).clicked() {
             ui.data_mut(|d| d.insert_temp(Id::unique("indep_padding"), !open));
