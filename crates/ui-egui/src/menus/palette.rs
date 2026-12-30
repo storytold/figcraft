@@ -29,6 +29,23 @@ const PALETTE_THUMBS_PER_FRAME: usize = 2;
 /// Maximum new text-style previews rasterized per frame in the palette.
 const PALETTE_FONTS_PER_FRAME: usize = 4;
 
+#[derive(Clone)]
+struct OpenShortcutRow {
+    tab: PaletteTab,
+    sec_idx: usize,
+    row_in_sec: usize,
+    key: String,
+    popup_id: Id,
+}
+
+#[derive(Clone)]
+struct PendingShortcutMenu {
+    tab: PaletteTab,
+    row_idx: usize,
+    key: String,
+    attempts: u8,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct PaletteCacheKey {
     uid: Option<u64>,
@@ -114,11 +131,38 @@ pub fn toggle_palette(ui: &mut crate::UiState) {
     set_palette(ui, open);
 }
 
+fn row_y_bounds(sections: &[(String, Vec<ActionRow>)], target: usize) -> Option<(f32, f32)> {
+    const SECTION_HEADER_H: f32 = 32.0;
+    const ROW_H: f32 = 34.0;
+    let mut i = 0usize;
+    let mut y = 0.0f32;
+    for (_, rows) in sections {
+        let rows_top = y + SECTION_HEADER_H;
+        if target >= i && target < i + rows.len() {
+            let top = rows_top + (target - i) as f32 * ROW_H;
+            return Some((top, top + ROW_H));
+        }
+        i += rows.len();
+        y = rows_top + rows.len() as f32 * ROW_H;
+    }
+    None
+}
+
 /// The Actions palette: search over commands, assets and plugins, with tabs, recents and grouped
 /// sections, floating above the toolbar. Rows run on click; Up and Down move the highlight and
 /// Enter runs the highlighted row.
 pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
-    let Some(mut q) = app.ui.palette.clone() else { return };
+    let open_row_key = Id::unique("palette_open_shortcut_row");
+    let pending_menu_key = Id::unique("palette_pending_menu");
+    let scroll_vp_key = Id::unique("palette_scroll_viewport");
+    let Some(mut q) = app.ui.palette.clone() else {
+        ctx.data_mut(|d| {
+            d.remove::<PendingShortcutMenu>(pending_menu_key);
+            d.remove::<OpenShortcutRow>(open_row_key);
+            d.remove::<(PaletteTab, Rect)>(scroll_vp_key);
+        });
+        return;
+    };
     let t = Tokens::get(ctx);
     // Same centre and width as the toolbar pill (it centres on the canvas, not the window),
     // floating 8 px above it. Fixed size: switching tabs never resizes the panel.
@@ -131,6 +175,9 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     let mut close = false;
     // A row's context menu: it has the keys and the presses on it.
     let menu_open = egui::Popup::is_any_open(ctx);
+    if !menu_open {
+        ctx.data_mut(|d| d.remove::<OpenShortcutRow>(open_row_key));
+    }
     let mut pick: Option<(String, ShortcutAction)> = None;
     // A press anywhere outside closes the panel. The opening press is spared once, and the
     // spare expires the first frame without a press (so the next outside press always closes).
@@ -233,6 +280,22 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                 // At either end it stays where it was.
                 let hi = (app.ui.palette_hi as i64 + step).clamp(0, count.saturating_sub(1) as i64) as usize;
                 app.ui.palette_hi = hi;
+                let pending_menu = ui.data(|d| d.get_temp::<PendingShortcutMenu>(pending_menu_key)).filter(|p| {
+                    !menu_open
+                        && !r.changed()
+                        && tab_step == 0
+                        && !to_assets
+                        && app.ui.palette_tab == prev_tab
+                        && step == 0
+                        && !close
+                        && p.tab == app.ui.palette_tab
+                        && p.row_idx == hi
+                        && sections.iter().flat_map(|(_, rows)| rows).nth(hi).is_some_and(|row| row.key == p.key)
+                });
+                let want_menu = open_menu || pending_menu.is_some();
+                let mut opened_menu_this_frame = false;
+                let mut pointer_changed_hi = false;
+                let mut drew_open_shortcut_row = false;
                 // The pointer moving over a row moves the highlight there.
                 let pointer_moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
                 let mut thumb_budget = PALETTE_THUMBS_PER_FRAME;
@@ -240,29 +303,54 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                 let to_top = r.changed()
                     || app.ui.palette_tab != prev_tab
                     || ui.data_mut(|d| d.remove_temp::<bool>(Id::unique("palette_scroll_top"))).unwrap_or(false);
+                let menu_scroll_offset = if want_menu
+                    && !to_top
+                    && sections.iter().flat_map(|(_, rows)| rows).nth(hi).is_some_and(|row| row.key.starts_with("command:"))
+                    && let Some((row_top, row_bottom)) = row_y_bounds(sections, hi)
+                    && let Some((vp_tab, vp)) = ui.data(|d| d.get_temp::<(PaletteTab, Rect)>(scroll_vp_key))
+                    && vp_tab == app.ui.palette_tab
+                    && vp.height() > 0.0
+                {
+                    if row_top < vp.min.y {
+                        Some(row_top)
+                    } else if row_bottom > vp.max.y {
+                        Some((row_bottom - vp.height()).max(0.0))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let mut scroll = egui::ScrollArea::vertical().id_salt(("palette_scroll", app.ui.palette_tab)).max_height(360.0);
                 if to_top {
                     scroll = scroll.vertical_scroll_offset(0.0);
+                } else if let Some(offset) = menu_scroll_offset {
+                    scroll = scroll.vertical_scroll_offset(offset);
                 }
                 const SECTION_HEADER_H: f32 = 32.0;
                 const ROW_H: f32 = 34.0;
                 scroll.show_viewport(ui, |ui, viewport| {
+                    ui.data_mut(|d| d.insert_temp(scroll_vp_key, (app.ui.palette_tab, viewport)));
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let w = ui.available_width();
                     let content_min = ui.cursor().min;
                     let mut i = 0usize;
                     let mut y = 0.0f32;
-                    for (name, rows) in sections {
+                    for (sec_idx, (name, rows)) in sections.iter().enumerate() {
                         let section_top = y;
                         let rows_top = section_top + SECTION_HEADER_H;
                         let section_h = SECTION_HEADER_H + rows.len() as f32 * ROW_H;
                         let section_end = section_top + section_h;
                         let hi_in_section = hi >= i && hi < i + rows.len();
 
-                        if (step != 0 || open_menu) && hi_in_section {
+                        if (step != 0 || want_menu) && hi_in_section {
                             let target_y = rows_top + (hi - i) as f32 * ROW_H;
                             let target_rect = Rect::from_min_size(pos2(content_min.x, content_min.y + target_y), vec2(w, ROW_H));
-                            ui.scroll_to_rect(target_rect, None);
+                            if want_menu {
+                                ui.scroll_to_rect_animation(target_rect, None, egui::style::ScrollAnimation::none());
+                            } else {
+                                ui.scroll_to_rect(target_rect, None);
+                            }
                         }
 
                         if section_end <= viewport.min.y || section_top >= viewport.max.y {
@@ -289,20 +377,49 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                             ui.allocate_space(vec2(w, first_vis as f32 * ROW_H));
                         }
                         for (offset, row) in rows[first_vis..last_vis].iter().enumerate() {
-                            let row_idx = i + first_vis + offset;
-                            let resp = draw_row(ui, &t, app, row, row_idx == hi, &mut thumb_budget, &mut font_budget);
-                            if resp.clicked() {
+                            let row_in_sec = first_vis + offset;
+                            let row_idx = i + row_in_sec;
+                            let row_id = ui.scope_id().with(("palette_row", sec_idx, row_in_sec, &row.key));
+                            let resp = draw_row(ui, &t, app, row_id, row, row_idx == hi, &mut thumb_budget, &mut font_budget);
+                            let pointer_on_row = !resp.clicked_by(egui::PointerButton::Primary)
+                                || resp.interact_pointer_pos().is_some_and(|p| resp.rect.intersect(ui.clip_rect()).contains(p));
+                            if resp.clicked() && pointer_on_row {
                                 run = Some(row.key.clone());
                             }
                             if pointer_moved && resp.hovered() && row_idx != hi {
                                 app.ui.palette_hi = row_idx;
+                                pointer_changed_hi = true;
                                 // Drawn there on the next frame, even if the pointer stops now.
                                 ui.ctx().request_repaint();
                             }
-                            if let Some(id) = row.key.strip_prefix("command:")
-                                && let Some(action) = shortcut_menu(&resp, id, open_menu && row_idx == hi)
-                            {
-                                pick = Some((id.to_string(), action));
+                            if let Some(id) = row.key.strip_prefix("command:") {
+                                let open_here = want_menu && row_idx == hi;
+                                if let Some(action) = shortcut_menu(&resp, id, open_here) {
+                                    pick = Some((id.to_string(), action));
+                                }
+                                if open_here {
+                                    opened_menu_this_frame = true;
+                                    ui.ctx().request_repaint();
+                                }
+                                let popup_id = egui::Popup::default_response_id(&resp);
+                                if egui::Popup::is_id_open(ui.ctx(), popup_id) {
+                                    drew_open_shortcut_row = true;
+                                    ui.data_mut(|d| {
+                                        d.insert_temp(
+                                            open_row_key,
+                                            OpenShortcutRow { tab: app.ui.palette_tab, sec_idx, row_in_sec, key: row.key.clone(), popup_id },
+                                        );
+                                    });
+                                } else {
+                                    ui.data_mut(|d| {
+                                        let matches = d.get_temp::<OpenShortcutRow>(open_row_key).is_some_and(|o| {
+                                            o.tab == app.ui.palette_tab && o.sec_idx == sec_idx && o.row_in_sec == row_in_sec && o.key == row.key
+                                        });
+                                        if matches {
+                                            d.remove::<OpenShortcutRow>(open_row_key);
+                                        }
+                                    });
+                                }
                             }
                         }
                         if last_vis < rows.len() {
@@ -312,7 +429,58 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                         i += rows.len();
                         y = section_end;
                     }
+                    // Keep an open command shortcut menu bound to its row even after scrolling it off-screen.
+                    if menu_open
+                        && !drew_open_shortcut_row
+                        && let Some(open_row) = ui.data(|d| d.get_temp::<OpenShortcutRow>(open_row_key))
+                    {
+                        let found = (open_row.tab == app.ui.palette_tab)
+                            .then(|| sections.get(open_row.sec_idx).and_then(|(_, rows)| rows.get(open_row.row_in_sec)))
+                            .flatten()
+                            .filter(|row| row.key == open_row.key)
+                            .and_then(|row| row.key.strip_prefix("command:").map(|id| (row, id)));
+                        if let Some((row, id)) = found {
+                            let row_y =
+                                sections[..open_row.sec_idx].iter().map(|(_, rows)| SECTION_HEADER_H + rows.len() as f32 * ROW_H).sum::<f32>()
+                                    + SECTION_HEADER_H
+                                    + open_row.row_in_sec as f32 * ROW_H;
+                            let row_rect = Rect::from_min_size(pos2(content_min.x, content_min.y + row_y), vec2(w, ROW_H));
+                            let row_id = ui.scope_id().with(("palette_row", open_row.sec_idx, open_row.row_in_sec, &row.key));
+                            let resp = ui.interact(row_rect, row_id, Sense::click());
+                            if let Some(action) = shortcut_menu(&resp, id, false) {
+                                pick = Some((id.to_string(), action));
+                            }
+                            if !egui::Popup::is_id_open(ui.ctx(), open_row.popup_id) {
+                                ui.data_mut(|d| d.remove::<OpenShortcutRow>(open_row_key));
+                            }
+                        } else {
+                            egui::Popup::close_id(ui.ctx(), open_row.popup_id);
+                            ui.data_mut(|d| d.remove::<OpenShortcutRow>(open_row_key));
+                        }
+                    }
                 });
+                if want_menu && !opened_menu_this_frame && !pointer_changed_hi && !close {
+                    if let Some(row) = sections.iter().flat_map(|(_, rows)| rows).nth(hi)
+                        && row.key.starts_with("command:")
+                    {
+                        let next_attempts = pending_menu.as_ref().map_or(0, |p| p.attempts) + 1;
+                        if next_attempts <= 4 {
+                            ui.data_mut(|d| {
+                                d.insert_temp(
+                                    pending_menu_key,
+                                    PendingShortcutMenu { tab: app.ui.palette_tab, row_idx: hi, key: row.key.clone(), attempts: next_attempts },
+                                );
+                            });
+                            ui.ctx().request_repaint();
+                        } else {
+                            ui.data_mut(|d| d.remove::<PendingShortcutMenu>(pending_menu_key));
+                        }
+                    } else {
+                        ui.data_mut(|d| d.remove::<PendingShortcutMenu>(pending_menu_key));
+                    }
+                } else {
+                    ui.data_mut(|d| d.remove::<PendingShortcutMenu>(pending_menu_key));
+                }
                 let pending = sections.iter().flat_map(|(_, rows)| rows).nth(app.ui.palette_hi);
                 if let Some(id) = pending.and_then(|row| row.key.strip_prefix("command:")) {
                     super::preview_matching(app, ui.ctx(), id);
@@ -340,7 +508,12 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
         return;
     }
     if let Some(key) = run {
-        ctx.data_mut(|d| d.insert_temp(Id::unique("palette_scroll_top"), true));
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("palette_scroll_top"), true);
+            d.remove::<PendingShortcutMenu>(pending_menu_key);
+            d.remove::<OpenShortcutRow>(open_row_key);
+            d.remove::<(PaletteTab, Rect)>(scroll_vp_key);
+        });
         if let Some(target) = key.strip_prefix("tab:") {
             app.ui.palette = Some(q);
             app.ui.palette_tab = match target {
@@ -362,7 +535,12 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
         return;
     }
     if close {
-        ctx.data_mut(|d| d.insert_temp(Id::unique("palette_scroll_top"), true));
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("palette_scroll_top"), true);
+            d.remove::<PendingShortcutMenu>(pending_menu_key);
+            d.remove::<OpenShortcutRow>(open_row_key);
+            d.remove::<(PaletteTab, Rect)>(scroll_vp_key);
+        });
     }
     app.ui.palette = if close { None } else { Some(q) };
 }
@@ -593,13 +771,15 @@ fn draw_row(
     ui: &mut Ui,
     t: &Tokens,
     app: &FigApp,
+    row_id: Id,
     row: &ActionRow,
     highlighted: bool,
     thumb_budget: &mut usize,
     font_budget: &mut usize,
 ) -> egui::Response {
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+    let (_, r) = ui.allocate_space(vec2(w, 34.0));
+    let resp = ui.interact(r, row_id, Sense::click());
     // Read out as drawn: the label, then the hint (a shortcut, or which layer an id names); the
     // highlighted row, which Enter runs, is the selected option.
     let name = if row.hint.is_empty() { row.label.clone() } else { format!("{}, {}", row.label, row.hint) };

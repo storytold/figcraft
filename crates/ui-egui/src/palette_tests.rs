@@ -988,3 +988,239 @@ fn large_library_asset_sections_are_capped_and_exact_matches_still_surface() {
 
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn palette_scroll_keeps_row_identities_stable_for_clicks_and_context_menus() {
+    use egui::accesskit::Role;
+
+    let _keys = crate::shortcuts_tests::user_keys();
+    let mut u = Ui::new(Session::new());
+    u.ctx.enable_accesskit();
+
+    let list_options = |u: &mut Ui| -> Vec<(String, egui::Rect)> {
+        let bar = crate::toolbar::bar_rect(&u.app, &u.ctx);
+        let mut opts: Vec<(String, egui::Rect)> = u
+            .frame_output(vec![])
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update")
+            .nodes
+            .into_iter()
+            .filter(|(_, n)| n.role() == Role::ListBoxOption)
+            .filter_map(|(_, n)| {
+                let b = n.bounds()?;
+                let r = egui::Rect::from_min_max(Pos2::new(b.x0 as f32, b.y0 as f32), Pos2::new(b.x1 as f32, b.y1 as f32));
+                (r.center().x >= bar.min.x && r.center().x <= bar.max.x).then(|| (n.label().unwrap_or_default().to_string(), r))
+            })
+            .collect();
+        opts.sort_by(|a, b| a.1.min.y.total_cmp(&b.1.min.y));
+        opts
+    };
+
+    let sections = crate::menus::palette_sections(&u.app, "", crate::menus::PaletteTab::All);
+    let all_rows = rows(&sections);
+    let cmd_a = all_rows[0].key.strip_prefix("command:").expect("row 0 is a command").to_string();
+    let label_a = all_rows[0].label.clone();
+    let cmd_b = all_rows[1].key.strip_prefix("command:").expect("row 1 is a command").to_string();
+    assert_ne!(cmd_a, cmd_b);
+
+    // Part A1: press row 0, wheel-scroll slightly so row 0 remains partially visible while a
+    // different row occupies the pointer, then release. Neither row may activate.
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.frame(vec![]);
+    let initial_opts = list_options(&mut u);
+    assert!(initial_opts[0].0.starts_with(&label_a), "row 0 starts at top: {initial_opts:?}");
+    let p = initial_opts[0].1.center();
+    u.frame(vec![Event::PointerMoved(p)]);
+    u.button(p, true);
+    u.frame(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
+        delta: egui::vec2(0.0, -24.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    }]);
+    u.frame(vec![]);
+    let partial_opts = list_options(&mut u);
+    assert!(partial_opts.iter().any(|(l, _)| l.starts_with(&label_a)), "row 0 remains partially visible after slight scroll: {partial_opts:?}");
+    assert!(
+        partial_opts.iter().any(|(l, r)| r.contains(p) && !l.starts_with(&label_a)),
+        "expected a different row under pointer after slight scroll: {partial_opts:?}"
+    );
+    u.button(p, false);
+    u.frame(vec![]);
+    assert!(u.app.ui.palette.is_some(), "releasing over a different row after slight scroll must not close the palette");
+    assert!(u.app.session.prefs.recent_actions.is_empty(), "releasing over a different row after slight scroll must not run any command");
+
+    // Part A2: press row 0, wheel-scroll down so row 0 is completely off-screen and a different row
+    // occupies the pointer, then release. Because widget IDs are scroll-invariant, the release
+    // must not activate the scrolled-in row.
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.frame(vec![]);
+    let initial_opts = list_options(&mut u);
+    assert!(initial_opts[0].0.starts_with(&label_a), "row 0 starts at top: {initial_opts:?}");
+    let p = initial_opts[0].1.center();
+    u.frame(vec![Event::PointerMoved(p)]);
+    u.button(p, true);
+    u.frame(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
+        delta: egui::vec2(0.0, -140.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    }]);
+    u.frame(vec![]);
+    let shifted_opts = list_options(&mut u);
+    assert!(!shifted_opts.iter().any(|(l, _)| l.starts_with(&label_a)), "row 0 should be scrolled off-screen: {shifted_opts:?}");
+    assert!(
+        shifted_opts.iter().any(|(l, r)| r.contains(p) && !l.starts_with(&label_a)),
+        "expected a different row under pointer after scrolling: {shifted_opts:?}"
+    );
+    u.button(p, false);
+    u.frame(vec![]);
+    assert!(u.app.ui.palette.is_some(), "releasing over a different scrolled-in row must not close the palette");
+    assert!(u.app.session.prefs.recent_actions.is_empty(), "releasing over a different scrolled-in row must not run any command");
+
+    // Part B: open row 0's shortcut menu, wheel-scroll row 0 off-screen, then pick Assign shortcut…
+    // The menu must stay open and remain bound to cmd_a rather than moving onto another command.
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.frame(vec![]);
+    let opts = list_options(&mut u);
+    let scroll_point = opts[opts.len() / 2].1.center();
+    crate::shortcuts_tests::press(&mut u, Key::F10, Modifiers::SHIFT);
+    u.frame(vec![]);
+    assert!(egui::Popup::is_any_open(&u.ctx), "Shift+F10 opens row 0's shortcut menu");
+    u.frame(vec![Event::PointerMoved(scroll_point)]);
+    u.frame(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
+        delta: egui::vec2(0.0, -140.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    }]);
+    u.frame(vec![]);
+    assert!(!list_options(&mut u).iter().any(|(l, _)| l.starts_with(&label_a)), "row 0 should be scrolled off-screen before picking menu item");
+    assert!(egui::Popup::is_any_open(&u.ctx), "shortcut menu stays open when its row scrolls off-screen");
+    let assign = crate::plugins_browse_tests::named(&mut u, "Assign shortcut…");
+    assert_eq!(assign.len(), 1, "Assign shortcut… action stays visible in the open menu");
+    crate::plugins_browse_tests::click(&mut u, crate::plugins_browse_tests::centre(&assign[0]));
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.shortcut_rebind.as_ref().map(|r| r.id), Some(cmd_a.as_str()), "shortcut menu remains bound to cmd_a after scrolling");
+}
+
+#[test]
+fn palette_shift_f10_scrolls_offscreen_command_into_view_and_opens_shortcut_menu() {
+    use egui::accesskit::Role;
+
+    let _keys = crate::shortcuts_tests::user_keys();
+    let mut u = Ui::new(Session::new());
+    u.ctx.enable_accesskit();
+
+    let list_options = |u: &mut Ui| -> Vec<(String, egui::Rect)> {
+        let bar = crate::toolbar::bar_rect(&u.app, &u.ctx);
+        let mut opts: Vec<(String, egui::Rect)> = u
+            .frame_output(vec![])
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update")
+            .nodes
+            .into_iter()
+            .filter(|(_, n)| n.role() == Role::ListBoxOption)
+            .filter_map(|(_, n)| {
+                let b = n.bounds()?;
+                let r = egui::Rect::from_min_max(Pos2::new(b.x0 as f32, b.y0 as f32), Pos2::new(b.x1 as f32, b.y1 as f32));
+                (r.center().x >= bar.min.x && r.center().x <= bar.max.x).then(|| (n.label().unwrap_or_default().to_string(), r))
+            })
+            .collect();
+        opts.sort_by(|a, b| a.1.min.y.total_cmp(&b.1.min.y));
+        opts
+    };
+
+    let sections = crate::menus::palette_sections(&u.app, "", crate::menus::PaletteTab::All);
+    let all_rows = rows(&sections);
+    let cmd_0 = all_rows[0].key.strip_prefix("command:").expect("row 0 is a command").to_string();
+    let label_0 = all_rows[0].label.clone();
+    let (deep_idx, deep_cmd, deep_label) = all_rows
+        .iter()
+        .enumerate()
+        .skip(25)
+        .find_map(|(idx, r)| r.key.strip_prefix("command:").map(|id| (idx, id.to_string(), r.label.clone())))
+        .expect("a command row at or past index 25");
+
+    // Case 1: row 0 scrolled off-screen above, then Shift+F10 once.
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.frame(vec![]);
+    let opts = list_options(&mut u);
+    let inside = opts[opts.len() / 2].1.center();
+    u.frame(vec![Event::PointerMoved(inside)]);
+    for _ in 0..2 {
+        u.frame(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            source: egui::MouseWheelSource::Wheel,
+            delta: egui::vec2(0.0, -500.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        }]);
+        u.frame(vec![]);
+    }
+    assert!(!list_options(&mut u).iter().any(|(l, _)| l.starts_with(&label_0)), "row 0 should be scrolled out of view before Shift+F10");
+    crate::shortcuts_tests::press(&mut u, Key::F10, Modifiers::SHIFT);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert!(list_options(&mut u).iter().any(|(l, _)| l.starts_with(&label_0)), "Shift+F10 scrolls row 0 back into view");
+    assert!(egui::Popup::is_any_open(&u.ctx), "Shift+F10 opens the deferred shortcut menu");
+    let assign = crate::plugins_browse_tests::named(&mut u, "Assign shortcut…");
+    assert_eq!(assign.len(), 1);
+    crate::plugins_browse_tests::click(&mut u, crate::plugins_browse_tests::centre(&assign[0]));
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.shortcut_rebind.as_ref().map(|r| r.id), Some(cmd_0.as_str()));
+
+    // Case 2: deep command scrolled off-screen below, then Shift+F10 once.
+    u.app.ui.shortcuts_panel = false;
+    u.app.ui.shortcut_rebind = None;
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.frame(vec![]);
+    let opts = list_options(&mut u);
+    let inside = opts[opts.len() / 2].1.center();
+    u.frame(vec![Event::PointerMoved(inside)]);
+    u.frame(vec![]);
+    u.app.ui.palette_hi = 0;
+    for _ in 0..deep_idx {
+        key(&mut u, Key::ArrowDown);
+    }
+    assert_eq!(u.app.ui.palette_hi, deep_idx);
+    for _ in 0..3 {
+        u.frame(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            source: egui::MouseWheelSource::Wheel,
+            delta: egui::vec2(0.0, 1200.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        }]);
+        u.frame(vec![]);
+    }
+    assert_eq!(u.app.ui.palette_hi, deep_idx, "scrolling without moving the pointer keeps deep_idx highlighted");
+    assert!(
+        !list_options(&mut u).iter().any(|(l, _)| l.starts_with(&deep_label)),
+        "deep command should be scrolled out of view below before Shift+F10"
+    );
+    crate::shortcuts_tests::press(&mut u, Key::F10, Modifiers::SHIFT);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let after_opts = list_options(&mut u);
+    assert!(
+        after_opts.iter().any(|(l, _)| l.starts_with(&deep_label)),
+        "Shift+F10 scrolls deep command ({deep_idx}, {deep_label:?}) back into view (palette={:?}, hi={}, popup={}, opts={after_opts:?})",
+        u.app.ui.palette,
+        u.app.ui.palette_hi,
+        egui::Popup::is_any_open(&u.ctx)
+    );
+    assert!(egui::Popup::is_any_open(&u.ctx), "Shift+F10 opens the deep command's shortcut menu");
+    let assign = crate::plugins_browse_tests::named(&mut u, "Assign shortcut…");
+    assert_eq!(assign.len(), 1);
+    crate::plugins_browse_tests::click(&mut u, crate::plugins_browse_tests::centre(&assign[0]));
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.shortcut_rebind.as_ref().map(|r| r.id), Some(deep_cmd.as_str()));
+}
