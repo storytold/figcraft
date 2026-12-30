@@ -273,7 +273,9 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   differs from Spanish. Russian (reviewed and approved by VanTan, one/few/many integer plurals)
   covers 98.8%; Indonesian and Czech drafts, a Turkish catalog whose header says a native speaker
   reviewed it, and a Swedish catalog (with its command labels since 2026-10-17) cover 98.7–99.6% ([localization-parity](localization-parity.md#languages)).
-  Hindi and Vietnamese drafts exist (100%); catalogs for Italian, Dutch, Polish, Finnish, Hebrew,
+  Hindi and Vietnamese drafts exist (100%); Persian (`fa`) is a complete machine draft
+  (3,248 UI strings, 835 command labels, 35 menu wordings, added 2026-12-28, native review pending);
+  catalogs for Italian, Dutch, Polish, Finnish, Hebrew,
   Georgian, Tamil, Bengali, Thai and Bosnian are in `crates/ui-egui/locales/` too, and the
   localization table doesn't list all of them yet. The reference tool ships English, Japanese,
   Korean, French, German, Spanish (Spain and Latin America) and Brazilian Portuguese: FigCraft has
