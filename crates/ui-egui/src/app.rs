@@ -649,6 +649,7 @@ impl FigApp {
         // changed), from the window with its file.
         let windows = &self.windows;
         self.session.live_sync_in(|uid| uid.map_or(0, |u| windows.of(u)) == windows.current);
+        self.comment_notices(&ctx);
         crate::live::agent::follow_check(self);
         if self.session.live_backlog() {
             ctx.request_repaint();

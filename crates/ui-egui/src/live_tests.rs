@@ -549,3 +549,24 @@ fn share_popover_and_join_dialog() {
     h.frames(1);
     assert!(h.app.ui.live.join.is_none());
 }
+
+#[test]
+fn a_deferred_comment_reaches_the_bell_without_replacing_an_error_toast() {
+    let (mut h, _) = Harness::new();
+    h.app.session.prefs.user_name = "Ada".into();
+    let mut peer = share_with_peer(&mut h.app.session);
+    peer.prefs.user_name = "Hana".into();
+    h.frames(3);
+    h.app.session.begin_interaction("Move").unwrap();
+    peer.execute("comment.add", &json!({"x": 1, "y": 2, "text": "Hi @Ada"})).unwrap();
+    peer.live_sync();
+    h.app.session.live_poll();
+    assert!(h.app.session.doc().unwrap().comments.is_empty());
+    h.app.session.commit_interaction().unwrap();
+    h.app.ui.notices.clear();
+    h.app.toast("Save failed");
+    h.frames(2);
+    assert!(!h.app.session.doc().unwrap().comments.is_empty());
+    assert!(h.app.ui.notices.inspect().to_string().contains("mentioned"));
+    assert_eq!(h.app.ui.toast.as_ref().unwrap().0, "Save failed");
+}

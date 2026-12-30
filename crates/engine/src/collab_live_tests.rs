@@ -467,6 +467,67 @@ fn an_undo_waits_for_its_edit_and_shows_at_once() {
 }
 
 #[test]
+fn live_comment_notices_are_for_the_recipient_and_only_for_new_messages() {
+    let mut room = Room::new(base(), 3, 5);
+    room.settle();
+    for (i, name) in ["Kim", "Ira", "Jo"].into_iter().enumerate() {
+        let s = room.s(i);
+        s.prefs.user_name = name.into();
+        s.message = None;
+    }
+    room.s(2).execute("comment.add", &json!({"x": 1, "y": 2, "text": "Hi @Ira Lee", "author": "Ira Lee"})).unwrap();
+    room.settle();
+    assert!(room.s(1).live.take_comment_notices().is_empty(), "a longer known name wins over its prefix");
+
+    let id = room.s(0).execute("comment.add", &json!({"x": 4, "y": 2, "text": "Hi @IRA and @Kim"})).unwrap()["id"].clone();
+    room.settle();
+    let mention = room.s(1).live.take_comment_notices().pop().expect("a peer mentioned Ira");
+    assert!(mention.contains("mentioned") && !mention.contains("Hi @IRA"), "{mention}");
+    assert!(room.s(0).live.take_comment_notices().is_empty() && room.s(2).live.take_comment_notices().is_empty(), "no echo or unrelated notice");
+
+    room.s(1).execute("comment.reply", &json!({"id": id, "text": "Looks good"})).unwrap();
+    room.settle();
+    let reply = room.s(0).live.take_comment_notices().pop().expect("a reply to Kim's thread");
+    assert!(reply.contains("replied"), "{reply}");
+    assert!(room.s(1).live.take_comment_notices().is_empty() && room.s(2).live.take_comment_notices().is_empty());
+
+    room.s(0).execute("comment.react", &json!({"id": id, "emoji": "👍"})).unwrap();
+    room.s(0).execute("comment.edit", &json!({"id": id, "text": "Hi again @Ira"})).unwrap();
+    room.settle();
+    assert!(room.s(1).live.take_comment_notices().is_empty(), "editing or reacting to an existing mention stays quiet");
+
+    room.s(2).execute("comment.reply", &json!({"id": id, "text": "Agreed"})).unwrap();
+    room.settle();
+    assert!(room.s(1).live.take_comment_notices().pop().is_some_and(|m| m.contains("replied")), "Ira took part in the thread");
+    room.check();
+}
+
+#[test]
+fn replacing_a_reply_during_a_gesture_preserves_the_mention_and_an_existing_error() {
+    let mut room = Room::new(base(), 2, 5);
+    room.settle();
+    room.s(0).prefs.user_name = "Jo".into();
+    room.s(1).prefs.user_name = "Ira".into();
+    let id = room.s(0).execute("comment.add", &json!({"x": 4, "y": 2, "text": "Question"})).unwrap()["id"].clone();
+    room.s(0).execute("comment.reply", &json!({"id": id, "text": "Old"})).unwrap();
+    room.settle();
+    room.s(1).begin_interaction("Move").unwrap();
+    room.s(0).execute("comment.delete", &json!({"id": id, "reply": 0})).unwrap();
+    room.s(0).execute("comment.reply", &json!({"id": id, "text": "Hi @Ira"})).unwrap();
+    room.s(0).execute("comment.reply", &json!({"id": id, "text": "More information"})).unwrap();
+    room.settle();
+    let s = room.s(1);
+    assert!(s.live.take_comment_notices().is_empty());
+    s.commit_interaction().unwrap();
+    s.message = Some("Save failed".into());
+    s.live_sync();
+    assert_eq!(s.message.as_deref(), Some("Save failed"));
+    assert!(s.live.take_comment_notices().pop().is_some_and(|n| n.contains("mentioned")));
+    assert!(s.live.take_comment_notices().is_empty());
+    room.check();
+}
+
+#[test]
 fn a_refused_edit_is_rolled_back_with_a_toast() {
     let mut room = Room::new(base(), 2, 4);
     let (f, r) = frame_and_rect(room.server.document());
