@@ -60,19 +60,22 @@ fn add_beside_copies_at_the_spacing_and_pushes_the_row() {
     assert_eq!((left(&s, b), left(&s, c)), (240.0, 480.0));
 }
 
-/// #4326: a gap as wide as the frame takes the copy at the row's spacing and the row moves only by what is missing,
-/// so past a locked neighbour too when nothing is.
+/// #4326: a gap that holds the copy takes it, at the row's spacing or centred, and nothing moves, so past a
+/// locked neighbour too. In a tighter one the row moves only by what is missing.
 #[test]
 fn add_beside_uses_a_wide_gap_on_the_right() {
     // The 200 wide frames of a row, the one copied, where its copy goes and how far the frames after it move.
-    let rows: [(&str, &[f64], usize, f64, f64); 9] = [
+    let rows: [(&str, &[f64], usize, f64, f64); 12] = [
         ("a wide gap: at the spacing further on", &[0.0, 1000.0, 1230.0], 0, 230.0, 0.0),
         ("a wide gap without another spacing", &[0.0, 1000.0], 0, 300.0, 0.0),
         ("a wide gap among wider ones", &[0.0, 1000.0, 1700.0], 1, 1300.0, 0.0),
         ("the place of a removed frame", &[0.1, 240.1, 720.1, 960.1], 1, 480.1, 0.0),
-        ("room for a little less than the spacing further on", &[0.0, 550.0, 850.0], 0, 275.0, 0.0),
-        ("room for just half the spacing, off by rounding", &[12.05, 512.05, 812.05], 0, 262.05, 0.0),
-        ("a gap that is a little too narrow", &[0.0, 240.0, 660.0], 1, 480.0, 60.0),
+        ("the place of a removed frame among frames that touch", &[0.0, 400.0, 600.0], 0, 200.0, 0.0),
+        ("a little less than the spacing further on", &[0.0, 550.0, 850.0], 0, 275.0, 0.0),
+        ("less than half of it", &[0.0, 490.0, 790.0], 0, 245.0, 0.0),
+        ("just enough on both sides", &[0.0, 240.0, 660.0], 1, 450.0, 0.0),
+        ("just enough, off by rounding", &[12.05, 432.05, 732.05], 0, 222.05, 0.0),
+        ("too tight", &[0.0, 240.0, 650.0], 1, 480.0, 70.0),
         ("an even row", &[0.0, 350.0, 700.0], 0, 350.0, 350.0),
         ("frames that touch", &[0.0, 200.0, 400.0], 0, 200.0, 200.0),
     ];
@@ -85,14 +88,57 @@ fn add_beside_uses_a_wide_gap_on_the_right() {
         if copy_at + 400.0 < at[from + 1] {
             s.execute("shape.rectangle", &json!({"x": at[from + 1] - 20.0, "y": 10, "width": 20, "height": 20})).unwrap();
         }
-        if moved == 0.0 {
-            s.execute("node.set", &json!({"ids": frames[from + 1..], "props": {"locked": true}})).unwrap();
+        for locked in [false, true] {
+            s.execute("node.set", &json!({"ids": frames[from + 1..], "props": {"locked": locked}})).unwrap();
+            let done = s.execute("frame.addBeside", &json!({"id": frames[from]}));
+            if locked && moved > 0.0 && at[from] + 400.0 > at[from + 1] {
+                assert!(done.is_err(), "{row}: a locked neighbour refuses the copy");
+                continue;
+            }
+            let copy = left(&s, id_of(&done.expect(row)["id"]).unwrap());
+            let after: Vec<_> = frames.iter().map(|f| left(&s, *f)).collect();
+            s.undo().unwrap();
+            if locked && moved > 0.0 {
+                assert_eq!((copy - at[from] - 200.0, after), (at[from + 1] - copy - 200.0, at.to_vec()), "{row}, locked: centred, nothing moves");
+                continue;
+            }
+            assert!((copy - copy_at).abs() < 1e-6, "{row}: the copy is at {copy}");
+            for (i, (now, was)) in after.iter().zip(at).enumerate() {
+                let expected = if i > from { was + moved } else { *was };
+                assert!((now - expected).abs() < 1e-6, "{row}: frame {i} is at {now}");
+            }
         }
-        let copy = id_of(&s.execute("frame.addBeside", &json!({"id": frames[from]})).expect(row)["id"]).unwrap();
-        assert!((left(&s, copy) - copy_at).abs() < 1e-6, "{row}: the copy is at {}", left(&s, copy));
-        for (i, (id, x)) in frames.iter().zip(at).enumerate() {
-            let expected = if i > from { x + moved } else { *x };
-            assert!((left(&s, *id) - expected).abs() < 1e-6, "{row}: frame {i} is at {}", left(&s, *id));
+    }
+}
+
+/// #4326: other layers in the gap stay too: the copy takes the first clear part that holds it.
+#[test]
+fn add_beside_uses_the_clear_part_of_a_gap() {
+    // (the rectangles of the row, the frames after the one at 0, the copy's place, how far the layers after it move)
+    type Layers<'a> = &'a [(f64, f64)];
+    let rows: [(&str, Layers, &[f64], f64, f64); 9] = [
+        ("one over the frame's edge", &[(150.0, 120.0)], &[650.0, 880.0], 300.0, 0.0),
+        ("two over the edge", &[(150.0, 120.0), (190.0, 30.0)], &[650.0, 880.0], 300.0, 0.0),
+        ("a note beside the frame", &[(210.0, 20.0)], &[650.0, 880.0], 260.0, 0.0),
+        ("a note in the middle, room before it", &[(500.0, 20.0)], &[800.0, 1030.0], 230.0, 0.0),
+        ("a note in the middle, room past it", &[(300.0, 20.0)], &[800.0, 1030.0], 350.0, 0.0),
+        ("one over the edge, less than the spacing left", &[(150.0, 120.0)], &[500.0, 730.0], 285.0, 0.0),
+        ("one that leaves too little", &[(150.0, 120.0)], &[450.0, 680.0], 300.0, 80.0),
+        ("without another frame", &[(210.0, 20.0), (700.0, 50.0)], &[], 330.0, 0.0),
+        ("notes with no room between", &[(210.0, 20.0), (300.0, 50.0)], &[], 210.0, 210.0),
+    ];
+    for (row, layers, next, copy_at, moved) in rows {
+        let mut s = Session::new();
+        let a = frame(&mut s, 0.0, 0.0);
+        let mut others: Vec<_> = next.iter().map(|x| (frame(&mut s, *x, 0.0), *x)).collect();
+        for (x, width) in layers {
+            let made = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": width, "height": 20})).unwrap();
+            others.push((id_of(&made["id"]).unwrap(), *x));
+        }
+        let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).expect(row)["id"]).unwrap();
+        assert_eq!(left(&s, copy), copy_at, "{row}: the copy");
+        for (id, x) in others {
+            assert_eq!(left(&s, id), if x >= 200.0 { x + moved } else { x }, "{row}: the layer at {x}");
         }
     }
 }
