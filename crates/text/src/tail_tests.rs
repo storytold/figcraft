@@ -436,5 +436,18 @@ fn decorations_past_the_layout_budget_draw_solid() {
         }
     }
     assert!(dotted > 0 && dotted < 1000, "the first ones keep their look, the rest go solid: {dotted}");
-    assert_eq!(long(DecorationStyle::Wavy).within_budget(&mut used).kind, DecorationStyle::Solid);
+    let band = Decoration { rect: Rect::new(0.0, 7.0, 1.0e6, 15.0), ..long(DecorationStyle::Wavy) };
+    let wavy = band.within_budget(&mut used);
+    assert_eq!(wavy.kind, DecorationStyle::Solid);
+    assert_eq!((wavy.rect.y0, wavy.rect.y1), (10.0, 12.0), "a wave drawn solid is the line, not its band");
+    // Far from the origin and wide enough to saturate the step estimate: nothing overflows, and
+    // the dots the layout's dotted lines emit together stay within its 400,000-step budget.
+    let far = |kind| Decoration { rect: Rect::new(1.0e12, 10.0, f64::MAX, 12.0), style: 0, kind, thickness: 2.0 };
+    let mut used = 0;
+    let dots: usize = (0..1000)
+        .map(|_| far(DecorationStyle::Dotted).within_budget(&mut used))
+        .filter(|d| d.kind == DecorationStyle::Dotted)
+        .map(|d| d.path().elements().iter().filter(|e| matches!(e, figcraft_geom::kurbo::PathEl::MoveTo(_))).count())
+        .sum();
+    assert!(dots > 0 && dots <= 400_000, "{dots} dots drawn for one layout");
 }

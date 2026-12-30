@@ -128,7 +128,9 @@ fn index_bytes_skips_collection_offsets_near_u32_max() {
 fn index_bytes_skips_a_truncated_directory_and_reads_the_next_face() {
     let mut bytes = synthetic_font_collection(100);
     bytes[100..104].copy_from_slice(&0x0001_0000u32.to_be_bytes());
-    bytes[104..106].copy_from_slice(&2u16.to_be_bytes());
+    // 4,100 records: a 65,600-byte directory, within the read budget (the file's length plus
+    // 64 KiB) but past the file. Charged before the bounds check, it would starve the next face.
+    bytes[104..106].copy_from_slice(&4100u16.to_be_bytes());
     let indexed = indexed_test_font(&bytes, "directory");
     assert_eq!(&indexed[100..112], &bytes[100..112], "the header fits but its directory does not");
     assert_eq!(&indexed[32..76], &bytes[32..76]);

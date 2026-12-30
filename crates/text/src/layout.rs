@@ -2289,10 +2289,11 @@ impl TextLayout {
                     }
                 }
             }
-            // Positions past the last glyph use that same line's trailing edge.
+            // Positions past the last glyph use that same line's trailing edge (found once).
+            let mut edge = None;
             while let Some(i) = pending.range(owner.char_start..).next().copied().filter(|i| *i < owner.char_end) {
                 pending.remove(&i);
-                at[i - from] = Some(self.line_end_x(owner));
+                at[i - from] = Some(*edge.get_or_insert_with(|| self.line_end_x(owner)));
             }
         }
         let line_end = self.line_end_x(line);
