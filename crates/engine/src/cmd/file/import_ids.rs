@@ -33,24 +33,27 @@ impl Renames {
     /// One whose id `doc` doesn't use keeps it. One `doc` already has is shared and keeps its id:
     /// the same content under the same id, naming only things that are shared too (the same file
     /// imported again). A collection and its variables are shared only all together, so variables
-    /// of one file never join a collection of another. Library copies keep their ids and are shared
-    /// with the document's copies, as before (`merge_store` records them). Every other id `doc`
+    /// of one file never join a collection of another. Copies of the same library asset share an id.
+    /// A record in the incoming file alone does not identify a shared copy. Every other id `doc`
     /// already uses is replaced by a new one from `doc`'s allocators, clear of `other`'s ids too.
     pub(super) fn new(doc: &mut Document, other: &Document) -> Renames {
         let (theirs, libs) = (&other.variables, &other.libraries);
+        let shared = |ours: Option<&figcraft_doc::ImportedRecord>, incoming: Option<&figcraft_doc::ImportedRecord>| {
+            ours.zip(incoming).is_some_and(|(a, b)| a.library == b.library && a.key == b.key)
+        };
         // Each with whether `doc` has the same under its id (None: nothing there), and whether
-        // it's a library copy.
+        // both records name the same library asset.
         let styles = other.styles.iter().map(|s| {
             let here = doc.styles.iter().find(|m| m.id == s.id);
-            (Asset::Style(&s.id), here.map(|m| m == s), libs.style_import(&s.id).is_some())
+            (Asset::Style(&s.id), here.map(|m| m == s), shared(doc.libraries.style_import(&s.id), libs.style_import(&s.id)))
         });
         let colls = theirs.collections.iter().map(|c| {
             let here = doc.variables.collection_by_id(&c.id);
-            (Asset::Collection(&c.id), here.map(|m| m == c), libs.collection_import(&c.id).is_some())
+            (Asset::Collection(&c.id), here.map(|m| m == c), shared(doc.libraries.collection_import(&c.id), libs.collection_import(&c.id)))
         });
         let vars = theirs.variables.iter().map(|v| {
             let here = doc.variables.get_by_id(&v.id);
-            (Asset::Variable(&v.id), here.map(|m| m == v), libs.variable_import(&v.id).is_some())
+            (Asset::Variable(&v.id), here.map(|m| m == v), shared(doc.libraries.variable_import(&v.id), libs.variable_import(&v.id)))
         });
         // `taken`: ids `doc` uses; `differs`: what `doc` doesn't have the same of.
         let (mut taken, mut copies, mut differs) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());

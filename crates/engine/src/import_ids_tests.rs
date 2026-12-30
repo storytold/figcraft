@@ -180,9 +180,14 @@ fn a_file_cannot_claim_a_style_of_the_document_it_didnt_bring() {
     assert_eq!(file.doc().unwrap().styles[0].id, local, "the ids must collide for this test");
     let record = figcraft_doc::ImportedRecord { library: "lib".into(), key: "k".into(), local, version: 1 };
     file.doc_mut().unwrap().libraries_mut().styles.push(record);
+    let kept = s.doc().unwrap().pages.len();
     import(&mut s, &file);
-    assert!(s.doc().unwrap().libraries.styles.is_empty(), "{:?}", s.doc().unwrap().libraries.styles);
-    assert_eq!(s.doc().unwrap().styles[0].name, "Host");
+    let doc = s.doc().unwrap();
+    assert!(doc.libraries.styles.is_empty(), "{:?}", doc.libraries.styles);
+    assert_eq!(doc.styles[0].name, "Host");
+    let brand = doc.styles.iter().find(|st| st.name == "Brand").unwrap();
+    assert_ne!(brand.id, doc.styles[0].id);
+    assert_eq!(layer(doc, kept, "Styled").styles.fill.as_ref(), Some(&brand.id));
 }
 
 #[test]
