@@ -203,21 +203,23 @@ impl Expr {
     }
 }
 
-/// What one [`Expr::display`] reads back against: the catalog of names is listed once and each
-/// variable's spelling worked out once, however many references name it.
+/// What one [`Expr::display`] reads back against: the catalog of names is listed once, when the
+/// first variable reference or `not` asks for it, and each variable's spelling worked out once,
+/// however many references name it.
 struct Spell<'a> {
     vars: &'a Variables,
-    catalog: Catalog,
+    catalog: std::cell::OnceCell<Catalog>,
     spelled: std::cell::RefCell<BTreeMap<String, String>>,
 }
 
 impl<'a> Spell<'a> {
     fn new(vars: &'a Variables) -> Spell<'a> {
-        Spell { vars, catalog: Catalog::of(vars), spelled: Default::default() }
+        Spell { vars, catalog: Default::default(), spelled: Default::default() }
     }
 
     fn parses_as(&self, text: &str, e: &Expr) -> bool {
-        Expr::parse_with(text, self.vars, &self.catalog).is_ok_and(|p| p == *e)
+        let catalog = self.catalog.get_or_init(|| Catalog::of(self.vars));
+        Expr::parse_with(text, self.vars, catalog).is_ok_and(|p| p == *e)
     }
 
     /// A variable as written in an expression: its bare name when that reads back as this

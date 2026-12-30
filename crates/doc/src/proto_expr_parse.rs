@@ -33,9 +33,18 @@ impl std::fmt::Display for ExprError {
 
 type Parsed = Result<Expr, ExprError>;
 
+/// The error for text past [`MAX_EXPR_TEXT`].
+fn too_long() -> ExprError {
+    ExprError { message: format!("Keep expressions under {MAX_EXPR_TEXT} characters"), at: 0 }
+}
+
 impl Expr {
     /// Read an expression typed as text, variables by name (or id) from `vars`.
     pub fn parse(text: &str, vars: &Variables) -> Parsed {
+        // Refused before the names are listed: text past the limit costs no catalog.
+        if text.chars().nth(MAX_EXPR_TEXT).is_some() {
+            return Err(too_long());
+        }
         Self::parse_with(text, vars, &Catalog::of(vars))
     }
 
@@ -44,7 +53,7 @@ impl Expr {
     pub(crate) fn parse_with(text: &str, vars: &Variables, catalog: &Catalog) -> Parsed {
         let s: Vec<char> = text.chars().collect();
         if s.len() > MAX_EXPR_TEXT {
-            return Err(ExprError { message: format!("Keep expressions under {MAX_EXPR_TEXT} characters"), at: 0 });
+            return Err(too_long());
         }
         let names = &catalog.names;
         let mut p = Parser { s, i: 0, names, vars };

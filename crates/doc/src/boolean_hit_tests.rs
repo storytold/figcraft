@@ -3,7 +3,7 @@
 
 use crate::geometry::{enter_target, select_target};
 use crate::{BoolOp, Document, NodeId, NodeKind, Region, Segment, VectorNetwork, Vertex, WindingRule};
-use figcraft_geom::Point;
+use figcraft_geom::{Affine, Point};
 
 fn page(d: &Document) -> NodeId {
     d.first_page().unwrap()
@@ -128,6 +128,23 @@ fn fitting_a_group_around_layers_too_far_apart_changes_nothing() {
     let before = [g, a, b].map(|i| d.node(i).unwrap().clone());
     assert!(d.fit_to_children(g).is_err());
     for (i, was) in [g, a, b].into_iter().zip(before) {
+        let n = d.node(i).unwrap();
+        assert_eq!((n.transform, n.width, n.height), (was.transform, was.width, was.height));
+    }
+}
+
+/// Finite coefficients, but a determinant that overflows: the inverse is a finite zero matrix,
+/// which would pass a check on the results and collapse the layers onto the origin.
+#[test]
+fn fitting_a_group_whose_transform_cannot_be_inverted_changes_nothing() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let g = d.create(p, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let r = d.create(g, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.node_mut(g).unwrap().transform = Affine::scale(1e155);
+    let before = [g, r].map(|i| d.node(i).unwrap().clone());
+    assert!(d.fit_to_children(g).is_err());
+    for (i, was) in [g, r].into_iter().zip(before) {
         let n = d.node(i).unwrap();
         assert_eq!((n.transform, n.width, n.height), (was.transform, was.width, was.height));
     }

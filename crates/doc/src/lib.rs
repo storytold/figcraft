@@ -1045,6 +1045,11 @@ impl Document {
         let moved: Vec<(NodeId, Affine)> = child_worlds.iter().map(|(c, w)| (*c, ninv * *w)).collect();
         let finite = |a: &Affine| a.as_coeffs().iter().all(|v| v.is_finite());
         let own = self.get(id)?.transform * shift;
+        // A determinant that overflows or vanishes inverts to a finite zero matrix: the checks
+        // below would pass, and the children would collapse onto the origin.
+        if !(world.determinant().is_normal() && nw.determinant().is_normal()) {
+            return Err(DocError::Invalid("the group's transform can't be inverted to fit it around its layers".into()));
+        }
         if !(local.width().is_finite() && local.height().is_finite() && finite(&own) && moved.iter().all(|(_, t)| finite(t))) {
             return Err(DocError::Invalid("the layers are too far apart to fit a group around".into()));
         }
