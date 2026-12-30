@@ -5,6 +5,8 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::{Session, params::id_of};
+use figcraft_color::PaintKind;
+use figcraft_geom::Shape as _;
 
 const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40"><rect x="10" y="10" width="50" height="20" fill="none" stroke="#000" stroke-width="2"/></svg>"##;
 
@@ -87,4 +89,55 @@ fn an_svg_pasted_to_replace_a_layer_scales_too() {
     let ids = s.execute("edit.pasteReplace", &json!({"svg": SVG, "ids": [rect]})).unwrap()["ids"].clone();
     let b = s.doc().unwrap().world_bounds(id_of(&ids[0]).unwrap()).unwrap();
     assert_eq!((b.width(), b.height()), (200.0, 80.0));
+}
+
+#[test]
+fn a_centred_svg_stays_in_the_middle_at_the_deepest_zoom() {
+    let zoom = 128.0;
+    let mut s = session(true, zoom);
+    let at = with(with(with(file("mark.svg"), "center", json!(true)), "x", json!(0.5)), "y", json!(0.5));
+    let (x, y, w, h) = placed(&mut s, &at);
+    let off = ((x + w / 2.0 - 0.5) * zoom, (y + h / 2.0 - 0.5) * zoom);
+    assert!(off.0.abs() < 1.0 && off.1.abs() < 1.0, "off by {off:?} on the screen");
+}
+
+const TEXT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40">
+    <pattern id="p" patternUnits="userSpaceOnUse" width="4" height="4"><rect width="2" height="4" fill="#f00"/></pattern>
+    <text x="10" y="20" font-size="12" text-decoration="underline"><tspan fill="#000">Plain</tspan><tspan fill="url(#p)">Dots</tspan></text></svg>"##;
+
+/// The text of `TEXT` on the screen at `zoom`: the size of its glyphs, the length and thickness of its
+/// underline, the scale of its pattern, and where its glyphs start in the import.
+fn text_on_the_screen(zoom: f64, replaces: bool) -> ([f64; 5], figcraft_geom::Vec2) {
+    let mut s = session(true, zoom);
+    if replaces {
+        let rect = s.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap()["id"].clone();
+        s.execute("edit.pasteReplace", &json!({"svg": TEXT, "ids": [rect]})).unwrap();
+    } else {
+        let data = base64::engine::general_purpose::STANDARD.encode(TEXT);
+        s.execute("file.import", &json!({"name": "text.svg", "data": data})).unwrap();
+    }
+    let doc = s.doc().unwrap();
+    let node = doc.nodes().find(|n| n.kind.text().is_some()).expect("text").clone();
+    let (layout, top) = figcraft_text::layout_node(&node).unwrap();
+    let ink = layout.glyphs.iter().map(|g| g.path().bounding_box()).reduce(|a, b| a.union(b)).unwrap_or_default();
+    let underline = layout.decorations.iter().map(|d| d.path().bounding_box()).reduce(|a, b| a.union(b)).unwrap_or_default();
+    let runs = &node.kind.text().unwrap().runs;
+    let tiled = node.fills.iter().chain(runs.iter().filter_map(|r| r.style.fills.as_ref()).flatten());
+    let scale = tiled.filter_map(|p| if let PaintKind::Image(i) = &p.kind { Some(i.scale) } else { None }).next_back().expect("a tiled span");
+    let start = doc.world_transform(node.id) * (ink.origin() + (0.0, top)) - doc.world_transform(node.parent.unwrap()).translation().to_point();
+    ([ink.width(), ink.height(), underline.width(), underline.height(), scale].map(|v| v * zoom), start * zoom)
+}
+
+/// Text far smaller than a canvas unit keeps its glyphs, underline and pattern in proportion.
+#[test]
+fn imported_text_looks_the_same_at_every_zoom() {
+    for replaces in [false, true] {
+        let (expected, place) = text_on_the_screen(1.0, replaces);
+        for zoom in [0.5, 64.0, 128.0] {
+            let (shown, at) = text_on_the_screen(zoom, replaces);
+            let same = shown.iter().zip(expected).all(|(a, b)| (a - b).abs() <= 0.02 * b);
+            assert!(same, "at {zoom}, replacing {replaces}: {shown:?}, at 100% {expected:?}");
+            assert!((at - place).hypot() < 1.0, "at {zoom}, replacing {replaces}: starts at {at:?}, at 100% {place:?}");
+        }
+    }
 }

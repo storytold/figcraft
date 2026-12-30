@@ -586,6 +586,8 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
         if let NodeKind::Text(t) = &mut n.kind {
             let scale = |st: &mut TextStyle| {
                 st.font_size *= k;
+                let mention_fills = st.mention.as_mut().and_then(|m| m.fills.as_mut());
+                st.fills.as_mut().into_iter().chain(mention_fills).for_each(&tiles);
                 if let LineHeight::Pixels(v) = &mut st.line_height {
                     *v *= k;
                 }
@@ -613,6 +615,7 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
         }
         if let NodeKind::Vector { network } = &mut n.kind {
             network.scale(k, k);
+            network.regions.iter_mut().filter_map(|r| r.fills.as_mut()).for_each(&tiles);
             for v in &mut network.vertices {
                 v.radius *= k;
             }

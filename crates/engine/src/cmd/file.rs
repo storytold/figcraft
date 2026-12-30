@@ -48,6 +48,7 @@ pub use open::MAX_RECENT;
 pub use open::RefreshFailure;
 #[cfg(test)]
 use open::append_pages;
+pub use open::centred_import;
 pub(crate) use open::open;
 use open::{import, open_recent, refresh, remember_closed, reopen_closed, revert};
 pub(crate) use save::save_ends_preview;

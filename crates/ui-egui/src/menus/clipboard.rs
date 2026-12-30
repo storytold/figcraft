@@ -143,7 +143,7 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
                 return;
             }
             // Centred in the view; Paste here puts its top-left at the point, as it does layers.
-            let (x, y) = if at.is_some() { (cx, cy) } else { ((cx - w / 2.0).round(), (cy - h / 2.0).round()) };
+            let (x, y) = if at.is_some() { (cx, cy) } else { figcraft_engine::cmd::file::centred_import((cx, cy), (w, h), scale) };
             app.run("file.import", json!({"data": b64, "name": "Pasted image.png", "x": x, "y": y}));
             return;
         }

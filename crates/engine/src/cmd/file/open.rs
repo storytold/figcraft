@@ -476,6 +476,14 @@ impl Session {
     }
 }
 
+/// The top-left of an import of `size` centred on `at`: on a whole unit, or a whole screen point where
+/// the import is scaled down to its size on the screen.
+pub fn centred_import(at: (f64, f64), size: (f64, f64), import_scale: f64) -> (f64, f64) {
+    let step = import_scale.min(1.0);
+    let corner = |middle: f64, length: f64| ((middle - length / 2.0) / step).round() * step;
+    (corner(at.0, size.0), corner(at.1, size.1))
+}
+
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(files) = p.get("files") {
         return import_all(s, p, files);
@@ -519,7 +527,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
             if boolean(p, "center").unwrap_or(false)
                 && let Some(n) = doc.node_mut(id)
             {
-                n.transform = figcraft_geom::Affine::translate(((x - n.width / 2.0).round(), (y - n.height / 2.0).round()));
+                n.transform = figcraft_geom::Affine::translate(centred_import((x, y), (n.width, n.height), scale));
             }
             if as_group && !doc.get(id)?.children.is_empty() {
                 crate::cmd::structure::frame_to_group(doc, id)?;
