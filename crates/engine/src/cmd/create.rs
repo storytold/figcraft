@@ -208,12 +208,14 @@ struct Room {
 /// else the `row` moves only by what is missing.
 fn room_beside(b: figcraft_geom::Rect, row: &[figcraft_geom::Rect], frames: &[figcraft_geom::Rect]) -> Room {
     const DEFAULT: f64 = 100.0;
+    // Less than this is rounding, which must not move a layer or stop at a locked one.
+    const ROUNDING: f64 = 1e-6;
     let left_gap = |of: &[figcraft_geom::Rect]| of.iter().filter(|r| r.x1 <= b.x0).map(|r| b.x0 - r.x1).min_by(f64::total_cmp);
     let Some(next) = row.iter().filter(|r| r.x0 >= b.x1).min_by(|p, q| p.x0.total_cmp(&q.x0)) else {
         return Room { spacing: left_gap(row).unwrap_or(DEFAULT), push: 0.0 };
     };
     let gap = next.x0 - b.x1;
-    if gap < b.width() {
+    if gap + ROUNDING < b.width() {
         return Room { spacing: gap, push: b.width() + gap };
     }
     // Between the next two frames on the right: `next` may be another layer close to one of them.
@@ -222,10 +224,9 @@ fn room_beside(b: figcraft_geom::Rect, row: &[figcraft_geom::Rect], frames: &[fi
     let wanted = left_gap(frames).into_iter().chain(past_next).fold(gap.min(DEFAULT), f64::min);
     // Room for at least half that spacing on both sides is enough: nothing moves.
     let free = (gap - b.width()) / 2.0;
-    let spacing = if free < wanted / 2.0 { wanted } else { wanted.min(free) };
+    let spacing = if free + ROUNDING < wanted / 2.0 { wanted } else { wanted.min(free) };
     let missing = b.width() + 2.0 * spacing - gap;
-    // Less than this is rounding, which must not move a layer or stop at a locked one.
-    Room { spacing, push: if missing > 1e-6 { missing } else { 0.0 } }
+    Room { spacing, push: if missing > ROUNDING { missing } else { 0.0 } }
 }
 
 /// The top-most frame-like (or section) node on the page containing page point `pt`,
