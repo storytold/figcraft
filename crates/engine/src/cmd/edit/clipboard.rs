@@ -648,9 +648,9 @@ fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
                         let meets = |a0: f64, a1: f64, b0: f64, b1: f64| if a1 > a0 { a0 < b1 && b0 < a1 } else { b0 <= a0 && a0 <= b1 };
                         let fits = |(x, y): (f64, f64)| {
                             let r = figcraft_geom::Rect::new(x, y, x + b.width(), y + b.height());
-                            tb.contains(r.origin())
-                                && tb.contains(figcraft_geom::Point::new(r.x1, r.y1))
+                            tb.inflate(ROUNDING, ROUNDING).contains_rect(r)
                                 && (seen.is_zero_area() || (meets(r.x0, r.x1, vr.x0, vr.x1) && meets(r.y0, r.y1, vr.y0, vr.y1)))
+                                && inside_turned(doc, t, &s.clipboard.nodes, r.origin() - b.origin())
                         };
                         // Copied from inside a frame: the same place in this one, when it fits (#2967).
                         let same_place =
@@ -702,6 +702,22 @@ fn copied_frame_origin(clip: &crate::Clipboard) -> Option<(f64, f64)> {
         return None;
     }
     src.world_bounds(first).map(|b| (b.x0, b.y0))
+}
+
+/// How far past a frame's edge a layer drawn on that edge can come out.
+const ROUNDING: f64 = 1e-3;
+
+/// Whether the copied layers, moved by `by`, lie inside the shape of `frame` itself where it is
+/// turned: its page box reaches past that shape.
+fn inside_turned(doc: &Document, frame: NodeId, copied: &[(NodeId, Vec<Node>)], by: figcraft_geom::Vec2) -> bool {
+    let world = doc.world_transform(frame);
+    let Some(node) = doc.node(frame).filter(|_| !figcraft_geom::is_axis_aligned(world)) else { return true };
+    let shape = node.local_rect().inflate(ROUNDING, ROUNDING);
+    let to_frame = world.inverse() * Affine::translate(by);
+    copied.iter().filter_map(|(_, layers)| layers.first()).all(|root| {
+        let place = figcraft_geom::transform_rect_bbox(to_frame * root.transform, root.local_rect());
+        shape.contains_rect(place)
+    })
 }
 
 /// The container whose box places a paste into `target`: a group's box follows its layers, so the one

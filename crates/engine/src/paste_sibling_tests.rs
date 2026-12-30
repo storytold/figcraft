@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::params::id_of;
 use figcraft_doc::NodeId;
+use figcraft_geom::Shape as _;
 
 fn id(v: &Value) -> NodeId {
     id_of(&v["id"]).unwrap()
@@ -155,6 +156,19 @@ fn paste_with_a_layer_in_a_group_or_boolean_selected_goes_right_above_it() {
 }
 
 #[test]
+fn a_layer_on_the_frames_edge_pastes_in_place() {
+    for (x, y) in [(0.0, 0.0), (360.0, 100.0), (100.0, 380.0), (360.0, 380.0)] {
+        let mut s = sess();
+        let (group, a, _) = wrapped_in_a_frame(&mut s, "object.group");
+        s.execute("node.set", &json!({"id": a, "props": {"x": x, "y": y}})).unwrap();
+        s.set_selection(vec![a]);
+        s.execute("edit.copy", &json!({})).unwrap();
+        let copy = paste(&mut s)[0];
+        assert_eq!((parent_of(&s, copy), bounds(&s, copy)), (Some(group), bounds(&s, a)), "at {x}, {y}");
+    }
+}
+
+#[test]
 fn a_layer_cut_from_a_group_pastes_back_where_it_was() {
     let mut s = sess();
     let (group, a, b) = wrapped_in_a_frame(&mut s, "object.group");
@@ -180,6 +194,36 @@ fn a_layer_copied_outside_the_groups_frame_pastes_inside_that_frame() {
     assert_eq!(kids(&s, group), vec![a, b, pasted]);
     let (copy, frame) = (bounds(&s, pasted), bounds(&s, frame));
     assert_eq!(copy.intersect(frame), copy, "not clipped away by the frame");
+}
+
+/// The page box of a turned frame holds places outside its shape, where the frame hides a layer.
+#[test]
+fn a_paste_into_a_turned_frame_stays_in_place_only_inside_its_shape() {
+    for (into_group, angle) in [(true, 30.0), (true, 90.0), (true, 135.0), (false, 30.0)] {
+        let mut s = sess();
+        let (group, a, _) = wrapped_in_a_frame(&mut s, "object.group");
+        let frame = parent_of(&s, group).unwrap();
+        s.execute("node.set", &json!({"id": frame, "props": {"rotation": angle}})).unwrap();
+        let page_box = bounds(&s, frame);
+        let shape = |s: &Session| s.doc().unwrap().world_transform(frame) * figcraft_geom::Rect::new(0.0, 0.0, 400.0, 400.0).to_path(0.1);
+        let selected = if into_group { a } else { frame };
+
+        // Near the shape's corner, turned with it: only its page box reaches out of the shape.
+        let edge = rect(&mut s, Some(frame), 0.0, 0.0);
+        let corner = rect(&mut s, None, page_box.x0 + 1.0, page_box.y0 + 1.0);
+        let middle = rect(&mut s, None, page_box.center().x, page_box.center().y);
+        for (copied, stays) in [(edge, true), (middle, true), (corner, angle == 90.0)] {
+            s.set_selection(vec![copied]);
+            s.execute("edit.copy", &json!({})).unwrap();
+            s.set_selection(vec![selected]);
+            let pasted = paste(&mut s)[0];
+            let case = format!("group {into_group}, {angle} degrees, stays {stays}");
+            assert_eq!(parent_of(&s, pasted), Some(if into_group { group } else { frame }), "{case}");
+            assert!(shape(&s).contains(bounds(&s, pasted).center()), "{case}: the copy shows");
+            let moved = (bounds(&s, pasted).center() - bounds(&s, copied).center()).hypot();
+            assert_eq!(moved < 0.01, stays, "{case}: moved by {moved}");
+        }
+    }
 }
 
 #[test]
