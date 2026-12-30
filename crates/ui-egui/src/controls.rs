@@ -37,23 +37,38 @@ impl EditorUi for Ui {
             let (id, rect) = self.allocate_space(egui::vec2(side, height));
             check.id(id).show_at(self, rect).response
         } else {
-            // A Craft label has its own layout. Bound it to the text instead of
-            // letting it consume the rest of the inspector or the footer.
-            let text = self.painter().layout_no_wrap(label.clone(), TextStyle::Body.resolve(self.style()), self.visuals().text_color());
-            // The square and the label are separate components. Leave their
-            // inter-item gap even if the host icon gap is smaller. Otherwise the
-            // last letter wraps and the footer grows a scroll bar.
-            let width = side + self.spacing().icon_spacing.max(self.spacing().item_spacing.x) + text.size().x.ceil();
-            let outer = self.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_min_height(height);
-                check.label(label).show(ui).response
+            let ink = if self.is_enabled() { self.visuals().text_color() } else { self.visuals().weak_text_color() };
+            let galley = self.painter().layout_no_wrap(label.clone(), TextStyle::Body.resolve(self.style()), ink);
+            let gap = self.spacing().icon_spacing.max(self.spacing().item_spacing.x);
+            let width = side + gap + galley.size().x.ceil();
+            let (id, rect) = self.allocate_space(egui::vec2(width, height));
+            let rtl = self.layout().prefer_right_to_left();
+            let (box_rect, label_rect, text_x) = if rtl {
+                let bx = egui::Rect::from_min_size(egui::pos2(rect.max.x - side, rect.min.y), egui::vec2(side, height));
+                let lx = egui::Rect::from_min_max(rect.min, egui::pos2(bx.min.x, rect.max.y));
+                (bx, lx, bx.min.x - gap - galley.size().x)
+            } else {
+                let bx = egui::Rect::from_min_size(rect.min, egui::vec2(side, height));
+                let lx = egui::Rect::from_min_max(egui::pos2(bx.max.x, rect.min.y), rect.max);
+                (bx, lx, bx.max.x + gap)
+            };
+            let mut response = check.id(id).label(label).show_at(self, box_rect).response;
+            let label_hit = self.interact(label_rect, id.with("label"), egui::Sense::CLICK);
+            if label_hit.clicked() && self.is_enabled() {
+                *on = !*on;
+                response.request_focus();
+            }
+            if self.is_rect_visible(rect) {
+                let start = egui::pos2(text_x, rect.center().y - galley.size().y * 0.5);
+                self.painter().galley(start, galley, ink);
+            }
+            self.ctx().accesskit_node_builder(label_hit.id, |node| {
+                node.set_hidden();
+                node.clear_label();
             });
-            let mut response = outer.inner;
-            response.rect = outer.response.rect;
-            response.interact_rect = response.rect.intersect(self.clip_rect());
-            use craft_ui::runtime::memory::sub;
-            let caption = sub(sub(response.id, "field"), "label");
-            self.ctx().accesskit_node_builder(caption, |node| node.clear_label());
+            response = response.union(label_hit);
+            response.rect = rect;
+            response.interact_rect = rect.intersect(self.clip_rect());
             response
         };
         if was != *on {
@@ -69,19 +84,11 @@ impl EditorUi for Ui {
     }
 
     fn caption(&mut self, text: impl Into<WidgetText>) -> Response {
-        caption(self, text.into(), self.wrap_mode())
+        caption(self, text.into(), self.wrap_mode(), None)
     }
 
     fn caption_with_sense(&mut self, text: impl Into<WidgetText>, sense: egui::Sense) -> Response {
-        // Craft's display text may have no host widget rectangle. Register the hit
-        // target directly instead of trying to upgrade a passive response.
-        let label = self.caption(text);
-        let response = self.interact(label.rect, label.id, sense);
-        if sense.senses_click() {
-            // Avoid keeping a stale Role::Label value alongside the button/link/tab label callers attach.
-            self.ctx().accesskit_node_builder(response.id, |node| node.clear_value());
-        }
-        response
+        caption(self, text.into(), self.wrap_mode(), Some(sense))
     }
 
     fn action(&mut self, text: impl Into<WidgetText>) -> Response {
@@ -106,8 +113,8 @@ impl EditorUi for Ui {
     }
 
     fn web_link(&mut self, text: impl Into<WidgetText>, url: impl Into<String>) -> Response {
-        // The host dispatches Craft's request at the next input boundary.
-        craft_ui::buttons::Link::new(text.into().text().to_owned()).url(url.into()).show(self).response
+        // egui::Hyperlink underlines on hover and keyboard focus until Craft Link supports it.
+        self.add(egui::Hyperlink::from_label_and_url(text, url.into()))
     }
     fn rule(&mut self) -> Response {
         let horizontal = self.layout().is_horizontal();
@@ -147,28 +154,234 @@ impl Caption {
 }
 impl Widget for Caption {
     fn ui(self, ui: &mut Ui) -> Response {
-        caption(ui, self.0, self.1.unwrap_or_else(|| ui.wrap_mode()))
+        caption(ui, self.0, self.1.unwrap_or_else(|| ui.wrap_mode()), None)
     }
 }
 
-fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
-    let room = ui.available_width();
-    let galley = text.into_galley(ui, Some(mode), room, TextStyle::Body);
-    // Only wrapped captions can accumulate a line-height difference across several rows.
-    let wrapped = (galley.rows.len() > 1).then(|| as_craft_lays_out(ui, &galley));
-    let mut size = galley.size();
-    if let Some(painted) = &wrapped {
-        let extra_first = (painted.rows[0].height() - galley.rows[0].height()).max(0.0);
-        size.y = size.y.max(painted.size().y - extra_first);
+const CAPTION_SIZE_CACHE_LIMIT: usize = 4096;
+
+#[derive(Clone)]
+struct CaptionSizeCache {
+    revision: egui::epaint::text::FontCacheRevision,
+    ppp: u32,
+    sizes: std::collections::HashMap<(u64, usize, u32), Vec2>,
+}
+
+enum PreparedCaption {
+    Plain(String),
+    Job(egui::text::LayoutJob),
+    Galley(std::sync::Arc<egui::Galley>),
+}
+
+impl PreparedCaption {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Plain(text) => text.as_str(),
+            Self::Job(job) => job.text.as_str(),
+            Self::Galley(galley) => galley.text(),
+        }
     }
-    let (id, rect) = ui.allocate_space(size);
-    let rect = ui.layout().align_size_within_rect(size, rect);
-    // A long library update can be scrolled entirely outside the review.
-    // Keep its extent for the scrollbar without submitting hidden text.
-    if !ui.is_rect_visible(rect) {
-        // A field can still reference this caption by ID after the caption scrolls out of view.
-        let response = ui.interact(rect, id, egui::Sense::hover());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text()));
+}
+
+fn prepare_caption(ui: &Ui, text: WidgetText, mode: TextWrapMode, room: f32) -> PreparedCaption {
+    match text {
+        WidgetText::Text(text) => PreparedCaption::Plain(text),
+        WidgetText::RichText(rich) => {
+            let mut job = egui::text::LayoutJob::default();
+            std::sync::Arc::unwrap_or_clone(rich).append_to(&mut job, ui.style(), TextStyle::Body.into(), ui.text_valign());
+            job.wrap = egui::text::TextWrapping::from_wrap_mode_and_width(mode, room);
+            job.language = job.language.or_else(|| ui.language());
+            PreparedCaption::Job(job)
+        }
+        WidgetText::LayoutJob(job) => {
+            let mut job = std::sync::Arc::unwrap_or_clone(job);
+            job.wrap = egui::text::TextWrapping::from_wrap_mode_and_width(mode, room);
+            job.language = job.language.or_else(|| ui.language());
+            PreparedCaption::Job(job)
+        }
+        WidgetText::Galley(galley) => PreparedCaption::Galley(galley),
+    }
+}
+
+fn caption_cache_key(ui: &Ui, prepared: &PreparedCaption, mode: TextWrapMode, room: f32) -> Option<(u64, usize, u32)> {
+    use std::hash::{Hash as _, Hasher as _};
+    if matches!(prepared, PreparedCaption::Galley(_)) {
+        return None;
+    }
+    let wrap_bits = if mode == TextWrapMode::Extend { 0 } else { room.to_bits() };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(&mode).hash(&mut h);
+    wrap_bits.hash(&mut h);
+    ui.style().spacing.extra_text_line_spacing.to_bits().hash(&mut h);
+    ui.language().hash(&mut h);
+    std::mem::discriminant(&ui.text_valign()).hash(&mut h);
+    match prepared {
+        PreparedCaption::Plain(text) => {
+            0u8.hash(&mut h);
+            text.hash(&mut h);
+            let font_id = egui::FontSelection::default().resolve_with_fallback(ui.style(), TextStyle::Body.into());
+            font_id.family.hash(&mut h);
+            font_id.size.to_bits().hash(&mut h);
+        }
+        PreparedCaption::Job(job) => {
+            1u8.hash(&mut h);
+            job.text.hash(&mut h);
+            std::mem::discriminant(&job.halign).hash(&mut h);
+            job.justify.hash(&mut h);
+            job.first_row_min_height.to_bits().hash(&mut h);
+            std::mem::discriminant(&job.direction).hash(&mut h);
+            job.language.hash(&mut h);
+            for section in &job.sections {
+                section.byte_range.start.0.hash(&mut h);
+                section.byte_range.end.0.hash(&mut h);
+                section.leading_space.to_bits().hash(&mut h);
+                section.format.font_id.family.hash(&mut h);
+                section.format.font_id.size.to_bits().hash(&mut h);
+                section.format.italics.hash(&mut h);
+                section.format.extra_letter_spacing.to_bits().hash(&mut h);
+                section.format.line_height.map(f32::to_bits).hash(&mut h);
+                std::mem::discriminant(&section.format.valign).hash(&mut h);
+            }
+        }
+        PreparedCaption::Galley(_) => return None,
+    }
+    Some((h.finish(), prepared.as_str().len(), wrap_bits))
+}
+
+fn shape_prepared_caption(ui: &Ui, prepared: PreparedCaption, mode: TextWrapMode, room: f32) -> std::sync::Arc<egui::Galley> {
+    match prepared {
+        PreparedCaption::Plain(text) => WidgetText::Text(text).into_galley(ui, Some(mode), room, TextStyle::Body),
+        PreparedCaption::Job(job) => ui.ctx().fonts_mut(|fonts| fonts.layout_job(job)),
+        PreparedCaption::Galley(galley) => galley,
+    }
+}
+
+fn lookup_caption_size(ctx: &egui::Context, key: (u64, usize, u32)) -> Option<Vec2> {
+    let revision = ctx.fonts_mut(|fonts| fonts.cache_revision_and_mark_used());
+    let ppp = ctx.pixels_per_point().to_bits();
+    let id = egui::Id::unique("figcraft.controls.caption_sizes");
+    ctx.data(|d| {
+        d.get_temp::<CaptionSizeCache>(id)
+            .filter(|cache| cache.revision == revision && cache.ppp == ppp)
+            .and_then(|cache| cache.sizes.get(&key).copied())
+    })
+}
+
+fn store_caption_size(ctx: &egui::Context, key: (u64, usize, u32), size: Vec2) {
+    let revision = ctx.fonts_mut(|fonts| fonts.cache_revision_and_mark_used());
+    let ppp = ctx.pixels_per_point().to_bits();
+    let id = egui::Id::unique("figcraft.controls.caption_sizes");
+    ctx.data_mut(|d| {
+        let cache =
+            d.get_temp_mut_or_insert_with(id, || CaptionSizeCache { revision: revision.clone(), ppp, sizes: std::collections::HashMap::new() });
+        if cache.revision != revision || cache.ppp != ppp {
+            cache.revision = revision;
+            cache.ppp = ppp;
+            cache.sizes.clear();
+        } else if cache.sizes.len() >= CAPTION_SIZE_CACHE_LIMIT {
+            cache.sizes.clear();
+        }
+        cache.sizes.insert(key, size);
+    });
+}
+
+/// Estimate the Craft document-run height of a wrapped galley without running a second text layout.
+fn estimated_craft_size(ui: &Ui, galley: &egui::Galley) -> Vec2 {
+    let mut size = galley.size();
+    if galley.rows.len() > 1 {
+        let max_ceiled =
+            ui.ctx().fonts_mut(|fonts| galley.job.sections.iter().map(|s| fonts.row_height(&s.format.font_id).ceil()).fold(0.0_f32, f32::max));
+        if max_ceiled > 0.0 {
+            let first = galley.rows[0].height();
+            let rest: f32 = galley.rows[1..].iter().map(|r| r.height().max(max_ceiled)).sum();
+            size.y = size.y.max(first + rest);
+        }
+    }
+    size
+}
+
+/// Align wrapped rows to the right edge in an RTL interface so hovered/selected captions match Craft's `DocText`.
+fn align_galley_for_rtl(ui: &Ui, mut galley: std::sync::Arc<egui::Galley>, rtl: bool) -> std::sync::Arc<egui::Galley> {
+    if !rtl || galley.rows.len() <= 1 || galley.job.halign != egui::Align::LEFT {
+        return galley;
+    }
+    let width = galley.rect.width();
+    if galley.rows.iter().all(|row| row.size.x >= width) {
+        return galley;
+    }
+    let ppp = ui.ctx().pixels_per_point();
+    let g = std::sync::Arc::make_mut(&mut galley);
+    for row in &mut g.rows {
+        let free = (width - row.size.x).max(0.0);
+        row.pos.x = (free * ppp).round() / ppp;
+    }
+    galley
+}
+
+fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, sense: Option<egui::Sense>) -> Response {
+    let room = ui.available_width();
+    let prepared = prepare_caption(ui, text, mode, room);
+    let cache_key = caption_cache_key(ui, &prepared, mode, room);
+    let cached_size = cache_key.and_then(|key| lookup_caption_size(ui.ctx(), key));
+    let (id, rect, galley) = if let Some(size) = cached_size {
+        let (id, rect) = ui.allocate_space(size);
+        let rect = ui.layout().align_size_within_rect(size, rect);
+        if !ui.is_rect_visible(rect) {
+            let offscreen_sense = sense.unwrap_or(egui::Sense::hover());
+            let response = ui.interact(rect, id, offscreen_sense);
+            if !offscreen_sense.senses_click() {
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), prepared.as_str()));
+            }
+            return response;
+        }
+        (id, rect, shape_prepared_caption(ui, prepared, mode, room))
+    } else {
+        let galley = shape_prepared_caption(ui, prepared, mode, room);
+        let size = estimated_craft_size(ui, &galley);
+        if let Some(key) = cache_key {
+            store_caption_size(ui.ctx(), key, size);
+        }
+        let (id, rect) = ui.allocate_space(size);
+        let rect = ui.layout().align_size_within_rect(size, rect);
+        // A long library update can be scrolled entirely outside the review.
+        // Keep its extent for the scrollbar without submitting hidden text or running a second layout.
+        if !ui.is_rect_visible(rect) {
+            // A field can still reference this caption by ID after the caption scrolls out of view.
+            let offscreen_sense = sense.unwrap_or(egui::Sense::hover());
+            let response = ui.interact(rect, id, offscreen_sense);
+            if !offscreen_sense.senses_click() {
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text()));
+            }
+            return response;
+        }
+        (id, rect, galley)
+    };
+    let rtl = craft_ui::runtime::env::Env::of(ui).view().text_direction() == craft_i18n::Direction::Rtl;
+    // Register interactive captions once with the caller's sense so egui never drops keyboard focus
+    // between a passive label registration and a click-target registration.
+    if let Some(sense) = sense.filter(|s| s.senses_click() || s.senses_drag() || s.is_focusable()) {
+        let mut response = ui.interact(rect, id, sense);
+        let painted = align_galley_for_rtl(ui, galley, rtl);
+        let at = match painted.job.halign {
+            egui::Align::LEFT => rect.left_top(),
+            egui::Align::Center => rect.center_top(),
+            egui::Align::RIGHT => rect.right_top(),
+        };
+        let elided = painted.elided;
+        ui.painter().galley(at, painted.clone(), ui.visuals().text_color());
+        if elided {
+            response = response.on_hover_text(painted.text());
+        }
+        if response.has_focus() {
+            let t = crate::theme::Tokens::get(ui.ctx());
+            ui.painter().rect_stroke(
+                response.rect.expand(1.0),
+                egui::CornerRadius::same(3),
+                egui::Stroke::new(2.0, t.focus),
+                egui::StrokeKind::Outside,
+            );
+            crate::a11y::own_focus(&response);
+        }
         return response;
     }
     // Craft's display spans are passive. Joining a selection across multiple
@@ -189,14 +402,22 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
             if galley.elided {
                 selection = selection.on_hover_text(galley.text());
             }
-            let at = match galley.job.halign {
+            let painted = align_galley_for_rtl(ui, galley, rtl);
+            let at = match painted.job.halign {
                 egui::Align::LEFT => rect.left_top(),
                 egui::Align::Center => rect.center_top(),
                 egui::Align::RIGHT => rect.right_top(),
             };
-            LabelSelectionState::label_text_selection(ui, &selection, at, galley, ui.visuals().text_color(), egui::Stroke::NONE);
+            LabelSelectionState::label_text_selection(ui, &selection, at, painted, ui.visuals().text_color(), egui::Stroke::NONE);
             return selection;
         }
+    }
+    // Only visible wrapped captions run Craft's line-height layout.
+    let wrapped = (galley.rows.len() > 1).then(|| as_craft_lays_out(ui, &galley));
+    if let (Some(key), Some(painted)) = (cache_key, &wrapped) {
+        let extra_first = (painted.rows[0].height() - galley.rows[0].height()).max(0.0);
+        let exact = Vec2::new(galley.size().x, galley.size().y.max(painted.size().y - extra_first));
+        store_caption_size(ui.ctx(), key, exact);
     }
     let runs: Vec<_> = galley
         .job
@@ -234,7 +455,6 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
     let height = rect.height().max(painted.size().y).max(ink.max.y - laid.min.y);
     // Craft rounds a single line up to the next whole point.
     let shown = Vec2::new(width, if wrapped.is_some() { height } else { height + 1.0 });
-    let rtl = craft_ui::runtime::env::Env::of(ui).view().text_direction() == craft_i18n::Direction::Rtl;
     let shown =
         if rtl { egui::Rect::from_min_size(egui::pos2(rect.max.x - width, rect.min.y), shown) } else { egui::Rect::from_min_size(rect.min, shown) };
     let mut response = Text::spans(&runs).id(id).elide(how).show_at(ui, shown);
@@ -309,13 +529,20 @@ impl Widget for Action {
         if self.small {
             pad.y = 0.;
         }
-        // Plain labels use the theme's normal face. A rich label already has
-        // a layout, so let Craft handle the button and paint that layout once.
-        let formatted = !matches!(&self.label, WidgetText::Text(_));
+        // Shape the label once for both sizing and painting so Craft never lays out the same text a second time.
         let label = self.label.text().to_owned();
         let face = if self.small { TextStyle::Small } else { TextStyle::Button };
-        let styled = if formatted && !ui.is_enabled() { self.label.color(ui.visuals().weak_text_color()) } else { self.label };
-        let text = styled.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, face);
+        let styled = if !ui.is_enabled() { self.label.color(ui.visuals().weak_text_color()) } else { self.label };
+        let truncate = ui.wrap_mode() == TextWrapMode::Truncate;
+        let max_text_w = if truncate {
+            let extra = if menu { 2. * ui.spacing().item_spacing.x } else { 0. };
+            (ui.available_width() - 2. * pad.x - extra).max(0.0)
+        } else {
+            f32::INFINITY
+        };
+        let wrap = if truncate { TextWrapMode::Truncate } else { TextWrapMode::Extend };
+        let text = styled.into_galley(ui, Some(wrap), max_text_w, face);
+        let elided = text.elided;
         let mut size = text.size() + 2. * pad;
         if !self.small {
             size.y = size.y.max(ui.spacing().interact_size.y);
@@ -323,7 +550,7 @@ impl Widget for Action {
         if menu {
             size.x += 2. * ui.spacing().item_spacing.x;
         }
-        if ui.wrap_mode() == TextWrapMode::Truncate {
+        if truncate {
             size.x = size.x.min(ui.available_width());
         }
         let (id, rect) = ui.allocate_space(size.max(self.minimum));
@@ -332,54 +559,54 @@ impl Widget for Action {
             if let Some(selected) = self.selected {
                 item = item.entry_checked(selected);
             }
-            if formatted {
-                let ink = ui.visuals().text_color();
-                let face = craft_ui::primitives::FacePaint::new(id.value(), move |cx, area| {
-                    let start = egui::pos2(area.left(), rect.center().y - text.size().y * 0.5);
-                    cx.painter.with_clip_rect(rect).galley(start, text.clone(), ink);
-                });
-                item = item.sample(craft_ui::list::ThumbAspect::SQUARE, face).sample_only();
-            }
+            let ink = if ui.is_enabled() { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+            let rtl = craft_ui::runtime::env::Env::of(ui).view().text_direction() == craft_i18n::Direction::Rtl;
+            let face = craft_ui::primitives::FacePaint::new(id.value(), move |cx, area| {
+                let x = if rtl { area.right() - text.size().x } else { area.left() };
+                let start = egui::pos2(x, rect.center().y - text.size().y * 0.5);
+                cx.painter.with_clip_rect(rect).galley(start, text.clone(), ink);
+            });
+            item = item.sample(craft_ui::list::ThumbAspect::SQUARE, face).sample_only();
             let output = item.show_at(ui, rect);
             let mut response = output.response;
             response.rect = rect;
+            if elided {
+                response = response.on_hover_text(&label);
+            }
             if response.enabled() && output.ran && !response.clicked() {
                 response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
             }
             response
         } else if let Some(selected) = self.selected {
-            let mut button = Button::new(label).tight().id(id).selected(selected).variant(craft_theme::Variant::GHOST);
+            let mut button = Button::new(label.clone()).tight().id(id).selected(selected).variant(craft_theme::Variant::GHOST).painted("");
             if selected {
                 let fill = crate::theme::over(ui.visuals().selection.bg_fill, ui.visuals().panel_fill);
                 button = button.tint(craft_theme::Rgba(fill.to_srgba_unmultiplied()));
             }
-            // A tint forces black or white text. Keep the theme's label colour
-            // on selected choices by using the same layout as rich labels.
-            let paint_label = selected || formatted;
-            if paint_label {
-                button = button.painted("");
-            }
-            let response = button.show_at(ui, rect).response;
-            if paint_label {
+            let mut response = button.show_at(ui, rect).response;
+            if ui.is_rect_visible(rect) {
                 let start = rect.center() - text.size() * 0.5;
                 ui.painter().with_clip_rect(rect).galley(start, text, ui.style().interact(&response).text_color());
             }
+            if elided {
+                response = response.on_hover_text(&label);
+            }
             response
         } else {
-            let mut button = Button::new(label).tight().id(id);
+            let mut button = Button::new(label.clone()).tight().id(id).painted("");
             if !self.frame {
                 button = button.variant(craft_theme::Variant::GHOST);
             }
             if self.small {
                 button = button.size(craft_theme::ControlSize::Sm);
             }
-            if formatted {
-                button = button.painted("");
-            }
-            let response = button.show_at(ui, rect).response;
-            if formatted {
+            let mut response = button.show_at(ui, rect).response;
+            if ui.is_rect_visible(rect) {
                 let start = rect.center() - text.size() * 0.5;
                 ui.painter().with_clip_rect(rect).galley(start, text, ui.style().interact(&response).text_color());
+            }
+            if elided {
+                response = response.on_hover_text(&label);
             }
             response
         }
@@ -481,21 +708,17 @@ fn number_in_slot<T: egui::emath::Numeric>(
     response
 }
 
-fn track_with_step<T: egui::emath::Numeric>(
+pub fn track<T: egui::emath::Numeric>(
     ui: &mut Ui,
     label: &str,
     value: &mut T,
     bounds: std::ops::RangeInclusive<T>,
-    step: Option<f64>,
 ) -> craft_ui::contract::EditResponse<f64> {
     let mut shown = value.to_f64();
     let (id, rect) = ui.allocate_space(egui::vec2(ui.spacing().slider_width, ui.spacing().interact_size.y));
-    let mut slider = craft_ui::value_drag::Slider::new(Bind::bound(&mut shown), bounds.start().to_f64()..=bounds.end().to_f64())
+    let slider = craft_ui::value_drag::Slider::new(Bind::bound(&mut shown), bounds.start().to_f64()..=bounds.end().to_f64())
         .track_press(craft_ui::value_drag::TrackPress::OnPress)
         .label(label.to_owned());
-    if let Some(step) = step {
-        slider = slider.step(step).pointer_model_step(step);
-    }
     let mut edit = with_wheel_preference(ui, rect, |ui| slider.id(id).show_at(ui, rect));
     if edit.events.landed().is_some() {
         *value = T::from_f64(shown);
@@ -504,25 +727,35 @@ fn track_with_step<T: egui::emath::Numeric>(
     edit
 }
 
-pub fn track<T: egui::emath::Numeric>(
-    ui: &mut Ui,
-    label: &str,
-    value: &mut T,
-    bounds: std::ops::RangeInclusive<T>,
-) -> craft_ui::contract::EditResponse<f64> {
-    track_with_step(ui, label, value, bounds, None)
-}
-
 pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut T, bounds: std::ops::RangeInclusive<T>) -> Response {
+    use craft_ui::contract::Sizing;
+    use craft_ui::form::{FieldDecimals, SliderField, SliderFieldLayout};
+    use craft_ui::runtime::env::{WheelScope, with_env};
+    use craft_ui::value_drag::TrackPress;
     let step = if T::INTEGRAL { 1.0 } else { 0.01 };
-    let bar = track_with_step(ui, label, value, bounds.clone(), Some(step)).response;
-    if bar.changed() && !T::INTEGRAL {
-        *value = T::from_f64((value.to_f64() * 100.).round() / 100.);
+    let mut shown = value.to_f64();
+    let field = SliderField::new(label.to_owned(), Bind::bound(&mut shown), bounds.start().to_f64()..=bounds.end().to_f64())
+        .layout(SliderFieldLayout::Inline)
+        .short(true)
+        .field_sizing(Sizing::Content)
+        .step(step)
+        .pointer_model_step(step)
+        .track_press(TrackPress::OnPress)
+        .field_decimals(FieldDecimals::Step)
+        .select_on_focus();
+    let out = if crate::widgets::field_wheel::enabled(ui) {
+        field.show(ui)
+    } else {
+        with_env(ui, |env| env.wheel = Some(WheelScope::Scroll), |ui| field.show(ui))
+    };
+    let mut response = out.edit.response;
+    if shown.is_finite() && (out.edit.events.landed().is_some() || shown != value.to_f64()) {
+        // Round values from either the track or the number field (including AccessKit SetValue).
+        let rounded = if T::INTEGRAL { shown.round() } else { (shown * 100.0).round() / 100.0 };
+        *value = T::from_f64(rounded);
+        response.mark_changed();
     }
-    // The grid sliders always display hundredths, including trailing zeros.
-    let precision = (!T::INTEGRAL).then_some(2);
-    let slot = number_slot(ui, *value, precision);
-    bar.union(number_in_slot(ui, label.to_owned(), value, bounds, step, precision, slot))
+    response
 }
 
 /// A text field fills just the requested space in horizontal menu rows.
@@ -539,12 +772,21 @@ pub fn field<'a>(value: &'a mut String, label: &str) -> craft_ui::text::TextFiel
     craft_ui::text::TextField::new(label.to_owned(), Bind::bound(value)).limit(None).keeps_on_escape()
 }
 
+fn error_notice_with(ui: &mut Ui, message: &str, politeness: craft_ui::contract::Politeness) -> Response {
+    use craft_theme::variant::Tone;
+    use craft_ui::notices::{Notice, NoticeLayout};
+    Notice::new(Tone::Bad, message.to_owned()).layout(NoticeLayout::Inline).announce(politeness).show(ui).response
+}
+
 /// An inline error notice with an icon and a live-region announcement so colour is not the only signal.
 pub fn error_notice(ui: &mut Ui, message: &str) -> Response {
-    use craft_theme::variant::Tone;
-    use craft_ui::contract::Politeness;
-    use craft_ui::notices::{Notice, NoticeLayout};
-    Notice::new(Tone::Bad, message.to_owned()).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui).response
+    error_notice_with(ui, message, craft_ui::contract::Politeness::Assertive)
+}
+
+/// An inline error notice for live-typing validation, announced politely so each keystroke does not
+/// interrupt assistive technology.
+pub fn polite_error_notice(ui: &mut Ui, message: &str) -> Response {
+    error_notice_with(ui, message, craft_ui::contract::Politeness::Polite)
 }
 
 #[cfg(test)]
@@ -589,6 +831,7 @@ mod tests {
         for dark in [false, true] {
             for ppp in [1.0, 1.5, 2.0] {
                 let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+                app.session.prefs.theme = if dark { "dark" } else { "light" }.into();
                 app.ui.dark = dark;
                 let ctx = crate::framework::headless_context();
                 ctx.set_pixels_per_point(ppp);
@@ -747,6 +990,7 @@ mod tests {
         use egui::{Key, Modifiers, Shape};
         for dark in [false, true] {
             let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+            app.session.prefs.theme = if dark { "dark" } else { "light" }.into();
             app.ui.dark = dark;
             let ctx = crate::framework::headless_context();
             ctx.enable_accesskit();
@@ -1038,8 +1282,25 @@ mod tests {
         h.frames(3);
         let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
         let (_, alert) = tree.nodes.iter().find(|(_, n)| n.role() == Role::Alert).expect("inline error alert node");
-        assert_eq!(alert.live(), Some(Live::Assertive));
+        assert_eq!(alert.live(), Some(Live::Polite), "live-typing regex error should be polite");
         assert!(alert.label().is_some_and(|l| !l.is_empty()), "alert carries error text: {alert:?}");
+
+        let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        let mut out = None;
+        for _ in 0..3 {
+            app.before_input(&ctx);
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::error_notice(ui, "Export failed");
+            });
+            frame.textures_delta.clear();
+            out = Some(frame);
+        }
+        let tree = out.unwrap().platform_output.accesskit_update.expect("AccessKit tree");
+        let (_, alert) = tree.nodes.iter().find(|(_, n)| n.role() == Role::Alert).expect("assertive error alert node");
+        assert_eq!(alert.live(), Some(Live::Assertive));
+        assert!(alert.label().is_some_and(|l| l.contains("Export failed")), "alert carries error text: {alert:?}");
     }
 
     #[test]
@@ -1048,15 +1309,20 @@ mod tests {
         use serde_json::json;
 
         let narrow_w = 300.0;
-        let check_dialog = |setup: fn(&mut crate::FigApp), must_find: &str| {
+        let run_dialog = |width: f32, setup: fn(&mut crate::FigApp), must_find: &str| {
             let mut s = figcraft_engine::Session::new();
             s.execute("variable.createCollection", &json!({"name": "T"})).unwrap();
             s.execute("variable.create", &json!({"collection": "T", "name": "Brand Primary Red", "type": "color", "value": "#FF0000"})).unwrap();
-            s.execute(
-                "shape.rectangle",
-                &json!({"x": 0, "y": 0, "width": 10, "height": 10, "props": {"name": "A very long layer name in Check designs", "fill": "#FF0000"}}),
-            )
-            .unwrap();
+            for i in 0..3 {
+                s.execute(
+                    "shape.rectangle",
+                    &json!({
+                        "x": i * 20, "y": 0, "width": 10, "height": 10,
+                        "props": {"name": format!("A very long layer name {i} in Check designs"), "fill": "#FF0000"}
+                    }),
+                )
+                .unwrap();
+            }
             let mut app = crate::FigApp::new(s, Box::new(crate::NoServices));
             setup(&mut app);
             let ctx = crate::framework::headless_context();
@@ -1065,7 +1331,7 @@ mod tests {
             for step in 0..4 {
                 app.before_input(&ctx);
                 let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(narrow_w, 720.0))),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0))),
                     time: Some(step as f64 * 0.05),
                     ..Default::default()
                 };
@@ -1080,22 +1346,24 @@ mod tests {
                 if text.is_some_and(|t| t.contains(must_find)) {
                     found = true;
                 }
-                if matches!(node.role(), Role::Button | Role::ComboBox | Role::Link)
+                if matches!(node.role(), Role::Button | Role::ComboBox | Role::Link | Role::Slider | Role::SpinButton)
                     && let Some(b) = node.bounds()
                 {
                     assert!(
-                        b.x0 >= -1.0 && b.x1 <= f64::from(narrow_w) + 1.0,
-                        "{must_find}: control {:?} ({:?}) exceeds {narrow_w}pt window: {b:?}",
+                        b.x0 >= -1.0 && b.x1 <= f64::from(width) + 1.0,
+                        "{must_find}: control {:?} ({:?}) exceeds {width}pt window: {b:?}",
                         node.role(),
                         node.label()
                     );
                 }
             }
             assert!(found, "dialog showed {must_find:?}");
+            tree
         };
 
-        check_dialog(|app| app.ui.about = true, "About");
-        check_dialog(
+        run_dialog(narrow_w, |app| app.ui.about = true, "About");
+        run_dialog(
+            narrow_w,
             |app| {
                 crate::import_report::capture(
                     app,
@@ -1106,7 +1374,34 @@ mod tests {
             },
             "Close",
         );
-        check_dialog(crate::check_designs::open, "Apply");
+        let check_tree = run_dialog(narrow_w, crate::check_designs::open, "Apply");
+        let mut apply_tops: Vec<f64> = check_tree
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                (n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("Apply Brand Primary Red")))
+                    .then(|| n.bounds().map(|b| b.y0))
+                    .flatten()
+            })
+            .collect();
+        apply_tops.sort_by(f64::total_cmp);
+        assert!(apply_tops.len() >= 3, "all three Check designs rows must be present: {apply_tops:?}");
+        for pair in apply_tops.windows(2) {
+            let row_h = pair[1] - pair[0];
+            assert!(row_h > 20.0 && row_h < 90.0, "narrow Check designs row height must stay bounded, got {row_h} pt ({apply_tops:?})");
+        }
+        run_dialog(narrow_w, |app| app.ui.preferences = true, "Preferences");
+        run_dialog(380.0, |app| app.ui.preferences = true, "Preferences");
+        run_dialog(
+            narrow_w,
+            |app| {
+                let ids: Vec<_> = app.session.doc().unwrap().nodes().filter(|n| !n.is_page()).map(|n| n.id).collect();
+                crate::dialogs::open_batch_rename(app, &ids);
+            },
+            "Rename",
+        );
+        run_dialog(narrow_w, |app| app.ui.color_profile = Some(figcraft_color::ColorProfile::DisplayP3), "Keep appearance");
+        run_dialog(narrow_w, |app| app.ui.confirm_close = true, "Don't Save");
     }
 
     #[test]
@@ -1216,19 +1511,277 @@ mod tests {
     fn clicking_the_about_link_asks_the_platform_once() {
         let (mut h, _) = Harness::new();
         h.app.ui.about = true;
-        let pos = text_center(&h.frames(4), "getartcraft.com/apps/figcraft");
+        let label = "getartcraft.com/apps/figcraft";
+        let pos = text_center(&h.frames(4), label);
+        let hovered = crate::live_tests::flat(&h.frame_output(vec![Event::PointerMoved(pos)]).shapes);
+        let underlined = hovered.iter().any(|s| {
+            matches!(s, egui::Shape::Text(t) if t.galley.text() == label && (!t.underline.is_empty() || t.galley.job.sections.iter().any(|sec| !sec.format.underline.is_empty())))
+        });
+        assert!(underlined, "hovering the About link must show an underline");
         let mut urls = Vec::new();
         for pressed in [true, false] {
             let out = h.frame_output(vec![
                 Event::PointerMoved(pos),
                 Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
             ]);
-            assert!(!out.platform_output.commands.iter().any(|command| matches!(command, OutputCommand::OpenUrl(_))));
-            // Inspect what the runtime would dispatch before the next frame,
-            // without invoking the system browser in a headless test.
-            urls.extend(craft_ui::runtime::frame::take_output(&h.ctx).opened);
+            assert!(craft_ui::runtime::frame::take_output(&h.ctx).opened.is_empty());
+            urls.extend(out.platform_output.commands.into_iter().filter_map(|command| match command {
+                OutputCommand::OpenUrl(open) => Some(open.url),
+                _ => None,
+            }));
         }
-        assert_eq!(urls, [craft_ui::runtime::open::OpenRequest::url("https://getartcraft.com/apps/figcraft", false)]);
+        assert_eq!(urls, ["https://getartcraft.com/apps/figcraft"]);
+    }
+
+    #[test]
+    fn tabbing_to_a_type_settings_tab_keeps_focus_and_activates_on_enter() {
+        use egui::accesskit::{Action, ActionRequest, Role, TreeId};
+        use serde_json::json;
+
+        let (mut h, _) = Harness::new();
+        h.ctx.enable_accesskit();
+        let text = h.app.session.execute("text.create", &json!({"text": "Heading", "x": 10, "y": 10})).unwrap()["id"].clone();
+        h.app.session.execute("select.set", &json!({"ids": [text]})).unwrap();
+        h.frames(3);
+        // Click the "Type settings" button to open the popover, then focus its first tab and Tab to "Details".
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (_, open_btn) =
+            tree.nodes.iter().find(|(_, n)| n.role() == Role::Button && n.label() == Some("Type settings")).expect("Type settings button");
+        h.click(crate::plugins_browse_tests::centre(open_btn));
+        h.frames(3);
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (basics_id, _) = tree.nodes.iter().find(|(_, n)| n.role() == Role::Tab && n.label() == Some("Basics")).expect("Basics tab");
+        h.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Focus,
+            target_tree: TreeId::ROOT,
+            target_node: *basics_id,
+            data: None,
+        })]);
+        h.frames(1);
+
+        let press =
+            |key| [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+        // Tab from "Basics" to "Details".
+        h.frame(press(egui::Key::Tab).into());
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (_, node) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).expect("focused Details tab");
+        assert_eq!((node.role(), node.label()), (Role::Tab, Some("Details")), "Tab must reach the Details tab in Type settings");
+
+        // Run one more idle frame to prove clickable captions do not drop focus after landing.
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (_, still_focused) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).expect("focus survived another frame");
+        assert_eq!((still_focused.role(), still_focused.label()), (Role::Tab, Some("Details")), "focus must survive an extra frame");
+
+        // Pressing Enter activates the focused tab.
+        h.frame(press(egui::Key::Enter).into());
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (_, details) = tree.nodes.iter().find(|(_, n)| n.role() == Role::Tab && n.label() == Some("Details")).expect("Details tab");
+        assert_eq!(details.is_selected(), Some(true), "Enter on focused Details tab must select it");
+
+        // Tabbing again moves past the tab rather than resetting to the first control.
+        let details_id = tree.focus;
+        h.frame(press(egui::Key::Tab).into());
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        assert_ne!(tree.focus, details_id, "Tab must advance past the Details tab");
+    }
+
+    #[test]
+    fn escape_closes_dialogs_from_focused_number_and_search_fields() {
+        use egui::accesskit::Role;
+
+        let escape = || {
+            [true, false]
+                .map(|pressed| Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+                .into()
+        };
+
+        // 1. Rename layers from "Start ascending from / stop descending at".
+        let (mut h, id) = Harness::new();
+        h.ctx.enable_accesskit();
+        crate::dialogs::open_batch_rename(&mut h.app, &[id]);
+        h.frames(3);
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (_, start_field) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::SpinButton && n.label() == Some("Start ascending from / stop descending at"))
+            .expect("Start ascending from field");
+        h.click(crate::plugins_browse_tests::centre(start_field));
+        h.frames(2);
+        h.frame(escape());
+        assert!(h.app.ui.batch_rename.is_none(), "one Escape must close Rename layers from its number field");
+
+        // 2a. Preferences from a nudge number field (without deselecting the canvas layer).
+        let (mut h, id) = Harness::new();
+        h.ctx.enable_accesskit();
+        h.app.session.execute("select.set", &serde_json::json!({"ids": [id]})).unwrap();
+        h.preferences_showing("Nudge amount");
+        h.skip(0.5);
+        h.frames(3);
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (_, nudge_small) =
+            tree.nodes.iter().find(|(_, n)| n.role() == Role::SpinButton && n.label() == Some("Nudge amount, Small")).expect("Nudge small field");
+        h.click(crate::plugins_browse_tests::centre(nudge_small));
+        h.frames(2);
+        h.frame(escape());
+        assert!(!h.app.ui.preferences, "one Escape must close Preferences from a nudge number field");
+        assert_eq!(h.app.session.selection(), &[id], "closing Preferences via Escape must not deselect the canvas layer");
+
+        // 2b. Preferences from a grid number field.
+        let (mut h, _) = Harness::new();
+        h.ctx.enable_accesskit();
+        h.preferences_showing("Spacing");
+        h.skip(0.5);
+        h.frames(3);
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (_, spacing) = tree.nodes.iter().find(|(_, n)| n.role() == Role::SpinButton && n.label() == Some("Spacing")).expect("Spacing field");
+        h.click(crate::plugins_browse_tests::centre(spacing));
+        h.frames(2);
+        h.frame(escape());
+        assert!(!h.app.ui.preferences, "one Escape must close Preferences from a grid number field");
+
+        // 2c. Popup precedence: an open popup inside Preferences takes the first Escape alone.
+        let (mut h, _) = Harness::new();
+        h.ctx.enable_accesskit();
+        h.preferences_showing("Interface size");
+        h.skip(0.5);
+        h.frames(3);
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (_, size_combo) =
+            tree.nodes.iter().find(|(_, n)| n.role() == Role::ComboBox && n.label() == Some("Interface size")).expect("Interface size combo");
+        h.click(crate::plugins_browse_tests::centre(size_combo));
+        h.frames(2);
+        assert!(egui::Popup::is_any_open(&h.ctx), "clicking Interface size must open its popup");
+        h.frame(escape());
+        h.frames(1);
+        assert!(!egui::Popup::is_any_open(&h.ctx), "first Escape must close the open popup");
+        assert!(h.app.ui.preferences, "first Escape must leave Preferences open when a popup took it");
+        h.frame(escape());
+        assert!(!h.app.ui.preferences, "second Escape must close Preferences once the popup is gone");
+
+        // 3. Keyboard shortcuts from "Search shortcuts".
+        let (mut h, _) = Harness::new();
+        h.ctx.enable_accesskit();
+        h.app.ui.shortcuts_panel = true;
+        h.frames(3);
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (_, search) =
+            tree.nodes.iter().find(|(_, n)| n.role() == Role::TextInput && n.label() == Some("Search shortcuts")).expect("Search shortcuts input");
+        h.click(crate::plugins_browse_tests::centre(search));
+        h.frames(2);
+        h.frame(vec![Event::Text("copy".into())]);
+        h.frames(1);
+        h.frame(escape());
+        assert!(!h.app.ui.shortcuts_panel, "one Escape must close Keyboard shortcuts from Search shortcuts");
+    }
+
+    #[test]
+    fn accesskit_set_value_on_grid_slider_field_rounds_to_hundredths() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+
+        let (mut h, _) = Harness::new();
+        h.ctx.enable_accesskit();
+        h.preferences_showing("Size");
+        h.skip(0.5);
+        h.frames(3);
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (field_id, _) = tree.nodes.iter().find(|(_, n)| n.role() == Role::SpinButton && n.label() == Some("Size")).expect("Size field");
+        let request = ActionRequest {
+            action: Action::SetValue,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: *field_id,
+            data: Some(ActionData::NumericValue(1.234)),
+        };
+        h.frame(vec![Event::AccessKitActionRequest(request)]);
+        h.frames(2);
+        assert_eq!(h.app.session.prefs.board_grid.size, 1.23, "AccessKit SetValue must round grid slider values to hundredths");
+    }
+
+    #[test]
+    fn rtl_wrapped_caption_keeps_horizontal_alignment_on_hover() {
+        let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        app.ui.mirrored = true;
+        let ctx = crate::framework::headless_context();
+        crate::theme::apply(&ctx, crate::theme::Tokens::light());
+        let note = "Wrapped Latin import note with a short last line here";
+        let mut run = |events: Vec<Event>| {
+            app.before_input(&ctx);
+            let mut rect = egui::Rect::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(140.0);
+                    rect = ui.add(super::Caption::new(note).wrap()).rect;
+                });
+            });
+            out.textures_delta.clear();
+            (rect, out.shapes)
+        };
+        let (rect, idle_shapes) = run(vec![]);
+        let (_, hovered_shapes) = run(vec![Event::PointerMoved(rect.center())]);
+        let last_row_right = |shapes: &[egui::epaint::ClippedShape]| {
+            let shown = painted(shapes, note);
+            let [(_, galley, pos)] = shown.as_slice() else { panic!("expected one painted caption") };
+            assert!(galley.rows.len() > 1, "note must wrap onto multiple lines");
+            let last = galley.rows.last().unwrap();
+            pos.x + last.pos.x + last.size.x
+        };
+        let at_rest = last_row_right(&idle_shapes);
+        let at_hover = last_row_right(&hovered_shapes);
+        assert!((at_rest - at_hover).abs() < 1.0, "RTL wrapped caption jumped sideways on hover: rest={at_rest}, hover={at_hover}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hidden_chat_spinners_do_not_request_repaints() {
+        use crate::chat::{Entry, ToolState};
+        use std::time::Duration;
+
+        let (mut h, _) = Harness::new();
+        h.app.ui.left_tab = crate::LeftTab::Agent;
+        h.app.ui.left_collapsed = false;
+        h.app.chat.entries.push(Entry::Tool { title: "Running tool".into(), summary: String::new(), state: ToolState::Running, layers: Vec::new() });
+        for i in 0..40 {
+            h.app.chat.entries.push(Entry::Assistant(format!("Paragraph {i}: a long enough message so the conversation overflows the scroll area.")));
+        }
+        h.app.chat.running = true;
+        // Settle initial layout and scroll to the top so the bottom "Working…" spinner is offscreen,
+        // and verify scrolling to the middle hides both the top running tool spinner and bottom spinner.
+        h.frames(4);
+        let chat_pos = egui::pos2(120.0, 260.0);
+        // Scroll up well past the bottom so "Working…" is offscreen, then scroll down slightly so row 0 is also offscreen.
+        let scroll = |dy: f32| {
+            vec![
+                Event::PointerMoved(chat_pos),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Wheel,
+                    delta: egui::vec2(0.0, dy),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        // Scroll up from the bottom (`stick_to_bottom`) to the middle of the history, hiding both spinners.
+        for _ in 0..6 {
+            h.frame(scroll(220.0));
+        }
+        h.skip(0.5);
+        h.frames(2);
+        let hidden = h.frame_output(vec![]).viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(hidden > Duration::from_secs(10), "hidden chat spinners must not keep requesting repaints: {hidden:?}");
+
+        // Scroll back down to the bottom so the "Working…" spinner is visible again and animates.
+        for _ in 0..10 {
+            h.frame(scroll(-220.0));
+        }
+        h.frames(1);
+        let visible = h.frame_output(vec![]).viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(visible < Duration::from_millis(100), "visible chat spinner should still animate: {visible:?}");
     }
 
     #[test]
@@ -1273,5 +1826,50 @@ mod tests {
         h.frame(press(egui::Key::Enter).into());
         h.frames(2);
         assert_eq!((h.app.session.prefs.nudge_small, h.app.session.prefs.nudge_big), (2.5, 25.0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn labeled_checkbox_toggles_from_label_click_and_keeps_one_tab_stop() {
+        use super::EditorUi as _;
+        use egui::accesskit::Role;
+
+        let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, crate::theme::Tokens::light());
+        let mut first = false;
+        let mut second = false;
+        let mut run = |events: Vec<Event>| {
+            app.before_input(&ctx);
+            let mut r1 = egui::Rect::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 120.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                r1 = ui.check(&mut first, "First option").rect;
+                ui.check(&mut second, "Second option");
+            });
+            out.textures_delta.clear();
+            (r1, first, out.platform_output.accesskit_update)
+        };
+        let (r1, _, _) = run(vec![]);
+        let label_pos = egui::pos2(r1.max.x - 8.0, r1.center().y);
+        run(vec![Event::PointerMoved(label_pos)]);
+        run(vec![Event::PointerButton { pos: label_pos, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        let (_, toggled, _) =
+            run(vec![Event::PointerButton { pos: label_pos, button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        assert!(toggled, "clicking the checkbox label must toggle the checkbox");
+
+        // Tab once from the first checkbox must land directly on the second checkbox (not a phantom label stop).
+        let press =
+            |key| [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+        run(press(egui::Key::Tab).into());
+        let (_, _, tree) = run(vec![]);
+        let tree = tree.expect("AccessKit tree");
+        let (_, focused) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).expect("focused second checkbox");
+        assert_eq!((focused.role(), focused.label()), (Role::CheckBox, Some("Second option")));
     }
 }

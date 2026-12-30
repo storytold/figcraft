@@ -30,7 +30,6 @@ pub(crate) fn environment(ctx: &egui::Context, dark: bool, accent: egui::Color32
             }
           }"#,
     ));
-    root.values.set(craft_ui::buttons::LinkLook::Plain);
     root.values.set(craft_ui::buttons::PushButtonLook::Outline);
     root.values.set(craft_ui::style::DisabledSolidLook::Neutral);
     root.values.set(craft_ui::controls::disclosure::DropdownArrow::Triangle);

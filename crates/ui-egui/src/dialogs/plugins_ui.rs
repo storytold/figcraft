@@ -1222,6 +1222,7 @@ fn image(ui: &mut Ui, p: &Param, pressable: bool, t: &Tokens, field_w: f32) -> b
         }
     };
     let sense = if pressable { egui::Sense::click() } else { egui::Sense::hover() };
+    let is_image = tex.is_some();
     let resp = match tex {
         Some(tex) => {
             let size = tex.size_vec2();
@@ -1246,7 +1247,7 @@ fn image(ui: &mut Ui, p: &Param, pressable: bool, t: &Tokens, field_w: f32) -> b
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    if resp.has_focus() {
+    if is_image && resp.has_focus() {
         ui.painter().rect_stroke(resp.rect.expand(1.0), egui::CornerRadius::same(3), egui::Stroke::new(2.0, t.focus), egui::StrokeKind::Outside);
     }
     resp.clicked()
