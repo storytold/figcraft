@@ -761,22 +761,27 @@ fn truncate_strings(value: &mut Value, cap: usize) {
             }
         }
         Value::Object(map) => {
-            for (_, item) in map {
-                truncate_strings(item, cap);
+            for (key, item) in map {
+                if !matches!(key.as_str(), "id" | "status" | "variant") {
+                    truncate_strings(item, cap);
+                }
             }
         }
         _ => {}
     }
 }
 
-fn bounded_report(mut value: Value) -> Value {
-    for cap in [1024usize, 256, 64] {
-        if serde_json::to_string(&value).map_or(usize::MAX, |s| s.len()) <= MAX_REPORT_BYTES {
-            return value;
+fn bounded_report(mut value: Value) -> Result<Value> {
+    for cap in [None, Some(1024), Some(256), Some(64), Some(32), Some(16)] {
+        if let Some(cap) = cap {
+            truncate_strings(&mut value, cap);
         }
-        truncate_strings(&mut value, cap);
+        let bytes = serde_json::to_string(&value).map_err(|e| format!("Could not serialize watchface report: {e}"))?.len();
+        if bytes <= MAX_REPORT_BYTES {
+            return Ok(value);
+        }
     }
-    value
+    Err("Watchface report still exceeds 8 MiB after shortening display text".into())
 }
 
 fn run_with(engine: EngineCall, selection: &[u64], inside: bool) -> Result<Value> {
@@ -815,7 +820,7 @@ fn run_with(engine: EngineCall, selection: &[u64], inside: bool) -> Result<Value
         "warnings": warns,
         "truncated": truncated,
         "skippedNonFrame": skipped_non_frame,
-    }));
+    }))?;
     notify(&format!("Watchface check: {} frame(s), {} fail(s), {} warning(s){partial_note}{skipped_note}", frames.len(), fails, warns));
     Ok(report)
 }
@@ -1425,9 +1430,85 @@ mod tests {
             figcraft_plugin_sdk::serde_json::to_string(&worst).expect("serializes").len() > super::MAX_REPORT_BYTES,
             "the fixture really is over budget"
         );
-        let bounded = super::bounded_report(worst);
+        let bounded = super::bounded_report(worst).expect("report fits");
         assert!(figcraft_plugin_sdk::serde_json::to_string(&bounded).expect("serializes").len() <= super::MAX_REPORT_BYTES, "bounded under the cap");
         assert_eq!(bounded["frames"].as_array().map(Vec::len), Some(1400), "every frame survives bounding");
+    }
+
+    #[test]
+    fn escaped_dial_names_keep_all_checks_within_the_serialized_limit() {
+        // Each printable backslash takes two bytes in JSON. Exercise the full layer budget.
+        fn engine(command: &str, params: &Value) -> Result<Value> {
+            let count = super::MAX_LAYERS as u64;
+            if command == "node.find" {
+                return Ok(super::json!({"ids": (1..=count).collect::<Vec<_>>(), "total": count}));
+            }
+            let id = params["id"].as_u64().expect("node id");
+            let escaped = "\\".repeat(500);
+            let frame = id <= count;
+            let side = if frame { 466 } else { 10 };
+            Ok(super::json!({
+                "name": if frame { format!("S{id:05}{escaped}_ACTIVE") } else { escaped },
+                "type": if frame { "FRAME" } else { "RECTANGLE" },
+                "absoluteBounds": {"x": 0, "y": 0, "width": side, "height": side},
+                "width": side, "height": side, "visible": true, "fills": [{"visible": true}],
+                "children": if frame { vec![super::json!({"id": id + count})] } else { vec![] },
+            }))
+        }
+        let (frames, truncated, skipped) = super::collect(engine, &[], true).expect("dial frames");
+        let count = super::MAX_LAYERS;
+        let mut report = super::json!({"fails": count, "warnings": 3 * count, "truncated": truncated, "skippedNonFrame": skipped});
+        report["frames"] = Value::Array(
+            frames
+                .into_iter()
+                .map(|(root, checks, twin)| {
+                    super::json!({
+                        "name": super::bounded_name(&root.name), "width": 466.0, "height": 466.0,
+                        "variant": super::variant_of(&root.name).0, "aodTwin": twin,
+                        "checks": checks.iter().map(|c| super::json!({"id": c.id, "status": c.status, "detail": c.detail})).collect::<Vec<_>>(),
+                    })
+                })
+                .collect(),
+        );
+        let initial = super::serde_json::to_string(&report).expect("serializes").len();
+        assert!(initial > super::MAX_REPORT_BYTES);
+        let bounded = super::bounded_report(report).expect("report fits");
+        let bytes = super::serde_json::to_string(&bounded).expect("serializes").len();
+        eprintln!("report bytes: {initial} before, {bytes} after");
+        assert!(bytes <= super::MAX_REPORT_BYTES, "oversized report: {bytes} bytes");
+        assert_eq!(bounded["fails"], count);
+        assert_eq!(bounded["warnings"], 3 * count);
+        assert_eq!(bounded["skippedNonFrame"], 0);
+        assert_eq!(bounded["truncated"], false);
+        let frames = bounded["frames"].as_array().expect("frames");
+        assert_eq!(frames.len(), count);
+        let expected =
+            [("size", "pass"), ("aod-twin", "warn"), ("overflow-fail", "fail"), ("overflow-warn", "pass"), ("hands", "warn"), ("batons", "warn")];
+        for (i, frame) in frames.iter().enumerate() {
+            assert!(frame["name"].as_str().expect("name").starts_with(&format!("S{:05}", i + 1)));
+            assert_eq!(frame["variant"], "active");
+            assert_eq!(frame["aodTwin"], false);
+            let checks = frame["checks"].as_array().expect("checks");
+            assert_eq!(checks.len(), expected.len());
+            for (check, (id, status)) in checks.iter().zip(expected) {
+                assert_eq!(check["id"], id);
+                assert_eq!(check["status"], status);
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_report_is_unchanged() {
+        let report =
+            super::json!({"frames": [{"name": "S01_ACTIVE", "checks": [{"id": "size", "status": "pass", "detail": "S01_ACTIVE is 466x466"}]}]});
+        assert_eq!(super::bounded_report(report.clone()).expect("report fits"), report);
+    }
+
+    #[test]
+    fn a_report_that_cannot_fit_without_changing_ids_is_rejected() {
+        // Synthetic fixed data alone exceeds the limit. Never shorten identifiers to fit.
+        let report = super::json!({"frames": [{"checks": [{"id": "x".repeat(super::MAX_REPORT_BYTES), "status": "pass"}]}]});
+        assert!(matches!(super::bounded_report(report), Err(message) if message.contains("8 MiB")));
     }
 
     #[test]
