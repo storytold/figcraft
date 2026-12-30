@@ -83,19 +83,20 @@ notarize() {
   local file="$1" out id='' status='' attempt remaining
   local deadline=$((SECONDS + 3600))
   local auth=(--apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID")
-  # All attempts share one hour. Once Apple has assigned an ID, never upload the file again.
+  # Keep the upload ID before polling. All waits use the same deadline.
+  out="$(xcrun notarytool submit "$file" "${auth[@]}" --output-format json)" || true
+  id="$(printf '%s' "$out" | plutil -extract id raw -o - - 2>/dev/null)" || id=''
+  if [[ -z "$id" ]]; then
+    echo "error: no notarization submission ID for $(basename "$file"); not uploading again" >&2
+    exit 1
+  fi
   for attempt in 1 2 3; do
     remaining=$((deadline - SECONDS))
     (( remaining >= 120 )) || break
-    echo "==> notarizing $(basename "$file") (attempt $attempt, ${remaining}s left)"
-    if [[ -n "$id" ]]; then
-      out="$(xcrun notarytool wait "$id" "${auth[@]}" --timeout "${remaining}s" --output-format json)" || true
-    else
-      out="$(xcrun notarytool submit "$file" "${auth[@]}" --wait --timeout "${remaining}s" --output-format json)" || true
-      id="$(printf '%s' "$out" | plutil -extract id raw -o - - 2>/dev/null || true)"
-    fi
+    echo "==> waiting for notarization of $(basename "$file") (attempt $attempt, ${remaining}s left)"
+    out="$(xcrun notarytool wait "$id" "${auth[@]}" --timeout "${remaining}s" --output-format json)" || true
     echo "$out"
-    status="$(printf '%s' "$out" | plutil -extract status raw -o - - 2>/dev/null || true)"
+    status="$(printf '%s' "$out" | plutil -extract status raw -o - - 2>/dev/null)" || status=''
     case "$status" in
       'In Progress'|'') ;;
       *) break ;;
