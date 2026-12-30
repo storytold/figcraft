@@ -628,7 +628,7 @@ fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
     let target = id(p, "parent").or(variants_set).or_else(|| sel.first().copied().filter(|i| sel.len() == 1 && pastes_into(s, doc, *i, copy_local)));
     // One layer selected that isn't a frame target: the copy joins its parent, just above it (#2355).
     let sibling_of = if target.is_none() && id(p, "parent").is_none() { sibling_anchor(s, &sel, copy_local) } else { None }
-        .filter(|i| num(p, "x").zip(num(p, "y")).is_none_or(|at| !hidden_beside(doc, *i, at.into())));
+        .filter(|i| num(p, "x").zip(num(p, "y")).is_none_or(|at| !hidden_beside(doc, *i, &s.clipboard, at.into())));
     let target = target.or_else(|| sibling_of.and_then(|i| doc.node(i).and_then(|n| n.parent)));
     let parent = target.unwrap_or(page);
     let at = match (num(p, "x"), num(p, "y")) {
@@ -647,19 +647,21 @@ fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
                         // to its end hides its top (#3035).
                         // Overlap along one axis; a straight line's zero length counts on the edges.
                         let meets = |a0: f64, a1: f64, b0: f64, b1: f64| if a1 > a0 { a0 < b1 && b0 < a1 } else { b0 <= a0 && a0 <= b1 };
-                        let fits = |(x, y): (f64, f64)| {
-                            let r = figcraft_geom::Rect::new(x, y, x + b.width(), y + b.height());
-                            tb.inflate(ROUNDING, ROUNDING).contains_rect(r)
-                                && (seen.is_zero_area() || (meets(r.x0, r.x1, vr.x0, vr.x1) && meets(r.y0, r.y1, vr.y0, vr.y1)))
-                                && (shows_past_its_edge(doc, t, &s.clipboard, copy_local)
-                                    || inside_turned(doc, t, &s.clipboard.nodes, r.origin() - b.origin()))
+                        let in_view = |(x, y): (f64, f64)| {
+                            seen.is_zero_area() || (meets(x, x + b.width(), vr.x0, vr.x1) && meets(y, y + b.height(), vr.y0, vr.y1))
                         };
-                        // Copied from inside a frame: the same place in this one, when it fits (#2967).
-                        let same_place =
-                            copied_frame_origin(&s.clipboard).map(|(fx, fy)| (tb.x0 + b.x0 - fx, tb.y0 + b.y0 - fy)).filter(|at| fits(*at));
+                        let inside = |(x, y): (f64, f64)| {
+                            let by = figcraft_geom::Point::new(x, y) - b.origin();
+                            tb.inflate(ROUNDING, ROUNDING).contains_rect(b + by) && inside_turned(doc, t, &s.clipboard.nodes, by)
+                        };
+                        // Copied from inside a frame: the same place in this one, when it shows there (#2967).
+                        let past_edge = shows_past_its_edge(doc, t, &s.clipboard, copy_local);
+                        let same_place = copied_frame_origin(&s.clipboard)
+                            .map(|(fx, fy)| (tb.x0 + b.x0 - fx, tb.y0 + b.y0 - fy))
+                            .filter(|at| in_view(*at) && (past_edge || inside(*at)));
                         match same_place {
                             Some(at) => Some(at),
-                            None if fits((b.x0, b.y0)) => None,
+                            None if in_view((b.x0, b.y0)) && inside((b.x0, b.y0)) => None,
                             // The middle of the frame's part in view, kept inside the frame: a tall
                             // frame's centre can be far off screen (#3035). A turned frame's bounds
                             // reach past its shape, so it keeps its centre.
@@ -693,11 +695,11 @@ fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
     Ok(ids)
 }
 
-/// The page-space top-left of the frame the copied layers sat in when copied, when they all sat
-/// directly in the same one.
+/// The page-space top-left of the frame the copied layers sat in when copied, when they all sat in
+/// the same one, directly or in its groups.
 fn copied_frame_origin(clip: &crate::Clipboard) -> Option<(f64, f64)> {
     let src = clip.source.as_ref()?;
-    let mut parents = clip.nodes.iter().map(|(root, _)| src.node(*root).and_then(|n| n.parent));
+    let mut parents = clip.nodes.iter().map(|(root, _)| src.node(*root).and_then(|n| placing_frame(src, n.parent?)));
     let first = parents.next()??;
     let in_frame = src.node(first).is_some_and(|n| !n.is_page() && n.kind.is_frame_like());
     if !in_frame || !parents.all(|p| p == Some(first)) {
@@ -730,13 +732,28 @@ fn shows_past_its_edge(doc: &Document, frame: NodeId, clip: &crate::Clipboard, c
     doc.node(frame).is_some_and(|n| !n.clip) && clip.nodes.iter().all(|(root, _)| came_from(*root) == Some(frame))
 }
 
-/// Whether a frame around `layer` clips away what is put beside it at `at`, a point on the page.
-fn hidden_beside(doc: &Document, layer: NodeId, at: figcraft_geom::Point) -> bool {
-    let clips_at = |frame: NodeId| {
+/// Whether a frame around `layer` clips away the point `at` on the page, or every copied layer put there.
+fn hidden_beside(doc: &Document, layer: NodeId, clip: &crate::Clipboard, at: figcraft_geom::Point) -> bool {
+    let to_place = Affine::translate(clip.bounds.map_or(figcraft_geom::Vec2::ZERO, |b| at - b.origin()));
+    let copies: Vec<_> = clip.nodes.iter().filter_map(|(_, layers)| layers.first()).map(|n| (to_place * n.transform, n.local_rect())).collect();
+    let clips_away = |frame: NodeId| {
         let clipping = doc.node(frame).filter(|n| n.clip && n.kind.is_frame_like());
-        clipping.is_some_and(|n| !n.local_rect().contains(doc.world_transform(frame).inverse() * at))
+        clipping.is_some_and(|n| {
+            let shape = (doc.world_transform(frame), n.local_rect());
+            !shape.1.contains(shape.0.inverse() * at) || !copies.iter().any(|copy| boxes_overlap(*copy, shape))
+        })
     };
-    doc.ancestors(layer).into_iter().any(clips_at)
+    doc.ancestors(layer).into_iter().any(clips_away)
+}
+
+/// Whether two boxes, each turned by its own transform, share some area: they do unless one lies
+/// wholly beside the other, seen along the sides of either.
+fn boxes_overlap(a: (Affine, figcraft_geom::Rect), b: (Affine, figcraft_geom::Rect)) -> bool {
+    let meets = |(to_page, rect): (Affine, figcraft_geom::Rect), (other_to_page, other): (Affine, figcraft_geom::Rect)| {
+        let other = figcraft_geom::transform_rect_bbox(to_page.inverse() * other_to_page, other);
+        other.x0 < rect.x1 && rect.x0 < other.x1 && other.y0 < rect.y1 && rect.y0 < other.y1
+    };
+    meets(a, b) && meets(b, a)
 }
 
 /// The container whose box places a paste into `target`: a group's box follows its layers, so the one

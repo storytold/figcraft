@@ -283,28 +283,64 @@ fn a_layer_past_a_turned_frames_edge_pastes_back_in_place_when_it_shows() {
     }
 }
 
+/// The same past the frame's page box, and after the frame has moved on.
+#[test]
+fn a_layer_past_the_frames_box_pastes_back_at_its_place_in_the_frame() {
+    for (clip, cut, step) in [(false, false, 0.0), (false, true, 0.0), (false, false, 60.0), (true, false, 0.0), (true, true, 60.0)] {
+        let mut s = sess();
+        let (group, a, b) = wrapped_in_a_frame(&mut s, "object.group");
+        let frame = parent_of(&s, group).unwrap();
+        s.execute("node.set", &json!({"id": frame, "props": {"clip": clip}})).unwrap();
+        s.execute("node.set", &json!({"id": b, "props": {"x": 390, "y": 100}})).unwrap();
+        let was = bounds(&s, b);
+        assert!(was.x1 > bounds(&s, frame).x1, "past the edge");
+        s.set_selection(vec![b]);
+        s.execute(if cut { "edit.cut" } else { "edit.copy" }, &json!({})).unwrap();
+        s.execute("node.set", &json!({"id": frame, "props": {"x": step, "y": step}})).unwrap();
+        s.set_selection(vec![a]);
+        let pasted = paste(&mut s)[0];
+        let case = format!("clip {clip}, cut {cut}, frame moved by {step}");
+        assert_eq!(parent_of(&s, pasted), Some(group), "{case}");
+        let (copy, whole) = (bounds(&s, pasted), bounds(&s, frame));
+        assert_eq!(copy == was + figcraft_geom::Vec2::new(step, step), !clip, "{case}: {copy:?}");
+        assert!(!clip || copy.intersect(whole) == copy, "{case}: moved to where it shows");
+    }
+}
+
 /// Whether a point on the page lies in the frame's own shape.
 fn in_shape(s: &Session, frame: NodeId, at: figcraft_geom::Point) -> bool {
     let doc = s.doc().unwrap();
     doc.node(frame).unwrap().local_rect().contains(doc.world_transform(frame).inverse() * at)
 }
 
-/// Paste here with a layer in a frame selected: a point the frame clips away takes the copy to the page.
+/// Paste here with a layer in a frame selected: a copy the frame would clip away goes to the page.
 #[test]
-fn paste_here_outside_the_selected_layers_frame_goes_to_the_page() {
-    // (Clip content, the frame's turn, the point on the page, whether the copy joins the group)
-    let cases =
-        [(true, 0.0, (700.0, 50.0), false), (true, 0.0, (200.0, 50.0), true), (true, 45.0, (-250.0, 20.0), false), (false, 0.0, (700.0, 50.0), true)];
-    for (clip, turn, (x, y), joins) in cases {
+fn paste_here_where_the_selected_layers_frame_hides_the_copy_goes_to_the_page() {
+    // (Clip content, the frame's turn, the copy's turn, the point on the page, whether the copy joins the group)
+    let cases = [
+        (true, 0.0, 0.0, (700.0, 50.0), false),
+        (true, 0.0, 0.0, (200.0, 50.0), true),
+        (true, 45.0, 45.0, (-250.0, 20.0), false),
+        (false, 0.0, 0.0, (700.0, 50.0), true),
+        // The point is in the frame, near its corner, and the turned copy starts beside it.
+        (true, 45.0, 45.0, (340.0, 335.0), false),
+        (true, 45.0, 45.0, (300.0, 300.0), true),
+        (true, 0.0, 45.0, (395.0, 395.0), false),
+        (true, 0.0, 45.0, (380.0, 380.0), true),
+    ];
+    for (clip, turn, copy_turn, (x, y), joins) in cases {
         let mut s = sess();
         let (group, a, _) = wrapped_in_a_frame(&mut s, "object.group");
         let frame = parent_of(&s, group).unwrap();
         s.execute("node.set", &json!({"id": frame, "props": {"rotation": turn, "clip": clip}})).unwrap();
-        s.set_selection(vec![a]);
+        let copied = rect(&mut s, None, 900.0, 50.0);
+        s.execute("node.set", &json!({"id": copied, "props": {"rotation": copy_turn}})).unwrap();
+        s.set_selection(vec![copied]);
         s.execute("edit.copy", &json!({})).unwrap();
+        s.set_selection(vec![a]);
         let out = s.execute("edit.paste", &json!({"x": x, "y": y})).unwrap();
         let pasted = id_of(&out["ids"][0]).unwrap();
-        let case = format!("clip {clip}, turned {turn}, at {x}, {y}");
+        let case = format!("clip {clip}, turned {turn}, copy turned {copy_turn}, at {x}, {y}");
         assert_eq!(parent_of(&s, pasted), if joins { Some(group) } else { s.page().ok() }, "{case}");
         let b = bounds(&s, pasted);
         assert!((b.x0 - x).abs() < 0.01 && (b.y0 - y).abs() < 0.01, "{case}: at the pointer, {b:?}");
