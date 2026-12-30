@@ -12,8 +12,8 @@
 //! - pieces that fill the same spot, in one region or in two.
 //!
 //! Each region is taken as filled on its own by its own rule, as the renderer fills a vector whose
-//! regions have paints or a paint frame of their own; one whose fills were removed or hidden leaves
-//! its spot empty. Once pieces with crossing loops are joined,
+//! regions have paints or a paint frame of their own; one whose fills, its own or the layer's, were
+//! removed or hidden leaves its spot empty. Once pieces with crossing loops are joined,
 //! the rest nest: each lies wholly inside or outside every loop of the others. They are placed
 //! outermost first, each read at one of its own points, so neither the order of the loops nor the
 //! size of the shapes changes the result. The reading is exact for loops that don't cross
@@ -22,6 +22,7 @@
 //! [`VectorNetwork::without_holes`] is the exception that changes what is drawn: it takes a hole
 //! apart from the shape around it too.
 
+use figcraft_color::Paint;
 use figcraft_geom::kurbo::{self, CubicBez, Line, ParamCurve, ParamCurveNearest, PathSeg};
 use figcraft_geom::{BezPath, Point, Rect, Shape};
 
@@ -68,26 +69,27 @@ impl VectorNetwork {
     /// loop goes to exactly one piece; a region becomes one region per piece holding its loops,
     /// keeping its fill rule, fills and paint frame. Pieces whose fills interact stay one piece
     /// (see the module notes). Segments that name a missing point and loops that name
-    /// a missing segment are dropped. A connected network gives one piece; an empty one none.
-    pub fn islands(&self) -> Vec<VectorNetwork> {
+    /// a missing segment are dropped. `layer_fills` paint the regions without fills of their own.
+    /// A connected network gives one piece; an empty one none.
+    pub fn islands(&self, layer_fills: &[Paint]) -> Vec<VectorNetwork> {
         let mut sets = self.joined_points();
         let loops = self.join_crossing_fills(&mut sets);
-        self.join_nested_fills(&mut sets, &loops);
+        self.join_nested_fills(&mut sets, &loops, layer_fills);
         self.apart(sets)
     }
 
     /// As [`Self::islands`], but each hole comes apart from the shape around it too, as a filled
     /// shape of its own. The pieces come outermost first: in that order a hole lies on its shape.
-    pub fn without_holes(&self) -> Vec<VectorNetwork> {
+    pub fn without_holes(&self, layer_fills: &[Paint]) -> Vec<VectorNetwork> {
         let mut sets = self.joined_points();
         let loops = self.join_crossing_fills(&mut sets);
-        let places = self.join_nested_fills(&mut sets.clone(), &loops);
+        let places = self.join_nested_fills(&mut sets.clone(), &loops, layer_fills);
         let mut placed = vec![false; self.vertices.len()];
         for p in &places {
             if let Some(done) = placed.get_mut(p.piece) {
                 *done = true;
             }
-            if p.onto != p.piece && !self.is_hole(p.piece, &loops, &placed) {
+            if p.onto != p.piece && !self.is_hole(p.piece, &loops, &placed, layer_fills) {
                 sets.join(p.piece, p.onto);
             }
         }
@@ -227,7 +229,7 @@ impl VectorNetwork {
     /// Join, outermost first, each piece and the group that fills the spot it lies in, and return
     /// where each was placed. A piece in an empty spot stands alone: drawn apart, every group fills
     /// there as before.
-    fn join_nested_fills(&self, sets: &mut Islands, loops: &[FillLoop]) -> Vec<Placed> {
+    fn join_nested_fills(&self, sets: &mut Islands, loops: &[FillLoop], layer_fills: &[Paint]) -> Vec<Placed> {
         let nv = self.vertices.len();
         // No piece crosses a loop of another any more, so each lies wholly inside or outside every
         // loop of the others, and the pieces nest. A point on one of its loops tells where.
@@ -256,7 +258,7 @@ impl VectorNetwork {
                 }
             }
             // A region that draws nothing counts only for the pieces of its own loops.
-            let counts = |r: usize| self.region_draws(r) || loops.iter().any(|l| l.piece == piece && l.region == r);
+            let counts = |r: usize| self.region_draws(r, layer_fills) || loops.iter().any(|l| l.piece == piece && l.region == r);
             let filling: Vec<usize> =
                 windings.into_iter().filter(|((r, _), w)| self.region_fills(*r, *w) && counts(*r)).map(|((_, g), _)| g).collect();
             // None: the piece is drawn in an empty spot and stands alone. One: it is a hole in that
@@ -279,15 +281,16 @@ impl VectorNetwork {
         if even_odd { winding % 2 != 0 } else { winding != 0 }
     }
 
-    /// Whether region `r` has something to draw: its fills weren't all removed or hidden.
-    fn region_draws(&self, r: usize) -> bool {
-        let own_fills = self.regions.get(r).and_then(|r| r.fills.as_ref());
-        own_fills.is_none_or(|fills| fills.iter().any(|paint| paint.visible))
+    /// Whether region `r` has something to draw, its own fills or the layer's: they weren't all
+    /// removed, hidden or made transparent.
+    fn region_draws(&self, r: usize, layer_fills: &[Paint]) -> bool {
+        let own_fills = self.regions.get(r).and_then(|r| r.fills.as_deref());
+        own_fills.unwrap_or(layer_fills).iter().any(|paint| paint.visible && paint.opacity > 0.0)
     }
 
     /// Whether `piece`, which lies on a filled spot, leaves the inside of each of its loops empty.
     /// Only the `placed` pieces count: one deeper in the hole doesn't fill it.
-    fn is_hole(&self, piece: usize, loops: &[FillLoop], placed: &[bool]) -> bool {
+    fn is_hole(&self, piece: usize, loops: &[FillLoop], placed: &[bool], layer_fills: &[Paint]) -> bool {
         let counted = |l: &&FillLoop| placed.get(l.piece).copied().unwrap_or(false);
         loops.iter().filter(|l| l.piece == piece).all(|own| {
             let Some(inside) = point_inside(&own.path, own.bbox) else { return false };
@@ -295,7 +298,7 @@ impl VectorNetwork {
             for l in loops.iter().filter(counted).filter(|l| l.bbox.contains(inside)) {
                 *windings.entry(l.region).or_insert(0) += l.path.winding(inside);
             }
-            windings.into_iter().all(|(r, winding)| !self.region_fills(r, winding) || !self.region_draws(r))
+            windings.into_iter().all(|(r, winding)| !self.region_fills(r, winding) || !self.region_draws(r, layer_fills))
         })
     }
 }

@@ -230,32 +230,39 @@ fn a_shape_with_holes_splits_into_the_solid_shape_and_its_holes() {
     }
 }
 
-/// A ring whose centre was filled and then emptied splits into the solid shape and a filled centre; a
-/// centre that still has a paint stays joined.
+/// A ring whose centre was filled and then emptied, or painted by the layer's hidden fill, splits into
+/// the solid shape and a filled centre; a centre that still shows a paint stays joined.
 #[test]
 fn a_ring_with_an_emptied_centre_splits() {
+    let green = figcraft_color::Paint::solid(figcraft_color::Color::new(0.0, 1.0, 0.0, 1.0));
     let red = figcraft_color::Paint::solid(figcraft_color::Color::new(1.0, 0.0, 0.0, 1.0));
-    for (fills, splits) in [(vec![], true), (vec![red], false)] {
+    // (the centre's own fills, whether the layer's fill shows, whether the ring splits)
+    let cases = [(Some(vec![]), true, true), (Some(vec![red]), true, false), (None, false, true), (None, true, false)];
+    for (centre, layer_shows, splits) in cases {
+        let case = format!("centre {centre:?}, layer's fill shown: {layer_shows}");
         let mut s = Session::new();
         let v = id(
-            &run(&mut s, "vector.create", json!({"path": "M0 0H60V60H0Z M20 20V40H40V20Z", "x": 20, "y": 20, "props": {"fill": "#00FF00"}}))["id"]
+            &run(&mut s, "vector.create", json!({"path": "M0 0H60V60H0Z M20 20V40H40V20Z", "x": 20, "y": 20, "props": {"fill": "#0000FF"}}))["id"]
         );
-        let NodeKind::Vector { network } = &mut s.doc_mut().unwrap().node_mut(v).unwrap().kind else { panic!("a vector") };
+        let n = s.doc_mut().unwrap().node_mut(v).unwrap();
+        n.fills[0].visible = layer_shows;
+        let NodeKind::Vector { network } = &mut n.kind else { panic!("a vector") };
+        network.regions[0].fills = Some(vec![green.clone()]);
         let hole = network.regions[0].loops[1].clone();
-        network.regions.push(figcraft_doc::vector::Region { loops: vec![hole], fills: Some(fills), ..Default::default() });
+        network.regions.push(figcraft_doc::vector::Region { loops: vec![hole], fills: centre, ..Default::default() });
         let done = s.execute("vector.split", &json!({"ids": [v]}));
         if !splits {
-            assert!(matches!(done, Err(EngineError::Disabled(..))), "a painted centre: {done:?}");
+            assert!(matches!(done, Err(EngineError::Disabled(..))), "{case}: {done:?}");
             continue;
         }
         let pieces: Vec<NodeId> = done.unwrap()["ids"].as_array().unwrap().iter().map(id).collect();
-        assert_eq!(pieces.iter().map(|p| s.doc().unwrap().node(*p).unwrap().width).collect::<Vec<_>>(), [60.0, 20.0], "the shape under its centre");
+        assert_eq!(pieces.iter().map(|p| s.doc().unwrap().node(*p).unwrap().width).collect::<Vec<_>>(), [60.0, 20.0], "{case}");
         // Each layer alone fills the middle.
         for (shown, hidden) in [(pieces[0], pieces[1]), (pieces[1], pieces[0])] {
             let mut doc = s.doc().unwrap().clone();
             doc.node_mut(hidden).unwrap().visible = false;
             let middle = (50 * 220 + 50) * 4;
-            assert_eq!(pixels(&doc)[middle..middle + 3], [0, 255, 0], "{shown:?} fills the middle");
+            assert_eq!(pixels(&doc)[middle..middle + 3], [0, 255, 0], "{case}: {shown:?} fills the middle");
         }
     }
 }

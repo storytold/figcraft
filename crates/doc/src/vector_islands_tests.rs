@@ -6,6 +6,11 @@ use figcraft_geom::{Affine, BezPath, Point};
 
 use crate::vector::{Region, Segment, VectorNetwork, Vertex, WindingRule};
 
+/// The fills of a layer that paints its regions.
+fn painted() -> Vec<Paint> {
+    vec![Paint::solid(figcraft_color::Color::DEFAULT_SHAPE)]
+}
+
 /// A closed square at (`x0`, `y0`) appended to `n`; its segment indexes in ring order.
 fn square(n: &mut VectorNetwork, x0: f64, y0: f64, size: f64) -> Vec<usize> {
     let v0 = n.vertices.len();
@@ -24,10 +29,10 @@ fn a_connected_network_is_one_piece_and_an_empty_one_none() {
     let mut n = VectorNetwork::default();
     let lp = square(&mut n, 0.0, 0.0, 100.0);
     n.regions.push(Region { loops: vec![lp], ..Default::default() });
-    let pieces = n.islands();
+    let pieces = n.islands(&painted());
     assert_eq!(pieces.len(), 1);
     assert_eq!(pieces.first(), Some(&n));
-    assert!(VectorNetwork::default().islands().is_empty());
+    assert!(VectorNetwork::default().islands(&painted()).is_empty());
 }
 
 #[test]
@@ -42,7 +47,7 @@ fn disconnected_squares_split_with_their_own_loops_and_fills() {
     let fills = Some(vec![Paint::solid(figcraft_color::Color::DEFAULT_SHAPE)]);
     n.regions.push(Region { loops: vec![a, b], winding: WindingRule::EvenOdd, fills: fills.clone(), ..Default::default() });
 
-    let pieces = n.islands();
+    let pieces = n.islands(&painted());
     assert_eq!(pieces.len(), 3);
     let (vertices, segments): (usize, usize) = pieces.iter().fold((0, 0), |(v, s), p| (v + p.vertices.len(), s + p.segments.len()));
     assert_eq!((vertices, segments), (n.vertices.len(), n.segments.len()), "nothing lost or doubled");
@@ -66,7 +71,7 @@ fn a_hole_stays_with_the_shape_around_it() {
     let apart = square(&mut n, 400.0, 0.0, 50.0);
     n.regions.push(Region { loops: vec![outer, hole, apart], winding: WindingRule::EvenOdd, ..Default::default() });
 
-    let pieces = n.islands();
+    let pieces = n.islands(&painted());
     assert_eq!(pieces.len(), 2);
     let ring = pieces.first().expect("the ring");
     assert_eq!(ring.regions.first().map(|r| r.loops.len()), Some(2));
@@ -103,7 +108,7 @@ fn a_shape_inside_a_hole_is_a_piece_of_its_own() {
         n.regions.push(Region { loops, winding, ..Default::default() });
         assert!(n.fill_contains(Point::new(150.0, 150.0)) && !n.fill_contains(Point::new(80.0, 80.0)), "{winding:?}: a dot in a ring");
 
-        let mut pieces = n.islands();
+        let mut pieces = n.islands(&painted());
         assert_eq!(pieces.len(), 2, "{winding:?}, dot first {dot_first}: the ring and the dot: {pieces:?}");
         // Pieces come in the order of their first point.
         if dot_first {
@@ -123,7 +128,7 @@ fn a_tiny_hole_in_a_huge_shape_stays_a_hole() {
         let outer = square(&mut n, 0.0, 0.0, 10_000.0);
         let hole = if winding == WindingRule::EvenOdd { square(&mut n, 5000.0, 5000.0, 0.5) } else { square_reversed(&mut n, 5000.0, 5000.0, 0.5) };
         n.regions.push(Region { loops: vec![hole, outer], winding, ..Default::default() });
-        let pieces = n.islands();
+        let pieces = n.islands(&painted());
         let [piece] = pieces.as_slice() else { panic!("{winding:?}: the hole stays with its shape: {pieces:?}") };
         assert!(!piece.fill_contains(Point::new(5000.25, 5000.25)) && piece.fill_contains(Point::new(4999.0, 4999.0)), "{winding:?}");
     }
@@ -142,7 +147,7 @@ fn a_hole_with_a_tail_out_across_its_shape_stays_a_hole() {
         n.regions.push(Region { loops: vec![hole, outer], winding, ..Default::default() });
         assert!(!n.fill_contains(Point::new(100.0, 100.0)) && n.fill_contains(Point::new(20.0, 20.0)), "{winding:?}");
 
-        let pieces = n.islands();
+        let pieces = n.islands(&painted());
         let [piece] = pieces.as_slice() else { panic!("{winding:?}: the hole stays with its shape: {pieces:?}") };
         assert!(!piece.fill_contains(Point::new(100.0, 100.0)) && piece.fill_contains(Point::new(20.0, 20.0)), "{winding:?}");
     }
@@ -155,7 +160,7 @@ fn open_paths_crossing_each_other_split() {
     n.segments.extend([Segment::line(0, 1), Segment::line(2, 3)]);
     let filled = square(&mut n, 300.0, 0.0, 50.0);
     n.regions.push(Region { loops: vec![filled], ..Default::default() });
-    assert_eq!(n.islands().len(), 3, "open paths fill nothing, so their crossing keeps nothing together");
+    assert_eq!(n.islands(&painted()).len(), 3, "open paths fill nothing, so their crossing keeps nothing together");
 }
 
 #[test]
@@ -170,7 +175,7 @@ fn an_open_path_across_a_filled_shape_splits_from_it() {
             loops.push(square(&mut n, 200.0, 0.0, 50.0));
         }
         n.regions.push(Region { loops, ..Default::default() });
-        assert_eq!(n.islands().len(), squares + 1, "{squares} square(s) and a line");
+        assert_eq!(n.islands(&painted()).len(), squares + 1, "{squares} square(s) and a line");
     }
 }
 
@@ -181,7 +186,7 @@ fn shapes_whose_fills_interact_stay_together() {
     let a = square(&mut n, 0.0, 0.0, 100.0);
     let b = square(&mut n, 50.0, 50.0, 100.0);
     n.regions.push(Region { loops: vec![a, b], winding: WindingRule::EvenOdd, ..Default::default() });
-    assert_eq!(n.islands().len(), 1, "crossing outlines");
+    assert_eq!(n.islands(&painted()).len(), 1, "crossing outlines");
 
     // A non-zero square inside another wound the same way: apart, the inner one would fill its
     // spot a second time.
@@ -189,7 +194,7 @@ fn shapes_whose_fills_interact_stay_together() {
     let a = square(&mut n, 0.0, 0.0, 100.0);
     let b = square(&mut n, 30.0, 30.0, 40.0);
     n.regions.push(Region { loops: vec![a, b], ..Default::default() });
-    assert_eq!(n.islands().len(), 1, "nested, same direction");
+    assert_eq!(n.islands(&painted()).len(), 1, "nested, same direction");
 
     // The same squares in two regions of their own still overlap.
     let mut n = VectorNetwork::default();
@@ -197,7 +202,7 @@ fn shapes_whose_fills_interact_stay_together() {
     let b = square(&mut n, 30.0, 30.0, 40.0);
     n.regions.push(Region { loops: vec![a], ..Default::default() });
     n.regions.push(Region { loops: vec![b], ..Default::default() });
-    assert_eq!(n.islands().len(), 1, "overlapping regions");
+    assert_eq!(n.islands(&painted()).len(), 1, "overlapping regions");
 }
 
 #[test]
@@ -207,7 +212,7 @@ fn damaged_networks_split_without_crashing() {
     square(&mut n, 100.0, 0.0, 50.0);
     n.segments.push(Segment::line(3, 99));
     n.regions.push(Region { loops: vec![a, vec![42], vec![]], ..Default::default() });
-    let pieces = n.islands();
+    let pieces = n.islands(&painted());
     assert_eq!(pieces.len(), 2);
     assert_eq!(pieces.iter().map(|p| p.segments.len()).sum::<usize>(), 8, "the broken segment is dropped");
     assert_eq!(pieces.iter().flat_map(|p| &p.regions).map(|r| r.loops.len()).sum::<usize>(), 1, "broken loops are dropped");
@@ -229,7 +234,7 @@ fn a_hole_comes_apart_filled_and_after_its_shape() {
                 })
                 .collect();
             n.regions.push(Region { loops, winding, ..Default::default() });
-            let pieces = n.without_holes();
+            let pieces = n.without_holes(&painted());
             assert_eq!(pieces.len(), order.len(), "{winding:?}, {order:?}");
             for (piece, (at, size)) in pieces.iter().zip(nested) {
                 assert_eq!(piece.bounds().map(|b| (b.x0, b.width())), Some((at, size)), "{winding:?}, {order:?}");
@@ -243,7 +248,7 @@ fn a_hole_comes_apart_filled_and_after_its_shape() {
 #[test]
 fn a_hole_of_quadratic_curves_comes_apart() {
     let zero = "M0 0V80H60V0Z M15 10Q20 10 20 32Q20 54 15 54Q10 54 10 32Q10 10 15 10Z";
-    let pieces = VectorNetwork::from_path(&BezPath::from_svg(zero).unwrap()).without_holes();
+    let pieces = VectorNetwork::from_path(&BezPath::from_svg(zero).unwrap()).without_holes(&painted());
     assert_eq!(pieces.iter().filter_map(|p| p.bounds()).map(|b| b.width().round()).collect::<Vec<_>>(), [60.0, 10.0]);
 }
 
@@ -251,7 +256,7 @@ fn a_hole_of_quadratic_curves_comes_apart() {
 #[test]
 fn a_notched_hole_comes_apart() {
     let notched = "M0 0H100V150H0Z M10 58.71V110H50V10H40V70H30Z";
-    let pieces = VectorNetwork::from_path(&BezPath::from_svg(notched).unwrap()).without_holes();
+    let pieces = VectorNetwork::from_path(&BezPath::from_svg(notched).unwrap()).without_holes(&painted());
     assert_eq!(pieces.iter().filter_map(|p| p.bounds()).map(|b| b.width().round()).collect::<Vec<_>>(), [100.0, 40.0]);
 }
 
@@ -263,7 +268,7 @@ fn a_curved_hole_comes_apart_only_when_it_is_clear_of_the_edge() {
     for (path, expected) in [(touches, 1), (clear, 2)] {
         for (angle, scale) in [(0.0, 1.0), (0.4, 1.0), (1.9, 1e-3), (2.5, 1e4)] {
             let turned = Affine::rotate(angle).then_scale(scale) * BezPath::from_svg(path).unwrap();
-            let pieces = VectorNetwork::from_path(&turned).without_holes();
+            let pieces = VectorNetwork::from_path(&turned).without_holes(&painted());
             assert_eq!(pieces.len(), expected, "{path}, turned by {angle}, scaled by {scale}");
         }
     }
@@ -275,7 +280,7 @@ fn a_large_shape_elsewhere_does_not_join_two_small_ones() {
     let mut n = VectorNetwork::default();
     let loops = [(0.0, 0.0, 10.0), (10.005, 0.0, 10.0), (20_000.0, 20_000.0, 10_000.0)].map(|(x, y, side)| square(&mut n, x, y, side));
     n.regions = loops.map(|l| Region { loops: vec![l], ..Default::default() }).to_vec();
-    assert_eq!(n.islands().len(), 3);
+    assert_eq!(n.islands(&painted()).len(), 3);
 }
 
 /// Only a hole comes apart: a shape drawn on another, a filled hole and a notch in the edge stay.
@@ -292,41 +297,60 @@ fn shapes_on_a_filled_spot_stay_together_without_holes() {
     let loops = vec![square(&mut notch, 0.0, 0.0, 100.0), square(&mut notch, 0.0, 20.0, 40.0)];
     notch.regions = vec![even_odd(loops)];
     for (case, n) in [("a shape on another", &on_top), ("a filled hole", &filled_hole), ("a notch", &notch)] {
-        assert_eq!(n.without_holes(), std::slice::from_ref(n), "{case}");
+        assert_eq!(n.without_holes(&painted()), std::slice::from_ref(n), "{case}");
     }
 
     // With a hole beside it, the shape drawn first still lies under the big one.
     let hole = square(&mut on_top, 70.0, 70.0, 20.0);
     on_top.regions[1].loops.push(hole);
-    let pieces = on_top.without_holes();
+    let pieces = on_top.without_holes(&painted());
     let [both, hole] = pieces.as_slice() else { panic!("the two shapes, and the hole: {pieces:?}") };
     assert_eq!(both.regions.len(), 2);
     assert!(both.fill_contains(Point::new(80.0, 80.0)) && hole.fill_contains(Point::new(80.0, 80.0)));
 }
 
-/// A hole filled by a region of its own comes apart once that region draws nothing, and a dot in it
-/// is then a piece like any other.
+/// A hole filled by a region of its own comes apart once that region draws nothing, with its own
+/// fills or the layer's, and a dot in it is then a piece like any other.
 #[test]
 fn a_hole_whose_own_region_draws_nothing_comes_apart() {
-    let painted = Paint::solid(figcraft_color::Color::DEFAULT_SHAPE);
-    let hidden = Paint { visible: false, ..painted.clone() };
+    let shown = painted();
+    let hidden = vec![Paint { visible: false, ..shown[0].clone() }];
+    let clear = vec![Paint { opacity: 0.0, ..shown[0].clone() }];
+    let one_shown = vec![hidden[0].clone(), shown[0].clone()];
+    // (the layer's fills, those of the hole's region, whether the hole is filled)
     let cases = [
-        ("its layer's fills", None, true),
-        ("a fill", Some(vec![painted]), true),
-        ("no fill", Some(vec![]), false),
-        ("a hidden fill", Some(vec![hidden]), false),
+        (&shown, None, true),
+        (&one_shown, None, true),
+        (&hidden, None, false),
+        (&clear, None, false),
+        (&vec![], None, false),
+        (&hidden, Some(&shown), true),
+        (&hidden, Some(&one_shown), true),
+        (&shown, Some(&hidden), false),
+        (&shown, Some(&clear), false),
+        (&shown, Some(&vec![]), false),
     ];
-    for (case, fills, filled) in cases {
+    for (layer, own, filled) in cases {
+        let case = format!("the layer's fills {layer:?}, the hole's {own:?}");
         let mut n = VectorNetwork::default();
         let (outer, hole) = (square(&mut n, 0.0, 0.0, 100.0), square(&mut n, 20.0, 20.0, 60.0));
-        n.regions.push(Region { loops: vec![outer, hole.clone()], winding: WindingRule::EvenOdd, ..Default::default() });
-        n.regions.push(Region { loops: vec![hole], fills, ..Default::default() });
-        assert_eq!(n.islands().len(), 1, "{case}: a hole stays with its shape");
+        n.regions.push(Region { loops: vec![outer, hole.clone()], winding: WindingRule::EvenOdd, fills: Some(shown.clone()), ..Default::default() });
+        n.regions.push(Region { loops: vec![hole], fills: own.cloned(), ..Default::default() });
+        assert_eq!(n.islands(layer).len(), 1, "{case}: a hole stays with its shape");
         let widths = |pieces: Vec<VectorNetwork>| pieces.iter().filter_map(|p| p.bounds()).map(|b| b.width()).collect::<Vec<_>>();
-        assert_eq!(widths(n.without_holes()), if filled { vec![100.0] } else { vec![100.0, 60.0] }, "{case}");
+        assert_eq!(widths(n.without_holes(layer)), if filled { vec![100.0] } else { vec![100.0, 60.0] }, "{case}");
 
         let dot = square(&mut n, 40.0, 40.0, 20.0);
-        n.regions.push(Region { loops: vec![dot], ..Default::default() });
-        assert_eq!(widths(n.islands()), if filled { vec![100.0] } else { vec![100.0, 20.0] }, "{case}, with a dot");
+        n.regions.push(Region { loops: vec![dot], fills: Some(shown.clone()), ..Default::default() });
+        assert_eq!(widths(n.islands(layer)), if filled { vec![100.0] } else { vec![100.0, 20.0] }, "{case}, with a dot");
     }
+}
+
+/// With every fill of the layer hidden, a ring still splits into its shape and its centre.
+#[test]
+fn a_ring_without_a_shown_fill_splits() {
+    let mut n = VectorNetwork::default();
+    let (outer, hole) = (square(&mut n, 0.0, 0.0, 100.0), square(&mut n, 20.0, 20.0, 60.0));
+    n.regions.push(Region { loops: vec![outer, hole], winding: WindingRule::EvenOdd, ..Default::default() });
+    assert_eq!((n.islands(&[]).len(), n.without_holes(&[]).len()), (1, 2));
 }

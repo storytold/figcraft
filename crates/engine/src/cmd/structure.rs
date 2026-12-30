@@ -731,7 +731,7 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
         let n = doc.get(id)?.clone();
         let pieces = match &n.kind {
             NodeKind::Vector { network } if !crate::assets::components::inside_instance(doc, id) => {
-                split_pieces(&in_layer_paint_frame(network, n.width, n.height))
+                split_pieces(&in_layer_paint_frame(network, n.width, n.height), &n.fills)
             }
             _ => Vec::new(),
         };
@@ -792,9 +792,10 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The pieces a vector splits into: its islands or, for a single one, the shape and its holes.
-fn split_pieces(network: &VectorNetwork) -> Vec<VectorNetwork> {
-    let islands = network.islands();
-    if islands.len() > 1 { islands } else { network.without_holes() }
+/// `layer_fills` paint the regions without fills of their own.
+fn split_pieces(network: &VectorNetwork, layer_fills: &[Paint]) -> Vec<VectorNetwork> {
+    let islands = network.islands(layer_fills);
+    if islands.len() > 1 { islands } else { network.without_holes(layer_fills) }
 }
 
 /// `network` drawn the same, with every region painted in the frame of its layer's box
