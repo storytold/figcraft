@@ -4,7 +4,9 @@
 use super::watchface_resources::{LayerIdentity, PixelCell, ResourceRenderError, SampleMode, SampleRole, render_watchface_frame};
 use crate::watchface_preview::{
     NodeKey,
-    bound_digital::{BoundDigitalError, ResolvedBoundDigitalSnapshot, resolve_centered_bound_digital_snapshot},
+    bound_digital::{
+        BoundDigitalError, ResolvedBoundDigitalSnapshot, resolve_centered_bound_digital_snapshot, resolve_portrait_bound_digital_snapshot,
+    },
     core::{DigitalFormat, Mode, Role, Time},
 };
 use figcraft_doc::{Document, NodeId};
@@ -16,6 +18,20 @@ use std::{
 };
 
 const SIDE: u32 = 466;
+
+#[derive(Clone, Copy)]
+enum NativeGrid {
+    Round,
+    Portrait,
+}
+impl NativeGrid {
+    fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Round => (SIDE, SIDE),
+            Self::Portrait => (408, 480),
+        }
+    }
+}
 const MAX_PNG: usize = 4 * 1024 * 1024;
 const ROLES: [SampleRole; 5] = [SampleRole::HourHigh, SampleRole::HourLow, SampleRole::Colon, SampleRole::MinuteHigh, SampleRole::MinuteLow];
 const COUNTS: [u8; 5] = [3, 10, 1, 6, 10];
@@ -66,15 +82,24 @@ fn values(minute: u16) -> [u8; 5] {
     let m = minute % 60;
     [(h / 10) as u8, (h % 10) as u8, 0, (m / 10) as u8, (m % 10) as u8]
 }
-fn validate_inputs(slots: &[PixelCell; 5], minutes: &[u16]) -> Result<()> {
+fn validate_slots(grid: NativeGrid, slots: &[PixelCell; 5]) -> Result<()> {
+    let (width, height) = grid.dimensions();
     let mut right = 0;
     for (i, s) in slots.iter().enumerate() {
-        let end = s.x.checked_add(s.width).filter(|x| *x <= SIDE);
-        if s.width == 0 || s.height == 0 || s.x < right || s.y.checked_add(s.height).is_none_or(|x| x > SIDE) || end.is_none() {
+        let end = s.x.checked_add(s.width).filter(|x| *x <= width);
+        if s.width == 0 || s.height == 0 || s.x < right || s.y.checked_add(s.height).is_none_or(|y| y > height) || end.is_none() {
             return Err(VariantError::Geometry(ROLES[i]));
         }
         right = end.ok_or(VariantError::Geometry(ROLES[i]))?;
     }
+    Ok(())
+}
+#[cfg(test)]
+fn validate_inputs(slots: &[PixelCell; 5], minutes: &[u16]) -> Result<()> {
+    validate_inputs_for(NativeGrid::Round, slots, minutes)
+}
+fn validate_inputs_for(grid: NativeGrid, slots: &[PixelCell; 5], minutes: &[u16]) -> Result<()> {
+    validate_slots(grid, slots)?;
     if minutes.is_empty() || minutes.len() > 1440 {
         return Err(VariantError::Inputs);
     }
@@ -102,13 +127,13 @@ fn validate_inputs(slots: &[PixelCell; 5], minutes: &[u16]) -> Result<()> {
 fn crop(img: &RgbaImage, c: PixelCell) -> RgbaImage {
     image::imageops::crop_imm(img, c.x, c.y, c.width, c.height).to_image()
 }
-fn decode(png: &[u8]) -> Result<RgbaImage> {
+fn decode_for(grid: NativeGrid, png: &[u8]) -> Result<RgbaImage> {
     // Only internal native PNG output. No external PNG parsing surface.
     if png.len() > MAX_PNG {
         return Err(VariantError::Inputs);
     }
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(|e| VariantError::Png(e.to_string()))?.to_rgba8();
-    if img.dimensions() != (SIDE, SIDE) {
+    if img.dimensions() != grid.dimensions() {
         return Err(VariantError::FrameParity);
     }
     Ok(img)
@@ -124,16 +149,25 @@ fn encode(img: &RgbaImage) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 struct Collector {
+    grid: NativeGrid,
     slots: [PixelCell; 5],
     background: RgbaImage,
     variants: BTreeMap<(usize, u8), (RgbaImage, u16)>,
 }
 impl Collector {
+    #[cfg(test)]
     fn new(slots: [PixelCell; 5], background: RgbaImage) -> Self {
-        Self { slots, background, variants: BTreeMap::new() }
+        Self::new_for(NativeGrid::Round, slots, background).unwrap()
+    }
+    fn new_for(grid: NativeGrid, slots: [PixelCell; 5], background: RgbaImage) -> Result<Self> {
+        validate_slots(grid, &slots)?;
+        if background.dimensions() != grid.dimensions() {
+            return Err(VariantError::FrameParity);
+        }
+        Ok(Self { grid, slots, background, variants: BTreeMap::new() })
     }
     fn observe(&mut self, minute: u16, full: &RgbaImage) -> Result<()> {
-        if full.dimensions() != (SIDE, SIDE) {
+        if full.dimensions() != self.grid.dimensions() {
             return Err(VariantError::FrameParity);
         }
         let mut rebuilt = self.background.clone();
@@ -257,6 +291,18 @@ pub(super) fn resolve_minute(
     mode: SampleMode,
     minute: u16,
 ) -> Result<(ResolvedBoundDigitalSnapshot, String)> {
+    resolve_minute_for(NativeGrid::Round, source, page, root, text, mode, minute)
+}
+
+fn resolve_minute_for(
+    grid: NativeGrid,
+    source: &Arc<Document>,
+    page: NodeId,
+    root: NodeKey,
+    text: NodeKey,
+    mode: SampleMode,
+    minute: u16,
+) -> Result<(ResolvedBoundDigitalSnapshot, String)> {
     let actual_mode = match mode {
         SampleMode::Active => Mode::Active,
         SampleMode::Aod => Mode::Aod,
@@ -264,7 +310,11 @@ pub(super) fn resolve_minute(
     let hh = minute / 60;
     let mm = minute % 60;
     let time = Time::new(i64::from(hh), i64::from(mm), 0, 0).map_err(|_| VariantError::Inputs)?;
-    let resolved = resolve_centered_bound_digital_snapshot(source, page, root, text, time, actual_mode).map_err(VariantError::Resolve)?;
+    let resolved = match grid {
+        NativeGrid::Round => resolve_centered_bound_digital_snapshot(source, page, root, text, time, actual_mode),
+        NativeGrid::Portrait => resolve_portrait_bound_digital_snapshot(source, page, root, text, time, actual_mode),
+    }
+    .map_err(VariantError::Resolve)?;
     if resolved.root != root || resolved.text != text || resolved.mode != actual_mode || resolved.role != Role::Digital(DigitalFormat::HourMinute) {
         return Err(VariantError::Inputs);
     }
@@ -285,6 +335,32 @@ pub fn collect_native_hhmm_variants(
     slots: &[TimeSlot],
     minutes: &[u16],
 ) -> Result<NativeTimeKit> {
+    collect_native_hhmm_variants_for(NativeGrid::Round, source, page, (root, text), mode, slots, minutes)
+}
+
+/// Collect opaque HH:MM cells from an explicitly selected 408 × 480 portrait source.
+/// The existing round collector remains separate; this is not HWT packaging or device proof.
+pub fn collect_native_portrait_hhmm_variants(
+    source: &Arc<Document>,
+    page: NodeId,
+    root: NodeKey,
+    text: NodeKey,
+    mode: SampleMode,
+    slots: &[TimeSlot],
+    minutes: &[u16],
+) -> Result<NativeTimeKit> {
+    collect_native_hhmm_variants_for(NativeGrid::Portrait, source, page, (root, text), mode, slots, minutes)
+}
+
+fn collect_native_hhmm_variants_for(
+    grid: NativeGrid,
+    source: &Arc<Document>,
+    page: NodeId,
+    (root, text): (NodeKey, NodeKey),
+    mode: SampleMode,
+    slots: &[TimeSlot],
+    minutes: &[u16],
+) -> Result<NativeTimeKit> {
     let mut map = BTreeMap::new();
     for s in slots {
         if map.insert(s.role, s.cell).is_some() {
@@ -296,7 +372,7 @@ pub fn collect_native_hhmm_variants(
     }
     let ordered: Vec<PixelCell> = ROLES.iter().map(|r| map.get(r).copied().ok_or(VariantError::Inputs)).collect::<Result<_>>()?;
     let cells: [PixelCell; 5] = ordered.try_into().map_err(|_| VariantError::Inputs)?;
-    validate_inputs(&cells, minutes)?;
+    validate_inputs_for(grid, &cells, minutes)?;
     let n = source.node(text.id).filter(|n| n.guid == text.guid && !text.guid.is_zero()).ok_or(VariantError::Inputs)?;
     let td = n.kind.text().ok_or(VariantError::Font)?;
     let face = figcraft_text::db()
@@ -313,21 +389,21 @@ pub fn collect_native_hhmm_variants(
     let mut collector: Option<Collector> = None;
     let mut background_png = Vec::new();
     for &minute in minutes {
-        let (resolved, expected) = resolve_minute(source, page, root, text, mode, minute)?;
+        let (resolved, expected) = resolve_minute_for(grid, source, page, root, text, mode, minute)?;
         verify_layout(&resolved.document, text, &cells, &expected, &face)?;
         let rendered = render_watchface_frame(&resolved.document, page, frame, mode).map_err(VariantError::Render)?;
-        let full = decode(&rendered.png)?;
+        let full = decode_for(grid, &rendered.png)?;
         let mut blank = resolved.document.as_ref().clone();
         blank.node_mut(text.id).ok_or(VariantError::Inputs)?.visible = false;
         let bg = render_watchface_frame(&blank, page, frame, mode).map_err(VariantError::Render)?;
-        let backing = decode(&bg.png)?;
+        let backing = decode_for(grid, &bg.png)?;
         if let Some(c) = &collector {
             if c.background != backing {
                 return Err(VariantError::BackgroundParity);
             }
         } else {
             background_png = bg.png;
-            collector = Some(Collector::new(cells, backing));
+            collector = Some(Collector::new_for(grid, cells, backing)?);
         }
         collector.as_mut().ok_or(VariantError::Inputs)?.observe(minute, &full)?;
         if figcraft_text::layout_generation() != generation {

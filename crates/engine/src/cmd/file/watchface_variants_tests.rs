@@ -27,6 +27,75 @@ fn complete_synthetic_matrix_verifies_variants_and_contexts_without_native_claim
     assert_eq!(result.len(), 30); // 3 + 10 + 1 + 6 + 10
     assert_eq!(result.iter().map(|x| x.samples as usize).sum::<usize>(), 1440 * 5);
 }
+fn portrait_slots() -> [PixelCell; 5] {
+    std::array::from_fn(|i| PixelCell { x: 358 + i as u32 * 10, y: 460, width: 10, height: 20 })
+}
+fn portrait_background() -> RgbaImage {
+    RgbaImage::from_pixel(408, 480, Rgba([10, 20, 30, 255]))
+}
+fn portrait_sample(minute: u16) -> RgbaImage {
+    let mut img = portrait_background();
+    for (i, value) in values(minute).into_iter().enumerate() {
+        let cell = portrait_slots()[i];
+        img.put_pixel(cell.x + 1, cell.y + 1, Rgba([value + 100, 0, 0, 255]));
+    }
+    img
+}
+
+#[test]
+fn portrait_cells_cover_every_hhmm_context_and_keep_native_edges() {
+    let minutes: Vec<u16> = (0..1440).collect();
+    let cells = portrait_slots();
+    validate_inputs_for(NativeGrid::Portrait, &cells, &minutes).unwrap();
+    assert!(validate_inputs_for(NativeGrid::Round, &cells, &minutes).is_err());
+    let mut collector = Collector::new_for(NativeGrid::Portrait, cells, portrait_background()).unwrap();
+    for minute in minutes {
+        collector.observe(minute, &portrait_sample(minute)).unwrap();
+    }
+    let variants = collector.finish().unwrap();
+    assert_eq!(variants.len(), 30);
+    assert_eq!(variants.iter().map(|v| usize::from(v.samples)).sum::<usize>(), 1440 * 5);
+    for variant in variants {
+        let image = image::load_from_memory_with_format(&variant.png, image::ImageFormat::Png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (variant.slot.cell.width, variant.slot.cell.height));
+        assert_eq!(image.get_pixel(1, 1).0, [variant.value + 100, 0, 0, 255]);
+    }
+}
+
+#[test]
+fn portrait_rejects_out_of_grid_and_wrong_native_sizes_without_committing_samples() {
+    let cells = portrait_slots();
+    for bad in [
+        PixelCell { width: 11, ..cells[4] },
+        PixelCell { height: 21, ..cells[4] },
+        PixelCell { width: 0, ..cells[4] },
+        PixelCell { x: u32::MAX, ..cells[4] },
+        PixelCell { y: u32::MAX, ..cells[4] },
+        PixelCell { x: cells[3].x, ..cells[4] },
+    ] {
+        let mut altered = cells;
+        altered[4] = bad;
+        assert!(matches!(
+            Collector::new_for(NativeGrid::Portrait, altered, portrait_background()),
+            Err(VariantError::Geometry(SampleRole::MinuteLow))
+        ));
+    }
+    for size in [(480, 408), (466, 466)] {
+        let wrong = RgbaImage::from_pixel(size.0, size.1, Rgba([10, 20, 30, 255]));
+        assert!(matches!(Collector::new_for(NativeGrid::Portrait, cells, wrong.clone()), Err(VariantError::FrameParity)));
+        assert!(matches!(decode_for(NativeGrid::Portrait, &encode(&wrong).unwrap()), Err(VariantError::FrameParity)));
+    }
+    assert_eq!(decode_for(NativeGrid::Portrait, &encode(&portrait_background()).unwrap()).unwrap(), portrait_background());
+    let mut collector = Collector::new_for(NativeGrid::Portrait, cells, portrait_background()).unwrap();
+    collector.observe(0, &portrait_sample(0)).unwrap();
+    let before = collector.variants.clone();
+    assert!(matches!(collector.observe(1, &background()), Err(VariantError::FrameParity)));
+    let mut outside = portrait_sample(1);
+    outside.put_pixel(407, 459, Rgba([255, 0, 0, 255]));
+    assert!(matches!(collector.observe(1, &outside), Err(VariantError::FrameParity)));
+    assert!(collector.variants == before);
+}
+
 #[test]
 fn rejects_missing_and_duplicate_times_or_invalid_geometry() {
     let all: Vec<u16> = (0..1440).collect();
