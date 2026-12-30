@@ -31,6 +31,11 @@ const OUTPUT_CAP: u32 = 32_768;
 /// What one image counts as against the budget: providers scale an image down and charge it by
 /// its pixels, about 1,600 tokens at most, however many bytes its encoding takes.
 const IMAGE_CHARS: usize = 1_600 * CHARS_PER_TOKEN;
+/// Maximum byte length of the formatted Details payload (`<command>\n<output>`).
+pub const RAW_DETAILS_MAX_BYTES: usize = 8_192;
+const OMIT_PREFIX: &str = "\n…[";
+const OMIT_SUFFIX: &str = " bytes left out]…\n";
+
 /// Tool output longer than this is clipped before the model sees it.
 pub(crate) const TOOL_TEXT_MAX: usize = 60_000;
 /// Characters of request the panel sizes what it attaches to, so a request also fits a model with
@@ -482,7 +487,8 @@ impl Agent {
             let title = tool_title(&call.name, &call.args);
             let ok = !result.is_error;
             let summary = Some(step_summary(&title, &text, ok));
-            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: clip_raw_details(&text, 8_192), summary });
+            let details = clip_tool_end_details(&call.name, &text);
+            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: details, summary });
             if !offer.assets.is_empty() {
                 out(ChatEvent::ExportOffer(offer));
             }
@@ -495,14 +501,16 @@ impl Agent {
             }
             let title = tool_title(&call.name, &call.args);
             let summary = Some(step_summary(&title, &text, ok));
-            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: clip_raw_details(&text, 8_192), summary });
+            let details = clip_tool_end_details(&call.name, &text);
+            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: details, summary });
             return Block::ToolResult { id: call.id, name: call.name, ok, text, images: vec![] };
         }
         if call.name == crate::skills::TOOL_NAME {
             let (text, ok) = crate::skills::call(&self.skills, &call.args);
             let title = tool_title(&call.name, &call.args);
             let summary = Some(step_summary(&title, &text, ok));
-            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: clip_raw_details(&text, 8_192), summary });
+            let details = clip_tool_end_details(&call.name, &text);
+            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: details, summary });
             return Block::ToolResult { id: call.id, name: call.name, ok, text, images: vec![] };
         }
         if let Some(reason) = approval(&call.name, &call.args)
@@ -546,10 +554,11 @@ impl Agent {
         }
         let title = tool_title(&call.name, &call.args);
         let ok = !result.is_error;
-        // Compute the structured summary from the full result before clipping for the model or Details.
+        // Compute the structured summary and Details payload from the full result before clipping for the model.
         let summary = Some(step_summary(&title, &text, ok));
+        let details = clip_tool_end_details(canonical_tool_id(&call.name, &call.args), &text);
         let text = crate::neutral::clip(&text, TOOL_TEXT_MAX);
-        out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: clip_raw_details(&text, 8_192), summary });
+        out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok, title, text: details, summary });
         // The person gets the code whole; the model only what fits.
         if let Some((language, code)) = crate::readonly::shown_code(&call.name, &call.args, &result) {
             out(ChatEvent::Code { language, code });
@@ -586,7 +595,7 @@ impl Agent {
             name: "screenshot".into(),
             ok,
             title: "Checking the result".into(),
-            text: clip_raw_details(&text, 8_192),
+            text: clip_tool_end_details("screenshot", &text),
             summary,
         });
         image
@@ -1049,6 +1058,8 @@ pub enum StepTitle {
     AddedPage,
     RanDesignAudit,
     AppliedDesignFixes,
+    PreviewedDesignFixes,
+    DesignFixes,
     UpdatedDesignReviewSettings,
     UndidChange,
     RedidChange,
@@ -1066,11 +1077,16 @@ pub enum StepTitle {
 }
 
 impl StepTitle {
-    /// Adjust a step title once its outcome is known so no-op undo/redo does not claim a change.
+    /// Adjust a step title once its outcome is known so no-op undo/redo and `design.fix` previews
+    /// or no-ops do not claim applied changes.
     pub fn for_outcome(self, summary: &StepSummary) -> Self {
         match (&self, summary) {
             (Self::UndidChange, StepSummary::NothingToUndo) => Self::Undo,
             (Self::RedidChange, StepSummary::NothingToRedo) => Self::Redo,
+            (Self::AppliedDesignFixes, StepSummary::DesignFixesPreview(_)) => Self::PreviewedDesignFixes,
+            (Self::AppliedDesignFixes, StepSummary::DesignFixesApplied(0)) => Self::DesignFixes,
+            (Self::PreviewedDesignFixes, StepSummary::DesignFixesApplied(0)) => Self::DesignFixes,
+            (Self::PreviewedDesignFixes, StepSummary::DesignFixesApplied(n)) if *n > 0 => Self::AppliedDesignFixes,
             _ => self,
         }
     }
@@ -1106,6 +1122,8 @@ impl StepTitle {
             Self::AddedPage => "Added page".into(),
             Self::RanDesignAudit => "Ran design audit".into(),
             Self::AppliedDesignFixes => "Applied design fixes".into(),
+            Self::PreviewedDesignFixes => "Previewed design fixes".into(),
+            Self::DesignFixes => "Design fixes".into(),
             Self::UpdatedDesignReviewSettings => "Updated design review settings".into(),
             Self::UndidChange => "Undid change".into(),
             Self::RedidChange => "Redid change".into(),
@@ -1130,6 +1148,9 @@ impl StepTitle {
 pub enum StepSummary {
     Empty,
     BatchOutcomes { succeeded: usize, failed: usize },
+    Commands(usize),
+    DesignFixesPreview(usize),
+    DesignFixesApplied(usize),
     Fonts(usize),
     Items(usize),
     Comments(usize),
@@ -1158,6 +1179,13 @@ impl StepSummary {
             Self::BatchOutcomes { succeeded, failed: 0 } => plural_nonzero(*succeeded, "command succeeded", "commands succeeded"),
             Self::BatchOutcomes { succeeded: 0, failed } => plural_nonzero(*failed, "command failed", "commands failed"),
             Self::BatchOutcomes { succeeded, failed } => format!("{succeeded} succeeded, {failed} failed"),
+            Self::Commands(n) => plural(*n, "command", "commands"),
+            Self::DesignFixesPreview(0) => "No fixes to apply".into(),
+            Self::DesignFixesPreview(1) => "1 fix previewed".into(),
+            Self::DesignFixesPreview(n) => format!("{n} fixes previewed"),
+            Self::DesignFixesApplied(0) => "No fixes applied".into(),
+            Self::DesignFixesApplied(1) => "1 fix applied".into(),
+            Self::DesignFixesApplied(n) => format!("{n} fixes applied"),
             Self::Fonts(n) => plural(*n, "font", "fonts"),
             Self::Items(n) => plural(*n, "item", "items"),
             Self::Comments(n) => plural(*n, "comment", "comments"),
@@ -1185,19 +1213,88 @@ impl StepSummary {
     }
 }
 
+fn canonical_tool_id<'a>(name: &'a str, args: &'a Value) -> &'a str {
+    if (name == "run_command" || name == crate::readonly::READ_TOOL)
+        && let Some(cmd) = args.get("command").and_then(Value::as_str)
+        && !cmd.is_empty()
+    {
+        cmd
+    } else {
+        name
+    }
+}
+
+fn clip_tool_end_details(canonical: &str, text: &str) -> String {
+    let trimmed = text.trim();
+    let body_max = RAW_DETAILS_MAX_BYTES.saturating_sub(canonical.len().saturating_add(1));
+    let limit = if body_max == 0 { RAW_DETAILS_MAX_BYTES } else { body_max };
+    clip_raw_details(trimmed, limit)
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn split_omission_marker(text: &str) -> Option<(&str, usize, &str)> {
+    let mut found = None;
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find(OMIT_PREFIX) {
+        let start = search_from + rel;
+        let num_start = start + OMIT_PREFIX.len();
+        let Some(suffix_rel) = text[num_start..].find(OMIT_SUFFIX) else {
+            break;
+        };
+        let num_str = &text[num_start..num_start + suffix_rel];
+        let end = num_start + suffix_rel + OMIT_SUFFIX.len();
+        if !num_str.is_empty()
+            && num_str.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(prev) = num_str.parse::<usize>()
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((&text[..start], prev, &text[end..]));
+            search_from = end;
+        } else {
+            search_from = num_start;
+        }
+    }
+    found
+}
+
 /// Clip `text` so the returned UTF-8 string is strictly at most `max_bytes` bytes including the
-/// omission marker, preserving both the beginning and end of the payload.
+/// omission marker, preserving both the beginning and end of the payload. When `text` already
+/// contains a single omission marker produced by an earlier clip, its byte count is accumulated so
+/// `kept_body_bytes + omitted == original_unclipped_bytes`.
 pub fn clip_raw_details(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
     }
-    let worst_marker = format!("\n…[{} bytes left out]…\n", text.len());
-    let Some(budget) = max_bytes.checked_sub(worst_marker.len()) else {
-        let mut end = max_bytes;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
+    if let Some((head, prev, tail)) = split_omission_marker(text)
+        && let Some(original_len) = head.len().checked_add(prev).and_then(|n| n.checked_add(tail.len()))
+        && let Some(budget) = max_bytes.checked_sub(format!("{OMIT_PREFIX}{original_len}{OMIT_SUFFIX}").len())
+    {
+        let head_budget = (budget / 2).min(head.len());
+        let tail_budget = (budget - head_budget).min(tail.len());
+        let head_budget = (budget - tail_budget).min(head.len());
+        let mut head_end = head_budget;
+        while head_end > 0 && !head.is_char_boundary(head_end) {
+            head_end -= 1;
         }
-        return text[..end].to_string();
+        let mut tail_offset = tail.len().saturating_sub(tail_budget);
+        while tail_offset < tail.len() && !tail.is_char_boundary(tail_offset) {
+            tail_offset += 1;
+        }
+        let total_omitted = prev.saturating_add(head.len().saturating_sub(head_end)).saturating_add(tail_offset);
+        return format!("{}{OMIT_PREFIX}{total_omitted}{OMIT_SUFFIX}{}", &head[..head_end], &tail[tail_offset..]);
+    }
+    let worst_marker = format!("{OMIT_PREFIX}{}{OMIT_SUFFIX}", text.len());
+    let Some(budget) = max_bytes.checked_sub(worst_marker.len()) else {
+        return truncate_utf8(text, max_bytes);
     };
     let head_budget = budget / 2;
     let tail_budget = budget - head_budget;
@@ -1210,10 +1307,25 @@ pub fn clip_raw_details(text: &str, max_bytes: usize) -> String {
         end += 1;
     }
     if start >= end {
-        return text.to_string();
+        return truncate_utf8(text, max_bytes);
     }
     let omitted = end - start;
-    format!("{}\n…[{omitted} bytes left out]…\n{}", &text[..start], &text[end..])
+    format!("{}{OMIT_PREFIX}{omitted}{OMIT_SUFFIX}{}", &text[..start], &text[end..])
+}
+
+/// Format a Details payload (`<header>\n<body>`) strictly within `max_bytes`, clipping `body` to
+/// the remaining room so pre-clipped tool outputs preserve their actual omitted-byte count.
+pub fn format_raw_details(header: &str, body: &str, max_bytes: usize) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return truncate_utf8(header, max_bytes);
+    }
+    let body_max = max_bytes.saturating_sub(header.len().saturating_add(1));
+    if body_max == 0 {
+        return truncate_utf8(header, max_bytes);
+    }
+    let clipped = clip_raw_details(trimmed, body_max);
+    format!("{header}\n{clipped}")
 }
 
 /// Structured label for a tool step in the Agent tab, while keeping the canonical command id for
@@ -1288,7 +1400,10 @@ pub fn step_title(tool_or_cmd: &str, args: Option<&Value>) -> StepTitle {
         "page.select" => StepTitle::SwitchedPage,
         "page.add" => StepTitle::AddedPage,
         "design.audit" => StepTitle::RanDesignAudit,
-        "design.fix" => StepTitle::AppliedDesignFixes,
+        "design.fix" => {
+            let dry_run = args.and_then(|a| a.get("dryRun").or_else(|| a.pointer("/params/dryRun")).and_then(Value::as_bool)).unwrap_or(false);
+            if dry_run { StepTitle::PreviewedDesignFixes } else { StepTitle::AppliedDesignFixes }
+        }
         "design.configure" => StepTitle::UpdatedDesignReviewSettings,
         "undo" => StepTitle::UndidChange,
         "redo" => StepTitle::RedidChange,
@@ -1346,11 +1461,19 @@ pub fn step_summary(tool_or_cmd: &str, raw: &str, ok: bool) -> StepSummary {
     if !ok {
         return StepSummary::Text(summarize(trimmed));
     }
-    if tool_or_cmd == "list_commands"
-        && let Some(first) = trimmed.lines().next()
-        && let Some((head, _)) = first.split_once(" (")
-    {
-        return StepSummary::Text(head.trim().to_string());
+    if tool_or_cmd == "list_commands" {
+        if trimmed.starts_with("no command matches ") {
+            return StepSummary::Commands(0);
+        }
+        if let Some(first) = trimmed.lines().next()
+            && let Some((head, _)) = first.split_once(" (")
+        {
+            let head = head.trim();
+            if let Some(n) = head.strip_suffix(" commands").or_else(|| head.strip_suffix(" command")).and_then(|s| s.parse::<usize>().ok()) {
+                return StepSummary::Commands(n);
+            }
+            return StepSummary::Text(head.to_string());
+        }
     }
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
         if let Some(arr) = v.as_array() {
@@ -1434,6 +1557,12 @@ pub fn step_summary(tool_or_cmd: &str, raw: &str, ok: bool) -> StepSummary {
             }
             if obj.get("redone").and_then(Value::as_bool) == Some(false) {
                 return StepSummary::NothingToRedo;
+            }
+            if tool_or_cmd == "design.fix"
+                && let Some(changed) = obj.get("changed").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok())
+            {
+                let dry_run = obj.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
+                return if dry_run { StepSummary::DesignFixesPreview(changed) } else { StepSummary::DesignFixesApplied(changed) };
             }
             if let Some(score) = obj.get("score").and_then(Value::as_f64).filter(|s| s.is_finite()) {
                 return StepSummary::Score(score.round() as i64);
@@ -2355,6 +2484,114 @@ mod tests {
         assert_eq!(step_summary("redo", r#"{"redone":false}"#, true), StepSummary::NothingToRedo);
         assert_eq!(step_title("undo", None).for_outcome(&StepSummary::NothingToUndo), StepTitle::Undo);
         assert_eq!(step_title("redo", None).for_outcome(&StepSummary::NothingToRedo), StepTitle::Redo);
+    }
+
+    #[test]
+    fn list_commands_summaries_use_structured_counts() {
+        assert_eq!(step_summary("list_commands", "27 commands (id — label [menu]):\n...", true), StepSummary::Commands(27));
+        assert_eq!(step_summary("list_commands", "1 commands (id — label [menu]):\n...", true), StepSummary::Commands(1));
+        assert_eq!(human_step_summary("list_commands", "1 commands (id — label [menu]):\n...", true), "1 command");
+        assert_eq!(step_summary("list_commands", "no command matches `bogus`", true), StepSummary::Commands(0));
+        assert_eq!(human_step_summary("list_commands", "no command matches `bogus`", true), "No commands");
+    }
+
+    #[test]
+    fn design_fix_distinguishes_previews_and_no_ops() {
+        assert_eq!(step_title("design.fix", Some(&json!({"dryRun": true}))), StepTitle::PreviewedDesignFixes);
+        assert_eq!(step_title("run_command", Some(&json!({"command": "design.fix", "params": {"dryRun": true}}))), StepTitle::PreviewedDesignFixes);
+        assert_eq!(step_title("design.fix", Some(&json!({"dryRun": false}))), StepTitle::AppliedDesignFixes);
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":true,"changed":3}"#, true), StepSummary::DesignFixesPreview(3));
+        assert_eq!(human_step_summary("design.fix", r#"{"dryRun":true,"changed":3}"#, true), "3 fixes previewed");
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":true,"changed":1}"#, true), StepSummary::DesignFixesPreview(1));
+        assert_eq!(human_step_summary("design.fix", r#"{"dryRun":true,"changed":1}"#, true), "1 fix previewed");
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":true,"changed":0}"#, true), StepSummary::DesignFixesPreview(0));
+        assert_eq!(human_step_summary("design.fix", r#"{"dryRun":true,"changed":0}"#, true), "No fixes to apply");
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":false,"changed":0}"#, true), StepSummary::DesignFixesApplied(0));
+        assert_eq!(human_step_summary("design.fix", r#"{"dryRun":false,"changed":0}"#, true), "No fixes applied");
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":false,"changed":1}"#, true), StepSummary::DesignFixesApplied(1));
+        assert_eq!(human_step_summary("design.fix", r#"{"dryRun":false,"changed":1}"#, true), "1 fix applied");
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":false,"changed":4}"#, true), StepSummary::DesignFixesApplied(4));
+        assert_eq!(human_step_summary("design.fix", r#"{"dryRun":false,"changed":4}"#, true), "4 fixes applied");
+        assert_eq!(StepTitle::AppliedDesignFixes.for_outcome(&StepSummary::DesignFixesPreview(2)), StepTitle::PreviewedDesignFixes);
+        assert_eq!(StepTitle::AppliedDesignFixes.for_outcome(&StepSummary::DesignFixesApplied(0)), StepTitle::DesignFixes);
+        assert_eq!(StepTitle::PreviewedDesignFixes.for_outcome(&StepSummary::DesignFixesApplied(0)), StepTitle::DesignFixes);
+        assert_eq!(StepTitle::PreviewedDesignFixes.for_outcome(&StepSummary::DesignFixesApplied(2)), StepTitle::AppliedDesignFixes);
+        assert_eq!(StepTitle::PreviewedDesignFixes.for_outcome(&StepSummary::DesignFixesPreview(0)), StepTitle::PreviewedDesignFixes);
+    }
+
+    #[test]
+    fn reclipping_raw_details_preserves_exact_omitted_byte_count() {
+        fn parse_kept_and_omitted(text: &str) -> (usize, usize) {
+            let (head, prev, tail) = split_omission_marker(text).expect("single omission marker");
+            (head.len() + tail.len(), prev)
+        }
+
+        // Pre-clipped 20,000-byte ASCII body re-clipped under a command header keeps exact total.
+        let original = "a".repeat(20_000);
+        let pre_clipped = clip_raw_details(&original, RAW_DETAILS_MAX_BYTES);
+        let formatted = format_raw_details("get_node", &pre_clipped, RAW_DETAILS_MAX_BYTES);
+        assert!(formatted.len() <= RAW_DETAILS_MAX_BYTES, "{}", formatted.len());
+        let body = formatted.strip_prefix("get_node\n").expect("header");
+        let (kept, omitted) = parse_kept_and_omitted(body);
+        assert_eq!(kept + omitted, 20_000);
+
+        // Multibyte UTF-8 characters stay on valid boundaries and preserve exact byte totals.
+        let multibyte = "é🎉".repeat(3_000);
+        let pre_mb = clip_raw_details(&multibyte, RAW_DETAILS_MAX_BYTES);
+        let formatted_mb = format_raw_details("get_node", &pre_mb, RAW_DETAILS_MAX_BYTES);
+        assert!(formatted_mb.len() <= RAW_DETAILS_MAX_BYTES, "{}", formatted_mb.len());
+        let body_mb = formatted_mb.strip_prefix("get_node\n").expect("header");
+        let (kept_mb, omitted_mb) = parse_kept_and_omitted(body_mb);
+        assert_eq!(kept_mb + omitted_mb, multibyte.len());
+
+        // Ambiguous duplicate markers are treated as literal content instead of corrupting counts.
+        let dup_prefix = format!("{OMIT_PREFIX}10{OMIT_SUFFIX}middle{OMIT_PREFIX}20{OMIT_SUFFIX}");
+        let dup = format!("{dup_prefix}{}", "z".repeat(10_000));
+        assert!(split_omission_marker(&dup).is_none());
+        let clipped_dup = clip_raw_details(&dup, RAW_DETAILS_MAX_BYTES);
+        assert!(clipped_dup.len() <= RAW_DETAILS_MAX_BYTES);
+        assert!(clipped_dup.starts_with(&dup_prefix), "literal markers remain intact");
+        let last_start = clipped_dup.rfind(OMIT_PREFIX).expect("new omission marker");
+        let num_start = last_start + OMIT_PREFIX.len();
+        let suffix_rel = clipped_dup[num_start..].find(OMIT_SUFFIX).expect("new marker suffix");
+        let omitted_dup = clipped_dup[num_start..num_start + suffix_rel].parse::<usize>().expect("omitted count");
+        let kept_dup = last_start + (clipped_dup.len() - (num_start + suffix_rel + OMIT_SUFFIX.len()));
+        assert_eq!(kept_dup + omitted_dup, dup.len());
+
+        // End-to-end `Agent::run_tool` computes Details before `TOOL_TEXT_MAX` clipping.
+        for total_len in [20_000usize, 100_000usize] {
+            let payload_value = json!({"payload": "x".repeat(total_len - 14)});
+            let expected_len = serde_json::to_string(&payload_value).expect("json").len();
+            assert_eq!(expected_len, total_len);
+            let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+            let reply_value = payload_value.clone();
+            let server = std::thread::spawn(move || {
+                let call = bridge.calls.recv_timeout(std::time::Duration::from_secs(5)).expect("tool call");
+                let _ = call.reply.send(Ok(reply_value));
+            });
+            let mut agent = agent_for("https://example.test/v1", "m");
+            agent.backend = remote;
+            let ended = std::sync::Mutex::new(None::<String>);
+            let call = Invocation { id: "c1".into(), name: "run_command".into(), args: json!({"command": "long.payload"}), args_raw: String::new() };
+            agent.run_tool(
+                call,
+                &|e| {
+                    if let ChatEvent::ToolEnd { text, .. } = e
+                        && let Ok(mut out) = ended.lock()
+                    {
+                        *out = Some(text);
+                    }
+                },
+                &Arc::new(AtomicBool::new(false)),
+            );
+            server.join().expect("server thread");
+            let details = ended.into_inner().expect("ended").expect("ToolEnd received");
+            let full = format_raw_details("long.payload", &details, RAW_DETAILS_MAX_BYTES);
+            assert!(full.len() <= RAW_DETAILS_MAX_BYTES, "len={}", full.len());
+            let body = full.strip_prefix("long.payload\n").expect("header");
+            let (kept, omitted) = parse_kept_and_omitted(body);
+            assert_eq!(kept + omitted, total_len, "original={total_len}, kept={kept}, omitted={omitted}");
+        }
     }
 
     #[test]

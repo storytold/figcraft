@@ -1523,6 +1523,13 @@ fn tool_entries_store_structured_metadata_and_raw() {
         }
         _ => panic!("expected a tool entry"),
     }
+}
+
+#[test]
+fn tool_entries_adjust_outcomes_and_preserve_precomputed_summaries() {
+    use figcraft_agent::{StepSummary, StepTitle};
+
+    let mut chat = Chat::default();
 
     // No-op undo reports Undo + Nothing to undo rather than Undid change + Completed.
     chat.apply(ChatEvent::ToolStart { id: "t2e".into(), name: "undo".into(), args: json!({}) });
@@ -1534,7 +1541,7 @@ fn tool_entries_store_structured_metadata_and_raw() {
         text: r#"{"undone":false}"#.into(),
         summary: None,
     });
-    match &chat.entries[5] {
+    match &chat.entries[0] {
         Entry::Tool { title, step_title, summary, step_summary, .. } => {
             assert_eq!(title, "undo");
             assert_eq!(step_title.as_ref(), Some(&StepTitle::Undo));
@@ -1556,7 +1563,7 @@ fn tool_entries_store_structured_metadata_and_raw() {
         text: batch_payload.into(),
         summary: None,
     });
-    match &chat.entries[6] {
+    match &chat.entries[1] {
         Entry::Tool { title, step_title, summary, step_summary, .. } => {
             assert_eq!(title, "batch");
             assert_eq!(step_title.as_ref(), Some(&StepTitle::BatchCommands(2)));
@@ -1576,7 +1583,7 @@ fn tool_entries_store_structured_metadata_and_raw() {
         text: "{\"id\":7\n…[9000 bytes left out]…\n}".into(),
         summary: Some(StepSummary::Layer { name: "Hero".into(), dims: Some((1440, 810)), children: 12 }),
     });
-    match &chat.entries[7] {
+    match &chat.entries[2] {
         Entry::Tool { step_title, summary, step_summary, raw, .. } => {
             assert_eq!(step_title.as_ref(), Some(&StepTitle::InspectedLayerById(7)));
             assert_eq!(summary, "\"Hero\" (1440×810, 12 children)");
@@ -1802,6 +1809,47 @@ fn tool_step_disclosure_shows_human_title_and_toggles_raw_details_via_click_and_
         !update.nodes.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains(other_payload))),
         "raw payload does not auto-open across conversations"
     );
+}
+
+#[test]
+fn tool_step_rendering_prefers_structured_metadata_over_stale_strings() {
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, accesskit::Role, vec2};
+
+    let ctx = crate::framework::headless_context();
+    ctx.enable_accesskit();
+    let run_panel = |app: &mut crate::FigApp, events: Vec<Event>| {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(280.0, 600.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| crate::chat::panel(app, ui));
+        out.textures_delta.clear();
+        out.platform_output.accesskit_update.expect("AccessKit update")
+    };
+    let find_button = |update: &egui::accesskit::TreeUpdate, label: &str| {
+        update.nodes.iter().find_map(|(_, n)| {
+            (n.role() == Role::Button && n.label() == Some(label)).then(|| {
+                let b = n.bounds().expect("button bounds");
+                Pos2::new(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+            })
+        })
+    };
+    let click = |app: &mut crate::FigApp, at: Pos2| {
+        for pressed in [true, false] {
+            let _ = run_panel(
+                app,
+                vec![Event::PointerMoved(at), Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }],
+            );
+        }
+        run_panel(app, vec![])
+    };
+    fn node_text(n: &egui::accesskit::Node) -> Option<&str> {
+        n.label().or_else(|| n.value())
+    }
+    let dump = |update: &egui::accesskit::TreeUpdate| -> Vec<String> {
+        update.nodes.iter().filter_map(|(_, n)| node_text(n).map(|s| format!("{:?}:{s}", n.role()))).collect()
+    };
+
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    app.chat.ensure_loaded(None);
+    let _ = run_panel(&mut app, vec![]);
 
     // Rendering prefers structured `step_title`/`step_summary` over stale localized string fields
     // (e.g. a conversation captured while French was active, then viewed in English), while
@@ -1838,7 +1886,7 @@ fn tool_step_disclosure_shows_human_title_and_toggles_raw_details_via_click_and_
         layers: Vec::new(),
     });
     let update = run_panel(&mut app, vec![]);
-    let (_, group_at, _, _) = find_button(&update, "3 steps, 1 failed").unwrap_or_else(|| panic!("3 steps group: {:?}", dump(&update)));
+    let group_at = find_button(&update, "3 steps, 1 failed").unwrap_or_else(|| panic!("3 steps group: {:?}", dump(&update)));
     let update = click(&mut app, group_at);
     assert!(update.nodes.iter().any(|(_, n)| node_text(n) == Some("Read comments")), "translates structured step_title: {:?}", dump(&update));
     assert!(update.nodes.iter().any(|(_, n)| node_text(n) == Some("Completed")), "translates structured step_summary: {:?}", dump(&update));
@@ -1888,6 +1936,281 @@ fn running_status_reports_elapsed_seconds_after_two_seconds() {
         .find_map(|(_, n)| (n.role() == egui::accesskit::Role::Status).then(|| n.label().map(str::to_string)).flatten())
         .expect("live status node");
     assert!(status.starts_with("Working… · ") && status.ends_with(" s"), "elapsed status should use localized '{{n}} s' catalog format: {status}");
+}
+
+fn split_omitted_marker(body: &str) -> Option<(usize, usize)> {
+    let prefix = "\n…[";
+    let suffix = " bytes left out]…\n";
+    let start = body.find(prefix)?;
+    let num_start = start + prefix.len();
+    let suffix_rel = body[num_start..].find(suffix)?;
+    let omitted = body[num_start..num_start + suffix_rel].parse::<usize>().ok()?;
+    let end = num_start + suffix_rel + suffix.len();
+    Some((start + (body.len() - end), omitted))
+}
+
+#[test]
+fn design_fix_distinguishes_previews_no_ops_failures_and_orphaned_ends() {
+    use crate::chat::{format_step_summary, format_step_title, render_step_title};
+    use figcraft_agent::{StepSummary, StepTitle};
+
+    let cases = [
+        (
+            json!({"dryRun": true}),
+            true,
+            r#"{"dryRun":true,"changed":3}"#,
+            StepTitle::PreviewedDesignFixes,
+            "Previewed design fixes",
+            StepSummary::DesignFixesPreview(3),
+            "3 fixes previewed",
+        ),
+        (
+            json!({"dryRun": true}),
+            true,
+            r#"{"dryRun":true,"changed":1}"#,
+            StepTitle::PreviewedDesignFixes,
+            "Previewed design fixes",
+            StepSummary::DesignFixesPreview(1),
+            "1 fix previewed",
+        ),
+        (
+            json!({"dryRun": true}),
+            true,
+            r#"{"dryRun":true,"changed":0}"#,
+            StepTitle::PreviewedDesignFixes,
+            "Previewed design fixes",
+            StepSummary::DesignFixesPreview(0),
+            "No fixes to apply",
+        ),
+        (
+            json!({"dryRun": false}),
+            true,
+            r#"{"dryRun":false,"changed":0}"#,
+            StepTitle::DesignFixes,
+            "Design fixes",
+            StepSummary::DesignFixesApplied(0),
+            "No fixes applied",
+        ),
+        (
+            json!({"dryRun": false}),
+            true,
+            r#"{"dryRun":false,"changed":1}"#,
+            StepTitle::AppliedDesignFixes,
+            "Applied design fixes",
+            StepSummary::DesignFixesApplied(1),
+            "1 fix applied",
+        ),
+        (
+            json!({"dryRun": false}),
+            true,
+            r#"{"dryRun":false,"changed":4}"#,
+            StepTitle::AppliedDesignFixes,
+            "Applied design fixes",
+            StepSummary::DesignFixesApplied(4),
+            "4 fixes applied",
+        ),
+    ];
+
+    for (idx, (params, ok, payload, want_title, want_title_text, want_summary, want_summary_text)) in cases.into_iter().enumerate() {
+        let mut chat = Chat::default();
+        let id = format!("df-{idx}");
+        chat.apply(ChatEvent::ToolStart { id: id.clone(), name: "run_command".into(), args: json!({"command": "design.fix", "params": params}) });
+        chat.apply(ChatEvent::ToolEnd { id, name: "run_command".into(), ok, title: "design.fix".into(), text: payload.into(), summary: None });
+        match &chat.entries[0] {
+            Entry::Tool { step_title, step_summary, state, .. } => {
+                assert_eq!(step_title.as_ref(), Some(&want_title), "{payload}");
+                assert_eq!(format_step_title(&want_title, *state), want_title_text, "{payload}");
+                assert_eq!(step_summary.as_ref(), Some(&want_summary), "{payload}");
+                assert_eq!(format_step_summary(&want_summary), want_summary_text, "{payload}");
+            }
+            _ => panic!("expected a tool entry"),
+        }
+    }
+
+    // Failed apply and preview calls use neutral non-completed titles.
+    for (dry_run, want_title, want_text) in
+        [(false, StepTitle::AppliedDesignFixes, "Apply design fixes"), (true, StepTitle::PreviewedDesignFixes, "Preview design fixes")]
+    {
+        let mut chat = Chat::default();
+        chat.apply(ChatEvent::ToolStart {
+            id: "df-fail".into(),
+            name: "run_command".into(),
+            args: json!({"command": "design.fix", "params": {"dryRun": dry_run}}),
+        });
+        chat.apply(ChatEvent::ToolEnd {
+            id: "df-fail".into(),
+            name: "run_command".into(),
+            ok: false,
+            title: "design.fix".into(),
+            text: "design review failed".into(),
+            summary: None,
+        });
+        match &chat.entries[0] {
+            Entry::Tool { step_title, state, .. } => {
+                assert_eq!(step_title.as_ref(), Some(&want_title));
+                assert_eq!(*state, ToolState::Failed);
+                assert_eq!(format_step_title(&want_title, *state), want_text);
+            }
+            _ => panic!("expected a tool entry"),
+        }
+    }
+
+    // Orphaned ToolEnd (no ToolStart args) still detects preview mode from the JSON result.
+    let mut chat = Chat::default();
+    chat.apply(ChatEvent::ToolEnd {
+        id: "orphan".into(),
+        name: "run_command".into(),
+        ok: true,
+        title: "design.fix".into(),
+        text: r#"{"dryRun":true,"changed":2}"#.into(),
+        summary: None,
+    });
+    match &chat.entries[0] {
+        Entry::Tool { step_title, step_summary, state, .. } => {
+            assert_eq!(step_title.as_ref(), Some(&StepTitle::PreviewedDesignFixes));
+            assert_eq!(step_summary.as_ref(), Some(&StepSummary::DesignFixesPreview(2)));
+            assert_eq!(format_step_title(step_title.as_ref().expect("step_title"), *state), "Previewed design fixes");
+        }
+        _ => panic!("expected a tool entry"),
+    }
+
+    // Legacy fallback without `step_title` or `label` applies `for_outcome` from JSON `summary`.
+    assert_eq!(render_step_title("design.fix", None, "", None, r#"{"dryRun":true,"changed":2}"#, "", ToolState::Ok), "Previewed design fixes");
+    assert_eq!(render_step_title("design.fix", None, "", None, r#"{"dryRun":false,"changed":0}"#, "", ToolState::Ok), "Design fixes");
+    assert_eq!(render_step_title("design.fix", None, "", Some(&StepSummary::DesignFixesPreview(1)), "", "", ToolState::Ok), "Previewed design fixes");
+}
+
+#[test]
+fn raw_details_preserve_exact_omitted_byte_counts_after_clipping() {
+    use figcraft_agent::{Agent, ApiKind, Provider, RAW_DETAILS_MAX_BYTES, clip_raw_details};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::atomic::AtomicBool;
+
+    // 20,000-byte ASCII `get_node` payload pre-clipped to 8 KiB, then wrapped with its header.
+    let original = "a".repeat(20_000);
+    let pre_clipped = clip_raw_details(&original, RAW_DETAILS_MAX_BYTES);
+    let mut chat = Chat::default();
+    chat.apply(ChatEvent::ToolEnd { id: "g1".into(), name: "get_node".into(), ok: true, title: "get_node".into(), text: pre_clipped, summary: None });
+    match &chat.entries[0] {
+        Entry::Tool { raw, .. } => {
+            assert!(raw.len() <= RAW_DETAILS_MAX_BYTES, "raw len={}", raw.len());
+            let body = raw.strip_prefix("get_node\n").expect("header prefix");
+            let (kept, omitted) = split_omitted_marker(body).expect("omission marker");
+            assert_eq!(kept + omitted, 20_000);
+        }
+        _ => panic!("expected a tool entry"),
+    }
+
+    // End-to-end through `Agent::run_turn` (and `Agent::run_tool`) for 20,000-byte and
+    // 100,000-byte (> TOOL_TEXT_MAX) payloads fed directly into `Chat::apply(ToolEnd)`.
+    for total_len in [20_000usize, 100_000usize] {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let mut turn = 0;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut req = String::new();
+                let _ = reader.read_line(&mut req);
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; content_len];
+                let _ = reader.read_exact(&mut body);
+                let (ctype, reply) = if req.starts_with("GET") {
+                    ("application/json", json!({"data": []}).to_string())
+                } else {
+                    turn += 1;
+                    let chunk = if turn == 1 {
+                        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "run_command", "arguments": "{\"command\":\"get_node\",\"params\":{\"id\":1}}"}}]}, "finish_reason": "tool_calls"}]})
+                    } else {
+                        json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]})
+                    };
+                    ("text/event-stream", format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+                };
+                let _ =
+                    write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+                let _ = stream.flush();
+            }
+        });
+
+        let payload_value = json!({"payload": "x".repeat(total_len - 14)});
+        assert_eq!(serde_json::to_string(&payload_value).expect("json").len(), total_len);
+        let (bridge, remote) = figcraft_agent::bridge::pair("Test", Arc::new(|| {}));
+        let backend_thread = std::thread::spawn(move || {
+            let call = bridge.calls.recv_timeout(Duration::from_secs(5)).expect("tool call");
+            let _ = call.reply.send(Ok(payload_value));
+        });
+
+        let mut provider = Provider::new("Stand-in", ApiKind::OpenAiCompletions, &format!("http://{addr}/v1"));
+        provider.model = "m".into();
+        provider.api_key = "k".into();
+        let mut agent = Agent::new(provider, remote);
+        let events = std::sync::Mutex::new(Vec::<ChatEvent>::new());
+        agent
+            .run_turn(
+                "inspect",
+                None,
+                &|event| {
+                    if let Ok(mut list) = events.lock() {
+                        list.push(event);
+                    }
+                },
+                &Arc::new(AtomicBool::new(false)),
+            )
+            .expect("turn succeeds");
+        backend_thread.join().expect("backend thread");
+
+        let mut chat = Chat::default();
+        for event in events.into_inner().expect("events") {
+            chat.apply(event);
+        }
+        let raw = chat
+            .entries
+            .iter()
+            .find_map(|e| match e {
+                Entry::Tool { raw, .. } => Some(raw.as_str()),
+                _ => None,
+            })
+            .expect("tool entry");
+        assert!(raw.len() <= RAW_DETAILS_MAX_BYTES, "len={}", raw.len());
+        let body = raw.strip_prefix("get_node\n").expect("header prefix");
+        let (kept, omitted) = split_omitted_marker(body).expect("omission marker");
+        assert_eq!(kept + omitted, total_len, "total={total_len}, kept={kept}, omitted={omitted}");
+    }
+}
+
+#[test]
+fn list_commands_summaries_use_structured_localized_counts() {
+    use crate::chat::format_step_summary;
+    use figcraft_agent::StepSummary;
+
+    let en = include_str!("../locales/en.toml");
+    for key in ["\"No commands\" =", "\"1 command\" =", "\"{count} commands\" ="] {
+        assert!(en.contains(key), "missing catalog key {key}");
+    }
+
+    let cases = [
+        ("27 commands (id — label [menu]):\n...", StepSummary::Commands(27), "27 commands"),
+        ("1 commands (id — label [menu]):\n...", StepSummary::Commands(1), "1 command"),
+        ("no command matches `bogus`", StepSummary::Commands(0), "No commands"),
+    ];
+    for (payload, want_summary, want_text) in cases {
+        let parsed = figcraft_agent::step_summary("list_commands", payload, true);
+        assert_eq!(parsed, want_summary, "{payload}");
+        assert!(!matches!(parsed, StepSummary::Text(_)), "must not fall back to raw StepSummary::Text");
+        assert_eq!(format_step_summary(&parsed), want_text, "{payload}");
+    }
 }
 
 #[test]

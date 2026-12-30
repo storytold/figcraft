@@ -575,7 +575,6 @@ impl Chat {
                 });
             }
             ChatEvent::ToolEnd { ok, name, title, text, summary, .. } => {
-                const RAW_DETAILS_MAX_BYTES: usize = 8_192;
                 let is_canonical_id = |s: &str| !s.is_empty() && !s.chars().any(char::is_whitespace);
                 let state = if ok { ToolState::Ok } else { ToolState::Failed };
                 let running = self.entries.iter().rposition(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }));
@@ -591,8 +590,7 @@ impl Chat {
                 };
                 let parsed = summary.unwrap_or_else(|| figcraft_agent::step_summary(&canonical, &text, ok));
                 let summary_fallback = parsed.to_english();
-                let combined_raw = if text.trim().is_empty() { canonical.clone() } else { format!("{canonical}\n{}", text.trim()) };
-                let raw_text = figcraft_agent::clip_raw_details(&combined_raw, RAW_DETAILS_MAX_BYTES);
+                let raw_text = figcraft_agent::format_raw_details(&canonical, &text, figcraft_agent::RAW_DETAILS_MAX_BYTES);
                 if let Some(i) = running
                     && let Some(Entry::Tool { state: s, summary, step_summary, raw, title: t, step_title, label, .. }) = self.entries.get_mut(i)
                 {
@@ -2632,7 +2630,7 @@ fn code_block(ui: &mut Ui, t: &Tokens, lang: &str, code: &str, n: usize) -> Opti
 /// Translate a structured tool-step title through the UI string catalog, using neutral
 /// non-completed phrasing while running or when the step failed so rejected operations never
 /// report completed changes.
-fn format_step_title(title: &StepTitle, state: ToolState) -> String {
+pub(crate) fn format_step_title(title: &StepTitle, state: ToolState) -> String {
     let completed = state == ToolState::Ok;
     match title {
         StepTitle::ReadComments => tr("Read comments").to_string(),
@@ -2687,6 +2685,8 @@ fn format_step_title(title: &StepTitle, state: ToolState) -> String {
         StepTitle::AddedPage => if completed { tr("Added page") } else { tr("Add page") }.to_string(),
         StepTitle::RanDesignAudit => if completed { tr("Ran design audit") } else { tr("Run design audit") }.to_string(),
         StepTitle::AppliedDesignFixes => if completed { tr("Applied design fixes") } else { tr("Apply design fixes") }.to_string(),
+        StepTitle::PreviewedDesignFixes => if completed { tr("Previewed design fixes") } else { tr("Preview design fixes") }.to_string(),
+        StepTitle::DesignFixes => tr("Design fixes").to_string(),
         StepTitle::UpdatedDesignReviewSettings => {
             if completed { tr("Updated design review settings") } else { tr("Update design review settings") }.to_string()
         }
@@ -2713,7 +2713,7 @@ fn format_step_title(title: &StepTitle, state: ToolState) -> String {
 }
 
 /// Translate a structured tool-result summary through the UI string catalog.
-fn format_step_summary(summary: &StepSummary) -> String {
+pub(crate) fn format_step_summary(summary: &StepSummary) -> String {
     match summary {
         StepSummary::Empty => String::new(),
         StepSummary::BatchOutcomes { succeeded: 0, failed: 0 } => tr("No commands").to_string(),
@@ -2724,6 +2724,15 @@ fn format_step_summary(summary: &StepSummary) -> String {
         StepSummary::BatchOutcomes { succeeded, failed } => {
             trf("{succeeded} succeeded, {failed} failed", &[("succeeded", succeeded), ("failed", failed)])
         }
+        StepSummary::Commands(0) => tr("No commands").to_string(),
+        StepSummary::Commands(1) => tr("1 command").to_string(),
+        StepSummary::Commands(n) => trf("{count} commands", &[("count", n)]),
+        StepSummary::DesignFixesPreview(0) => tr("No fixes to apply").to_string(),
+        StepSummary::DesignFixesPreview(1) => tr("1 fix previewed").to_string(),
+        StepSummary::DesignFixesPreview(n) => trf("{count} fixes previewed", &[("count", n)]),
+        StepSummary::DesignFixesApplied(0) => tr("No fixes applied").to_string(),
+        StepSummary::DesignFixesApplied(1) => tr("1 fix applied").to_string(),
+        StepSummary::DesignFixesApplied(n) => trf("{count} fixes applied", &[("count", n)]),
         StepSummary::Fonts(0) => tr("No fonts").to_string(),
         StepSummary::Fonts(1) => tr("1 font").to_string(),
         StepSummary::Fonts(n) => trf("{count} fonts", &[("count", n)]),
@@ -2765,13 +2774,29 @@ fn format_step_summary(summary: &StepSummary) -> String {
 
 /// Resolve a tool step's display title in the current UI language, falling back to legacy stored
 /// strings for older saved chats.
-fn render_step_title(title: &str, step_title: Option<&StepTitle>, label: &str, state: ToolState) -> String {
+pub(crate) fn render_step_title(
+    title: &str,
+    step_title: Option<&StepTitle>,
+    label: &str,
+    step_summary: Option<&StepSummary>,
+    summary: &str,
+    raw: &str,
+    state: ToolState,
+) -> String {
     if let Some(step_title) = step_title {
         format_step_title(step_title, state)
     } else if !label.is_empty() {
         label.to_string()
     } else {
-        format_step_title(&figcraft_agent::step_title(title, None), state)
+        let base = figcraft_agent::step_title(title, None);
+        let adjusted = if let Some(s) = step_summary {
+            base.for_outcome(s)
+        } else if raw.is_empty() && (summary.trim_start().starts_with('{') || summary.trim_start().starts_with('[')) {
+            base.for_outcome(&figcraft_agent::step_summary(title, summary, state != ToolState::Failed))
+        } else {
+            base
+        };
+        format_step_title(&adjusted, state)
     }
 }
 
@@ -2797,8 +2822,8 @@ fn tool_group(ui: &mut Ui, t: &Tokens, conv_gen: u64, start: usize, tools: &[Ent
     inset(ui, |ui| {
         let summary = if running {
             match tools.iter().rev().find_map(|e| match e {
-                Entry::Tool { title, step_title, label, state: ToolState::Running, .. } => {
-                    Some(render_step_title(title, step_title.as_ref(), label, ToolState::Running))
+                Entry::Tool { title, step_title, label, summary, step_summary, raw, state: ToolState::Running, .. } => {
+                    Some(render_step_title(title, step_title.as_ref(), label, step_summary.as_ref(), summary, raw, ToolState::Running))
                 }
                 _ => None,
             }) {
@@ -2844,7 +2869,7 @@ fn tool_group(ui: &mut Ui, t: &Tokens, conv_gen: u64, start: usize, tools: &[Ent
         if open {
             for (idx, e) in tools.iter().enumerate() {
                 let Entry::Tool { title, step_title, label, summary, step_summary, raw, state, layers } = e else { continue };
-                let shown_title = render_step_title(title, step_title.as_ref(), label, *state);
+                let shown_title = render_step_title(title, step_title.as_ref(), label, step_summary.as_ref(), summary, raw, *state);
                 let shown_summary = render_step_summary(title, step_summary.as_ref(), summary, raw, *state);
                 let shown_raw =
                     if raw.is_empty() && step_summary.is_none() && shown_summary != *summary { format!("{title}\n{summary}") } else { raw.clone() };
