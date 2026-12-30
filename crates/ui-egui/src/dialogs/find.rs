@@ -41,14 +41,37 @@ impl FindResult {
     }
 }
 
+/// Collapse line breaks and other non-space whitespace to single spaces so a single-line row label
+/// never wraps onto a second line and disturbs fixed-height scrolling.
+fn single_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().any(|c| c.is_whitespace() && c != ' ') {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+                out.push(' ');
+            } else if c.is_whitespace() {
+                out.push(' ');
+            } else {
+                out.push(c);
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 /// `text` elided to `max_w`; when it doesn't fit, the context before the match goes first, so the
 /// match stays in view.
 fn shown_excerpt(ui: &egui::Ui, text: &str, at: usize, max_w: f32) -> String {
-    let whole = crate::widgets::elide(ui, text, max_w);
-    if whole == text || at <= 1 {
+    let clean = single_line(text);
+    let whole = crate::widgets::elide(ui, &clean, max_w);
+    if whole == clean || at <= 1 {
         return whole;
     }
-    crate::widgets::elide(ui, &format!("…{}", text.chars().skip(at).collect::<String>()), max_w)
+    crate::widgets::elide(ui, &format!("…{}", clean.chars().skip(at).collect::<String>()), max_w)
 }
 
 /// The Find and replace window's fields and its results list.
@@ -223,18 +246,44 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
             ui.add_space(6.0);
             ui.caption(RichText::new(trn("{n} matches", n, &[])).color(t.text_secondary));
             let row_h = crate::widgets::FIELD_H + ui.spacing().item_spacing.y + ui.spacing().interact_size.y;
-            egui::ScrollArea::vertical().max_height(220.0).show_rows(ui, row_h, n, |ui, range| {
-                for k in range {
-                    let Some(r) = f.results.get(k) else { continue };
-                    ui.push_id(k, |ui| {
-                        ui.allocate_ui_with_layout(vec2(ui.available_width(), row_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+            let spacing_y = ui.spacing().item_spacing.y;
+            let stride = row_h + spacing_y;
+            let total_h = (stride * n as f32 - spacing_y).max(0.0);
+            egui::ScrollArea::vertical().id_salt("find_results").max_height(220.0).show_viewport(ui, |ui, viewport| {
+                ui.set_height(total_h);
+                let content_rect = ui.max_rect();
+                let list_id = ui.scope_id();
+                let vis_start = ((viewport.min.y / stride).floor().max(0.0) as usize).min(n);
+                let vis_end = ((viewport.max.y / stride).ceil().max(0.0) as usize + 1).min(n);
+                let mut focus = crate::controls::VirtualFocusPass::begin(ui, list_id.with("find_results_focus"));
+                for (k, r) in f.results.iter().enumerate() {
+                    let y = content_rect.top() + k as f32 * stride;
+                    let row_rect = egui::Rect::from_x_y_ranges(content_rect.x_range(), y..=(y + row_h));
+                    let focused = focus.focused_row();
+                    let live = (vis_start..vis_end).contains(&k)
+                        || k == 0
+                        || k + 1 == n
+                        || focused.is_some_and(|cur| cur < n && k >= cur.saturating_sub(1) && k <= cur + 1);
+                    if !live {
+                        let resp = ui.interact(row_rect, list_id.with(("find-offscreen", k)), egui::Sense::hover());
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), r.describe()));
+                        continue;
+                    }
+                    let start_candidate = focus.begin_row(ui);
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .scope_id(list_id.with(("find-row", k)))
+                            .max_rect(row_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                        |ui| {
                             ui.set_min_height(row_h);
                             // First line: the box that picks a text result for Replace (a name match has
                             // nothing to replace) with the layer name, and the page in its own space.
                             ui.horizontal(|ui| {
                                 const PAGE_W: f32 = 90.0;
                                 let name_w = ui.available_width() - PAGE_W;
-                                let name = crate::widgets::elide(ui, &r.name, name_w - 30.0);
+                                let clean_name = single_line(&r.name);
+                                let name = crate::widgets::elide(ui, &clean_name, name_w - 30.0);
                                 ui.allocate_ui(vec2(name_w, crate::widgets::FIELD_H), |ui| {
                                     if r.field != "text" {
                                         crate::widgets::label(ui, &name, t.text_secondary);
@@ -242,7 +291,8 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
                                         toggle(&mut f.picked, r.id);
                                     }
                                 });
-                                crate::widgets::label(ui, &crate::widgets::elide(ui, &r.page_name, PAGE_W), t.text_secondary);
+                                let clean_page = single_line(&r.page_name);
+                                crate::widgets::label(ui, &crate::widgets::elide(ui, &clean_page, PAGE_W), t.text_secondary);
                             });
                             // Second line: the matched text, which steps to the result.
                             let full = r.describe();
@@ -252,9 +302,11 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
                             if row.clicked() {
                                 go = Some(k);
                             }
-                        });
-                    });
+                        },
+                    );
+                    focus.end_row(ui, k, start_candidate, row_rect);
                 }
+                focus.finish(ui);
             });
             ui.horizontal(|ui| {
                 if crate::widgets::button(ui, tr("Previous match"), false, true).clicked() {
@@ -288,4 +340,133 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
         step_to(app, &mut f, k);
     }
     app.ui.find = open.then_some(f);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_results_tab_traverse_expose_offscreen_accesskit_and_flatten_line_breaks() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, Role as AkRole, TreeId};
+
+        let (mut h, _) = crate::live_tests::Harness::new();
+        h.ctx.enable_accesskit();
+        let doc_scope = scope(&h.app);
+        let mut results = Vec::new();
+        for i in 0..24u64 {
+            let (name, page_name, field) = match i {
+                0 => ("Header\r\nSubtitle".to_string(), "Page 1\nSecond line".to_string(), "name".to_string()),
+                1 => ("Body text".to_string(), "Page 2\nWrapped".to_string(), "text".to_string()),
+                _ => (format!("Layer {i}"), format!("Page {i}"), if i % 2 == 0 { "name".to_string() } else { "text".to_string() }),
+            };
+            results.push(FindResult { id: NodeId(100 + i), page: None, name, page_name, field, text: format!("Match excerpt {i}"), at: 0 });
+        }
+        h.app.ui.find =
+            Some(FindUi { find: "Match".into(), searched: "Match".into(), scope: doc_scope, results: results.clone(), ..FindUi::default() });
+
+        h.frames(4);
+        let out = h.frame_output(vec![]);
+        let shapes = crate::live_tests::flat(&out.shapes);
+        let tree = out.platform_output.accesskit_update.expect("AccessKit tree");
+
+        // 1. Line breaks in layer and page names must flatten onto a single line without shifting rows below.
+        for s in &shapes {
+            if let egui::Shape::Text(t) = s {
+                let text = t.galley.text();
+                if text.starts_with("Header") || text.starts_with("Page 1") || text.starts_with("Page 2") {
+                    assert_eq!(t.galley.rows.len(), 1, "row label {text:?} must stay single-line");
+                    assert!(!text.contains('\n') && !text.contains('\r'), "row label {text:?} must not contain line breaks");
+                }
+            }
+        }
+        let row_y = |i: usize| {
+            crate::live_tests::texts(&shapes)
+                .into_iter()
+                .find(|(t, _, _)| t == &format!("Match excerpt {i}"))
+                .map(|(_, pos, _)| pos.y)
+                .unwrap_or_else(|| panic!("expected visible match row {i}"))
+        };
+        let d01 = row_y(1) - row_y(0);
+        let d12 = row_y(2) - row_y(1);
+        let d23 = row_y(3) - row_y(2);
+        assert!((d01 - d23).abs() < 0.5 && (d12 - d23).abs() < 0.5, "newline names must not change row pitch: {d01}, {d12}, {d23}");
+
+        // 2. Offscreen results (well past the 220 pt viewport) must remain discoverable in AccessKit.
+        let labels: Vec<String> = tree.nodes.iter().filter_map(|(_, n)| n.label().or(n.value()).map(str::to_owned)).collect();
+        for idx in [0usize, 12, 18, 23] {
+            let desc = results[idx].describe();
+            assert!(labels.contains(&desc), "Find result {idx} ({desc:?}) must be discoverable in AccessKit");
+        }
+
+        // 3. Tab from the first result all the way to the last result's button.
+        let first_desc = results[0].describe();
+        let last_desc = results.last().unwrap().describe();
+        let (first_id, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == AkRole::ListBoxOption && n.label() == Some(first_desc.as_str()))
+            .expect("first Find result button");
+        h.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: AkAction::Focus,
+            target_tree: TreeId::ROOT,
+            target_node: *first_id,
+            data: None,
+        })]);
+        h.skip(0.2);
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        assert_eq!(tree.focus, *first_id);
+
+        let tab = |shift: bool| {
+            let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+            vec![
+                egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers },
+                egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers },
+            ]
+        };
+        let mut visited_items = vec![first_desc.clone()];
+        let mut visited_checkboxes = 0usize;
+        for step in 0..80 {
+            h.frame(tab(false));
+            h.skip(0.1);
+            let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+            let (_, node) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).expect("focused node");
+            match node.role() {
+                AkRole::CheckBox => visited_checkboxes += 1,
+                AkRole::ListBoxOption => {
+                    let label = node.label().unwrap_or_default().to_owned();
+                    visited_items.push(label.clone());
+                    if label == last_desc {
+                        break;
+                    }
+                }
+                other => panic!("Tab left Find results at step {step} after {} items: {other:?} {:?}", visited_items.len(), node.label()),
+            }
+        }
+        assert_eq!(visited_items.len(), results.len(), "Tab must reach every Find result from first to last");
+        assert_eq!(visited_items.last().map(String::as_str), Some(last_desc.as_str()));
+        assert_eq!(visited_checkboxes, results.iter().filter(|r| r.field == "text").count(), "Tab must visit every text-result checkbox");
+
+        // Shift+Tab all the way back to the first result.
+        let mut back_items = vec![last_desc.clone()];
+        for step in 0..80 {
+            h.frame(tab(true));
+            h.skip(0.1);
+            let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+            let (_, node) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).expect("focused node");
+            match node.role() {
+                AkRole::CheckBox => {}
+                AkRole::ListBoxOption => {
+                    let label = node.label().unwrap_or_default().to_owned();
+                    back_items.push(label.clone());
+                    if label == first_desc {
+                        break;
+                    }
+                }
+                other => panic!("Shift+Tab left Find results at step {step} after {} items: {other:?} {:?}", back_items.len(), node.label()),
+            }
+        }
+        back_items.reverse();
+        assert_eq!(back_items, visited_items, "Shift+Tab must revisit every Find result back to the first");
+    }
 }

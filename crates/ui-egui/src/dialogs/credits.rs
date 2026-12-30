@@ -311,22 +311,48 @@ fn contributors_in(ui: &mut egui::Ui, contributors: &[Contributor], total_commit
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             // Keep rows at the text height rather than inflating the first row to interact height.
             ui.spacing_mut().interact_size.y = 0.0;
-            egui::ScrollArea::vertical().id_salt("credits_bag").auto_shrink([false, false]).max_height(LIST_HEIGHT).show_rows(
+            let stride = row_h + gap.y;
+            let total_rows = rows.len();
+            let total_h = (stride * total_rows as f32 - gap.y).max(0.0);
+            egui::ScrollArea::vertical().id_salt("credits_bag").auto_shrink([false, false]).max_height(LIST_HEIGHT).show_viewport(
                 ui,
-                row_h,
-                rows.len(),
-                |ui, range| {
-                    for row_idx in range {
-                        if let Some(items) = rows.get(row_idx) {
-                            ui.push_id(row_idx, |ui| {
-                                ui.horizontal(|ui| {
-                                    for c in &list[items.clone()] {
-                                        link(ui, c, v.names);
-                                    }
-                                });
+                |ui, viewport| {
+                    ui.set_height(total_h);
+                    let content_rect = ui.max_rect();
+                    let list_id = ui.scope_id();
+                    let vis_start = ((viewport.min.y / stride).floor().max(0.0) as usize).min(total_rows);
+                    let vis_end = ((viewport.max.y / stride).ceil().max(0.0) as usize + 1).min(total_rows);
+                    let mut focus = crate::controls::VirtualFocusPass::begin(ui, list_id.with("credits_bag_focus"));
+                    for (row_idx, items) in rows.iter().enumerate() {
+                        let y = content_rect.top() + row_idx as f32 * stride;
+                        let row_rect = egui::Rect::from_x_y_ranges(content_rect.x_range(), y..=(y + row_h));
+                        let focused = focus.focused_row();
+                        let live = (vis_start..vis_end).contains(&row_idx)
+                            || row_idx == 0
+                            || row_idx + 1 == total_rows
+                            || focused.is_some_and(|f| f < total_rows && row_idx >= f.saturating_sub(1) && row_idx <= f + 1);
+                        if !live {
+                            let resp = ui.interact(row_rect, list_id.with(("credits-offscreen", row_idx)), egui::Sense::hover());
+                            resp.widget_info(|| {
+                                let names: Vec<String> = list[items.clone()].iter().map(|c| c.name(v.names)).collect();
+                                egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), names.join(", "))
                             });
+                            continue;
                         }
+                        let start_candidate = focus.begin_row(ui);
+                        ui.scope_builder(egui::UiBuilder::new().scope_id(list_id.with(("credits-row", row_idx))).max_rect(row_rect), |ui| {
+                            ui.horizontal(|ui| {
+                                for c in &list[items.clone()] {
+                                    let resp = link(ui, c, v.names);
+                                    if resp.gained_focus() {
+                                        resp.scroll_to_me(None);
+                                    }
+                                }
+                            });
+                        });
+                        focus.end_row(ui, row_idx, start_candidate, row_rect);
                     }
+                    focus.finish(ui);
                 },
             );
         });

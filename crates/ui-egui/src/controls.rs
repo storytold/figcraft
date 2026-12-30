@@ -768,6 +768,70 @@ pub fn polite_error_notice(ui: &mut Ui, message: &str) -> Response {
     error_notice_with(ui, message, craft_ui::contract::Politeness::Polite)
 }
 
+/// Tracks keyboard focus across frames inside a virtualized list so the focused row and its
+/// focusable neighbors stay laid out (preserving Tab and Shift+Tab traversal) and newly focused
+/// controls scroll into view automatically.
+#[derive(Clone, Default)]
+pub(crate) struct VirtualFocus {
+    scrolled_id: Option<egui::Id>,
+    last_pass_widgets: Vec<(egui::Id, usize)>,
+}
+
+pub(crate) struct VirtualFocusPass {
+    id: egui::Id,
+    state: VirtualFocus,
+    focused_row: Option<usize>,
+    this_pass_widgets: Vec<(egui::Id, usize)>,
+    saw_focused: bool,
+}
+
+impl VirtualFocusPass {
+    pub(crate) fn begin(ui: &Ui, id: egui::Id) -> Self {
+        let state = ui.data_mut(|d| d.remove_temp::<VirtualFocus>(id)).unwrap_or_default();
+        let focused = ui.memory(|m| m.focused());
+        let focused_row = focused.and_then(|fid| state.last_pass_widgets.iter().find_map(|&(wid, row)| (wid == fid).then_some(row)));
+        Self { id, state, focused_row, this_pass_widgets: Vec::new(), saw_focused: false }
+    }
+
+    pub(crate) fn focused_row(&self) -> Option<usize> {
+        self.focused_row
+    }
+
+    pub(crate) fn begin_row(&self, ui: &Ui) -> usize {
+        ui.memory(|m| m.focus_candidates().len())
+    }
+
+    pub(crate) fn end_row(&mut self, ui: &mut Ui, row: usize, start_candidate: usize, fallback_rect: egui::Rect) {
+        let focused = ui.memory(|m| m.focused());
+        let mut row_has_focus = None;
+        ui.memory(|m| {
+            for candidate in m.focus_candidates().get(start_candidate..).unwrap_or_default() {
+                self.this_pass_widgets.push((candidate.id, row));
+                if focused == Some(candidate.id) {
+                    row_has_focus = Some(candidate.id);
+                }
+            }
+        });
+        if let Some(fid) = row_has_focus {
+            self.focused_row = Some(row);
+            self.saw_focused = true;
+            if self.state.scrolled_id != Some(fid) {
+                let target = ui.ctx().read_response(fid).map_or(fallback_rect, |r| r.rect);
+                ui.scroll_to_rect(target, None);
+                self.state.scrolled_id = Some(fid);
+            }
+        }
+    }
+
+    pub(crate) fn finish(mut self, ui: &Ui) {
+        if !self.saw_focused {
+            self.state.scrolled_id = None;
+        }
+        self.state.last_pass_widgets = self.this_pass_widgets;
+        ui.data_mut(|d| d.insert_temp(self.id, self.state));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::live_tests::{Harness, text_center};

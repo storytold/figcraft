@@ -1633,9 +1633,11 @@ impl Chat {
         let tools_scope = ui.scope_id();
         let cache_id = tools_scope.with("chat_entry_heights");
         let mut cache = ui
-            .data(|d| d.get_temp::<ChatHeightCache>(cache_id))
-            .filter(|c| c.width_bits == width_bits && c.ppp_bits == ppp_bits && c.font_rev == font_rev)
-            .unwrap_or_else(|| ChatHeightCache { width_bits, ppp_bits, font_rev, heights: std::collections::HashMap::new() });
+            .data_mut(|d| d.remove_temp::<ChatHeightCache>(cache_id))
+            .filter(|c| c.width_bits == width_bits && c.ppp_bits == ppp_bits && c.font_rev.as_ref() == Some(&font_rev))
+            .unwrap_or_else(|| ChatHeightCache { width_bits, ppp_bits, font_rev: Some(font_rev), heights: std::collections::HashMap::new() });
+        let screen_reader = ui.memory(|m| m.options.screen_reader);
+        let mut blocks: Vec<(usize, usize, bool)> = Vec::new();
         let mut i = 0;
         while i < self.entries.len() {
             let next_i = if matches!(self.entries[i], Entry::Tool { .. }) {
@@ -1648,98 +1650,146 @@ impl Chat {
                 i = next_i;
                 continue;
             }
+            let focusable = screen_reader || self.entry_has_focusable(i, next_i, last_user);
+            blocks.push((i, next_i, focusable));
+            i = next_i;
+        }
+        let first_focusable = blocks.iter().position(|&(_, _, f)| f);
+        let last_focusable = blocks.iter().rposition(|&(_, _, f)| f);
+        let prev_focusable = |idx: usize| blocks[..idx].iter().rposition(|&(_, _, f)| f);
+        let next_focusable = |idx: usize| blocks[idx + 1..].iter().position(|&(_, _, f)| f).map(|off| idx + 1 + off);
+        let mut focus = crate::controls::VirtualFocusPass::begin(ui, tools_scope.with("chat_focus"));
+        for (block_idx, &(i, next_i, _)) in blocks.iter().enumerate() {
             let streaming = self.running && matches!(self.entries[i], Entry::Assistant(_)) && next_i == self.entries.len();
             let fp = self.entry_fingerprint(ui, tools_scope, i, next_i, last_user);
+            let focused_block = focus.focused_row().and_then(|ei| blocks.iter().position(|&(s, _, _)| s == ei));
+            let keep_for_keyboard = Some(block_idx) == first_focusable
+                || Some(block_idx) == last_focusable
+                || focused_block.is_some_and(|fb| {
+                    block_idx == fb
+                        || block_idx + 1 == fb
+                        || fb + 1 == block_idx
+                        || prev_focusable(fb) == Some(block_idx)
+                        || next_focusable(fb) == Some(block_idx)
+                });
             let y0 = ui.cursor().min.y;
             if !streaming
+                && !keep_for_keyboard
                 && let Some(&(cached_fp, delta)) = cache.heights.get(&i)
                 && cached_fp == fp
             {
                 if delta <= 0.0 {
-                    i = next_i;
                     continue;
                 }
                 if y0 + delta < clip.min.y || y0 > clip.max.y {
-                    ui.allocate_space(vec2(width, (delta - item_spacing_y).max(0.0)));
-                    i = next_i;
+                    let (_, rect) = ui.allocate_space(vec2(width, (delta - item_spacing_y).max(0.0)));
+                    let resp = ui.interact(rect, tools_scope.with(("chat-offscreen", i)), Sense::hover());
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), self.entry_accessible_text(i, next_i)));
                     continue;
                 }
             }
-            ui.push_id(i, |ui| match &self.entries[i] {
-                Entry::Tool { .. } => {
-                    // Consecutive tool calls read as one line of work, opened on demand.
-                    if let Some(layers) = tool_group(ui, tools_scope, t, i, &self.entries[i..next_i]) {
-                        *action = Some(Action::ShowLayers(layers));
+            let x0 = ui.cursor().min.x;
+            let start_candidate = focus.begin_row(ui);
+            let trailing_space = ui
+                .scope_builder(egui::UiBuilder::new().scope_id(tools_scope.with(("chat-entry", i))), |ui| match &self.entries[i] {
+                    Entry::Tool { .. } => {
+                        // Consecutive tool calls read as one line of work, opened on demand.
+                        if let Some(layers) = tool_group(ui, tools_scope, t, i, &self.entries[i..next_i]) {
+                            *action = Some(Action::ShowLayers(layers));
+                        }
+                        8.0
                     }
-                }
-                Entry::User(text) => {
-                    user_bubble(ui, t, text);
-                    if Some(i) == last_user && !self.running {
-                        inset(ui, |ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                                if quiet_button(ui, t, tr("Edit"), tr("Put this request back in the box to change it")) {
-                                    *action = Some(Action::EditLast);
+                    Entry::User(text) => {
+                        user_bubble(ui, t, text);
+                        if Some(i) == last_user && !self.running {
+                            ui.add_space(10.0);
+                            inset(ui, |ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                    if quiet_button(ui, t, tr("Edit"), tr("Put this request back in the box to change it")) {
+                                        *action = Some(Action::EditLast);
+                                    }
+                                });
+                            });
+                            4.0
+                        } else {
+                            10.0
+                        }
+                    }
+                    Entry::Refs { layers, images, skills } => {
+                        if let Some(id) = refs_row(ui, t, layers, images, skills) {
+                            *action = Some(Action::SelectLayer(id));
+                        }
+                        4.0
+                    }
+                    Entry::Assistant(text) => {
+                        if let Some(code) = assistant_text(ui, t, text) {
+                            *action = Some(Action::CopyText(code));
+                        }
+                        if !streaming {
+                            ui.add_space(10.0);
+                            inset(ui, |ui| {
+                                if quiet_button(ui, t, tr("Copy"), tr("Copy this answer")) {
+                                    *action = Some(Action::CopyText(text.clone()));
                                 }
                             });
-                        });
-                        ui.add_space(4.0);
+                            6.0
+                        } else {
+                            10.0
+                        }
                     }
-                }
-                Entry::Refs { layers, images, skills } => {
-                    if let Some(id) = refs_row(ui, t, layers, images, skills) {
-                        *action = Some(Action::SelectLayer(id));
+                    Entry::Note(text) => {
+                        note(ui, t, text);
+                        8.0
                     }
-                }
-                Entry::Assistant(text) => {
-                    if let Some(code) = assistant_text(ui, t, text) {
-                        *action = Some(Action::CopyText(code));
-                    }
-                    if !streaming {
+                    Entry::Stats { secs, tokens } => {
                         inset(ui, |ui| {
-                            if quiet_button(ui, t, tr("Copy"), tr("Copy this answer")) {
-                                *action = Some(Action::CopyText(text.clone()));
-                            }
+                            let text = stats_line(*secs, *tokens);
+                            let resp = ui.caption(RichText::new(&text).font(regular(9.5)).color(t.text_tertiary));
+                            a11y::label(&resp, &text);
                         });
-                        ui.add_space(6.0);
+                        6.0
                     }
-                }
-                Entry::Note(text) => note(ui, t, text),
-                Entry::Stats { secs, tokens } => {
-                    inset(ui, |ui| {
-                        let text = stats_line(*secs, *tokens);
-                        let resp = ui.caption(RichText::new(&text).font(regular(9.5)).color(t.text_tertiary));
-                        a11y::label(&resp, &text);
-                    });
-                    ui.add_space(6.0);
-                }
-                entry @ Entry::Changes { .. } => {
-                    if let Some(a) = changes_row(ui, t, entry, self.can_undo(i), self.can_redo(i), self.read_only, i) {
-                        *action = Some(a);
+                    entry @ Entry::Changes { .. } => {
+                        if let Some(a) = changes_row(ui, t, entry, self.can_undo(i), self.can_redo(i), self.read_only, i) {
+                            *action = Some(a);
+                        }
+                        8.0
                     }
-                }
-                Entry::Exports { assets, jobs, .. } => {
-                    if exports_card(ui, t, &offer_rows(assets, jobs.as_deref()), i) {
-                        *action = Some(Action::ExportAssets(i));
+                    Entry::Exports { assets, jobs, .. } => {
+                        if exports_card(ui, t, &offer_rows(assets, jobs.as_deref()), i) {
+                            *action = Some(Action::ExportAssets(i));
+                        }
+                        6.0
                     }
-                }
-                Entry::Code { language, code } => {
-                    if let Some(text) = inset(ui, |ui| code_block(ui, t, language, code, i)) {
-                        *action = Some(Action::CopyText(text));
+                    Entry::Code { language, code } => {
+                        if let Some(text) = inset(ui, |ui| code_block(ui, t, language, code, i)) {
+                            *action = Some(Action::CopyText(text));
+                        }
+                        0.0
                     }
-                }
-                Entry::ReadOnly => {}
-                Entry::Error(text) => match error_card(ui, t, text, !self.running && request_before(&self.entries, i).is_some()) {
-                    Some(true) => *action = Some(Action::Retry(i)),
-                    Some(false) => *action = Some(Action::OpenSettings),
-                    None => {}
-                },
-            });
+                    Entry::ReadOnly => 0.0,
+                    Entry::Error(text) => {
+                        match error_card(ui, t, text, !self.running && request_before(&self.entries, i).is_some()) {
+                            Some(true) => *action = Some(Action::Retry(i)),
+                            Some(false) => *action = Some(Action::OpenSettings),
+                            None => {}
+                        }
+                        8.0
+                    }
+                })
+                .inner;
+            if trailing_space > 0.0 {
+                ui.add_space(trailing_space);
+            }
+            let y1 = ui.cursor().min.y;
+            let entry_rect = egui::Rect::from_min_max(pos2(x0, y0), pos2(x0 + width, (y1 - trailing_space).max(y0)));
+            focus.end_row(ui, i, start_candidate, entry_rect);
             if !streaming {
-                let delta = (ui.cursor().min.y - y0).max(0.0);
+                let delta = (y1 - y0).max(0.0);
                 cache.heights.insert(i, (fp, delta));
             }
-            i = next_i;
         }
+        focus.finish(ui);
         cache.heights.retain(|&idx, _| idx < self.entries.len());
         ui.data_mut(|d| d.insert_temp(cache_id, cache));
         for (i, a) in self.approvals.iter().enumerate() {
@@ -1757,6 +1807,62 @@ impl Chat {
                     a11y::status(&resp, tr("Working…"), tr("The agent is working on the canvas"));
                 });
             });
+        }
+    }
+
+    fn entry_has_focusable(&self, i: usize, next_i: usize, last_user: Option<usize>) -> bool {
+        match &self.entries[i] {
+            Entry::Tool { .. } | Entry::Exports { .. } | Entry::Code { .. } | Entry::Error(_) => true,
+            Entry::User(_) => Some(i) == last_user && !self.running,
+            Entry::Refs { layers, skills, .. } => !layers.is_empty() || !skills.is_empty(),
+            Entry::Assistant(text) => {
+                let streaming = self.running && next_i == self.entries.len();
+                !streaming || text.contains("```")
+            }
+            Entry::Changes { layers, steps, undone, .. } => {
+                (!*undone && !layers.is_empty()) || (*undone && self.can_redo(i)) || (!*undone && *steps > 0)
+            }
+            Entry::Note(_) | Entry::Stats { .. } | Entry::ReadOnly => false,
+        }
+    }
+
+    fn entry_accessible_text(&self, i: usize, next_i: usize) -> String {
+        match &self.entries[i] {
+            Entry::Tool { .. } => tool_group_summary(&self.entries[i..next_i]),
+            Entry::User(text) | Entry::Note(text) => text.clone(),
+            Entry::Assistant(text) => text.trim().to_owned(),
+            Entry::Stats { secs, tokens } => stats_line(*secs, *tokens),
+            Entry::Refs { layers, images, skills } => {
+                let mut parts: Vec<String> = Vec::new();
+                parts.extend(skills.iter().map(|s| format!("/{s}")));
+                parts.extend(images.iter().cloned());
+                parts.extend(layers.iter().map(|l| l.name.clone()));
+                parts.join(", ")
+            }
+            Entry::Changes { layers, undone, .. } => {
+                if *undone {
+                    tr("Changes undone").to_string()
+                } else if layers.is_empty() {
+                    tr("Changed the file").to_string()
+                } else if layers.len() == 1 {
+                    tr("Changed 1 layer").to_string()
+                } else {
+                    trf("Changed {count} layers", &[("count", &layers.len())])
+                }
+            }
+            Entry::Exports { assets, jobs, .. } => {
+                let rows = offer_rows(assets, jobs.as_deref());
+                if rows.is_empty() { tr("Nothing to export").to_string() } else { format!("{}: {}", tr("Ready to export"), rows.join(", ")) }
+            }
+            Entry::Code { language, code } => {
+                if language.is_empty() {
+                    code.clone()
+                } else {
+                    format!("{language}: {code}")
+                }
+            }
+            Entry::Error(text) => format!("{}: {text}", tr("Something went wrong")),
+            Entry::ReadOnly => String::new(),
         }
     }
 
@@ -2487,7 +2593,13 @@ fn caption(ui: &mut Ui, t: &Tokens, text: &str) {
 /// A bordered card; with `clickable`, `true` when it was clicked. A card holding its own buttons
 /// is not clickable: its hit area would sit above them.
 fn card(ui: &mut Ui, t: &Tokens, name: &str, clickable: bool, add: impl FnOnce(&mut Ui)) -> bool {
-    let clicked = inset(ui, |ui| {
+    let clicked = card_inner(ui, t, name, clickable, add);
+    ui.add_space(6.0);
+    clicked
+}
+
+fn card_inner(ui: &mut Ui, t: &Tokens, name: &str, clickable: bool, add: impl FnOnce(&mut Ui)) -> bool {
+    inset(ui, |ui| {
         let r = egui::Frame::NONE
             .fill(t.panel)
             .stroke(Stroke::new(1.0, t.border))
@@ -2506,9 +2618,7 @@ fn card(ui: &mut Ui, t: &Tokens, name: &str, clickable: bool, add: impl FnOnce(&
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         resp.clicked()
-    });
-    ui.add_space(6.0);
-    clicked
+    })
 }
 
 /// A command to type in a terminal, with a Copy button.
@@ -2596,7 +2706,6 @@ fn user_bubble(ui: &mut Ui, t: &Tokens, text: &str) {
             });
         });
     });
-    ui.add_space(10.0);
 }
 
 /// The agent's answer, with the little Markdown models write (headings, lists, bold) made plain.
@@ -2653,7 +2762,6 @@ fn assistant_text(ui: &mut Ui, t: &Tokens, text: &str) -> Option<String> {
             copy = Some(c);
         }
     });
-    ui.add_space(10.0);
     copy
 }
 
@@ -2683,12 +2791,32 @@ fn code_block(ui: &mut Ui, t: &Tokens, lang: &str, code: &str, n: usize) -> Opti
     copy
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct ChatHeightCache {
     width_bits: u32,
     ppp_bits: u32,
-    font_rev: egui::epaint::text::FontCacheRevision,
+    font_rev: Option<egui::epaint::text::FontCacheRevision>,
     heights: std::collections::HashMap<usize, (u64, f32)>,
+}
+
+fn tool_group_summary(tools: &[Entry]) -> String {
+    let running = tools.iter().any(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }));
+    let failed = tools.iter().filter(|e| matches!(e, Entry::Tool { state: ToolState::Failed, .. })).count();
+    if running {
+        match tools.iter().rev().find_map(|e| match e {
+            Entry::Tool { title, state: ToolState::Running, .. } => Some(title.as_str()),
+            _ => None,
+        }) {
+            Some(title) => trf("Running {tool}", &[("tool", &title)]),
+            None => tr("Working…").to_string(),
+        }
+    } else if failed > 0 {
+        trf("{count} steps, {failed} failed", &[("count", &tools.len()), ("failed", &failed)])
+    } else if tools.len() == 1 {
+        tr("1 step").to_string()
+    } else {
+        trf("{count} steps", &[("count", &tools.len())])
+    }
 }
 
 /// A run of tool calls as one line ("5 steps"), opened to show each.
@@ -2699,21 +2827,7 @@ fn tool_group(ui: &mut Ui, tools_scope: egui::Id, t: &Tokens, start: usize, tool
     let id = tools_scope.with(("agent-tools", start));
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     inset(ui, |ui| {
-        let summary = if running {
-            match tools.iter().rev().find_map(|e| match e {
-                Entry::Tool { title, state: ToolState::Running, .. } => Some(title.as_str()),
-                _ => None,
-            }) {
-                Some(title) => trf("Running {tool}", &[("tool", &title)]),
-                None => tr("Working…").to_string(),
-            }
-        } else if failed > 0 {
-            trf("{count} steps, {failed} failed", &[("count", &tools.len()), ("failed", &failed)])
-        } else if tools.len() == 1 {
-            tr("1 step").to_string()
-        } else {
-            trf("{count} steps", &[("count", &tools.len())])
-        };
+        let summary = tool_group_summary(tools);
         let (color, mark) = if running {
             (t.text_secondary, "")
         } else if failed > 0 {
@@ -2772,7 +2886,6 @@ fn tool_group(ui: &mut Ui, tools_scope: egui::Id, t: &Tokens, start: usize, tool
             }
         }
     });
-    ui.add_space(8.0);
     show
 }
 
@@ -2828,7 +2941,6 @@ fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo:
             });
         });
     });
-    ui.add_space(8.0);
     picked
 }
 
@@ -2861,7 +2973,7 @@ pub(crate) fn offer_rows(assets: &[figcraft_agent::readonly::OfferedAsset], jobs
 fn exports_card(ui: &mut Ui, t: &Tokens, rows: &[String], n: usize) -> bool {
     let title = if rows.is_empty() { tr("Nothing to export") } else { tr("Ready to export") };
     let mut clicked = false;
-    card(ui, t, title, false, |ui| {
+    card_inner(ui, t, title, false, |ui| {
         let resp = ui.caption(RichText::new(title).font(semibold(11.0)).color(t.text));
         a11y::label(&resp, title);
         ui.add_space(2.0);
@@ -2942,7 +3054,6 @@ fn note(ui: &mut Ui, t: &Tokens, text: &str) {
             ui.caption(RichText::new(text).font(regular(10.5)).color(t.text_tertiary));
         });
     });
-    ui.add_space(8.0);
 }
 
 /// A failed turn; `true` when the person asked to check the connection.
@@ -2970,7 +3081,6 @@ fn error_card(ui: &mut Ui, t: &Tokens, text: &str, can_retry: bool) -> Option<bo
                 });
             });
     });
-    ui.add_space(8.0);
     picked
 }
 
@@ -3091,7 +3201,6 @@ fn refs_row(ui: &mut Ui, t: &Tokens, layers: &[LayerRef], images: &[String], ski
             }
         });
     });
-    ui.add_space(4.0);
     clicked
 }
 
@@ -4544,6 +4653,203 @@ mod tests {
             indicators.len() > SUBSCRIPTIONS.len(),
             "expected labelled progress indicators for all subscription checks and the active preset check, got {}",
             indicators.len()
+        );
+    }
+
+    #[test]
+    fn long_chat_tabs_from_first_to_last_copy_button_and_exposes_offscreen_text() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, Role as AkRole, TreeId};
+
+        let turns = 18;
+        let (mut h, _) = crate::live_tests::Harness::new();
+        h.ctx.enable_accesskit();
+        h.app.ui.left_tab = crate::LeftTab::Agent;
+        h.app.ui.left_collapsed = false;
+        // Let the panel sync its document key once before populating the synthetic conversation.
+        h.frames(1);
+        for i in 0..turns {
+            h.app.chat.entries.push(Entry::User(format!("User request number {i} with enough detail to scroll the panel.")));
+            h.app.chat.entries.push(Entry::Assistant(format!(
+                "Assistant answer number {i}: line one of the reply explaining the design layout cleanly.\nSecond line of answer {i}."
+            )));
+            h.app.chat.entries.push(Entry::Stats { secs: i as u64 + 1, tokens: 100 + i as u64 });
+        }
+        // Settle layout so height cache populates and offscreen messages take the virtualized skip path.
+        h.frames(5);
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+
+        // Offscreen messages (well above the sticky-bottom viewport) must remain discoverable in AccessKit.
+        let labels: Vec<String> = tree.nodes.iter().filter_map(|(_, n)| n.value().or(n.label()).map(str::to_owned)).collect();
+        for probe in ["User request number 2", "Assistant answer number 5", "User request number 8", "Assistant answer number 10"] {
+            assert!(labels.iter().any(|l| l.contains(probe)), "offscreen chat text {probe:?} must be discoverable in AccessKit");
+        }
+
+        // Find the first Copy button (topmost Y) and focus it via AccessKit.
+        let mut copy_nodes: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == AkRole::Button && n.label() == Some("Copy"))
+            .filter_map(|(id, n)| n.bounds().map(|b| (*id, b.y0)))
+            .collect();
+        copy_nodes.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert!(copy_nodes.len() >= 2, "expected at least first and last Copy buttons laid out");
+        let first_copy_id = copy_nodes[0].0;
+        let last_copy_id = copy_nodes.last().unwrap().0;
+        assert_ne!(first_copy_id, last_copy_id);
+
+        h.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: AkAction::Focus,
+            target_tree: TreeId::ROOT,
+            target_node: first_copy_id,
+            data: None,
+        })]);
+        h.skip(0.5);
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        assert_eq!(tree.focus, first_copy_id, "first Copy button must hold focus");
+
+        let tab = |shift: bool| {
+            let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+            vec![
+                egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers },
+                egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers },
+            ]
+        };
+
+        // Tab forward from the first Copy button all the way to the last Copy button.
+        let mut seen_forward = vec![first_copy_id];
+        for step in 0..(turns * 3) {
+            h.frame(tab(false));
+            h.skip(0.15);
+            let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+            let focused_node = tree.nodes.iter().find(|(id, _)| *id == tree.focus).map(|(_, n)| n);
+            let label = focused_node.and_then(|n| n.label());
+            if label == Some("Copy") {
+                if seen_forward.last().copied() != Some(tree.focus) {
+                    seen_forward.push(tree.focus);
+                }
+                if tree.focus == last_copy_id {
+                    break;
+                }
+            } else if label != Some("Edit") {
+                panic!(
+                    "Tab left the chat controls at step {step} after {} Copy buttons; focused={:?} ({:?})",
+                    seen_forward.len(),
+                    focused_node.map(|n| n.role()),
+                    label
+                );
+            }
+        }
+        assert_eq!(seen_forward.len(), turns, "Tab must reach every single Copy button from first to last");
+        assert_eq!(seen_forward.last().copied(), Some(last_copy_id));
+
+        // Shift+Tab all the way back to the first Copy button.
+        let mut seen_backward = vec![last_copy_id];
+        for step in 0..(turns * 3) {
+            h.frame(tab(true));
+            h.skip(0.15);
+            let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+            let focused_node = tree.nodes.iter().find(|(id, _)| *id == tree.focus).map(|(_, n)| n);
+            let label = focused_node.and_then(|n| n.label());
+            if label == Some("Copy") {
+                if seen_backward.last().copied() != Some(tree.focus) {
+                    seen_backward.push(tree.focus);
+                }
+                if tree.focus == first_copy_id {
+                    break;
+                }
+            } else if label != Some("Edit") {
+                panic!(
+                    "Shift+Tab left the chat controls at step {step} after {} Copy buttons; focused={:?} ({:?})",
+                    seen_backward.len(),
+                    focused_node.map(|n| n.role()),
+                    label
+                );
+            }
+        }
+        seen_backward.reverse();
+        assert_eq!(seen_backward, seen_forward, "Shift+Tab must revisit every Copy button in reverse order");
+    }
+
+    #[test]
+    fn chat_entry_spacing_matches_outer_list_without_extra_push_id_gap() {
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        crate::theme::apply(&ctx, Tokens::light());
+        app.chat.entries.push(Entry::User("First user bubble".into()));
+        app.chat.entries.push(Entry::User("Second user bubble".into()));
+        app.chat.entries.push(Entry::Note("First note line".into()));
+        app.chat.entries.push(Entry::Note("Second note line".into()));
+        app.chat.entries.push(Entry::Stats { secs: 2, tokens: 120 });
+        app.chat.entries.push(Entry::Stats { secs: 4, tokens: 240 });
+        app.chat.entries.push(Entry::Assistant("First assistant reply".into()));
+        app.chat.entries.push(Entry::Assistant("Second assistant reply".into()));
+
+        let mut item_spacing_y = 0.0_f32;
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            app.before_input(&ctx);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 600.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.set_width(280.0);
+                item_spacing_y = ui.spacing().item_spacing.y;
+                let t = Tokens::get(ui.ctx());
+                let mut action = None;
+                app.chat.messages(ui, &t, &mut action);
+            });
+            out.textures_delta.clear();
+            shapes = crate::live_tests::flat(&out.shapes);
+        }
+        let text_rect = |needle: &str| {
+            crate::live_tests::texts(&shapes)
+                .into_iter()
+                .find(|(t, _, _)| t == needle)
+                .map(|(_, pos, size)| egui::Rect::from_min_size(pos, size))
+                .unwrap_or_else(|| panic!("expected text {needle:?}"))
+        };
+        let u1 = text_rect("First user bubble");
+        let u2 = text_rect("Second user bubble");
+        // User bubble has 7 pt vertical frame margin top/bottom, add_space(10.0) and one item_spacing.y.
+        let user_gap = (u2.top() - 7.0) - (u1.bottom() + 7.0);
+        let expected_user_gap = 10.0 + item_spacing_y;
+        assert!(
+            (user_gap - expected_user_gap).abs() <= 1.5,
+            "user bubble gap must match main ({expected_user_gap} pt), got {user_gap} pt (u1={u1:?}, u2={u2:?})"
+        );
+
+        let n1 = text_rect("First note line");
+        let n2 = text_rect("Second note line");
+        // Note ends with add_space(8.0) plus one item_spacing.y (14 pt total, not 20 pt).
+        let note_gap = n2.top() - n1.bottom();
+        let expected_note_gap = 8.0 + item_spacing_y;
+        assert!(
+            (note_gap - expected_note_gap).abs() <= 1.5,
+            "note gap must match main ({expected_note_gap} pt), got {note_gap} pt (n1={n1:?}, n2={n2:?})"
+        );
+
+        let s1 = text_rect(&stats_line(2, 120));
+        let s2 = text_rect(&stats_line(4, 240));
+        // Stats ends with add_space(6.0) plus one item_spacing.y (12 pt total, not 18 pt).
+        let stats_gap = s2.top() - s1.bottom();
+        let expected_stats_gap = 6.0 + item_spacing_y;
+        assert!(
+            (stats_gap - expected_stats_gap).abs() <= 1.5,
+            "stats gap must match main ({expected_stats_gap} pt), got {stats_gap} pt (s1={s1:?}, s2={s2:?})"
+        );
+
+        let a1 = text_rect("First assistant reply");
+        let a2 = text_rect("Second assistant reply");
+        // Assistant entry has text -> 10 pt + item_spacing -> Copy button -> 6 pt + item_spacing.
+        let copy1 = crate::live_tests::texts(&shapes)
+            .into_iter()
+            .filter(|(t, pos, _)| t == "Copy" && pos.y > a1.bottom() && pos.y < a2.top())
+            .map(|(_, pos, size)| egui::Rect::from_min_size(pos, size))
+            .next()
+            .expect("Copy button between first and second assistant entries");
+        let after_copy_gap = a2.top() - copy1.bottom();
+        let expected_after_copy = 6.0 + item_spacing_y;
+        assert!(
+            (after_copy_gap - expected_after_copy).abs() <= 2.5,
+            "assistant trailing gap must match main ({expected_after_copy} pt), got {after_copy_gap} pt (copy1={copy1:?}, a2={a2:?})"
         );
     }
 }

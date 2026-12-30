@@ -175,12 +175,12 @@ fn keep(app: &mut FigApp, mut report: Report) {
     app.ui.import_report = Some(report);
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct NoteHeightCache {
     list_fp: u64,
     width_bits: u32,
     ppp_bits: u32,
-    font_rev: egui::epaint::text::FontCacheRevision,
+    font_rev: Option<egui::epaint::text::FontCacheRevision>,
     heights: Vec<Option<f32>>,
 }
 
@@ -260,27 +260,36 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                 let list_fp = notes_fingerprint(report);
                 let cache_id = egui::Id::unique("import_report_note_heights");
                 let mut cache = ui
-                    .data(|d| d.get_temp::<NoteHeightCache>(cache_id))
+                    .data_mut(|d| d.remove_temp::<NoteHeightCache>(cache_id))
                     .filter(|c| {
                         c.list_fp == list_fp
                             && c.width_bits == width_bits
                             && c.ppp_bits == ppp_bits
-                            && c.font_rev == font_rev
+                            && c.font_rev.as_ref() == Some(&font_rev)
                             && c.heights.len() == report.shown.len()
                     })
-                    .unwrap_or_else(|| NoteHeightCache { list_fp, width_bits, ppp_bits, font_rev, heights: vec![None; report.shown.len()] });
+                    .unwrap_or_else(|| NoteHeightCache {
+                        list_fp,
+                        width_bits,
+                        ppp_bits,
+                        font_rev: Some(font_rev),
+                        heights: vec![None; report.shown.len()],
+                    });
+                let list_id = ui.scope_id();
                 for (idx, note) in report.shown.iter().enumerate() {
                     let y0 = ui.cursor().min.y;
                     if let Some(h) = cache.heights[idx]
                         && (y0 + h < clip.min.y || y0 > clip.max.y)
                     {
-                        ui.allocate_space(egui::vec2(width, (h - gap).max(0.0)));
+                        let (_, rect) = ui.allocate_space(egui::vec2(width, (h - gap).max(0.0)));
+                        let resp = ui.interact(rect, list_id.with(("import-note-offscreen", idx)), egui::Sense::hover());
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), note.as_str()));
                         continue;
                     }
-                    ui.push_id(idx, |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().scope_id(list_id.with(("import-note", idx))), |ui| {
                         ui.add(crate::controls::Caption::new(note).wrap());
-                        ui.add_space(4.0);
                     });
+                    ui.add_space(4.0);
                     cache.heights[idx] = Some((ui.cursor().min.y - y0).max(0.0));
                 }
                 ui.data_mut(|d| d.insert_temp(cache_id, cache));
@@ -379,6 +388,51 @@ pub(crate) fn show_retry(app: &mut FigApp, ctx: &egui::Context) {
             app.ui.pending_opens.insert(0, retry.pending);
             app.ui.pending_open_frames = 0;
             ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_report_notes_keep_exact_spacing_and_expose_offscreen_warnings_to_accesskit() {
+        use egui::accesskit::Role as AkRole;
+
+        let warnings: Vec<String> = (0..40).map(|i| format!("Compatibility warning number {i}")).collect();
+        let (mut h, _) = crate::live_tests::Harness::new();
+        h.ctx.enable_accesskit();
+        capture(&mut h.app, "file.import", &json!({"path": "report.fig"}), &json!({"warnings": warnings}));
+        // Run several frames so note heights are cached and offscreen notes take the virtualized skip path.
+        h.frames(5);
+        let out = h.frame_output(vec![]);
+        let shapes = crate::live_tests::flat(&out.shapes);
+        let tree = out.platform_output.accesskit_update.expect("AccessKit tree");
+
+        // 1. Distance between two consecutive import notes matches main: item_spacing.y (6 pt) + add_space(4.0) = 10 pt.
+        let note_rect = |text: &str| {
+            crate::live_tests::texts(&shapes)
+                .into_iter()
+                .find(|(t, _, _)| t == text)
+                .map(|(_, pos, size)| egui::Rect::from_min_size(pos, size))
+                .unwrap_or_else(|| panic!("expected visible import warning {text:?}"))
+        };
+        let n0 = note_rect("Compatibility warning number 0");
+        let n1 = note_rect("Compatibility warning number 1");
+        let item_spacing_y = h.ctx.global_style().spacing.item_spacing.y;
+        let expected_gap = item_spacing_y + 4.0;
+        let actual_gap = n1.top() - n0.bottom();
+        assert!(
+            (actual_gap - expected_gap).abs() <= 1.5,
+            "import note gap must match main ({expected_gap} pt), got {actual_gap} pt (n0={n0:?}, n1={n1:?})"
+        );
+
+        // 2. Every warning (including offscreen warnings well past the 260 pt viewport) must exist in AccessKit.
+        let label_values: Vec<&str> =
+            tree.nodes.iter().filter(|(_, n)| n.role() == AkRole::Label).filter_map(|(_, n)| n.value().or(n.label())).collect();
+        for warning in &warnings {
+            assert!(label_values.contains(&warning.as_str()), "offscreen compatibility warning {warning:?} must be discoverable in AccessKit");
         }
     }
 }

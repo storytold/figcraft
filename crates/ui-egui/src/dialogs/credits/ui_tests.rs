@@ -387,3 +387,79 @@ fn scrolling_sideways_keeps_dragged_widths() {
     }
     assert!(scrolled, "the wheel never moved the table sideways");
 }
+
+#[test]
+fn grab_bag_keeps_all_contributor_links_tab_reachable_and_offscreen_accessible() {
+    use egui::accesskit::{Action, ActionRequest, Role, TreeId};
+
+    let list = people(60);
+    let ordered = sorted(&list, NameMode::Username, SortKey::FirstCommit, true);
+    let expected_names: Vec<String> = ordered.iter().map(|c| c.name(NameMode::Username)).collect();
+
+    let mut u = Ui::new();
+    u.ctx.enable_accesskit();
+    u.set_view(View { table: false, ..View::default() });
+    let mut run = |events: Vec<Event>| {
+        u.time += 0.25;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(ABOUT_WIDTH + 40.0, 600.0))),
+            time: Some(u.time),
+            events,
+            ..Default::default()
+        };
+        let mut out = u.ctx.run_ui(input, |ui| {
+            ui.set_width(ABOUT_WIDTH);
+            contributors_in(ui, &list, 1);
+        });
+        out.textures_delta.clear();
+        out.platform_output.accesskit_update.expect("AccessKit tree")
+    };
+    let mut tree = run(vec![]);
+    for _ in 0..2 {
+        tree = run(vec![]);
+    }
+
+    // Offscreen contributors (skipped rows well below LIST_HEIGHT) remain discoverable in AccessKit.
+    let all_text: Vec<String> = tree.nodes.iter().filter_map(|(_, n)| n.label().or(n.value()).map(str::to_owned)).collect();
+    for name in [&expected_names[0], &expected_names[expected_names.len() / 2], expected_names.last().unwrap()] {
+        assert!(all_text.iter().any(|t| t.contains(name.as_str())), "contributor {name} must be discoverable in AccessKit");
+    }
+
+    // Focus the first contributor link and Tab all the way to the last contributor link.
+    let (first_id, _) =
+        tree.nodes.iter().find(|(_, n)| n.role() == Role::Link && n.label() == Some(expected_names[0].as_str())).expect("first contributor link");
+    run(vec![Event::AccessKitActionRequest(ActionRequest { action: Action::Focus, target_tree: TreeId::ROOT, target_node: *first_id, data: None })]);
+    tree = run(vec![]);
+    let focused_name = |t: &egui::accesskit::TreeUpdate| {
+        t.nodes.iter().find(|(id, _)| *id == t.focus).and_then(|(_, n)| (n.role() == Role::Link).then(|| n.label().map(str::to_owned)).flatten())
+    };
+    assert_eq!(focused_name(&tree).as_deref(), Some(expected_names[0].as_str()));
+
+    let tab = |shift: bool| {
+        let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+        vec![
+            Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers },
+            Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers },
+        ]
+    };
+
+    let mut forward = vec![expected_names[0].clone()];
+    for _ in 1..expected_names.len() {
+        run(tab(false));
+        tree = run(vec![]);
+        let name = focused_name(&tree).expect("Tab stayed on a contributor link");
+        forward.push(name);
+    }
+    assert_eq!(forward, expected_names, "Tab must traverse every contributor link in order");
+
+    // Shift+Tab traverses all the way back to the first contributor link.
+    let mut backward = vec![forward.last().unwrap().clone()];
+    for _ in 1..expected_names.len() {
+        run(tab(true));
+        tree = run(vec![]);
+        let name = focused_name(&tree).expect("Shift+Tab stayed on a contributor link");
+        backward.push(name);
+    }
+    backward.reverse();
+    assert_eq!(backward, expected_names, "Shift+Tab must traverse every contributor link back to the first");
+}
