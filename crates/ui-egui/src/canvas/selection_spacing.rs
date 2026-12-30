@@ -155,8 +155,17 @@ enum Action {
     /// press: its two layers keep the handle and its label while the gesture moves them.
     Spacing { vertical: bool, value: f64, last_value: Option<f64>, between: Option<(NodeId, NodeId)>, gap: Gap },
     /// `marked` are the layers that move with `source` as one block (empty for one layer). `shown`
-    /// is the layout as displayed at the press, which an earlier reorder's pixels can be behind.
-    Reorder { layout: Arc<ReorderLayout>, source: NodeId, marked: Vec<NodeId>, target: NodeId, swap: bool, shown: Arc<ReorderLayout> },
+    /// is the layout as displayed at the press, which an earlier reorder's pixels can be behind, and
+    /// `place` the number of its slot the drag is on, which is outlined.
+    Reorder {
+        layout: Arc<ReorderLayout>,
+        source: NodeId,
+        marked: Vec<NodeId>,
+        target: NodeId,
+        swap: bool,
+        shown: Arc<ReorderLayout>,
+        place: Option<usize>,
+    },
 }
 
 #[derive(Clone)]
@@ -409,14 +418,15 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                         }
                     }
                 }
-                Action::Reorder { layout, source, marked, target, swap, shown } if app.canvas.rect.contains(p) => {
+                Action::Reorder { layout, source, marked, target, swap, shown, place } if app.canvas.rect.contains(p) => {
                     drag.moved |= p.distance(drag.start) >= 3.0;
                     // Hit original slots, never the moving preview: otherwise a stationary
                     // pointer could alternate between two permutations on successive frames.
                     // The pointer picks a place in the order it sees, which is the same place in the
                     // edited one; where the layer itself shows, it stays where it is.
-                    let place = slot_at(app, shown, p).filter(|i| shown.slots.get(*i).is_some_and(|(id, _)| id != source));
-                    let nearest = place.and_then(|i| layout.slots.get(i)).map_or(*source, |(id, _)| *id);
+                    let under = slot_at(app, shown, p);
+                    let other = under.filter(|i| shown.slots.get(*i).is_some_and(|(id, _)| id != source));
+                    let nearest = other.and_then(|i| layout.slots.get(i)).map_or(*source, |(id, _)| *id);
                     let swapping = ctx.input(|i| i.modifiers.command);
                     if drag.moved && (nearest != *target || swapping != *swap) {
                         // Swapping exchanges the dragged layer alone; insertion takes the block.
@@ -429,6 +439,10 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                             }
                             Err(e) => app.toast_engine(&e),
                         }
+                    }
+                    // A step that was refused leaves the outline where it was.
+                    if nearest == *target {
+                        *place = under;
                     }
                 }
                 // A release over a panel or outside the window commits the last canvas
@@ -484,7 +498,13 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                         .and_then(|doc| ReorderLayout::new(doc, &ids))
                         .filter(|shown| shown.slots.len() == reorder.slots.len())
                         .map_or_else(|| reorder.clone(), Arc::new);
-                    start_drag(app, ctx, ids, p, Action::Reorder { layout: reorder, source, marked, target: source, swap: false, shown });
+                    start_drag(
+                        app,
+                        ctx,
+                        ids,
+                        p,
+                        Action::Reorder { layout: reorder, source, marked, target: source, swap: false, shown, place: None },
+                    );
                 }
                 return true;
             }
@@ -570,9 +590,9 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
             }
         }
     }
-    if let Some(Drag { action: Action::Reorder { layout, target, .. }, moved: true, .. }) = &drag {
-        if let Some((_, b)) = layout.slots.iter().find(|(id, _)| id == target) {
-            let rect = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1)).expand(3.0);
+    if let Some(Drag { action: Action::Reorder { shown, place, .. }, moved: true, .. }) = &drag {
+        if let Some((_, b)) = place.and_then(|i| shown.slots.get(i)) {
+            let rect = on_screen(app, b).expand(3.0);
             painter.rect_stroke(
                 rect,
                 0,

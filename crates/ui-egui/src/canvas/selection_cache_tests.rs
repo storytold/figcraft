@@ -881,7 +881,8 @@ fn a_layout_handle_held_still_changes_nothing() {
 }
 
 /// A ring pressed again before its pixels goes where it is let go: to the place in the row of the
-/// ring shown there, or nowhere when it is back about its own (#4282).
+/// ring shown there, or nowhere when it is back about its own; that place as shown is outlined
+/// (#4282).
 #[test]
 fn a_ring_pressed_again_before_the_pixels_drops_under_the_pointer() {
     // The layers' widths, 30 apart; the first drag, between rings; the stops of the second layer's
@@ -916,8 +917,22 @@ fn a_ring_pressed_again_before_the_pixels_drops_under_the_pointer() {
         handle_pass(&mut app, &ctx, ring, Some(true));
         assert!(crate::selection_spacing::dragging(&ctx));
         let stops: Vec<_> = stops.iter().map(|x| at(&app, *x)).collect();
+        let mut shown = vec![];
+        for (width, x) in widths.iter().zip([0, widths[0] + 30, widths[0] + widths[1] + 60]) {
+            shown.push(Rect::from_two_pos(app.to_screen(f64::from(x), 0.0), app.to_screen(f64::from(x + width), 50.0)));
+        }
         for stop in &stops {
-            handle_pass(&mut app, &ctx, *stop, None);
+            let shapes = handle_pass(&mut app, &ctx, *stop, None);
+            let place = shown.iter().find(|r| r.contains(*stop)).or_else(|| shown.iter().min_by_key(|r| r.center().distance(*stop) as i32));
+            let outlined: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Rect(r) if r.stroke.width == 2.0 && r.stroke_kind == egui::StrokeKind::Outside => Some(r.rect.shrink(3.0)),
+                    _ => None,
+                })
+                .collect();
+            let near = |r: &Rect| place.is_some_and(|p| (r.min - p.min).length() < 0.1 && (r.max - p.max).length() < 0.1);
+            assert!(outlined.len() == 1 && outlined.iter().all(near), "{widths:?} at {stop:?}: {outlined:?} outlined, not {place:?}");
         }
         handle_pass(&mut app, &ctx, stops[stops.len() - 1], Some(false));
         let x = |i: usize| app.session.doc().unwrap().world_bounds(ids[i]).unwrap().x0;
