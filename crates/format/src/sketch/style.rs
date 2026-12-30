@@ -13,6 +13,8 @@ use super::tree::{Cx, color};
 
 /// Most paints or effects read from one list.
 const MAX_LIST: usize = 64;
+/// The largest blur a shadow is drawn with, whatever the file says.
+const MAX_SHADOW_BLUR: f64 = 100.0;
 /// Where [`apply`] leaves the borders a layer's own strokes can't carry (other widths or
 /// positions): a list of `{strokes, strokeWeight, strokeAlign, individualStrokeWeights}`, bottom to
 /// top. Not REST: `tree::border_copies` turns it into stroked copies of the layer.
@@ -22,7 +24,9 @@ pub(crate) const MORE_BORDERS: &str = "sketchMoreBorders";
 /// `w`×`h`. Lists the style doesn't have are left as they are.
 pub(crate) fn apply(cx: &mut Cx, style: &Value, w: f64, h: f64, node: &mut JsonMap<String, Value>) {
     let fills = fills(cx, style, w, h);
-    if !fills.is_empty() {
+    // A text without a fill that is on keeps its own colour.
+    let on = || fills.iter().any(|f| f.get("visible").and_then(Value::as_bool) != Some(false));
+    if !fills.is_empty() && (node.get("type").and_then(Value::as_str) != Some("TEXT") || on()) {
         node.insert("fills".into(), Value::Array(fills));
     }
     borders(cx, style, w, h, node);
@@ -42,8 +46,25 @@ pub(crate) fn apply(cx: &mut Cx, style: &Value, w: f64, h: f64, node: &mut JsonM
 
 /// A style's fills as REST paints.
 pub(crate) fn fills(cx: &mut Cx, style: &Value, w: f64, h: f64) -> Vec<Value> {
-    // Tints (`layeringType` 1) colour the layers inside; they aren't paints of the layer.
-    list(style, "fills").iter().filter(|f| f.get("layeringType").and_then(Value::as_i64) != Some(1)).filter_map(|f| paint(cx, f, w, h)).collect()
+    let glass = has_glass(style);
+    let painted = |f: &&Value| match f.get("layeringType").and_then(Value::as_i64) {
+        // A tint colours the layers inside; it isn't a paint of the layer.
+        Some(1) => false,
+        // Kept in the file, but not drawn on a layer without glass.
+        Some(2 | 3) => glass,
+        _ => true,
+    };
+    list(style, "fills").iter().filter(painted).filter_map(|f| paint(cx, f, w, h)).collect()
+}
+
+/// Whether a style's layer is glass: an enabled blur of `type` 4.
+fn has_glass(style: &Value) -> bool {
+    let many = style.get("blurs").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().take(MAX_LIST);
+    style
+        .get("blur")
+        .into_iter()
+        .chain(many)
+        .any(|b| b.get("isEnabled").and_then(Value::as_bool) == Some(true) && b.get("type").and_then(Value::as_i64) == Some(4))
 }
 
 /// A style's borders as REST paints.
@@ -297,10 +318,12 @@ pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
             let mut c = s.get("color").and_then(color).unwrap_or_else(|| json!({"r": 0.0, "g": 0.0, "b": 0.0, "a": 0.5}));
             let o = s.get("contextSettings").and_then(|c| num(c, "opacity")).unwrap_or(1.0).clamp(0.0, 1.0);
             c["a"] = json!(c["a"].as_f64().unwrap_or(1.0) * o);
+            let blend = s.get("contextSettings").and_then(|c| c.get("blendMode")).and_then(Value::as_i64).and_then(blend);
             out.push(json!({
                 "type": ty,
+                "blendMode": blend,
                 "visible": s.get("isEnabled").and_then(Value::as_bool).unwrap_or(true),
-                "radius": num(s, "blurRadius").unwrap_or(0.0).clamp(0.0, 1e6),
+                "radius": num(s, "blurRadius").unwrap_or(0.0).clamp(0.0, MAX_SHADOW_BLUR),
                 "spread": num(s, "spread").unwrap_or(0.0),
                 "offset": {"x": num(s, "offsetX").unwrap_or(0.0), "y": num(s, "offsetY").unwrap_or(0.0)},
                 "color": c,

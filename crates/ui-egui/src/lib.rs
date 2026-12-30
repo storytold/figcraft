@@ -851,6 +851,9 @@ pub struct UiState {
     /// A selection box drawn from the keyboard (`select.area`), page `[x0, y0, x1, y1]` with the
     /// marquee's start at `x0, y0`.
     pub key_box: Option<[f64; 4]>,
+    /// Deferred `Ctrl+Space` tap for `select.area` on Windows/Linux: fires on release unless a
+    /// pointer press (e.g. scrubby zoom) or another key cancels it while held.
+    pub pending_select_area: bool,
     /// Pick select (#1836): the layer the pink outline is on while the keys walk the layer tree
     /// (Tab or the selection-box chord again while the box shows; Space selects it), with the uid
     /// of its document: layer ids are only unique within a document, and the pick holds only on
@@ -904,6 +907,8 @@ pub struct UiState {
     pub kept_unsaved: bool,
     /// The Export dialog is open.
     pub export_preview: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) watchface_open: bool,
     /// The Export dialog's PDF print options (bleed, marks, CMYK).
     pub pdf_print: figcraft_doc::PrintSettings,
     /// The Color profile dialog is open, with this profile chosen.
@@ -1109,6 +1114,7 @@ impl Default for UiState {
             context_menu: None,
             key_menu: false,
             key_box: None,
+            pending_select_area: false,
             pick: None,
             layer_search: false,
             layer_filter: String::new(),
@@ -1137,6 +1143,8 @@ impl Default for UiState {
             quit: false,
             kept_unsaved: false,
             export_preview: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            watchface_open: false,
             pdf_print: figcraft_doc::PrintSettings::default(),
             color_profile: None,
             style_picker: None,
@@ -1264,6 +1272,8 @@ pub struct FigApp {
     restore: restore::Restore,
     /// Native dialogs complete asynchronously so their modal event loop never re-enters winit.
     pending_dialog: Option<PendingDialog>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) watchface_export: Option<dialogs::WatchfaceExportState>,
     /// While a dialog's continuation runs with its pinned file put in front: the file the person
     /// had in front ([`FigApp::poll_dialog`]).
     pub(crate) dialog_front: Option<u64>,

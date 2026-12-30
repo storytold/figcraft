@@ -927,5 +927,161 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     std::fs::rename(allow(from, Access::Write)?, allow(to, Access::Write)?).map_err(io(from))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub struct WatchfacePublish {
+    /// The complete destination is already present. Only staging cleanup was not confirmed.
+    pub cleanup_warning: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn watchface_new_path(path: &Path, captured: Option<&Arc<Roots>>) -> Result<(PathBuf, PathBuf)> {
+    let reject = || EngineError::Other("Watchface export requires a new local .zip file in an existing authorized folder".into());
+    let spelling = path.to_str().ok_or_else(reject)?;
+    let leaf = path.file_name().and_then(OsStr::to_str).ok_or_else(reject)?;
+    if !path.is_absolute()
+        || spelling.ends_with(['/', '\\'])
+        || spelling.ends_with("/.")
+        || spelling.ends_with("\\.")
+        || spelling.contains('\0')
+        || leaf.contains([':', '/', '\\'])
+        || leaf.ends_with(['.', ' '])
+        || device_name(leaf)
+        || path.extension().and_then(OsStr::to_str).is_none_or(|e| !e.eq_ignore_ascii_case("zip"))
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(reject());
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+            || path.components().any(|c| matches!(c, Component::Normal(n) if n.to_string_lossy().contains(':') || device_name(&n.to_string_lossy())))
+            || has_trimmed_name(path)
+            || refused_spelling(spelling, &[]).is_some()
+        {
+            return Err(reject());
+        }
+    }
+    #[cfg(windows)]
+    if refused_unresolved(path, &[]).is_some() {
+        return Err(reject());
+    }
+    let asked_parent = path.parent().ok_or_else(reject)?;
+    let live = current();
+    // Independently enforce both scopes. Never let a delayed callback replace its captured roots.
+    let mut checked = Vec::new();
+    for roots in [captured, live.as_ref()].into_iter().flatten() {
+        checked.push((
+            roots.check(asked_parent, Access::Write).map_err(EngineError::Other)?,
+            roots.check(path, Access::Write).map_err(EngineError::Other)?,
+        ));
+    }
+    let parent = std::fs::canonicalize(asked_parent).map_err(io(path))?;
+    if !std::fs::metadata(&parent).map_err(io(path))?.is_dir() {
+        return Err(reject());
+    }
+    let target = parent.join(leaf);
+    if checked.iter().any(|(p, t)| p != &parent || t != &target) {
+        return Err(reject());
+    }
+    match std::fs::symlink_metadata(&target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((parent, target)),
+        Ok(_) => Err(EngineError::Other("Watchface export destination already exists; choose a new file".into())),
+        Err(e) => Err(io(path)(e)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn watchface_parent_handle(parent: &Path) -> std::io::Result<same_file::Handle> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Pin the selected directory against rename/removal while publishing.
+        opts.share_mode(0x1 | 0x2).custom_flags(0x0200_0000);
+    }
+    same_file::Handle::from_file(opts.open(parent)?)
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn watchface_same_entry(path: &Path, id: &same_file::Handle, dir: bool) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| if dir { m.is_dir() } else { m.is_file() })
+        && same_file::Handle::from_path(path).is_ok_and(|h| &h == id)
+}
+
+/// Publish prevalidated Stage A ZIP bytes produced by the native kit engine. The signature and
+/// size checks are only sanity checks, not a general ZIP parser. There is no replacement, direct-write
+/// or copy fallback. A filesystem without same-directory hard links is an ordinary error. The user
+/// selects a trusted local directory (including its Windows ACL); mapped-drive locality is not proved
+/// by spelling. This is not a hostile-directory or power-loss durability guarantee.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_watchface_zip_new(path: &Path, bytes: &[u8], captured: Option<&Arc<Roots>>) -> Result<WatchfacePublish> {
+    watchface_publish_with(path, bytes, captured, |_, _| Ok(()), |s, t| std::fs::hard_link(s, t))
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn watchface_publish_with(
+    path: &Path,
+    bytes: &[u8],
+    captured: Option<&Arc<Roots>>,
+    before_link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<WatchfacePublish> {
+    use std::io::{self, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    if automated() {
+        return Err(EngineError::Other("Only a person's native save dialog may publish a watchface ZIP".into()));
+    }
+    if !bytes.starts_with(b"PK\x03\x04") || bytes.len() > 32 * 1024 * 1024 {
+        return Err(EngineError::Other("Invalid or oversized watchface resource ZIP".into()));
+    }
+    let (parent, target) = watchface_new_path(path, captured)?;
+    let parent_id = watchface_parent_handle(&parent).map_err(self::io(path))?;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut stage_file = None;
+    for _ in 0..3 {
+        let stage = parent.join(format!(".figcraft-watchface-stage-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&stage) {
+            Ok(file) => {
+                stage_file = Some((stage, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(self::io(path)(e)),
+        }
+    }
+    let (stage, mut file) = stage_file.ok_or_else(|| EngineError::Other("Couldn't reserve a private watchface staging file".into()))?;
+    let stage_id = match file.try_clone().and_then(same_file::Handle::from_file) {
+        Ok(id) => id,
+        Err(e) => return Err(EngineError::Other(format!("{}: {e}; staging cleanup unconfirmed", path.display()))), // identity unknown; do not delete a possibly replaced path
+    };
+    let owns_stage = || watchface_same_entry(&parent, &parent_id, true) && watchface_same_entry(&stage, &stage_id, false);
+    let filled = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = filled.and_then(|()| before_link(&stage, &target)).and_then(|()| {
+        if !owns_stage() {
+            return Err(io::Error::other("Watchface staging file or parent changed"));
+        }
+        // Reapply the original spelling and scopes after staging too. This check alone is not
+        // the no-overwrite guarantee: hard_link is the single atomic exclusive publication.
+        if !matches!(watchface_new_path(path,captured), Ok((p,t)) if p==parent && t==target) {
+            return Err(io::Error::other("Watchface destination or authority changed"));
+        }
+        link(&stage, &target)
+    });
+    let cleanup = owns_stage() && std::fs::remove_file(&stage).is_ok();
+    match result {
+        Ok(()) => Ok(WatchfacePublish { cleanup_warning: !cleanup }),
+        Err(e) if !cleanup => Err(EngineError::Other(format!("{}: {e}; staging cleanup unconfirmed", path.display()))),
+        Err(e) => Err(self::io(path)(e)),
+    }
+}
+
 #[cfg(test)]
 mod tests;

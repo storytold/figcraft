@@ -187,6 +187,9 @@ pub struct Loaded {
     pub branches: Vec<Branch>,
     pub images_past_budget: usize,
     pub left_out: LeftOut,
+    /// The reader found no page colours (`.sketch` and `.xd` imports): the pages have the default
+    /// one, which an interface may replace with its theme's.
+    pub uncoloured_pages: bool,
 }
 
 /// How much of a file's content reading it left out: saving what was read over the file loses it.
@@ -208,7 +211,15 @@ pub struct LeftOut {
 
 impl From<Document> for Loaded {
     fn from(doc: Document) -> Self {
-        Self { doc, issues: Vec::new(), versions: Vec::new(), branches: Vec::new(), images_past_budget: 0, left_out: LeftOut::default() }
+        Self {
+            doc,
+            issues: Vec::new(),
+            versions: Vec::new(),
+            branches: Vec::new(),
+            images_past_budget: 0,
+            left_out: LeftOut::default(),
+            uncoloured_pages: false,
+        }
     }
 }
 
@@ -717,7 +728,7 @@ fn load_archive<R: std::io::Read + std::io::Seek>(
         .collect();
     doc.images = images.into_iter().filter(|(h, _)| !history_only.contains(h)).collect();
     restore_image_dimensions(&text, &mut doc.images)?;
-    Ok(Loaded { doc, issues, versions, branches, images_past_budget, left_out })
+    Ok(Loaded { doc, issues, versions, branches, images_past_budget, left_out, uncoloured_pages: false })
 }
 
 /// The archive's `images/` members by hash, within `budget`, and the ones that couldn't be read
@@ -1350,7 +1361,7 @@ fn load_archive_lazy(
         .collect();
     doc.images = images.into_iter().filter(|(h, _)| !history_only.contains(h)).collect();
     restore_image_dimensions(&text, &mut doc.images)?;
-    Ok(Loaded { doc, issues, versions, branches, images_past_budget, left_out })
+    Ok(Loaded { doc, issues, versions, branches, images_past_budget, left_out, uncoloured_pages: false })
 }
 
 #[cfg(not(target_arch = "wasm32"))]

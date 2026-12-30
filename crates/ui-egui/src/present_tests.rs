@@ -17,6 +17,7 @@ pub(crate) struct Ui {
     pub(crate) hidpi: Option<(f32, usize)>,
     /// The window's size in points.
     pub(crate) size: egui::Vec2,
+    pub(crate) fullscreen: Option<bool>,
 }
 
 impl Ui {
@@ -26,6 +27,7 @@ impl Ui {
             app: FigApp::new(s, Box::new(NoServices)),
             time: 0.0,
             hidpi: None,
+            fullscreen: None,
             size: vec2(1440.0, 900.0),
         };
         u.frames(3, Vec::new);
@@ -41,6 +43,7 @@ impl Ui {
         self.time += 1.0 / 60.0;
         let mut input =
             RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)), time: Some(self.time), events, ..Default::default() };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().fullscreen = self.fullscreen;
         if let Some((ppp, side)) = self.hidpi {
             input.max_texture_side = Some(side);
             input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);

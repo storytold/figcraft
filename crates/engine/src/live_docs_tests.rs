@@ -212,6 +212,11 @@ fn a_join_shows_where_it_started_until_its_file_opens() {
     run(&mut s, "file.new", json!({}));
     let p = s.live_summary();
     assert_eq!((&p["status"], &p["sessions"][0]["status"], &p["sessions"][0]["document"]), (&json!("off"), &json!("connecting"), &Value::Null));
+    // Its code, to read to a host who lets people in one by one, is in that list too: the file in
+    // front has none.
+    feed(&mut s, &script, join, vec![Event::Code("1234 5678".into())]);
+    let p = s.live_summary();
+    assert_eq!((&p["sessionCode"], &p["sessions"][0]["sessionCode"]), (&Value::Null, &json!("1234 5678")));
     // Its file opens as a tab of its own, in front, with the session.
     let mut theirs = figcraft_doc::Document::new("Team file");
     theirs.repair();
@@ -222,6 +227,27 @@ fn a_join_shows_where_it_started_until_its_file_opens() {
     assert_eq!(s.live_summary()["document"], 2);
     assert_eq!(s.live_of(first).status, Status::Off, "the tab it was started from is in no session");
     assert_eq!(s.live.iter().count(), 1);
+}
+
+/// A join started from a file that is in a session of its own: the join's code is in `sessions[]`
+/// under the id `collab.join` returned, the file's own session shows none, and the code goes once
+/// the host has let them in.
+#[test]
+fn a_joins_code_is_under_its_own_session_beside_the_open_files() {
+    let (mut s, script) = session();
+    let host = id_of(&run(&mut s, "collab.host", json!({})));
+    let join = id_of(&run(&mut s, "collab.join", json!({"link": LINK})));
+    feed(&mut s, &script, join, vec![Event::Code("1234 5678".into())]);
+    let code_of = |p: &Value, id: u64| p["sessions"].as_array().unwrap().iter().find(|e| id_of(e) == id).map(|e| e["sessionCode"].clone());
+    let p = s.live_summary();
+    assert_eq!((id_of(&p), &p["sessionCode"]), (host, &Value::Null), "the file in front shows its own session, which has no code");
+    assert_eq!((code_of(&p, join), code_of(&p, host)), (Some(json!("1234 5678")), Some(Value::Null)));
+    let mut theirs = figcraft_doc::Document::new("Team file");
+    theirs.repair();
+    let (_, me, welcome) = serve(&theirs);
+    feed(&mut s, &script, join, vec![Event::Welcome { info: info(Role::Guest, me), peers: vec![peer(1, "Hana")] }, welcome]);
+    let p = s.live_summary();
+    assert_eq!((code_of(&p, join), code_of(&p, host)), (Some(Value::Null), Some(Value::Null)), "let in: nothing is left to compare");
 }
 
 #[test]

@@ -73,10 +73,18 @@ impl Presenter {
         true
     }
 
+    pub(super) fn settings(&self, doc: &Document) -> PrototypeSettings {
+        self.settings_page.map(|page| page_settings(doc, page)).unwrap_or_default()
+    }
+
+    pub(super) fn device_viewport(&self, doc: &Document) -> Option<(f64, f64)> {
+        device_viewport(doc, self.current, self.settings(doc))
+    }
+
     /// What of the presented frame shows (page units): its device's screen, else the window when
     /// the frame is bigger than it. None: the frame shows whole.
     pub(super) fn screen(&self, doc: &Document) -> Option<(f64, f64)> {
-        viewport(doc, self.current).or(self.window)
+        self.device_viewport(doc).or(self.window)
     }
 
     /// How far `frame` scrolls (in `doc`, without scroll offsets): the presented frame within its
@@ -254,7 +262,11 @@ pub fn page_settings(doc: &Document, id: NodeId) -> PrototypeSettings {
 /// The part of top-level `frame` its page's device shows (page units): the frame clipped to the
 /// device's screen. None without a device: the frame then shows whole.
 pub fn viewport(doc: &Document, frame: NodeId) -> Option<(f64, f64)> {
-    let d = page_settings(doc, frame).device()?;
+    device_viewport(doc, frame, page_settings(doc, frame))
+}
+
+fn device_viewport(doc: &Document, frame: NodeId, settings: PrototypeSettings) -> Option<(f64, f64)> {
+    let d = settings.device()?;
     let n = doc.node(frame)?;
     Some((n.width.min(d.width), n.height.min(d.height)))
 }

@@ -32,6 +32,7 @@ pub mod restore;
 mod selection;
 mod sharing;
 pub mod tab_groups;
+pub mod watchface_preview;
 pub use assets::components;
 pub use assets::library;
 pub use assets::library_builtin;
@@ -956,6 +957,8 @@ mod variables_editor_tests;
 mod variables_import_shapes_tests;
 #[cfg(test)]
 mod variables_io_tests;
+#[cfg(test)]
+mod variant_adoption_tests;
 #[cfg(test)]
 mod variant_binding_import_tests;
 #[cfg(test)]

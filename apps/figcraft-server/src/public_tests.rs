@@ -523,6 +523,10 @@ fn open_mode_has_safe_defaults_and_warns_the_operator() {
     assert!(w.contains("operator_contact is empty") && w.contains("trusted_proxy"), "{w}");
     let set = Config { operator_contact: "abuse@example.com".into(), trusted_proxy: Some("127.0.0.1".into()), max_file_mb: Some(8), ..open };
     assert!(set.warnings().is_empty(), "{:?}", set.warnings());
+    let listed = Config { team_files: "edit".into(), ..set.clone() };
+    assert!(listed.check().is_ok(), "the operator may still list them");
+    assert!(listed.warnings().iter().any(|w| w.contains("team_files = \"edit\"")), "{:?}", listed.warnings());
+    assert!(Config { open_publish: false, ..listed }.warnings().is_empty(), "a server only the team reaches");
     assert_eq!(set.file_mb(), 8);
     assert!(Config { trusted_proxy: Some("localhost".into()), ..set.clone() }.check().is_err());
     assert!(Config { trusted_proxy: Some("10.0.0.0/8".into()), ..set.clone() }.check().is_ok(), "a proxy in a container network");
