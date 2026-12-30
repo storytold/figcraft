@@ -1930,12 +1930,98 @@ fn running_status_reports_elapsed_seconds_after_two_seconds() {
     let mut out = ctx.run_ui(input, |ui| crate::chat::panel(&mut app, ui));
     out.textures_delta.clear();
     let update = out.platform_output.accesskit_update.expect("AccessKit update");
-    let status = update
-        .nodes
-        .iter()
-        .find_map(|(_, n)| (n.role() == egui::accesskit::Role::Status).then(|| n.label().map(str::to_string)).flatten())
-        .expect("live status node");
+    let (_, node) = update.nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::Status).expect("live status node");
+    let status = node.label().expect("status label");
+    assert_eq!(node.live(), Some(egui::accesskit::Live::Polite));
     assert!(status.starts_with("Working… · ") && status.ends_with(" s"), "elapsed status should use localized '{{n}} s' catalog format: {status}");
+    assert_eq!(node.description(), Some("The agent is working on the canvas"));
+}
+
+fn find_text_color(shape: &egui::Shape, target: &str) -> Option<egui::Color32> {
+    match shape {
+        egui::Shape::Text(t) if t.galley.text() == target => Some(
+            t.galley
+                .job
+                .sections
+                .first()
+                .map(|s| s.format.color)
+                .filter(|&c| c != egui::Color32::PLACEHOLDER)
+                .unwrap_or_else(|| t.override_text_color.unwrap_or(t.fallback_color)),
+        ),
+        egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find_text_color(s, target)),
+        _ => None,
+    }
+}
+
+#[test]
+fn expanded_step_summaries_meet_text_contrast_in_light_and_dark_themes() {
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, accesskit::Role, vec2};
+    use figcraft_agent::{StepSummary, StepTitle};
+
+    for tokens in [crate::theme::Tokens::light(), crate::theme::Tokens::dark()] {
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, tokens);
+        let run = |app: &mut crate::FigApp, events: Vec<Event>| {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(280.0, 600.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| crate::chat::panel(app, ui));
+            out.textures_delta.clear();
+            out
+        };
+
+        let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        app.chat.ensure_loaded(None);
+        let _ = run(&mut app, vec![]);
+        app.chat.entries.push(Entry::Tool {
+            title: "comment.list".into(),
+            step_title: Some(StepTitle::ReadComments),
+            label: String::new(),
+            summary: "Ok summary sentinel".into(),
+            step_summary: Some(StepSummary::Text("Ok summary sentinel".into())),
+            raw: String::new(),
+            state: ToolState::Ok,
+            layers: Vec::new(),
+        });
+        app.chat.entries.push(Entry::Tool {
+            title: "create_node".into(),
+            step_title: Some(StepTitle::CreatedLayer { kind: "frame".into() }),
+            label: String::new(),
+            summary: "Failed summary sentinel".into(),
+            step_summary: Some(StepSummary::Text("Failed summary sentinel".into())),
+            raw: String::new(),
+            state: ToolState::Failed,
+            layers: Vec::new(),
+        });
+
+        let out = run(&mut app, vec![]);
+        let update = out.platform_output.accesskit_update.expect("AccessKit update");
+        let group_at = update
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                (n.role() == Role::Button && n.label() == Some("2 steps, 1 failed")).then(|| {
+                    let b = n.bounds()?;
+                    Some(Pos2::new(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+                })?
+            })
+            .expect("2 steps group button");
+        for pressed in [true, false] {
+            let _ = run(
+                &mut app,
+                vec![
+                    Event::PointerMoved(group_at),
+                    Event::PointerButton { pos: group_at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+                ],
+            );
+        }
+        let expanded = run(&mut app, vec![]);
+        for (text, want_color) in [("Ok summary sentinel", tokens.text_secondary), ("Failed summary sentinel", tokens.text)] {
+            let ink = expanded.shapes.iter().find_map(|c| find_text_color(&c.shape, text)).expect("rendered summary text shape");
+            assert_eq!(ink, want_color, "dark={} text={text:?}", tokens.dark);
+            let ratio = crate::theme::ratio(ink, tokens.panel);
+            assert!(ratio >= 4.5, "dark={} text={text:?} contrast={ratio:.2}:1 (< 4.5:1)", tokens.dark);
+        }
+    }
 }
 
 fn split_omitted_marker(body: &str) -> Option<(usize, usize)> {

@@ -1781,7 +1781,8 @@ impl Chat {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     let resp = ui.label(RichText::new(&label).font(regular(11.0)).color(t.text_secondary));
-                    a11y::status(&resp, &label, tr("The agent is working on the canvas"));
+                    a11y::announce(&resp, &label);
+                    a11y::describe(&resp, tr("The agent is working on the canvas"));
                 });
             });
         }
@@ -2884,7 +2885,7 @@ fn tool_group(ui: &mut Ui, t: &Tokens, conv_gen: u64, start: usize, tools: &[Ent
                         ui.label(RichText::new(&shown_title).font(semibold(10.5)).color(t.text));
                         if !shown_summary.is_empty() {
                             let shown: String = shown_summary.chars().take(160).collect();
-                            let sum_color = if *state == ToolState::Failed { t.danger } else { t.text_tertiary };
+                            let sum_color = if *state == ToolState::Failed { t.text } else { t.text_secondary };
                             ui.add(egui::Label::new(RichText::new(shown).font(regular(10.0)).color(sum_color)).wrap());
                         }
                         if !shown_raw.is_empty() && shown_raw != shown_summary {
