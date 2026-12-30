@@ -1711,6 +1711,9 @@ impl Chat {
     }
 
     fn composer(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
+        // Stable id taken before conditional banners (error, queued requests, chips) so picking a
+        // model keeps the chip's identity for popup dismissal and keyboard focus restoration.
+        let model_chip_id = ui.scope_id().with("agent-model-chip");
         ui.add_space(6.0);
         if self.read_only {
             inset(ui, |ui| {
@@ -1944,7 +1947,7 @@ impl Chat {
                                 ui.close();
                             }
                         });
-                        self.model_chip(ui, t, action);
+                        self.model_chip(ui, t, model_chip_id, action);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             // While the agent works, Enter queues the request; the button stops it.
                             let can_send = self.running || (!self.draft.trim().is_empty() && self.ready());
@@ -1985,7 +1988,7 @@ impl Chat {
     }
 
     /// The connection and model in use; its menu switches either.
-    fn model_chip(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
+    fn model_chip(&mut self, ui: &mut Ui, t: &Tokens, chip_id: egui::Id, action: &mut Option<Action>) {
         let Some(p) = self.agents.active().filter(|p| p.ready()) else {
             let resp = pill(ui, t, tr("Connect a model"), false);
             a11y::named_button(&resp, tr("Connect a model"));
@@ -2010,7 +2013,7 @@ impl Chat {
         };
         let tail_w = ui.painter().layout_no_wrap(tail.clone(), font.clone(), egui::Color32::PLACEHOLDER).size().x;
         let shown_base = widgets::elide_font(ui, &base_text, (max - 14.0 - tail_w).max(0.0), font);
-        let resp = pill(ui, t, &format!("{shown_base}{tail}"), false);
+        let resp = pill_with_id(ui, Some(chip_id), t, &format!("{shown_base}{tail}"), false);
         a11y::menu_button(&resp, &trf("Model: {model}", &[("model", &full)]), a11y::menu_open(&resp));
         let resp = resp.on_hover_text(&full);
         let current = p.model.clone();
@@ -2477,9 +2480,20 @@ fn primary_button(ui: &mut Ui, t: &Tokens, label: &str) -> bool {
 
 /// A small rounded button in the composer's footer; `on` draws it highlighted.
 fn pill(ui: &mut Ui, t: &Tokens, label: &str, on: bool) -> egui::Response {
+    pill_with_id(ui, None, t, label, on)
+}
+
+fn pill_with_id(ui: &mut Ui, id: Option<egui::Id>, t: &Tokens, label: &str, on: bool) -> egui::Response {
     let font = regular(10.5);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, if on { t.accent_text } else { t.text_secondary });
-    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 14.0, 22.0), Sense::click());
+    let size = vec2(galley.size().x + 14.0, 22.0);
+    let (rect, resp) = match id {
+        Some(id) => {
+            let (_, rect) = ui.allocate_space(size);
+            (rect, ui.interact(rect, id, Sense::click()))
+        }
+        None => ui.allocate_exact_size(size, Sense::click()),
+    };
     let fill = if on {
         t.selected_row
     } else if resp.hovered() {

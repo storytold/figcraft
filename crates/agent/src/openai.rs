@@ -306,6 +306,20 @@ mod tests {
         assert_eq!(payload(&p, "s", &messages, &[])["reasoning_effort"], "high");
         p.reasoning = Reasoning::Off;
         assert!(payload(&p, "s", &messages, &[]).get("reasoning_effort").is_none(), "gpt-6.1-sol must omit unsupported reasoning_effort \"none\"");
+        p.model = "gpt-6.2-astra".into();
+        assert!(payload(&p, "s", &messages, &[]).get("reasoning_effort").is_none(), "gpt-6.2-astra must omit unsupported reasoning_effort \"none\"");
+        p.reasoning = Reasoning::High;
+        assert_eq!(payload(&p, "s", &messages, &[])["reasoning_effort"], "high");
+        // Base gpt-6-sol supports "none".
+        p.model = "gpt-6-sol".into();
+        p.reasoning = Reasoning::Off;
+        assert_eq!(payload(&p, "s", &messages, &[])["reasoning_effort"], "none");
+        // deepseek-flash supports both "high" and "none".
+        p.model = "deepseek-flash".into();
+        p.reasoning = Reasoning::High;
+        assert_eq!(payload(&p, "s", &messages, &[])["reasoning_effort"], "high");
+        p.reasoning = Reasoning::Off;
+        assert_eq!(payload(&p, "s", &messages, &[])["reasoning_effort"], "none");
     }
 
     fn tool() -> Vec<Value> {

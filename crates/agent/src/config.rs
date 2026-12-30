@@ -246,8 +246,9 @@ impl Provider {
     /// Configurable thinking / reasoning effort choices supported by `model_id` on this provider.
     ///
     /// Returns only the effort levels that `model_id` supports (`Reasoning::CHOICES` when the
-    /// model accepts `"none"` through `"high"`, `Reasoning::CHOICES_NO_OFF` for reasoning models
-    /// that reject `"none"` such as `o1`/`o3`/`o4-mini`, base `gpt-5`, and `gpt-6.1-sol`), and an
+    /// model accepts `"none"` through `"high"`, such as `gpt-5.1+`, `gpt-6-sol`, `gpt-6.1-terra`,
+    /// and `deepseek-flash`; `Reasoning::CHOICES_NO_OFF` for reasoning models that reject `"none"`
+    /// such as `o1`/`o3`/`o4-mini`, base `gpt-5`, `gpt-6.1-sol`, and `gpt-6.2-astra`), and an
     /// empty slice for non-reasoning models (such as `gpt-4.1`, `gpt-4o`, `claude-*`,
     /// `deepseek-chat`) or providers whose adapter does not forward effort (Anthropic Messages,
     /// and CLI subscriptions until upstream CLI reasoning forwarding lands).
@@ -286,7 +287,17 @@ impl Provider {
             }
         }
         if has_prefix("gpt-6") {
-            if base.contains("-sol") || base.contains("-pro") {
+            // Astra tiers (`gpt-6.2-astra`, etc.) and `-pro` variants reject `"none"`.
+            if base.contains("-astra") || base.contains("-pro") {
+                return Reasoning::CHOICES_NO_OFF;
+            }
+            // Base `gpt-6-sol` and `gpt-6-luna` support `"none"` (and require it for Chat
+            // Completions tool calls).
+            if has_prefix("gpt-6-sol") || has_prefix("gpt-6-luna") {
+                return Reasoning::CHOICES;
+            }
+            // Later Sol revisions (`gpt-6.1-sol`, `gpt-6.2-sol`) reject `"none"`.
+            if base.contains("-sol") {
                 return Reasoning::CHOICES_NO_OFF;
             }
             return Reasoning::CHOICES;
@@ -294,7 +305,8 @@ impl Provider {
         if has_prefix("deepseek-r1") || has_prefix("deepseek-reasoner") || has_prefix("qwq") || base.contains("-thinking") {
             return Reasoning::CHOICES_NO_OFF;
         }
-        if has_prefix("deepseek-v3.2")
+        if has_prefix("deepseek-flash")
+            || has_prefix("deepseek-v3.2")
             || has_prefix("deepseek-v4")
             || has_prefix("qwen3")
             || has_prefix("kimi-k3")
@@ -623,43 +635,46 @@ mod tests {
     #[test]
     fn thinking_effort_choices_follow_provider_kind_and_model_id() {
         let mut p = Provider::new("OpenAI", ApiKind::OpenAiCompletions, "https://example.test/v1");
-        assert_eq!(p.model_thinking_choices("gpt-5.5"), Reasoning::CHOICES);
-        assert_eq!(p.model_thinking_choices("openai/gpt-5.5"), Reasoning::CHOICES);
-        assert_eq!(p.model_thinking_choices("gpt-6.1-terra"), Reasoning::CHOICES);
-        assert_eq!(p.effective_reasoning("gpt-5.5"), Some(Reasoning::Auto));
-        p.reasoning = Reasoning::High;
-        assert_eq!(p.effective_reasoning("gpt-5.5"), Some(Reasoning::High));
-
-        // Models that reject "none" omit Reasoning::Off and clamp stored Off back to Auto.
-        for model in ["gpt-6.1-sol", "openai/gpt-6.1-sol", "o3", "o4-mini", "gpt-5", "gpt-5-mini", "gpt-5.1-codex"] {
-            assert_eq!(p.model_thinking_choices(model), Reasoning::CHOICES_NO_OFF, "{model}");
-            assert!(!p.model_thinking_choices(model).contains(&Reasoning::Off), "{model} must not offer None");
-        }
+        let full = [
+            "gpt-5.5",
+            "openai/gpt-5.5",
+            "gpt-6-sol",
+            "gpt-6-sol-2026-08-01",
+            "openai/gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-terra",
+            "deepseek-flash",
+            "deepseek/deepseek-flash",
+            "deepseek-v4.1-flash",
+        ];
+        // Models that reject "none" omit Reasoning::Off.
+        let no_off = [
+            "gpt-6.2-astra",
+            "openai/gpt-6.2-astra",
+            "gpt-6.3-astra",
+            "gpt-6.1-sol",
+            "openai/gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "o3",
+            "o4-mini",
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5.1-codex",
+        ];
         // GPT-5 Pro only accepts High; GPT-5.2 Pro accepts Medium and High (including dated IDs).
-        for model in ["gpt-5-pro", "gpt-5-pro-2025-10-06", "openai/gpt-5-pro-2025-10-06"] {
-            assert_eq!(p.model_thinking_choices(model), Reasoning::CHOICES_HIGH_ONLY, "{model}");
+        let cases: &[(&[&str], &[Reasoning])] = &[
+            (&full, Reasoning::CHOICES),
+            (&no_off, Reasoning::CHOICES_NO_OFF),
+            (&["gpt-5-pro", "gpt-5-pro-2025-10-06", "openai/gpt-5-pro-2025-10-06"], Reasoning::CHOICES_HIGH_ONLY),
+            (&["gpt-5.2-pro", "gpt-5.2-pro-2025-12-11", "openai/gpt-5.2-pro-2025-12-11"], Reasoning::CHOICES_MEDIUM_HIGH),
+            (&["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-5-chat-latest", "deepseek-chat", "", "   "], &[]),
+        ];
+        for (models, expected) in cases {
+            for model in *models {
+                assert_eq!(p.model_thinking_choices(model), *expected, "{model:?}");
+            }
         }
-        for model in ["gpt-5.2-pro", "gpt-5.2-pro-2025-12-11", "openai/gpt-5.2-pro-2025-12-11"] {
-            assert_eq!(p.model_thinking_choices(model), Reasoning::CHOICES_MEDIUM_HIGH, "{model}");
-        }
-        p.reasoning = Reasoning::Low;
-        assert_eq!(p.effective_reasoning("gpt-5-pro"), Some(Reasoning::Auto));
-        assert_eq!(p.effective_reasoning("gpt-5.2-pro"), Some(Reasoning::Auto));
-        p.reasoning = Reasoning::Medium;
-        assert_eq!(p.effective_reasoning("gpt-5-pro"), Some(Reasoning::Auto));
-        assert_eq!(p.effective_reasoning("gpt-5.2-pro"), Some(Reasoning::Medium));
-        p.reasoning = Reasoning::Off;
-        assert_eq!(p.effective_reasoning("gpt-6.1-sol"), Some(Reasoning::Auto));
-        p.reasoning = Reasoning::High;
-        assert_eq!(p.effective_reasoning("gpt-6.1-sol"), Some(Reasoning::High));
-        assert_eq!(p.effective_reasoning("gpt-5-pro"), Some(Reasoning::High));
-        assert_eq!(p.effective_reasoning("gpt-5.2-pro"), Some(Reasoning::High));
-
-        // Non-reasoning models expose no effort choices and return None even if High was selected earlier.
-        for model in ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-5-chat-latest", "deepseek-chat", "", "   "] {
-            assert!(p.model_thinking_choices(model).is_empty(), "{model:?}");
-            assert_eq!(p.effective_reasoning(model), None, "{model:?}");
-        }
+        assert!(no_off.iter().all(|m| !p.model_thinking_choices(m).contains(&Reasoning::Off)));
 
         p.kind = ApiKind::AnthropicMessages;
         assert!(p.model_thinking_choices("claude-sonnet-4-5").is_empty());
@@ -670,6 +685,31 @@ mod tests {
             assert!(cli_p.model_thinking_choices("default").is_empty(), "{:?}", cli.kind);
             assert_eq!(cli_p.effective_reasoning("default"), None, "{:?}", cli.kind);
         }
+    }
+
+    #[test]
+    fn effective_reasoning_clamps_unsupported_levels() {
+        let mut p = Provider::new("OpenAI", ApiKind::OpenAiCompletions, "https://example.test/v1");
+        assert_eq!(p.effective_reasoning("gpt-5.5"), Some(Reasoning::Auto));
+        p.reasoning = Reasoning::High;
+        assert_eq!(p.effective_reasoning("gpt-5.5"), Some(Reasoning::High));
+        assert_eq!(p.effective_reasoning("deepseek-flash"), Some(Reasoning::High));
+        assert_eq!(p.effective_reasoning("gpt-6.1-sol"), Some(Reasoning::High));
+        assert_eq!(p.effective_reasoning("gpt-5-pro"), Some(Reasoning::High));
+        assert_eq!(p.effective_reasoning("gpt-5.2-pro"), Some(Reasoning::High));
+        assert_eq!(p.effective_reasoning("gpt-4.1"), None);
+
+        p.reasoning = Reasoning::Low;
+        assert_eq!(p.effective_reasoning("gpt-5-pro"), Some(Reasoning::Auto));
+        assert_eq!(p.effective_reasoning("gpt-5.2-pro"), Some(Reasoning::Auto));
+        p.reasoning = Reasoning::Medium;
+        assert_eq!(p.effective_reasoning("gpt-5-pro"), Some(Reasoning::Auto));
+        assert_eq!(p.effective_reasoning("gpt-5.2-pro"), Some(Reasoning::Medium));
+        p.reasoning = Reasoning::Off;
+        assert_eq!(p.effective_reasoning("gpt-6-sol"), Some(Reasoning::Off));
+        assert_eq!(p.effective_reasoning("deepseek-flash"), Some(Reasoning::Off));
+        assert_eq!(p.effective_reasoning("gpt-6.2-astra"), Some(Reasoning::Auto));
+        assert_eq!(p.effective_reasoning("gpt-6.1-sol"), Some(Reasoning::Auto));
     }
 
     #[test]

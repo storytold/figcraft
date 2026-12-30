@@ -495,8 +495,9 @@ sees or replies. One pass per turn, so the cost is one extra request with one im
 
 For OpenAI-compatible API-key models that support configurable effort, the composer's model chip
 opens a per-model **Thinking effort** submenu listing only the levels that model supports (for
-example Auto, None, Low, Medium and High on `gpt-5.1+`/`gpt-6.1-terra`, or Auto, Low, Medium and
-High on `o1`/`o3`/`o4-mini`, base `gpt-5` and `gpt-6.1-sol` whose APIs reject `"none"`). Picking a
+example Auto, None, Low, Medium and High on `gpt-5.1+`, `gpt-6-sol`, `gpt-6.1-terra` and
+`deepseek-flash`, or Auto, Low, Medium and High on `o1`/`o3`/`o4-mini`, base `gpt-5`, `gpt-6.1-sol`
+and `gpt-6.2-astra` whose APIs reject `"none"`). Picking a
 level sets the model and effort together and shows `Model · Effort ▾` on the chip when non-Auto;
 Connections › Advanced exposes the same choices for the active model. Models without configurable
 effort (such as `gpt-4.1` and `gpt-4o`) stay direct checkable items in the model menu and omit

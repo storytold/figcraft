@@ -795,7 +795,7 @@ fn popups(app: &mut FigApp, ctx: &Context, focused: Option<Id>, widget: Option<e
     if let Some((opener, layer)) = nav.opener {
         let in_menu = widget.is_some_and(|w| w.layer_id == layer);
         let popup_open = egui::Popup::is_id_open(ctx, layer.id);
-        if focused.is_none() {
+        if focused.is_none() || (widget.is_none() && !popup_open) {
             // While an egui Popup is still open (for example on the first Escape inside a submenu,
             // before the submenu handler restores focus to its parent row), keep the recorded
             // opener so the eventual root dismissal still returns focus to the opener button.
