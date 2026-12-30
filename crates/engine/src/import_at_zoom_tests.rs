@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::{Session, params::id_of};
 use figcraft_color::PaintKind;
+use figcraft_doc::NodeKind;
 use figcraft_geom::Shape as _;
 
 const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40"><rect x="10" y="10" width="50" height="20" fill="none" stroke="#000" stroke-width="2"/></svg>"##;
@@ -132,7 +133,7 @@ fn text_on_the_screen(zoom: f64, size: f64, replaces: bool) -> ([f64; 5], figcra
 /// Text far smaller than a canvas unit, or larger than any size to type in, keeps its glyphs, underline and pattern in proportion.
 #[test]
 fn imported_text_looks_the_same_at_every_zoom() {
-    for (size, zoom) in [(12.0, 0.5), (12.0, 64.0), (12.0, 128.0), (200.0, 0.02)] {
+    for (size, zoom) in [(12.0, 0.5), (12.0, 8.0), (12.0, 10.0), (24.0, 20.0), (12.0, 64.0), (12.0, 128.0), (200.0, 0.02)] {
         for replaces in [false, true] {
             let (expected, place) = text_on_the_screen(1.0, size, replaces);
             let (shown, at) = text_on_the_screen(zoom, size, replaces);
@@ -141,5 +142,35 @@ fn imported_text_looks_the_same_at_every_zoom() {
             assert!(same, "{case}: {shown:?}, at 100% {expected:?}");
             assert!((at - place).hypot() < 1.0, "{case}: starts at {at:?}, at 100% {place:?}");
         }
+    }
+}
+
+/// A gradient on imported text runs over the same place on the screen, although the text's box ends on a whole unit.
+#[test]
+fn a_gradient_on_imported_text_stays_where_it_was() {
+    const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40">
+        <linearGradient id="g"><stop stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient>
+        <text x="10" y="20" font-size="12" fill="url(#g)">Logo</text></svg>"##;
+    // The gradient's ends on the screen at `zoom`, from the import's corner.
+    let ends = |zoom: f64| {
+        let mut s = session(true, zoom);
+        let data = base64::engine::general_purpose::STANDARD.encode(SVG);
+        s.execute("file.import", &json!({"name": "logo.svg", "data": data})).unwrap();
+        let doc = s.doc().unwrap();
+        let node = doc.nodes().find(|n| n.kind.text().is_some()).expect("text");
+        let NodeKind::Text(text) = &node.kind else { panic!("text") };
+        let fills = node.fills.iter().chain(text.runs.iter().filter_map(|r| r.style.fills.as_ref()).flatten());
+        let gradient = fills.filter_map(|p| if let PaintKind::Gradient(g) = &p.kind { Some(g) } else { None }).next().expect("a gradient");
+        let corner = doc.world_transform(node.parent.unwrap()).translation().to_point();
+        [gradient.from, gradient.to].map(|(x, y)| {
+            let at = doc.world_transform(node.id) * figcraft_geom::Point::new(x * node.width, y * node.height);
+            (at - corner) * zoom
+        })
+    };
+    let expected = ends(1.0);
+    assert!((expected[1] - expected[0]).hypot() > 20.0, "over the text: {expected:?}");
+    for zoom in [0.5, 8.0, 16.0, 32.0, 128.0] {
+        let shown = ends(zoom);
+        assert!(shown.iter().zip(expected).all(|(a, b)| (*a - b).hypot() < 1.0), "at {zoom}: {shown:?}, at 100% {expected:?}");
     }
 }

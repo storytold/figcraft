@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 /// The largest size text is drawn at: the largest one to type in, 5000, imported at 2 % zoom at its size on the screen.
 pub const MAX_DRAWN_SIZE: f64 = 250_000.0;
 
+/// The smallest: far below what the deepest zoom shows.
+pub const MIN_DRAWN_SIZE: f64 = 1e-3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "unit", content = "value", rename_all = "camelCase")]
 #[derive(Default)]
