@@ -225,8 +225,8 @@ pub struct Server {
     /// Every client id handed out (a reconnecting client keeps its id) and what was done with
     /// its batches.
     issued: BTreeMap<u32, Processed>,
-    /// The secret each client id resumes with (sent only in that client's welcome). Not saved:
-    /// after a restart, the first to come back for an id that isn't connected sets it.
+    /// The secret each client id resumes with (sent only in that client's welcome). Not saved
+    /// itself: its digest is ([`SessionState::resume_digests`], restored into `verifiers`).
     secrets: BTreeMap<u32, u64>,
     /// A digest of the secret each restored client id was given (saved in [`SessionState`], where
     /// the secret itself is not): the first to come back for such an id must show a secret that
@@ -880,7 +880,9 @@ impl Server {
     }
 
     /// Whether `r` may take its client id back: it carries the secret that id was given with, or
-    /// (after a restart, which forgets secrets) a secret for an id nobody is connected as.
+    /// (after a restart, which keeps only a digest of each secret) a secret matching the saved
+    /// digest for an id nobody is connected as. An id saved without a digest (before digests were
+    /// kept) goes to the first to come back for it.
     fn may_resume(&self, r: &Resume) -> bool {
         r.secret != 0
             && match self.secrets.get(&r.client_id) {
