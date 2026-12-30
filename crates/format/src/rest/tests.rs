@@ -516,6 +516,26 @@ fn component_cycles_stay_frames() {
 }
 
 #[test]
+fn component_cycle_groups_handle_long_chains() {
+    // 100k components, each using the next: no cycle, and it must not take quadratic time (#3783).
+    let n = 100_000u64;
+    let mut uses: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for i in 0..n {
+        uses.entry(NodeId(i)).or_default().push(NodeId(i + 1));
+    }
+    let groups = super::cycle_groups(&uses);
+    assert_ne!(groups.get(&NodeId(0)), groups.get(&NodeId(1)));
+    // Closing the chain makes every link a cycle; a self-use is one too.
+    uses.entry(NodeId(n)).or_default().push(NodeId(0));
+    uses.entry(NodeId(n + 5)).or_default().push(NodeId(n + 5));
+    uses.entry(NodeId(n + 6)).or_default().push(NodeId(n + 5));
+    let groups = super::cycle_groups(&uses);
+    assert_eq!(groups.get(&NodeId(0)), groups.get(&NodeId(n)));
+    assert_eq!(groups.get(&NodeId(7)), groups.get(&NodeId(8)));
+    assert_ne!(groups.get(&NodeId(n + 6)), groups.get(&NodeId(n + 5)));
+}
+
+#[test]
 fn shared_styles_link_with_metadata_names() {
     let mut v = file(json!([page(
         "P",

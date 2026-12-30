@@ -971,6 +971,11 @@ pub fn label(resp: &Response, text: &str) {
     node(resp, text, |n| n.set_role(Role::Label));
 }
 
+/// A heading over a group of controls (a Preferences section), for a screen reader's list of headings.
+pub fn heading(resp: &Response, text: &str) {
+    node(resp, text, |n| n.set_role(Role::Heading));
+}
+
 /// A status shown in place (a badge), with what it means.
 pub fn status(resp: &Response, label: &str, description: &str) {
     node(resp, label, |n| {

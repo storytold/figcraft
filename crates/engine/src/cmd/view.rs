@@ -75,6 +75,7 @@ const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("view.autoHideNavBar", |p| p.nav_bar_auto_hide),
     ("pref.keepTool", |p| p.keep_tool),
     ("pref.shapeColorFromSelection", |p| p.shape_color_from_selection),
+    ("pref.showNewMasks", |p| p.show_new_masks),
     ("pref.highlightHover", |p| p.highlight_on_hover),
     ("pref.renameDuplicates", |p| p.rename_duplicates),
     ("pref.showDimensions", |p| p.show_dimensions),
@@ -253,6 +254,14 @@ fn pref(s: &mut Session, p: &Value, f: fn(&mut crate::Prefs) -> &mut bool) -> Re
     let slot = f(&mut s.prefs);
     *slot = boolean(p, "on").unwrap_or(!*slot);
     Ok(json!({"on": *slot}))
+}
+
+fn kept_bool_pref(s: &mut Session, p: &Value, cmd: &str, field: fn(&mut crate::Prefs) -> &mut bool) -> Result<Value> {
+    if p.get("on").is_some() && boolean(p, "on").is_none() {
+        return Err(bad(cmd, "`on` must be true or false"));
+    }
+    s.prefs_unsaved = true;
+    pref(s, p, field)
 }
 
 /// Whether `url` is a server address the preferences keep: `ws://` or `wss://`, without a query or
@@ -599,6 +608,9 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             |s, p| pref(s, p, |x| &mut x.shape_color_from_selection)
         ),
+        spec!("pref.showNewMasks", "Show new masks by default", "{on?}", false, |s, p| {
+            kept_bool_pref(s, p, "pref.showNewMasks", |x| &mut x.show_new_masks)
+        }),
         spec!("pref.highlightHover", "Highlight layers on hover", "{on?}", false, |s, p| pref(s, p, |x| &mut x.highlight_on_hover)),
         spec!("pref.renameDuplicates", "Rename duplicated layers", "{on?}", false, |s, p| pref(s, p, |x| &mut x.rename_duplicates)),
         spec!("pref.showDimensions", "Show dimensions on objects", "{on?}", false, |s, p| pref(s, p, |x| &mut x.show_dimensions)),
@@ -672,15 +684,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Follow when someone spotlights",
             "{on?}  on (the default), a spotlight someone starts in a live session takes your view and page along; off, they stay where they are and the spotlight's banner offers to follow → {on}",
             false,
-            |s, p| {
-                // Only an omitted `on` toggles: a value that isn't on or off changes nothing.
-                if p.get("on").is_some() && boolean(p, "on").is_none() {
-                    return Err(bad("pref.followSpotlight", "`on` must be true or false"));
-                }
-                // Kept at once: the browser keeps it across reloads.
-                s.prefs_unsaved = true;
-                pref(s, p, |x| &mut x.follow_spotlight)
-            }
+            |s, p| kept_bool_pref(s, p, "pref.followSpotlight", |x| &mut x.follow_spotlight)
         ),
         spec!("pref.nudge", "Nudge amount", "{small?, big?}", false, |s, p| {
             s.prefs.nudge_small = num(p, "small").unwrap_or(s.prefs.nudge_small).clamp(0.01, 1000.0);

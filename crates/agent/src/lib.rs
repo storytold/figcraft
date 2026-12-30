@@ -6,24 +6,24 @@
 //!
 //! The app shows a chat panel; the panel owns a [`Worker`], which owns an [`Agent`]. Every tool
 //! call goes through [`figcraft_mcp::Backend`], so the in-app agent and an external MCP client
-//! behave the same.
+//! behave the same. The command-line agents (Claude Code, Codex, OpenCode) run through craft-agent,
+//! with FigCraft's tools and rules from [`tools`].
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod anthropic;
 pub mod bridge;
 pub mod brief;
-pub mod cli;
 pub mod config;
 pub mod documents;
 pub mod http;
-pub mod mcp_http;
 pub mod neutral;
 pub mod openai;
 pub mod readonly;
 pub mod session;
 pub mod skills;
 pub mod sse;
+pub mod tools;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -325,8 +325,13 @@ pub fn sized_for_requests(provider: &Provider, system: &str) -> Provider {
 
 /// The model ids an endpoint lists (`GET {base}/models`).
 pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
-    if provider.kind.is_cli() {
-        return cli::models(provider.kind).ok_or_else(|| format!("{} keeps its own model list", provider.kind.label()));
+    if let Some(kind) = provider.kind.cli_kind() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(listed) = craft_agent::cli::models(kind) {
+            return Ok(listed);
+        }
+        let _ = kind;
+        return Err(format!("{} keeps its own model list", provider.kind.label()));
     }
     let v = fetch_models(&http::Http::new(), provider)?;
     let mut ids: Vec<String> = v

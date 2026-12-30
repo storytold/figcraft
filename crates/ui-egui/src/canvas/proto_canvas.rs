@@ -1,6 +1,6 @@
 //! Prototype connections on the canvas (Prototype tab): noodles from layers to the frames they
 //! act on, a "+" connection handle on selected layers that drags out a new Navigate interaction,
-//! and clicking a noodle to edit its interaction.
+//! and clicking a noodle to edit its interaction (Shift-click picks several to retarget at once).
 
 use std::sync::Arc;
 
@@ -137,6 +137,29 @@ fn bezier_distance(p: &[Pos2; 4], q: Pos2) -> f32 {
     best
 }
 
+/// Finish the ordinary canvas marquee by picking the connections it crosses. With no wires
+/// inside, the layer selection made by the tool stands.
+pub(super) fn marquee(app: &mut FigApp, ctx: &egui::Context, rect: Rect) {
+    let Ok(ds) = app.session.ds() else { return };
+    let hits = noodles(app, ctx, &ds.doc, ds.page)
+        .into_iter()
+        .filter(|n| {
+            let mut a = n.pts[0];
+            (1..=32).any(|i| {
+                let b = bezier(&n.pts, i as f32 / 32.0);
+                let intersects = rect.intersects(Rect::from_two_pos(a, b))
+                    && (rect.contains(a) || rect.contains(b) || rect.intersects_ray(a, (b - a).normalized()));
+                a = b;
+                intersects
+            })
+        })
+        .map(|n| (n.source, n.index))
+        .collect::<Vec<_>>();
+    if !hits.is_empty() {
+        crate::proto_panel::pick(app, ctx, hits);
+    }
+}
+
 fn segment_distance(a: Pos2, b: Pos2, q: Pos2) -> f32 {
     let ab = b - a;
     let len2 = ab.length_sq();
@@ -234,12 +257,13 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
     let (doc, page, sel) = (&ds.doc, ds.page, &ds.selection);
     let ctx = painter.ctx();
     let open = crate::proto_panel::editor(ctx);
+    let picked = crate::proto_panel::picked(ctx, ctx.viewport_id(), ds);
     let hover = ctx.input(|i| i.pointer.hover_pos());
     let dragging: Option<Drag> = ctx.data(|d| d.get_temp(drag_id()));
     overlay_ghost::draw(app, painter, doc, page);
     for nd in noodles(app, ctx, doc, page) {
         let selected = sel.contains(&nd.source);
-        let is_open = open == Some((nd.source, nd.index));
+        let is_open = open == Some((nd.source, nd.index)) || picked.contains(&(nd.source, nd.index));
         let near = dragging.is_none() && hover.is_some_and(|q| bezier_distance(&nd.pts, q) < 5.0);
         let col = if selected || is_open || near {
             crate::theme::canvas_accent(painter.ctx())
@@ -374,18 +398,29 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
         ctx.data_mut(|m| m.insert_temp(drag_id(), Drag { source, from: app.to_page(from), pos }));
         return true;
     }
-    let hit = noodles(app, &ctx, &doc, page)
-        .into_iter()
+    let drawn = noodles(app, &ctx, &doc, page);
+    let hit = drawn
+        .iter()
         .filter(|n| bezier_distance(&n.pts, pos) < 5.0)
         .min_by(|a, b| bezier_distance(&a.pts, pos).total_cmp(&bezier_distance(&b.pts, pos)));
     if let Some(n) = hit {
-        app.session.set_selection(vec![n.source]);
-        crate::proto_panel::open_editor(&ctx, Some((n.source, n.index)));
+        let c = (n.source, n.index);
+        // Shift adds the connection to those selected, or takes it out.
+        let mut picked = Vec::new();
+        if ctx.input(|i| i.modifiers.shift) {
+            picked = crate::proto_panel::picked(&ctx, ctx.viewport_id(), ds);
+            picked.retain(|c| drawn.iter().any(|wire| (wire.source, wire.index) == *c));
+        }
+        match picked.iter().position(|p| *p == c) {
+            Some(i) => {
+                picked.remove(i);
+            }
+            None => picked.push(c),
+        }
+        crate::proto_panel::pick(app, &ctx, picked);
         return true;
     }
-    if pressed && crate::proto_panel::editor(&ctx).is_some() {
-        crate::proto_panel::open_editor(&ctx, None);
-    }
+    crate::proto_panel::open_editor(&ctx, None);
     false
 }
 
@@ -471,6 +506,185 @@ mod tests {
             matches!(links[0].actions.as_slice(), [figcraft_doc::proto::Action::Navigate { dest, .. }] if *dest == b),
             "to the frame that scrolled in"
         );
+    }
+
+    /// Shift-clicking two navigation wires selects both (their layers too), and a destination
+    /// picked for them points both at it in one undo step; another interaction of a button, ahead
+    /// of its navigation in its list, keeps its own destination. Delete then removes just those two.
+    #[test]
+    fn shift_clicked_connections_change_destination_together() {
+        connection_workflow(false);
+    }
+
+    #[test]
+    fn marquee_connections_change_destination_together() {
+        connection_workflow(true);
+    }
+
+    fn click(u: &mut crate::layers_drag_tests::Ui, p: Pos2, modifiers: egui::Modifiers) {
+        use egui::{Event, PointerButton};
+        // A second apart: separate clicks, never a double-click.
+        u.advance_clock(u.ctx.input(|i| i.time) + 1.0);
+        for pressed in [true, false] {
+            let press = Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers };
+            u.frame_with(vec![Event::PointerMoved(p), press], modifiers);
+        }
+    }
+
+    fn connection_workflow(marquee: bool) {
+        use egui::{Event, Modifiers};
+        use figcraft_doc::proto::Action;
+        let mut s = figcraft_engine::Session::new();
+        let mut make = |p: Value| crate::present_tests::id(&s.execute("node.create", &p).unwrap());
+        let a = make(json!({"type": "frame", "x": 0, "y": 0, "width": 300, "height": 400}));
+        let b1 = make(json!({"type": "rectangle", "parent": a, "x": 20, "y": 30, "width": 80, "height": 30}));
+        let b2 = make(json!({"type": "rectangle", "parent": a, "x": 20, "y": 330, "width": 80, "height": 30}));
+        let old = make(json!({"type": "frame", "name": "Old destination", "x": 500, "y": 0, "width": 300, "height": 400}));
+        let scroller = make(json!({"type": "frame", "parent": a, "x": 150, "y": 40, "width": 100, "height": 80, "props": {"overflow": "vertical"}}));
+        let hover = make(json!({"type": "rectangle", "parent": scroller, "x": 0, "y": 160, "width": 40, "height": 20}));
+        let new = make(json!({"type": "frame", "name": "New destination", "x": 1000, "y": 0, "width": 300, "height": 400}));
+        s.execute(
+            "proto.interaction.add",
+            &json!({"ids": [b2], "trigger": {"type": "onHover"}, "action": {"type": "scrollTo", "dest": hover, "offset": [0,0]}}),
+        )
+        .unwrap();
+        for b in [b1, b2] {
+            s.execute("proto.interaction.add", &json!({"ids": [b], "dest": old})).unwrap();
+        }
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.ui.right_tab = RightTab::Prototype;
+        u.app.run("view.zoomFit", json!({}));
+        u.frame(vec![]);
+        let (doc, page) = u.app.session.ds().map(|ds| (ds.doc.clone(), ds.page)).unwrap();
+        let wire = |u: &crate::layers_drag_tests::Ui, c: (NodeId, usize)| {
+            let nd = noodles(&u.app, &u.ctx, &doc, page).into_iter().find(|n| (n.source, n.index) == c).expect("drawn");
+            bezier(&nd.pts, 0.5)
+        };
+        let (w1, w2) = (wire(&u, (b1, 0)), wire(&u, (b2, 1)));
+        if marquee {
+            let start = u.app.to_screen(380.0, 50.0);
+            let end = u.app.to_screen(400.0, 340.0);
+            u.drag_to(start, end);
+            u.button(end, false);
+        } else {
+            click(&mut u, w1, Modifiers::NONE);
+            click(&mut u, w2, Modifiers::SHIFT);
+        }
+        let sel = u.app.session.ds().unwrap().selection.clone();
+        assert_eq!(crate::proto_panel::picked(&u.ctx, u.ctx.viewport_id(), u.app.session.ds().unwrap()), vec![(b1, 0), (b2, 1)]);
+        assert_eq!(crate::proto_panel::editor(&u.ctx), None, "edited together, not one at a time");
+        assert!(sel.contains(&b1) && sel.contains(&b2) && sel.len() == 2);
+
+        let navs = |u: &crate::layers_drag_tests::Ui| {
+            let doc = u.app.session.doc().unwrap();
+            [(b1, 0), (b2, 0), (b2, 1)].map(|(n, k)| doc.node(n).unwrap().interactions[k].actions.clone())
+        };
+        let before = navs(&u);
+        u.ctx.enable_accesskit();
+        use egui::accesskit::Role;
+        // The Layers list also shows both frame names. Match the control's role as well.
+        for (role, name) in [(Role::ComboBox, "Old destination"), (Role::MenuItem, "New destination")] {
+            u.frame(vec![]);
+            let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+            let control = update.nodes.iter().map(|(_, n)| n).find(|n| n.role() == role && (n.value() == Some(name) || n.label() == Some(name)));
+            let r = control.and_then(|n| n.bounds()).unwrap_or_else(|| panic!("no {role:?} for {name}"));
+            click(&mut u, pos2((r.x0 + r.x1) as f32 * 0.5, (r.y0 + r.y1) as f32 * 0.5), Modifiers::NONE);
+        }
+        let after = navs(&u);
+        let to = |d| vec![Action::Navigate { dest: d, preserve_scroll: false }];
+        assert_eq!(after, [to(new), before[1].clone(), to(new)], "both reach the new frame; the hover stays");
+        for button in [b1, b2] {
+            let mut player = crate::present_tests::Ui::new(figcraft_engine::Session::with_document(u.app.session.doc().unwrap().clone()));
+            player.run("proto.present", json!({"start": a}));
+            let state = player.app.inspect();
+            let hit = state["presenter"]["hotspots"].as_array().unwrap().iter().find(|h| h["id"] == json!(button)).unwrap();
+            let [x0, y0, x1, y1]: [f32; 4] = serde_json::from_value(hit["rect"].clone()).unwrap();
+            let at = pos2((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+            player.frame(vec![Event::PointerMoved(at)]);
+            if button == b2 {
+                assert!(player.app.ui.present.as_ref().unwrap().scroll.get(&scroller).is_some_and(|s| s.1 > 0.0));
+            }
+            player.button(at, true);
+            player.button(at, false);
+            assert_eq!(player.app.inspect()["presenter"]["current"], json!(new));
+        }
+        u.app.run("edit.undo", json!({}));
+        assert_eq!(navs(&u), before, "one undo restores both");
+
+        // Shift-clicking one of them again leaves the other, open in the editor.
+        u.frame(vec![]);
+        click(&mut u, w2, Modifiers::SHIFT);
+        assert_eq!(crate::proto_panel::editor(&u.ctx), Some((b1, 0)));
+        click(&mut u, w2, Modifiers::SHIFT);
+        assert!(crate::proto_panel::delete_selected_interaction(&mut u.app, &u.ctx));
+        let doc = u.app.session.doc().unwrap();
+        assert!(doc.node(b1).unwrap().interactions.is_empty());
+        assert_eq!(doc.node(b2).unwrap().interactions.iter().map(|i| i.actions.clone()).collect::<Vec<_>>(), [before[1].clone()]);
+    }
+
+    #[test]
+    fn shift_click_excludes_a_replaced_wire_and_a_sidebar_interaction() {
+        let mut s = figcraft_engine::Session::new();
+        let mut frame = |x, y| crate::present_tests::id(&s.execute("frame.create", &json!({"x":x,"y":y,"width":100,"height":100})).unwrap());
+        let a = frame(0, 0);
+        let b = frame(0, 400);
+        let dest = frame(400, 400);
+        for (source, target) in [(a, b), (a, dest), (b, dest)] {
+            s.execute("proto.interaction.add", &json!({"ids":[source],"dest":target})).unwrap();
+        }
+        s.execute("proto.interaction.add", &json!({"ids":[a],"action":{"type":"back"}})).unwrap();
+        s.set_selection(vec![a]);
+        let original = s.doc().unwrap().node(a).unwrap().interactions.clone();
+        s.execute("proto.interaction.remove", &json!({"ids":[a],"index":0})).unwrap();
+
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.ui.right_tab = RightTab::Prototype;
+        u.app.run("view.zoomFit", json!({}));
+        u.frame(vec![]);
+        let ds = u.app.session.ds().unwrap();
+        let drawn = noodles(&u.app, &u.ctx, &ds.doc, ds.page);
+        let midpoint = |source| bezier(&drawn.iter().find(|n| n.source == source).unwrap().pts, 0.5);
+        click(&mut u, midpoint(a), egui::Modifiers::NONE);
+        assert_eq!(crate::proto_panel::editor(&u.ctx), Some((a, 0)));
+        u.app.run("edit.undo", json!({}));
+
+        for sidebar in [false, true] {
+            if sidebar {
+                u.app.session.set_selection(vec![a]);
+                crate::proto_panel::open_editor(&u.ctx, Some((a, 2)));
+            }
+            click(&mut u, midpoint(b), egui::Modifiers::SHIFT);
+            assert!(crate::proto_panel::delete_selected_interaction(&mut u.app, &u.ctx));
+            let doc = u.app.session.doc().unwrap();
+            assert_eq!(doc.node(a).unwrap().interactions, original);
+            assert!(doc.node(b).unwrap().interactions.is_empty());
+            u.app.run("edit.undo", json!({}));
+        }
+    }
+
+    #[test]
+    fn undo_restoring_an_interaction_invalidates_picked_indices() {
+        let mut s = figcraft_engine::Session::new();
+        let source = crate::present_tests::id(&s.execute("frame.create", &json!({})).unwrap());
+        for _ in 0..3 {
+            let dest = crate::present_tests::id(&s.execute("frame.create", &json!({})).unwrap());
+            s.execute("proto.interaction.add", &json!({"ids":[source],"dest":dest})).unwrap();
+        }
+        s.set_selection(vec![source]);
+        s.execute("proto.interaction.remove", &json!({"ids":[source],"index":0})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.ui.right_tab = RightTab::Prototype;
+        crate::proto_panel::pick(&mut u.app, &u.ctx, vec![(source, 0), (source, 1)]);
+        u.app.run("edit.undo", json!({}));
+        assert_eq!(u.app.session.selection(), [source]);
+        assert!(!crate::proto_panel::delete_selected_interaction(&mut u.app, &u.ctx));
+        assert_eq!(u.app.session.doc().unwrap().node(source).unwrap().interactions.len(), 3);
+
+        // Opening a copy of the file gives its identical layers and interactions a new owner.
+        crate::proto_panel::pick(&mut u.app, &u.ctx, vec![(source, 1), (source, 2)]);
+        let mut other = figcraft_engine::DocState::new(u.app.session.doc().unwrap().clone(), None);
+        other.selection = vec![source];
+        assert!(crate::proto_panel::picked(&u.ctx, u.ctx.viewport_id(), &other).is_empty());
     }
 
     #[test]

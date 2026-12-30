@@ -70,7 +70,7 @@ express an effect.
 
 `.figcraft` is the native format (atomic saves, autosave checkpoints; the desktop app keeps
 recovery copies of unsaved documents that reopen after a crash or a forced quit, or after any quit
-with Preferences ▸ Keep unsaved files when quitting). Imports: REST API
+with Preferences ▸ Files ▸ Keep unsaved files when quitting). Imports: REST API
 file JSON with variables and images, SVG, raster images, clipboard content and `.fig` files (best
 effort). Exports: PNG, JPG, WebP, SVG, PDF, code and `.fig` (experimental). The `.fig`
 [reader](../crates/format/src/fig.rs) and [writer](../crates/format/src/fig/export.rs) belong to

@@ -9,10 +9,9 @@
 //! stored. A file the host opens forgets the save still waiting, so a late answer can't touch
 //! the file opened since.
 //!
-//! The file the host opened, or the one the last Save As made, is kept here too: a Save As becomes
-//! the document's file only once the host confirms it, so after a failed one the next Save is
-//! still a Save As. So is the tab that file belongs to ([`HostSaves::file_of`]): a Save of any
-//! other tab (a new file, or one opened since) never goes out under the host's file name.
+//! The bridge also tracks which tab owns the host's file ([`HostSaves::file_of`]). A Save As
+//! becomes that tab's file once the host confirms it. A failed Save As keeps the previous file,
+//! and saving another tab never overwrites it under the same name.
 
 /// How long a document save waits for the host's answer before it counts as not stored.
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -91,9 +90,9 @@ impl<F> HostSaves<F> {
     /// saves that file (`saveAs: false`): another document under the same name (a document named
     /// like it, or a file handed over for no tab) is a new file, so it never silently replaces
     /// the host's.
-    pub fn save_as(&self, name: &str, doc: Option<u64>) -> bool {
+    pub fn save_as(&self, name: &str, doc: Option<u64>, force_save_as: bool) -> bool {
         let own = doc.is_some() && doc == self.host_doc;
-        crate::hostmode::save_as(name, self.host_file.as_deref().filter(|_| own))
+        force_save_as || crate::hostmode::save_as(name, self.host_file.as_deref().filter(|_| own))
     }
 
     /// A Save As went to a host that doesn't confirm saves: `name` is the file of the tab `doc`
@@ -134,10 +133,10 @@ impl<F> HostSaves<F> {
 
     /// A Save or Save As of the tab `doc` as `file`, under `name`, handed over at `now_ms`: the
     /// `id` and `saveAs` to post it with. A save still waiting is replaced, so its answer is ignored.
-    pub fn start(&mut self, name: &str, doc: u64, file: F, now_ms: u64) -> Started {
+    pub fn start(&mut self, name: &str, doc: u64, file: F, now_ms: u64, force_save_as: bool) -> Started {
         let id = format!("save-{}", self.next_id);
         self.next_id += 1;
-        let save_as = self.save_as(name, Some(doc));
+        let save_as = self.save_as(name, Some(doc), force_save_as);
         self.pending = Some(PendingSave { id: id.clone(), name: name.to_string(), doc, save_as, started_at_ms: now_ms, file });
         Started { id, save_as }
     }
@@ -197,20 +196,30 @@ mod tests {
     }
 
     #[test]
+    fn explicit_save_as_of_the_current_file_asks_the_host_for_a_new_name() {
+        let mut saves = opened("Poster.figcraft");
+        assert!(saves.save_as("Poster.figcraft", Some(1), true), "an immediate Save As");
+        let started = saves.start("Poster.figcraft", 1, "r1", 0, true);
+        assert!(started.save_as);
+        saves.saved(&started.id).unwrap();
+        assert!(!saves.start("Poster.figcraft", 1, "r2", 1, false).save_as);
+    }
+
+    #[test]
     fn each_save_gets_an_id_of_its_own() {
         let mut saves = opened("Poster.figcraft");
-        let first = saves.start("Poster.figcraft", 1, "r1", 0).id;
-        let second = saves.start("Poster.figcraft", 1, "r2", 0).id;
+        let first = saves.start("Poster.figcraft", 1, "r1", 0, false).id;
+        let second = saves.start("Poster.figcraft", 1, "r2", 0, false).id;
         assert_ne!(first, second);
         saves.opened("Other.figcraft");
-        let third = saves.start("Other.figcraft", 1, "r3", 0).id;
+        let third = saves.start("Other.figcraft", 1, "r3", 0, false).id;
         assert!(third != first && third != second, "opening a file doesn't start the ids over");
     }
 
     #[test]
     fn a_confirmed_save_hands_back_what_was_saved() {
         let mut saves = opened("Poster.figcraft");
-        let started = saves.start("Poster.figcraft", 1, "r1", 5);
+        let started = saves.start("Poster.figcraft", 1, "r1", 5, false);
         assert!(!started.save_as, "a Save of the host's own file");
         let save = saves.saved(&started.id).expect("the waiting save");
         assert_eq!((save.file, save.name.as_str(), save.started_at_ms), ("r1", "Poster.figcraft", 5));
@@ -221,28 +230,28 @@ mod tests {
     #[test]
     fn a_save_as_becomes_the_document_s_file_only_once_confirmed() {
         let mut saves = opened("Poster.figcraft");
-        let started = saves.start("Poster 2.figcraft", 1, "r1", 0);
+        let started = saves.start("Poster 2.figcraft", 1, "r1", 0, false);
         assert!(started.save_as);
         assert_eq!(saves.host_file(), Some("Poster.figcraft"), "not before the host stored it");
         saves.saved(&started.id);
         assert_eq!(saves.host_file(), Some("Poster 2.figcraft"));
-        assert!(!saves.start("Poster 2.figcraft", 1, "r2", 0).save_as, "the next Save is of that file");
+        assert!(!saves.start("Poster 2.figcraft", 1, "r2", 0, false).save_as, "the next Save is of that file");
     }
 
     #[test]
     fn a_failed_save_as_leaves_the_document_s_file_so_a_retry_is_still_a_save_as() {
         let mut saves = opened("Poster.figcraft");
-        let started = saves.start("Poster 2.figcraft", 1, "r1", 0);
+        let started = saves.start("Poster 2.figcraft", 1, "r1", 0, false);
         let save = saves.failed(&started.id).expect("the waiting save");
         assert_eq!(save.file, "r1");
         assert_eq!(saves.host_file(), Some("Poster.figcraft"));
-        assert!(saves.start("Poster 2.figcraft", 1, "r1", 0).save_as);
+        assert!(saves.start("Poster 2.figcraft", 1, "r1", 0, false).save_as);
     }
 
     #[test]
     fn answers_for_other_ids_change_nothing() {
         let mut saves = opened("Poster.figcraft");
-        let started = saves.start("Poster 2.figcraft", 1, "r1", 0);
+        let started = saves.start("Poster 2.figcraft", 1, "r1", 0, false);
         for id in ["", "save-0", "save-99", "Save-1 ", "nonsense"] {
             assert!(saves.saved(id).is_none(), "{id:?}");
             assert!(saves.failed(id).is_none(), "{id:?}");
@@ -254,8 +263,8 @@ mod tests {
     #[test]
     fn a_newer_save_replaces_the_one_waiting() {
         let mut saves = opened("Poster.figcraft");
-        let older = saves.start("Poster 2.figcraft", 1, "r1", 0);
-        let newer = saves.start("Poster.figcraft", 1, "r2", 10);
+        let older = saves.start("Poster 2.figcraft", 1, "r1", 0, false);
+        let newer = saves.start("Poster.figcraft", 1, "r2", 10, false);
         assert!(saves.saved(&older.id).is_none(), "a late answer for the older save is ignored");
         assert!(saves.failed(&older.id).is_none());
         assert_eq!(saves.host_file(), Some("Poster.figcraft"), "the older Save As never became the file");
@@ -266,7 +275,7 @@ mod tests {
     fn a_save_left_unanswered_times_out() {
         let mut saves = Saves::new(1_000);
         saves.opened("Poster.figcraft");
-        let started = saves.start("Poster 2.figcraft", 1, "r1", 100);
+        let started = saves.start("Poster 2.figcraft", 1, "r1", 100, false);
         assert!(saves.expire(100).is_none());
         assert!(saves.expire(1_099).is_none(), "still inside the timeout");
         let remaining = saves.wait_ms(600).expect("a save waits");
@@ -281,7 +290,7 @@ mod tests {
     #[test]
     fn a_clock_that_goes_back_does_not_end_the_wait_early() {
         let mut saves = Saves::new(1_000);
-        saves.start("Untitled.figcraft", 1, "r1", 500);
+        saves.start("Untitled.figcraft", 1, "r1", 500, false);
         assert!(saves.expire(0).is_none());
         assert!(saves.wait_ms(0).is_some_and(|w| w >= saves.timeout_ms()));
     }
@@ -289,7 +298,7 @@ mod tests {
     #[test]
     fn opening_a_file_forgets_the_save_still_waiting() {
         let mut saves = opened("Poster.figcraft");
-        let started = saves.start("Poster 2.figcraft", 1, "r1", 0);
+        let started = saves.start("Poster 2.figcraft", 1, "r1", 0, false);
         let dropped = saves.opened("Other.figcraft").expect("the save that waited");
         assert_eq!(dropped.file, "r1");
         assert!(saves.saved(&started.id).is_none(), "its late answer is ignored");
@@ -300,10 +309,10 @@ mod tests {
     #[test]
     fn without_confirmation_a_save_as_is_the_document_s_file_once_posted() {
         let mut saves = Saves::default();
-        assert!(saves.save_as("Untitled.figcraft", Some(1)), "the host never sent a file");
+        assert!(saves.save_as("Untitled.figcraft", Some(1), false), "the host never sent a file");
         saves.adopt("Untitled.figcraft", Some(1));
-        assert!(!saves.save_as("Untitled.figcraft", Some(1)));
-        assert!(!saves.save_as("Untitled.png", Some(1)), "an export is never the document's file");
+        assert!(!saves.save_as("Untitled.figcraft", Some(1), false));
+        assert!(!saves.save_as("Untitled.png", Some(1), false), "an export is never the document's file");
         assert_eq!(saves.file_of(1), Some("Untitled.figcraft"));
     }
 
@@ -312,12 +321,12 @@ mod tests {
     #[test]
     fn another_document_under_the_host_s_file_name_is_a_new_file() {
         let mut saves = opened("Poster.figcraft");
-        assert!(!saves.save_as("Poster.figcraft", Some(1)), "the host's own tab saves its file");
-        assert!(saves.save_as("Poster.figcraft", Some(2)), "without confirmation: another tab");
-        assert!(saves.save_as("poster.FIGCRAFT", Some(2)), "names compare without case");
-        assert!(saves.save_as("Poster.figcraft", None), "a file handed over for no tab");
-        assert!(!saves.save_as("Poster.png", Some(2)), "an export is still no document file");
-        let started = saves.start("Poster.figcraft", 2, "other", 0);
+        assert!(!saves.save_as("Poster.figcraft", Some(1), false), "the host's own tab saves its file");
+        assert!(saves.save_as("Poster.figcraft", Some(2), false), "without confirmation: another tab");
+        assert!(saves.save_as("poster.FIGCRAFT", Some(2), false), "names compare without case");
+        assert!(saves.save_as("Poster.figcraft", None, false), "a file handed over for no tab");
+        assert!(!saves.save_as("Poster.png", Some(2), false), "an export is still no document file");
+        let started = saves.start("Poster.figcraft", 2, "other", 0, false);
         assert!(started.save_as, "with confirmation: another tab");
         assert_eq!(saves.file_of(1), Some("Poster.figcraft"), "the host's tab keeps its file until the host stores the new one");
         saves.saved(&started.id);
@@ -328,7 +337,7 @@ mod tests {
     fn a_host_file_still_opening_is_saved_by_no_tab() {
         let mut saves = Saves::default();
         saves.opened("Poster.figcraft");
-        assert!(saves.save_as("Poster.figcraft", Some(1)), "no tab has it yet");
+        assert!(saves.save_as("Poster.figcraft", Some(1), false), "no tab has it yet");
     }
 
     #[test]
@@ -382,7 +391,7 @@ mod tests {
     #[test]
     fn a_save_as_moves_the_host_s_file_to_the_tab_it_saved() {
         let mut saves = opened("Poster.figcraft");
-        let started = saves.start("Other.figcraft", 2, "r1", 0);
+        let started = saves.start("Other.figcraft", 2, "r1", 0, false);
         saves.saved(&started.id);
         assert_eq!((saves.file_of(2), saves.file_of(1)), (Some("Other.figcraft"), None));
         saves.adopt("Third.figcraft", Some(5));

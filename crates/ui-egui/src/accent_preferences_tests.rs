@@ -6,28 +6,9 @@ use egui::{Event, Key, Modifiers, Shape};
 
 use crate::live_tests::{Harness, text_center, texts};
 
-/// Preferences open, scrolled down a step at a time until the accent's hex field shows whole (the
-/// dialog scrolls once it is taller than the window).
+/// Preferences open, scrolled until the accent's hex field shows whole.
 fn preferences(h: &mut Harness) -> Vec<Shape> {
-    h.app.ui.preferences = true;
-    let mut shapes = h.frames(3);
-    let over = text_center(&shapes, "Keep tool selected after use");
-    let bottom = h.ctx.content_rect().max.y - 40.0;
-    for _ in 0..40 {
-        if texts(&shapes).iter().any(|(t, p, size)| t == "Accent color (hex)" && p.y + size.y < bottom) {
-            break;
-        }
-        let wheel = Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            source: egui::MouseWheelSource::Unknown,
-            delta: egui::vec2(0.0, -60.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Modifiers::NONE,
-        };
-        h.frame(vec![Event::PointerMoved(over), wheel]);
-        shapes = h.frames(5);
-    }
-    shapes
+    h.preferences_showing("Accent color (hex)")
 }
 
 /// Type `text` in the hex field (it shows `shown`) and press Enter.

@@ -48,7 +48,7 @@ use open::{import, open_recent, refresh, remember_closed, reopen_closed, revert}
 pub(crate) use save::save_ends_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub use save::{CompletedNativeSave, PreparedNativeSave};
-pub use save::{FileSnapshot, can_be_cover, file_bytes, file_bytes_at, thumbnail};
+pub use save::{FileSnapshot, can_be_cover, file_bytes, file_bytes_at, is_chosen_cover, thumbnail};
 use save::{cancel_saves, color_profile, mark_saved, save, save_as};
 pub use version::MAX_AUTOSAVES;
 pub(crate) use version::{add_version, keep_in_history, read_version, unique_id};
@@ -268,16 +268,26 @@ pub fn specs() -> Vec<CommandSpec> {
             save_version
         ),
         spec!("file.versionHistory", "Show version history", "{}  opens the panel; returns the versions like `version.list`", false, |s, _| {
-            let list = version_list(s.ds()?);
+            let ds = s.ds()?;
+            let list = version_list(ds, 0..ds.versions.len());
             s.request_ui("panel.versionHistory", json!({}));
             Ok(list)
         }),
         spec!(
             "version.list",
             "List versions",
-            "{}  the version history, oldest first: [{id, index, name, description, time (Unix seconds), auto?, previewing?}]",
+            "{layer?}  the version history, optionally filtered to a layer, oldest first: [{id, index, name, description, time (Unix seconds), auto?, previewing?}]",
             false,
-            |s, _| Ok(version_list(s.ds()?))
+            |s, p| {
+                let ds = s.ds()?;
+                if get(p, "layer").is_some() {
+                    let layer = crate::params::req_id("version.list", p, "layer")?;
+                    ds.doc.get(layer)?;
+                    Ok(version_list(ds, crate::devcompare::focused_versions(&ds.versions, layer)))
+                } else {
+                    Ok(version_list(ds, 0..ds.versions.len()))
+                }
+            }
         ),
         spec!(
             "version.restore",

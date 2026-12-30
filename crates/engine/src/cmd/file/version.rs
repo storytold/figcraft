@@ -76,13 +76,12 @@ fn snapshot_version(ds: &DocState, name: &str, description: &str) -> Version {
     Version::new(format!("{id}{suffix}"), name, description, crate::cmd::comment::now_secs(), snap)
 }
 
-pub(super) fn version_list(ds: &DocState) -> Value {
+pub(super) fn version_list(ds: &DocState, indices: impl Iterator<Item = usize>) -> Value {
     let previewing = ds.preview.as_ref().map(|p| p.id.as_str());
     Value::Array(
-        ds.versions
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
+        indices
+            .map(|i| {
+                let v = &ds.versions[i];
                 let mut j = version_json(i, v);
                 if previewing == Some(v.id.as_str()) {
                     j["previewing"] = json!(true);

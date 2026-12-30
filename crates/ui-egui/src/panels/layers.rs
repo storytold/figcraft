@@ -223,8 +223,28 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
             }
         } else {
             let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
-            if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start) {
-                app.run("file.rename", json!({"name": new}));
+            // Dev Mode only inspects: the header shows the file name as a label, and a click
+            // refuses the rename with the same message as File ▸ Rename, instead of opening an
+            // editor whose commit would be refused (gaps #16).
+            let editable = !(app.ui.right_tab == crate::RightTab::Inspect && !figcraft_engine::devinspect::dev_mode_allows("file.rename"));
+            if editable {
+                if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start)
+                    && !crate::menus::dev_mode_refuses(app, "file.rename")
+                {
+                    app.run("file.rename", json!({"name": new}));
+                }
+            } else {
+                let shown = crate::widgets::elide_font(ui, &name, (nr.width() - 4.0).max(0.0), semibold(13.0));
+                let tx = if rtl { nr.max.x - 2.0 } else { nr.min.x + 2.0 };
+                ui.painter().text(pos2(tx, nr.center().y), align, &shown, semibold(13.0), t.text);
+                let mut resp = ui.interact(nr, ui.scope_id().with("filename_readonly"), Sense::click());
+                a11y::label(&resp, &name);
+                if shown != name {
+                    resp = resp.on_hover_text(&name);
+                }
+                if resp.clicked() {
+                    crate::menus::dev_mode_refuses(app, "file.rename");
+                }
             }
         }
         branch_header(app, ui, head, rtl);
