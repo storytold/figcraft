@@ -168,7 +168,7 @@ struct Clicks {
 
 fn body(ui: &mut egui::Ui, t: &Tokens, shown: &Shown) -> Clicks {
     let mut clicks = Clicks::default();
-    ui.set_width(380.0);
+    ui.set_width(crate::dialogs::body_width(ui.ctx(), 380.0));
     if shown.indexing {
         ui.caption(tr("Checking the fonts installed on this computer…"));
     } else if shown.families.is_empty() {
@@ -260,34 +260,44 @@ struct RowClicks {
 /// failed).
 fn row(ui: &mut egui::Ui, t: &Tokens, m: &Missing, job: Option<&Download>) -> RowClicks {
     let mut clicked = RowClicks::default();
-    ui.horizontal(|ui| {
-        ui.caption(RichText::new(&m.family).strong());
-        let used = if m.layers == 0 { tr("only in a text style or variable").to_string() } else { trn("{n} text layers", m.layers, &[]) };
-        ui.caption(RichText::new(used).color(t.text_secondary));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Hover names the command it runs (`font.replace`).
-            let replace = crate::widgets::button(ui, tr("Replace…"), false, true).on_hover_text(tr("Replace font"));
-            clicked.replace = crate::typography::installed_font_picker(ui, &replace, None, 240.0).and_then(|p| p.picked);
-            let Some(source) = &m.source else { return };
-            let download = &mut clicked.download;
-            match job {
-                Some(Download::Running { done, total }) => {
-                    let percent = if *total == 0 { 0 } else { done.saturating_mul(100) / total };
-                    ui.caption(RichText::new(trf("Downloading… {percent}%", &[("percent", &percent)])).color(t.text_secondary));
-                }
-                Some(Download::Installed) => {}
-                Some(Download::Failed(_)) => *download = crate::widgets::button(ui, tr("Try again"), false, true).clicked(),
-                None => *download = crate::widgets::button(ui, tr("Download"), false, true).clicked(),
+    let used = if m.layers == 0 { tr("only in a text style or variable").to_string() } else { trn("{n} text layers", m.layers, &[]) };
+    let narrow = ui.available_width() < 300.0;
+    let draw_actions = |ui: &mut egui::Ui, clicked: &mut RowClicks| {
+        // Hover names the command it runs (`font.replace`).
+        let replace = crate::widgets::button(ui, tr("Replace…"), false, true).on_hover_text(tr("Replace font"));
+        clicked.replace = crate::typography::installed_font_picker(ui, &replace, None, 240.0).and_then(|p| p.picked);
+        let Some(source) = &m.source else { return };
+        let download = &mut clicked.download;
+        match job {
+            Some(Download::Running { done, total }) => {
+                let percent = if *total == 0 { 0 } else { done.saturating_mul(100) / total };
+                ui.caption(RichText::new(trf("Downloading… {percent}%", &[("percent", &percent)])).color(t.text_secondary));
             }
-            ui.caption(RichText::new(source).color(t.text_tertiary).font(regular(11.0)));
+            Some(Download::Installed) => {}
+            Some(Download::Failed(_)) => *download = crate::widgets::button(ui, tr("Try again"), false, true).clicked(),
+            None => *download = crate::widgets::button(ui, tr("Download"), false, true).clicked(),
+        }
+        ui.caption(RichText::new(source).color(t.text_tertiary).font(regular(11.0)));
+    };
+    if narrow {
+        ui.horizontal_wrapped(|ui| {
+            ui.caption(RichText::new(&m.family).strong());
+            ui.caption(RichText::new(&used).color(t.text_secondary));
         });
-    });
+        ui.horizontal_wrapped(|ui| draw_actions(ui, &mut clicked));
+    } else {
+        ui.horizontal(|ui| {
+            ui.caption(RichText::new(&m.family).strong());
+            ui.caption(RichText::new(&used).color(t.text_secondary));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| draw_actions(ui, &mut clicked));
+        });
+    }
     if !m.shown_in.is_empty() {
         let families = m.shown_in.join(", ");
         ui.caption(RichText::new(trf("Shown in {family}", &[("family", &families)])).color(t.text_tertiary).font(regular(11.0)));
     }
     if let Some(Download::Failed(error)) = job {
-        ui.add(crate::controls::Caption::new(RichText::new(error).color(t.danger).font(regular(11.0))).wrap());
+        crate::controls::error_notice(ui, error);
     }
     clicked
 }
@@ -354,7 +364,7 @@ fn consent_prompt(ui: &mut egui::Ui, t: &Tokens) -> Option<bool> {
         .wrap(),
     );
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if crate::widgets::button(ui, tr("Allow and download"), true, true).clicked() {
             Some(true)
         } else if crate::widgets::button(ui, tr("Not now"), false, true).clicked() {

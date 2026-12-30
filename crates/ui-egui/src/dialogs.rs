@@ -110,6 +110,16 @@ pub(crate) fn floating<'a>(title: &'a str, ctx: &Context) -> egui::Window<'a> {
 /// A dialog's padding on every side, in points.
 const DIALOG_MARGIN: i8 = 20;
 
+/// What a dialog needs around its body, side to side: its padding on both sides and a gap to the
+/// app window's edges, in points.
+const DIALOG_HORIZONTAL_CHROME: f32 = 2.0 * DIALOG_MARGIN as f32 + 2.0 * 16.0;
+
+/// A dialog body's width in the app window: `desired`, shrunk to fit inside the window with its
+/// padding and a gap to the window's edges.
+pub(crate) fn body_width(ctx: &Context, desired: f32) -> f32 {
+    (ctx.content_rect().width() - DIALOG_HORIZONTAL_CHROME).clamp(0.0, desired)
+}
+
 /// What a dialog needs around its body, top to bottom: its title row, its padding and a gap to the
 /// app window's edges, in points.
 const DIALOG_CHROME: f32 = 2.0 * DIALOG_MARGIN as f32 + 36.0 + 2.0 * 16.0;
@@ -286,7 +296,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     if app.ui.about {
         let mut open = true;
         window(tr("About FigCraft"), ctx).open(&mut open).show(ctx, |ui| {
-            ui.set_width(ABOUT_WIDTH);
+            ui.set_width(body_width(ctx, ABOUT_WIDTH));
             tab_strip(ui, &t, &AboutTab::ALL, AboutTab::label, &mut app.ui.about_tab, semibold(11.0));
             ui.add_space(12.0);
             scrolling_body(ui, |ui| match app.ui.about_tab {

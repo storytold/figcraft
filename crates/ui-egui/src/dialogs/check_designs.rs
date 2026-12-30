@@ -216,7 +216,7 @@ fn apply(app: &mut FigApp, steps: Vec<Value>) {
 
 fn body(ui: &mut egui::Ui, t: &Tokens, shown: &mut Shown) -> Act {
     let mut act = Act::None;
-    ui.set_width(380.0);
+    ui.set_width(crate::dialogs::body_width(ui.ctx(), 380.0));
     let focus = std::mem::take(&mut shown.focus);
     if shown.stale {
         ui.caption(RichText::new(tr("Waiting for the edit to finish…")).color(t.text_secondary).font(regular(11.0)));
@@ -241,7 +241,7 @@ fn body(ui: &mut egui::Ui, t: &Tokens, shown: &mut Shown) -> Act {
         });
     }
     ui.add_space(12.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let close = widgets::button(ui, tr("Close"), false, true);
         let all = widgets::button(ui, tr("Apply to all"), true, !shown.rows.is_empty() && !shown.stale);
         if focus {
@@ -262,26 +262,26 @@ fn body(ui: &mut egui::Ui, t: &Tokens, shown: &mut Shown) -> Act {
 /// [`left_by_apply_all`]), which it says. True when Apply was clicked.
 fn row(ui: &mut egui::Ui, t: &Tokens, r: &mut Row, enabled: bool, left: bool) -> bool {
     let mut apply = false;
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-        if let Some(c) = r.value.as_str().and_then(Color::from_hex) {
-            widgets::paint_swatch(ui.painter(), rect, &Paint::solid(c));
-        }
-        let property = property_label(&r.property);
-        let value = value_text(&r.value);
+    let property = property_label(&r.property);
+    let value = value_text(&r.value);
+    let detail = format!("{property} · {value}");
+    let narrow = ui.available_width() < 280.0;
+    let draw_name = |ui: &mut egui::Ui, name: &str, width: f32| {
         ui.vertical(|ui| {
-            ui.set_width(150.0);
-            ui.add(crate::controls::Caption::new(RichText::new(&r.name).color(t.text)).truncate());
-            let detail = RichText::new(format!("{property} · {value}")).color(t.text_secondary).font(regular(11.0));
+            ui.set_width(width);
+            ui.add(crate::controls::Caption::new(RichText::new(name).color(t.text)).truncate());
+            let detail = RichText::new(&detail).color(t.text_secondary).font(regular(11.0));
             ui.add(crate::controls::Caption::new(detail).truncate());
         });
+    };
+    let draw_controls = |ui: &mut egui::Ui, r: &mut Row, apply: &mut bool| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let picked = match_label(r.picked());
             let button = widgets::button(ui, tr("Apply"), false, enabled);
             let name = trf("Apply {match} to {property} of {layer}", &[("match", &picked), ("property", &property), ("layer", &r.name)]);
             a11y::named_button(&button, &name);
-            apply = button.clicked();
-            let menu = widgets::dropdown(ui, &picked, ui.available_width().min(150.0), None);
+            *apply = button.clicked();
+            let menu = widgets::dropdown(ui, &picked, ui.available_width().clamp(48.0, 150.0), None);
             crate::right::menu_popup(&menu).show(|ui| {
                 for (i, m) in r.matches.iter().enumerate() {
                     if crate::right::menu_item(ui, &match_label(m), "") {
@@ -290,7 +290,27 @@ fn row(ui: &mut egui::Ui, t: &Tokens, r: &mut Row, enabled: bool, left: bool) ->
                 }
             });
         });
-    });
+    };
+    if narrow {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            if let Some(c) = r.value.as_str().and_then(Color::from_hex) {
+                widgets::paint_swatch(ui.painter(), rect, &Paint::solid(c));
+            }
+            draw_name(ui, &r.name, ui.available_width().max(0.0));
+        });
+        draw_controls(ui, r, &mut apply);
+    } else {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            if let Some(c) = r.value.as_str().and_then(Color::from_hex) {
+                widgets::paint_swatch(ui.painter(), rect, &Paint::solid(c));
+            }
+            let name_w = (ui.available_width() * 0.43).clamp(80.0, 150.0);
+            draw_name(ui, &r.name, name_w);
+            draw_controls(ui, r, &mut apply);
+        });
+    }
     if left {
         let note = tr("Apply to all binds this layer's variables and leaves this style, which would drop them.");
         ui.add(crate::controls::Caption::new(RichText::new(note).color(t.text_tertiary).font(regular(11.0))).wrap());

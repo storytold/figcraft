@@ -534,6 +534,14 @@ pub fn field<'a>(value: &'a mut String, label: &str) -> craft_ui::text::TextFiel
     craft_ui::text::TextField::new(label.to_owned(), Bind::bound(value)).limit(None).keeps_on_escape()
 }
 
+/// An inline error notice with an icon and a live-region announcement so colour is not the only signal.
+pub fn error_notice(ui: &mut Ui, message: &str) -> Response {
+    use craft_theme::variant::Tone;
+    use craft_ui::contract::Politeness;
+    use craft_ui::notices::{Notice, NoticeLayout};
+    Notice::new(Tone::Bad, message.to_owned()).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui).response
+}
+
 #[cfg(test)]
 mod tests {
     use crate::live_tests::{Harness, text_center};
@@ -1011,6 +1019,89 @@ mod tests {
             walk(c.clip_rect, &c.shape, &mut found);
         }
         assert!(found, "rendered the 7-digit number");
+    }
+
+    #[test]
+    fn inline_error_notice_announces_as_alert() {
+        use egui::accesskit::{Live, Role};
+        let (mut h, id) = Harness::new();
+        h.ctx.enable_accesskit();
+        crate::dialogs::open_batch_rename(&mut h.app, &[id]);
+        let b = h.app.ui.batch_rename.as_mut().unwrap();
+        b.find = "[unclosed".into();
+        b.regex = true;
+        h.frames(3);
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (_, alert) = tree.nodes.iter().find(|(_, n)| n.role() == Role::Alert).expect("inline error alert node");
+        assert_eq!(alert.live(), Some(Live::Assertive));
+        assert!(alert.label().is_some_and(|l| !l.is_empty()), "alert carries error text: {alert:?}");
+    }
+
+    #[test]
+    fn dialogs_fit_inside_a_narrow_window() {
+        use egui::accesskit::Role;
+        use serde_json::json;
+
+        let narrow_w = 300.0;
+        let check_dialog = |setup: fn(&mut crate::FigApp), must_find: &str| {
+            let mut s = figcraft_engine::Session::new();
+            s.execute("variable.createCollection", &json!({"name": "T"})).unwrap();
+            s.execute("variable.create", &json!({"collection": "T", "name": "Brand Primary Red", "type": "color", "value": "#FF0000"})).unwrap();
+            s.execute(
+                "shape.rectangle",
+                &json!({"x": 0, "y": 0, "width": 10, "height": 10, "props": {"name": "A very long layer name in Check designs", "fill": "#FF0000"}}),
+            )
+            .unwrap();
+            let mut app = crate::FigApp::new(s, Box::new(crate::NoServices));
+            setup(&mut app);
+            let ctx = crate::framework::headless_context();
+            ctx.enable_accesskit();
+            let mut out = None;
+            for step in 0..4 {
+                app.before_input(&ctx);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(narrow_w, 720.0))),
+                    time: Some(step as f64 * 0.05),
+                    ..Default::default()
+                };
+                let mut frame = ctx.run_ui(input, |ui| crate::dialogs::show(&mut app, ui.ctx()));
+                frame.textures_delta.clear();
+                out = Some(frame);
+            }
+            let tree = out.unwrap().platform_output.accesskit_update.expect("AccessKit tree");
+            let mut found = false;
+            for (_, node) in &tree.nodes {
+                let text = node.label().or(node.value());
+                if text.is_some_and(|t| t.contains(must_find)) {
+                    found = true;
+                }
+                if matches!(node.role(), Role::Button | Role::ComboBox | Role::Link)
+                    && let Some(b) = node.bounds()
+                {
+                    assert!(
+                        b.x0 >= -1.0 && b.x1 <= f64::from(narrow_w) + 1.0,
+                        "{must_find}: control {:?} ({:?}) exceeds {narrow_w}pt window: {b:?}",
+                        node.role(),
+                        node.label()
+                    );
+                }
+            }
+            assert!(found, "dialog showed {must_find:?}");
+        };
+
+        check_dialog(|app| app.ui.about = true, "About");
+        check_dialog(
+            |app| {
+                crate::import_report::capture(
+                    app,
+                    "file.import",
+                    &json!({"path": "design.fig"}),
+                    &json!({"warnings": ["A long compatibility warning that should wrap inside a narrow window"]}),
+                );
+            },
+            "Close",
+        );
+        check_dialog(crate::check_designs::open, "Apply");
     }
 
     fn wheel(h: &mut Harness, at: egui::Pos2) {

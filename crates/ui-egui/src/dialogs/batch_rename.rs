@@ -85,7 +85,7 @@ pub(super) fn batch_rename_dialog(app: &mut FigApp, ctx: &Context) {
         ui.add_space(8.0);
         match &rename {
             Err(e) => {
-                ui.caption(RichText::new(e).color(t.danger));
+                crate::controls::error_notice(ui, e);
             }
             Ok(_) => {
                 for (old, new) in &preview {

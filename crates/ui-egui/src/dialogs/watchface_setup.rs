@@ -322,25 +322,27 @@ impl WatchfaceSetup {
         for (i, label) in ["ACTIVE", "AOD"].into_iter().enumerate() {
             ui.separator();
             ui.label(label);
-            egui::Grid::new(("watchface_raw", i)).num_columns(5).show(ui, |ui| {
-                for label in ["Role", "X", "Y", "Width", "Height"] {
-                    ui.label(tr(label));
-                }
-                ui.end_row();
-                for (j, label) in ["Hour tens", "Hour ones", "Colon", "Minute tens", "Minute ones"].into_iter().enumerate() {
-                    ui.label(tr(label));
-                    for (k, raw) in cells[i][j].iter_mut().enumerate() {
-                        let column = ["X", "Y", "Width", "Height"][k];
-                        // Cancelling a running suggestion changes the controls above the grid.
-                        // Keep the field being typed in focused through that layout change.
-                        changed |= ui
-                            .add(egui::TextEdit::singleline(raw).id(table.with((i, j, k))).desired_width(54.).min_size(egui::vec2(54., 0.)))
-                            .accessible_name(format!("{} {} {}", ["ACTIVE", "AOD"][i], tr(label), tr(column)))
-                            .on_hover_text(tr("Enter an explicit whole pixel number from 0 to 466; width and height must be positive."))
-                            .changed();
+            egui::ScrollArea::horizontal().id_salt(("watchface_raw_h", i)).auto_shrink([false, true]).show(ui, |ui| {
+                egui::Grid::new(("watchface_raw", i)).num_columns(5).show(ui, |ui| {
+                    for label in ["Role", "X", "Y", "Width", "Height"] {
+                        ui.label(tr(label));
                     }
                     ui.end_row();
-                }
+                    for (j, label) in ["Hour tens", "Hour ones", "Colon", "Minute tens", "Minute ones"].into_iter().enumerate() {
+                        ui.label(tr(label));
+                        for (k, raw) in cells[i][j].iter_mut().enumerate() {
+                            let column = ["X", "Y", "Width", "Height"][k];
+                            // Cancelling a running suggestion changes the controls above the grid.
+                            // Keep the field being typed in focused through that layout change.
+                            changed |= ui
+                                .add(egui::TextEdit::singleline(raw).id(table.with((i, j, k))).desired_width(54.).min_size(egui::vec2(54., 0.)))
+                                .accessible_name(format!("{} {} {}", ["ACTIVE", "AOD"][i], tr(label), tr(column)))
+                                .on_hover_text(tr("Enter an explicit whole pixel number from 0 to 466; width and height must be positive."))
+                                .changed();
+                        }
+                        ui.end_row();
+                    }
+                });
             });
         }
         changed

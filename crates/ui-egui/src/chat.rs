@@ -1070,7 +1070,7 @@ impl Chat {
             ui.add_space(12.0);
             if let Some(e) = &self.error {
                 inset(ui, |ui| {
-                    ui.caption(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
+                    crate::controls::error_notice(ui, e.as_str());
                 });
             }
             if self.skill_edit.is_some() {
@@ -1729,7 +1729,7 @@ impl Chat {
         }
         if let Some(e) = &self.error {
             inset(ui, |ui| {
-                ui.caption(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
+                crate::controls::error_notice(ui, e.as_str());
             });
             ui.add_space(4.0);
         }
@@ -2224,7 +2224,7 @@ impl Chat {
         if let Some(e) = &self.error {
             ui.add_space(4.0);
             inset(ui, |ui| {
-                ui.caption(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
+                crate::controls::error_notice(ui, e.as_str());
             });
         }
     }

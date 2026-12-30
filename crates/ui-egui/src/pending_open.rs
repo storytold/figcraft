@@ -206,13 +206,13 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
     crate::dialogs::window("", ctx).id(egui::Id::unique("pending_open")).title_bar(false).movable(false).interactable(false).fade_in(false).show(
         ctx,
         |ui| {
-            ui.set_width(480.0);
+            ui.set_width(crate::dialogs::body_width(ctx, 480.0));
             ui.caption(egui::RichText::new(title).font(semibold(13.0)));
             ui.add_space(12.0);
             for p in pending {
                 ui.horizontal(|ui| {
                     Spinner::new().extent(SpinnerSize::Md).label(p.label.clone()).show(ui);
-                    ui.caption(p.label.as_str());
+                    ui.add(crate::controls::Caption::new(p.label.as_str()).truncate());
                 });
             }
             ui.add_space(16.0);

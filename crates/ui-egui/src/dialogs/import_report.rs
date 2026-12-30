@@ -186,7 +186,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let mut close_clicked = false;
     let title = if report.exported { tr("Export report") } else { tr("Import report") };
     crate::dialogs::window(title, ctx).open(&mut open).show(ctx, |ui| {
-        ui.set_width(420.0);
+        ui.set_width(crate::dialogs::body_width(ctx, 420.0));
         ui.caption(RichText::new(&report.name).strong());
         ui.caption(if report.exported {
             tr("Exported as a copy; this document is unchanged")

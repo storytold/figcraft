@@ -255,7 +255,7 @@ pub(super) fn show(app: &mut FigApp, ctx: &egui::Context) {
     let mut save = false;
     super::window(tr("Watchface resource ZIP"), ctx).open(&mut open).show(ctx, |ui| {
         super::scrolling_body(ui, |ui| {
-            ui.set_width(440.);
+            ui.set_width(super::body_width(ctx, 440.0));
             match &mut state.phase {
                 Phase::Setup(setup) => {
                     if let Ok(ds) = app.session.ds() {
