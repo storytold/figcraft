@@ -65,7 +65,7 @@ fn add_beside_copies_at_the_spacing_and_pushes_the_row() {
 #[test]
 fn add_beside_uses_a_wide_gap_on_the_right() {
     // The 200 wide frames of a row, the one copied, where its copy goes and how far the frames after it move.
-    let rows: [(&str, &[f64], usize, f64, f64); 12] = [
+    let rows: [(&str, &[f64], usize, f64, f64); 13] = [
         ("a wide gap: at the spacing further on", &[0.0, 1000.0, 1230.0], 0, 230.0, 0.0),
         ("a wide gap without another spacing", &[0.0, 1000.0], 0, 300.0, 0.0),
         ("a wide gap among wider ones", &[0.0, 1000.0, 1700.0], 1, 1300.0, 0.0),
@@ -78,6 +78,7 @@ fn add_beside_uses_a_wide_gap_on_the_right() {
         ("too tight", &[0.0, 240.0, 650.0], 1, 480.0, 70.0),
         ("an even row", &[0.0, 350.0, 700.0], 0, 350.0, 350.0),
         ("frames that touch", &[0.0, 200.0, 400.0], 0, 200.0, 200.0),
+        ("frames that touch, off by rounding", &[16.17, 216.17, 416.17], 0, 216.17, 200.0),
     ];
     for (row, at, from, copy_at, moved) in rows {
         let mut s = Session::new();
@@ -116,7 +117,7 @@ fn add_beside_uses_a_wide_gap_on_the_right() {
 fn add_beside_uses_the_clear_part_of_a_gap() {
     // (the rectangles of the row, the frames after the one at 0, the copy's place, how far the layers after it move)
     type Layers<'a> = &'a [(f64, f64)];
-    let rows: [(&str, Layers, &[f64], f64, f64); 9] = [
+    let rows: [(&str, Layers, &[f64], f64, f64); 10] = [
         ("one over the frame's edge", &[(150.0, 120.0)], &[650.0, 880.0], 300.0, 0.0),
         ("two over the edge", &[(150.0, 120.0), (190.0, 30.0)], &[650.0, 880.0], 300.0, 0.0),
         ("a note beside the frame", &[(210.0, 20.0)], &[650.0, 880.0], 260.0, 0.0),
@@ -125,6 +126,7 @@ fn add_beside_uses_the_clear_part_of_a_gap() {
         ("one over the edge, less than the spacing left", &[(150.0, 120.0)], &[500.0, 730.0], 285.0, 0.0),
         ("one that leaves too little", &[(150.0, 120.0)], &[450.0, 680.0], 300.0, 80.0),
         ("without another frame", &[(210.0, 20.0), (700.0, 50.0)], &[], 330.0, 0.0),
+        ("a large layer: not past it", &[(240.0, 150.0)], &[1000.0], 240.0, 240.0),
         ("notes with no room between", &[(210.0, 20.0), (300.0, 50.0)], &[], 210.0, 210.0),
     ];
     for (row, layers, next, copy_at, moved) in rows {
@@ -141,6 +143,26 @@ fn add_beside_uses_the_clear_part_of_a_gap() {
             assert_eq!(left(&s, id), if x >= 200.0 { x + moved } else { x }, "{row}: the layer at {x}");
         }
     }
+}
+
+/// #4326: beside a section the copy doesn't jump over it, and a locked frame further on takes the roomy part of
+/// the gap before a tight one.
+#[test]
+fn add_beside_stops_at_a_section_and_prefers_a_roomy_part() {
+    let mut s = Session::new();
+    let a = frame(&mut s, 0.0, 0.0);
+    let section = s.execute("node.create", &json!({"type": "section", "x": 300, "y": 0, "width": 50, "height": 100})).unwrap();
+    frame(&mut s, 1000.0, 0.0);
+    let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).unwrap()["id"]).unwrap();
+    assert!(left(&s, copy) < left(&s, id_of(&section["id"]).unwrap()), "before the section");
+
+    let mut s = Session::new();
+    let a = frame(&mut s, 0.0, 0.0);
+    s.execute("shape.rectangle", &json!({"x": 405, "y": 10, "width": 20, "height": 20})).unwrap();
+    let locked = frame(&mut s, 900.0, 0.0);
+    s.execute("node.set", &json!({"ids": [locked], "props": {"locked": true}})).unwrap();
+    let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).unwrap()["id"]).unwrap();
+    assert_eq!((left(&s, copy), left(&s, locked)), (525.0, 900.0));
 }
 
 /// With Alt (`empty`): an empty frame of the same size; a frame alone takes the default 100 gap,

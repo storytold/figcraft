@@ -132,7 +132,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "frame.addBeside",
             "Add frame beside",
-            "{id? (a frame placed on the page; default: the one selected), empty? (true: an empty frame of its size instead of a copy)} → {id}  the copy (edit.duplicate) or empty frame goes to its right and is selected: in the first clear part before the next frame of its row that holds it, at the spacing of the frames around (at most 100) or centred with less, nothing moving; else at the gap to its nearest neighbour in its row (right side first, else 100), the layers to its right that share its row moving right to make room; one undo step",
+            "{id? (a frame placed on the page; default: the one selected), empty? (true: an empty frame of its size instead of a copy)} → {id}  the copy (edit.duplicate) or empty frame goes to its right and is selected: in the first clear part of its row that holds it, before the next frame, section or layer at least half its width, at the spacing of the frames around (at most 100) or centred with less, nothing moving; else at the gap to its nearest neighbour in its row (right side first, else 100), the layers to its right that share its row moving right to make room; one undo step",
             true,
             add_beside
         ),
@@ -161,9 +161,15 @@ fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let rects: Vec<_> = row.iter().map(|(_, r)| *r).collect();
     let frames: Vec<_> = row.iter().filter(|(c, _)| doc.node(*c).is_some_and(|n| n.kind.is_frame_like())).map(|(_, r)| *r).collect();
-    let right: Vec<NodeId> = row.iter().filter(|(_, r)| r.x0 >= b.x1).map(|(c, _)| *c).collect();
+    // A section or a large layer ends the gap beside the frame as a frame does; a note in it doesn't.
+    let ends_gap = |c: NodeId, r: &figcraft_geom::Rect| {
+        let large = r.width() >= b.width() / 2.0;
+        large || doc.node(c).is_some_and(|n| n.kind.is_frame_like() || matches!(n.kind, NodeKind::Section { .. }))
+    };
+    let gap_end = row.iter().filter(|(c, r)| is_right_of(b, r) && ends_gap(*c, r)).map(|(_, r)| r.x0).min_by(f64::total_cmp);
+    let right: Vec<NodeId> = row.iter().filter(|(_, r)| is_right_of(b, r)).map(|(c, _)| *c).collect();
     let locked = right.iter().any(|c| doc.node(*c).is_some_and(|n| n.locked));
-    let Room { at, push } = room_beside(b, &rects, &frames, locked);
+    let Room { at, push } = room_beside(b, &rects, &frames, gap_end, locked);
     // A locked layer is never moved for another; pushing the rest past it would overlap it.
     if push > 0.0 && locked {
         return Err(EngineError::Disabled(CMD.into(), "a locked layer to its right is in the way".into()));
@@ -199,6 +205,11 @@ fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
 /// Less than this is rounding, which must not move a layer or stop at a locked one.
 const ROUNDING: f64 = 1e-6;
 
+/// Whether a layer at `r` lies to the right of the frame at `b`, touching it at most.
+fn is_right_of(b: figcraft_geom::Rect, r: &figcraft_geom::Rect) -> bool {
+    r.x0 + ROUNDING >= b.x1
+}
+
 /// Where a copy goes to the right of a frame.
 struct Room {
     /// The copy's left edge.
@@ -207,24 +218,25 @@ struct Room {
     push: f64,
 }
 
-/// The room for a copy of the frame at `b` to its right: the first clear part of the gap to the next
-/// of the `frames` that holds it, at their spacing or centred with less. Without one the `row` moves
-/// by what is missing. With a `locked` layer there, a part that only just holds the copy will do.
-fn room_beside(b: figcraft_geom::Rect, row: &[figcraft_geom::Rect], frames: &[figcraft_geom::Rect], locked: bool) -> Room {
+/// The room for a copy of the frame at `b` to its right: the first clear part of the `row` before
+/// `gap_end` that holds it, at the spacing of the `frames` or centred with less. Without one the row
+/// moves by what is missing. Beside a `locked` layer, a part that only just holds the copy will do.
+fn room_beside(b: figcraft_geom::Rect, row: &[figcraft_geom::Rect], frames: &[figcraft_geom::Rect], gap_end: Option<f64>, locked: bool) -> Room {
     const DEFAULT: f64 = 100.0;
     // The least space on both sides of the copy that is worth keeping the row in place for.
     const USABLE: f64 = 10.0;
     let left_gap = |of: &[figcraft_geom::Rect]| of.iter().filter(|r| r.x1 <= b.x0).map(|r| b.x0 - r.x1).min_by(f64::total_cmp);
-    let Some(next) = row.iter().map(|r| r.x0).filter(|x| *x >= b.x1).min_by(f64::total_cmp) else {
+    let Some(next) = row.iter().filter(|r| is_right_of(b, r)).map(|r| r.x0).min_by(f64::total_cmp) else {
         return Room { at: b.x1 + left_gap(row).unwrap_or(DEFAULT), push: 0.0 };
     };
     // Between the next two frames on the right: `next` may be another layer close to one of them.
-    let next_frame = frames.iter().filter(|r| r.x0 >= b.x1).min_by(|p, q| p.x0.total_cmp(&q.x0));
-    let past_next = next_frame.and_then(|f| frames.iter().filter(|r| r.x0 >= f.x1).map(|r| r.x0 - f.x1).min_by(f64::total_cmp));
-    let spacing = left_gap(frames).into_iter().chain(past_next).fold(DEFAULT, f64::min);
-    let least = if locked { 0.0 } else { spacing.min(USABLE) };
-    let holds = |(from, to): &(f64, f64)| to - from + ROUNDING >= b.width() + 2.0 * least;
-    if let Some((from, to)) = clear_parts(b, row, next_frame).into_iter().find(holds) {
+    let next_frame = frames.iter().filter(|r| is_right_of(b, r)).min_by(|p, q| p.x0.total_cmp(&q.x0));
+    let past_next = next_frame.and_then(|f| frames.iter().filter(|r| is_right_of(*f, r)).map(|r| r.x0 - f.x1).min_by(f64::total_cmp));
+    let spacing = left_gap(frames).into_iter().chain(past_next).fold(DEFAULT, f64::min).max(0.0);
+    let parts = clear_parts(b, row, gap_end);
+    let part_with = |space: f64| parts.iter().find(|(from, to)| to - from + ROUNDING >= b.width() + 2.0 * space);
+    let part = part_with(spacing.min(USABLE)).or_else(|| part_with(0.0).filter(|_| locked));
+    if let Some((from, to)) = part {
         let centred = ((to - from - b.width()) / 2.0).max(0.0);
         return Room { at: from + spacing.min(centred), push: 0.0 };
     }
@@ -233,15 +245,15 @@ fn room_beside(b: figcraft_geom::Rect, row: &[figcraft_geom::Rect], frames: &[fi
         return Room { at: next, push: b.width() + gap };
     }
     // Past the layers that reach over the frame's right edge and stay.
-    let clear_from = row.iter().filter(|r| r.x0 < b.x1).map(|r| r.x1).fold(b.x1, f64::max).min(next);
+    let clear_from = row.iter().filter(|r| !is_right_of(b, r)).map(|r| r.x1).fold(b.x1, f64::max).min(next);
     let spacing = spacing.min(gap);
     Room { at: clear_from + spacing, push: b.width() + 2.0 * spacing - (next - clear_from) }
 }
 
-/// The parts, from left to right, that the `row` leaves clear between the frame at `b` and the next
-/// frame, or the last layer when there is none.
-fn clear_parts(b: figcraft_geom::Rect, row: &[figcraft_geom::Rect], next_frame: Option<&figcraft_geom::Rect>) -> Vec<(f64, f64)> {
-    let end = next_frame.map_or(f64::INFINITY, |f| f.x0);
+/// The parts, from left to right, that the `row` leaves clear past the frame at `b`, up to `gap_end` or
+/// else the last layer.
+fn clear_parts(b: figcraft_geom::Rect, row: &[figcraft_geom::Rect], gap_end: Option<f64>) -> Vec<(f64, f64)> {
+    let end = gap_end.unwrap_or(f64::INFINITY);
     let mut layers: Vec<_> = row.iter().filter(|r| r.x1 > b.x1 && r.x0 <= end).collect();
     layers.sort_by(|p, q| p.x0.total_cmp(&q.x0));
     let mut clear_from = b.x1;
