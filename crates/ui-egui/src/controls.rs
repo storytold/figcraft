@@ -76,7 +76,12 @@ impl EditorUi for Ui {
         // Craft's display text may have no host widget rectangle. Register the hit
         // target directly instead of trying to upgrade a passive response.
         let label = self.caption(text);
-        self.interact(label.rect, label.id, sense)
+        let response = self.interact(label.rect, label.id, sense);
+        if sense.senses_click() {
+            // Avoid keeping a stale Role::Label value alongside the button/link/tab label callers attach.
+            self.ctx().accesskit_node_builder(response.id, |node| node.clear_value());
+        }
+        response
     }
 
     fn action(&mut self, text: impl Into<WidgetText>) -> Response {
@@ -1102,6 +1107,19 @@ mod tests {
             "Close",
         );
         check_dialog(crate::check_designs::open, "Apply");
+    }
+
+    #[test]
+    fn comment_filter_reset_caption_is_a_named_button() {
+        use egui::accesskit::Role;
+        let (mut h, _) = Harness::new();
+        h.ctx.enable_accesskit();
+        h.app.session.execute("tool.set", &serde_json::json!({"tool": "comment"})).unwrap();
+        h.app.ui.comments.filter = figcraft_engine::cmd::comment::Filter::Resolved;
+        h.frames(3);
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (_, button) = tree.nodes.iter().find(|(_, n)| n.role() == Role::Button && n.label() == Some("Show open")).expect("Show open button");
+        assert_eq!(button.value(), None);
     }
 
     fn wheel(h: &mut Harness, at: egui::Pos2) {

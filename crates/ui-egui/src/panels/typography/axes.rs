@@ -96,8 +96,9 @@ pub(super) fn variable_axes(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], style
     }
     if styles.iter().any(|s| !s.variations.is_empty()) {
         ui.add_space(8.0);
-        let r = ui.caption_with_sense(egui::RichText::new(tr("Reset to style")).font(regular(11.0)).color(t.accent_text), Sense::click());
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr("Reset to style")));
+        let label = tr("Reset to style");
+        let r = ui.caption_with_sense(egui::RichText::new(label).font(regular(11.0)).color(t.accent_text), Sense::click());
+        crate::a11y::named_button(&r, label);
         if r.on_hover_text(tr("Back to the values the font style implies")).clicked() {
             app.run("text.setVariations", json!({"ids": ids, "variations": {}, "replace": true}));
         }
