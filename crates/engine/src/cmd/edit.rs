@@ -18,6 +18,7 @@ mod css;
 pub use css::{has_design_css_prefix, looks_like_design_css};
 pub mod design_images;
 pub mod generate_vector;
+mod paste_shows;
 mod props;
 pub mod rename_content;
 pub mod source_renditions;

@@ -1,5 +1,4 @@
-use figcraft_geom::Shape as _;
-
+use super::paste_shows::only_shows_on_the_page;
 use super::{
     Affine, BTreeMap, BTreeSet, Document, EngineError, ImageData, Node, NodeId, NodeKind, Result, Session, Value, bad, delete, get, id, json, num,
     ok, req_targets, roots, string, targets, vector_clipboard, z_sorted,
@@ -744,7 +743,7 @@ fn shows_past_its_edge(doc: &Document, frame: NodeId, clip: &crate::Clipboard, c
 
 /// Whether nothing would show of the copies put at `at` (`None`: where they were copied) in `parent`,
 /// above its first `below` layers: a frame around them clips the `pointed` place away, or the frames
-/// and masks hide every copy. An auto layout places them itself.
+/// and masks hide every copy. An auto layout places those in its flow itself.
 fn hidden_in(doc: &Document, parent: NodeId, below: usize, clip: &crate::Clipboard, at: Option<(f64, f64)>, pointed: bool) -> bool {
     let (Some(node), Some(bounds)) = (doc.node(parent), clip.bounds) else { return false };
     let at = at.map_or(bounds.origin(), figcraft_geom::Point::from);
@@ -755,16 +754,9 @@ fn hidden_in(doc: &Document, parent: NodeId, below: usize, clip: &crate::Clipboa
     if pointed && std::iter::once(parent).chain(doc.ancestors(parent)).any(clips_away) {
         return true;
     }
-    let to_place = Affine::translate(at - bounds.origin());
-    let mut copies = clip.nodes.iter().filter_map(|(_, layers)| layers.first()).map(|n| to_place * n.transform * outline(n));
-    node.layout.is_none() && !copies.any(|copy| crate::design::shows_above(doc, node, below, copy))
-}
-
-/// A layer's outline in its own space: its box when it has none, a little wider when it is thin.
-fn outline(n: &Node) -> figcraft_geom::BezPath {
-    let thin = |length: f64| if length > 1.0 { 0.0 } else { 1.0 };
-    let shape = figcraft_doc::geometry::shape_path(n).filter(|p| p.area().abs() > ROUNDING && thin(n.width) + thin(n.height) == 0.0);
-    shape.unwrap_or_else(|| n.local_rect().inflate(thin(n.width), thin(n.height)).to_path(0.1))
+    let by = Affine::translate(at - bounds.origin());
+    let in_flow = |copy: &Node| node.layout.is_some() && !copy.child_layout.absolute;
+    !clip.nodes.iter().filter_map(|(_, layers)| layers.first()).any(in_flow) && only_shows_on_the_page(doc, parent, below, clip, by)
 }
 
 /// The container whose box places a paste into `target`: a group's box follows its layers, so the one
