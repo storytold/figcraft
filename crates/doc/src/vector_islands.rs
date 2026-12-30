@@ -257,8 +257,12 @@ impl VectorNetwork {
                     *windings.entry((l.region, sets.find(l.piece))).or_insert(0) += w;
                 }
             }
-            // A region that draws nothing counts only for the pieces of its own loops.
-            let counts = |r: usize| self.region_draws(r, layer_fills) || loops.iter().any(|l| l.piece == piece && l.region == r);
+            if let Some(p) = placed.get_mut(piece) {
+                *p = true;
+            }
+            // A region that draws nothing counts only for the holes in it, not for what is painted there.
+            let hole_in = |r: usize| loops.iter().any(|l| l.piece == piece && l.region == r) && self.is_hole(piece, loops, &placed, layer_fills);
+            let counts = |r: usize| self.region_draws(r, layer_fills) || hole_in(r);
             let filling: Vec<usize> =
                 windings.into_iter().filter(|((r, _), w)| self.region_fills(*r, *w) && counts(*r)).map(|((_, g), _)| g).collect();
             // None: the piece is drawn in an empty spot and stands alone. One: it is a hole in that
@@ -267,9 +271,6 @@ impl VectorNetwork {
             let around = filling.first().copied();
             let onto = around.and_then(|g| places.iter().find(|p| sets.find(p.piece) == g)).map_or(piece, |p| p.piece);
             join_all(sets, std::iter::once(piece).chain(filling));
-            if let Some(p) = placed.get_mut(piece) {
-                *p = true;
-            }
             places.push(Placed { piece, onto });
         }
         places

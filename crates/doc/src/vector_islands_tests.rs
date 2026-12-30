@@ -354,3 +354,34 @@ fn a_ring_without_a_shown_fill_splits() {
     n.regions.push(Region { loops: vec![outer, hole], winding: WindingRule::EvenOdd, ..Default::default() });
     assert_eq!((n.islands(&[]).len(), n.without_holes(&[]).len()), (1, 2));
 }
+
+/// Three shapes one inside the other, a region per area: with the middle one emptied the inner one is a
+/// piece of its own, never left under the hole. (The fills of the outer, middle and inner areas.)
+#[test]
+fn a_dot_in_an_emptied_hole_is_a_piece_of_its_own() {
+    let hidden = || vec![Paint { visible: false, ..painted()[0].clone() }];
+    type Fills = Option<Vec<Paint>>;
+    let cases: [([Fills; 3], &[Paint], &[f64]); 6] = [
+        ([Some(painted()), Some(vec![]), Some(painted())], &[], &[100.0, 20.0]),
+        ([Some(painted()), Some(hidden()), Some(painted())], &[], &[100.0, 20.0]),
+        ([Some(painted()), None, Some(painted())], &hidden(), &[100.0, 20.0]),
+        ([Some(hidden()), Some(hidden()), Some(painted())], &[], &[100.0, 20.0]),
+        ([Some(painted()), Some(painted()), Some(painted())], &[], &[100.0]),
+        ([None, None, None], &hidden(), &[100.0]),
+    ];
+    for (fills, layer, expected) in cases {
+        for reversed in [false, true] {
+            let mut n = VectorNetwork::default();
+            let (outer, hole, dot) = (square(&mut n, 0.0, 0.0, 100.0), square(&mut n, 20.0, 20.0, 60.0), square(&mut n, 40.0, 40.0, 20.0));
+            let areas = [vec![outer, hole.clone()], vec![hole, dot.clone()], vec![dot]];
+            for (loops, fills) in areas.into_iter().zip(fills.clone()) {
+                n.regions.push(Region { loops, winding: WindingRule::EvenOdd, fills, ..Default::default() });
+            }
+            if reversed {
+                n.regions.reverse();
+            }
+            let widths: Vec<_> = n.islands(layer).iter().filter_map(|p| p.bounds()).map(|b| b.width()).collect();
+            assert_eq!(widths, expected, "{fills:?}, the layer's {layer:?}, reversed {reversed}");
+        }
+    }
+}
