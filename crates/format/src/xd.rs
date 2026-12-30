@@ -859,13 +859,15 @@ fn close_outlines(path: &BezPath) -> (BezPath, bool) {
     (out, new_edge)
 }
 
-/// Where the box of a zoomed or moved image fill sits in its image (unit box to unit image), or
-/// `None` when the image just covers the box. XD scales the image to cover the `w` × `h` box,
-/// zooms it by `scale` around the box's centre and moves it by the offsets, which are shares of the
-/// image's size before the zoom (measured in XD, #4280).
+/// Where the box of a zoomed, moved or flipped image fill sits in its image (unit box to unit
+/// image), or `None` when the image just covers the box. XD scales the image to cover the `w` × `h`
+/// box, zooms it by `scale` around the box's centre and moves it by the offsets, which are shares of
+/// the image's size before the zoom; `flipX` then mirrors the image where it stands (measured in XD,
+/// #4280).
 fn crop(pattern: &Value, ux: &Value, (w, h): (f64, f64)) -> Option<Affine> {
     let (scale, dx, dy) = (num(ux, "scale").unwrap_or(1.0), num(ux, "offsetX").unwrap_or(0.0), num(ux, "offsetY").unwrap_or(0.0));
-    if str_of(ux, "scaleBehavior") != Some("cover") || (scale, dx, dy) == (1.0, 0.0, 0.0) {
+    let flip = ux.get("flipX").and_then(Value::as_bool) == Some(true);
+    if str_of(ux, "scaleBehavior") != Some("cover") || ((scale, dx, dy) == (1.0, 0.0, 0.0) && !flip) {
         return None;
     }
     let (iw, ih) = (num(pattern, "width")?, num(pattern, "height")?);
@@ -876,7 +878,10 @@ fn crop(pattern: &Value, ux: &Value, (w, h): (f64, f64)) -> Option<Affine> {
     let (cw, ch) = (iw * cover, ih * cover);
     let (zw, zh) = (cw * scale, ch * scale);
     let (x, y) = ((w - zw) / 2.0 + dx * cw, (h - zh) / 2.0 + dy * ch);
-    let t = [w / zw, 0.0, 0.0, h / zh, -x / zw, -y / zh];
+    let mut t = [w / zw, 0.0, 0.0, h / zh, -x / zw, -y / zh];
+    if flip {
+        (t[0], t[4]) = (-t[0], 1.0 - t[4]);
+    }
     t.iter().all(|v| v.is_finite()).then(|| Affine::new(t))
 }
 

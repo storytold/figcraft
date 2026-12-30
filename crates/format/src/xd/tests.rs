@@ -512,13 +512,19 @@ fn line_breaks_and_raised_text_keep_their_ranges() {
 
 #[test]
 fn cropped_images_keep_their_zoom_and_offset() {
-    let photo = |name: &str, scale: f64, offset: f64| {
+    let photo = |name: &str, scale: f64, offset: f64, flip: bool| {
         json!({"type": "shape", "name": name, "transform": at(0.0, 0.0),
             "style": {"fill": {"type": "pattern", "pattern": {"width": 100, "height": 100, "meta": {"ux": {
-                "scaleBehavior": "cover", "uid": "abc123", "scale": scale, "offsetX": offset, "offsetY": 0}}}}},
+                "scaleBehavior": "cover", "uid": "abc123", "scale": scale, "offsetX": offset, "offsetY": 0, "flipX": flip}}}}},
             "shape": {"type": "rect", "x": 0, "y": 0, "width": 200, "height": 100}})
     };
-    let (doc, _) = import(&one_board(0.0, 0.0, json!([photo("Zoomed", 2.0, 0.25), photo("Whole", 1.0, 0.0)]), json!({})), "x").unwrap();
+    let layers = json!([
+        photo("Zoomed", 2.0, 0.25, false),
+        photo("Whole", 1.0, 0.0, false),
+        photo("Flipped", 2.0, 0.25, true),
+        photo("Flipped whole", 1.0, 0.0, true)
+    ]);
+    let (doc, _) = import(&one_board(0.0, 0.0, layers, json!({})), "x").unwrap();
     let image = |name: &str| {
         let figcraft_doc::color::PaintKind::Image(i) = &named(&doc, name).fills[0].kind else { panic!("not an image") };
         i.clone()
@@ -531,6 +537,12 @@ fn cropped_images_keep_their_zoom_and_offset() {
     assert_eq!((f * 400.0, (d + f) * 400.0), (150.0, 250.0));
     assert_eq!((b, c), (0.0, 0.0));
     assert_eq!(image("Whole").scale_mode, figcraft_doc::color::ImageScaleMode::Fill, "an image that isn't cropped still fills any box");
+    // Flipped, the image is mirrored where it stands: the box shows it from 350 back to 150.
+    let [a, _, _, d2, e, f2] = image("Flipped").crop.expect("a crop");
+    assert_eq!((e * 400.0, (a + e) * 400.0), (350.0, 150.0));
+    assert_eq!((d2, f2), (d, f), "nothing changes down");
+    let [a, _, _, _, e, _] = image("Flipped whole").crop.expect("a crop");
+    assert_eq!((e, a + e), (1.0, 0.0));
 }
 
 #[test]
