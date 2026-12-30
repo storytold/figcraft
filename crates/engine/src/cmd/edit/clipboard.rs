@@ -820,6 +820,7 @@ pub(super) fn paste_replace(s: &mut Session, p: &Value) -> Result<Value> {
         let imported = figcraft_svg::import_svg_with_notes(&mut scratch, svg.as_bytes(), page, 0.0, 0.0, "Pasted SVG")
             .map_err(|e| bad("edit.pasteReplace", e.to_string()))?;
         let frame = imported.frame;
+        crate::cmd::file::scale_import(&mut scratch, frame, s.import_scale())?;
         if s.prefs.import_assets_as_groups && !scratch.get(frame)?.children.is_empty() {
             crate::cmd::structure::frame_to_group(&mut scratch, frame)?;
         }

@@ -500,15 +500,24 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
     // An instance inside another instance of the subtree is covered by the outer factor through
     // `scale_of`'s product (#2090); only an instance with no instance above it, up to `id`, takes k.
     let covered = covered_by_instance(doc, &sub, id);
+    let scaled: std::collections::HashSet<u64> = sub.iter().map(|i| i.0).collect();
+    // Tiles in document units: a tiled image's, and a pattern's when its source is scaled here too.
+    let has_own_units = |paint: &figcraft_color::Paint| match &paint.kind {
+        figcraft_color::PaintKind::Image(img) => img.scale_mode == figcraft_color::ImageScaleMode::Tile,
+        figcraft_color::PaintKind::Pattern(pattern) => scaled.contains(&pattern.source),
+        _ => false,
+    };
     let tiles = |paints: &mut Vec<figcraft_color::Paint>| {
-        for p in paints {
-            if let figcraft_color::PaintKind::Image(img) = &mut p.kind
-                && img.scale_mode == figcraft_color::ImageScaleMode::Tile
-            {
-                img.scale *= k;
-                // The grid's start scales too; its axes turn as they did.
-                img.tile_transform[4] *= k;
-                img.tile_transform[5] *= k;
+        for p in paints.iter_mut().filter(|p| has_own_units(p)) {
+            match &mut p.kind {
+                figcraft_color::PaintKind::Image(img) => {
+                    img.scale *= k;
+                    // The grid's start scales too; its axes turn as they did.
+                    img.tile_transform[4] *= k;
+                    img.tile_transform[5] *= k;
+                }
+                figcraft_color::PaintKind::Pattern(pattern) => pattern.spacing = (pattern.spacing.0 * k, pattern.spacing.1 * k),
+                _ => {}
             }
         }
     };
@@ -586,6 +595,8 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
         if let NodeKind::Text(t) = &mut n.kind {
             let scale = |st: &mut TextStyle| {
                 st.font_size *= k;
+                let mention_fills = st.mention.as_mut().and_then(|m| m.fills.as_mut());
+                st.fills.as_mut().into_iter().chain(mention_fills).for_each(&tiles);
                 if let LineHeight::Pixels(v) = &mut st.line_height {
                     *v *= k;
                 }
@@ -612,10 +623,7 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
             }
         }
         if let NodeKind::Vector { network } = &mut n.kind {
-            network.scale(k, k);
-            for v in &mut network.vertices {
-                v.radius *= k;
-            }
+            scale_network(network, k, n.fills.iter().any(has_own_units), has_own_units, tiles);
         }
         n.width *= k;
         n.height *= k;
@@ -633,6 +641,30 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Scale a vector's outline and its regions' fills. A region's paint space grows what is painted in it, but
+/// not the tiles that have units of their own, which `tiles` scales: `layer_tiles` when the layer's fills have some.
+fn scale_network(
+    network: &mut figcraft_doc::VectorNetwork,
+    k: f64,
+    layer_tiles: bool,
+    has_own_units: impl Fn(&figcraft_color::Paint) -> bool,
+    tiles: impl Fn(&mut Vec<figcraft_color::Paint>),
+) {
+    network.scale(k, k);
+    for region in &mut network.regions {
+        let own_units = region.fills.as_ref().map_or(layer_tiles, |fills| fills.iter().any(&has_own_units));
+        region.fills.as_mut().into_iter().for_each(&tiles);
+        if let Some(space) = region.paint_space.as_mut().filter(|_| own_units) {
+            // The box grows as the layer's does, its units don't.
+            (space.width, space.height) = (space.width * k, space.height * k);
+            space.transform *= Affine::scale(1.0 / k);
+        }
+    }
+    for v in &mut network.vertices {
+        v.radius *= k;
+    }
 }
 
 fn scale_range_error() -> crate::EngineError {
