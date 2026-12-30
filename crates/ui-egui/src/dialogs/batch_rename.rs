@@ -80,7 +80,7 @@ pub(super) fn batch_rename_dialog(app: &mut FigApp, ctx: &Context) {
         });
         ui.horizontal(|ui| {
             ui.caption(tr("Start ascending from / stop descending at"));
-            crate::controls::number(ui, tr("Start ascending from / stop descending at"), &mut b.start, 0..=1_000_000, 1.0);
+            crate::controls::number(ui, tr("Start ascending from / stop descending at"), &mut b.start, 0..=1_000_000, 0.25);
         });
         ui.add_space(8.0);
         match &rename {

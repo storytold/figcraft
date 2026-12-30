@@ -209,6 +209,38 @@ fn the_scrubber_moves_the_frame_shown_and_keeps_it_paused() {
 }
 
 #[test]
+fn scrubbing_a_playing_video_follows_the_pointer_and_resumes_on_release() {
+    let (mut u, id) = video_layer();
+    let play = control(&mut u, "Play").expect("a play button");
+    click(&mut u, play.center());
+    wait(&mut u, 0.3);
+
+    let bar = control(&mut u, "Video position").expect("a scrubber");
+    let point = |t: f32| pos2(bar.min.x + bar.width() * t, bar.center().y);
+    let p0 = point(0.15);
+    let p1 = point(0.4);
+    let p2 = point(0.65);
+    u.frame(vec![egui::Event::PointerMoved(p0)]);
+    u.button(p0, true);
+    let now = u.app.clock.now();
+    u.advance_clock(now + 0.25);
+    u.frame(vec![egui::Event::PointerMoved(p1)]);
+    let (_, mid) = on_canvas(&mut u, id);
+    let now = u.app.clock.now();
+    u.advance_clock(now + 0.25);
+    u.frame(vec![egui::Event::PointerMoved(p2)]);
+    u.button(p2, false);
+    u.frame(vec![]);
+    let (_, landed) = on_canvas(&mut u, id);
+    assert!(mid > 0.8 && mid < 1.6, "scrubber followed the mid-drag move while playing: {mid}");
+    assert!(landed > mid + 0.4 && landed < 2.4, "scrubber kept following the pointer to the final position: {landed} after {mid}");
+    assert!(control(&mut u, "Pause").is_some(), "releasing the scrubber keeps playing");
+    wait(&mut u, 0.4);
+    let (_, resumed) = on_canvas(&mut u, id);
+    assert!(resumed > landed + 0.2, "playback resumed from the scrubbed position: {resumed} after {landed}");
+}
+
+#[test]
 fn a_still_image_has_no_video_controls() {
     let mut s = Session::new();
     let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 64, "height": 64})).unwrap();

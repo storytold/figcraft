@@ -148,7 +148,9 @@ pub(super) fn flow_description(ui: &mut Ui, f: &Flow, size: f32, color: Color32)
                             }
                         }
                         None => {
-                            ui.caption(text);
+                            // Keep egui::Label for inline runs in horizontal_wrapped so a run after bold or
+                            // styled text continues on the same row instead of breaking onto a new line.
+                            ui.add(egui::Label::new(text));
                         }
                     }
                 }

@@ -30,6 +30,8 @@ pub struct VideoPreview {
     at: f64,
     /// The UI clock when it started playing; `None` while paused.
     since: Option<f64>,
+    /// True while a scrubber drag is open, holding the playback clock until release.
+    scrubbing: bool,
     /// The display copy showing: the document it was made from, the seconds it shows and the copy.
     shown: Option<(Arc<Document>, f64, Arc<Document>)>,
     /// The same for Motion's evaluated page, kept so an unchanged frame hands the renderer the
@@ -41,7 +43,18 @@ pub struct VideoPreview {
 
 impl VideoPreview {
     fn new(ids: &[NodeId], fills: bool, index: usize, image: &str) -> Self {
-        Self { ids: ids.to_vec(), fills, index, image: image.to_string(), at: 0.0, since: None, shown: None, over_motion: None, seen: true }
+        Self {
+            ids: ids.to_vec(),
+            fills,
+            index,
+            image: image.to_string(),
+            at: 0.0,
+            since: None,
+            scrubbing: false,
+            shown: None,
+            over_motion: None,
+            seen: true,
+        }
     }
 
     fn previews(&self, ids: &[NodeId], fills: bool, index: usize, image: &str) -> bool {
@@ -52,6 +65,9 @@ impl VideoPreview {
     /// it starts over at its end when it loops, else it stops there.
     fn time(&self, now: f64, total: f64, looping: bool) -> (f64, bool) {
         let Some(since) = self.since else { return (self.at.clamp(0.0, total), false) };
+        if self.scrubbing {
+            return (self.at.clamp(0.0, total), true);
+        }
         let raw = (self.at + (now - since).max(0.0)).max(0.0);
         match () {
             _ if looping => (raw.rem_euclid(total), true),
@@ -165,11 +181,20 @@ pub(crate) fn controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, img
         ui.spacing_mut().slider_width = (ui.available_width() - text_w - 16.0 - ui.spacing().item_spacing.x * 2.0).max(40.0);
         let mut v = at;
         let name = tr("Video position");
-        let r = crate::controls::track(ui, name, &mut v, 0.0..=total).on_hover_text(name);
+        let was_scrubbing = p.scrubbing;
+        let edit = crate::controls::track(ui, name, &mut v, 0.0..=total);
+        let r = edit.response.on_hover_text(name);
+        if edit.events.began() {
+            p.scrubbing = true;
+        } else if edit.events.ended().is_some() {
+            p.scrubbing = false;
+        }
         if r.changed() {
             p.at = v.clamp(0.0, total);
             p.since = playing.then_some(now);
             at = p.at;
+        } else if was_scrubbing && !p.scrubbing {
+            p.since = playing.then_some(now);
         }
         ui.caption(egui::RichText::new(readout).font(font).color(t.text_secondary));
     });
@@ -182,7 +207,7 @@ pub(crate) fn controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, img
             _ => (base.clone(), secs, display(&base, &p, secs)),
         }
     });
-    if playing {
+    if playing && !p.scrubbing {
         let next = ((at / frame).floor() + 1.0) * frame - at;
         crate::repaint_in(ui.ctx(), next.min(total - at).max(0.0));
     }

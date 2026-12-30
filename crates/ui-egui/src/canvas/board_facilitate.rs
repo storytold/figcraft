@@ -260,7 +260,7 @@ fn vote_popup(app: &mut FigApp, anchor: &egui::Response) {
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.horizontal(|ui| {
             widgets::label(ui, tr("Votes per person"), Tokens::get(ui.ctx()).text_secondary);
-            crate::controls::number(ui, tr("Votes per person"), &mut votes, 1..=99, 1.0);
+            crate::controls::number(ui, tr("Votes per person"), &mut votes, 1..=99, 0.25);
         });
         for (i, (_, label)) in SCOPES.iter().enumerate() {
             // The selection is offered while there is one.

@@ -2467,7 +2467,7 @@ fn user_bubble(ui: &mut Ui, t: &Tokens, text: &str) {
                 ui.set_max_width(max);
                 // The bubble sits on the right; its text reads from the left.
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    craft_ui::text::SelectableText::new(tr("Message"), text).multiline().show(ui);
+                    ui.add(crate::controls::Caption::new(RichText::new(text).font(regular(12.0)).color(t.text)).wrap());
                 });
             });
         });
@@ -2513,14 +2513,13 @@ fn assistant_text(ui: &mut Ui, t: &Tokens, text: &str) -> Option<String> {
                 (regular(12.0), trimmed, false)
             };
             let body = body.replace("**", "").replace('`', "");
-            let role = if font.family == semibold(12.5).family { craft_ui::style::TypeRole::BodyStrong } else { craft_ui::style::TypeRole::Body };
             if bullet {
                 ui.horizontal_top(|ui| {
                     ui.caption(RichText::new("•").font(font.clone()).color(t.text_secondary));
-                    craft_ui::text::SelectableText::new(tr("Message"), &body).role(role).multiline().show(ui);
+                    ui.add(crate::controls::Caption::new(RichText::new(body).font(font).color(t.text)).wrap());
                 });
             } else {
-                craft_ui::text::SelectableText::new(tr("Message"), &body).role(role).multiline().show(ui);
+                ui.add(crate::controls::Caption::new(RichText::new(body).font(font).color(t.text)).wrap());
             }
         }
         // A block still streaming (no closing fence yet).

@@ -1023,7 +1023,7 @@ pub(crate) fn grid_settings(app: &mut FigApp, ui: &mut Ui) {
             if g.style == GridStyle::Graph {
                 ui.caption(tr("Strong line every"));
                 let (lo, hi) = figcraft_engine::board_grid::MAJOR;
-                if crate::controls::number(ui, tr("Strong line every"), &mut major, lo..=hi, 1.0).changed() {
+                if crate::controls::number(ui, tr("Strong line every"), &mut major, lo..=hi, 0.25).changed() {
                     set = Some(json!({"major": major}));
                 }
             }

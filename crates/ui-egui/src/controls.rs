@@ -174,13 +174,16 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
         let sense = if ui.input(|i| i.has_touch_screen()) { egui::Sense::click() } else { egui::Sense::click_and_drag() };
         // Preserve touch scrolling and keep ordinary captions out of the Tab order.
         let sense = if ui.memory(|m| m.options.screen_reader) { sense } else { sense - egui::Sense::FOCUSABLE };
-        let selection = ui.interact(rect, id, sense);
+        let mut selection = ui.interact(rect, id, sense);
         selection.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text()));
         if selection.hovered()
             || selection.is_pointer_button_down_on()
             || ui.ctx().has_accesskit_node(id)
             || ui.ctx().with_plugin::<LabelSelectionState, _>(|state| state.has_selection()).unwrap_or(false)
         {
+            if galley.elided {
+                selection = selection.on_hover_text(galley.text());
+            }
             let at = match galley.job.halign {
                 egui::Align::LEFT => rect.left_top(),
                 egui::Align::Center => rect.center_top(),
@@ -378,10 +381,38 @@ impl Widget for Action {
     }
 }
 
+/// The least width of a framed number field in board and dialog rows; longer values widen the slot.
+const NUMBER_MIN_WIDTH: f32 = 46.0;
+
+fn number_slot<T: egui::emath::Numeric>(ui: &mut Ui, value: T, precision: Option<usize>) -> (egui::Id, egui::Rect) {
+    let decimals = match precision {
+        Some(places) => places..=places,
+        None if T::INTEGRAL => 0..=0,
+        None => 0..=2,
+    };
+    let env = craft_ui::runtime::env::Env::of(ui);
+    let text = env.units().number(value.to_f64(), decimals);
+    let face = ui.style().drag_value_text_style.resolve(ui.style());
+    let text_w = ui.painter().layout_no_wrap(text, face, Color32::PLACEHOLDER).size().x.ceil();
+    let pad = craft_ui::style::StyleCx::of_env(ui.ctx(), &env).control().pad_x.max(ui.spacing().button_padding.x);
+    let width = (text_w + 2.0 * pad + 2.0).max(NUMBER_MIN_WIDTH);
+    ui.allocate_space(egui::vec2(width, ui.spacing().interact_size.y))
+}
+
+fn with_wheel_preference<R>(ui: &mut Ui, rect: egui::Rect, show: impl FnOnce(&mut Ui) -> R) -> R {
+    if crate::widgets::field_wheel::enabled(ui) {
+        show(ui)
+    } else {
+        use craft_ui::runtime::env::{WheelScope, with_env};
+        let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        with_env(&mut slot, |env| env.wheel = Some(WheelScope::Scroll), show)
+    }
+}
+
 /// The board controls bind to integers and floats. Keep the draft in Craft
 /// while the value is being scrubbed and write back in the document's units.
 pub fn number<T: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut T, bounds: std::ops::RangeInclusive<T>, step: f64) -> Response {
-    let slot = ui.allocate_space(egui::vec2(46., ui.spacing().interact_size.y));
+    let slot = number_slot(ui, *value, None);
     number_in_slot(ui, label.to_owned(), value, bounds, step, None, slot)
 }
 
@@ -434,45 +465,59 @@ fn number_in_slot<T: egui::emath::Numeric>(
         .whole_only(T::INTEGRAL)
         .select_on_focus();
     let field = match precision {
-        Some(places) => field.fixed_decimals(places),
+        Some(places) => field.fixed_decimals(places).commit_decimals(places),
         None => field,
     };
-    let show = |ui: &mut Ui| field.id(id).show_at(ui, rect).edit.response;
-    let mut response = if crate::widgets::field_wheel::enabled(ui) {
-        show(ui)
-    } else {
-        use craft_ui::runtime::env::{WheelScope, with_env};
-        let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-        with_env(&mut slot, |env| env.wheel = Some(WheelScope::Scroll), show)
-    };
+    let mut response = with_wheel_preference(ui, rect, |ui| field.id(id).show_at(ui, rect).edit.response);
     if shown.is_finite() && shown != value.to_f64() {
         *value = T::from_f64(shown);
         response.mark_changed();
     }
     response
 }
-pub fn track<T: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut T, bounds: std::ops::RangeInclusive<T>) -> Response {
+
+fn track_with_step<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut T,
+    bounds: std::ops::RangeInclusive<T>,
+    step: Option<f64>,
+) -> craft_ui::contract::EditResponse<f64> {
     let mut shown = value.to_f64();
     let (id, rect) = ui.allocate_space(egui::vec2(ui.spacing().slider_width, ui.spacing().interact_size.y));
-    let mut edit = craft_ui::value_drag::Slider::new(Bind::bound(&mut shown), bounds.start().to_f64()..=bounds.end().to_f64())
+    let mut slider = craft_ui::value_drag::Slider::new(Bind::bound(&mut shown), bounds.start().to_f64()..=bounds.end().to_f64())
         .track_press(craft_ui::value_drag::TrackPress::OnPress)
-        .label(label.to_owned())
-        .id(id)
-        .show_at(ui, rect);
+        .label(label.to_owned());
+    if let Some(step) = step {
+        slider = slider.step(step).pointer_model_step(step);
+    }
+    let mut edit = with_wheel_preference(ui, rect, |ui| slider.id(id).show_at(ui, rect));
     if edit.events.landed().is_some() {
         *value = T::from_f64(shown);
         edit.response.mark_changed();
     }
-    edit.response
+    edit
 }
+
+pub fn track<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut T,
+    bounds: std::ops::RangeInclusive<T>,
+) -> craft_ui::contract::EditResponse<f64> {
+    track_with_step(ui, label, value, bounds, None)
+}
+
 pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut T, bounds: std::ops::RangeInclusive<T>) -> Response {
-    let bar = track(ui, label, value, bounds.clone());
-    if bar.changed() {
+    let step = if T::INTEGRAL { 1.0 } else { 0.01 };
+    let bar = track_with_step(ui, label, value, bounds.clone(), Some(step)).response;
+    if bar.changed() && !T::INTEGRAL {
         *value = T::from_f64((value.to_f64() * 100.).round() / 100.);
     }
     // The grid sliders always display hundredths, including trailing zeros.
-    let slot = ui.allocate_space(egui::vec2(46., ui.spacing().interact_size.y));
-    bar.union(number_in_slot(ui, label.to_owned(), value, bounds, 0.01, (!T::INTEGRAL).then_some(2), slot))
+    let precision = (!T::INTEGRAL).then_some(2);
+    let slot = number_slot(ui, *value, precision);
+    bar.union(number_in_slot(ui, label.to_owned(), value, bounds, step, precision, slot))
 }
 
 /// A text field fills just the requested space in horizontal menu rows.
@@ -805,6 +850,169 @@ mod tests {
         copy_part(&mut h, text, "imported page");
     }
 
+    #[test]
+    fn copy_across_multiple_import_warnings() {
+        use serde_json::json;
+        let (mut h, _) = Harness::new();
+        let first = "First compatibility warning";
+        let second = "Second compatibility warning";
+        crate::import_report::capture(&mut h.app, "file.import", &json!({"path":"design.fig"}), &json!({"warnings":[first, second]}));
+        let shapes = h.frames(4);
+        let find = |text: &str| {
+            shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Text(s) if s.galley.text() == text => Some(s),
+                    _ => None,
+                })
+                .expect("the warning")
+        };
+        let (s1, s2) = (find(first), find(second));
+        let cursor = |s: &egui::epaint::TextShape, i| s.pos + s.galley.pos_from_cursor(egui::text::CCursor::new(i)).center().to_vec2();
+        let from = cursor(s1, "First ".chars().count());
+        let to = cursor(s2, "Second compat".chars().count());
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.frame(vec![Event::PointerMoved(from)]);
+        h.frame(vec![button(from, true)]);
+        h.frame(vec![Event::PointerMoved(to)]);
+        h.frame(vec![button(to, false)]);
+        let out = h.frame_output(vec![Event::Copy]);
+        let copied: Vec<_> = out
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copied.len(), 1);
+        assert!(copied[0].contains("compatibility warning") && copied[0].contains("Second compat"), "copied: {:?}", copied[0]);
+    }
+
+    #[test]
+    fn dragging_a_board_grid_slider_follows_the_pointer_across_frames() {
+        use egui::accesskit::Role;
+        let (mut h, _) = Harness::new();
+        h.ctx.enable_accesskit();
+        h.preferences_showing("Size");
+        h.skip(0.5);
+        h.frames(3);
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (_, node) = tree.nodes.iter().find(|(_, n)| n.role() == Role::Slider && n.label() == Some("Size")).expect("Size slider");
+        let b = node.bounds().unwrap();
+        let track = egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
+        let point = |t: f32| egui::pos2(track.min.x + track.width() * t, track.center().y);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let p0 = point(0.3);
+        h.frame(vec![Event::PointerMoved(p0)]);
+        h.frame(vec![button(p0, true)]);
+        let s0 = h.app.session.prefs.board_grid.size;
+        let p1 = point(0.6);
+        h.frame(vec![Event::PointerMoved(p1)]);
+        let s1 = h.app.session.prefs.board_grid.size;
+        let p2 = point(0.85);
+        h.frame(vec![Event::PointerMoved(p2)]);
+        h.frame(vec![button(p2, false)]);
+        h.frames(2);
+        let s2 = h.app.session.prefs.board_grid.size;
+        assert!(s1 > s0 + 0.5, "slider followed mid-drag move: {s0} -> {s1}");
+        assert!(s2 > s1 + 0.5, "slider followed final drag move: {s1} -> {s2}");
+    }
+
+    #[test]
+    fn typed_grid_slider_value_rounds_to_hundredths() {
+        use egui::accesskit::Role;
+        let (mut h, _) = Harness::new();
+        h.ctx.enable_accesskit();
+        h.preferences_showing("Size");
+        h.skip(0.5);
+        h.frames(3);
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (_, field) = tree.nodes.iter().find(|(_, n)| n.role() == Role::SpinButton && n.label() == Some("Size")).expect("Size field");
+        h.click(crate::plugins_browse_tests::centre(field));
+        h.frames(2);
+        let press =
+            |key| [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.frame(vec![Event::Text("1.234".into())]);
+        h.frame(press(egui::Key::Enter).into());
+        h.frames(2);
+        assert_eq!(h.app.session.prefs.board_grid.size, 1.23);
+    }
+
+    #[test]
+    fn shortened_caption_shows_full_text_on_hover() {
+        let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        crate::theme::apply(&ctx, crate::theme::Tokens::light());
+        let full = "A very long layer name that does not fit inside sixty points";
+        let mut run = |events: Vec<Event>, time: f64| {
+            app.before_input(&ctx);
+            let mut rect = egui::Rect::NOTHING;
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(60.0);
+                    rect = ui.add(super::Caption::new(full).truncate()).rect;
+                });
+            });
+            out.textures_delta.clear();
+            (rect, crate::live_tests::flat(&out.shapes))
+        };
+        let (rect, idle) = run(vec![], 0.0);
+        assert!(!idle.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == full && !t.galley.elided)), "no tooltip before hover");
+        run(vec![Event::PointerMoved(rect.center())], 0.1);
+        run(vec![], 1.5);
+        let (_, hovered) = run(vec![], 1.6);
+        assert!(
+            hovered.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == full && !t.galley.elided)),
+            "hovering a shortened caption shows the full text in a tooltip"
+        );
+    }
+
+    #[test]
+    fn long_number_widens_field_without_clipping() {
+        let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        crate::theme::apply(&ctx, crate::theme::Tokens::light());
+        let mut value = 1_000_000_u32;
+        let mut rect = egui::Rect::NOTHING;
+        let mut out = None;
+        for _ in 0..2 {
+            app.before_input(&ctx);
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.horizontal(|ui| {
+                    rect = super::number(ui, "Start", &mut value, 0..=1_000_000, 0.25).rect;
+                });
+            });
+            frame.textures_delta.clear();
+            out = Some(frame);
+        }
+        assert!(rect.width() > super::NUMBER_MIN_WIDTH, "seven-digit value widens the field beyond {}: {rect:?}", super::NUMBER_MIN_WIDTH);
+        let shapes = out.unwrap().shapes;
+        let mut found = false;
+        fn walk(clip: egui::Rect, s: &egui::Shape, found: &mut bool) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(clip, s, found)),
+                egui::Shape::Text(t) if t.galley.text().contains("000") => {
+                    *found = true;
+                    let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                    assert!(ink.min.x >= clip.min.x - 0.5 && ink.max.x <= clip.max.x + 0.5, "number text clipped: ink={ink:?}, clip={clip:?}");
+                }
+                _ => {}
+            }
+        }
+        for c in &shapes {
+            walk(c.clip_rect, &c.shape, &mut found);
+        }
+        assert!(found, "rendered the 7-digit number");
+    }
+
     fn wheel(h: &mut Harness, at: egui::Pos2) {
         let event = Event::MouseWheel {
             unit: egui::MouseWheelUnit::Line,
@@ -845,9 +1053,11 @@ mod tests {
 
     #[test]
     fn board_number_wheel_and_batch_rename_follow_the_preference() {
+        use egui::accesskit::Role;
         for on in [false, true] {
             let (mut h, _) = Harness::new();
             h.app.session.prefs.wheel_steps_fields = on;
+            h.ctx.enable_accesskit();
             h.preferences_showing("Spacing");
             h.skip(0.5);
             let before = h.app.session.prefs.board_grid.spacing;
@@ -856,6 +1066,29 @@ mod tests {
             h.frames(2);
             wheel(&mut h, pos);
             assert_eq!(h.app.session.prefs.board_grid.spacing, if on { before + 1.0 } else { before });
+
+            let (mut h, _) = Harness::new();
+            h.app.session.prefs.wheel_steps_fields = on;
+            h.ctx.enable_accesskit();
+            h.preferences_showing("Size");
+            h.skip(0.5);
+            h.frames(3);
+            let slider_center = |h: &mut Harness| {
+                let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+                let (_, slider) = tree.nodes.iter().find(|(_, n)| n.role() == Role::Slider && n.label() == Some("Size")).expect("Size slider");
+                crate::plugins_browse_tests::centre(slider)
+            };
+            let pos = slider_center(&mut h);
+            h.click(pos);
+            h.frames(2);
+            let before_size = h.app.session.prefs.board_grid.size;
+            let pos = slider_center(&mut h);
+            wheel(&mut h, pos);
+            if on {
+                assert!(h.app.session.prefs.board_grid.size > before_size, "wheel steps focused slider when enabled");
+            } else {
+                assert_eq!(h.app.session.prefs.board_grid.size, before_size, "wheel leaves focused slider alone when disabled");
+            }
 
             let (mut h, id) = Harness::new();
             h.app.session.prefs.wheel_steps_fields = on;
