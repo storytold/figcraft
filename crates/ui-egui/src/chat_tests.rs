@@ -1687,6 +1687,66 @@ fn model_chip_navigates_up_and_down_in_model_menu_and_effort_submenu() {
     assert_chip_label(&mut u, "anthropic/claude-sonnet-5.6", Some("Low"), "after selecting Low");
 }
 
+fn wait_until(u: &mut crate::layers_drag_tests::Ui, mut done: impl FnMut(&crate::FigApp) -> bool, label: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !done(&u.app) {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for {label}");
+        std::thread::sleep(Duration::from_millis(10));
+        u.frame(vec![]);
+    }
+}
+
+#[test]
+fn refreshed_catalog_updates_active_worker_effort_capabilities() {
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning};
+    use serde_json::Value;
+
+    let models = json!({"data": [{
+        "id": "deepseek/deepseek-v4.1-flash",
+        "supported_parameters": ["reasoning", "reasoning_effort"],
+        "reasoning": {"mandatory": false, "supported_efforts": ["max", "high", "low", "none"]}
+    }]});
+    let server = stand_in(models);
+    assert!(server.is_some(), "stand-in endpoint failed to bind");
+    let Some((base, received)) = server else { return };
+
+    let mut provider = Provider::new("OpenRouter", ApiKind::OpenAiCompletions, &base);
+    provider.model = "deepseek/deepseek-v4.1-flash".into();
+    provider.models = vec!["deepseek/deepseek-v4.1-flash".into()];
+    provider.api_key = "k".into();
+    provider.reasoning = Reasoning::Medium;
+    let mut u = model_chip_ui(provider);
+
+    crate::chat::send_in_place(&mut u.app, &u.ctx, "First turn".into());
+    let first_raw = received.recv_timeout(Duration::from_secs(10));
+    let Ok(first_raw) = first_raw else {
+        assert_eq!(first_raw, Ok(String::new()), "turn 1 request body");
+        return;
+    };
+    let first_body: Value = serde_json::from_str(&first_raw).unwrap_or(Value::Null);
+    assert_eq!(first_body.get("reasoning_effort").and_then(Value::as_str), Some("medium"));
+    wait_until(&mut u, |app| !app.chat.running, "turn 1 completion");
+
+    u.app.chat.fetch_models(&u.ctx);
+    wait_until(
+        &mut u,
+        |app| app.chat.agents.active().is_some_and(|p| p.model_efforts.contains_key("deepseek/deepseek-v4.1-flash")),
+        "catalog refresh",
+    );
+    let label = model_chip_node(&mut u).and_then(|c| c.label().map(str::to_string)).unwrap_or_default();
+    assert!(label.contains("deepseek/deepseek-v4.1-flash") && !label.contains("Medium"), "chip should drop unsupported Medium: {label:?}");
+
+    crate::chat::send_in_place(&mut u.app, &u.ctx, "Second turn".into());
+    let second_raw = received.recv_timeout(Duration::from_secs(10));
+    let Ok(second_raw) = second_raw else {
+        assert_eq!(second_raw, Ok(String::new()), "turn 2 request body");
+        return;
+    };
+    let second_body: Value = serde_json::from_str(&second_raw).unwrap_or(Value::Null);
+    assert!(second_body.get("reasoning_effort").is_none(), "refreshed catalog must omit unsupported medium: {second_body}");
+    wait_until(&mut u, |app| !app.chat.running, "turn 2 completion");
+}
+
 #[test]
 fn anthropic_model_chip_omits_effort_and_submenus() {
     use egui::Key;

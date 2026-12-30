@@ -1451,12 +1451,18 @@ impl Chat {
         match rx.try_recv() {
             Ok(Ok(catalog)) => {
                 // Only to the connection that asked: a row removed meanwhile moved the others.
+                let mut updated = false;
                 if let Some(p) = self.agents.providers.get_mut(index).filter(|p| fetch_identity(p) == *identity) {
                     p.models = catalog.models;
                     p.model_efforts = catalog.efforts;
+                    updated = true;
                 }
                 self.fetching = None;
-                self.save();
+                if updated && index == self.agents.active {
+                    self.push_provider();
+                } else {
+                    self.save();
+                }
             }
             Ok(Err(e)) => {
                 self.error = Some(e);
@@ -1467,7 +1473,7 @@ impl Chat {
         }
     }
 
-    fn fetch_models(&mut self, ctx: &egui::Context) {
+    pub(crate) fn fetch_models(&mut self, ctx: &egui::Context) {
         let Some(p) = self.agents.active().cloned() else { return };
         let index = self.agents.active;
         let identity = fetch_identity(&p);
