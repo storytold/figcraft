@@ -164,7 +164,6 @@ impl AboutTab {
 /// The About window's width, the same on every tab (the Contributors table needs the room).
 pub const ABOUT_WIDTH: f32 = 660.0;
 
-/// The About window's tab row, drawn like the Design / Prototype tabs of the right panel.
 /// A row of tabs (the About window's, the shortcuts panel's): the current one highlighted.
 pub(crate) fn tab_strip<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
@@ -174,23 +173,38 @@ pub(crate) fn tab_strip<T: Copy + PartialEq>(
     current: &mut T,
     font: egui::FontId,
 ) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        for &tab in tabs {
-            let label = label(tab);
-            let active = *current == tab;
-            let galley = ui.painter().layout_no_wrap(label.into(), font.clone(), if active { t.text } else { t.text_secondary });
-            let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + 16.0, 24.0), Sense::click());
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
-            if active || resp.hovered() {
-                ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
-            }
-            ui.painter().galley(egui::pos2(r.min.x + 8.0, r.center().y - galley.size().y / 2.0), galley, t.text);
-            if resp.clicked() {
-                *current = tab;
-            }
+    ui.horizontal(|ui| draw_tabs(ui, t, tabs, label, current, font));
+}
+
+/// Like [`tab_strip`], wrapping tabs onto additional lines when a narrow window or long translation
+/// does not fit them on one row.
+pub(crate) fn tab_strip_wrapped<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    tabs: &[T],
+    label: fn(T) -> &'static str,
+    current: &mut T,
+    font: egui::FontId,
+) {
+    ui.horizontal_wrapped(|ui| draw_tabs(ui, t, tabs, label, current, font));
+}
+
+fn draw_tabs<T: Copy + PartialEq>(ui: &mut egui::Ui, t: &Tokens, tabs: &[T], label: fn(T) -> &'static str, current: &mut T, font: egui::FontId) {
+    ui.spacing_mut().item_spacing.x = 2.0;
+    for &tab in tabs {
+        let label = label(tab);
+        let active = *current == tab;
+        let galley = ui.painter().layout_no_wrap(label.into(), font.clone(), if active { t.text } else { t.text_secondary });
+        let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + 16.0, 24.0), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+        if active || resp.hovered() {
+            ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
         }
-    });
+        ui.painter().galley(egui::pos2(r.min.x + 8.0, r.center().y - galley.size().y / 2.0), galley, t.text);
+        if resp.clicked() {
+            *current = tab;
+        }
+    }
 }
 
 /// About ▸ About: the logo, version, blurb and links.
@@ -229,10 +243,13 @@ fn about_body(ui: &mut egui::Ui, t: &Tokens) {
 /// shortcuts see it (it doesn't deselect), like a system dialog: from one of its fields too. A menu
 /// open over the dialog (Preferences ▸ Interface size) takes the first Escape and closes alone.
 pub fn keys(app: &mut FigApp, ctx: &Context) {
-    if !app.ui.fig_import_retries.is_empty() || egui::Popup::is_any_open(ctx) {
+    if !app.ui.fig_import_retries.is_empty()
+        || egui::Popup::is_any_open(ctx)
+        || craft_ui::runtime::overlay::any_open(ctx, craft_ui::runtime::overlay::OpenFilter::Keys)
+    {
         return;
     }
-    if !open(&app.ui) || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    if !open(&app.ui) || !crate::framework::consume_dialog_escape(ctx) {
         return;
     }
     let u = &mut app.ui;
@@ -297,7 +314,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         let mut open = true;
         window(tr("About FigCraft"), ctx).open(&mut open).show(ctx, |ui| {
             ui.set_width(body_width(ctx, ABOUT_WIDTH));
-            tab_strip(ui, &t, &AboutTab::ALL, AboutTab::label, &mut app.ui.about_tab, semibold(11.0));
+            tab_strip_wrapped(ui, &t, &AboutTab::ALL, AboutTab::label, &mut app.ui.about_tab, semibold(11.0));
             ui.add_space(12.0);
             scrolling_body(ui, |ui| match app.ui.about_tab {
                 AboutTab::About => about_body(ui, &t),
@@ -312,8 +329,10 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     if app.ui.preferences {
         let mut open = true;
         window(tr("Preferences"), ctx).open(&mut open).show(ctx, |ui| {
+            let width = body_width(ctx, 440.0);
+            ui.set_width(width);
             scrolling_body(ui, |ui| {
-                ui.set_width(360.0);
+                ui.set_width((width - ui.spacing().scroll.allocated_width()).max(120.0));
                 preferences(app, ui, &t);
                 if let Some(id) = ui.memory(|m| m.focused().filter(|id| !m.had_focus_last_frame(*id)))
                     && let Some(control) = ctx.read_response(id)
@@ -377,7 +396,7 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
         pref_checks(app, ui, &[(tr("Start on the Home screen"), prefs.start_on_home, "pref.startOnHome")]);
     }
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.caption(tr("Nudge amount"));
         let mut small = prefs.nudge_small;
         let mut big = prefs.nudge_big;
@@ -390,7 +409,7 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
     language(app, ui, t);
 
     pref_heading(ui, t, tr("Appearance"), false);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.caption(tr("Theme"));
         for (l, c) in [(tr_noop("Light"), "view.themeLight"), (tr_noop("Dark"), "view.themeDark"), (tr_noop("System"), "view.themeSystem")] {
             if ui.choice(app.session.prefs.theme.eq_ignore_ascii_case(l), tr(l)).clicked() {
@@ -424,9 +443,10 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
     crate::board_bar::grid_settings(app, ui);
 
     pref_heading(ui, t, tr("Collaboration"), false);
-    ui.horizontal(|ui| {
+    let name_w = ui.available_width().min(160.0);
+    ui.horizontal_wrapped(|ui| {
         ui.caption(tr("Your name"));
-        crate::live::name_field(app, ui, egui::Id::unique("pref_user_name"), 160.0);
+        crate::live::name_field(app, ui, egui::Id::unique("pref_user_name"), name_w);
     });
     ui.add_space(4.0);
     pref_checks(app, ui, &[(tr("Follow when someone spotlights"), prefs.follow_spotlight, "pref.followSpotlight")]);
@@ -438,12 +458,13 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
         crate::widgets::label(ui, tr("figcraft:// links from a browser, chat or email open this app and join the session."), t.text_secondary);
     }
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
+    let server_w = ui.available_width().min(220.0);
+    ui.horizontal_wrapped(|ui| {
         ui.caption(tr("Server for online sharing"));
         // Where Share ▸ Online keeps files and join codes are asked; no key here
         // (preferences are saved as text).
         let name = tr("Server for online sharing");
-        if let Some(url) = crate::widgets::text_field_named(ui, egui::Id::unique("pref_publish_server"), &prefs.publish_server, 220.0, name) {
+        if let Some(url) = crate::widgets::text_field_named(ui, egui::Id::unique("pref_publish_server"), &prefs.publish_server, server_w, name) {
             app.run("pref.publishServer", json!({"url": url}));
         }
         let usual = prefs.publish_server == figcraft_engine::live::DEFAULT_SERVER;
@@ -511,14 +532,15 @@ fn pref_heading(ui: &mut egui::Ui, t: &Tokens, title: &str, first: bool) {
 /// Preferences ▸ Language: each language by its own name; System follows the OS (the browser on
 /// the web). A draft translation says so under it.
 fn language(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
-    ui.horizontal(|ui| {
+    let menu_w = ui.available_width().min(220.0);
+    ui.horizontal_wrapped(|ui| {
         ui.caption(tr("Language"));
         let langs = || {
             [("system", tr("System"))].into_iter().chain(i18n::languages().iter().filter(|l| crate::cjk::can_show(l.code)).map(|l| (l.code, l.name)))
         };
         let on = |code: &str| app.session.prefs.language.eq_ignore_ascii_case(code);
         let selected = langs().find(|(code, _)| on(code)).map_or(tr("System"), |(_, name)| name);
-        let resp = crate::widgets::dropdown(ui, selected, 220.0, None);
+        let resp = crate::widgets::dropdown(ui, selected, menu_w, None);
         crate::a11y::combo(&resp, tr("Language"), selected, crate::a11y::menu_open(&resp));
         let mut pick = None;
         // Vertical-only fallback: keep the menu anchored to the dropdown's start edge.
@@ -573,7 +595,7 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
     let mut next_servers = None;
     let mut open = true;
     window(tr("AI agents"), ctx).open(&mut open).show(ctx, |ui| {
-        ui.set_width(420.0);
+        ui.set_width(body_width(ctx, 420.0));
         let mut draft = SettingsDraft::default();
         if draft.replace(&json!({ PAGE: &settings })).is_err() {
             return;
@@ -635,23 +657,43 @@ fn accent_color(app: &mut FigApp, ui: &mut egui::Ui) {
     ui.caption(tr("Accent color"));
     // The presets wrap onto more lines where their names (in a longer language, at a larger
     // interface size) don't fit the dialog's width; each keeps its dot beside its name.
-    ui.horizontal_wrapped(|ui| {
-        for (name, hex) in figcraft_engine::ACCENT_PRESETS {
+    let max_w = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let pad = 2.0 * ui.spacing().button_padding.x;
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let presets: Vec<_> = figcraft_engine::ACCENT_PRESETS
+        .into_iter()
+        .map(|(name, hex)| {
             let label = match name {
                 "green" => tr("Green"),
                 "blue" => tr("Blue"),
                 "purple" => tr("Purple"),
                 _ => tr("Orange"),
             };
-            ui.horizontal(|ui| {
+            let label_w = ui.painter().layout_no_wrap(label.into(), font.clone(), egui::Color32::PLACEHOLDER).size().x;
+            let chip_w = (10.0 + gap + label_w + pad).ceil();
+            (name, hex, label, chip_w)
+        })
+        .collect();
+    let mut start = 0;
+    while start < presets.len() {
+        let mut used = presets[start].3;
+        let mut end = start + 1;
+        while end < presets.len() && used + gap + presets[end].3 <= max_w {
+            used += gap + presets[end].3;
+            end += 1;
+        }
+        ui.horizontal(|ui| {
+            for &(name, hex, label, _) in &presets[start..end] {
                 let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                 ui.painter().circle_filled(dot.center(), 5.0, crate::theme::accent_color(hex));
                 if ui.choice(current == hex, label).clicked() {
                     pick = Some(name.to_string());
                 }
-            });
-        }
-    });
+            }
+        });
+        start = end;
+    }
     ui.horizontal_wrapped(|ui| {
         if let Some(hex) = theme_color_picker(ui, tr("Accent color"), crate::theme::accent_color(&current)) {
             pick = Some(hex);
@@ -703,9 +745,10 @@ fn interface_size(app: &mut FigApp, ui: &mut egui::Ui, chosen: f64) {
     }
     let percent = |size: f64| trf("{percent}%", &[("percent", &crate::ui_scale::percent(size as f32))]);
     let shown = percent(chosen);
-    ui.horizontal(|ui| {
+    let menu_w = ui.available_width().min(120.0);
+    ui.horizontal_wrapped(|ui| {
         ui.caption(tr("Interface size"));
-        let resp = crate::widgets::dropdown(ui, &shown, 120.0, None);
+        let resp = crate::widgets::dropdown(ui, &shown, menu_w, None);
         crate::a11y::combo(&resp, tr("Interface size"), &shown, crate::a11y::menu_open(&resp));
         crate::right::menu_popup(&resp).show(|ui| {
             let focused = ui.memory(|memory| memory.focused());

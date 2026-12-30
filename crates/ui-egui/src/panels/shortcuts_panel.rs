@@ -281,7 +281,7 @@ fn record(app: &mut FigApp, id: &'static str, key: Key, m: Modifiers) -> Option<
 pub fn keys(app: &mut FigApp, ctx: &Context) {
     let Some(rebind) = app.ui.shortcut_rebind.as_mut() else { return };
     if !rebind.recording {
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if crate::framework::consume_dialog_escape(ctx) {
             app.ui.shortcut_rebind = None;
         }
         return;

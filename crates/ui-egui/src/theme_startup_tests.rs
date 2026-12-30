@@ -178,23 +178,79 @@ fn appearance_choices_keep_their_names_and_apply_the_selected_theme_and_accent()
         shapes = h.frames(3);
         assert_eq!(h.app.ui.dark, dark);
         assert_eq!(h.app.session.prefs.theme, name.to_lowercase());
-        let ink = shapes
+        let (label_index, label_pos, ink) = shapes
             .iter()
-            .find_map(|shape| match shape {
+            .enumerate()
+            .find_map(|(idx, shape)| match shape {
                 egui::Shape::Text(t) if t.galley.text() == name => {
                     let colour = t.galley.job.sections[0].format.color;
-                    Some(t.override_text_color.unwrap_or(if colour == egui::Color32::PLACEHOLDER { t.fallback_color } else { colour }))
+                    let ink = t.override_text_color.unwrap_or(if colour == egui::Color32::PLACEHOLDER { t.fallback_color } else { colour });
+                    let pos = t.pos + t.galley.size() * 0.5;
+                    Some((idx, pos, ink))
                 }
                 _ => None,
             })
             .expect("selected theme label");
         assert_eq!(ink, Tokens::get(&h.ctx).text, "{name} should keep the theme’s label colour while selected");
         let style = h.ctx.global_style();
-        let fill = crate::theme::over(style.visuals.selection.bg_fill, style.visuals.panel_fill);
+        let mut fill = style.visuals.panel_fill;
+        let mut painted_button = false;
+        for shape in &shapes[..label_index] {
+            if let egui::Shape::Rect(r) = shape
+                && r.rect.contains(label_pos)
+                && r.rect.height() <= 40.0
+                && r.fill != egui::Color32::TRANSPARENT
+            {
+                fill = crate::theme::over(r.fill, fill);
+                painted_button = true;
+            }
+        }
+        assert!(painted_button, "{name} must paint a selected button fill behind its label");
+        assert_ne!(fill, style.visuals.panel_fill, "{name} selected fill must differ from the panel background");
         assert!(crate::theme::ratio(ink, fill) >= 4.5, "{name} must be readable on its selected fill, {ink:?} on {fill:?}");
     }
     h.click(text_center(&shapes, "Blue"));
     h.frames(3);
     assert_eq!(h.app.session.prefs.accent, "#0D99FF");
     assert_eq!(Tokens::get(&h.ctx).accent, crate::theme::accent_color("#0D99FF"));
+}
+
+#[test]
+fn shared_fields_use_the_new_theme_on_the_first_frame_after_switching() {
+    use crate::live_tests::Harness;
+    use egui::accesskit::Role;
+
+    let (mut h, _) = Harness::new();
+    h.ctx.enable_accesskit();
+    h.app.session.prefs.theme = "light".into();
+    h.preferences_showing("Spacing");
+    h.skip(0.5);
+    h.frames(3);
+    assert!(!h.app.ui.dark);
+
+    // Switch to dark theme and render ONLY ONE frame: shared Craft number fields must already
+    // draw with dark theme surface colours on that very first frame (no 1-frame lag).
+    h.app.session.execute("view.themeDark", &json!({})).unwrap();
+    let out = h.frame_output(vec![]);
+    let shapes = crate::live_tests::flat(&out.shapes);
+    let tree = out.platform_output.accesskit_update.expect("AccessKit tree");
+    let (_, spacing) = tree.nodes.iter().find(|(_, n)| n.role() == Role::SpinButton && n.label() == Some("Spacing")).expect("Spacing field");
+    let pos = crate::plugins_browse_tests::centre(spacing);
+    let dark_field = Tokens::dark().field;
+    let light_field = Tokens::light().field;
+    let field_fills: Vec<egui::Color32> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Rect(r) if r.rect.contains(pos) && r.rect.height() <= 32.0 && r.fill != egui::Color32::TRANSPARENT => Some(r.fill),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        field_fills.contains(&dark_field),
+        "first frame after switching to dark should paint Spacing field with dark fill {dark_field:?}, got {field_fills:?} (light was {light_field:?})"
+    );
+    assert!(
+        !field_fills.contains(&light_field),
+        "first frame after switching to dark must not paint stale light fill {light_field:?}, got {field_fills:?}"
+    );
 }

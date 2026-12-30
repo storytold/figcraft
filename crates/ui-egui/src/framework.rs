@@ -160,6 +160,7 @@ impl FigApp {
     /// Ctrl+wheel stays a wheel event: FigCraft's canvas reads it itself (Preferences ▸ Scroll wheel zoom swaps it with
     /// the plain wheel).
     fn frame_input(&mut self, ctx: &egui::Context, _output: FrameOutput) -> FrameInput {
+        self.ui.dark = self.resolve_dark(ctx);
         let direction = if self.ui.mirrored { craft_i18n::Direction::Rtl } else { craft_i18n::Direction::Ltr };
         let root = crate::controls::palette::environment(ctx, self.ui.dark, crate::theme::accent_color(&self.session.prefs.accent))
             .scale(Scale::new(self.ui.ui_scale.zoom))
@@ -215,4 +216,32 @@ pub(crate) fn return_window_escape(ctx: &egui::Context) {
             i.events.insert(0, egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
         });
     }
+}
+
+/// Consumes a plain Escape press for a FigCraft dialog, including when focus is in a Craft text or
+/// number field inside the dialog (where `with_window_intents` leaves `Cancel` on the focused field
+/// rather than lending it to the window).
+pub(crate) fn consume_dialog_escape(ctx: &egui::Context) -> bool {
+    if egui::Popup::is_any_open(ctx) || overlay::any_open(ctx, OpenFilter::Keys) {
+        return false;
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        return true;
+    }
+    let Some(rec) = craft_ui::runtime::focus::focused_rec(ctx) else {
+        return false;
+    };
+    if rec.stop.host || !craft_ui::runtime::focus::takes_letters(&rec.stop.keys) {
+        return false;
+    }
+    if craft_ui::runtime::keys::escape_places(ctx).is_empty() || craft_ui::runtime::keys::escape_mods(ctx) != Some(Mods::NONE) {
+        return false;
+    }
+    let id = egui::Id::unique("figcraft.dialog_escape_consumed");
+    let frame = ctx.cumulative_frame_nr();
+    if ctx.data(|d| d.get_temp::<u64>(id)) == Some(frame) {
+        return false;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, frame));
+    true
 }

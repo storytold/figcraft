@@ -161,14 +161,7 @@ impl FigApp {
             }
             self.ui.ui_scale = plan;
         }
-        let dark = match self.session.prefs.theme.as_str() {
-            "dark" => true,
-            // The active visuals were set by us last frame (possibly for a manual theme). Read the
-            // integration's OS theme; winit reports none on Linux and the BSDs, where the platform
-            // services' colour scheme answers instead. Without either, keep the light fallback.
-            "system" => ctx.system_theme().map(|t| t == egui::Theme::Dark).or_else(|| self.services.system_dark()).unwrap_or(false),
-            _ => false,
-        };
+        let dark = self.resolve_dark(ctx);
         self.ui.dark = dark;
         // New files take the theme's page colour (existing pages keep theirs).
         self.session.set_ui_dark(dark);
@@ -180,6 +173,19 @@ impl FigApp {
         theme::apply_with(ctx, tokens, self.reduce_motion());
         if self.worker.is_none() {
             self.worker = Some(render_worker::Worker::new(ctx.clone()));
+        }
+    }
+
+    /// Resolve whether the interface should draw in dark mode from the theme preference,
+    /// the integration's OS theme, and the platform colour-scheme service.
+    pub(crate) fn resolve_dark(&self, ctx: &egui::Context) -> bool {
+        match self.session.prefs.theme.as_str() {
+            "dark" => true,
+            // The active visuals were set by us last frame (possibly for a manual theme). Read the
+            // integration's OS theme; winit reports none on Linux and the BSDs, where the platform
+            // services' colour scheme answers instead. Without either, keep the light fallback.
+            "system" => ctx.system_theme().map(|t| t == egui::Theme::Dark).or_else(|| self.services.system_dark()).unwrap_or(false),
+            _ => false,
         }
     }
 
