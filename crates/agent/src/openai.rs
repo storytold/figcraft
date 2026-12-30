@@ -292,34 +292,37 @@ mod tests {
         use crate::config::Reasoning;
         let mut p = provider();
         let messages = vec![Message::user_text("hi")];
-        assert!(payload(&p, "s", &messages, &[]).get("reasoning_effort").is_none(), "Auto leaves it to the endpoint");
-        p.reasoning = Reasoning::High;
-        assert_eq!(payload(&p, "s", &messages, &[])["reasoning_effort"], "high");
-        // Switching to a model without configurable reasoning effort omits the parameter even with High saved.
-        p.model = "gpt-4.1".into();
-        assert!(
-            payload(&p, "s", &messages, &[]).get("reasoning_effort").is_none(),
-            "non-reasoning model must omit reasoning_effort even when High is saved"
-        );
-        // Switching to a reasoning model that rejects "none" omits "none" while still forwarding High.
-        p.model = "gpt-6.1-sol".into();
-        assert_eq!(payload(&p, "s", &messages, &[])["reasoning_effort"], "high");
-        p.reasoning = Reasoning::Off;
-        assert!(payload(&p, "s", &messages, &[]).get("reasoning_effort").is_none(), "gpt-6.1-sol must omit unsupported reasoning_effort \"none\"");
-        p.model = "gpt-6.2-astra".into();
-        assert!(payload(&p, "s", &messages, &[]).get("reasoning_effort").is_none(), "gpt-6.2-astra must omit unsupported reasoning_effort \"none\"");
-        p.reasoning = Reasoning::High;
-        assert_eq!(payload(&p, "s", &messages, &[])["reasoning_effort"], "high");
-        // Base gpt-6-sol supports "none".
-        p.model = "gpt-6-sol".into();
-        p.reasoning = Reasoning::Off;
-        assert_eq!(payload(&p, "s", &messages, &[])["reasoning_effort"], "none");
-        // deepseek-flash supports both "high" and "none".
-        p.model = "deepseek-flash".into();
-        p.reasoning = Reasoning::High;
-        assert_eq!(payload(&p, "s", &messages, &[])["reasoning_effort"], "high");
-        p.reasoning = Reasoning::Off;
-        assert_eq!(payload(&p, "s", &messages, &[])["reasoning_effort"], "none");
+        let cases = [
+            ("deepseek-v4.1-flash", Reasoning::Auto, None),
+            ("deepseek-v4.1-flash", Reasoning::High, Some("high")),
+            ("gpt-4.1", Reasoning::High, None),
+            ("gpt-6.1-sol", Reasoning::High, Some("high")),
+            ("gpt-6.1-sol", Reasoning::Off, None),
+            ("gpt-6.2-astra", Reasoning::Off, None),
+            ("gpt-6.2-astra", Reasoning::High, Some("high")),
+            ("gpt-6-sol", Reasoning::Off, Some("none")),
+            ("deepseek-flash", Reasoning::High, Some("high")),
+            ("deepseek-flash", Reasoning::Off, Some("none")),
+            ("gpt-oss:20b", Reasoning::Off, None),
+            ("gpt-oss:20b", Reasoning::High, Some("high")),
+            ("gpt-5.4-pro", Reasoning::Low, None),
+            ("gpt-5.4-pro", Reasoning::Off, None),
+            ("gpt-5.4-pro", Reasoning::Medium, Some("medium")),
+            ("gpt-5.4-pro", Reasoning::High, Some("high")),
+            ("gpt-5.5-pro", Reasoning::Low, None),
+            ("gpt-5.5-pro", Reasoning::Off, None),
+            ("gpt-5.5-pro", Reasoning::Medium, Some("medium")),
+            ("gpt-5.5-pro", Reasoning::High, Some("high")),
+            ("gemini-3-pro", Reasoning::Off, None),
+            ("gemini-2.5-pro", Reasoning::Off, None),
+            ("gemini-2.5-flash", Reasoning::Off, Some("none")),
+        ];
+        for (model, reasoning, expected) in cases {
+            p.model = model.into();
+            p.reasoning = reasoning;
+            let body = payload(&p, "s", &messages, &[]);
+            assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), expected, "{model} with {reasoning:?}");
+        }
     }
 
     fn tool() -> Vec<Value> {

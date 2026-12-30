@@ -1552,6 +1552,7 @@ fn model_chip_exposes_per_model_thinking_effort_submenus() {
     assert!(model_chip_step_to(&mut u, "gpt-6.1-sol"), "ArrowDown should reach gpt-6.1-sol");
     model_chip_press(&mut u, Key::ArrowRight);
     let sol_sub = assert_submenu_state(&mut u, "gpt-6.1-sol", true, "open gpt-6.1-sol submenu");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Auto", "ArrowRight should move focus into gpt-6.1-sol submenu immediately");
     assert_row_expanded(&sol_sub, "gpt-5.5", Some(false), "closed sibling submenu");
     assert_chip_expanded(&mut u, true, "chip while submenu open");
     assert!(sol_sub.iter().any(|n| n.label() == Some("High")), "gpt-6.1-sol submenu should offer High");
@@ -1571,6 +1572,7 @@ fn model_chip_exposes_per_model_thinking_effort_submenus() {
     assert!(model_chip_step_to(&mut u, "gpt-5-mini"), "ArrowDown should reach gpt-5-mini (at {:?})", crate::a11y::focused_name(&u.ctx));
     model_chip_press(&mut u, Key::ArrowRight);
     assert_submenu_state(&mut u, "gpt-5-mini", true, "after ArrowRight on gpt-5-mini");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Auto", "ArrowRight should move focus into gpt-5-mini submenu immediately");
     assert!(model_chip_step_to(&mut u, "High"), "ArrowDown should reach High (at {:?})", crate::a11y::focused_name(&u.ctx));
     model_chip_press(&mut u, Key::Enter);
     assert_chip_closed_and_focused(&mut u, chip_id, "after selecting High");
@@ -1593,6 +1595,46 @@ fn model_chip_exposes_per_model_thinking_effort_submenus() {
     assert_chip_closed_and_focused(&mut u, chip_id, "after selecting Auto");
     assert_eq!(u.app.chat.agents.active().expect("active provider").reasoning, Reasoning::Auto);
     assert_chip_label(&mut u, "gpt-5-mini", None, "after selecting Auto");
+}
+
+#[test]
+fn model_chip_opens_with_space_and_enters_submenu_with_enter() {
+    use egui::Key;
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning};
+
+    let mut openai = Provider::new("OpenAI", ApiKind::OpenAiCompletions, "https://example.test/v1");
+    openai.models = vec!["gpt-4.1".into(), "gpt-5.5".into(), "gpt-5-mini".into()];
+    openai.model = "gpt-5.5".into();
+    openai.reasoning = Reasoning::Medium;
+    let mut u = model_chip_ui(openai);
+
+    let chip_id = model_chip_node(&mut u).and_then(|c| model_chip_widget_id(&u, &c));
+    let Some(chip_id) = chip_id else {
+        panic!("model chip widget id missing");
+    };
+    u.app.ui.nav.keyboard = true;
+    u.ctx.memory_mut(|m| m.request_focus(chip_id));
+    u.frame(vec![]);
+
+    model_chip_press(&mut u, Key::Space);
+    assert!(egui::Popup::is_any_open(&u.ctx), "Space should open the model chip menu");
+    assert_chip_expanded(&mut u, true, "after Space");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-5.5", "Space should immediately focus active model");
+
+    model_chip_press(&mut u, Key::ArrowRight);
+    assert_submenu_state(&mut u, "gpt-5.5", true, "after ArrowRight");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Auto", "ArrowRight should immediately focus first effort item");
+    model_chip_press(&mut u, Key::Escape);
+    assert_submenu_state(&mut u, "gpt-5.5", false, "after Escape from ArrowRight submenu");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-5.5", "Escape should return focus to parent row");
+
+    model_chip_press(&mut u, Key::Enter);
+    assert_submenu_state(&mut u, "gpt-5.5", true, "after Enter on submenu row");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Auto", "Enter should immediately focus first effort item");
+    model_chip_press(&mut u, Key::Escape);
+    assert_submenu_state(&mut u, "gpt-5.5", false, "after Escape from Enter submenu");
+    model_chip_press(&mut u, Key::Escape);
+    assert_chip_closed_and_focused(&mut u, chip_id, "after closing menu opened with Space");
 }
 
 #[test]
