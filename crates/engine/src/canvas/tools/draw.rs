@@ -1,8 +1,8 @@
 use super::handles::SNAP_PX;
 use super::pen::take_enclosed;
 use super::{
-    Affine, Cursor, Gesture, Node, NodeId, NodeKind, Point, PointerEvent, Rect, Result, Session, StrokeCap, Targets, ToolId, Vec2, frame_at,
-    pencil_add, textedit,
+    Affine, BTreeMap, Cursor, Gesture, Node, NodeId, NodeKind, Point, PointerEvent, Rect, Result, Session, Sizing, StrokeCap, Targets, ToolId, Vec2,
+    frame_at, pencil_add, textedit,
 };
 
 impl Session {
@@ -227,6 +227,20 @@ impl Session {
                     let sources = if duplicate { ids.clone() } else { Vec::new() };
                     let moving = if duplicate { sel } else { ids };
                     let doc = self.doc()?.clone();
+                    // Each layer with the parent it had before the drag, for what arrives in a component
+                    // set. The preview may have moved it already (into an auto layout set's slot), so
+                    // the gesture's first document says where it was; a copy's is its source's.
+                    let first = self.ds()?.interaction.as_ref().map(|it| it.doc.clone());
+                    let was: Vec<(NodeId, Option<NodeId>)> = moving
+                        .iter()
+                        .enumerate()
+                        .map(|(k, m)| {
+                            let origin = if duplicate && sources.len() == moving.len() { sources.get(k).copied().unwrap_or(*m) } else { *m };
+                            let parent =
+                                first.as_ref().and_then(|f| f.node(origin)).map_or_else(|| doc.node(*m).and_then(|n| n.parent), |n| n.parent);
+                            (*m, parent)
+                        })
+                        .collect();
                     let in_al =
                         moving.iter().any(|m| doc.node(*m).and_then(|n| n.parent).and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()));
                     let target = drop_target.unwrap_or(page);
@@ -249,7 +263,33 @@ impl Session {
                         }
                         crate::normalize(ds.doc_mut(), &before);
                     }
-                    if let Some(why) = self.drop_refusal(&moving)? {
+                    // A layer that filled its auto layout parent keeps filling its variant: the
+                    // preview has made it fixed by now, so the sizing it began with is read from the
+                    // gesture's first document.
+                    let filled: BTreeMap<NodeId, (Sizing, Sizing)> = was
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(k, (m, _))| {
+                            let origin = if duplicate && sources.len() == moving.len() { sources.get(k).copied().unwrap_or(*m) } else { *m };
+                            let n = first.as_ref()?.node(origin)?;
+                            let in_layout = n.parent.and_then(|p| first.as_ref()?.node(p)).is_some_and(|p| p.layout.is_some());
+                            in_layout.then_some((*m, (n.child_layout.sizing_h, n.child_layout.sizing_v)))
+                        })
+                        .collect();
+                    // Layers let go in a component set become variants of it.
+                    let wrapped = crate::cmd::component::adopt_into_sets_sized(self.ds_mut()?.doc_mut(), &was, &filled)?;
+                    crate::normalize(self.ds_mut()?.doc_mut(), &doc);
+                    self.select_instead(&wrapped);
+                    // What is checked is the layers dropped, as they were in the document the gesture
+                    // began with, and the components that now hold them.
+                    let dropped = moving.clone();
+                    let moving: Vec<NodeId> =
+                        moving.iter().map(|m| wrapped.iter().find(|(layer, _)| layer == m).map_or(*m, |(_, component)| *component)).collect();
+                    let checked = [dropped, moving.clone()].concat();
+                    // Reordering or dragging layers out of an instance (outside its slots), or
+                    // moving layers inside one, are edits only its main can make, and a slot takes
+                    // only what its settings allow: the gesture is undone.
+                    if let Some(why) = self.drop_refusal(&checked)? {
                         refusal = why;
                         self.cancel_interaction()?;
                     } else {
