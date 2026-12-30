@@ -614,18 +614,7 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
             }
         }
         if let NodeKind::Vector { network } = &mut n.kind {
-            network.scale(k, k);
-            for region in &mut network.regions {
-                region.fills.iter_mut().for_each(&tiles);
-                // The region's paint box grows as the layer's does, not its units: the tiles scaled above.
-                if let Some(frame) = &mut region.paint_space {
-                    (frame.width, frame.height) = (frame.width * k, frame.height * k);
-                    frame.transform *= figcraft_geom::Affine::scale(1.0 / k);
-                }
-            }
-            for v in &mut network.vertices {
-                v.radius *= k;
-            }
+            scale_network(network, k, tiles);
         }
         n.width *= k;
         n.height *= k;
@@ -643,6 +632,20 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Scale a vector's outline and its regions' fills, whose tiled images `tiles` scales.
+fn scale_network(network: &mut figcraft_doc::VectorNetwork, k: f64, tiles: impl FnMut(&mut Vec<figcraft_color::Paint>)) {
+    network.scale(k, k);
+    network.regions.iter_mut().filter_map(|region| region.fills.as_mut()).for_each(tiles);
+    // A region's paint box grows as the layer's does, not its units: its tiles are scaled already.
+    for frame in network.regions.iter_mut().filter_map(|region| region.paint_space.as_mut()) {
+        (frame.width, frame.height) = (frame.width * k, frame.height * k);
+        frame.transform *= Affine::scale(1.0 / k);
+    }
+    for v in &mut network.vertices {
+        v.radius *= k;
+    }
 }
 
 fn scale_range_error() -> crate::EngineError {

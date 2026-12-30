@@ -3,7 +3,7 @@ use super::load::{
     ext, file_stem, import_summary, load_path, load_path_with_budget, load_with, read, rest_images, sibling_variables, variables_param,
 };
 use super::*;
-use figcraft_color::{ImageScaleMode, Paint, PaintKind};
+use figcraft_color::{Paint, PaintKind};
 
 /// How many files File ▸ Open recent keeps.
 pub const MAX_RECENT: usize = 20;
@@ -477,42 +477,49 @@ impl Session {
     }
 }
 
-/// Scale an imported SVG by `k`. Text lays its lines out on whole units and its box ends on one, which on
-/// scaled text is many screen points: its baselines and its paints stay where they were drawn.
-fn scale_import(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
+/// Scale an imported SVG by `k`. A text's box ends on a whole unit, many screen points where the import is
+/// small, so its gradients are fitted to the box it gets.
+pub(crate) fn scale_import(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
     if k == 1.0 {
         return Ok(());
     }
-    let baseline = |n: &Node| figcraft_text::layout_node(n).and_then(|(text, top)| Some(text.lines.first()?.baseline + top));
-    let on_its_own = |n: &Node| n.kind.text().is_some_and(|t| t.path.is_none());
-    let texts = doc.subtree(id).into_iter().filter_map(|i| doc.node(i).filter(|n| on_its_own(n)).and_then(|n| Some((i, baseline(n)?))));
-    let texts: Vec<(NodeId, f64)> = texts.collect();
+    let texts: Vec<NodeId> = doc.subtree(id).into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.kind.text().is_some())).collect();
+    for i in &texts {
+        keep_line_height(doc.get_mut(*i)?);
+    }
     crate::cmd::arrange::scale_node(doc, id, k)?;
-    for (i, was) in texts {
+    for i in texts {
         let n = doc.get_mut(i)?;
-        let drop = baseline(n).map_or(0.0, |now| was * k - now);
-        let drawn = figcraft_geom::Rect::new(0.0, -drop, n.width, n.height - drop);
-        (n.width, n.height) = figcraft_text::auto_size(n).unwrap_or((n.width, n.height));
-        n.transform *= figcraft_geom::Affine::translate((0.0, drop));
-        let size = (n.width, n.height);
-        let mut keep = |paints: &mut Vec<Paint>| paints.iter_mut().for_each(|p| keep_paint_on(p, drawn, size));
+        let Some(size) = figcraft_text::auto_size(n) else { continue };
+        let share = (n.width / size.0, n.height / size.1);
+        (n.width, n.height) = size;
+        let mut keep = |paints: &mut Vec<Paint>| {
+            for paint in paints {
+                if let PaintKind::Gradient(g) = &mut paint.kind {
+                    for end in [&mut g.from, &mut g.to, &mut g.width] {
+                        *end = (end.0 * share.0, end.1 * share.1);
+                    }
+                }
+            }
+        };
         keep(&mut n.strokes);
         n.fill_lists_mut(&mut keep);
     }
     Ok(())
 }
 
-/// Fit a paint that covered the box `drawn` to a layer's own box of `size`, so that it shows as it did.
-fn keep_paint_on(paint: &mut Paint, drawn: figcraft_geom::Rect, size: (f64, f64)) {
-    match &mut paint.kind {
-        PaintKind::Gradient(g) => {
-            for (x, y) in [&mut g.from, &mut g.to, &mut g.width] {
-                *x = (drawn.x0 + *x * drawn.width()) / size.0;
-                *y = (drawn.y0 + *y * drawn.height()) / size.1;
+/// Give text the height its first line has: one worked out from the font is a whole number of units, so
+/// scaled text would sit higher or lower.
+fn keep_line_height(n: &mut Node) {
+    let Some(height) = figcraft_text::layout_node(n).and_then(|(text, _)| Some(text.lines.first()?.height)) else { return };
+    if let NodeKind::Text(text) = &mut n.kind {
+        let keep = |style: &mut TextStyle| {
+            if !matches!(style.line_height, LineHeight::Pixels(_)) {
+                style.line_height = LineHeight::Pixels(height);
             }
-        }
-        PaintKind::Image(image) if image.scale_mode == ImageScaleMode::Tile => image.tile_transform[5] += drawn.y0,
-        _ => {}
+        };
+        keep(&mut text.style);
+        text.runs.iter_mut().for_each(|run| keep(&mut run.style));
     }
 }
 
