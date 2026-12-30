@@ -614,13 +614,14 @@ impl Chat {
                             label.clear();
                         }
                     }
-                    if let Some(st) = step_title.take() {
+                    if ok && let Some(st) = step_title.take() {
                         *step_title = Some(st.for_outcome(&parsed));
                     }
                     self.last_ended = Some(i);
                 } else {
                     let title_source = if title.is_empty() { canonical.as_str() } else { title.as_str() };
-                    let step_title = Some(figcraft_agent::step_title(title_source, None).for_outcome(&parsed));
+                    let base_title = figcraft_agent::step_title(title_source, None);
+                    let step_title = Some(if ok { base_title.for_outcome(&parsed) } else { base_title });
                     self.entries.push(Entry::Tool {
                         title: canonical,
                         step_title,
@@ -2733,6 +2734,7 @@ pub(crate) fn format_step_summary(summary: &StepSummary) -> String {
         StepSummary::DesignFixesApplied(0) => tr("No fixes applied").to_string(),
         StepSummary::DesignFixesApplied(1) => tr("1 fix applied").to_string(),
         StepSummary::DesignFixesApplied(n) => trf("{count} fixes applied", &[("count", n)]),
+        StepSummary::DesignFixesTruncated => tr("Review incomplete (layer limit reached)").to_string(),
         StepSummary::Fonts(0) => tr("No fonts").to_string(),
         StepSummary::Fonts(1) => tr("1 font").to_string(),
         StepSummary::Fonts(n) => trf("{count} fonts", &[("count", n)]),
@@ -2780,7 +2782,6 @@ pub(crate) fn render_step_title(
     label: &str,
     step_summary: Option<&StepSummary>,
     summary: &str,
-    raw: &str,
     state: ToolState,
 ) -> String {
     if let Some(step_title) = step_title {
@@ -2789,10 +2790,8 @@ pub(crate) fn render_step_title(
         label.to_string()
     } else {
         let base = figcraft_agent::step_title(title, None);
-        let adjusted = if let Some(s) = step_summary {
-            base.for_outcome(s)
-        } else if raw.is_empty() && (summary.trim_start().starts_with('{') || summary.trim_start().starts_with('[')) {
-            base.for_outcome(&figcraft_agent::step_summary(title, summary, state != ToolState::Failed))
+        let adjusted = if state == ToolState::Ok {
+            if let Some(s) = step_summary { base.for_outcome(s) } else { base.for_outcome(&figcraft_agent::step_summary(title, summary, true)) }
         } else {
             base
         };
@@ -2822,8 +2821,8 @@ fn tool_group(ui: &mut Ui, t: &Tokens, conv_gen: u64, start: usize, tools: &[Ent
     inset(ui, |ui| {
         let summary = if running {
             match tools.iter().rev().find_map(|e| match e {
-                Entry::Tool { title, step_title, label, summary, step_summary, raw, state: ToolState::Running, .. } => {
-                    Some(render_step_title(title, step_title.as_ref(), label, step_summary.as_ref(), summary, raw, ToolState::Running))
+                Entry::Tool { title, step_title, label, summary, step_summary, state: ToolState::Running, .. } => {
+                    Some(render_step_title(title, step_title.as_ref(), label, step_summary.as_ref(), summary, ToolState::Running))
                 }
                 _ => None,
             }) {
@@ -2869,7 +2868,7 @@ fn tool_group(ui: &mut Ui, t: &Tokens, conv_gen: u64, start: usize, tools: &[Ent
         if open {
             for (idx, e) in tools.iter().enumerate() {
                 let Entry::Tool { title, step_title, label, summary, step_summary, raw, state, layers } = e else { continue };
-                let shown_title = render_step_title(title, step_title.as_ref(), label, step_summary.as_ref(), summary, raw, *state);
+                let shown_title = render_step_title(title, step_title.as_ref(), label, step_summary.as_ref(), summary, *state);
                 let shown_summary = render_step_summary(title, step_summary.as_ref(), summary, raw, *state);
                 let shown_raw =
                     if raw.is_empty() && step_summary.is_none() && shown_summary != *summary { format!("{title}\n{summary}") } else { raw.clone() };

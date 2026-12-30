@@ -2075,9 +2075,99 @@ fn design_fix_distinguishes_previews_no_ops_failures_and_orphaned_ends() {
     }
 
     // Legacy fallback without `step_title` or `label` applies `for_outcome` from JSON `summary`.
-    assert_eq!(render_step_title("design.fix", None, "", None, r#"{"dryRun":true,"changed":2}"#, "", ToolState::Ok), "Previewed design fixes");
-    assert_eq!(render_step_title("design.fix", None, "", None, r#"{"dryRun":false,"changed":0}"#, "", ToolState::Ok), "Design fixes");
-    assert_eq!(render_step_title("design.fix", None, "", Some(&StepSummary::DesignFixesPreview(1)), "", "", ToolState::Ok), "Previewed design fixes");
+    assert_eq!(render_step_title("design.fix", None, "", None, r#"{"dryRun":true,"changed":2}"#, ToolState::Ok), "Previewed design fixes");
+    assert_eq!(render_step_title("design.fix", None, "", None, r#"{"dryRun":false,"changed":0}"#, ToolState::Ok), "Design fixes");
+    assert_eq!(render_step_title("design.fix", None, "", Some(&StepSummary::DesignFixesPreview(1)), "", ToolState::Ok), "Previewed design fixes");
+    assert_eq!(render_step_title("design.fix", None, "", None, "done", ToolState::Ok), "Design fixes");
+    assert_eq!(render_step_title("design.fix", None, "", None, "failed", ToolState::Failed), "Apply design fixes");
+}
+
+#[test]
+fn design_fix_handles_cli_shortened_and_truncated_engine_responses() {
+    use crate::chat::{format_step_summary, format_step_title, render_step_title};
+    use figcraft_agent::{StepSummary, StepTitle};
+
+    // Real zero-change `design.fix` response shortened to 160 chars + '…' (craft-agent / CLI shape).
+    let mut s = figcraft_engine::Session::new();
+    let page = s.page().expect("page");
+    s.execute(
+        "node.create",
+        &json!({"type": "frame", "name": "Off grid", "x": 0.0, "y": 0.0, "width": 100.0, "height": 40.0, "props": {"layout": "vertical", "gap": 13}}),
+    )
+    .expect("off-grid frame");
+    let zero = s.execute("design.fix", &json!({"scope": "page", "limit": 1_000, "rules": ["radius.off-scale"]})).expect("zero-change design.fix");
+    let zero_json = serde_json::to_string(&zero).expect("json");
+    assert!(zero_json.chars().count() > 160, "expected >160 chars: {zero_json}");
+    let mut shortened: String = zero_json.chars().take(160).collect();
+    shortened.push('…');
+
+    let mut chat = Chat::default();
+    chat.apply(ChatEvent::ToolStart {
+        id: "cli-df".into(),
+        name: "run_command".into(),
+        args: json!({"command": "design.fix", "params": {"scope": "page", "rules": ["radius.off-scale"]}}),
+    });
+    chat.apply(ChatEvent::ToolEnd {
+        id: "cli-df".into(),
+        name: "run_command".into(),
+        ok: true,
+        title: "design.fix".into(),
+        text: shortened.clone(),
+        summary: None,
+    });
+    match &chat.entries[0] {
+        Entry::Tool { step_title, step_summary, state, .. } => {
+            assert_eq!(step_title.as_ref(), Some(&StepTitle::DesignFixes));
+            assert_eq!(format_step_title(step_title.as_ref().expect("step_title"), *state), "Design fixes");
+            assert_eq!(step_summary.as_ref(), Some(&StepSummary::Completed));
+            assert_eq!(format_step_summary(step_summary.as_ref().expect("step_summary")), "Completed");
+        }
+        _ => panic!("expected a tool entry"),
+    }
+
+    let legacy_json = serde_json::to_string(&json!([{"Tool": {"title": "design.fix", "summary": shortened, "state": "Ok"}}])).expect("json");
+    let decoded: Vec<Entry> = serde_json::from_str(&legacy_json).expect("legacy entry");
+    match &decoded[0] {
+        Entry::Tool { title, step_title, label, summary, step_summary, state, .. } => {
+            assert_eq!(render_step_title(title, step_title.as_ref(), label, step_summary.as_ref(), summary, *state), "Design fixes");
+        }
+        _ => panic!("expected a tool entry"),
+    }
+
+    // Truncated real `design.fix` at node limit with both `dryRun: true` and `dryRun: false`.
+    {
+        let doc = s.doc_mut().expect("doc");
+        for i in 0..1_002 {
+            doc.create(page, figcraft_doc::NodeKind::Rectangle, &format!("Filler {i}"), 0.0, 0.0, 1.0, 1.0).expect("filler");
+        }
+    }
+    for dry_run in [true, false] {
+        let r = s
+            .execute("design.fix", &json!({"scope": "page", "limit": 1_000, "rules": ["spacing.off-grid"], "dryRun": dry_run}))
+            .expect("truncated design.fix");
+        assert_eq!(r["truncated"], true, "{r}");
+        assert_eq!(r["changed"], 0, "{r}");
+        let raw_json = serde_json::to_string(&r).expect("json");
+        assert_eq!(figcraft_agent::step_summary("design.fix", &raw_json, true), StepSummary::DesignFixesTruncated);
+
+        let mut chat = Chat::default();
+        let id = format!("trunc-{dry_run}");
+        chat.apply(ChatEvent::ToolStart {
+            id: id.clone(),
+            name: "run_command".into(),
+            args: json!({"command": "design.fix", "params": {"scope": "page", "limit": 1_000, "dryRun": dry_run}}),
+        });
+        chat.apply(ChatEvent::ToolEnd { id, name: "run_command".into(), ok: true, title: "design.fix".into(), text: raw_json, summary: None });
+        match &chat.entries[0] {
+            Entry::Tool { step_title, step_summary, state, .. } => {
+                assert_eq!(step_summary.as_ref(), Some(&StepSummary::DesignFixesTruncated));
+                assert_eq!(format_step_summary(step_summary.as_ref().expect("step_summary")), "Review incomplete (layer limit reached)");
+                assert_eq!(step_title.as_ref(), Some(&StepTitle::DesignFixes));
+                assert_eq!(format_step_title(step_title.as_ref().expect("step_title"), *state), "Design fixes");
+            }
+            _ => panic!("expected a tool entry"),
+        }
+    }
 }
 
 #[test]

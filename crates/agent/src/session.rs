@@ -1077,16 +1077,15 @@ pub enum StepTitle {
 }
 
 impl StepTitle {
-    /// Adjust a step title once its outcome is known so no-op undo/redo and `design.fix` previews
-    /// or no-ops do not claim applied changes.
+    /// Adjust a step title once its outcome is known so no-op undo/redo and incomplete,
+    /// previewed, or unconfirmed `design.fix` calls do not claim applied changes.
     pub fn for_outcome(self, summary: &StepSummary) -> Self {
         match (&self, summary) {
             (Self::UndidChange, StepSummary::NothingToUndo) => Self::Undo,
             (Self::RedidChange, StepSummary::NothingToRedo) => Self::Redo,
-            (Self::AppliedDesignFixes, StepSummary::DesignFixesPreview(_)) => Self::PreviewedDesignFixes,
-            (Self::AppliedDesignFixes, StepSummary::DesignFixesApplied(0)) => Self::DesignFixes,
-            (Self::PreviewedDesignFixes, StepSummary::DesignFixesApplied(0)) => Self::DesignFixes,
-            (Self::PreviewedDesignFixes, StepSummary::DesignFixesApplied(n)) if *n > 0 => Self::AppliedDesignFixes,
+            (Self::AppliedDesignFixes | Self::PreviewedDesignFixes, StepSummary::DesignFixesPreview(_)) => Self::PreviewedDesignFixes,
+            (Self::AppliedDesignFixes | Self::PreviewedDesignFixes, StepSummary::DesignFixesApplied(n)) if *n > 0 => Self::AppliedDesignFixes,
+            (Self::AppliedDesignFixes | Self::PreviewedDesignFixes, _) => Self::DesignFixes,
             _ => self,
         }
     }
@@ -1151,6 +1150,7 @@ pub enum StepSummary {
     Commands(usize),
     DesignFixesPreview(usize),
     DesignFixesApplied(usize),
+    DesignFixesTruncated,
     Fonts(usize),
     Items(usize),
     Comments(usize),
@@ -1186,6 +1186,7 @@ impl StepSummary {
             Self::DesignFixesApplied(0) => "No fixes applied".into(),
             Self::DesignFixesApplied(1) => "1 fix applied".into(),
             Self::DesignFixesApplied(n) => format!("{n} fixes applied"),
+            Self::DesignFixesTruncated => "Review incomplete (layer limit reached)".into(),
             Self::Fonts(n) => plural(*n, "font", "fonts"),
             Self::Items(n) => plural(*n, "item", "items"),
             Self::Comments(n) => plural(*n, "comment", "comments"),
@@ -1558,11 +1559,14 @@ pub fn step_summary(tool_or_cmd: &str, raw: &str, ok: bool) -> StepSummary {
             if obj.get("redone").and_then(Value::as_bool) == Some(false) {
                 return StepSummary::NothingToRedo;
             }
-            if tool_or_cmd == "design.fix"
-                && let Some(changed) = obj.get("changed").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok())
-            {
-                let dry_run = obj.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
-                return if dry_run { StepSummary::DesignFixesPreview(changed) } else { StepSummary::DesignFixesApplied(changed) };
+            if tool_or_cmd == "design.fix" {
+                if obj.get("truncated").and_then(Value::as_bool) == Some(true) {
+                    return StepSummary::DesignFixesTruncated;
+                }
+                if let Some(changed) = obj.get("changed").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()) {
+                    let dry_run = obj.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
+                    return if dry_run { StepSummary::DesignFixesPreview(changed) } else { StepSummary::DesignFixesApplied(changed) };
+                }
             }
             if let Some(score) = obj.get("score").and_then(Value::as_f64).filter(|s| s.is_finite()) {
                 return StepSummary::Score(score.round() as i64);
@@ -2517,6 +2521,50 @@ mod tests {
         assert_eq!(StepTitle::PreviewedDesignFixes.for_outcome(&StepSummary::DesignFixesApplied(0)), StepTitle::DesignFixes);
         assert_eq!(StepTitle::PreviewedDesignFixes.for_outcome(&StepSummary::DesignFixesApplied(2)), StepTitle::AppliedDesignFixes);
         assert_eq!(StepTitle::PreviewedDesignFixes.for_outcome(&StepSummary::DesignFixesPreview(0)), StepTitle::PreviewedDesignFixes);
+        assert_eq!(StepTitle::AppliedDesignFixes.for_outcome(&StepSummary::Completed), StepTitle::DesignFixes);
+        assert_eq!(StepTitle::PreviewedDesignFixes.for_outcome(&StepSummary::Completed), StepTitle::DesignFixes);
+        assert_eq!(StepTitle::AppliedDesignFixes.for_outcome(&StepSummary::Empty), StepTitle::DesignFixes);
+        assert_eq!(StepTitle::AppliedDesignFixes.for_outcome(&StepSummary::Text("done".into())), StepTitle::DesignFixes);
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":true,"truncated":true,"changed":0}"#, true), StepSummary::DesignFixesTruncated);
+        assert_eq!(step_summary("design.fix", r#"{"dryRun":false,"truncated":true,"changed":0}"#, true), StepSummary::DesignFixesTruncated);
+        assert_eq!(StepSummary::DesignFixesTruncated.to_english(), "Review incomplete (layer limit reached)");
+        assert_eq!(StepTitle::AppliedDesignFixes.for_outcome(&StepSummary::DesignFixesTruncated), StepTitle::DesignFixes);
+        assert_eq!(StepTitle::PreviewedDesignFixes.for_outcome(&StepSummary::DesignFixesTruncated), StepTitle::DesignFixes);
+    }
+
+    #[test]
+    fn design_fix_handles_real_truncated_and_cli_shortened_responses() {
+        let mut s = figcraft_engine::Session::new();
+        let page = s.page().expect("page");
+        let _off_grid = s
+            .execute(
+                "node.create",
+                &json!({"type": "frame", "name": "Off grid", "x": 0.0, "y": 0.0, "width": 100.0, "height": 40.0, "props": {"layout": "vertical", "gap": 13}}),
+            )
+            .expect("off-grid frame");
+        let zero = s.execute("design.fix", &json!({"scope": "page", "limit": 1_000, "rules": ["radius.off-scale"]})).expect("zero-change design.fix");
+        let zero_json = serde_json::to_string(&zero).expect("json");
+        assert!(zero_json.chars().count() > 160, "expected >160 chars: {zero_json}");
+        let shortened = summarize(&zero_json);
+        let shortened_summary = step_summary("design.fix", &shortened, true);
+        assert_eq!(shortened_summary, StepSummary::Completed);
+        assert_eq!(step_title("design.fix", None).for_outcome(&shortened_summary), StepTitle::DesignFixes);
+
+        {
+            let doc = s.doc_mut().expect("doc");
+            for i in 0..1_002 {
+                doc.create(page, figcraft_doc::NodeKind::Rectangle, &format!("Filler {i}"), 0.0, 0.0, 1.0, 1.0).expect("filler");
+            }
+        }
+        let trunc = s
+            .execute("design.fix", &json!({"scope": "page", "limit": 1_000, "rules": ["spacing.off-grid"], "dryRun": true}))
+            .expect("truncated dryRun design.fix");
+        assert_eq!(trunc["truncated"], true, "{trunc}");
+        assert_eq!(trunc["changed"], 0, "{trunc}");
+        let trunc_json = serde_json::to_string(&trunc).expect("json");
+        let trunc_summary = step_summary("design.fix", &trunc_json, true);
+        assert_eq!(trunc_summary, StepSummary::DesignFixesTruncated);
+        assert_eq!(step_title("design.fix", Some(&json!({"dryRun": true}))).for_outcome(&trunc_summary), StepTitle::DesignFixes);
     }
 
     #[test]
