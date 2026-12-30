@@ -465,7 +465,7 @@ fn svg_central_baseline_keeps_editable_text_at_its_vertical_anchor() {
 <text id="central" x="150" y="64" font-family="Inter" font-size="40" text-anchor="middle" dominant-baseline="central" fill="#0000ff">88</text>
 </svg>"##;
     let (d, f) = import(svg);
-    let baseline = |name, x| {
+    let baseline = |name, x: f64| {
         let id = d.subtree(f).into_iter().find(|i| d.node(*i).is_some_and(|n| n.name == name)).unwrap();
         let n = d.node(id).unwrap();
         let td = n.kind.text().unwrap();
@@ -498,7 +498,7 @@ fn svg_central_baseline_applies_the_folded_uniform_scale_once() {
 <text id="scaled_central" x="150" y="64" font-family="Inter" font-size="40" text-anchor="middle" dominant-baseline="central">88</text>
 </g></svg>"##;
     let (d, f) = import(svg);
-    let world_baseline = |name, x| {
+    let world_baseline = |name, x: f64| {
         let id = d.subtree(f).into_iter().find(|i| d.node(*i).is_some_and(|n| n.name == name)).unwrap();
         let n = d.node(id).unwrap();
         assert_eq!(n.kind.text().unwrap().characters, "88");
