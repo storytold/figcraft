@@ -216,6 +216,7 @@ scales and empty-style clears; they have not been checked in other software.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-30 | patch | #4287: When a `.fig` import exceeds the decoded-value limit, the error gives the limit instead of calling the file invalid. The limits and retry rules are unchanged. |
 | 2026-12-27 | patch | #4265: The pages of an opened or imported `.sketch` or `.xd` file take the canvas colour of the interface's theme, as a new file's pages do, also when the app starts with the file. They were light in the dark theme. |
 | 2026-12-26 | minor | Native desktop digital watchface reference ZIP: explicit ACTIVE/AOD pair, native 24-hour cell reconstruction checked across every minute, static backing and manifest, new-file save with no replacement. No HWT or headless export support. Tests: `watchface_` (engine and UI), including installed-font exhaustive samples and the native worker/picker callback. Parity estimates unchanged |
 | 2026-12-24 | patch | M6, #3985: A change to a nested library component could roll back the entire relink. Copies of local components now follow the edit after the engine checks the change to the main. |

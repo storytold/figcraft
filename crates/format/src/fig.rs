@@ -209,10 +209,16 @@ fn import_inner(
     let root = schema.find("Message").ok_or_else(|| corrupt("the schema has no Message definition"))?;
     let (default, raised) = budgets(packed);
     let (values, max_nodes) = if higher { raised } else { default };
-    let mut msg = schema.decode_message_within(root, &message, values).map_err(|e| ImportFailure {
+    let mut msg = schema.decode_message_within(root, &message, values).map_err(|e| {
         // The shared decoder currently exposes a single string error type.
-        retryable: values < raised.0 && e.0 == "message: too many values",
-        error: corrupt(e.to_string()),
+        if e.0 == "message: too many values" {
+            ImportFailure {
+                error: FormatError::Io(format!("This .fig file is too large for the current import limit of {values} decoded values.")),
+                retryable: values < raised.0,
+            }
+        } else {
+            corrupt(e.to_string()).into()
+        }
     })?;
     drop(message);
     let sides = map::far_padding_fields(&schema);

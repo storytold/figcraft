@@ -181,7 +181,8 @@ fn a_small_canvas_that_unpacks_to_millions_of_values_is_refused() {
     let file = craft_fig::encode_canvas(&encode::schema(&sc), &message.0).unwrap();
     assert!(file.len() < 100_000, "{} bytes", file.len());
     let Err(failure) = super::import_with_budget(&file, "x", false) else { panic!("a {} byte canvas holding {n} values opened", file.len()) };
-    assert_eq!(failure.error.to_string(), "not a valid FigCraft file: .fig file: message: too many values");
+    let limit = craft_fig::value_budget(file.len()).to_string();
+    assert!(matches!(&failure.error, super::FormatError::Io(msg) if msg.contains("limit") && msg.contains(&limit)), "{failure:?}");
     assert_eq!(failure.retryable, cfg!(target_pointer_width = "64"));
     if failure.retryable {
         let recovered = super::import_with_budget(&file, "x", true).expect("retry opens the document");
@@ -190,4 +191,13 @@ fn a_small_canvas_that_unpacks_to_millions_of_values_is_refused() {
         assert!(page.children.iter().any(|id| recovered.doc.node(*id).is_some_and(|node| node.name == "Recovered rectangle")));
         assert!(!recovered.retryable);
     }
+}
+
+#[test]
+fn a_truncated_message_is_corrupt_even_when_a_larger_budget_is_available() {
+    // An unfinished field id in an otherwise valid canvas.
+    let file = craft_fig::encode_canvas(&encode::schema(&schema()), &[0x80]).unwrap();
+    let Err(failure) = super::import_with_budget(&file, "x", false) else { panic!("a truncated message opened") };
+    assert!(matches!(failure.error, super::FormatError::Corrupt(_)));
+    assert!(!failure.retryable);
 }
