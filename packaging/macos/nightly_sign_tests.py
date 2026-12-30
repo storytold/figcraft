@@ -110,7 +110,13 @@ elif name == "codesign":
                          "Timestamp=24 Nov 2026 at 17:00:00\nTeamIdentifier=%s\n" % (target, team, team))
 elif name == "xcrun":
     if args[:2] == ["notarytool", "submit"]:
-        print(json.dumps({"id": "generated-id", "status": os.environ.get("SHIM_NOTARY", "Accepted")}))
+        print(json.dumps({} if os.environ.get("SHIM_MISSING_ID") else {"id": "generated-id"}))
+    elif args[:2] == ["notarytool", "wait"]:
+        with open(os.environ["SHIM_LOG"]) as history:
+            waits = sum(json.loads(line)[:3] == [name, "notarytool", "wait"] for line in history)
+        if waits <= int(os.environ.get("SHIM_EMPTY_WAITS", "0")):
+            sys.exit(1)
+        print(json.dumps({"id": args[2], "status": os.environ.get("SHIM_NOTARY", "Accepted")}))
     elif args[:2] == ["stapler", "staple"]:
         (Path(args[2]) / "Contents/CodeResources").write_bytes(b"ticket")
     elif args[:2] == ["stapler", "validate"]:
@@ -449,10 +455,38 @@ class Sign(unittest.TestCase):
                 self.assertFalse(f.output.exists())
                 self.assertNotIn("codesign", [call[0] for call in f.calls()])
 
+    def notary_calls(self):
+        return [call for call in self.f.calls() if call[:2] == ["xcrun", "notarytool"]]
+
+    def test_a_dropped_poll_waits_again_without_another_upload(self):
+        result = self.f.sign(SHIM_EMPTY_WAITS="1")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(self.f.output.is_file())
+        calls = self.notary_calls()
+        self.assertEqual([call[2] for call in calls], ["submit", "wait", "wait"])
+        self.assertNotIn("--wait", calls[0])
+        self.assertNotIn("--timeout", calls[0])
+        self.assertEqual([call[3] for call in calls[1:]], ["generated-id", "generated-id"])
+        for call in calls[1:]:
+            self.assertIn("--timeout", call)
+
+    def test_exhausted_polls_do_not_publish(self):
+        result = self.f.sign(SHIM_EMPTY_WAITS="3")
+        self.assert_refused_untouched(result, signed=True)
+        calls = self.notary_calls()
+        self.assertEqual([call[2] for call in calls], ["submit", "wait", "wait", "wait", "log"])
+        self.assertEqual({call[3] for call in calls[1:]}, {"generated-id"})
+        self.assertNotIn(["xcrun", "stapler", "staple"], [call[:3] for call in self.f.calls()])
+
+    def test_no_upload_id_does_not_submit_again(self):
+        result = self.f.sign(SHIM_MISSING_ID="1")
+        self.assert_refused_untouched(result, signed=True)
+        self.assertEqual([call[2] for call in self.notary_calls()], ["submit"])
+
     def test_a_rejected_notarization_publishes_nothing_and_removes_the_keychain(self):
         result = self.f.sign(SHIM_NOTARY="Invalid")
         self.assert_refused_untouched(result, signed=True)
-        self.assertIn(["xcrun", "notarytool", "log"], [call[:3] for call in self.f.calls()])
+        self.assertEqual([call[2] for call in self.notary_calls()], ["submit", "wait", "log"])
         self.assertNotIn(["xcrun", "stapler", "staple"], [call[:3] for call in self.f.calls()])
 
 

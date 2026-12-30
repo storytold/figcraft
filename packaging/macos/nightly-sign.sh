@@ -80,13 +80,31 @@ sign() {
 }
 
 notarize() {
-  local file="$1" out id status
-  echo "==> notarizing $(basename "$file") (this can take a few minutes)"
-  out="$(xcrun notarytool submit "$file" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
-    --team-id "$APPLE_TEAM_ID" --wait --timeout 1h --output-format json)" || true
-  echo "$out"
-  id="$(printf '%s' "$out" | plutil -extract id raw -o - - 2>/dev/null || true)"
-  status="$(printf '%s' "$out" | plutil -extract status raw -o - - 2>/dev/null || true)"
+  local file="$1" out id='' status='' attempt remaining
+  local deadline=$((SECONDS + 3600))
+  local auth=(--apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID")
+  # Keep the upload ID before polling. All waits use the same deadline.
+  out="$(xcrun notarytool submit "$file" "${auth[@]}" --output-format json)" || true
+  id="$(printf '%s' "$out" | plutil -extract id raw -o - - 2>/dev/null)" || id=''
+  if [[ -z "$id" ]]; then
+    echo "error: no notarization submission ID for $(basename "$file"); not uploading again" >&2
+    exit 1
+  fi
+  for attempt in 1 2 3; do
+    remaining=$((deadline - SECONDS))
+    (( remaining >= 120 )) || break
+    echo "==> waiting for notarization of $(basename "$file") (attempt $attempt, ${remaining}s left)"
+    out="$(xcrun notarytool wait "$id" "${auth[@]}" --timeout "${remaining}s" --output-format json)" || true
+    echo "$out"
+    status="$(printf '%s' "$out" | plutil -extract status raw -o - - 2>/dev/null)" || status=''
+    case "$status" in
+      'In Progress'|'') ;;
+      *) break ;;
+    esac
+    (( attempt < 3 && deadline - SECONDS >= 180 )) || break
+    echo "notarytool returned no verdict (attempt $attempt); retrying in 60s" >&2
+    sleep 60
+  done
   if [[ "$status" != "Accepted" ]]; then
     if [[ -n "$id" ]]; then
       # Capped: the shared signer bounds a step's output at 256 KiB.
@@ -100,17 +118,18 @@ notarize() {
 # Stapling and validating both look the ticket up in Apple's CloudKit service, which can drop the
 # connection right after notarization (error 68), so retry the pair (package.sh).
 staple() {
-  local file="$1" attempt
-  for attempt in 1 2 3 4 5; do
+  local file="$1" attempt delay
+  for attempt in 1 2 3 4 5 6 7 8; do
     if xcrun stapler staple "$file" && xcrun stapler validate "$file"; then
       return
     fi
-    if [[ "$attempt" = 5 ]]; then
+    if [[ "$attempt" = 8 ]]; then
       echo "error: stapling $(basename "$file") failed after $attempt attempts" >&2
       exit 1
     fi
-    echo "stapling $(basename "$file") failed (attempt $attempt); retrying in $((attempt * 20))s" >&2
-    sleep $((attempt * 20))
+    delay=$((attempt * 30 > 120 ? 120 : attempt * 30))
+    echo "stapling $(basename "$file") failed (attempt $attempt); retrying in ${delay}s" >&2
+    sleep "$delay"
   done
 }
 
@@ -132,11 +151,11 @@ codesign --verify --strict --deep --verbose=2 "$CHECK"
 mac_nightly_check_signature "$(codesign -d --verbose=2 "$CHECK" 2>&1)" "$APPLE_TEAM_ID" \
   || mac_nightly_die 'the signed bundle is not the required Developer ID signature'
 mac_nightly_validate_staple "$CHECK" || mac_nightly_die 'no notarization ticket is stapled into the bundle'
-# spctl's lookup can lag a few seconds behind notarytool's "Accepted" (verify.sh).
-for attempt in 1 2 3 4 5; do
+# spctl's lookup can lag minutes behind notarytool's "Accepted" (verify.sh).
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
   assessment="$(spctl --assess --type execute -vv "$CHECK" 2>&1)" || true
   mac_nightly_check_assessment "$assessment" && break
-  [[ "$attempt" = 5 ]] || sleep 10
+  [[ "$attempt" = 10 ]] || sleep 30
 done
 printf '%s\n' "$assessment"
 mac_nightly_check_assessment "$assessment" || mac_nightly_die 'Gatekeeper does not accept the bundle as notarized'
