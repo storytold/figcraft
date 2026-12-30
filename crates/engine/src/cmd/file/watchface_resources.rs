@@ -12,6 +12,10 @@ use image::{ImageEncoder, RgbaImage};
 use std::{collections::BTreeSet, io};
 
 const SIDE: u32 = 466;
+const SQUARE_GRID: (u32, u32) = (SIDE, SIDE);
+// Authoring dimensions of the HWHD13 profile in the public resolution specification.
+// https://developer.huawei.com/consumer/en/doc/content/resolution-version-0000001252603441/
+const PORTRAIT_GRID: (u32, u32) = (408, 480);
 const MAX_NODES: usize = 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
@@ -175,7 +179,7 @@ fn validate_text_font(node: &Node) -> Result<()> {
     Ok(())
 }
 
-fn validate_frame(doc: &Document, page: NodeId, key: LayerIdentity) -> Result<()> {
+fn validate_frame(doc: &Document, page: NodeId, key: LayerIdentity, grids: &[(u32, u32)]) -> Result<(u32, u32)> {
     // Deliberately restrict this first native path to bounded vector/text documents. JSON counts
     // serialized metadata only; this is not a claim to bound every renderer allocation.
     if !doc.images.is_empty() || doc.ids().take(MAX_NODES + 1).count() > MAX_NODES {
@@ -188,12 +192,15 @@ fn validate_frame(doc: &Document, page: NodeId, key: LayerIdentity) -> Result<()
         || frame.parent != Some(page)
         || actual_page.children.iter().filter(|id| **id == key.id).count() != 1
         || !frame.visible
-        || frame.width != f64::from(SIDE)
-        || frame.height != f64::from(SIDE)
         || !translation(frame)
     {
         return Err(ResourceRenderError::FrameGeometry);
     }
+    let dimensions = grids
+        .iter()
+        .copied()
+        .find(|&(width, height)| frame.width == f64::from(width) && frame.height == f64::from(height))
+        .ok_or(ResourceRenderError::FrameGeometry)?;
     // Bounded walk, rejecting malformed links, cycles, live motion and context effects. Do not
     // silently render unsupported widgets, instances, masks, code/shader paints or media.
     let mut seen = BTreeSet::new();
@@ -237,39 +244,51 @@ fn validate_frame(doc: &Document, page: NodeId, key: LayerIdentity) -> Result<()
             return Err(ResourceRenderError::Budget);
         }
     }
-    Ok(())
+    Ok(dimensions)
 }
 
-fn decode_native(png: &[u8]) -> Result<RgbaImage> {
+fn decode_native(png: &[u8], dimensions: (u32, u32)) -> Result<RgbaImage> {
     if png.len() > MAX_PNG_BYTES {
         return Err(ResourceRenderError::Budget);
     }
     // Input is only our own bounded native renderer output, never user-supplied PNG bytes.
     let image = image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(|e| ResourceRenderError::Png(e.to_string()))?.to_rgba8();
-    if image.dimensions() != (SIDE, SIDE) {
+    if image.dimensions() != dimensions {
         return Err(ResourceRenderError::FrameGeometry);
     }
     Ok(image)
 }
 
-fn native_png(doc: &Document, id: NodeId) -> Result<Vec<u8>> {
+fn native_png(doc: &Document, id: NodeId, dimensions: (u32, u32)) -> Result<Vec<u8>> {
     let setting = settings(true);
     let prepared = doc.for_export();
     let area = export_area(&prepared, &[id], &setting).ok_or(ResourceRenderError::FrameGeometry)?;
-    if area.width() != f64::from(SIDE) || area.height() != f64::from(SIDE) || !area.x0.is_finite() || !area.y0.is_finite() {
+    let frame = prepared.node(id).ok_or(ResourceRenderError::FrameGeometry)?;
+    let [a, b, c, d, x, y] = prepared.world_transform(id).as_coeffs();
+    let (width, height) = (f64::from(dimensions.0), f64::from(dimensions.1));
+    // Check the exact local dimensions and forward-translated corners. Subtracting
+    // two floating-point page coordinates can perturb an otherwise exact size.
+    if frame.width != width
+        || frame.height != height
+        || [a, b, c, d] != [1., 0., 0., 1.]
+        || !x.is_finite()
+        || !y.is_finite()
+        || [area.x0, area.y0, area.x1, area.y1] != [x, y, x + width, y + height]
+    {
         return Err(ResourceRenderError::FrameGeometry);
     }
     let bytes = export_bytes_with(doc, &[id], &setting, 1.0).map_err(|e| ResourceRenderError::NativeExport(e.to_string()))?;
-    decode_native(&bytes)?;
+    decode_native(&bytes, dimensions)?;
     Ok(bytes)
 }
 
-/// Render a single explicit frame of an already-resolved immutable snapshot in the native
-/// 466×466 coordinate system. No mutable session, path, clipboard, plugin or vendor access.
+/// Render a single explicit frame of an already-resolved immutable snapshot at native
+/// 466×466 or 408×480 pixels. This alone does not enable portrait cell/ZIP export or
+/// certify a vendor format. No mutable session, path, clipboard, plugin or vendor access.
 pub fn render_watchface_frame(doc: &Document, page: NodeId, frame: LayerIdentity, mode: SampleMode) -> Result<RenderedFrameSample> {
-    validate_frame(doc, page, frame)?;
+    let dimensions = validate_frame(doc, page, frame, &[SQUARE_GRID, PORTRAIT_GRID])?;
     let generation = figcraft_text::layout_generation();
-    let png = native_png(doc, frame.id)?;
+    let png = native_png(doc, frame.id, dimensions)?;
     if figcraft_text::layout_generation() != generation {
         return Err(ResourceRenderError::FontChanged);
     }
@@ -305,7 +324,8 @@ pub fn render_opaque_watchface_cells(
     if bindings.is_empty() || bindings.len() > 5 {
         return Err(ResourceRenderError::Bindings);
     }
-    validate_frame(doc, page, frame)?;
+    // Cell geometry and the current resource kit are still square-only.
+    let dimensions = validate_frame(doc, page, frame, &[SQUARE_GRID])?;
     let generation = figcraft_text::layout_generation();
     let prepared = doc.for_export();
     let root_area = export_area(&prepared, &[frame.id], &settings(true)).ok_or(ResourceRenderError::FrameGeometry)?;
@@ -338,20 +358,20 @@ pub fn render_opaque_watchface_cells(
         }
         rects.push([x, y, right, bottom]);
     }
-    let png = native_png(doc, frame.id)?;
-    let full = decode_native(&png)?;
+    let png = native_png(doc, frame.id, dimensions)?;
+    let full = decode_native(&png, dimensions)?;
     let mut detached = doc.clone();
     for binding in bindings {
         detached.node_mut(binding.node.id).ok_or(ResourceRenderError::Identity(binding.node.id))?.visible = false;
     }
-    let background_png = native_png(&detached, frame.id)?;
-    let background = decode_native(&background_png)?;
+    let background_png = native_png(&detached, frame.id, dimensions)?;
+    let background = decode_native(&background_png, dimensions)?;
     let mut reconstructed = background.clone();
     let mut cells = Vec::with_capacity(bindings.len());
     for binding in bindings {
         let selected = detached.node_mut(binding.node.id).ok_or(ResourceRenderError::Identity(binding.node.id))?;
         selected.visible = true;
-        let isolated = decode_native(&native_png(&detached, frame.id)?)?;
+        let isolated = decode_native(&native_png(&detached, frame.id, dimensions)?, dimensions)?;
         detached.node_mut(binding.node.id).ok_or(ResourceRenderError::Identity(binding.node.id))?.visible = false;
         let patch = crop(&isolated, binding.cell);
         // Opaque baking intentionally avoids alpha-rounding / double-composition differences on
