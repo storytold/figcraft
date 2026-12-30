@@ -709,14 +709,10 @@ pub(crate) fn export_folder(path: &Path) -> Result<bool> {
     let entry = allow(parent, Access::Write)?.join(name);
     match std::fs::symlink_metadata(&entry) {
         Ok(meta) => {
-            #[cfg(windows)]
-            let linked = {
-                use std::os::windows::fs::MetadataExt;
-                meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
-            };
-            #[cfg(not(windows))]
-            let linked = meta.is_symlink();
-            if linked || !meta.is_dir() {
+            // Symbolic links, and on Windows junctions too (`is_symlink` is true for every
+            // name-surrogate reparse point); other reparse points, such as cloud-synced
+            // placeholder folders, are ordinary folders.
+            if meta.is_symlink() || !meta.is_dir() {
                 return Err(EngineError::Other(format!("{} is a link or not a folder", path.display())));
             }
             Ok(true)
