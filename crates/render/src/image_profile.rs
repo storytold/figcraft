@@ -108,14 +108,10 @@ fn from_icc(icc: &[u8]) -> Source {
 /// Most tags an ICC profile's tag table may list (real profiles hold a few dozen).
 const MAX_ICC_TAGS: usize = 1024;
 
-/// Whether the tag table of `icc` (a count at byte 128, then a signature, offset and size for each
-/// tag) is one the parser can read in time proportional to the profile: no signature twice, and the
-/// tags' sizes together at most a few times the profile's own (the red, green and blue curves may
-/// share one, and nothing else needs more). The parser reads every entry's data afresh, so a table
-/// of many entries over one large curve would otherwise multiply its work. A table that can't be
-/// read this way is left to the parser, which refuses it.
+/// Check the declared tag ranges and the total number of bytes before parsing the profile.
+/// Three color channels can share one curve.
 pub(crate) fn tag_table_is_sane(icc: &[u8]) -> bool {
-    let Some(count) = icc.get(128..132).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes) else { return true };
+    let Some(count) = icc.get(128..132).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes) else { return false };
     let Ok(count) = usize::try_from(count) else { return false };
     if count > MAX_ICC_TAGS {
         return false;
@@ -124,8 +120,13 @@ pub(crate) fn tag_table_is_sane(icc: &[u8]) -> bool {
     let mut total = 0u64;
     for i in 0..count {
         let at = 132 + i * 12;
-        let Some(entry) = icc.get(at..at + 12) else { return true };
+        let Some(entry) = icc.get(at..at + 12) else { return false };
         let size = u64::from(u32::from_be_bytes([entry[8], entry[9], entry[10], entry[11]]));
+        let offset = u64::from(u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]));
+        // Each tag needs a type signature and four reserved bytes.
+        if size < 8 || offset + size > icc.len() as u64 {
+            return false;
+        }
         total = total.saturating_add(size);
         if !seen.insert([entry[0], entry[1], entry[2], entry[3]]) {
             return false;
@@ -196,4 +197,15 @@ fn png_chunks(bytes: &[u8]) -> Source {
     let curve = ToneReprCurve::Parametric(vec![1.0 / gamma]);
     (p.red_trc, p.green_trc, p.blue_trc) = (Some(curve.clone()), Some(curve.clone()), Some(curve));
     managed(format!("Gamma {:.2}", 1.0 / gamma), p)
+}
+
+#[test]
+fn an_empty_icc_entry_uses_the_srgb_fallback() {
+    let mut icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    assert!(from_icc(&icc).profile.is_some());
+    icc[140..144].fill(0);
+    assert!(!tag_table_is_sane(&icc));
+    let source = from_icc(&icc);
+    assert!(source.name.is_none());
+    assert!(source.convert_u8(1, 1, false, &[20, 30, 40, 255], ColorProfile::Srgb).is_none());
 }
