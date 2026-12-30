@@ -9,7 +9,6 @@ use craft_ui::choice::Checkbox;
 use craft_ui::contract::{Bind, Props, Show};
 use craft_ui::display::{Elide, Text};
 use craft_ui::fonts::FontRef;
-use craft_ui::menu::MenuItem;
 use craft_ui::primitives::DocRun;
 use egui::{Color32, Response, TextStyle, TextWrapMode, Ui, Vec2, Widget, WidgetText};
 pub trait EditorUi {
@@ -30,45 +29,17 @@ impl EditorUi for Ui {
     fn check(&mut self, on: &mut bool, text: impl Into<WidgetText>) -> Response {
         let was = *on;
         let label = text.into().text().to_owned();
-        let height = self.spacing().interact_size.y;
-        let side = self.spacing().icon_width;
         let check = Checkbox::new(Bind::bound(on));
         let mut response = if label.is_empty() {
-            let (id, rect) = self.allocate_space(egui::vec2(side, height));
+            let (id, rect) = self.allocate_space(egui::vec2(self.spacing().icon_width, self.spacing().interact_size.y));
             check.id(id).show_at(self, rect).response
         } else {
-            let ink = if self.is_enabled() { self.visuals().text_color() } else { self.visuals().weak_text_color() };
-            let galley = self.painter().layout_no_wrap(label.clone(), TextStyle::Body.resolve(self.style()), ink);
-            let gap = self.spacing().icon_spacing.max(self.spacing().item_spacing.x);
-            let width = side + gap + galley.size().x.ceil();
-            let (id, rect) = self.allocate_space(egui::vec2(width, height));
-            let rtl = self.layout().prefer_right_to_left();
-            let (box_rect, label_rect, text_x) = if rtl {
-                let bx = egui::Rect::from_min_size(egui::pos2(rect.max.x - side, rect.min.y), egui::vec2(side, height));
-                let lx = egui::Rect::from_min_max(rect.min, egui::pos2(bx.min.x, rect.max.y));
-                (bx, lx, bx.min.x - gap - galley.size().x)
-            } else {
-                let bx = egui::Rect::from_min_size(rect.min, egui::vec2(side, height));
-                let lx = egui::Rect::from_min_max(egui::pos2(bx.max.x, rect.min.y), rect.max);
-                (bx, lx, bx.max.x + gap)
-            };
-            let mut response = check.id(id).label(label).show_at(self, box_rect).response;
-            let label_hit = self.interact(label_rect, id.with("label"), egui::Sense::CLICK);
-            if label_hit.clicked() && self.is_enabled() {
-                *on = !*on;
-                response.request_focus();
+            // Let Craft show and claim the label so the box and its text form one hit target
+            // with hover and press feedback over the whole width.
+            let mut response = check.label(label).show(self).response;
+            if response.interact_rect.is_positive() {
+                response.rect = response.rect.union(response.interact_rect);
             }
-            if self.is_rect_visible(rect) {
-                let start = egui::pos2(text_x, rect.center().y - galley.size().y * 0.5);
-                self.painter().galley(start, galley, ink);
-            }
-            self.ctx().accesskit_node_builder(label_hit.id, |node| {
-                node.set_hidden();
-                node.clear_label();
-            });
-            response = response.union(label_hit);
-            response.rect = rect;
-            response.interact_rect = rect.intersect(self.clip_rect());
             response
         };
         if was != *on {
@@ -160,11 +131,38 @@ impl Widget for Caption {
 
 const CAPTION_SIZE_CACHE_LIMIT: usize = 4096;
 
-#[derive(Clone)]
 struct CaptionSizeCache {
     revision: egui::epaint::text::FontCacheRevision,
     ppp: u32,
     sizes: std::collections::HashMap<(u64, usize, u32), Vec2>,
+    #[cfg(test)]
+    clones: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CaptionSizeCache {
+    fn new(revision: egui::epaint::text::FontCacheRevision, ppp: u32) -> Self {
+        Self {
+            revision,
+            ppp,
+            sizes: std::collections::HashMap::new(),
+            #[cfg(test)]
+            clones: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl Clone for CaptionSizeCache {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        self.clones.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            revision: self.revision.clone(),
+            ppp: self.ppp,
+            sizes: self.sizes.clone(),
+            #[cfg(test)]
+            clones: std::sync::Arc::clone(&self.clones),
+        }
+    }
 }
 
 enum PreparedCaption {
@@ -260,10 +258,9 @@ fn lookup_caption_size(ctx: &egui::Context, key: (u64, usize, u32)) -> Option<Ve
     let revision = ctx.fonts_mut(|fonts| fonts.cache_revision_and_mark_used());
     let ppp = ctx.pixels_per_point().to_bits();
     let id = egui::Id::unique("figcraft.controls.caption_sizes");
-    ctx.data(|d| {
-        d.get_temp::<CaptionSizeCache>(id)
-            .filter(|cache| cache.revision == revision && cache.ppp == ppp)
-            .and_then(|cache| cache.sizes.get(&key).copied())
+    ctx.data_mut(|d| {
+        let cache = d.get_temp_mut_or_insert_with(id, || CaptionSizeCache::new(revision.clone(), ppp));
+        if cache.revision == revision && cache.ppp == ppp { cache.sizes.get(&key).copied() } else { None }
     })
 }
 
@@ -272,8 +269,7 @@ fn store_caption_size(ctx: &egui::Context, key: (u64, usize, u32), size: Vec2) {
     let ppp = ctx.pixels_per_point().to_bits();
     let id = egui::Id::unique("figcraft.controls.caption_sizes");
     ctx.data_mut(|d| {
-        let cache =
-            d.get_temp_mut_or_insert_with(id, || CaptionSizeCache { revision: revision.clone(), ppp, sizes: std::collections::HashMap::new() });
+        let cache = d.get_temp_mut_or_insert_with(id, || CaptionSizeCache::new(revision.clone(), ppp));
         if cache.revision != revision || cache.ppp != ppp {
             cache.revision = revision;
             cache.ppp = ppp;
@@ -554,30 +550,7 @@ impl Widget for Action {
             size.x = size.x.min(ui.available_width());
         }
         let (id, rect) = ui.allocate_space(size.max(self.minimum));
-        if menu {
-            let mut item = MenuItem::new(craft_keymap::mnemonic::literal(&label)).id(id).no_icon(true);
-            if let Some(selected) = self.selected {
-                item = item.entry_checked(selected);
-            }
-            let ink = if ui.is_enabled() { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
-            let rtl = craft_ui::runtime::env::Env::of(ui).view().text_direction() == craft_i18n::Direction::Rtl;
-            let face = craft_ui::primitives::FacePaint::new(id.value(), move |cx, area| {
-                let x = if rtl { area.right() - text.size().x } else { area.left() };
-                let start = egui::pos2(x, rect.center().y - text.size().y * 0.5);
-                cx.painter.with_clip_rect(rect).galley(start, text.clone(), ink);
-            });
-            item = item.sample(craft_ui::list::ThumbAspect::SQUARE, face).sample_only();
-            let output = item.show_at(ui, rect);
-            let mut response = output.response;
-            response.rect = rect;
-            if elided {
-                response = response.on_hover_text(&label);
-            }
-            if response.enabled() && output.ran && !response.clicked() {
-                response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
-            }
-            response
-        } else if let Some(selected) = self.selected {
+        if let Some(selected) = self.selected {
             let mut button = Button::new(label.clone()).tight().id(id).selected(selected).variant(craft_theme::Variant::GHOST).painted("");
             if selected {
                 let fill = crate::theme::over(ui.visuals().selection.bg_fill, ui.visuals().panel_fill);
@@ -594,7 +567,7 @@ impl Widget for Action {
             response
         } else {
             let mut button = Button::new(label.clone()).tight().id(id).painted("");
-            if !self.frame {
+            if !self.frame || menu {
                 button = button.variant(craft_theme::Variant::GHOST);
             }
             if self.small {
@@ -602,7 +575,13 @@ impl Widget for Action {
             }
             let mut response = button.show_at(ui, rect).response;
             if ui.is_rect_visible(rect) {
-                let start = rect.center() - text.size() * 0.5;
+                let start = if menu {
+                    let rtl = craft_ui::runtime::env::Env::of(ui).view().text_direction() == craft_i18n::Direction::Rtl;
+                    let x = if rtl { rect.right() - pad.x - text.size().x } else { rect.left() + pad.x };
+                    egui::pos2(x, rect.center().y - text.size().y * 0.5)
+                } else {
+                    rect.center() - text.size() * 0.5
+                };
                 ui.painter().with_clip_rect(rect).galley(start, text, ui.style().interact(&response).text_color());
             }
             if elided {
@@ -1834,42 +1813,161 @@ mod tests {
         use super::EditorUi as _;
         use egui::accesskit::Role;
 
+        for dark in [false, true] {
+            let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+            app.session.prefs.theme = if dark { "dark" } else { "light" }.into();
+            app.ui.dark = dark;
+            let ctx = crate::framework::headless_context();
+            ctx.enable_accesskit();
+            crate::theme::apply(&ctx, if dark { crate::theme::Tokens::dark() } else { crate::theme::Tokens::light() });
+            let mut first = false;
+            let mut second = false;
+            let mut time = 0.0_f64;
+            let mut run = |events: Vec<Event>| {
+                time += 0.25;
+                app.before_input(&ctx);
+                let mut r1 = egui::Rect::NOTHING;
+                let input = egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 120.0))),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    r1 = ui.check(&mut first, "First option").rect;
+                    ui.check(&mut second, "Second option");
+                });
+                out.textures_delta.clear();
+                (r1, first, crate::live_tests::flat(&out.shapes), out.platform_output.accesskit_update)
+            };
+            let box_visual = |shapes: &[egui::Shape], r1: egui::Rect| -> Vec<(egui::Color32, egui::Color32)> {
+                let box_area = egui::Rect::from_min_size(r1.min, egui::vec2(24.0, r1.height())).expand(2.0);
+                shapes
+                    .iter()
+                    .filter_map(|s| match s {
+                        egui::Shape::Rect(r) if box_area.contains_rect(r.rect) && r.rect.width() >= 10.0 => Some((r.fill, r.stroke.color)),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let _ = run(vec![]);
+            let (r1, _, idle_shapes, _) = run(vec![Event::PointerMoved(egui::pos2(290.0, 110.0))]);
+            let label_pos = egui::pos2(r1.max.x - 8.0, r1.center().y);
+            assert!(label_pos.x > r1.min.x + 24.0, "label hit point must lie on the label text, not the box: {r1:?}");
+            run(vec![Event::PointerMoved(label_pos)]);
+            let (_, _, hovered_shapes, _) = run(vec![]);
+            run(vec![Event::PointerButton { pos: label_pos, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+            let (_, _, pressed_shapes, _) = run(vec![]);
+            let idle_box = box_visual(&idle_shapes, r1);
+            let hovered_box = box_visual(&hovered_shapes, r1);
+            let pressed_box = box_visual(&pressed_shapes, r1);
+            assert!(!idle_box.is_empty(), "dark={dark}: expected checkbox well shape");
+            assert_ne!(hovered_box, idle_box, "dark={dark}: hovering the checkbox label must change the box visual state");
+            assert_ne!(pressed_box, hovered_box, "dark={dark}: pressing the checkbox label must show pressed feedback on the box");
+            assert_ne!(pressed_box, idle_box, "dark={dark}: pressing the checkbox label must differ from idle");
+
+            let (_, toggled, _, _) =
+                run(vec![Event::PointerButton { pos: label_pos, button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+            assert!(toggled, "dark={dark}: clicking the checkbox label must toggle the checkbox");
+
+            // Tab reaches the first checkbox, and a single further Tab lands directly on the second
+            // checkbox (proving one Tab stop per checkbox with no phantom label stop).
+            let press =
+                |key| [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+            run(press(egui::Key::Tab).into());
+            let (_, _, _, tree) = run(vec![]);
+            let tree = tree.expect("AccessKit tree");
+            let (_, focused_first) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).expect("focused first checkbox");
+            assert_eq!((focused_first.role(), focused_first.label()), (Role::CheckBox, Some("First option")));
+
+            run(press(egui::Key::Tab).into());
+            let (_, _, _, tree) = run(vec![]);
+            let tree = tree.expect("AccessKit tree");
+            let (_, focused_second) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).expect("focused second checkbox");
+            assert_eq!((focused_second.role(), focused_second.label()), (Role::CheckBox, Some("Second option")));
+        }
+    }
+
+    #[test]
+    fn caption_size_lookup_does_not_clone_the_cache() {
+        use super::EditorUi as _;
+        use std::sync::atomic::Ordering;
+
         let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
         let ctx = crate::framework::headless_context();
-        ctx.enable_accesskit();
         crate::theme::apply(&ctx, crate::theme::Tokens::light());
-        let mut first = false;
-        let mut second = false;
-        let mut run = |events: Vec<Event>| {
+        // Warm fonts and populate the cache with many entries.
+        let mut frame = |draw: &mut dyn FnMut(&mut egui::Ui)| {
             app.before_input(&ctx);
-            let mut r1 = egui::Rect::NOTHING;
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 120.0))),
-                events,
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(input, |ui| {
-                r1 = ui.check(&mut first, "First option").rect;
-                ui.check(&mut second, "Second option");
-            });
+            let input =
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 120.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, draw);
             out.textures_delta.clear();
-            (r1, first, out.platform_output.accesskit_update)
         };
-        let (r1, _, _) = run(vec![]);
-        let label_pos = egui::pos2(r1.max.x - 8.0, r1.center().y);
-        run(vec![Event::PointerMoved(label_pos)]);
-        run(vec![Event::PointerButton { pos: label_pos, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
-        let (_, toggled, _) =
-            run(vec![Event::PointerButton { pos: label_pos, button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
-        assert!(toggled, "clicking the checkbox label must toggle the checkbox");
+        frame(&mut |_| {});
+        for i in 0..256u64 {
+            super::store_caption_size(&ctx, (i, 12, 200.0_f32.to_bits()), egui::vec2(80.0, 14.0));
+        }
+        let id = egui::Id::unique("figcraft.controls.caption_sizes");
+        let clones = ctx.data_mut(|d| {
+            let cache: &mut super::CaptionSizeCache = d.get_temp_mut_or_insert_with(id, || panic!("caption cache should already exist"));
+            std::sync::Arc::clone(&cache.clones)
+        });
+        assert_eq!(clones.load(Ordering::Relaxed), 0, "populating the cache must not clone it");
 
-        // Tab once from the first checkbox must land directly on the second checkbox (not a phantom label stop).
-        let press =
-            |key| [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
-        run(press(egui::Key::Tab).into());
-        let (_, _, tree) = run(vec![]);
-        let tree = tree.expect("AccessKit tree");
-        let (_, focused) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).expect("focused second checkbox");
-        assert_eq!((focused.role(), focused.label()), (Role::CheckBox, Some("Second option")));
+        for round in 0..4 {
+            for i in 0..256u64 {
+                assert_eq!(super::lookup_caption_size(&ctx, (i, 12, 200.0_f32.to_bits())), Some(egui::vec2(80.0, 14.0)), "round {round} key {i}");
+            }
+        }
+        // Also exercise repeated visible + offscreen captions across multiple frames.
+        for _ in 0..4 {
+            frame(&mut |ui| {
+                egui::ScrollArea::vertical().max_height(80.0).show(ui, |ui| {
+                    for i in 0..24 {
+                        ui.caption(format!("Cached caption row {i}"));
+                    }
+                });
+            });
+        }
+        assert_eq!(clones.load(Ordering::Relaxed), 0, "repeated caption size lookups must never clone the cache map");
+    }
+
+    #[test]
+    fn page_context_menu_items_paint_hover_fill_in_both_themes() {
+        use serde_json::json;
+
+        for theme in ["light", "dark"] {
+            let (mut h, _) = Harness::new();
+            h.app.session.prefs.theme = theme.into();
+            h.app.session.execute("page.add", &json!({"name": "Second Page"})).unwrap();
+            h.app.ui.left_tab = crate::LeftTab::File;
+            h.app.ui.left_collapsed = false;
+            h.app.ui.pages_open = true;
+            let shapes = h.frames(4);
+            let page_pos = text_center(&shapes, "Second Page");
+            // Open the page context menu via right-click.
+            h.frame(vec![
+                Event::PointerMoved(page_pos),
+                Event::PointerButton { pos: page_pos, button: PointerButton::Secondary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ]);
+            h.frame(vec![Event::PointerButton { pos: page_pos, button: PointerButton::Secondary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+            // Settle popup fade-in with pointer away from all menu rows.
+            let away = egui::pos2(1400.0, 850.0);
+            for _ in 0..30 {
+                h.frame(vec![Event::PointerMoved(away)]);
+            }
+            let t = crate::theme::Tokens::get(&h.ctx);
+            let has_hover_fill = |shapes: &[egui::Shape], pos: egui::Pos2| {
+                shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.rect.contains(pos) && r.fill == t.menu_hover))
+            };
+            let idle_shapes = crate::live_tests::flat(&h.frame_output(vec![]).shapes);
+            for label in ["Rename page", "Duplicate page", "Copy link to page", "Set as opening page", "Delete page"] {
+                let pos = text_center(&idle_shapes, label);
+                assert!(!has_hover_fill(&idle_shapes, pos), "{theme}: {label} must not show hover fill when pointer is away");
+                let hovered_shapes = crate::live_tests::flat(&h.frame_output(vec![Event::PointerMoved(pos)]).shapes);
+                assert!(has_hover_fill(&hovered_shapes, pos), "{theme}: hovering {label} must paint menu_hover fill");
+            }
+        }
     }
 }

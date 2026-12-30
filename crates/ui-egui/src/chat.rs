@@ -2063,8 +2063,8 @@ impl Chat {
                             }
                             ui.rule();
                             let check = check_mark(self.agents.review, tr("Always check with a screenshot"));
-                            let resp = ui.add(crate::controls::Action::new(check).frame(false));
-                            a11y::toggle(&resp, tr("Always check with a screenshot"), self.agents.review);
+                            let resp = crate::right::menu_row(ui, &check, "", 0.0, |_, _, _| {});
+                            a11y::menu_item(&resp, tr("Always check with a screenshot"), "", Some(self.agents.review));
                             if resp
                                 .on_hover_text(tr(
                                     "On: after every answer that changed the canvas, the agent takes a screenshot, compares it with the request and fixes what is off (one more request). Off: it takes one only when it decides to.",

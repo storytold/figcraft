@@ -613,26 +613,26 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 ui.data_mut(|d| d.insert_temp(page_rename_start_id(), true));
             }
             crate::right::context_popup(&resp).show(|ui| {
-                if ui.action(tr("Rename page")).clicked() {
+                if crate::right::menu_item(ui, tr("Rename page"), "") {
                     if !crate::menus::dev_mode_refuses(app, "page.rename") {
                         app.ui.rename_page = Some((id, name.clone()));
                         ui.data_mut(|d| d.insert_temp(page_rename_start_id(), true));
                     }
                     ui.close();
                 }
-                if ui.action(tr("Duplicate page")).clicked() {
+                if crate::right::menu_item(ui, tr("Duplicate page"), "") {
                     if !crate::menus::dev_mode_refuses(app, "page.duplicate") {
                         app.run("page.duplicate", json!({"id": id}));
                     }
                     ui.close();
                 }
                 // Copy link to page (#2379); a divider can't be linked.
-                if !divider && ui.action(tr("Copy link to page")).clicked() {
+                if !divider && crate::right::menu_item(ui, tr("Copy link to page"), "") {
                     crate::menus::copy_link(app, id);
                     ui.close();
                 }
                 // The page the file opens on, for everyone (#1817); a divider can't be one.
-                if !divider && ui.action(tr("Set as opening page")).clicked() {
+                if !divider && crate::right::menu_item(ui, tr("Set as opening page"), "") {
                     if !crate::menus::dev_mode_refuses(app, "page.setOpening") {
                         app.run("page.setOpening", json!({"id": id}));
                     }
@@ -647,7 +647,7 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                     }
                     ui.close();
                 }
-                if ui.action(tr("Delete page")).clicked() {
+                if crate::right::menu_item(ui, tr("Delete page"), "") {
                     if !crate::menus::dev_mode_refuses(app, "page.delete") {
                         delete_page(app, id);
                     }
