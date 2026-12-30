@@ -615,7 +615,14 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
         }
         if let NodeKind::Vector { network } = &mut n.kind {
             network.scale(k, k);
-            network.regions.iter_mut().filter_map(|r| r.fills.as_mut()).for_each(&tiles);
+            for region in &mut network.regions {
+                region.fills.iter_mut().for_each(&tiles);
+                // The region's paint box grows as the layer's does, not its units: the tiles scaled above.
+                if let Some(frame) = &mut region.paint_space {
+                    (frame.width, frame.height) = (frame.width * k, frame.height * k);
+                    frame.transform *= figcraft_geom::Affine::scale(1.0 / k);
+                }
+            }
             for v in &mut network.vertices {
                 v.radius *= k;
             }

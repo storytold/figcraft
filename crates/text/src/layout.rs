@@ -2118,7 +2118,7 @@ fn add_ellipsis(out: &mut TextLayout, wrap: Option<f64>) {
 const MIN_SIZE: f64 = 1e-3;
 
 fn sanitize_size(s: f64) -> f64 {
-    if s.is_finite() { s.clamp(MIN_SIZE, 5000.0) } else { 12.0 }
+    if s.is_finite() { s.clamp(MIN_SIZE, figcraft_doc::MAX_DRAWN_SIZE) } else { 12.0 }
 }
 
 /// A character drawn as a colour emoji by default: flags and the pictograph blocks.

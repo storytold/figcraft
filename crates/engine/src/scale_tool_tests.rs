@@ -280,3 +280,34 @@ fn scale_node_scales_vector_point_corner_radius() {
         assert_eq!(vx.radius, 20.0, "corner radius scaled with the layer");
     }
 }
+
+/// A flattened shape keeps a paint box for each region: its tiles grow once, wherever the paint is.
+#[test]
+fn scaling_a_flattened_shape_scales_its_tiles_once() {
+    use figcraft_color::{ImageScaleMode, Paint, PaintKind};
+    use figcraft_geom::Affine;
+    // Where the tile of the last region starts in the layer, and its size there.
+    let tile_of = |s: &Session, id: NodeId| {
+        let n = s.doc().unwrap().node(id).unwrap();
+        let NodeKind::Vector { network } = &n.kind else { panic!("not a vector") };
+        let region = network.regions.last().unwrap();
+        let paint = &region.fills.as_ref().unwrap_or(&n.fills)[0];
+        let PaintKind::Image(img) = &paint.kind else { panic!("not an image") };
+        region.paint_frame(n.width, n.height).2 * Affine::new(img.tile_transform) * Affine::scale(img.scale)
+    };
+    for beside_a_solid in [true, false] {
+        let mut s = Session::new();
+        let mut ids = if beside_a_solid { vec![rect(&mut s, 0.0, 0.0, 50.0, 50.0)] } else { vec![] };
+        let tiled = rect(&mut s, 60.0, 10.0, 80.0, 40.0);
+        let mut paint = Paint::image("picture", ImageScaleMode::Tile);
+        let PaintKind::Image(img) = &mut paint.kind else { panic!("not an image") };
+        (img.scale, img.tile_transform[4]) = (0.5, 3.0);
+        s.doc_mut().unwrap().get_mut(tiled).unwrap().fills = vec![paint];
+        ids.push(tiled);
+        let flat = id_of(&ex(&mut s, "vector.flatten", json!({"ids": ids}))["id"]).unwrap();
+        let before = tile_of(&s, flat);
+        ex(&mut s, "transform.scale", json!({"ids": [flat], "factor": 2}));
+        let (after, wanted) = (tile_of(&s, flat).as_coeffs(), (Affine::scale(2.0) * before).as_coeffs());
+        assert!(after.iter().zip(wanted).all(|(a, b)| near(*a, b)), "beside a solid {beside_a_solid}: {after:?}, wanted {wanted:?}");
+    }
+}

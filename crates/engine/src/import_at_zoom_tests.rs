@@ -105,15 +105,16 @@ const TEXT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" heigh
     <pattern id="p" patternUnits="userSpaceOnUse" width="4" height="4"><rect width="2" height="4" fill="#f00"/></pattern>
     <text x="10" y="20" font-size="12" text-decoration="underline"><tspan fill="#000">Plain</tspan><tspan fill="url(#p)">Dots</tspan></text></svg>"##;
 
-/// The text of `TEXT` on the screen at `zoom`: the size of its glyphs, the length and thickness of its
+/// The text of `TEXT`, at `size`, on the screen at `zoom`: the size of its glyphs, the length and thickness of its
 /// underline, the scale of its pattern, and where its glyphs start in the import.
-fn text_on_the_screen(zoom: f64, replaces: bool) -> ([f64; 5], figcraft_geom::Vec2) {
+fn text_on_the_screen(zoom: f64, size: f64, replaces: bool) -> ([f64; 5], figcraft_geom::Vec2) {
     let mut s = session(true, zoom);
+    let text = TEXT.replace("font-size=\"12\"", &format!("font-size=\"{size}\""));
     if replaces {
         let rect = s.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap()["id"].clone();
-        s.execute("edit.pasteReplace", &json!({"svg": TEXT, "ids": [rect]})).unwrap();
+        s.execute("edit.pasteReplace", &json!({"svg": text, "ids": [rect]})).unwrap();
     } else {
-        let data = base64::engine::general_purpose::STANDARD.encode(TEXT);
+        let data = base64::engine::general_purpose::STANDARD.encode(text);
         s.execute("file.import", &json!({"name": "text.svg", "data": data})).unwrap();
     }
     let doc = s.doc().unwrap();
@@ -128,16 +129,17 @@ fn text_on_the_screen(zoom: f64, replaces: bool) -> ([f64; 5], figcraft_geom::Ve
     ([ink.width(), ink.height(), underline.width(), underline.height(), scale].map(|v| v * zoom), start * zoom)
 }
 
-/// Text far smaller than a canvas unit keeps its glyphs, underline and pattern in proportion.
+/// Text far smaller than a canvas unit, or larger than any size to type in, keeps its glyphs, underline and pattern in proportion.
 #[test]
 fn imported_text_looks_the_same_at_every_zoom() {
-    for replaces in [false, true] {
-        let (expected, place) = text_on_the_screen(1.0, replaces);
-        for zoom in [0.5, 64.0, 128.0] {
-            let (shown, at) = text_on_the_screen(zoom, replaces);
+    for (size, zoom) in [(12.0, 0.5), (12.0, 64.0), (12.0, 128.0), (200.0, 0.02)] {
+        for replaces in [false, true] {
+            let (expected, place) = text_on_the_screen(1.0, size, replaces);
+            let (shown, at) = text_on_the_screen(zoom, size, replaces);
+            let case = format!("size {size} at {zoom}, replacing {replaces}");
             let same = shown.iter().zip(expected).all(|(a, b)| (a - b).abs() <= 0.02 * b);
-            assert!(same, "at {zoom}, replacing {replaces}: {shown:?}, at 100% {expected:?}");
-            assert!((at - place).hypot() < 1.0, "at {zoom}, replacing {replaces}: starts at {at:?}, at 100% {place:?}");
+            assert!(same, "{case}: {shown:?}, at 100% {expected:?}");
+            assert!((at - place).hypot() < 1.0, "{case}: starts at {at:?}, at 100% {place:?}");
         }
     }
 }
