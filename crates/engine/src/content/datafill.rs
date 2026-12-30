@@ -179,6 +179,11 @@ fn fill_layers(s: &mut Session, copy: NodeId, (key, value): (&str, &Value), miss
     }
     // `fit: true` or `{maxLines?, minSize?, orphans?}`: size the text to its box.
     if let Some(f) = fit.filter(|_| !texts.is_empty()) {
+        // The copy keeps its box and never grows past its source: `text.fit` takes more than this.
+        const TAKES: [&str; 3] = ["maxLines", "minSize", "orphans"];
+        if let Some(k) = f.as_object().and_then(|o| o.keys().find(|k| !TAKES.contains(&k.as_str()))) {
+            return Err(bad(CMD, format!("unknown key `{k}` in `fit` (it takes {})", TAKES.join(", "))));
+        }
         let mut params = if f.is_object() { f } else { json!({}) };
         params["ids"] = json!(texts);
         s.execute("text.fit", &params)?;

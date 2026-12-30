@@ -473,6 +473,25 @@ pub(crate) fn scale_fits(doc: &Document, id: NodeId, k: f64) -> bool {
     })
 }
 
+/// Scale a text style's lengths by `k`: the font size, and the line height, letter spacing and
+/// decoration measures given in pixels.
+pub(crate) fn scale_text_style(st: &mut TextStyle, k: f64) {
+    st.font_size *= k;
+    if let LineHeight::Pixels(v) = &mut st.line_height {
+        *v *= k;
+    }
+    if let LetterSpacing::Pixels(v) = &mut st.letter_spacing {
+        *v *= k;
+    }
+    st.set_look(|l| {
+        for m in [&mut l.thickness, &mut l.offset] {
+            if let LineHeight::Pixels(v) = m {
+                *v *= k;
+            }
+        }
+    });
+}
+
 /// Scale a node and everything in it uniformly (the Scale tool): sizes and positions (whatever
 /// the children's constraints), strokes, effects, radii, auto layout spacing, min/max sizes,
 /// layout grids, ruler guides, tiled images and text sizes.
@@ -584,25 +603,9 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
             }
         }
         if let NodeKind::Text(t) = &mut n.kind {
-            let scale = |st: &mut TextStyle| {
-                st.font_size *= k;
-                if let LineHeight::Pixels(v) = &mut st.line_height {
-                    *v *= k;
-                }
-                if let LetterSpacing::Pixels(v) = &mut st.letter_spacing {
-                    *v *= k;
-                }
-                st.set_look(|l| {
-                    for m in [&mut l.thickness, &mut l.offset] {
-                        if let LineHeight::Pixels(v) = m {
-                            *v *= k;
-                        }
-                    }
-                });
-            };
-            scale(&mut t.style);
+            scale_text_style(&mut t.style, k);
             for r in &mut t.runs {
-                scale(&mut r.style);
+                scale_text_style(&mut r.style, k);
             }
             t.paragraph_spacing *= k;
             t.paragraph_indent *= k;

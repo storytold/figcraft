@@ -367,6 +367,23 @@ created ([Step references](mcp.md#step-references) has the rules):
 ]
 ```
 
+A headline as large as its box, with no measuring loop: `fit` on a text sets the largest font size
+that fits its `width` and `height`, and `text.fit` does the same for texts that exist, here with one
+size for both cards ([Filling copies with data](mcp.md#filling-copies-with-data) has the options):
+
+```json
+[
+  {"command": "node.create", "as": "cards", "params": {"type": "frame", "name": "Cards", "width": 700, "height": 300, "children": [
+    {"type": "text", "text": "Our daily bread", "x": 30, "y": 20, "width": 640, "height": 90, "fit": {"maxLines": 1}},
+    {"type": "text", "text": "Rye", "x": 30, "y": 140, "width": 300},
+    {"type": "text", "text": "Sourdough with walnuts", "x": 370, "y": 140, "width": 300}
+  ]}},
+  {"command": "text.fit", "params": {"ids": [{"$ref": "cards", "field": "children/1/id"}, {"$ref": "cards", "field": "children/2/id"}], "height": 120, "same": true}}
+]
+```
+
+The results say which size was chosen, and `warnings` names a text that doesn't fit even at `minSize`.
+
 The result lines are printed once the script is through, so none of them reports work a later step
 took back. Then each character the document's text draws in another font than its installed family
 and style is a `warning:` line on stderr, as `info` describes it (none when the script closed the
