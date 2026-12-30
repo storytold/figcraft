@@ -542,12 +542,18 @@ fn cached_stroke_outline(n: &Node, path: &BezPath, closed: bool) -> Arc<BezPath>
 /// Visible edge outlines and the colour that fills each one. An inherited
 /// colour keeps the layer's complete paint stack, including its style link.
 pub fn segment_areas(n: &Node) -> Option<impl Iterator<Item = (BezPath, Option<figcraft_color::Color>)>> {
+    segment_areas_with_bound_paint(n, false)
+}
+
+/// Keep regions of a bound stroke in an editable outline even if its
+/// current paint is transparent. Ordinary rendering uses [`segment_areas`].
+pub fn segment_areas_with_bound_paint(n: &Node, bound: bool) -> Option<impl Iterator<Item = (BezPath, Option<figcraft_color::Color>)>> {
     let NodeKind::Vector { network } = &n.kind else { return None };
     if !network.has_segment_strokes() {
         return None;
     }
     let net = figcraft_doc::geometry::drawn_network(network, n.corners.smoothing);
-    let groups = figcraft_pathops::segment_outlines(&net, &n.stroke, n.has_inherited_stroke_paint());
+    let groups = figcraft_pathops::segment_outlines(&net, &n.stroke, bound || n.has_inherited_stroke_paint());
     Some(groups.into_iter().filter(|(_, area)| !area.elements().is_empty()).map(|(style, area)| (area, style.and_then(|s| s.color))))
 }
 

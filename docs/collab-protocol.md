@@ -169,9 +169,12 @@ Every synced thing is an **object** with an id, a type and a set of **properties
   server rejects the batch and returns the current property. This also applies
   when the same batch then deletes the vector, including on a shared branch.
   The server also rejects a merge or an update from main when an older
-  editor would introduce a vector without the edge strokes it has on the
-  source side. An editor that announces the capability can deliberately
-  clear the strokes. Older servers lack this guard.
+  editor would lose the source vector's edge strokes, even when both sides
+  already have that vector. A merge reaches main as ordinary changes.
+  While an active branch holds a styled version of a vector, this guard
+  can therefore also block an older editor's local replacement of that
+  vector on main. Other properties remain editable. An editor that announces
+  the capability can deliberately clear the strokes. Older servers lack this guard.
 
   When an older editor undoes a deletion, the server restores the edge settings
   before broadcasting the vector. It remembers them with the deleted layer's

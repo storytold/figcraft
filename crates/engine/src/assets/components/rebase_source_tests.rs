@@ -81,6 +81,61 @@ fn segment_stroke_instance_overrides_survive_a_main_rebuild() {
 }
 
 #[test]
+fn segment_stroke_rebuild_keeps_the_weight_of_a_resized_instance() {
+    use figcraft_doc::{Constraints, HConstraint, SegmentStroke, VConstraint, VectorNetwork};
+    use figcraft_geom::Point;
+
+    let mut doc = Document::new("Resized icon");
+    let page = doc.first_page().unwrap();
+    let main = component(&mut doc, page, "Icon");
+    let mut net = VectorNetwork::from_points(&[Point::ZERO, Point::new(20.0, 20.0)], false);
+    let ink = Some(SegmentStroke { color: None, weight: Some(6.0) });
+    net.segments[0].stroke = ink;
+    let path = add(&mut doc, main, NodeKind::Vector { network: net.into() }, "Path");
+    doc.get_mut(path).unwrap().constraints = Constraints { horizontal: HConstraint::Scale, vertical: VConstraint::Scale };
+    let inst = instance(&mut doc, main, page, "Copy");
+    let copy = doc.get(inst).unwrap().children[0];
+    let edge = |doc: &Document| {
+        let NodeKind::Vector { network } = &doc.get(copy).unwrap().kind else { panic!() };
+        network.segments[0].stroke
+    };
+    for explicit in [false, true] {
+        let mut doc = doc.clone();
+        if explicit {
+            crate::cmd::arrange::scale_node(&mut doc, inst, 2.0).unwrap();
+        }
+        let before = doc.clone();
+        if explicit {
+            // An editor can set the weight back to the main's after scaling.
+            let NodeKind::Vector { network } = &mut doc.get_mut(copy).unwrap().kind else { panic!() };
+            network.segments[0].stroke = ink;
+        } else {
+            // A resize through Scale constraints leaves the ink alone.
+            crate::cmd::props::resize_node(&mut doc, inst, 40.0, 40.0).unwrap();
+        }
+        assert_eq!(doc.get(copy).unwrap().width, 2.0 * doc.get(path).unwrap().width);
+        assert_eq!(edge(&doc), ink);
+
+        // An import without source links and a live edit reach the same appearance.
+        let mut imported = doc.clone();
+        imported.get_mut(copy).unwrap().source = None;
+        rebase_instance(&mut imported, inst);
+        assert_eq!(imported.get(copy).unwrap().source, Some(path));
+        sync_after_edit(&mut doc, &before, &[inst, copy], &BTreeSet::new());
+        for mut rebuilt in [imported, doc] {
+            sync_instance(&mut rebuilt, inst);
+            assert_eq!(edge(&rebuilt), ink);
+            sync_instance(&mut rebuilt, inst);
+            assert_eq!(edge(&rebuilt), ink, "the next rebuild is also stable");
+            let before = rebuilt.clone();
+            rebuilt.get_mut(copy).unwrap().overrides.remove("segmentStrokes");
+            sync_after_edit(&mut rebuilt, &before, &[copy], &BTreeSet::new());
+            assert_eq!(edge(&rebuilt).unwrap().weight, Some(12.0), "reset takes the scaled weight again");
+        }
+    }
+}
+
+#[test]
 fn segment_stroke_scale_alone_does_not_override_main_edits() {
     use figcraft_doc::{SegmentStroke, VectorNetwork};
     use figcraft_geom::Point;

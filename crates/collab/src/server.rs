@@ -1141,8 +1141,17 @@ impl Server {
         let applied = next.apply(changes, Mode::Strict)?;
         // The merge arrives as ordinary changes, without a source branch id.
         // A local restoration has already used main's own deletion record.
-        let from_branch =
-            |id| !self.deleted.contains(&id) && self.branches.iter().any(|b| Self::styled_vector(&b.head, id) || Self::styled_vector(&b.base, id));
+        let from_branch = |id| {
+            if self.deleted.contains(&id) {
+                return false;
+            }
+            // Only an active branch can merge into an existing layer. For a
+            // creation keep checking all the branches that can supply its id.
+            let existing = self.state.document().contains(id);
+            self.branches
+                .iter()
+                .any(|b| (!existing || b.status == BranchStatus::Active) && (Self::styled_vector(&b.head, id) || Self::styled_vector(&b.base, id)))
+        };
         if self.loses_segment_strokes(from, &self.state, &next, changes, &applied, from_branch) {
             return Err(Error::Invalid("Update FigCraft to edit a vector with per-segment strokes.".into()));
         }
@@ -1577,17 +1586,13 @@ impl Server {
                 None => applied.deleted_guids.contains_key(&id) && !applied.deleted_strokes.contains(id),
                 _ => false,
             };
-            unstyled && (Self::styled_vector(before, id) || (!before.document().contains(id) && styled_source(id)))
+            // A transfer onto an existing, plain vector sends Set(Kind).
+            // Its only copy of the edge settings may be on the source side.
+            unstyled && (Self::styled_vector(before, id) || styled_source(id))
         })
     }
 
-    fn apply_branch(
-        &self,
-        from: u32,
-        replica: &Replica,
-        changes: &[Change],
-        restorations: Option<&BTreeMap<NodeId, NodeGuid>>,
-    ) -> Option<(Replica, Applied)> {
+    fn apply_branch(&self, from: u32, replica: &Replica, changes: &[Change], styled_source: impl Fn(NodeId) -> bool) -> Option<(Replica, Applied)> {
         for c in changes {
             if matches!(c, Change::Put { entry: Entry::Image(_), .. }) {
                 let mut probe = replica.clone();
@@ -1596,10 +1601,7 @@ impl Server {
         }
         let mut next = replica.clone();
         let applied = next.apply(changes, Mode::Lenient).ok()?;
-        // A local Undo on the branch uses the style recorded at deletion,
-        // even if the editor cleared it and main still paints this edge.
-        let from_main = |id| !restorations.is_some_and(|saved| saved.contains_key(&id)) && Self::styled_vector(&self.state, id);
-        if self.loses_segment_strokes(from, replica, &next, changes, &applied, from_main) {
+        if self.loses_segment_strokes(from, replica, &next, changes, &applied, styled_source) {
             return None;
         }
         next.check(&applied.touched).ok()?;
@@ -1627,7 +1629,8 @@ impl Server {
         if name.is_empty() {
             return self.branch_reject(from, &id, "branch name can't be empty");
         }
-        let Some((base, base_applied)) = self.apply_branch(from, &self.state, &base_diff, None) else {
+        let from_main = |id| Self::styled_vector(&self.state, id);
+        let Some((base, base_applied)) = self.apply_branch(from, &self.state, &base_diff, from_main) else {
             return self.branch_reject(from, &id, "branch base couldn't be applied");
         };
         if self.branch_entries_ok(from, self.state.document(), &base_diff, base.document(), &[], None).is_none()
@@ -1635,7 +1638,7 @@ impl Server {
         {
             return self.branch_reject(from, &id, "branch uses an id outside your id space");
         }
-        let Some((head, head_applied)) = self.apply_branch(from, &base, &head_diff, None) else {
+        let Some((head, head_applied)) = self.apply_branch(from, &base, &head_diff, from_main) else {
             return self.branch_reject(from, &id, "branch edits couldn't be applied");
         };
         if self.branch_entries_ok(from, base.document(), &head_diff, head.document(), &[self.state.document()], None).is_none() {
@@ -1717,7 +1720,11 @@ impl Server {
         {
             return self.branch_reject(from, id, e.to_string());
         }
-        let Some((next, captured)) = self.apply_branch(from, &branch.head, &changes, Some(&branch.head_deleted_guids)) else {
+        // Local edits use the branch's own layers and Undo records, even
+        // when main paints the same path differently.
+        let from_main =
+            |id| !branch.head.document().contains(id) && !branch.head_deleted_guids.contains_key(&id) && Self::styled_vector(&self.state, id);
+        let Some((next, captured)) = self.apply_branch(from, &branch.head, &changes, from_main) else {
             return self.branch_reject(from, id, "branch edit couldn't be applied");
         };
         let existing: Vec<&Document> = [self.state.document(), branch.base.document()].into_iter().chain(versions).collect();
@@ -1804,10 +1811,11 @@ impl Server {
         {
             return self.branch_reject(from, id, e.to_string());
         }
-        let Some((next_base, base_applied)) = self.apply_branch(from, &branch.base, &base_changes, None) else {
+        let from_main = |id| Self::styled_vector(&self.state, id);
+        let Some((next_base, base_applied)) = self.apply_branch(from, &branch.base, &base_changes, from_main) else {
             return self.branch_reject(from, id, "branch base update couldn't be applied");
         };
-        let Some((next_head, head_applied)) = self.apply_branch(from, &branch.head, &head_changes, None) else {
+        let Some((next_head, head_applied)) = self.apply_branch(from, &branch.head, &head_changes, from_main) else {
             return self.branch_reject(from, id, "branch head update couldn't be applied");
         };
         if self
@@ -2057,7 +2065,8 @@ impl Server {
         if !self.branch_node_ids_ok(from, &v.diff, &existing, Some(&b.deleted)) {
             return reject("the version uses a node id outside your id space");
         }
-        let Some((doc, _)) = self.apply_branch(from, &b.base, &v.diff, None) else {
+        let from_main = |id| !b.base.document().contains(id) && Self::styled_vector(&self.state, id);
+        let Some((doc, _)) = self.apply_branch(from, &b.base, &v.diff, from_main) else {
             return reject("the version couldn't be applied");
         };
         if self.branch_entries_ok(from, b.base.document(), &v.diff, doc.document(), &existing, Some(&b.removed)).is_none() {

@@ -76,6 +76,14 @@ pub(super) fn same_edges(a: &figcraft_doc::VectorNetwork, b: &figcraft_doc::Vect
     a.segments.len() == b.segments.len() && a.segments.iter().zip(&b.segments).all(|(x, y)| (x.a, x.b) == (y.a, y.b))
 }
 
+/// Equal edge settings that a change of scale would make different.
+/// An inherited or zero width stays with the layer or stays zero.
+pub(super) fn same_explicit_weights(copy: &Node, main: &Node) -> bool {
+    let (NodeKind::Vector { network: x }, NodeKind::Vector { network: y }) = (&copy.kind, &main.kind) else { return false };
+    x.segments.iter().any(|s| s.stroke.and_then(|p| p.weight).is_some_and(|w| w > 0.0))
+        && (x.ptr_eq(y) || (same_edges(x, y) && x.segments.iter().zip(&y.segments).all(|(s, t)| s.stroke == t.stroke)))
+}
+
 /// Edge settings are independent of the layer paint and its variable bindings.
 /// Scaling a copy back to its main's size can round its explicit weights.
 pub(super) fn segment_strokes_differ(a: &Node, b: &Node, equal_weight: impl Fn(f64, f64) -> bool) -> bool {

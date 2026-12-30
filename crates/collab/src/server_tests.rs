@@ -283,6 +283,66 @@ fn legacy_segment_stroke_transfers_reject_a_loss_in_either_direction() {
 }
 
 #[test]
+fn legacy_segment_stroke_transfers_also_protect_existing_vectors() {
+    use crate::message::{BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, SharedVersion};
+    use figcraft_doc::{SegmentStroke, VectorNetwork};
+    use figcraft_geom::Point;
+
+    // Both documents already have the layer. The merge sends Kind, not Create.
+    let (mut d, page, _) = doc();
+    let mut net = VectorNetwork::from_points(&[Point::ZERO, Point::new(8.0, 0.0)], false);
+    let id = d.create(page, NodeKind::Vector { network: net.clone().into() }, "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let editor = join(&mut s).id();
+    let (old, _) = s.join(hello_of(&client_version().replace(" segment-strokes", ""))).unwrap();
+    let replace = |net: VectorNetwork| Change::Set { id, prop: Prop::Kind, value: Json::of(&NodeKind::Vector { network: net.into() }).unwrap() };
+    net.vertices[1].y = 1.0;
+    let stripped = replace(net.clone());
+    net.segments[0].stroke = Some(SegmentStroke { color: None, weight: Some(6.0) });
+    let styled = replace(net);
+    for (branch, head_diff) in [("b1", vec![styled.clone()]), ("b2", vec![])] {
+        let create =
+            BranchReq::Create { id: branch.into(), name: branch.into(), time: 1_700_000_000, base_seq: s.seq(), base_diff: vec![], head_diff };
+        s.receive(editor, ClientMsg::Branch(Box::new(create)));
+    }
+    assert_eq!(s.state().unwrap().branches.len(), 2);
+    let (reason, _) = rejected(&mut s, old, vec![stripped.clone()]);
+    assert!(reason.contains("segment"), "{reason}");
+
+    // Closed branches should not keep main's plain vector locked for older clients.
+    let archive = BranchReq::SetState { id: "b1".into(), status: BranchStatus::Archived };
+    s.receive(editor, ClientMsg::Branch(Box::new(archive)));
+    s.receive(old, ClientMsg::Changes { base_seq: s.seq(), batch_id: next_batch(), changes: vec![stripped.clone()] });
+    let NodeKind::Vector { network } = &s.document().node(id).unwrap().kind else { panic!() };
+    assert_eq!(network.vertices[1].y, 1.0);
+
+    // A current editor can bring the complete change to main. The second branch
+    // still has the original on both sides, so both need the guard on update.
+    s.receive(editor, ClientMsg::Changes { base_seq: s.seq(), batch_id: next_batch(), changes: vec![styled.clone()] });
+    let NodeKind::Vector { network } = &s.document().node(id).unwrap().kind else { panic!() };
+    assert!(network.has_segment_strokes());
+    let before = s.state().unwrap();
+    for base in [stripped.clone(), styled] {
+        let update = BranchReq::UpdateFromMain { id: "b2".into(), base_changes: vec![base], head_changes: vec![stripped.clone()] };
+        let out = s.receive(old, ClientMsg::Branch(Box::new(update)));
+        assert!(matches!(out.as_slice(), [Outgoing::To(_, ServerMsg::Branch(ev))] if matches!(ev.as_ref(), BranchEvent::Rejected { .. })));
+        assert_eq!(s.state().unwrap(), before);
+    }
+
+    // The branch can still edit its own plain vector without taking anything from main.
+    let edit = BranchReq::Edit { id: "b2".into(), changes: vec![stripped.clone()] };
+    let out = s.receive(old, ClientMsg::Branch(Box::new(edit)));
+    assert!(for_client(&out, editor).iter().any(|m| matches!(m, ServerMsg::Branch(ev) if matches!(ev.as_ref(), BranchEvent::Edited { .. }))));
+    let version =
+        SharedVersion { id: "v1".into(), name: "Local".into(), description: String::new(), time: 1_700_000_001, auto: false, diff: vec![stripped] };
+    let save = BranchVersionReq::Save { branch: "b2".into(), base_rev: 0, version };
+    let out = s.receive(old, ClientMsg::BranchVersion(Box::new(save)));
+    assert!(
+        for_client(&out, old).iter().any(|m| matches!(m, ServerMsg::BranchVersion(ev) if matches!(ev.as_ref(), BranchVersionEvent::Saved { .. })))
+    );
+}
+
+#[test]
 fn legacy_vector_replacement_cannot_erase_a_segment_stroke() {
     use crate::message::{BranchEvent, BranchReq};
     use figcraft_doc::{SegmentStroke, VectorNetwork};

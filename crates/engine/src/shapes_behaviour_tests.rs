@@ -559,7 +559,9 @@ fn filled_segment_stroke(s: &mut Session) -> NodeId {
 #[test]
 fn segment_stroke_outline_moves_live_stroke_colour_to_the_outline() {
     use figcraft_doc::color::{Color, Paint};
-    for (filled, field) in [(true, "stroke"), (false, "strokes/0/color")] {
+    for (filled, field, initial) in
+        [(true, "stroke", "#336699"), (false, "strokes/0/color", "#336699"), (true, "stroke", "#33669900"), (false, "strokes/0/color", "#33669900")]
+    {
         let mut s = Session::new();
         let id = filled_segment_stroke(&mut s);
         let n = s.doc_mut().unwrap().get_mut(id).unwrap();
@@ -571,8 +573,11 @@ fn segment_stroke_outline_moves_live_stroke_colour_to_the_outline() {
             n.fills.clear();
         }
         ex(&mut s, "variable.createCollection", json!({"name":"Theme"}));
-        ex(&mut s, "variable.create", json!({"collection":"Theme","name":"Ink","type":"color","value":"#336699"}));
+        ex(&mut s, "variable.create", json!({"collection":"Theme","name":"Ink","type":"color","value":initial}));
         ex(&mut s, "variable.bind", json!({"ids":[id],"field":field,"variable":"Ink"}));
+        if initial.ends_with("00") {
+            assert!(!node(&s, id).has_inherited_stroke_paint());
+        }
         let result = id_of(&ex(&mut s, "vector.outlineStroke", json!({"ids":[id]}))["ids"][0]).unwrap();
         ex(&mut s, "variable.set", json!({"variable":"Ink","value":"#54aa55"}));
         let outline = if filled {

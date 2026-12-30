@@ -812,7 +812,12 @@ fn in_layer_paint_frame(network: &VectorNetwork, width: f64, height: f64) -> Vec
 /// Convert each colour to a region of the same outline. Inherited regions still
 /// use the layer's paints, in their original frame even when the box grows.
 fn stroke_network(doc: &Document, n: &Node) -> Option<(VectorNetwork, Rect)> {
-    if let Some(parts) = figcraft_render::draw::segment_areas(n) {
+    use super::lists::{BoundList, list_binding};
+    // The bound stroke becomes a bound fill. Keep its region even when
+    // its current colour is transparent, so the next value can reveal it.
+    let bound =
+        n.bound.keys().any(|key| matches!(list_binding(key), Some((BoundList::Strokes, i, _)) if n.strokes.get(i).is_some_and(|p| p.visible)));
+    if let Some(parts) = figcraft_render::draw::segment_areas_with_bound_paint(n, bound) {
         let mut net = VectorNetwork::default();
         for (path, color) in parts {
             let mut part = VectorNetwork::from_path(&path);
