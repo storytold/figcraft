@@ -346,3 +346,66 @@ fn paste_here_where_the_selected_layers_frame_hides_the_copy_goes_to_the_page() 
         assert!((b.x0 - x).abs() < 0.01 && (b.y0 - y).abs() < 0.01, "{case}: at the pointer, {b:?}");
     }
 }
+
+/// A layer beside a masked one joins it only where the mask lets some of it show.
+#[test]
+fn a_copy_the_mask_would_hide_goes_to_the_page() {
+    // (the copied layer's place, the point for Paste here, whether the copy joins the mask group)
+    let cases = [
+        ((400.0, 50.0), None, false),
+        ((60.0, 60.0), None, true),
+        ((400.0, 50.0), Some((500.0, 300.0)), false),
+        ((400.0, 50.0), Some((50.0, 50.0)), true),
+        // In the round mask's box, past its outline.
+        ((400.0, 50.0), Some((95.0, 95.0)), false),
+    ];
+    for (from, pointer, joins) in cases {
+        let mut s = sess();
+        let mask = id(&s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+        let photo = rect(&mut s, None, 40.0, 40.0);
+        s.execute("object.mask", &json!({"ids": [mask, photo]})).unwrap();
+        let group = parent_of(&s, photo).unwrap();
+        let copied = rect(&mut s, None, from.0, from.1);
+        s.set_selection(vec![copied]);
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.set_selection(vec![photo]);
+        let params = pointer.map_or(json!({}), |(x, y)| json!({"x": x, "y": y}));
+        let pasted = id_of(&s.execute("edit.paste", &params).unwrap()["ids"][0]).unwrap();
+        let case = format!("copied at {from:?}, pasted at {pointer:?}");
+        assert_eq!(parent_of(&s, pasted), if joins { Some(group) } else { s.page().ok() }, "{case}");
+        let b = bounds(&s, pasted);
+        assert_eq!((b.x0, b.y0), pointer.unwrap_or(from), "{case}");
+    }
+}
+
+/// Paste here with the clipping frame itself selected, square or round.
+#[test]
+fn paste_here_past_the_selected_frame_goes_to_the_page() {
+    for (radius, (x, y), joins) in [(0, (300.0, 50.0), false), (0, (88.0, 88.0), true), (50, (88.0, 88.0), false), (50, (40.0, 40.0), true)] {
+        let mut s = sess();
+        let frame = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+        s.execute("node.set", &json!({"id": frame, "props": {"clip": true, "cornerRadius": radius}})).unwrap();
+        let copied = rect(&mut s, None, 900.0, 50.0);
+        s.set_selection(vec![copied]);
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.set_selection(vec![frame]);
+        let pasted = id_of(&s.execute("edit.paste", &json!({"x": x, "y": y})).unwrap()["ids"][0]).unwrap();
+        let case = format!("radius {radius}, at {x}, {y}");
+        assert_eq!(parent_of(&s, pasted), if joins { Some(frame) } else { s.page().ok() }, "{case}");
+        assert_eq!((bounds(&s, pasted).x0, bounds(&s, pasted).y0), (x, y), "{case}");
+    }
+}
+
+/// A section doesn't clip either: a layer in a group past its edge keeps its place.
+#[test]
+fn a_layer_past_its_sections_edge_pastes_back_in_place() {
+    let mut s = sess();
+    let section = id(&s.execute("node.create", &json!({"type": "section", "x": 0, "y": 0, "width": 400, "height": 400})).unwrap());
+    let (a, b) = (rect(&mut s, Some(section), 300.0, 100.0), rect(&mut s, Some(section), 390.0, 100.0));
+    s.execute("object.group", &json!({"ids": [a, b]})).unwrap();
+    let group = parent_of(&s, b).unwrap();
+    s.set_selection(vec![b]);
+    s.execute("edit.copy", &json!({})).unwrap();
+    let pasted = paste(&mut s)[0];
+    assert_eq!((parent_of(&s, pasted), bounds(&s, pasted)), (Some(group), bounds(&s, b)));
+}

@@ -28,6 +28,8 @@ use crate::params;
 use crate::{EngineError, Result, Session, bad, spec};
 use rules::{RULES, Severity, presets_of, rule};
 
+pub(crate) use audit::shows_above;
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         spec!(

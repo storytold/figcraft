@@ -1673,6 +1673,25 @@ fn shown_part(
     Ok((b.width() > EDGE_SLACK && b.height() > EDGE_SLACK).then_some(region))
 }
 
+/// Whether some of `region` (page coordinates) shows in `parent`, right above its first `below` layers:
+/// inside the mask over that place and all that [`shown_part`] cuts it to. True when that can't be told.
+pub(crate) fn shows_above(doc: &Document, parent: &Node, below: usize, mut region: figcraft_geom::BezPath) -> bool {
+    let layers = parent.children.get(..below).unwrap_or(&parent.children);
+    let mask = layers.iter().rev().filter_map(|c| doc.node(*c)).find(|c| c.is_mask).filter(|m| m.visible);
+    let mut limits: Vec<_> = mask.map(|m| mask_region(doc, m)).into_iter().collect();
+    if parent.clip && parent.kind.is_frame_like() {
+        let outline = figcraft_doc::geometry::shape_path(parent).unwrap_or_else(|| parent.local_rect().to_path(0.1));
+        limits.push(Ok(Some(doc.world_transform(parent.id) * outline)));
+    }
+    for limit in limits {
+        let Ok(limit) = limit else { return true };
+        let Some(limit) = limit else { return false };
+        let Ok(rest) = figcraft_pathops::boolean_step(&region, &limit, BoolOp::Intersect) else { return true };
+        region = rest;
+    }
+    shown_part(doc, parent, region, &[], &mut BTreeMap::new()).map_or(true, |shown| shown.is_some())
+}
+
 /// The boxes a text layer draws in its own coordinates, as laid out and aligned in its box: each
 /// painted glyph's outline bounds on its own, so the gaps between words stay clear (a colour glyph
 /// draws its own ink, by its advance and line when it has no outline), and its painted decorations.
