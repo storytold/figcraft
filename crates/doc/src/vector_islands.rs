@@ -339,13 +339,20 @@ fn join_all(sets: &mut Islands, mut pieces: impl Iterator<Item = usize>) {
 /// (`curves`: a point of each curve's piece, the curve, and whether it is in a loop), sweeping their
 /// boxes left to right. Two open curves crossing fill nothing, so they leave the pieces apart.
 fn join_crossings(sets: &mut Islands, curves: &[(usize, CubicBez, bool)]) {
-    let boxes: Vec<Rect> = curves.iter().map(|(_, c, _)| Shape::bounding_box(c)).collect();
-    let gap = 1e-6 * boxes.iter().fold(0.0, |size: f64, b| size.max(b.width()).max(b.height()));
-    let mut order: Vec<(Rect, &(usize, CubicBez, bool))> = boxes.iter().map(|b| b.inflate(gap, gap)).zip(curves).collect();
+    // How near two curves may come goes by the larger of the two, not by a shape elsewhere.
+    let mut order: Vec<(Rect, f64, &(usize, CubicBez, bool))> = curves
+        .iter()
+        .map(|curve| {
+            let bounds = Shape::bounding_box(&curve.1);
+            let gap = 1e-6 * bounds.width().max(bounds.height());
+            (bounds.inflate(gap, gap), gap, curve)
+        })
+        .collect();
     order.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
-    for (k, (bi, (vi, ci, li))) in order.iter().enumerate() {
-        for (bj, (vj, cj, lj)) in order.iter().skip(k + 1).take_while(|(bj, _)| bj.x0 <= bi.x1) {
-            if (*li || *lj) && bj.y0 <= bi.y1 && bi.y0 <= bj.y1 && sets.find(*vi) != sets.find(*vj) && curves_touch(ci, cj, gap, 0) {
+    for (k, (bi, gi, (vi, ci, li))) in order.iter().enumerate() {
+        for (bj, gj, (vj, cj, lj)) in order.iter().skip(k + 1).take_while(|(bj, ..)| bj.x0 <= bi.x1) {
+            let boxes_meet = bj.y0 <= bi.y1 && bi.y0 <= bj.y1;
+            if (*li || *lj) && boxes_meet && sets.find(*vi) != sets.find(*vj) && curves_touch(ci, cj, gi.max(*gj), 0) {
                 sets.join(*vi, *vj);
             }
         }

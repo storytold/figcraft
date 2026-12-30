@@ -269,6 +269,15 @@ fn a_curved_hole_comes_apart_only_when_it_is_clear_of_the_edge() {
     }
 }
 
+/// How near counts as touching goes by the shapes themselves, not by a big one far away.
+#[test]
+fn a_large_shape_elsewhere_does_not_join_two_small_ones() {
+    let mut n = VectorNetwork::default();
+    let loops = [(0.0, 0.0, 10.0), (10.005, 0.0, 10.0), (20_000.0, 20_000.0, 10_000.0)].map(|(x, y, side)| square(&mut n, x, y, side));
+    n.regions = loops.map(|l| Region { loops: vec![l], ..Default::default() }).to_vec();
+    assert_eq!(n.islands().len(), 3);
+}
+
 /// Only a hole comes apart: a shape drawn on another, a filled hole and a notch in the edge stay.
 #[test]
 fn shapes_on_a_filled_spot_stay_together_without_holes() {
