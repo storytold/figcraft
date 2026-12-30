@@ -27,7 +27,9 @@ Russian (`ru`, Русский) was reviewed and approved by VanTan; its catalog 
 Smart animate as familiar tool names and uses « » quotes. Turkish (`tr`) was machine-drafted and
 reviewed by a native speaker, and Swedish (`sv`) translates every UI string, command label and menu wording.
 Tamil (`ta`, தமிழ்) was machine-drafted and reviewed by a native speaker, and stays a draft until a
-maintainer changes its status.
+maintainer changes its status. Persian (`fa`, فارسی) is a machine draft written with AI assistance
+from the English catalog; native-speaker review is pending, and it stays a draft until a maintainer
+changes its status.
 
 ## The catalogs
 
@@ -143,6 +145,28 @@ The window mirrors (the panels swap sides), and so do the Design panel's rows an
 Assets panel, Dev Mode, the toolbar and the tab bar keep their left-to-right order. Native review
 and representative in-app checks remain required.
 
+## Persian draft
+
+`fa.toml` adds فارسی as a draft: 3,248 UI entries, 835 command labels and 35 menu wordings
+(4,118 entries, counted 2026-12-29), covering every key in `en.toml` and every command id.
+Written clean-room from the English catalog and command labels with AI assistance; not yet
+reviewed by a native speaker, and no proprietary localisation tables or other product's Persian
+interface were consulted.
+
+The catalog uses Iranian Persian in the UI register: bare imperatives for buttons, menu items and
+command labels (ذخیره، حذف، باز کردن), polite second person plural for instructions (انتخاب کنید),
+Persian punctuation («»، ؛ ؟), proper ZWNJ (نیم‌فاصله) in compounds, and Western digits (0–9) with
+a dot decimal separator; product names, command ids, keyboard glyphs and `{placeholders}` are
+preserved. Persian counts 0 and 1 as singular (CLDR's `one`: `i = 0 or n = 1`), so plural entries
+carry `one` and `other`, and decimals with an integer part of 0 take `one` (`plural` and
+`decimal_plural` in `crates/ui-egui/src/i18n.rs`).
+
+Persian is written right to left: `writes_right_to_left` already listed `fa`, so selecting فارسی
+mirrors the window and the panels as Arabic does. Documents and the UI draw Persian in the same
+Arabic-script fallback (installed system faces on desktop; web builds with craft-fonts embed Noto
+Sans Arabic by default), and `cjk::shows` offers `fa` on the web only with that face. Native
+review, a pass over the panels for overflow and representative in-app checks remain open.
+
 ## Tamil draft
 
 `ta.toml` adds தமிழ் as a draft: 2,012 UI entries, 630 command labels and 31 menu wordings
@@ -201,7 +225,8 @@ checks of long labels in the right panel.
    it where a string takes a decimal count, else decimals read `other`. Decimal counts
    (`trn_decimal`) follow CLDR's rule for numbers with a fraction: Bosnian picks by the fraction
    digits (1,1 `one`, 1,2 `few`, 1,5 `other`), French and Brazilian Portuguese take `one` below 2,
-   Hindi, Bengali and Hebrew `one` below 1, Russian, Polish and the rest `other`.
+   Hindi, Bengali, Hebrew and Persian `one` below 1, Russian, Polish and the rest `other`.
+   Persian uses `one` for 0 and 1 (CLDR's `i = 0 or n = 1`), like French and Hindi.
    Polish uses `one` for 1 only, `few` like Russian (2–4, 22–24… except 12–14) and `many` for
    the other integers, including 0 and 21 (e.g. `{n} warstwa`, `{n} warstwy`, `{n} warstw`).
    Bosnian uses `one` for 1, 21, 31… except 11, `few` for 2–4, 22–24… except 12–14, and `other`

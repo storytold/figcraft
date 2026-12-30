@@ -53,6 +53,10 @@ Notes on the mapping:
   continuing across frames). If bulk import ever rejects the suffixed names,
   fall back to plain `A100_xxx.png` and work from the manifest mapping — the
   `file` field is the only place the name lives.
+- The manifest keeps the full original name in `layer`. It shortens long
+  names only in the ASCII filename so each filename fits in 255 bytes.
+  The sequence keeps filenames unique even when shortened names match.
+  The full path may still exceed your system's path limit.
 - `localBounds` is the layer's local box (the host exposes no tight/export
   bounds to plugins). `tightBoundsEstimate` mirrors the exporter's own
   framing (`grow_by_export_effects`): the local box grown by the outside

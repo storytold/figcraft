@@ -277,6 +277,25 @@ fn collect_mode_manifest(
         "opaque_cell_mode":true,"resources":resources}))
 }
 
+fn verify_pair(source: &Document, page: NodeId, active: &WatchfaceKitFace, aod: &WatchfaceKitFace) -> Result<(String, usize)> {
+    if active.mode != SampleMode::Active || aod.mode != SampleMode::Aod {
+        return Err(WatchfaceKitError::Mode);
+    }
+    if [active.root.id, active.text.id, aod.root.id, aod.text.id].into_iter().collect::<BTreeSet<_>>().len() != 4 {
+        return Err(WatchfaceKitError::Identity);
+    }
+    if source.node_count() > 4096 || !source.images.is_empty() || source.published.is_some() || source.styles.len() > 2048 {
+        return Err(WatchfaceKitError::Budget);
+    }
+    let provenance = source_provenance(source)?;
+    if !source.kind.is_design() || !source.validate().is_empty() {
+        return Err(WatchfaceKitError::Identity);
+    }
+    verify_identity(source, page, active)?;
+    verify_identity(source, page, aod)?;
+    Ok(provenance)
+}
+
 /// Build an all-or-nothing Stage A ZIP. Both active/AOD must render all 1440 distinct
 /// legal local minutes; no partial result, no caller-supplied resource data, no file I/O.
 /// Long-running; call outside UI thread and recheck current session stamp before save.
@@ -294,21 +313,7 @@ pub fn build_watchface_kit_bytes(
     if !Arc::ptr_eq(source, current) {
         return Err(WatchfaceKitError::StaleSource);
     }
-    if active.mode != SampleMode::Active || aod.mode != SampleMode::Aod {
-        return Err(WatchfaceKitError::Mode);
-    }
-    if [active.root.id, active.text.id, aod.root.id, aod.text.id].into_iter().collect::<BTreeSet<_>>().len() != 4 {
-        return Err(WatchfaceKitError::Identity);
-    }
-    if source.node_count() > 4096 || !source.images.is_empty() || source.published.is_some() || source.styles.len() > 2048 {
-        return Err(WatchfaceKitError::Budget);
-    }
-    let provenance = source_provenance(source)?;
-    if !source.kind.is_design() || !source.validate().is_empty() {
-        return Err(WatchfaceKitError::Identity);
-    }
-    verify_identity(source, page, active)?;
-    verify_identity(source, page, aod)?;
+    let provenance = verify_pair(source, page, active, aod)?;
     let active_slots = verify_slots(&active.slots)?;
     let aod_slots = verify_slots(&aod.slots)?;
     let active_font = exact_face(source, active.text)?;
@@ -354,6 +359,9 @@ pub fn build_watchface_kit_bytes(
     }
     Ok(WatchfaceKitArchive { bytes, source_sha256: provenance.0 })
 }
+
+#[path = "watchface_suggestion.rs"]
+pub mod suggestion;
 
 #[cfg(test)]
 #[path = "watchface_kit_tests.rs"]

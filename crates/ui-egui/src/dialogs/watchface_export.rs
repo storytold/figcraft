@@ -1,4 +1,4 @@
-use super::watchface_setup::{PreparedWatchface, WatchfaceSetup};
+use super::watchface_setup::{PreparedWatchface, SuggestionScope, WatchfaceSetup};
 use crate::{FigApp, i18n::tr};
 use figcraft_engine::cmd::file::watchface_kit::{WatchfaceKitArchive, build_watchface_kit_bytes};
 use figcraft_engine::file_access::{self, Roots};
@@ -16,6 +16,10 @@ struct ExportStamp {
     selection_revision: u64,
 }
 impl ExportStamp {
+    fn scope(&self, windows: &crate::windows::Windows) -> Option<SuggestionScope> {
+        (self.origin == windows.focused).then_some(SuggestionScope { modal: self.token, focus: windows.focus_revision })
+    }
+
     fn live(&self, app: &FigApp) -> bool {
         app.windows.exists(self.origin)
             && app.windows.active_doc(&app.session, self.origin) == Some(self.uid)
@@ -133,6 +137,13 @@ pub(crate) fn poll(app: &mut FigApp) {
         return;
     }
     state.phase = match state.phase {
+        Phase::Setup(mut setup) => {
+            if setup.suggesting() {
+                let ds = app.session.docs.iter().find(|d| d.uid == state.stamp.uid);
+                setup.poll_suggestion(ds, state.stamp.scope(&app.windows));
+            }
+            Phase::Setup(setup)
+        }
         Phase::Running { prepared, roots, result } => match result.try_recv() {
             Ok(Ok(archive)) if state.stamp.prepared_live(app, &prepared) => Phase::Ready { prepared, roots, archive },
             Ok(Ok(_)) => Phase::Failed(tr("The source changed. Start a new watchface export.").into()),
@@ -248,12 +259,17 @@ pub(super) fn show(app: &mut FigApp, ctx: &egui::Context) {
             match &mut state.phase {
                 Phase::Setup(setup) => {
                     if let Ok(ds) = app.session.ds() {
-                        let prepared = setup.fields(ui, ds);
-                        if let Err(e) = &prepared {
-                            ui.label(e.message());
-                        }
-                        if ui.add_enabled(prepared.is_ok() && !file_access::automated(), egui::Button::new(tr("Build resource ZIP"))).clicked() {
-                            start = prepared.ok();
+                        let scope = state.stamp.scope(&app.windows);
+                        let prepared = match setup.fields(ui, ds, scope) {
+                            Ok(Some(prepared)) => Some(prepared),
+                            Ok(None) => return,
+                            Err(e) => {
+                                ui.label(e.message());
+                                None
+                            }
+                        };
+                        if ui.add_enabled(prepared.is_some() && !file_access::automated(), egui::Button::new(tr("Build resource ZIP"))).clicked() {
+                            start = prepared;
                         }
                     }
                 }
