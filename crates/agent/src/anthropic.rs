@@ -42,7 +42,7 @@ fn wire_messages(messages: &[Message]) -> Vec<Value> {
                     "type": "image",
                     "source": {"type": "base64", "media_type": i.mime, "data": i.data},
                 })),
-                Block::ToolCall { id, name, args } => content.push(json!({
+                Block::ToolCall { id, name, args, .. } => content.push(json!({
                     "type": "tool_use",
                     "id": id,
                     "name": name,
@@ -231,7 +231,7 @@ impl Pending {
                 }
             }
         };
-        Some(Invocation { id, name: self.name, args, args_raw: raw })
+        Some(Invocation { id, name: self.name, args, args_raw: raw, signature: None })
     }
 }
 

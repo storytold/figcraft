@@ -325,11 +325,19 @@ it runs ends it and starts no turn.
 On Windows every program the Agent tab starts (the turn, the sign-in, model and `--help` questions,
 and the `taskkill` that Stop uses) is created without a console window.
 
-**Use an API key** opens a card with one key field: Anthropic, OpenAI, OpenCode Go, OpenCode Zen,
+**Use an API key** opens a card with one key field for Anthropic, OpenAI, Google Gemini, OpenCode Go, OpenCode Zen,
 OpenRouter, DeepSeek, and the local Ollama and LM Studio (no key). **Connect** lists the
 endpoint's models (`GET {base}/models`) as the check that the key works, then picks a model with
 `config::pick_model`: the preset's preferred family, newest first, skipping small and non-chat
 models. A refused key, an unreachable host and a missing local server each get a plain message.
+
+For **Google Gemini**, get a key from [Google AI Studio](https://aistudio.google.com/apikey).
+The preset uses [Google's compatible endpoint](https://ai.google.dev/gemini-api/docs/openai)
+at `https://generativelanguage.googleapis.com/v1beta/openai`. It accepts model ids with or
+without the `models/` prefix and prefers `gemini-flash-latest` when listed. Choose another
+chat model from the model chip. For [multi-step tool calls](https://ai.google.dev/gemini-api/docs/thought-signatures#openai),
+the adapter returns Google's opaque signature on the call that supplied it. Signatures stay
+out of saved chat history and requests to other endpoints.
 
 Everything else — endpoint, key, model by hand, reasoning, reads images, prices, the review pass —
 is under **Advanced** on the Connections screen. Switching model or connection is the model chip
@@ -362,7 +370,7 @@ Command-line agents (Claude Code, Codex, OpenCode) run their own loop and are no
 ### API-key dialects
 
 - **OpenAI Completions** — `{base}/chat/completions`: OpenAI, OpenCode Zen/Go, OpenRouter,
-  DeepSeek, Ollama, LM Studio, any compatible gateway. Requests carry `x-opencode-session` for
+  Google Gemini, DeepSeek, Ollama, LM Studio, any compatible gateway. Requests carry `x-opencode-session` for
   `opencode.ai` hosts (stable id per conversation, for prompt cache affinity).
 - **Anthropic Messages** — `{base}/messages` with `x-api-key` and `anthropic-version: 2023-06-01`.
 

@@ -1,5 +1,5 @@
 //! The OpenAI Chat Completions dialect: most gateways speak it (OpenAI, OpenCode Zen/Go,
-//! OpenRouter, DeepSeek, Ollama, LM Studio and custom endpoints).
+//! Google Gemini, OpenRouter, DeepSeek, Ollama, LM Studio and custom endpoints).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -18,7 +18,7 @@ pub const INTERRUPTED: &str = "the connection closed before the answer finished;
 pub fn payload(provider: &Provider, system: &str, messages: &[Message], tools: &[Value]) -> Value {
     let mut body = json!({
         "model": provider.model,
-        "messages": wire_messages(system, messages),
+        "messages": wire_messages(system, messages, provider.is_gemini()),
         "stream": true,
         "stream_options": {"include_usage": true},
     });
@@ -36,7 +36,7 @@ pub fn payload(provider: &Provider, system: &str, messages: &[Message], tools: &
     body
 }
 
-fn wire_messages(system: &str, messages: &[Message]) -> Vec<Value> {
+fn wire_messages(system: &str, messages: &[Message], gemini: bool) -> Vec<Value> {
     let mut out = vec![json!({"role": "system", "content": system})];
     for m in messages {
         match m.role {
@@ -46,11 +46,17 @@ fn wire_messages(system: &str, messages: &[Message]) -> Vec<Value> {
                 for b in &m.blocks {
                     match b {
                         Block::Text(t) => text.push_str(t),
-                        Block::ToolCall { id, name, args } => calls.push(json!({
-                            "id": id,
-                            "type": "function",
-                            "function": {"name": name, "arguments": serde_json::to_string(args).unwrap_or_else(|_| "{}".into())},
-                        })),
+                        Block::ToolCall { id, name, args, signature } => {
+                            let mut call = json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {"name": name, "arguments": serde_json::to_string(args).unwrap_or_else(|_| "{}".into())},
+                            });
+                            if gemini && let Some(signature) = signature {
+                                call["extra_content"] = json!({"google": {"thought_signature":signature}});
+                            }
+                            calls.push(call);
+                        }
                         _ => {}
                     }
                 }
@@ -135,14 +141,53 @@ pub fn stream(
             return Err(read_error(reply.status, reply.body));
         }
     }
-    let events = crate::sse::spawn_events(reply.body);
+    read_step(reply.body, provider.is_gemini(), on_text, cancel)
+}
+
+#[derive(Default)]
+struct PendingCall {
+    id: String,
+    name: String,
+    raw: String,
+    signature: Option<String>,
+}
+
+/// Gemini may identify parallel calls by id alone. An anonymous continuation
+/// belongs to the most recent delta, even when indexed calls arrive out of order.
+#[derive(Default)]
+struct GeminiIndices {
+    by_id: BTreeMap<String, u64>,
+    last: u64,
+}
+
+impl GeminiIndices {
+    fn resolve(&mut self, index: Option<u64>, id: Option<&str>, calls: &BTreeMap<u64, PendingCall>) -> Result<u64, String> {
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            self.last = match index.or_else(|| self.by_id.get(id).copied()) {
+                Some(i) => i,
+                None => match calls.last_key_value() {
+                    Some((&i, _)) => i.checked_add(1).ok_or("tool call index overflow")?,
+                    None => 0,
+                },
+            };
+            self.by_id.insert(id.to_owned(), self.last);
+        } else if let Some(i) = index {
+            self.last = i;
+        }
+        Ok(self.last)
+    }
+}
+
+fn read_step(body: Box<dyn std::io::BufRead + Send>, gemini: bool, on_text: &mut dyn FnMut(&str), cancel: &AtomicBool) -> Result<Step, String> {
+    let events = crate::sse::spawn_events(body);
     let mut step = Step::default();
     // Whether the endpoint said the answer is over (`finish_reason` or `[DONE]`); a stream that
     // just ends without it was cut off.
     let mut finished = false;
     // Tool calls arrive split across chunks: keyed by their `index`, their name once, their
     // arguments as JSON text joined together.
-    let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
+    let mut calls: BTreeMap<u64, PendingCall> = BTreeMap::new();
+    let mut gemini_indices = GeminiIndices::default();
     while let Some(event) = crate::sse::next(&events, cancel)? {
         let data = event.data.trim();
         if data.is_empty() {
@@ -188,16 +233,23 @@ pub fn stream(
             }
             if let Some(list) = delta.get("tool_calls").and_then(Value::as_array) {
                 for tc in list {
-                    let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    let index = tc.get("index").and_then(Value::as_u64);
+                    let id = tc.get("id").and_then(Value::as_str);
+                    let index = if gemini { gemini_indices.resolve(index, id, &calls)? } else { index.unwrap_or(0) };
                     let entry = calls.entry(index).or_default();
-                    if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                        entry.0 = id.to_string();
+                    if let Some(id) = id.filter(|id| !gemini || !id.is_empty()) {
+                        entry.id = id.to_string();
                     }
                     if let Some(name) = tc.get("function").and_then(|f| f.get("name")).and_then(Value::as_str) {
-                        entry.1.push_str(name);
+                        entry.name.push_str(name);
                     }
                     if let Some(args) = tc.get("function").and_then(|f| f.get("arguments")).and_then(Value::as_str) {
-                        entry.2.push_str(args);
+                        entry.raw.push_str(args);
+                    }
+                    // Gemini requires the signature on its original call in the next request.
+                    // Parallel calls need not all carry one. Ignore unrelated provider metadata.
+                    if gemini && let Some(sig) = tc.pointer("/extra_content/google/thought_signature").and_then(Value::as_str) {
+                        entry.signature = Some(sig.to_string());
                     }
                 }
             }
@@ -210,12 +262,12 @@ pub fn stream(
     if !finished {
         return Err(INTERRUPTED.to_string());
     }
-    for (i, (id, name, raw)) in calls {
+    for (i, PendingCall { id, name, raw, signature }) in calls {
         if name.is_empty() {
             continue;
         }
         let id = if id.is_empty() { format!("call_{i}") } else { id };
-        step.calls.push(Invocation { id, name, args: parse_args(&raw), args_raw: raw });
+        step.calls.push(Invocation { id, name, args: parse_args(&raw), args_raw: raw, signature });
     }
     Ok(step)
 }
@@ -252,6 +304,64 @@ mod tests {
         p
     }
 
+    fn streamed_calls(chunks: &[Value], gemini: bool) -> Step {
+        let mut raw = String::new();
+        for calls in chunks {
+            let chunk = json!({"choices":[{"delta":{"tool_calls": calls}}]});
+            raw.push_str(&format!("data: {chunk}\n\n"));
+        }
+        raw.push_str("data: [DONE]\n\n");
+        read_step(Box::new(std::io::Cursor::new(raw)), gemini, &mut |_| {}, &AtomicBool::new(false)).unwrap()
+    }
+
+    #[test]
+    fn gemini_keeps_the_signature_on_its_own_streamed_tool_call_only() {
+        let chunks = [
+            json!([{"index": 1, "id": "second", "function": {"name": "list_commands", "arguments": "{}"}},
+                   {"index": 0, "id": "first", "function": {"name":"inspect_document","arguments":"{"},
+                   "extra_content": {"google": {"thought_signature":"opaque-data"}, "other": "ignore"}}]),
+            json!([{"index":0, "function":{"arguments":"}"}}]),
+        ];
+        let read = |gemini| streamed_calls(&chunks, gemini);
+        let step = read(true);
+        assert_eq!(step.calls.len(), 2);
+        let messages = [Message { role: Role::Assistant, blocks: step.calls.iter().map(Block::from).collect() }];
+        let preset = crate::PRESETS.iter().find(|p| p.name == "Google Gemini").unwrap();
+        let mut google = Provider::from_preset(preset);
+        google.model = "gemini-flash-latest".into();
+        let body = payload(&google, "rules", &messages, &tool());
+        let calls = &body["messages"][1]["tool_calls"];
+        assert_eq!(calls[0]["id"], "first");
+        assert_eq!(calls[0]["function"]["arguments"], "{}");
+        assert_eq!(calls[0]["extra_content"], json!({"google":{"thought_signature":"opaque-data"}}));
+        assert!(calls[1].get("extra_content").is_none());
+        assert!(!serde_json::to_string(&messages).unwrap().contains("opaque-data"), "never stored with history");
+        google.base_url = "https://generativelanguage.googleapis.com.example.invalid/v1beta/openai".into();
+        assert!(!payload(&google, "rules", &messages, &tool()).to_string().contains("opaque-data"));
+        assert!(read(false).calls.iter().all(|c| c.signature.is_none()), "other providers cannot supply a signature");
+    }
+
+    #[test]
+    fn gemini_separates_parallel_calls_without_indices_across_stream_events() {
+        let first = json!({"id":"a", "function":{"name":"inspect_document","arguments":"{}"},
+            "extra_content":{"google":{"thought_signature":"first-only"}}});
+        let second = json!({"id":"b", "function":{"name":"list_commands","arguments":r#"{"query":"frame"}"#}});
+        let mut split = first.clone();
+        split["function"]["arguments"] = json!("{");
+        for chunks in [
+            vec![json!([first, second])],
+            vec![json!([first]), json!([second])],
+            vec![json!([split, second]), json!([{"id":"a","function":{"arguments":" "}}]), json!([{"function":{"arguments":"}"}}])],
+        ] {
+            let step = streamed_calls(&chunks, true);
+            let [a, b] = step.calls.as_slice() else { panic!("expected two calls") };
+            assert_eq!((a.id.as_str(), a.name.as_str(), &a.args), ("a", "inspect_document", &json!({})));
+            assert_eq!((b.id.as_str(), b.name.as_str(), &b.args), ("b", "list_commands", &json!({"query":"frame"})));
+            assert_eq!(a.signature.as_deref(), Some("first-only"));
+            assert!(b.signature.is_none());
+        }
+    }
+
     #[test]
     fn tool_calls_and_tool_results_use_the_compatible_shape() {
         let mut messages = vec![Message::user_text("hi")];
@@ -259,7 +369,7 @@ mod tests {
             role: Role::Assistant,
             blocks: vec![
                 Block::Text("looking".into()),
-                Block::ToolCall { id: "call_1".into(), name: "run_command".into(), args: json!({"command": "frame.create"}) },
+                Block::ToolCall { id: "call_1".into(), name: "run_command".into(), args: json!({"command": "frame.create"}), signature: None },
             ],
         });
         messages.push(Message {
