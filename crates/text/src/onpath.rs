@@ -20,6 +20,10 @@ pub struct OnPath {
 }
 
 impl OnPath {
+    pub(super) fn heap_bytes(&self) -> usize {
+        super::storage(&self.line.points).saturating_add(super::storage(&self.line.lengths))
+    }
+
     /// Text on `tp` whose layout x = 0 sits `shift` before the start point and whose layout y
     /// `baseline` sits on the path. `None` for an empty or unmeasurable path.
     pub fn new(tp: &TextPath, shift: f64, baseline: f64) -> Option<Self> {

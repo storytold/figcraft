@@ -93,12 +93,20 @@ fn cost(t: &figcraft_doc::TextData, l: &TextLayout) -> usize {
         t.saved_breaks.as_deref().map_or(0, |b| std::mem::size_of_val(b) + storage(&b.starts)),
         t.saved_size.as_deref().map_or(0, std::mem::size_of_val),
         storage(&l.glyphs),
+        l.on_path.as_ref().map_or(0, OnPath::heap_bytes),
         storage(&l.lines),
         storage(&l.decorations),
         storage(&l.styles),
     ];
     let styles = std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)).chain(&l.styles);
-    base.into_iter().chain(styles.map(style_storage)).fold(0, usize::saturating_add)
+    // Glyphs in one run can share the same coordinate array.
+    let mut seen = std::collections::HashSet::new();
+    let coords = l
+        .glyphs
+        .iter()
+        .filter(|g| !g.coords.is_empty() && seen.insert(g.coords.as_ptr()))
+        .map(|g| std::mem::size_of_val(g.coords.as_ref()).saturating_add(2 * std::mem::size_of::<usize>()));
+    base.into_iter().chain(styles.map(style_storage)).chain(coords).fold(0, usize::saturating_add)
 }
 
 /// Bytes the cached layouts may hold together, and the most one may take (a layout past it isn't
@@ -183,27 +191,42 @@ fn store_layout(
     l: std::sync::Arc<TextLayout>,
     started: u64,
 ) -> std::sync::Arc<TextLayout> {
-    let mut c = layout_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if layout_generation() != started {
-        return l;
-    }
     let bytes = cost(t, &l);
-    if bytes > LAYOUT_CACHED_MAX_BYTES {
-        return l;
+    let mut c = layout_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if layout_generation() == started {
+        c.insert(key, t, (wb, hb), &l, bytes);
     }
-    if c.len >= LAYOUT_CACHE_MAX || c.bytes + bytes > LAYOUT_CACHE_BYTES {
-        *c = LayoutCache::default();
-    }
-    let bucket = c.buckets.entry(key).or_default();
-    if bucket.iter().any(|c| c.is_for(t, wb, hb)) {
-        // Another thread laid it out meanwhile.
-        return l;
-    }
-    let (dropped, freed) = if bucket.len() >= BUCKET_MAX { (1, bucket.remove(0).bytes) } else { (0, 0) };
-    bucket.push(Cached { text: t.clone(), w: wb, h: hb, layout: l.clone(), bytes });
-    c.len = c.len + 1 - dropped;
-    c.bytes = c.bytes + bytes - freed;
     l
+}
+
+impl LayoutCache {
+    fn insert(
+        &mut self,
+        key: u64,
+        t: &figcraft_doc::TextData,
+        (w, h): (Option<u64>, Option<u64>),
+        layout: &std::sync::Arc<TextLayout>,
+        bytes: usize,
+    ) {
+        if bytes > LAYOUT_CACHED_MAX_BYTES {
+            return;
+        }
+        if let Some(bucket) = self.buckets.get_mut(&key) {
+            if bucket.iter().any(|c| c.is_for(t, w, h)) {
+                return;
+            }
+            if bucket.len() >= BUCKET_MAX {
+                self.bytes -= bucket.remove(0).bytes;
+                self.len -= 1;
+            }
+        }
+        if self.len >= LAYOUT_CACHE_MAX || self.bytes + bytes > LAYOUT_CACHE_BYTES {
+            *self = Self::default();
+        }
+        self.buckets.entry(key).or_default().push(Cached { text: t.clone(), w, h, layout: layout.clone(), bytes });
+        self.len += 1;
+        self.bytes += bytes;
+    }
 }
 
 /// Lay out a text node at its current box, returning the (shared, cached) layout and the vertical
