@@ -385,3 +385,68 @@ fn a_dot_in_an_emptied_hole_is_a_piece_of_its_own() {
         }
     }
 }
+
+/// Outlines the fill rule fills on both sides stay together whether the fill shows or not, and a hole comes apart.
+#[test]
+fn hiding_the_fill_does_not_make_a_hole_of_a_nested_outline() {
+    let hidden = vec![Paint { visible: false, ..painted()[0].clone() }];
+    let around = "M0 0H100V100H0Z";
+    // (the outlines inside it, the fill rule, how many pieces they and it are)
+    let cases = [
+        ("M30 30H70V70H30Z", WindingRule::NonZero, 1),
+        ("M30 30V70H70V30Z", WindingRule::NonZero, 2),
+        ("M30 30H70V70H30Z", WindingRule::EvenOdd, 2),
+        ("M10 10H40V40H10Z M60 60V90H90V60Z", WindingRule::NonZero, 2),
+        ("M20 20H80V80H20Z M30 30H70V70H30Z", WindingRule::NonZero, 1),
+        ("M20 20H80V80H20Z M30 30V70H70V30Z", WindingRule::NonZero, 1),
+        ("M20 20V80H80V20Z M30 30H70V70H30Z", WindingRule::NonZero, 3),
+    ];
+    for (inside, winding, expected) in cases {
+        for path in [format!("{around} {inside}"), format!("{inside} {around}")] {
+            let mut n = VectorNetwork::from_path(&BezPath::from_svg(&path).unwrap());
+            n.regions.iter_mut().for_each(|r| r.winding = winding);
+            for own_fills in [false, true] {
+                let counts = [painted(), hidden.clone(), vec![]].map(|fills| {
+                    n.regions.iter_mut().for_each(|r| r.fills = own_fills.then(|| fills.clone()));
+                    (n.islands(&fills).len(), n.without_holes(&fills).len())
+                });
+                let case = format!("{path}, {winding:?}, own fills {own_fills}");
+                assert_eq!(counts, [counts[0]; 3], "{case}: shown, hidden, none");
+                assert_eq!(counts[0].1, expected, "{case}");
+            }
+        }
+    }
+}
+
+/// Every way to nest three outlines, alone and over another region: with no fill to draw, the pieces of a region are
+/// the same as shown, and the other region has no part in them.
+#[test]
+fn regions_that_draw_nothing_split_as_when_shown_and_alone() {
+    let square = |inset: i32, turned: bool| {
+        let (a, b) = (inset, 200 - inset);
+        if turned { format!("M{a} {a}V{b}H{b}V{a}Z ") } else { format!("M{a} {a}H{b}V{b}H{a}Z ") }
+    };
+    let network = |path: &str, winding| {
+        let mut n = VectorNetwork::from_path(&BezPath::from_svg(path).unwrap());
+        n.regions.iter_mut().for_each(|r| r.winding = winding);
+        n
+    };
+    let nested = |turns: u32, insets: [i32; 3]| (0..3).map(|i| square(insets[i], turns & (1 << i) != 0)).collect::<String>();
+    let regions: Vec<_> = [WindingRule::NonZero, WindingRule::EvenOdd].into_iter().flat_map(|w| (0..8).map(move |turns| (w, turns))).collect();
+    let pieces = |n: &VectorNetwork, fills: &[Paint]| (n.islands(fills).len(), n.without_holes(fills).len());
+    for &(winding, turns) in &regions {
+        let alone = network(&nested(turns, [10, 30, 50]), winding);
+        let hidden = pieces(&alone, &[]);
+        assert_eq!(hidden, pieces(&alone, &painted()), "{winding:?}, turns {turns:03b}");
+        for &(other_winding, other_turns) in &regions {
+            let other = network(&nested(other_turns, [0, 20, 40]), other_winding);
+            let mut both = VectorNetwork::from_path(&BezPath::from_svg(&(nested(other_turns, [0, 20, 40]) + &nested(turns, [10, 30, 50]))).unwrap());
+            let mut region = both.regions.pop().unwrap();
+            let own_loops = region.loops.split_off(3);
+            both.regions = vec![Region { winding: other_winding, ..region.clone() }, Region { loops: own_loops, winding, ..region }];
+            let others = pieces(&other, &[]);
+            let case = format!("{winding:?}, turns {turns:03b}, over {other_winding:?}, turns {other_turns:03b}");
+            assert_eq!(pieces(&both, &[]), (others.0 + hidden.0, others.1 + hidden.1), "{case}");
+        }
+    }
+}

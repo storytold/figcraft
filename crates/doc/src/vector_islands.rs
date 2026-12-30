@@ -260,9 +260,12 @@ impl VectorNetwork {
             if let Some(p) = placed.get_mut(piece) {
                 *p = true;
             }
-            // A region that draws nothing counts only for the holes in it, not for what is painted there.
-            let hole_in = |r: usize| loops.iter().any(|l| l.piece == piece && l.region == r) && self.is_hole(piece, loops, &placed, layer_fills);
-            let counts = |r: usize| self.region_draws(r, layer_fills) || hole_in(r);
+            // A region that draws nothing counts only for its own outlines, not for what is painted in its hole.
+            let outlined_in = |r: usize| {
+                let in_region = loops.iter().any(|l| l.piece == piece && l.region == r);
+                in_region && (self.is_hole(piece, loops, &placed, layer_fills) || self.fills_through(piece, r, loops, &placed))
+            };
+            let counts = |r: usize| self.region_draws(r, layer_fills) || outlined_in(r);
             let filling: Vec<usize> =
                 windings.into_iter().filter(|((r, _), w)| self.region_fills(*r, *w) && counts(*r)).map(|((_, g), _)| g).collect();
             // None: the piece is drawn in an empty spot and stands alone. One: it is a hole in that
@@ -289,19 +292,40 @@ impl VectorNetwork {
         own_fills.unwrap_or(layer_fills).iter().any(|paint| paint.visible && paint.opacity > 0.0)
     }
 
-    /// Whether `piece`, which lies on a filled spot, leaves the inside of each of its loops empty.
+    /// Whether `piece`, which lies on a filled spot, leaves the inside of each of its loops empty: no
+    /// region fills it, or only ones that draw nothing: its own there, and those it has no outline in.
     /// Only the `placed` pieces count: one deeper in the hole doesn't fill it.
     fn is_hole(&self, piece: usize, loops: &[FillLoop], placed: &[bool], layer_fills: &[Paint]) -> bool {
-        let counted = |l: &&FillLoop| placed.get(l.piece).copied().unwrap_or(false);
         loops.iter().filter(|l| l.piece == piece).all(|own| {
-            let Some(inside) = point_inside(&own.path, own.bbox) else { return false };
-            let mut windings: std::collections::BTreeMap<usize, i32> = std::collections::BTreeMap::new();
-            for l in loops.iter().filter(counted).filter(|l| l.bbox.contains(inside)) {
-                *windings.entry(l.region).or_insert(0) += l.path.winding(inside);
-            }
-            windings.into_iter().all(|(r, winding)| !self.region_fills(r, winding) || !self.region_draws(r, layer_fills))
+            let Some(windings) = windings_inside(own, loops, placed) else { return false };
+            let outlined_in = |r: usize| loops.iter().any(|l| l.piece == piece && l.region == r);
+            let emptied = |r: usize, around: i32| !self.region_draws(r, layer_fills) && !(outlined_in(r) && self.region_fills(r, around));
+            windings.into_iter().all(|(r, (around, inside))| !self.region_fills(r, inside) || emptied(r, around))
         })
     }
+
+    /// Whether region `r` fills both sides of a loop of `piece`, which is no hole in it then.
+    fn fills_through(&self, piece: usize, r: usize, loops: &[FillLoop], placed: &[bool]) -> bool {
+        loops.iter().filter(|l| l.piece == piece && l.region == r).any(|own| {
+            let windings = windings_inside(own, loops, placed).and_then(|windings| windings.get(&r).copied());
+            windings.is_some_and(|(around, inside)| self.region_fills(r, around) && self.region_fills(r, inside))
+        })
+    }
+}
+
+/// How often each region's `placed` loops wind around the inside of the loop `own`: without those of its
+/// piece, so as they do around the piece, and with them.
+fn windings_inside(own: &FillLoop, loops: &[FillLoop], placed: &[bool]) -> Option<std::collections::BTreeMap<usize, (i32, i32)>> {
+    let spot = point_inside(&own.path, own.bbox)?;
+    let mut windings: std::collections::BTreeMap<usize, (i32, i32)> = std::collections::BTreeMap::new();
+    let counted = |l: &&FillLoop| placed.get(l.piece).copied().unwrap_or(false) && l.bbox.contains(spot);
+    for l in loops.iter().filter(counted) {
+        let winding = l.path.winding(spot);
+        let (around, inside) = windings.entry(l.region).or_insert((0, 0));
+        *inside += winding;
+        *around += if l.piece == own.piece { 0 } else { winding };
+    }
+    Some(windings)
 }
 
 /// A loop the fill check reads: its outline and box, its region, a point of its piece, and its
