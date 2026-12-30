@@ -37,6 +37,60 @@ fn attachment_limits_apply_before_decoding() {
 }
 
 #[test]
+fn the_pdf_picker_queues_each_page_in_order_only_for_models_that_read_images() {
+    use crate::component_swap_default_tests::{centre, click, tree};
+    use base64::Engine as _;
+    use std::io::Write as _;
+
+    struct PdfPicker(std::path::PathBuf);
+    impl crate::Services for PdfPicker {
+        fn pick_open(&mut self, _: &str, _: &[&str]) -> crate::DialogFuture {
+            Box::pin(std::future::ready(Some(self.0.clone())))
+        }
+    }
+
+    // Generate the reference PDF from two original FigCraft frames, one wide and one tall.
+    let mut s = figcraft_engine::Session::new();
+    for (x, w, h) in [(0, 180, 90), (240, 90, 180)] {
+        s.execute("frame.create", &json!({"x":x,"y":0,"width":w,"height":h})).unwrap();
+    }
+    let (pdf, _) = figcraft_engine::cmd::file::frames_pdf(s.doc().unwrap(), s.page().unwrap(), &Default::default()).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    let mut provider = figcraft_agent::Provider::new("Preview", figcraft_agent::ApiKind::OpenAiCompletions, "");
+    provider.vision = false;
+    u.app.chat.agents.providers.push(provider);
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let attach = tree(&mut u).into_iter().find(|n| n.label() == Some("Attach")).unwrap();
+    click(&mut u, centre(&attach));
+    let choice = |u: &mut crate::layers_drag_tests::Ui| tree(u).into_iter().find(|n| n.label() == Some("Choose PDF pages…"));
+    assert!(choice(&mut u).is_none());
+    u.app.chat.agents.providers[0].vision = true;
+    u.frame(vec![]);
+    let item = choice(&mut u).expect("a PDF picker for a model that reads images");
+    let path = std::env::temp_dir().join(format!("figcraft-agent-reference-{}.pdf", std::process::id()));
+    std::fs::File::create_new(&path).unwrap().write_all(&pdf).unwrap();
+    u.app.services = Box::new(PdfPicker(path.clone()));
+    click(&mut u, centre(&item));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while u.app.pending_dialog.is_some() && Instant::now() < deadline {
+        u.frame(vec![]);
+        std::thread::yield_now();
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(u.app.chat.images.len(), 2, "{:?}", u.app.chat.error);
+    for (i, page) in u.app.chat.images.iter().enumerate() {
+        assert!(page.name.starts_with(path.file_name().unwrap().to_str().unwrap()));
+        assert!(page.name.ends_with(&format!("{}/2", i + 1)));
+        let png = base64::engine::general_purpose::STANDARD.decode(&page.image.data).unwrap();
+        let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert_eq!(image.width() > image.height(), i == 0, "landscape before portrait");
+    }
+    assert!(!u.app.chat.running && u.app.chat.entries.is_empty());
+}
+
+#[test]
 fn streamed_text_and_tool_cards_fold_into_the_conversation() {
     let mut chat = Chat::default();
     chat.apply(ChatEvent::Text("Hel".into()));

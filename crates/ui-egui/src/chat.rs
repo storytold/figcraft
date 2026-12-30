@@ -138,6 +138,8 @@ pub enum SelKind {
     Other,
 }
 
+mod pdf;
+
 /// An image attached to the next request.
 pub struct Attachment {
     pub name: String,
@@ -216,6 +218,7 @@ pub enum Action {
     /// Take an attached skill off the next request.
     Unskill(String),
     OpenSkills,
+    ChoosePdf,
     /// Turn the screenshot check after every answer that changed the canvas on or off.
     ToggleReview,
     /// Export the assets the agent offered at this entry.
@@ -313,6 +316,8 @@ pub struct Chat {
     pub running: bool,
     pub auto: bool,
     pub usage: Usage,
+    /// Discard delayed PDF results when switching conversations or starting another request.
+    pdf_epoch: u64,
     /// The undo depth the turn started at.
     turn_mark: Option<usize>,
     /// The document as the turn found it, and as the last finished step left it: comparing
@@ -1245,6 +1250,7 @@ impl Chat {
         self.turn_mark = None;
         self.turn_doc = None;
         self.step_doc = None;
+        self.pdf_epoch = self.pdf_epoch.wrapping_add(1);
         self.last_ended = None;
         self.turn_started = None;
     }
@@ -1929,6 +1935,14 @@ impl Chat {
                                 ui.close();
                             }
                             ui.separator();
+                            if self.agents.active().is_some_and(|p| p.vision) {
+                                if crate::right::menu_item(ui, tr("Choose PDF pages…"), "") {
+                                    *action = Some(Action::ChoosePdf);
+                                    ui.close();
+                                }
+                                ui.small(tr("One image per page · Up to 3 pages and 8 MiB"));
+                                ui.separator();
+                            }
                             let check = check_mark(self.agents.review, tr("Always check with a screenshot"));
                             let resp = ui.add(egui::Button::new(check).frame(false));
                             a11y::toggle(&resp, tr("Always check with a screenshot"), self.agents.review);
@@ -3218,6 +3232,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
                 app.run(VECTOR_COMMAND, json!({"prompt": prompt}));
             }
         }
+        Some(Action::ChoosePdf) => pdf::choose(app, ctx),
         Some(Action::RemoveImage(i)) if i < app.chat.images.len() => {
             app.chat.images.remove(i);
         }

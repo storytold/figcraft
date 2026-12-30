@@ -60,6 +60,11 @@ offers a few example requests, or the connection choices when nothing is connect
   file with documents and no design system still sends them. The in-app agent sees at most
   60,000 characters of any one tool result, so it reads a longer document as both ends with the
   middle left out; an MCP client gets every source whole.
+- **PDF pages.** For a model that reads images, choose **+ → Choose PDF pages…** and select
+  one PDF of up to 3 pages and 8 MiB. The desktop app renders each page locally as a PNG in
+  reading order. Each takes one of the six image slots. Remove unwanted pages before sending.
+  The original file and its path stay local. This gives the model pictures of the pages,
+  without extracting text or opening embedded files.
 - **Screenshot to layers.** With an image attached and the box empty, *Rebuild as editable
   layers* sends a short request; the model also gets fixed instructions (a new frame beside the
   content, nested auto layout, real text, the file's design system, then a screenshot to compare
