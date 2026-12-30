@@ -157,6 +157,8 @@ const MAX_IMAGES: usize = 6;
 /// The longest side an attached image is scaled down to (what vision models read at full detail).
 const IMAGE_SIDE: u32 = 1568;
 
+mod video;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolState {
     Running,
@@ -225,6 +227,7 @@ pub enum Action {
     PasteImage,
     AttachRender,
     CopyText(String),
+    ChooseVideoFrames,
     /// Put the last request back in the composer.
     EditLast,
     /// Send the request the error at this entry failed again.
@@ -427,6 +430,8 @@ pub struct Chat {
     resend_read_only: bool,
     /// New chat was asked for while a turn was running: it opens once that turn is over.
     pending_new_chat: bool,
+    /// Don't attach a delayed video preview to a later request.
+    turn_number: u64,
     /// The last request sent, for Try again.
     last_sent: Option<SentRequest>,
     /// Try again: the request `send` repeats instead of reading the composer.
@@ -1242,6 +1247,7 @@ impl Chat {
     }
 
     fn reset_turn(&mut self) {
+        self.turn_number = self.turn_number.wrapping_add(1);
         self.turn_mark = None;
         self.turn_doc = None;
         self.step_doc = None;
@@ -1927,6 +1933,13 @@ impl Chat {
                             if has_selection && crate::right::menu_item(ui, tr("Attach the selection as an image"), "") {
                                 *action = Some(Action::AttachRender);
                                 ui.close();
+                            }
+                            if self.agents.active().is_some_and(|p| p.vision) {
+                                if crate::right::menu_item(ui, tr("Choose video frames…"), "") {
+                                    *action = Some(Action::ChooseVideoFrames);
+                                    ui.close();
+                                }
+                                ui.small(tr("3 frames, no audio · Up to 10 seconds and 8 MiB"));
                             }
                             ui.separator();
                             let check = check_mark(self.agents.review, tr("Always check with a screenshot"));
@@ -3224,6 +3237,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
         Some(Action::PasteImage) => paste_image(app, ctx, false),
         Some(Action::AttachRender) => attach_render(app, ctx),
         Some(Action::CopyText(text)) => ctx.copy_text(text),
+        Some(Action::ChooseVideoFrames) => video::choose(app, ctx),
         Some(Action::EditLast) => {
             if let Some(text) = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }) {
                 app.chat.draft = text;

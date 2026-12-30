@@ -239,6 +239,11 @@ offers a few example requests, or the connection choices when nothing is connect
 - **History.** The clock in the header lists this file's chats; *New chat* keeps the last one there.
   Each chat is `<slug>[-<time>].ui.json` / `.context.json`, and `<slug>.current` names the one
   shown. *Delete this chat* removes its files.
+- **Video frames.** With a model that reads images, choose **+ → Choose video frames…** on
+  desktop. Pick a playable MP4, MOV or WebM recording (up to 8 MiB, 10 seconds, 300 frames and
+  1920 pixels per side). The middle of each third appears from left to right in one removable
+  image. Wait for the image to appear before sending. Only that PNG goes with the request.
+  The original file and audio stay on your computer.
 
 ## What it is
 
