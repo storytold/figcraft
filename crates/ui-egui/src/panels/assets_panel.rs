@@ -1036,7 +1036,7 @@ fn preview(
     let response = egui::Modal::new(id).show(ui.ctx(), |ui| {
         let screen = ui.ctx().content_rect();
         ui.set_width((screen.width() - 32.0).clamp(0.0, 320.0));
-        ui.add(crate::controls::Caption::new(egui::RichText::new(&set.name).strong()).truncate()).on_hover_text(&set.name);
+        ui.add(crate::controls::Caption::new(egui::RichText::new(&set.name).strong()).truncate());
         let (rect, image) = ui.allocate_exact_size(vec2(ui.available_width(), (screen.height() * 0.3).min(200.0)), Sense::hover());
         ui.painter().rect_filled(rect, CornerRadius::same(6), Tokens::get(ui.ctx()).field);
         let previous = p.variant;

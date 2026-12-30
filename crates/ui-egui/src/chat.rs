@@ -9,7 +9,7 @@
 //! from the provider. Endpoints, limits and prices stay under Advanced.
 
 use crate::controls::EditorUi as _;
-use craft_ui::contract::Show as _;
+use craft_ui::contract::{Props as _, Show as _};
 use craft_ui::display::{Spinner, SpinnerSize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1624,17 +1624,53 @@ impl Chat {
 
     fn messages(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
         let last_user = self.entries.iter().rposition(|e| matches!(e, Entry::User(_)));
+        let clip = ui.clip_rect();
+        let width = ui.available_width();
+        let item_spacing_y = ui.spacing().item_spacing.y;
+        let width_bits = width.to_bits();
+        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+        let font_rev = ui.ctx().fonts_mut(|f| f.cache_revision_and_mark_used());
+        let tools_scope = ui.scope_id();
+        let cache_id = tools_scope.with("chat_entry_heights");
+        let mut cache = ui
+            .data(|d| d.get_temp::<ChatHeightCache>(cache_id))
+            .filter(|c| c.width_bits == width_bits && c.ppp_bits == ppp_bits && c.font_rev == font_rev)
+            .unwrap_or_else(|| ChatHeightCache { width_bits, ppp_bits, font_rev, heights: std::collections::HashMap::new() });
         let mut i = 0;
         while i < self.entries.len() {
-            match &self.entries[i] {
+            let next_i = if matches!(self.entries[i], Entry::Tool { .. }) {
+                self.entries[i..].iter().position(|e| !matches!(e, Entry::Tool { .. })).map_or(self.entries.len(), |n| i + n)
+            } else {
+                i + 1
+            };
+            if matches!(&self.entries[i], Entry::ReadOnly) || matches!(&self.entries[i], Entry::Assistant(text) if text.trim().is_empty()) {
+                cache.heights.remove(&i);
+                i = next_i;
+                continue;
+            }
+            let streaming = self.running && matches!(self.entries[i], Entry::Assistant(_)) && next_i == self.entries.len();
+            let fp = self.entry_fingerprint(ui, tools_scope, i, next_i, last_user);
+            let y0 = ui.cursor().min.y;
+            if !streaming
+                && let Some(&(cached_fp, delta)) = cache.heights.get(&i)
+                && cached_fp == fp
+            {
+                if delta <= 0.0 {
+                    i = next_i;
+                    continue;
+                }
+                if y0 + delta < clip.min.y || y0 > clip.max.y {
+                    ui.allocate_space(vec2(width, (delta - item_spacing_y).max(0.0)));
+                    i = next_i;
+                    continue;
+                }
+            }
+            ui.push_id(i, |ui| match &self.entries[i] {
                 Entry::Tool { .. } => {
                     // Consecutive tool calls read as one line of work, opened on demand.
-                    let end = self.entries[i..].iter().position(|e| !matches!(e, Entry::Tool { .. })).map_or(self.entries.len(), |n| i + n);
-                    if let Some(layers) = tool_group(ui, t, i, &self.entries[i..end]) {
+                    if let Some(layers) = tool_group(ui, tools_scope, t, i, &self.entries[i..next_i]) {
                         *action = Some(Action::ShowLayers(layers));
                     }
-                    i = end;
-                    continue;
                 }
                 Entry::User(text) => {
                     user_bubble(ui, t, text);
@@ -1655,19 +1691,16 @@ impl Chat {
                     }
                 }
                 Entry::Assistant(text) => {
-                    if !text.trim().is_empty() {
-                        if let Some(code) = assistant_text(ui, t, text) {
-                            *action = Some(Action::CopyText(code));
-                        }
-                        let streaming = self.running && i + 1 == self.entries.len();
-                        if !streaming {
-                            inset(ui, |ui| {
-                                if quiet_button(ui, t, tr("Copy"), tr("Copy this answer")) {
-                                    *action = Some(Action::CopyText(text.clone()));
-                                }
-                            });
-                            ui.add_space(6.0);
-                        }
+                    if let Some(code) = assistant_text(ui, t, text) {
+                        *action = Some(Action::CopyText(code));
+                    }
+                    if !streaming {
+                        inset(ui, |ui| {
+                            if quiet_button(ui, t, tr("Copy"), tr("Copy this answer")) {
+                                *action = Some(Action::CopyText(text.clone()));
+                            }
+                        });
+                        ui.add_space(6.0);
                     }
                 }
                 Entry::Note(text) => note(ui, t, text),
@@ -1700,21 +1733,112 @@ impl Chat {
                     Some(false) => *action = Some(Action::OpenSettings),
                     None => {}
                 },
+            });
+            if !streaming {
+                let delta = (ui.cursor().min.y - y0).max(0.0);
+                cache.heights.insert(i, (fp, delta));
             }
-            i += 1;
+            i = next_i;
         }
+        cache.heights.retain(|&idx, _| idx < self.entries.len());
+        ui.data_mut(|d| d.insert_temp(cache_id, cache));
         for (i, a) in self.approvals.iter().enumerate() {
             approval_ui(ui, t, i, a, action);
         }
         if self.running {
             inset(ui, |ui| {
                 ui.horizontal(|ui| {
-                    Spinner::new().extent(SpinnerSize::Control).show(ui);
+                    let side = craft_ui::runtime::env::Env::of(ui).tokens.size.control.md;
+                    let (id, rect) = ui.allocate_space(vec2(side, side));
+                    if ui.is_rect_visible(rect) {
+                        Spinner::new().extent(SpinnerSize::Control).id(id).show_at(ui, rect);
+                    }
                     let resp = ui.caption(RichText::new(tr("Working…")).font(regular(11.0)).color(t.text_secondary));
                     a11y::status(&resp, tr("Working…"), tr("The agent is working on the canvas"));
                 });
             });
         }
+    }
+
+    fn entry_fingerprint(&self, ui: &Ui, tools_scope: egui::Id, i: usize, next_i: usize, last_user: Option<usize>) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        match &self.entries[i] {
+            Entry::Tool { .. } => {
+                0u8.hash(&mut h);
+                (next_i - i).hash(&mut h);
+                let id = tools_scope.with(("agent-tools", i));
+                let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+                open.hash(&mut h);
+                for e in &self.entries[i..next_i] {
+                    if let Entry::Tool { title, summary, state, layers } = e {
+                        std::mem::discriminant(state).hash(&mut h);
+                        if open {
+                            title.hash(&mut h);
+                            summary.hash(&mut h);
+                            layers.len().hash(&mut h);
+                        }
+                    }
+                }
+            }
+            Entry::User(text) => {
+                1u8.hash(&mut h);
+                text.hash(&mut h);
+                (Some(i) == last_user && !self.running).hash(&mut h);
+            }
+            Entry::Refs { layers, images, skills } => {
+                2u8.hash(&mut h);
+                layers.len().hash(&mut h);
+                for l in layers {
+                    l.id.hash(&mut h);
+                    l.name.hash(&mut h);
+                }
+                images.hash(&mut h);
+                skills.hash(&mut h);
+            }
+            Entry::Assistant(text) => {
+                3u8.hash(&mut h);
+                text.hash(&mut h);
+            }
+            Entry::Note(text) => {
+                4u8.hash(&mut h);
+                text.hash(&mut h);
+            }
+            Entry::Stats { secs, tokens } => {
+                5u8.hash(&mut h);
+                secs.hash(&mut h);
+                tokens.hash(&mut h);
+            }
+            Entry::Changes { layers, steps, undone, live, .. } => {
+                6u8.hash(&mut h);
+                layers.len().hash(&mut h);
+                steps.hash(&mut h);
+                undone.hash(&mut h);
+                live.hash(&mut h);
+                self.can_undo(i).hash(&mut h);
+                self.can_redo(i).hash(&mut h);
+                self.read_only.hash(&mut h);
+            }
+            Entry::Exports { assets, jobs, .. } => {
+                7u8.hash(&mut h);
+                assets.len().hash(&mut h);
+                jobs.as_ref().map(Vec::len).hash(&mut h);
+            }
+            Entry::Code { language, code } => {
+                8u8.hash(&mut h);
+                language.hash(&mut h);
+                code.hash(&mut h);
+            }
+            Entry::ReadOnly => {
+                9u8.hash(&mut h);
+            }
+            Entry::Error(text) => {
+                10u8.hash(&mut h);
+                text.hash(&mut h);
+                (!self.running && request_before(&self.entries, i).is_some()).hash(&mut h);
+            }
+        }
+        h.finish()
     }
 
     fn composer(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
@@ -2140,7 +2264,7 @@ impl Chat {
                             }
                         }
                         (None, _) => {
-                            Spinner::new().extent(SpinnerSize::Control).show(ui);
+                            Spinner::new().extent(SpinnerSize::Control).label(tr("Checking…")).show(ui);
                         }
                         _ => {
                             if ui.compact_action(tr("Check again")).clicked() {
@@ -2178,7 +2302,7 @@ impl Chat {
                             ui.caption(RichText::new(format!("✓ {}", tr("In use"))).font(semibold(10.5)).color(t.success));
                         } else if !open && !preset.needs_key() {
                             if trying {
-                                Spinner::new().extent(SpinnerSize::Control).show(ui);
+                                Spinner::new().extent(SpinnerSize::Control).label(tr("Checking…")).show(ui);
                             } else if primary_button(ui, t, tr("Connect")) {
                                 *action = Some(Action::ConnectKey(i));
                             }
@@ -2559,12 +2683,20 @@ fn code_block(ui: &mut Ui, t: &Tokens, lang: &str, code: &str, n: usize) -> Opti
     copy
 }
 
+#[derive(Clone)]
+struct ChatHeightCache {
+    width_bits: u32,
+    ppp_bits: u32,
+    font_rev: egui::epaint::text::FontCacheRevision,
+    heights: std::collections::HashMap<usize, (u64, f32)>,
+}
+
 /// A run of tool calls as one line ("5 steps"), opened to show each.
-fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) -> Option<Vec<u64>> {
+fn tool_group(ui: &mut Ui, tools_scope: egui::Id, t: &Tokens, start: usize, tools: &[Entry]) -> Option<Vec<u64>> {
     let mut show = None;
     let running = tools.iter().any(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }));
     let failed = tools.iter().filter(|e| matches!(e, Entry::Tool { state: ToolState::Failed, .. })).count();
-    let id = ui.scope_id().with(("agent-tools", start));
+    let id = tools_scope.with(("agent-tools", start));
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     inset(ui, |ui| {
         let summary = if running {
@@ -2597,7 +2729,9 @@ fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) -> Option<
         let mut x = rect.min.x + 6.0;
         if running {
             let sr = egui::Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(12.0, 12.0));
-            Spinner::new().extent(SpinnerSize::Sm).show_at(ui, sr);
+            if ui.is_rect_visible(sr) {
+                Spinner::new().extent(SpinnerSize::Sm).show_at(ui, sr);
+            }
         } else {
             ui.painter().text(pos2(x + 6.0, rect.center().y), egui::Align2::CENTER_CENTER, mark, semibold(11.0), color);
         }
@@ -4367,5 +4501,49 @@ pub fn shortcut(app: &mut FigApp, ctx: &egui::Context) {
         ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::M)));
     if pressed {
         ask(app, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::accesskit::Role;
+
+    #[test]
+    fn connection_check_spinners_expose_progress_indicators_with_labels() {
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, Tokens::light());
+
+        // Exercise both spinners in `connections_body`:
+        // 1. Subscription status `None` (checking installed CLI programs)
+        // 2. Local preset without a key while `trial` is in progress
+        let local_preset = PRESETS.iter().position(|p| !p.needs_key()).expect("local preset without key");
+        let (_tx_cli, rx_cli) = std::sync::mpsc::channel();
+        let (_tx_trial, rx_trial) = std::sync::mpsc::channel();
+        app.chat.cli_check = Some(rx_cli);
+        app.chat.trial = Some((local_preset, rx_trial));
+
+        let mut tree = None;
+        for _ in 0..3 {
+            app.before_input(&ctx);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 1200.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let t = Tokens::get(ui.ctx());
+                let mut action = None;
+                app.chat.connections_body(ui, &t, &mut action, true);
+            });
+            out.textures_delta.clear();
+            tree = out.platform_output.accesskit_update;
+        }
+        let tree = tree.expect("AccessKit tree");
+        let indicators: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.role() == Role::ProgressIndicator && n.label() == Some("Checking…")).collect();
+        // Every subscription card (while `cli` is empty) plus the active local preset trial exposes a labelled progress indicator.
+        assert!(
+            indicators.len() > SUBSCRIPTIONS.len(),
+            "expected labelled progress indicators for all subscription checks and the active preset check, got {}",
+            indicators.len()
+        );
     }
 }

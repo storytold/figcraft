@@ -298,20 +298,37 @@ fn contributors_in(ui: &mut egui::Ui, contributors: &[Contributor], total_commit
     } else if v.table {
         table(ui, &list, &mut v, LIST_HEIGHT);
     } else {
-        egui::ScrollArea::vertical().id_salt("credits_bag").auto_shrink([false, false]).max_height(LIST_HEIGHT).show(ui, |ui| {
+        let gap = egui::vec2(14.0, 8.0);
+        let row_h = ui.text_style_height(&egui::TextStyle::Body);
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let avail_w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(80.0);
+        let rows = grab_bag_rows(ui, &list, v, avail_w, gap.x, &font);
+        ui.scope(|ui| {
             // Spacing alone separates the names: a "·" between them started some lines.
-            ui.spacing_mut().item_spacing = egui::vec2(14.0, 8.0);
+            ui.spacing_mut().item_spacing = gap;
             // Each name is one unit: otherwise egui flows a link that doesn't fit onto the next
             // line as wrapped text, at the font's line height instead of the row spacing.
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            // horizontal_wrapped gives its first row the interact height; text rows are shorter,
-            // so the first gap came out wider than the rest.
+            // Keep rows at the text height rather than inflating the first row to interact height.
             ui.spacing_mut().interact_size.y = 0.0;
-            ui.horizontal_wrapped(|ui| {
-                for c in &list {
-                    link(ui, c, v.names);
-                }
-            });
+            egui::ScrollArea::vertical().id_salt("credits_bag").auto_shrink([false, false]).max_height(LIST_HEIGHT).show_rows(
+                ui,
+                row_h,
+                rows.len(),
+                |ui, range| {
+                    for row_idx in range {
+                        if let Some(items) = rows.get(row_idx) {
+                            ui.push_id(row_idx, |ui| {
+                                ui.horizontal(|ui| {
+                                    for c in &list[items.clone()] {
+                                        link(ui, c, v.names);
+                                    }
+                                });
+                            });
+                        }
+                    }
+                },
+            );
         });
     }
     ui.data_mut(|d| d.insert_temp(id, v));
@@ -325,8 +342,63 @@ fn table_height(ui: &egui::Ui, rows: usize) -> f32 {
     (TABLE_HEADER_H + body).min(LIST_HEIGHT)
 }
 
+#[derive(Clone)]
+struct GrabBagRowsCache {
+    key: (u64, u32, u32, u32, NameMode, SortKey, bool),
+    font_rev: egui::epaint::text::FontCacheRevision,
+    rows: std::sync::Arc<Vec<std::ops::Range<usize>>>,
+}
+
+fn grab_bag_rows(
+    ui: &egui::Ui,
+    list: &[&Contributor],
+    v: View,
+    avail_w: f32,
+    gap_x: f32,
+    font: &egui::FontId,
+) -> std::sync::Arc<Vec<std::ops::Range<usize>>> {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    list.len().hash(&mut h);
+    for c in list {
+        c.login.hash(&mut h);
+    }
+    let key = (h.finish(), avail_w.to_bits(), font.size.to_bits(), ui.ctx().pixels_per_point().to_bits(), v.names, v.key, v.ascending);
+    let font_rev = ui.ctx().fonts_mut(|f| f.cache_revision_and_mark_used());
+    let cache_id = egui::Id::unique("credits_bag_rows");
+    if let Some(cached) = ui.data(|d| d.get_temp::<GrabBagRowsCache>(cache_id))
+        && cached.key == key
+        && cached.font_rev == font_rev
+    {
+        return cached.rows;
+    }
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut x = 0.0_f32;
+    for (idx, c) in list.iter().enumerate() {
+        let w = text_width(ui, &c.name(v.names), font).ceil();
+        if idx > start && x + gap_x + w > avail_w {
+            rows.push(start..idx);
+            start = idx;
+            x = w;
+        } else {
+            x += if idx > start { gap_x } else { 0.0 } + w;
+        }
+    }
+    if start < list.len() {
+        rows.push(start..list.len());
+    }
+    let rows = std::sync::Arc::new(rows);
+    ui.data_mut(|d| d.insert_temp(cache_id, GrabBagRowsCache { key, font_rev, rows: rows.clone() }));
+    rows
+}
+
 fn link(ui: &mut egui::Ui, c: &Contributor, names: NameMode) -> egui::Response {
-    ui.web_link(c.name(names), format!("https://github.com/{}", c.login)).on_hover_text(c.summary())
+    let resp = ui.web_link(c.name(names), format!("https://github.com/{}", c.login));
+    let contributor = *c;
+    resp.on_hover_ui(move |ui| {
+        ui.caption(contributor.summary());
+    })
 }
 
 fn text_width(ui: &egui::Ui, text: &str, font: &egui::FontId) -> f32 {

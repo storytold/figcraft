@@ -175,6 +175,34 @@ fn keep(app: &mut FigApp, mut report: Report) {
     app.ui.import_report = Some(report);
 }
 
+#[derive(Clone)]
+struct NoteHeightCache {
+    list_fp: u64,
+    width_bits: u32,
+    ppp_bits: u32,
+    font_rev: egui::epaint::text::FontCacheRevision,
+    heights: Vec<Option<f32>>,
+}
+
+fn notes_fingerprint(report: &Report) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    report.uid.hash(&mut h);
+    report.name.hash(&mut h);
+    report.note_count.hash(&mut h);
+    report.shown.len().hash(&mut h);
+    if let Some(first) = report.shown.first() {
+        first.hash(&mut h);
+    }
+    if let Some(mid) = report.shown.get(report.shown.len() / 2) {
+        mid.hash(&mut h);
+    }
+    if let Some(last) = report.shown.last() {
+        last.hash(&mut h);
+    }
+    h.finish()
+}
+
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     // The report goes with its document.
     if app.ui.import_report.as_ref().is_some_and(|r| !app.session.docs.iter().any(|d| d.uid == r.uid)) {
@@ -223,10 +251,39 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             );
             ui.add_space(4.0);
             egui::ScrollArea::vertical().id_salt("import_report_notes").max_height(260.0).show(ui, |ui| {
-                for note in &report.shown {
-                    ui.add(crate::controls::Caption::new(note).wrap());
-                    ui.add_space(4.0);
+                let clip = ui.clip_rect();
+                let width = ui.available_width();
+                let gap = ui.spacing().item_spacing.y;
+                let width_bits = width.to_bits();
+                let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+                let font_rev = ui.ctx().fonts_mut(|f| f.cache_revision_and_mark_used());
+                let list_fp = notes_fingerprint(report);
+                let cache_id = egui::Id::unique("import_report_note_heights");
+                let mut cache = ui
+                    .data(|d| d.get_temp::<NoteHeightCache>(cache_id))
+                    .filter(|c| {
+                        c.list_fp == list_fp
+                            && c.width_bits == width_bits
+                            && c.ppp_bits == ppp_bits
+                            && c.font_rev == font_rev
+                            && c.heights.len() == report.shown.len()
+                    })
+                    .unwrap_or_else(|| NoteHeightCache { list_fp, width_bits, ppp_bits, font_rev, heights: vec![None; report.shown.len()] });
+                for (idx, note) in report.shown.iter().enumerate() {
+                    let y0 = ui.cursor().min.y;
+                    if let Some(h) = cache.heights[idx]
+                        && (y0 + h < clip.min.y || y0 > clip.max.y)
+                    {
+                        ui.allocate_space(egui::vec2(width, (h - gap).max(0.0)));
+                        continue;
+                    }
+                    ui.push_id(idx, |ui| {
+                        ui.add(crate::controls::Caption::new(note).wrap());
+                        ui.add_space(4.0);
+                    });
+                    cache.heights[idx] = Some((ui.cursor().min.y - y0).max(0.0));
                 }
+                ui.data_mut(|d| d.insert_temp(cache_id, cache));
             });
         }
         let omitted = report.note_count.saturating_sub(report.notes.len());

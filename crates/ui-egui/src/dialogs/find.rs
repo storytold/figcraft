@@ -222,31 +222,38 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
             }
             ui.add_space(6.0);
             ui.caption(RichText::new(trn("{n} matches", n, &[])).color(t.text_secondary));
-            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                for (k, r) in f.results.iter().enumerate() {
-                    // First line: the box that picks a text result for Replace (a name match has
-                    // nothing to replace) with the layer name, and the page in its own space.
-                    ui.horizontal(|ui| {
-                        const PAGE_W: f32 = 90.0;
-                        let name_w = ui.available_width() - PAGE_W;
-                        let name = crate::widgets::elide(ui, &r.name, name_w - 30.0);
-                        ui.allocate_ui(vec2(name_w, crate::widgets::FIELD_H), |ui| {
-                            if r.field != "text" {
-                                crate::widgets::label(ui, &name, t.text_secondary);
-                            } else if crate::widgets::checkbox(ui, f.picked.contains(&r.id), &name) {
-                                toggle(&mut f.picked, r.id);
+            let row_h = crate::widgets::FIELD_H + ui.spacing().item_spacing.y + ui.spacing().interact_size.y;
+            egui::ScrollArea::vertical().max_height(220.0).show_rows(ui, row_h, n, |ui, range| {
+                for k in range {
+                    let Some(r) = f.results.get(k) else { continue };
+                    ui.push_id(k, |ui| {
+                        ui.allocate_ui_with_layout(vec2(ui.available_width(), row_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.set_min_height(row_h);
+                            // First line: the box that picks a text result for Replace (a name match has
+                            // nothing to replace) with the layer name, and the page in its own space.
+                            ui.horizontal(|ui| {
+                                const PAGE_W: f32 = 90.0;
+                                let name_w = ui.available_width() - PAGE_W;
+                                let name = crate::widgets::elide(ui, &r.name, name_w - 30.0);
+                                ui.allocate_ui(vec2(name_w, crate::widgets::FIELD_H), |ui| {
+                                    if r.field != "text" {
+                                        crate::widgets::label(ui, &name, t.text_secondary);
+                                    } else if crate::widgets::checkbox(ui, f.picked.contains(&r.id), &name) {
+                                        toggle(&mut f.picked, r.id);
+                                    }
+                                });
+                                crate::widgets::label(ui, &crate::widgets::elide(ui, &r.page_name, PAGE_W), t.text_secondary);
+                            });
+                            // Second line: the matched text, which steps to the result.
+                            let full = r.describe();
+                            let shown = shown_excerpt(ui, &r.text, r.at, ui.available_width() - 12.0);
+                            let row = ui.choice(f.current == Some(k), RichText::new(shown).font(regular(11.0))).on_hover_text(&full);
+                            crate::a11y::list_item(&row, &full, f.current == Some(k));
+                            if row.clicked() {
+                                go = Some(k);
                             }
                         });
-                        crate::widgets::label(ui, &crate::widgets::elide(ui, &r.page_name, PAGE_W), t.text_secondary);
                     });
-                    // Second line: the matched text, which steps to the result.
-                    let full = r.describe();
-                    let shown = shown_excerpt(ui, &r.text, r.at, ui.available_width() - 12.0);
-                    let row = ui.choice(f.current == Some(k), RichText::new(shown).font(regular(11.0))).on_hover_text(&full);
-                    crate::a11y::list_item(&row, &full, f.current == Some(k));
-                    if row.clicked() {
-                        go = Some(k);
-                    }
                 }
             });
             ui.horizontal(|ui| {

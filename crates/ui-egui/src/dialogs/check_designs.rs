@@ -80,6 +80,8 @@ impl Row {
 /// The window's state.
 pub struct Shown {
     pub rows: Vec<Row>,
+    /// Cached `left_by_apply_all` flags matching `rows`, recomputed only when the list changes.
+    left: Vec<bool>,
     /// The file, page and version listed: another one lists again.
     uid: u64,
     page: Option<NodeId>,
@@ -93,7 +95,7 @@ pub struct Shown {
 
 /// Open the window on the page in front (it lists on its first frame).
 pub fn open(app: &mut FigApp) {
-    app.ui.check_designs = Some(Shown { rows: Vec::new(), uid: 0, page: None, listed: Weak::new(), stale: false, focus: true });
+    app.ui.check_designs = Some(Shown { rows: Vec::new(), left: Vec::new(), uid: 0, page: None, listed: Weak::new(), stale: false, focus: true });
 }
 
 /// Ask `variable.suggest` again when the file in front, its page or its version changed since the
@@ -126,6 +128,7 @@ fn list_when_changed(app: &mut FigApp) {
             shown.stale = true;
             if !same_view {
                 shown.rows.clear();
+                shown.left.clear();
                 shown.listed = Weak::new();
             }
         }
@@ -139,6 +142,7 @@ fn list_when_changed(app: &mut FigApp) {
     if same_file {
         keep_picks(&shown.rows, &mut rows);
     }
+    shown.left = compute_left(&rows);
     shown.rows = rows;
     shown.stale = false;
     (shown.uid, shown.page, shown.listed) = (uid, page, listed);
@@ -160,10 +164,13 @@ pub(crate) fn keep_picks(before: &[Row], rows: &mut [Row]) {
 /// bindings.
 const TEXT_STYLE_SETS: [&str; 3] = ["fontSize", "lineHeight", "letterSpacing"];
 
-/// Whether `r` is the text style row of a layer that also has a row for a value the style sets:
-/// Apply to all binds those variables and leaves the style, so no binding it makes is dropped.
-fn left_by_apply_all(rows: &[Row], r: &Row) -> bool {
-    r.property == "textStyle" && rows.iter().any(|o| o.node == r.node && TEXT_STYLE_SETS.contains(&o.property.as_str()))
+/// For each row, whether it is the text style row of a layer that also has a row for a value the
+/// style sets: Apply to all binds those variables and leaves the style, so no binding it makes is
+/// dropped.
+fn compute_left(rows: &[Row]) -> Vec<bool> {
+    let variable_nodes: std::collections::HashSet<u64> =
+        rows.iter().filter(|r| TEXT_STYLE_SETS.contains(&r.property.as_str())).map(|r| r.node).collect();
+    rows.iter().map(|r| r.property == "textStyle" && variable_nodes.contains(&r.node)).collect()
 }
 
 /// What the user did in the window this frame.
@@ -195,7 +202,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             return;
         }
         Act::Apply(i) => shown.rows.get(i).map(Row::step).into_iter().collect(),
-        Act::All => shown.rows.iter().filter(|r| !left_by_apply_all(&shown.rows, r)).map(Row::step).collect(),
+        Act::All => shown.rows.iter().enumerate().filter(|(i, _)| !shown.left.get(*i).copied().unwrap_or(false)).map(|(_, r)| r.step()).collect(),
     };
     apply(app, steps);
 }
@@ -230,11 +237,13 @@ fn body(ui: &mut egui::Ui, t: &Tokens, shown: &mut Shown) -> Act {
         let intro = trf("Hard-coded values that match a variable or style: {n}", &[("n", &n)]);
         ui.add(crate::controls::Caption::new(RichText::new(intro).color(t.text_secondary).font(regular(11.0))).wrap());
         ui.add_space(6.0);
-        let left: Vec<bool> = shown.rows.iter().map(|r| left_by_apply_all(&shown.rows, r)).collect();
+        if shown.left.len() != shown.rows.len() {
+            shown.left = compute_left(&shown.rows);
+        }
         let enabled = !shown.stale;
         egui::ScrollArea::vertical().id_salt("check_designs").max_height(320.0).show(ui, |ui| {
             for (i, r) in shown.rows.iter_mut().enumerate() {
-                if ui.push_id((r.node, i), |ui| row(ui, t, r, enabled, left[i])).inner {
+                if ui.push_id((r.node, i), |ui| row(ui, t, r, enabled, shown.left[i])).inner {
                     act = Act::Apply(i);
                 }
             }
@@ -259,7 +268,7 @@ fn body(ui: &mut egui::Ui, t: &Tokens, shown: &mut Shown) -> Act {
 
 /// One value: a swatch for a colour, the layer, the property and value, the match menu and Apply.
 /// `enabled`: Apply can run; `left`: Apply to all leaves this text style row (see
-/// [`left_by_apply_all`]), which it says. True when Apply was clicked.
+/// [`compute_left`]), which it says. True when Apply was clicked.
 fn row(ui: &mut egui::Ui, t: &Tokens, r: &mut Row, enabled: bool, left: bool) -> bool {
     let mut apply = false;
     let property = property_label(&r.property);
@@ -299,7 +308,7 @@ fn row(ui: &mut egui::Ui, t: &Tokens, r: &mut Row, enabled: bool, left: bool) ->
             }
             draw_name(ui, &r.name, ui.available_width().max(0.0));
         });
-        draw_controls(ui, r, &mut apply);
+        ui.horizontal(|ui| draw_controls(ui, r, &mut apply));
     } else {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
