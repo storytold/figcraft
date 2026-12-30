@@ -576,6 +576,8 @@ mod image_vectorize_tests;
 #[cfg(test)]
 mod images_left_in_file_tests;
 #[cfg(test)]
+mod import_at_zoom_tests;
+#[cfg(test)]
 mod import_export_tests;
 #[cfg(test)]
 mod import_ids_tests;

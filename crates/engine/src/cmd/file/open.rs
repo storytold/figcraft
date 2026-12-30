@@ -446,6 +446,7 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     }
     let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
     let (mut x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
+    let gap = PLACE_ALL_GAP * s.import_scale();
     let (mut ids, mut warnings) = (Vec::new(), Vec::new());
     for f in files {
         let mut one = f.clone();
@@ -455,7 +456,7 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
         warnings.extend(out.get("warnings").and_then(Value::as_array).into_iter().flatten().cloned());
         if let Some(id) = out.get("id").and_then(crate::params::id_of) {
             ids.push(id);
-            x = s.doc()?.world_bounds(id).map_or(x, |b| b.x1 + PLACE_ALL_GAP);
+            x = s.doc()?.world_bounds(id).map_or(x, |b| b.x1 + gap);
         }
     }
     s.set_selection(ids.clone());
@@ -464,6 +465,15 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
         out["warnings"] = json!(warnings);
     }
     Ok(out)
+}
+
+impl Session {
+    /// How many times its own size an imported image or SVG is on the canvas: with
+    /// `pref.importAssetsAtZoom` on, what the zoom takes to show it at that size on the screen.
+    pub fn import_scale(&self) -> f64 {
+        let zoom = self.ds().map_or(1.0, |d| d.view.zoom);
+        if self.prefs.import_assets_at_zoom && zoom.is_finite() && zoom > 0.0 { zoom.recip() } else { 1.0 }
+    }
 }
 
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
@@ -498,11 +508,13 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
         "csv" => crate::board_table::import_csv(s, &bytes, p),
         "svg" => {
             let as_group = s.prefs.import_assets_as_groups;
+            let scale = s.import_scale();
             let doc = s.doc_mut()?;
             let (x, y) = (x.unwrap_or(center.0), y.unwrap_or(center.1));
             let imported =
                 figcraft_svg::import_svg_with_notes(doc, &bytes, page, x, y, &file_stem(&name)).map_err(|e| EngineError::Other(e.to_string()))?;
             let id = imported.frame;
+            crate::cmd::arrange::scale_node(doc, id, scale)?;
             // Centred on the point (a paste lands in the middle of the view).
             if boolean(p, "center").unwrap_or(false)
                 && let Some(n) = doc.node_mut(id)
@@ -554,7 +566,8 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
                     place[key] = v.clone();
                 }
             }
-            crate::cmd::create::place_image(s, &place)
+            let scale = s.import_scale();
+            crate::cmd::create::place_image_scaled(s, &place, scale)
         }
     }
 }
