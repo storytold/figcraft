@@ -17,6 +17,7 @@ pub mod brief;
 pub mod config;
 pub mod documents;
 pub mod http;
+pub mod images;
 pub mod neutral;
 pub mod openai;
 pub mod readonly;

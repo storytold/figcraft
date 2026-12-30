@@ -8,6 +8,8 @@
 //! (Claude Code, Codex, OpenCode), or paste an API key; the model list and a sensible model come
 //! from the provider. Endpoints, limits and prices stay under Advanced.
 
+mod generate_image;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -211,6 +213,7 @@ pub enum Action {
     RenameLayers,
     /// Draw this description as an editable icon or vector (`vector.generate`).
     GenerateVector(String),
+    GenerateImage,
     /// Attach the skill offered at this index for the `/` being typed.
     PickSkill(usize),
     /// Take an attached skill off the next request.
@@ -412,6 +415,7 @@ pub struct Chat {
     /// A vector generated from a description, waiting for the model's drawing
     /// ([`crate::generate_vector`]).
     pub(crate) vector_job: Option<crate::generate_vector::Job>,
+    image_job: Option<generate_image::Job>,
     /// Requests typed while the agent was working, sent in turn when it finishes, each with
     /// whether it was typed in Developer Mode (it then reads only, whatever the mode when it goes).
     pub queue: Vec<(String, bool)>,
@@ -1387,6 +1391,7 @@ impl Chat {
             provider.context_window = old.context_window;
             provider.max_tokens = old.max_tokens;
             provider.vision = old.vision;
+            provider.image_model.clone_from(&old.image_model);
             provider.reasoning = old.reasoning;
             provider.price_in = old.price_in;
             provider.price_out = old.price_out;
@@ -1822,6 +1827,20 @@ impl Chat {
                             *action = Some(Action::GenerateVector(self.draft.trim().to_string()));
                         }
                         ui.add_space(4.0);
+                        if self.image_job.is_none()
+                            && let Some(provider) = self.agents.active().filter(|p| p.offers_images())
+                        {
+                            let label = tr("Generate image");
+                            let resp = pill(ui, t, label, true);
+                            a11y::named_button(&resp, label);
+                            if resp.clicked() {
+                                *action = Some(Action::GenerateImage);
+                            }
+                            let note = trf("Sends only the description to {model}. Your provider may charge for an image.", &[("model", &provider.image_model)]);
+                            let resp = ui.label(RichText::new(&note).font(regular(10.5)).color(t.text_secondary));
+                            a11y::label(&resp, &note);
+                            ui.add_space(4.0);
+                        }
                     }
                     // The tone dial for selected text, beside the Rewrite request. It shows without
                     // a model too, to say what it needs.
@@ -2271,6 +2290,16 @@ impl Chat {
             }
         });
         if !p.kind.is_cli() {
+            if p.kind == ApiKind::OpenAiCompletions {
+                let name = tr("Image model (optional)");
+                field_label(ui, name);
+                inset(ui, |ui| {
+                    if let Some(v) = widgets::text_field_named(ui, ui.scope_id().with("image-model"), &p.image_model, width, name) {
+                        p.image_model = v.trim().to_owned();
+                        save = true;
+                    }
+                });
+            }
             field_label(ui, tr("Reasoning"));
             inset(ui, |ui| {
                 let current = tr(p.reasoning.label()).to_string();
@@ -3211,6 +3240,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
                 app.run(RENAME_COMMAND, json!({"ids": ids}));
             }
         }
+        Some(Action::GenerateImage) => generate_image::start(app),
         // The typed description stays in the composer until the drawing is placed
         // (`generate_vector::place`), so a failure leaves it there to try again.
         Some(Action::GenerateVector(prompt)) => {
@@ -4338,6 +4368,7 @@ pub fn publish_model(app: &mut FigApp) {
     use figcraft_engine::agent::AgentModel;
     crate::rename_layers::poll(app);
     crate::generate_vector::poll(app);
+    generate_image::poll(app);
     app.session.vector_generating = app.chat.vector_job.is_some();
     app.session.agent_model = if !app.chat.ready() {
         AgentModel::None

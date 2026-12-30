@@ -135,6 +135,9 @@ pub struct Provider {
     pub api_key: String,
     #[serde(default)]
     pub model: String,
+    /// Optional model for a direct, text-only image request on this connection.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image_model: String,
     /// Model ids seen from this endpoint (`/models`), for the picker.
     #[serde(default)]
     pub models: Vec<String>,
@@ -201,6 +204,7 @@ impl Provider {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: String::new(),
             model: String::new(),
+            image_model: String::new(),
             models: Vec::new(),
             context_window: default_context(),
             max_tokens: default_max_tokens(),

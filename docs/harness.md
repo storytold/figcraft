@@ -236,6 +236,18 @@ offers a few example requests, or the connection choices when nothing is connect
   that failed there, and the conversation keeps which requests were sent in Developer Mode, so a
   chat opened again later retries them read-only too (the saved history keeps that mark with its
   request).
+- **Generate image.** On desktop, open **Advanced** for a connected chat completions
+  provider and enter an **Image model (optional)**. Leave it empty to turn the action off.
+  Type a description of up to 4,000 characters in the composer and choose **Generate image**.
+  This sends the description alone to the image model using the same endpoint and API key.
+  The provider may charge for generation. The request asks for one 1024 × 1024 image at
+  `/images/generations`. Use HTTPS, or HTTP on localhost or a loopback address.
+  The response must contain base64 image data in `data[0].b64_json`. The app ignores returned
+  URLs and refuses responses over 16 MiB and images over 4,096 pixels on either side.
+  The image appears at the original view centre as a new layer in one undo step. Keep that
+  file and page active and editable until the image arrives. If placement fails, the
+  description stays in the composer. The chat agent cannot initiate this action. Scripts
+  with their own image bytes can use `image.place {data}` to place them.
 - **History.** The clock in the header lists this file's chats; *New chat* keeps the last one there.
   Each chat is `<slug>[-<time>].ui.json` / `.context.json`, and `<slug>.current` names the one
   shown. *Delete this chat* removes its files.
