@@ -190,10 +190,16 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             let ids = app.session.selection();
             if let Ok(doc) = app.session.doc() {
                 match try_copy_svg(doc, &ids) {
-                    Ok(svg) => {
+                    Ok(out) => {
                         let name = clipboard_selection_name(doc, &ids).to_owned();
-                        app.clipboard_set_svg(&svg, &name);
-                        app.toast(tr("Copied as SVG"));
+                        app.clipboard_set_svg(&out.svg, &name);
+                        // What the export left out past its allowances goes with the notice.
+                        let mut notice = tr("Copied as SVG").to_owned();
+                        for w in &out.warnings {
+                            notice.push(' ');
+                            notice.push_str(w);
+                        }
+                        app.toast(notice);
                     }
                     Err(e) => app.show_error(e.to_string()),
                 }
@@ -307,7 +313,12 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             let exported = doc.filter(|_| !partial && plain.is_none() && !ids.is_empty()).map(|d| try_copy_svg(d, &ids));
             let ran = app.run(id, json!({}));
             let svg = match exported {
-                Some(Ok(svg)) => Some(svg),
+                Some(Ok(out)) => {
+                    if !out.warnings.is_empty() && ran.is_some() && !app.control_synthetic {
+                        app.toast(out.warnings.join(" "));
+                    }
+                    Some(out.svg)
+                }
                 Some(Err(e)) if ran.is_some() && !app.control_synthetic => {
                     let notice =
                         if id == "edit.cut" { tr("Cut to FigCraft’s clipboard only.") } else { tr("Copied to FigCraft’s clipboard only.") };

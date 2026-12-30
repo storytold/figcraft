@@ -40,8 +40,15 @@ pub enum SvgError {
     /// The file's repeats would make too many layers to write.
     #[error("{0}")]
     Repeats(String),
-    #[error("SVG backdrop effects exceed the rendering limit. Reduce the blur radius or export fewer layers.")]
-    BackdropLimit,
+}
+
+/// An export with what it left out past the export's allowances (see [`try_export_svg_with_warnings`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SvgExport {
+    pub svg: String,
+    /// What was left out: layers' background blur or glass past the backdrop allowance, pattern
+    /// fills past the pattern allowances. Empty when the drawing is complete.
+    pub warnings: Vec<String>,
 }
 
 /// Device pixels per page unit of embedded renders (blurs, glass, texture).
@@ -104,11 +111,39 @@ struct W<'a> {
     next_suffix: std::collections::HashMap<String, usize>,
     /// One embedded image per distinct source and adjustments.
     images: std::collections::HashMap<(String, [u32; 8]), String>,
+    /// What this export may spend before it leaves things out.
+    limits: Limits,
     /// Pixels of backdrop renders so far: each redraws everything beneath its layer.
     backdrop_px: std::cell::Cell<u64>,
-    backdrop_refused: std::cell::Cell<bool>,
-    /// Layers pattern fills have written so far (every tile and nested pattern counts).
+    /// Layers whose background blur or glass was left out, the backdrop allowance spent.
+    backdrop_left_out: std::cell::Cell<usize>,
+    /// Layers pattern fills have written as vectors so far (every tile and nested pattern counts).
     pattern_layers: u64,
+    /// How many pattern fills are being written as vectors around the layer being written.
+    in_pattern: u32,
+    /// Work of the pattern cells drawn as images so far: the source's layers at each tile, and the
+    /// pixels encoded.
+    pattern_raster_work: u64,
+    /// Pattern fills left out, both pattern allowances spent.
+    patterns_left_out: usize,
+}
+
+/// What one export may spend before it degrades the drawing: past an allowance the layer's
+/// backdrop effect or the pattern fill is left out, and the export says so.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    /// Pixels of backdrop renders, with the padding the renderer reads around each layer.
+    backdrop_px: u64,
+    /// Layers written by pattern fills as vectors; a pattern past it is embedded as an image.
+    pattern_layers: u64,
+    /// Layers drawn and pixels encoded for pattern cells embedded as images.
+    pattern_raster_work: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { backdrop_px: MAX_BACKDROP_PIXELS, pattern_layers: MAX_PATTERN_LAYERS, pattern_raster_work: MAX_PATTERN_RASTER_WORK }
+    }
 }
 
 /// Most pixels the backdrop renders of one export may total (a few hundred full-size glass or blur
@@ -116,6 +151,9 @@ struct W<'a> {
 const MAX_BACKDROP_PIXELS: u64 = 1 << 32;
 /// Most layers pattern fills may write in one export; a pattern past it is embedded as an image.
 const MAX_PATTERN_LAYERS: u64 = 4_000_000;
+/// Most work (a source's layers once per tile, plus the cell's pixels) the pattern cells embedded
+/// as images may take in one export (a few hundred full-size cells); a pattern past it is left out.
+const MAX_PATTERN_RASTER_WORK: u64 = 1 << 30;
 
 fn clip_url(clip: &str) -> String {
     format!("url(#{clip})")
@@ -365,15 +403,17 @@ impl W<'_> {
     }
 
     /// One cell of pattern `pt` on a `w`×`h` box: the source's vectors at each tile, or (a source
-    /// with effects, which draw as page-placed images) an image of the cell.
+    /// with effects, which draw as page-placed images, or one past the export's vector allowance)
+    /// an image of the cell. `None` past the image allowance too: the paint is left out.
     fn pattern_tiles(&mut self, pt: &figcraft_color::PatternPaint, w: f64, h: f64) -> Option<(String, figcraft_color::PatternCell)> {
         let doc = self.doc;
         let src = doc.node(NodeId(pt.source)).filter(|n| !n.is_page())?;
         let cell = pt.cell(src.width, src.height, w, h)?;
         let subtree = doc.subtree(src.id);
+        // An estimate of the layers the tiles write (a shown mask writes twice): what they really
+        // write is counted in `layer`.
         let work = (subtree.len() as u64).saturating_mul(cell.tiles.len() as u64);
-        let next = self.pattern_layers.saturating_add(work);
-        if next > MAX_PATTERN_LAYERS
+        if self.pattern_layers.saturating_add(work) > self.limits.pattern_layers
             || subtree.iter().filter_map(|i| doc.node(*i)).any(|n| {
                 n.effects.iter().any(|e| e.shows())
                     || (self.opts.clipboard_name.is_some()
@@ -381,7 +421,15 @@ impl W<'_> {
                         && n.fills.iter().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_))))
             })
         {
+            // The renderer draws the source once per tile too, then the cell is encoded: past the
+            // allowance for that, the paint is left out.
+            if self.pattern_raster_work.saturating_add(work) > self.limits.pattern_raster_work {
+                self.patterns_left_out += 1;
+                return None;
+            }
             let (pix, cell, _) = figcraft_render::pattern::cell_pixmap(doc, pt, w, h, RASTER_SCALE, 0.0, 0.0)?;
+            let pixels = u64::from(pix.width()).saturating_mul(u64::from(pix.height()));
+            self.pattern_raster_work = self.pattern_raster_work.saturating_add(work).saturating_add(pixels);
             let b64 = base64::engine::general_purpose::STANDARD.encode(figcraft_render::encode_png(&pix).ok()?);
             let mut img = SvgWriter::fragment();
             img.tag("image")
@@ -392,19 +440,20 @@ impl W<'_> {
                 .empty();
             return Some((img.finish(), cell));
         }
-        self.pattern_layers = next;
         let unrotated = src.transform.inverse();
         let page_body = std::mem::take(&mut self.body);
         // A scene of its own: its shown masks draw even when the pattern fills a mask.
         let mask = self.mask.take();
         // The source is one level below the layer it fills.
         let depth = figcraft_render::layer_depth() + 1;
+        self.in_pattern += 1;
         let _ = figcraft_render::pattern::nested(|| {
             for (tx, ty) in &cell.tiles {
                 self.node(src.id, Affine::translate((*tx, *ty)) * Affine::scale(cell.scale) * unrotated, depth);
             }
             Some(())
         });
+        self.in_pattern -= 1;
         self.mask = mask;
         Some((std::mem::replace(&mut self.body, page_body).finish(), cell))
     }
@@ -558,6 +607,10 @@ impl W<'_> {
         let clipboard = self.opts.clipboard_name.is_some();
         if (!n.visible && !clipboard) || (n.visible && n.is_mask && !n.show_mask && self.mask != Some(id)) {
             return;
+        }
+        // A layer written for a pattern fill's tiles counts against the export's pattern allowance.
+        if self.in_pattern > 0 {
+            self.pattern_layers = self.pattern_layers.saturating_add(1);
         }
         // Its drop shadows as the renderer draws them: an unclipped frame's without their spread.
         let cast = n.without_ignored_spread();
@@ -1069,14 +1122,16 @@ impl W<'_> {
         Some(out.finish())
     }
 
-    /// Count `view`'s pixels against the export's backdrop budget; false when it is spent.
+    /// Count `view`'s pixels, with the padding the renderer reads around the layer, against the
+    /// export's backdrop allowance; false when it is spent, and the layer's backdrop effect is
+    /// left out (the export says so).
     fn charge_backdrop(&self, id: NodeId, view: &View) -> bool {
         let Some(node) = self.doc.node(id) else { return false };
         let padding = u64::from(backdrop::pad(node, view.scale)) * 2;
         let pixels = (u64::from(view.width) + padding).saturating_mul(u64::from(view.height) + padding);
         let used = self.backdrop_px.get().saturating_add(pixels);
-        if used > MAX_BACKDROP_PIXELS {
-            self.backdrop_refused.set(true);
+        if used > self.limits.backdrop_px {
+            self.backdrop_left_out.set(self.backdrop_left_out.get() + 1);
             return false;
         }
         self.backdrop_px.set(used);
@@ -1421,14 +1476,26 @@ fn sniff_mime(b: &[u8]) -> &'static str {
 }
 
 /// Export `ids` (in z-order) as one SVG document covering their export bounds.
-/// Returns `None` for an empty export or one beyond the export limits. Use [`try_export_svg`] for the reason.
+/// Returns `None` for an empty or over-depth export. Use [`try_export_svg`] for the reason.
 pub fn export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Option<String> {
     try_export_svg(doc, ids, opts).ok()
 }
 
 /// Like [`export_svg`], with an actionable error when the visible subtree is too deep. No partial
 /// SVG is returned; the depth limit is relative to each exported root, not the document's page.
+/// What the export left out past its allowances is not reported: see
+/// [`try_export_svg_with_warnings`].
 pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Result<String, SvgError> {
+    try_export_svg_with_warnings(doc, ids, opts).map(|out| out.svg)
+}
+
+/// Like [`try_export_svg`], with a warning for each kind of thing the export left out past its
+/// allowances (backdrop renders, pattern fills): the drawing is complete when there are none.
+pub fn try_export_svg_with_warnings(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Result<SvgExport, SvgError> {
+    export_within(doc, ids, opts, Limits::default())
+}
+
+fn export_within(doc: &Document, ids: &[NodeId], opts: &SvgOptions, limits: Limits) -> Result<SvgExport, SvgError> {
     // Repeats are written as the layers Apply repeat makes, so every copy draws as on the canvas.
     // A clipboard copy keeps hidden layers to show later, so their repeats are written too.
     let with_hidden = opts.clipboard_name.is_some();
@@ -1453,9 +1520,13 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
         used_ids: Default::default(),
         next_suffix: Default::default(),
         images: Default::default(),
+        limits,
         backdrop_px: Default::default(),
-        backdrop_refused: Default::default(),
+        backdrop_left_out: Default::default(),
         pattern_layers: 0,
+        in_pattern: 0,
+        pattern_raster_work: 0,
+        patterns_left_out: 0,
     };
     // Editors read the outer frame's name from the SVG id. Spaces commonly occur in layer names,
     // but XML ids need a valid name. The child group always carries the original label verbatim.
@@ -1468,9 +1539,6 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
     for id in ids {
         let parent_xf = doc.node(*id).and_then(|n| n.parent).map(|p| doc.world_transform(p)).unwrap_or(Affine::IDENTITY);
         w.node(*id, origin * parent_xf, 0);
-        if w.backdrop_refused.get() {
-            return Err(SvgError::BackdropLimit);
-        }
     }
     let (bw, bh) = (bounds.width().max(0.0), bounds.height().max(0.0));
     let mut out = SvgWriter::fragment();
@@ -1492,7 +1560,15 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
     out.close();
     let mut svg = out.finish();
     svg.push('\n');
-    Ok(svg)
+    let mut warnings = Vec::new();
+    let left_out = w.backdrop_left_out.get();
+    if left_out > 0 {
+        warnings.push(format!("the background blur or glass of {left_out} layer(s) was left out: the export's backdrop render allowance was spent"));
+    }
+    if w.patterns_left_out > 0 {
+        warnings.push(format!("{} pattern fill(s) were left out: the export's pattern allowance was spent", w.patterns_left_out));
+    }
+    Ok(SvgExport { svg, warnings })
 }
 
 /// The areas `n`'s strokes paint, with what moves them (and their paints) into layer space. Text
