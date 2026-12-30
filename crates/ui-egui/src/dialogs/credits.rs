@@ -291,7 +291,8 @@ fn contributors_in(ui: &mut egui::Ui, contributors: &[Contributor], total_commit
     });
     let list = sorted(contributors, v.names, v.key, v.ascending);
     let counts = trf("Contributors: {people} · Commits: {commits}", &[("people", &group(list.len() as u64)), ("commits", &group(total_commits))]);
-    ui.caption(RichText::new(counts).small().color(t.text_secondary));
+    let count = ui.caption(RichText::new(counts).small().color(t.text_secondary));
+    let accessible = ui.ctx().has_accesskit_node(count.id);
     ui.rule();
     if list.is_empty() {
         ui.caption(RichText::new(tr("No contributor data was built into this copy.")).color(t.text_secondary));
@@ -327,26 +328,19 @@ fn contributors_in(ui: &mut egui::Ui, contributors: &[Contributor], total_commit
                         let y = content_rect.top() + row_idx as f32 * stride;
                         let row_rect = egui::Rect::from_x_y_ranges(content_rect.x_range(), y..=(y + row_h));
                         let focused = focus.focused_row();
-                        let live = (vis_start..vis_end).contains(&row_idx)
+                        let live = accessible
+                            || (vis_start..vis_end).contains(&row_idx)
                             || row_idx == 0
                             || row_idx + 1 == total_rows
                             || focused.is_some_and(|f| f < total_rows && row_idx >= f.saturating_sub(1) && row_idx <= f + 1);
                         if !live {
-                            let resp = ui.interact(row_rect, list_id.with(("credits-offscreen", row_idx)), egui::Sense::hover());
-                            resp.widget_info(|| {
-                                let names: Vec<String> = list[items.clone()].iter().map(|c| c.name(v.names)).collect();
-                                egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), names.join(", "))
-                            });
                             continue;
                         }
                         let start_candidate = focus.begin_row(ui);
                         ui.scope_builder(egui::UiBuilder::new().scope_id(list_id.with(("credits-row", row_idx))).max_rect(row_rect), |ui| {
                             ui.horizontal(|ui| {
                                 for c in &list[items.clone()] {
-                                    let resp = link(ui, c, v.names);
-                                    if resp.gained_focus() {
-                                        resp.scroll_to_me(None);
-                                    }
+                                    link(ui, c, v.names);
                                 }
                             });
                         });

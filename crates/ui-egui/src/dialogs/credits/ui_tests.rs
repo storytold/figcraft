@@ -408,7 +408,8 @@ fn grab_bag_keeps_all_contributor_links_tab_reachable_and_offscreen_accessible()
             ..Default::default()
         };
         let mut out = u.ctx.run_ui(input, |ui| {
-            ui.set_width(ABOUT_WIDTH);
+            // A narrow list puts the middle contributor rows below the scroll area.
+            ui.set_width(160.0);
             contributors_in(ui, &list, 1);
         });
         out.textures_delta.clear();
@@ -419,10 +420,8 @@ fn grab_bag_keeps_all_contributor_links_tab_reachable_and_offscreen_accessible()
         tree = run(vec![]);
     }
 
-    // Offscreen contributors (skipped rows well below LIST_HEIGHT) remain discoverable in AccessKit.
-    let all_text: Vec<String> = tree.nodes.iter().filter_map(|(_, n)| n.label().or(n.value()).map(str::to_owned)).collect();
-    for name in [&expected_names[0], &expected_names[expected_names.len() / 2], expected_names.last().unwrap()] {
-        assert!(all_text.iter().any(|t| t.contains(name.as_str())), "contributor {name} must be discoverable in AccessKit");
+    for name in &expected_names {
+        assert!(tree.nodes.iter().any(|(_, n)| n.role() == Role::Link && n.label() == Some(name.as_str())), "missing contributor link: {name}");
     }
 
     // Focus the first contributor link and Tab all the way to the last contributor link.
