@@ -8,7 +8,8 @@
 //! `Property=Value, …`; component properties (boolean, text, instance swap) are applied through
 //! `prop_refs` on the layers they control.
 //!
-//! Override groups: `fills`, `strokes`, `effects`, `opacity`, `visible`, `name`, `corners`,
+//! Override groups: `fills`, `strokes`, `segmentStrokes` (edge paints and weights on matching
+//! vector networks), `effects`, `opacity`, `visible`, `name`, `corners`,
 //! `characters`, `textStyle` (font, size, spacing, resizing, …), `padding`, `gap` and `alignment`
 //! (of auto layout: its direction and other settings are the main's), `grids`, `exports`,
 //! `interactions`, `size` and `resizing` (hug, fill or fixed, with min and max sizes) of layers
@@ -85,6 +86,7 @@ pub const SLOT: &str = "slot";
 pub const OVERRIDE_GROUPS: &[&str] = &[
     "fills",
     "strokes",
+    "segmentStrokes",
     "effects",
     "opacity",
     "visible",

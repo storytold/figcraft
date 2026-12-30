@@ -88,6 +88,11 @@ fn segment_stroke_negative_spread_shrinks_the_silhouette_across_a_colour_change(
         assert_eq!(alpha(&mask, f64::from(x), 100.0), 255, "gap at {x}");
         assert_eq!(alpha(&mask, f64::from(x), 109.0), 0, "the outer edge retracts");
     }
+    d.get_mut(id).unwrap().strokes[0].opacity = 0.0;
+    let sil = shadow::silhouette(&d, d.node(id).unwrap()).unwrap();
+    let mask = shadow::spread_alpha(&sil, -3.0, Affine::translate((100.0, 100.0)), 400, 400).unwrap();
+    assert_eq!(alpha(&mask, 150.0, 100.0), 255, "the overridden edge still casts");
+    assert_eq!(alpha(&mask, 250.0, 100.0), 0, "a transparent inherited edge casts no shadow");
 }
 
 #[test]

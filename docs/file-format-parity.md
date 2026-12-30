@@ -105,8 +105,11 @@ Caps and arrowheads stay on the original endpoints even when the file stores
 an edge in the opposite direction. A layer arrow uses the full pen width even
 on a dashed line. An arrow set on the point itself follows the width and
 side offset of the original profile there.
-An instance takes its edge settings from the same vector data as its points. Scale
-changes explicit weights along with the layer weight. Resizing the box alone keeps them.
+An instance takes its edge settings from the same vector data as its points.
+Rebuilding the instance keeps its edge overrides separate from its layer stroke.
+Moving points or handles keeps the overrides. If the order or endpoints of the edges
+change, the instance takes the main component's edge settings.
+Scale changes explicit weights along with the layer weight. Resizing the box alone keeps them.
 Each side keeps its paint halfway around a rounded corner.
 At a sharp corner between a layer stroke and an override, the layer paints the join.
 Inside and outside alignment apply to the fill boundary. If clipping the visible

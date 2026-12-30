@@ -753,6 +753,12 @@ impl VectorNetwork {
         start_dir(&self.outward(seg, at_a)?)
     }
 
+    /// An explicit region list replaces the layer's fills, even when empty.
+    pub fn has_visible_region(&self, layer: &[Paint]) -> bool {
+        let inherited = layer.iter().any(|p| p.visible);
+        self.regions.iter().any(|r| r.fills.as_ref().map_or(inherited, |fills| fills.iter().any(|p| p.visible)))
+    }
+
     /// Whether painting this network needs more than the layer's stroke.
     pub fn has_segment_strokes(&self) -> bool {
         self.segments.iter().any(|s| s.stroke.is_some())

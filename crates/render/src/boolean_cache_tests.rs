@@ -184,6 +184,38 @@ fn segment_stroke_overlapping_opposite_ribbons_still_contribute_to_a_boolean() {
 }
 
 #[test]
+fn segment_stroke_boolean_uses_the_effective_region_fill() {
+    use figcraft_doc::{SegmentStroke, StrokeAlign, VectorNetwork};
+    use figcraft_geom::Point;
+
+    let mut doc = Document::new("Region overrides");
+    let page = doc.first_page().unwrap();
+    let b = doc.create(page, NodeKind::BooleanOp { op: BoolOp::Union }, "B", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::ZERO, Point::new(80.0, 0.0), Point::new(80.0, 80.0), Point::new(0.0, 80.0)], true);
+    net.regions[0].fills = Some(vec![Paint::solid(Color::BLACK)]);
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(Color::WHITE), weight: Some(12.0) });
+    let id = doc.create(b, NodeKind::Vector { network: net.into() }, "Path", 10.0, 10.0, 80.0, 80.0).unwrap();
+    let n = doc.get_mut(id).unwrap();
+    n.fills.clear();
+    n.strokes.clear();
+    n.stroke.align = StrokeAlign::Center;
+    let inside = Point::new(50.0, 50.0);
+    let outside = Point::new(50.0, 6.0);
+    let filled = outline(&doc, b);
+    assert_ne!(filled.winding(inside), 0, "a region can paint the interior on its own");
+    assert_eq!(filled.winding(outside), 0);
+
+    let n = doc.get_mut(id).unwrap();
+    n.fills = vec![Paint::solid(Color::BLACK)];
+    let NodeKind::Vector { network } = &mut n.kind else { panic!() };
+    network.regions[0].fills = Some(Vec::new());
+    let band = outline(&doc, b);
+    assert_eq!(band.winding(inside), 0, "the region suppresses the layer fill");
+    assert_ne!(band.winding(outside), 0, "only the painted edge contributes");
+    assert_eq!(band.winding(Point::new(90.0, 50.0)), 0);
+}
+
+#[test]
 fn segment_stroke_only_boolean_operand_uses_just_the_visible_edge_at_its_own_weight() {
     use figcraft_doc::{SegmentStroke, VectorNetwork};
     use figcraft_geom::Point;
@@ -201,6 +233,11 @@ fn segment_stroke_only_boolean_operand_uses_just_the_visible_edge_at_its_own_wei
     let path = outline(&doc, b);
     assert_ne!(path.winding(Point::new(50.0, 15.0)), 0, "six pixels on either side of the visible edge");
     assert_eq!(path.winding(Point::new(90.0, 50.0)), 0, "no layer paint on the vertical edge");
+    let n = doc.get_mut(v).unwrap();
+    n.strokes = vec![Paint::solid(Color::TRANSPARENT)];
+    assert_eq!(outline(&doc, b).winding(Point::new(90.0, 50.0)), 0, "transparent inherited paint adds no ink");
+    doc.get_mut(v).unwrap().strokes[0].opacity = 0.5;
+    assert_ne!(outline(&doc, b).winding(Point::new(90.0, 50.0)), 0, "translucent paint restores the band");
     let NodeKind::Vector { network } = &mut doc.get_mut(v).unwrap().kind else { panic!("expected a vector operand") };
     network.segments[0].stroke.as_mut().unwrap().weight = Some(2.0);
     assert_eq!(outline(&doc, b).winding(Point::new(50.0, 15.0)), 0, "an edge edit invalidates the result");

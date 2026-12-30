@@ -93,7 +93,7 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
         {
             let drawn = drawn_network(network, n.corners.smoothing);
             let net = drawn.as_ref();
-            let has_fill = net.regions.iter().any(|region| region.fills.as_deref().unwrap_or(&n.fills).iter().any(|paint| paint.visible));
+            let has_fill = net.has_visible_region(&n.fills);
             let stroked = n.has_visible_stroke();
             let separate = net.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some());
             let styled_edges = net.has_segment_strokes();
@@ -115,7 +115,7 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
             let tolerance = if stroke_only { tol_l * STROKE_REACH } else { tol_l };
             if styled_edges {
                 use figcraft_geom::kurbo::ParamCurveNearest;
-                let painted = n.strokes.iter().any(|p| p.visible);
+                let painted = n.has_inherited_stroke_paint();
                 let boundaries = fill
                     .as_ref()
                     .filter(|_| aligned)

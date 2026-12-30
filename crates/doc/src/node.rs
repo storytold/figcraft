@@ -1195,18 +1195,33 @@ impl Node {
         self.blend == BlendMode::Normal && self.kind.is_container() && !matches!(self.kind, NodeKind::BooleanOp { .. }) && !self.children.is_empty()
     }
 
+    /// Whether an edge inheriting the layer's stroke colour can contribute ink.
+    /// A solid's alpha may live in the paint opacity or in the colour itself.
+    pub fn has_inherited_stroke_paint(&self) -> bool {
+        use figcraft_color::PaintKind;
+        self.strokes.iter().any(|p| {
+            p.visible
+                && p.opacity > 0.0
+                && match &p.kind {
+                    PaintKind::Solid { color } => color.a > 0.0,
+                    PaintKind::Gradient(g) => g.stops.is_empty() || g.stops.iter().any(|s| s.color.a > 0.0),
+                    PaintKind::Image(_) | PaintKind::Pattern(_) => true,
+                }
+        })
+    }
+
     /// Whether painted strokes are present.
     pub fn has_visible_stroke(&self) -> bool {
-        let painted = self.strokes.iter().any(|p| p.visible);
         if let NodeKind::Vector { network } = &self.kind
             && network.has_segment_strokes()
         {
+            let painted = self.has_inherited_stroke_paint();
             return network.segments.iter().any(|segment| {
                 let edge = segment.stroke.unwrap_or_default();
                 edge.color.map_or(painted, |c| c.a > 0.0) && edge.weight.unwrap_or(self.stroke.weight) > 0.0
             });
         }
-        if !painted {
+        if !self.strokes.iter().any(|p| p.visible) {
             return false;
         }
         if self.stroke.weight > 0.0 {

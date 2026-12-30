@@ -2266,6 +2266,8 @@ most when it can't be reached).
   alignment, layout grids, export settings and prototype interactions; nested instances swap
   (`component`) and take property values (`props`). Each stays when the main changes that property
   and goes with `component.resetOverride {id, group}` or `component.resetInstance`.
+  An imported vector's edge strokes (`segmentStrokes`) reset separately from the layer stroke
+  (`strokes`). They follow the main's points and handles while the edges still match.
 - **What it doesn't**: moving, rotating, resizing or re-constraining a layer inside an instance,
   its resizing (hug / fill / min / max), the auto layout direction and other auto layout settings,
   and adding, removing or reordering layers (outside slots) are refused (nothing changes); resize

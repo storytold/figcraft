@@ -547,8 +547,7 @@ pub fn segment_areas(n: &Node) -> Option<impl Iterator<Item = (BezPath, Option<f
         return None;
     }
     let net = figcraft_doc::geometry::drawn_network(network, n.corners.smoothing);
-    let layer_painted = n.strokes.iter().any(|p| p.visible);
-    let groups = figcraft_pathops::segment_outlines(&net, &n.stroke, layer_painted);
+    let groups = figcraft_pathops::segment_outlines(&net, &n.stroke, n.has_inherited_stroke_paint());
     Some(groups.into_iter().filter(|(_, area)| !area.elements().is_empty()).map(|(style, area)| (area, style.and_then(|s| s.color))))
 }
 
@@ -727,13 +726,12 @@ fn subtree_outline_at(doc: &Document, n: &Node, depth: usize, stroke_only: bool)
             done?;
             Some((out, FillRule::Winding))
         }
-        NodeKind::Vector { network }
-            if stroke_only
-                && !n.fills.iter().any(|p| p.visible)
-                && !network.regions.iter().any(|r| r.fills.iter().flatten().any(|p| p.visible))
-                && network.has_segment_strokes() =>
-        {
-            segment_ink(n).map(|p| (p, FillRule::Winding))
+        NodeKind::Vector { network } if stroke_only && network.has_segment_strokes() => {
+            if network.has_visible_region(&n.fills) {
+                operand_outline_at(doc, n, depth)?
+            } else {
+                segment_ink(n).map(|p| (p, FillRule::Winding))
+            }
         }
         _ if stroke_only && !n.fills.iter().any(|p| p.visible) && n.has_visible_stroke() => {
             let Some((path, _)) = operand_outline_at(doc, n, depth)? else { return Ok(None) };

@@ -70,11 +70,36 @@ pub(super) fn rebound_groups(n: &Node, src: &Node) -> Vec<&'static str> {
     out
 }
 
+/// The importer identifies edges by their position and directed endpoints.
+/// Moving a vertex or handle keeps those identities. Reordering edges does not.
+pub(super) fn same_edges(a: &figcraft_doc::VectorNetwork, b: &figcraft_doc::VectorNetwork) -> bool {
+    a.segments.len() == b.segments.len() && a.segments.iter().zip(&b.segments).all(|(x, y)| (x.a, x.b) == (y.a, y.b))
+}
+
+/// Edge settings are independent of the layer paint and its variable bindings.
+/// Scaling a copy back to its main's size can round its explicit weights.
+pub(super) fn segment_strokes_differ(a: &Node, b: &Node, equal_weight: impl Fn(f64, f64) -> bool) -> bool {
+    let (NodeKind::Vector { network: x }, NodeKind::Vector { network: y }) = (&a.kind, &b.kind) else { return false };
+    if x.ptr_eq(y) {
+        return false;
+    }
+    let changed = x.segments.iter().zip(&y.segments).any(|(s, t)| {
+        let (Some(a), Some(b)) = (s.stroke, t.stroke) else { return s.stroke != t.stroke };
+        a.color != b.color
+            || match (a.weight, b.weight) {
+                (Some(p), Some(q)) => !equal_weight(p, q),
+                _ => a.weight != b.weight,
+            }
+    });
+    changed && same_edges(x, y)
+}
+
 /// Property groups that differ between two versions of a node.
 pub fn diff_groups(a: &Node, b: &Node) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = [
         (a.fills != b.fills, "fills"),
         (a.strokes != b.strokes || a.stroke != b.stroke, "strokes"),
+        (segment_strokes_differ(a, b, |x, y| x == y), "segmentStrokes"),
         (a.effects != b.effects, "effects"),
         (a.opacity != b.opacity || a.blend != b.blend, "opacity"),
         (a.visible != b.visible, "visible"),

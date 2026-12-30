@@ -1078,6 +1078,7 @@ fn group_label(g: &str) -> String {
     match g {
         "fills" => tr("Fill"),
         "strokes" => tr("Stroke"),
+        "segmentStrokes" => tr("Edge strokes"),
         "effects" => tr("Effects"),
         "opacity" => tr("Opacity & blend"),
         "visible" => tr("Visibility"),

@@ -685,6 +685,12 @@ fn segment_stroke_does_not_give_a_clear_edge_the_reach_of_a_wobble() {
     n.stroke.dynamic = Some(Box::new(DynamicStroke { wiggle: 20.0, ..Default::default() }));
     assert_eq!(d.hit_test(p, Point::new(50.0, 15.0), 1.0, None), None);
     assert_eq!(d.hit_test(p, Point::new(50.0, 85.0), 1.0, None), Some(id));
+    d.get_mut(id).unwrap().strokes[0].opacity = 0.0;
+    assert!(!d.get(id).unwrap().has_visible_stroke());
+    let NodeKind::Vector { network } = &mut d.get_mut(id).unwrap().kind else { panic!() };
+    network.segments[0].stroke.as_mut().unwrap().color = Some(color::Color::BLACK);
+    assert_eq!(d.hit_test(p, Point::new(50.0, 15.0), 1.0, None), Some(id));
+    assert_eq!(d.hit_test(p, Point::new(50.0, 85.0), 1.0, None), None, "the inherited edge is now transparent");
 }
 
 #[test]

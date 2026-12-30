@@ -40,6 +40,72 @@ fn instance(doc: &mut Document, main: NodeId, parent: NodeId, name: &str) -> Nod
     id
 }
 
+#[test]
+fn segment_stroke_instance_overrides_survive_a_main_rebuild() {
+    use figcraft_doc::{SegmentStroke, VectorNetwork, color::Color};
+    use figcraft_geom::Point;
+
+    let mut doc = Document::new("Imported icon");
+    let page = doc.first_page().unwrap();
+    let main = component(&mut doc, page, "Icon");
+    let mut net = VectorNetwork::from_points(&[Point::ZERO, Point::new(20.0, 0.0), Point::new(20.0, 20.0)], false);
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(Color::BLACK), weight: Some(2.0) });
+    let vector = add(&mut doc, main, NodeKind::Vector { network: net.into() }, "Path");
+    // Both layers inherit their ordinary stroke colour from the same variable.
+    doc.get_mut(vector).unwrap().bound.insert("stroke".into(), "Ink".into());
+    let inst = instance(&mut doc, main, page, "Copy");
+    let copy = doc.get(inst).unwrap().children[0];
+    let own = Some(SegmentStroke { color: Some(Color::WHITE), weight: Some(5.0) });
+    let NodeKind::Vector { network } = &mut doc.get_mut(copy).unwrap().kind else { panic!() };
+    network.segments[0].stroke = own;
+    rebase_instance(&mut doc, inst);
+
+    let source = doc.get_mut(vector).unwrap();
+    source.stroke.weight = 4.0;
+    let NodeKind::Vector { network } = &mut source.kind else { panic!() };
+    network.vertices[1].y = 3.0;
+    let moved = network.vertices[1].point();
+    sync_instance(&mut doc, inst);
+    let n = doc.get(copy).unwrap();
+    let NodeKind::Vector { network } = &n.kind else { panic!() };
+    assert_eq!(network.segments[0].stroke, own);
+    assert!(network.segments[1].stroke.is_none());
+    assert_eq!(n.stroke.weight, doc.get(vector).unwrap().stroke.weight, "the layer still follows the main");
+    assert_eq!(network.vertices[1].point(), moved, "the main's new geometry comes through");
+
+    // A different edge now occupies index zero. Do not paint it with the old override.
+    let NodeKind::Vector { network } = &mut doc.get_mut(vector).unwrap().kind else { panic!() };
+    network.segments.swap(0, 1);
+    sync_instance(&mut doc, inst);
+    assert_eq!(doc.get(copy).unwrap().kind, doc.get(vector).unwrap().kind);
+}
+
+#[test]
+fn segment_stroke_scale_alone_does_not_override_main_edits() {
+    use figcraft_doc::{SegmentStroke, VectorNetwork};
+    use figcraft_geom::Point;
+
+    let mut doc = Document::new("Scaled icon");
+    let page = doc.first_page().unwrap();
+    let main = component(&mut doc, page, "Icon");
+    let mut net = VectorNetwork::from_points(&[Point::ZERO, Point::new(20.0, 20.0)], false);
+    let weight = |w| Some(SegmentStroke { color: None, weight: Some(w) });
+    net.segments[0].stroke = weight(2.0);
+    let vector = add(&mut doc, main, NodeKind::Vector { network: net.into() }, "Path");
+    let inst = instance(&mut doc, main, page, "Copy");
+    let copy = doc.get(inst).unwrap().children[0];
+    let factor = 2.0;
+    crate::cmd::arrange::scale_node(&mut doc, inst, factor).unwrap();
+    rebase_instance(&mut doc, inst);
+    let before = doc.clone();
+    let NodeKind::Vector { network } = &mut doc.get_mut(vector).unwrap().kind else { panic!() };
+    let new_weight = 3.0;
+    network.segments[0].stroke = weight(new_weight);
+    instances::sync_instance_from(&mut doc, inst, Some(&before));
+    let NodeKind::Vector { network } = &doc.get(copy).unwrap().kind else { panic!() };
+    assert_eq!(network.segments[0].stroke, weight(new_weight * factor));
+}
+
 struct Scene {
     doc: Document,
     inner: NodeId,
