@@ -15,6 +15,7 @@ pub mod field_math;
 pub mod field_wheel;
 pub mod font_preview;
 pub(crate) mod plugin_tile;
+pub(crate) mod rounded;
 pub mod style_picker;
 pub mod video_fill;
 
@@ -1937,6 +1938,39 @@ pub fn checker(painter: &egui::Painter, rect: Rect, cell: f32) {
     }
 }
 
+/// Paint a checkerboard (transparency) clipped to the rounded rectangle `(rect, radius)`.
+pub fn checker_rounded(painter: &egui::Painter, rect: Rect, cell: f32, radius: f32) {
+    let r = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
+    if r <= 1e-4 {
+        checker(&painter.with_clip_rect(rect), rect, cell);
+        return;
+    }
+    painter.rect_filled(rect, CornerRadius::same(r.round() as u8), Color32::WHITE);
+    let clip = rounded::rounded_rect_points(rect, r);
+    let gray = Color32::from_gray(0xE6);
+    let nx = (rect.width() / cell).ceil() as i32;
+    let ny = (rect.height() / cell).ceil() as i32;
+    for y in 0..ny {
+        for x in 0..nx {
+            if (x + y) % 2 == 0 {
+                continue;
+            }
+            let sub = Rect::from_min_size(pos2(rect.min.x + x as f32 * cell, rect.min.y + y as f32 * cell), vec2(cell, cell)).intersect(rect);
+            if !sub.is_positive() {
+                continue;
+            }
+            if rounded::touches_corner(sub, rect, r) {
+                let pts = rounded::clip_rect_against_poly(sub, &clip);
+                if pts.len() >= 3 {
+                    painter.add(egui::Shape::convex_polygon(pts, gray, Stroke::NONE));
+                }
+            } else {
+                painter.rect_filled(sub, CornerRadius::ZERO, gray);
+            }
+        }
+    }
+}
+
 /// Shared sidebar paint control: one background, a 16 pt swatch,
 /// caller-provided colour content, and a separated, scrubbable opacity field.
 /// The caller owns picker routing and commands; this widget only draws and reports edits.
@@ -2129,35 +2163,37 @@ pub fn paint_name(paint: &figcraft_color::Paint) -> String {
 pub fn paint_swatch(painter: &egui::Painter, rect: Rect, paint: &figcraft_color::Paint) {
     let t = Tokens::get(painter.ctx());
     use figcraft_color::PaintKind;
-    let clip = painter.with_clip_rect(rect);
-    checker(&clip, rect, rect.width() / 4.0);
+    const R: u8 = 2;
+    let radius = CornerRadius::same(R);
     match &paint.kind {
         PaintKind::Solid { color } => {
             // Left half opaque, right half with alpha (like Figma's swatches).
             let c = crate::theme::doc_c32(painter.ctx(), color.with_alpha(color.a * paint.opacity));
             let opaque = crate::theme::doc_c32(painter.ctx(), color.with_alpha(1.0));
-            clip.rect_filled(Rect::from_min_max(rect.min, pos2(rect.center().x, rect.max.y)), CornerRadius::ZERO, opaque);
-            clip.rect_filled(Rect::from_min_max(pos2(rect.center().x, rect.min.y), rect.max), CornerRadius::ZERO, c);
-            if paint.opacity >= 0.999 && color.a >= 0.999 {
-                clip.rect_filled(rect, CornerRadius::ZERO, opaque);
+            let is_opaque = paint.opacity >= 0.999 && color.a >= 0.999;
+            if !is_opaque {
+                checker_rounded(painter, rect, rect.width() / 4.0, f32::from(R));
+            }
+            let left_r = CornerRadius { nw: R, sw: R, ne: 0, se: 0 };
+            let right_r = CornerRadius { nw: 0, sw: 0, ne: R, se: R };
+            painter.rect_filled(Rect::from_min_max(rect.min, pos2(rect.center().x, rect.max.y)), left_r, opaque);
+            painter.rect_filled(Rect::from_min_max(pos2(rect.center().x, rect.min.y), rect.max), right_r, c);
+            if is_opaque {
+                painter.rect_filled(rect, radius, opaque);
             }
         }
         PaintKind::Gradient(g) => {
-            let n = 16;
-            for i in 0..n {
-                let c = crate::theme::doc_c32(painter.ctx(), g.sample(i as f32 / (n - 1) as f32));
-                let x0 = rect.min.x + rect.width() * i as f32 / n as f32;
-                let x1 = rect.min.x + rect.width() * (i + 1) as f32 / n as f32;
-                clip.rect_filled(Rect::from_min_max(pos2(x0, rect.min.y), pos2(x1, rect.max.y)), CornerRadius::ZERO, c);
-            }
+            checker_rounded(painter, rect, rect.width() / 4.0, f32::from(R));
+            let mesh = rounded::gradient_strip_mesh(rect, f32::from(R), 16, |u| crate::theme::doc_c32(painter.ctx(), g.sample(u)));
+            painter.add(mesh);
         }
         PaintKind::Image(_) | PaintKind::Pattern(_) => {
             let icon = if matches!(paint.kind, PaintKind::Image(_)) { Icon::Image } else { Icon::ViewGrid };
-            clip.rect_filled(rect, CornerRadius::ZERO, Color32::from_gray(0xB3));
-            icons::paint(&clip, rect.shrink(2.0), icon, Color32::WHITE);
+            painter.rect_filled(rect, radius, Color32::from_gray(0xB3));
+            icons::paint(painter, rect.shrink(2.0), icon, Color32::WHITE);
         }
     }
-    painter.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, t.border), StrokeKind::Inside);
 }
 
 /// A small checkbox with label.

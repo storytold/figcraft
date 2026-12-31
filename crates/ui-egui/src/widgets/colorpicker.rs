@@ -787,8 +787,10 @@ struct SvContrastOverlay<'a> {
     reduce_motion: bool,
 }
 
+const SV_RADIUS: f32 = 6.0;
+
 fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, overlay: &SvContrastOverlay<'_>) -> (bool, bool) {
-    // White → hue horizontally, then transparent → black vertically.
+    // White → hue horizontally, then transparent → black vertically, clipped to rounded corners.
     let mut m = Mesh::default();
     let hc = hue_color(ui.ctx(), hsb.h);
     let corners = [(rect.left_top(), Color32::WHITE), (rect.right_top(), hc), (rect.right_bottom(), hc), (rect.left_bottom(), Color32::WHITE)];
@@ -797,7 +799,7 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, overlay: &SvContrastOverlay
     }
     m.add_triangle(0, 1, 2);
     m.add_triangle(0, 2, 3);
-    ui.painter().add(m);
+    ui.painter().add(widgets::rounded::clip_mesh_to_rounded_rect(&m, rect, SV_RADIUS));
     let mut m2 = Mesh::default();
     for (p, c) in [
         (rect.left_top(), Color32::TRANSPARENT),
@@ -809,7 +811,7 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, overlay: &SvContrastOverlay
     }
     m2.add_triangle(0, 1, 2);
     m2.add_triangle(0, 2, 3);
-    ui.painter().add(m2);
+    ui.painter().add(widgets::rounded::clip_mesh_to_rounded_rect(&m2, rect, SV_RADIUS));
     // Subtle dot grid across the low-contrast (failing) region of the SV square.
     if let Some(probe) = overlay.probe {
         const DOT_STEP: f32 = 6.0;
@@ -820,10 +822,13 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, overlay: &SvContrastOverlay
             let b = (1.0 - (y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
             let mut x = rect.min.x + DOT_STEP * 0.5;
             while x <= rect.max.x - 1.5 {
-                let s = ((x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
-                let c = Hsb { h: hsb.h, s, b }.to_color().with_alpha(overlay.alpha);
-                if probe.contrast(c).ratio < overlay.needed {
-                    ui.painter().circle_filled(pos2(x, y), DOT_RADIUS, dot_color);
+                let p = pos2(x, y);
+                if widgets::rounded::point_in_rounded_rect(p, rect, SV_RADIUS) {
+                    let s = ((x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                    let c = Hsb { h: hsb.h, s, b }.to_color().with_alpha(overlay.alpha);
+                    if probe.contrast(c).ratio < overlay.needed {
+                        ui.painter().circle_filled(p, DOT_RADIUS, dot_color);
+                    }
                 }
                 x += DOT_STEP;
             }
@@ -836,6 +841,7 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, overlay: &SvContrastOverlay
         ui.painter().add(egui::Shape::line(points.clone(), Stroke::new(3.0, Color32::from_black_alpha(80))));
         ui.painter().add(egui::Shape::line(points, Stroke::new(1.5, Color32::WHITE)));
     }
+    ui.painter().rect_stroke(rect, CornerRadius::same(SV_RADIUS as u8), Stroke::new(1.0, Tokens::get(ui.ctx()).border), StrokeKind::Inside);
     let resp = ui.interact(rect, Id::unique("cp_sv"), Sense::click_and_drag());
     let mut changed = false;
     if (resp.dragged() || resp.clicked() || resp.drag_started())
@@ -878,21 +884,11 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, overlay: &SvContrastOverlay
 /// Draw the hue gradient and knob, updating `hsb.h` clamped below 360; returns
 /// `(changed, done)`.
 fn hue_slider(ui: &mut Ui, rect: Rect, hsb: &mut Hsb) -> (bool, bool) {
-    let n = 12;
-    let mut m = Mesh::default();
-    for i in 0..=n {
-        let t = i as f32 / n as f32;
-        let x = rect.min.x + t * rect.width();
-        let c = hue_color(ui.ctx(), t * 360.0);
-        m.colored_vertex(pos2(x, rect.min.y), c);
-        m.colored_vertex(pos2(x, rect.max.y), c);
-        if i > 0 {
-            let k = (i * 2) as u32;
-            m.add_triangle(k - 2, k - 1, k);
-            m.add_triangle(k - 1, k, k + 1);
-        }
-    }
+    let r = rect.height() * 0.5;
+    let ctx = ui.ctx().clone();
+    let m = widgets::rounded::gradient_strip_mesh(rect, r, 12, |t| hue_color(&ctx, t * 360.0));
     ui.painter().add(m);
+    ui.painter().rect_stroke(rect, CornerRadius::same(r.round() as u8), Stroke::new(1.0, Tokens::get(ui.ctx()).border), StrokeKind::Inside);
     slider_knob(ui, rect, hsb.h / 360.0, Id::unique("cp_hue"))
         .map(|(t, done)| {
             hsb.h = (t * 360.0).clamp(0.0, 359.9);
@@ -920,7 +916,8 @@ fn slider_knob(ui: &mut Ui, rect: Rect, t: f32, id: Id) -> Option<(f32, bool)> {
 /// Draw the checkerboard and transparent-to-opaque alpha gradient with a knob; returns the
 /// new alpha and done state, or `None` when the slider is not interacting.
 fn alpha_slider(ui: &mut Ui, rect: Rect, color: Color) -> Option<(f32, bool)> {
-    widgets::checker(&ui.painter().with_clip_rect(rect), rect, rect.height() / 2.0);
+    let r = rect.height() * 0.5;
+    widgets::checker_rounded(ui.painter(), rect, rect.height() / 2.0, r);
     let mut m = Mesh::default();
     let opaque = doc_c32(ui.ctx(), color.with_alpha(1.0));
     for (p, c) in [
@@ -933,7 +930,8 @@ fn alpha_slider(ui: &mut Ui, rect: Rect, color: Color) -> Option<(f32, bool)> {
     }
     m.add_triangle(0, 1, 2);
     m.add_triangle(0, 2, 3);
-    ui.painter().add(m);
+    ui.painter().add(widgets::rounded::clip_mesh_to_rounded_rect(&m, rect, r));
+    ui.painter().rect_stroke(rect, CornerRadius::same(r.round() as u8), Stroke::new(1.0, Tokens::get(ui.ctx()).border), StrokeKind::Inside);
     slider_knob(ui, rect, color.a, Id::unique("cp_alpha"))
 }
 
@@ -1078,7 +1076,7 @@ fn image_well(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &Pain
     let w = ui.available_width();
     let (r, _) = ui.allocate_exact_size(vec2(w, 120.0), Sense::hover());
     let frame = r.shrink2(vec2(16.0, 0.0));
-    widgets::checker(&ui.painter().with_clip_rect(frame), frame, 8.0);
+    widgets::checker_rounded(ui.painter(), frame, 8.0, 4.0);
     let ppp = f64::from(ui.ctx().pixels_per_point());
     if let PaintKind::Image(img) = &paint.kind
         && let Some(tex) = image_texture(app, ui.ctx(), &img.image, f64::from(frame.width()) * ppp)
@@ -1086,7 +1084,9 @@ fn image_well(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &Pain
         let [tw, th] = tex.size().map(|v| v.max(1) as f32);
         let k = (frame.width() / tw).min(frame.height() / th);
         let shown = Rect::from_center_size(frame.center(), vec2(tw * k, th * k));
-        ui.painter().image(tex.id(), shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        let mut mesh = Mesh::with_texture(tex.id());
+        mesh.add_rect_with_uv(shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        ui.painter().add(widgets::rounded::clip_mesh_to_rounded_rect(&mesh, frame, 4.0));
     }
     ui.painter().rect_stroke(frame, CornerRadius::same(4), Stroke::new(1.0, t.border), StrokeKind::Inside);
     widgets::start_row(ui, 16.0, |ui| {
@@ -1490,14 +1490,11 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
     let mut sel: usize = ui.data(|d| d.get_temp(sel_stop_id)).unwrap_or(0).min(g.stops.len().saturating_sub(1));
     let (bar, _) = ui.allocate_exact_size(vec2(240.0, 28.0), Sense::hover());
     let bar = bar.shrink2(vec2(16.0, 6.0));
-    widgets::checker(&ui.painter().with_clip_rect(bar), bar, 4.0);
-    let n = 24;
-    for i in 0..n {
-        let a = i as f32 / n as f32;
-        let b = (i + 1) as f32 / n as f32;
-        let r = Rect::from_min_max(pos2(bar.min.x + a * bar.width(), bar.min.y), pos2(bar.min.x + b * bar.width(), bar.max.y));
-        ui.painter().rect_filled(r, CornerRadius::ZERO, doc_c32(ui.ctx(), g.sample((a + b) / 2.0)));
-    }
+    widgets::checker_rounded(ui.painter(), bar, 4.0, 4.0);
+    let ctx = ui.ctx().clone();
+    let ramp = widgets::rounded::gradient_strip_mesh(bar, 4.0, 24, |u| doc_c32(&ctx, g.sample(u)));
+    ui.painter().add(ramp);
+    ui.painter().rect_stroke(bar, CornerRadius::same(4), Stroke::new(1.0, t.border), StrokeKind::Inside);
     let mut changed = false;
     let mut done = false;
     // The bar first, so the stops on it take their own clicks.
@@ -4057,6 +4054,52 @@ mod tests {
             !u.app.session.doc().unwrap().node(id).unwrap().bound.contains_key("strokes/0/stops/0/color"),
             "detaching swapped stroke stop 1 binding should remove it"
         );
+    }
+
+    #[test]
+    fn sv_square_hue_and_alpha_sliders_clip_to_rounded_corners() {
+        let ctx = egui::Context::default();
+        let sv_rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(AREA, AREA));
+        let hue_rect = Rect::from_min_size(pos2(20.0, 240.0), vec2(176.0, 12.0));
+        let alpha_rect = Rect::from_min_size(pos2(20.0, 260.0), vec2(176.0, 12.0));
+        let mut hsb = Hsb { h: 120.0, s: 0.5, b: 0.7 };
+        let color = Color::new(0.2, 0.8, 0.3, 0.6);
+        let overlay = SvContrastOverlay { lines: &[], probe: None, alpha: 1.0, needed: 4.5, fix_preview: None, reduce_motion: true };
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                sv_square(ui, sv_rect, &mut hsb, &overlay);
+                hue_slider(ui, hue_rect, &mut hsb);
+                alpha_slider(ui, alpha_rect, color);
+            });
+        });
+        out.textures_delta.clear();
+        let shapes = crate::live_tests::flat(&out.shapes);
+        let meshes: Vec<_> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Mesh(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        // Expect 2 meshes for SV square, 1 for hue slider, 1 for alpha slider.
+        assert!(meshes.len() >= 4, "expected SV + hue + alpha meshes, got {}", meshes.len());
+        let check_mesh = |bounds: Rect, radius: f32, label: &str| {
+            let matching: Vec<_> = meshes.iter().filter(|m| bounds.expand(0.5).contains_rect(m.calc_bounds())).collect();
+            assert!(!matching.is_empty(), "missing mesh for {label}");
+            let corners = [bounds.left_top(), bounds.right_top(), bounds.right_bottom(), bounds.left_bottom()];
+            for m in matching {
+                for v in &m.vertices {
+                    assert!(widgets::rounded::point_in_rounded_rect(v.pos, bounds, radius), "{label} vertex {:?} escaped rounded rect", v.pos);
+                    for c in corners {
+                        assert!(v.pos.distance(c) > 1.0, "{label} kept sharp corner {c:?}");
+                    }
+                }
+            }
+        };
+        check_mesh(sv_rect, SV_RADIUS, "sv_square");
+        check_mesh(hue_rect, hue_rect.height() * 0.5, "hue_slider");
+        check_mesh(alpha_rect, alpha_rect.height() * 0.5, "alpha_slider");
     }
 }
 
