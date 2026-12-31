@@ -102,7 +102,11 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
             let path = net.stroke_path();
             let has_fill = net.regions.iter().any(|region| region.fills.as_deref().unwrap_or(&n.fills).iter().any(|paint| paint.visible));
             let stroke_only = n.has_visible_stroke() && !has_fill;
-            let reach = (n.stroke.max_weight() / 2.0).max(if stroke_only { tol_l * STROKE_REACH } else { tol_l });
+            let reach = if n.has_visible_stroke() {
+                (n.stroke.max_weight() / 2.0).max(if stroke_only { tol_l * STROKE_REACH } else { tol_l })
+            } else {
+                tol_l
+            };
             path.bounding_box().inflate(reach, reach).contains(lp) && near_path(&path, lp, reach)
         }
         // Outline mode shows no border widths, so there only the outline counts.
@@ -132,7 +136,7 @@ fn hits_path(n: &Node, path: &BezPath, lp: Point, tol: f64, inside: bool, image:
     }
     // Only a stroke with nothing filled gets the wider band: a filled shape's edge keeps the plain one.
     let stroke_only = n.has_visible_stroke() && !filled;
-    let reach = (n.stroke.max_weight() / 2.0).max(if stroke_only { tol * STROKE_REACH } else { tol });
+    let reach = if n.has_visible_stroke() { (n.stroke.max_weight() / 2.0).max(if stroke_only { tol * STROKE_REACH } else { tol }) } else { tol };
     if !path.bounding_box().inflate(reach, reach).contains(lp) {
         return false;
     }
@@ -211,15 +215,58 @@ fn near_path(path: &BezPath, p: Point, dist: f64) -> bool {
 }
 
 /// The innermost visible, unlocked node under `pt` (page coordinates), honouring clip content;
-/// boolean groups are hit where their `result` is.
+/// boolean groups are hit where their `result` is. Exact geometry wins over tolerance-only hits,
+/// so a nearby layer's click target cannot cover a visible thin layer.
 pub fn hit_leaf(doc: &Document, page: NodeId, pt: Point, tol: f64, result: BoolResult) -> Option<NodeId> {
     hit_leaf_opts(doc, page, pt, tol, result, HitOpts::default(), None)
 }
 
 /// [`hit_leaf`] with `opts` (a deep pick reaches through unfilled nested frames, see [`HitOpts::deep`]) and an `image` sampler (see [`ImageCoverage`]).
 pub fn hit_leaf_opts(doc: &Document, page: NodeId, pt: Point, tol: f64, result: BoolResult, opts: HitOpts, image: ImageCoverage) -> Option<NodeId> {
-    let p = doc.node(page)?;
-    p.children.iter().rev().find_map(|c| hit_rec(doc, *c, pt, tol, 0, result, None, opts, image).filter(|_| !masked_out_by(doc, p, *c, pt, result)))
+    hit_children(doc, page, pt, tol, result, None, opts, image)
+}
+
+fn hit_children(
+    doc: &Document,
+    parent: NodeId,
+    pt: Point,
+    tol: f64,
+    result: BoolResult,
+    also: Option<OutlineHits>,
+    opts: HitOpts,
+    image: ImageCoverage,
+) -> Option<NodeId> {
+    let p = doc.node(parent)?;
+    let hit_at = |tol| {
+        p.children
+            .iter()
+            .rev()
+            .find_map(|c| hit_rec(doc, *c, pt, tol, 0, result, also, opts, image).filter(|_| !masked_out_by(doc, p, *c, pt, result)))
+    };
+    if tol > 0.0
+        && let hit @ Some(_) = hit_at(0.0)
+    {
+        return hit;
+    }
+    hit_at(tol)
+}
+
+fn hit_with_tolerance(
+    doc: &Document,
+    root: NodeId,
+    pt: Point,
+    tol: f64,
+    result: BoolResult,
+    also: Option<OutlineHits>,
+    opts: HitOpts,
+    image: ImageCoverage,
+) -> Option<NodeId> {
+    if tol > 0.0
+        && let hit @ Some(_) = hit_rec(doc, root, pt, 0.0, 0, result, also, opts, image)
+    {
+        return hit;
+    }
+    hit_rec(doc, root, pt, tol, 0, result, also, opts, image)
 }
 
 /// Whether child `c` of `parent` is masked at `pt`: a visible mask below it (the nearest mask
@@ -348,7 +395,7 @@ pub fn hit_in(doc: &Document, root: NodeId, pt: Point, tol: f64, result: BoolRes
 
 /// [`hit_in`] with `opts` (see [`hit_leaf_opts`]).
 pub fn hit_in_opts(doc: &Document, root: NodeId, pt: Point, tol: f64, result: BoolResult, opts: HitOpts, image: ImageCoverage) -> Option<NodeId> {
-    hit_rec(doc, root, pt, tol, 0, result, None, opts, image)
+    hit_with_tolerance(doc, root, pt, tol, result, None, opts, image)
 }
 
 /// [`hit_leaf`] (or [`hit_in`] for a `root` that isn't a page) in outline mode: shapes are hit
@@ -358,8 +405,8 @@ pub fn hit_in_opts(doc: &Document, root: NodeId, pt: Point, tol: f64, result: Bo
 /// when it shows them, and every layer on the edge of its box when it shows object bounds.
 pub fn hit_outlines(doc: &Document, root: NodeId, pt: Point, tol: f64, result: BoolResult, also: OutlineHits) -> Option<NodeId> {
     match doc.node(root) {
-        Some(p) if p.is_page() => p.children.iter().rev().find_map(|c| hit_rec(doc, *c, pt, tol, 0, result, Some(also), HitOpts::default(), None)),
-        _ => hit_rec(doc, root, pt, tol, 0, result, Some(also), HitOpts::default(), None),
+        Some(p) if p.is_page() => hit_children(doc, root, pt, tol, result, Some(also), HitOpts::default(), None),
+        _ => hit_with_tolerance(doc, root, pt, tol, result, Some(also), HitOpts::default(), None),
     }
 }
 

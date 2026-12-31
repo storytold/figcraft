@@ -173,6 +173,19 @@ fn hit_test_respects_z_and_clip() {
 }
 
 #[test]
+fn exact_thin_layer_hits_win_over_adjacent_tolerance() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let left = d.create(p, NodeKind::Rectangle, "Left", 0.0, 0.0, 100.0, 20.0).unwrap();
+    let thin = d.create(p, NodeKind::Rectangle, "Thin", 100.0, 0.0, 1.0, 20.0).unwrap();
+    d.create(p, NodeKind::Rectangle, "Right", 101.0, 0.0, 100.0, 20.0).unwrap();
+
+    assert_eq!(d.hit_test(p, Point::new(100.25, 10.0), 1.0, None), Some(thin));
+    assert_eq!(d.hit_test(p, Point::new(100.75, 10.0), 1.0, None), Some(thin));
+    assert_eq!(d.hit_test(p, Point::new(99.75, 10.0), 1.0, None), Some(left));
+}
+
+#[test]
 fn region_paints_participate_in_colors_images_and_pattern_remapping() {
     let mut d = Document::new("region resources");
     let p = page(&d);
