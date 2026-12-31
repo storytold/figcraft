@@ -43,7 +43,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::Document;
-use figcraft_doc::geom::{Affine, Shape};
+use figcraft_doc::geom::kurbo::PathEl;
+use figcraft_doc::geom::{Affine, BezPath, Point, Shape};
 use serde_json::{Map, Value, json};
 
 use crate::FormatError;
@@ -71,7 +72,7 @@ const MAX_MS: f64 = 60_000.0;
 const MAX_ASSETS: usize = 256;
 const COLOR_ASSET: &str = "application/vnd.adobe.element.color+dcx";
 const TEXT_ASSET: &str = "application/vnd.adobe.element.characterstyle+dcx";
-/// Point text is anchored at its first baseline; the import places its top this share of the font
+/// Point and auto-height text is anchored at its first baseline; the import places its top this share of the font
 /// size above it. The editor measures the real ascent when fonts are at hand and moves the text by
 /// the difference (`figcraft_engine`'s XD load).
 pub const POINT_ASCENT: f64 = 0.8;
@@ -314,7 +315,7 @@ impl Cx<'_> {
             "type": "FRAME",
             "relativeTransform": rows(Affine::translate((x, y))),
             "size": {"x": w, "y": h},
-            "fills": style.and_then(|s| s.get("fill")).and_then(|f| self.paint(f)).into_iter().collect::<Vec<_>>(),
+            "fills": style.and_then(|s| s.get("fill")).and_then(|f| self.paint(f, (w, h))).into_iter().collect::<Vec<_>>(),
             "clipsContent": true,
             "children": children,
         }))
@@ -382,9 +383,9 @@ impl Cx<'_> {
             }
             "line" => {
                 let p = |k: &str| num(s, k).unwrap_or(0.0);
-                self.vector(&format!("M{} {}L{} {}", p("x1"), p("y1"), p("x2"), p("y2")), m)?
+                self.vector(&format!("M{} {}L{} {}", p("x1"), p("y1"), p("x2"), p("y2")), m, None)?
             }
-            "path" => self.vector(str_of(s, "path")?, m)?,
+            "path" => self.vector(str_of(s, "path")?, m, j.get("style"))?,
             other => {
                 self.warn(format!("{} shapes are not supported and were skipped", clip(other)));
                 return None;
@@ -394,8 +395,9 @@ impl Cx<'_> {
         Some(out)
     }
 
-    /// A vector layer from SVG path data in the layer's space, its box fitted to the path.
-    fn vector(&mut self, d: &str, m: Affine) -> Option<Map<String, Value>> {
+    /// A vector layer from SVG path data in the layer's space, its box fitted to the path. Open
+    /// outlines close when its `style` gives it a fill: XD fills them, and here only closed ones fill.
+    fn vector(&mut self, d: &str, m: Affine, style: Option<&Value>) -> Option<Map<String, Value>> {
         let path = (d.len() <= MAX_PATH).then(|| figcraft_doc::geom::svg_path(d).ok()).flatten();
         let Some(mut path) = path.filter(|p| !p.elements().is_empty()) else {
             self.warn("shapes with invalid or oversized path data were skipped");
@@ -405,6 +407,16 @@ impl Cx<'_> {
         if ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()) {
             self.warn("shapes with invalid or oversized path data were skipped");
             return None;
+        }
+        // By the paint the import gives it: a skipped fill leaves the outline open.
+        let mut shows = |k: &str| style.and_then(|s| s.get(k)).and_then(|p| self.paint(p, (b.width(), b.height()))).is_some();
+        let (filled, stroked) = (shows("fill"), shows("stroke"));
+        if filled {
+            let (closed, new_edge) = close_outlines(&path);
+            path = closed;
+            if new_edge && stroked {
+                self.warn("open paths with both a fill and a border were closed; the border runs along the closing edge too");
+            }
         }
         path.apply_affine(Affine::translate((-b.x0, -b.y0)));
         let mut o = placed("VECTOR", m * Affine::translate((b.x0, b.y0)), b.width(), b.height());
@@ -452,8 +464,9 @@ impl Cx<'_> {
     fn text(&mut self, j: &Value, m: Affine) -> Option<Map<String, Value>> {
         let t = j.get("text")?;
         let raw = str_of(t, "rawText").unwrap_or("");
-        // The last paragraph ends with a line break the text doesn't show.
-        let characters = raw.strip_suffix('\n').unwrap_or(raw);
+        // The last paragraph ends with a `\n` the text doesn't show. Line breaks may be `\r`;
+        // replaced one for one, so the ranges' lengths still fit.
+        let characters = &raw.strip_suffix('\n').unwrap_or(raw).replace('\r', "\n");
         let style = j.get("style");
         let font = style.and_then(|s| s.get("font"));
         let attrs = style.and_then(|s| s.get("textAttributes"));
@@ -464,15 +477,19 @@ impl Cx<'_> {
             _ => "LEFT",
         };
         let frame = t.get("frame");
-        let area = frame.and_then(|f| Some((num(f, "width")?, num(f, "height")?)));
+        let area = frame.and_then(|f| Some((num(f, "width")?, num(f, "height"))));
+        let lines: Vec<&Value> = list(t, "paragraphs").iter().flat_map(|p| list(p, "lines")).collect();
+        let baseline = lines.first().and_then(|l| l.get(0)).and_then(|s| num(s, "y"));
+        let lines_height = lines.len().max(1) as f64 * size * 1.2;
         let (at, w, h, resize) = match area {
-            Some((w, h)) => (m, w, h, "NONE"),
+            Some((w, Some(h))) => (m, w, h, "NONE"),
+            // An auto-height box (`autoHeight`) has only its width; the editor measures its height
+            // and puts its first baseline where XD drew it, as for point text.
+            Some((w, None)) => (m * Affine::translate((0.0, baseline.map_or(0.0, |y| y - POINT_ASCENT * size))), w, lines_height, "HEIGHT"),
             None => {
                 // Point text: the origin is the first baseline at the aligned edge. Its width is
                 // what centred and right-aligned lines start left of that edge.
-                let lines: Vec<&Value> = list(t, "paragraphs").iter().flat_map(|p| list(p, "lines")).collect();
                 let start = lines.iter().filter_map(|l| l.get(0)).filter_map(|s| num(s, "x")).fold(0.0_f64, f64::min);
-                let baseline = lines.first().and_then(|l| l.get(0)).and_then(|s| num(s, "y")).unwrap_or(0.0);
                 let guess = characters.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f64 * size * 0.55;
                 let w = match align {
                     "CENTER" if start < 0.0 => -2.0 * start,
@@ -485,8 +502,7 @@ impl Cx<'_> {
                     "RIGHT" => -w,
                     _ => 0.0,
                 };
-                let h = lines.len().max(1) as f64 * size * 1.2;
-                (m * Affine::translate((left, baseline - POINT_ASCENT * size)), w, h, "WIDTH_AND_HEIGHT")
+                (m * Affine::translate((left, baseline.unwrap_or(0.0) - POINT_ASCENT * size)), w, lines_height, "WIDTH_AND_HEIGHT")
             }
         };
         let mut s = Map::new();
@@ -503,7 +519,7 @@ impl Cx<'_> {
         let (spacing, line) = (attrs.and_then(|a| num(a, "letterSpacing")), attrs.and_then(|a| num(a, "lineHeight")));
         spacing_style(&mut s, size, spacing, line);
         let mut o = placed("TEXT", at, w, h);
-        o.insert("characters".into(), characters.into());
+        o.insert("characters".into(), characters.as_str().into());
         o.insert("style".into(), Value::Object(s));
         let ranges = j.get("meta").and_then(|m| m.get("ux")).map_or(&[][..], |u| list(u, "rangedStyles"));
         if !ranges.is_empty() {
@@ -558,6 +574,11 @@ impl Cx<'_> {
             } else if r.get("strikethrough").and_then(Value::as_bool) == Some(true) {
                 s.insert("textDecoration".into(), "STRIKETHROUGH".into());
             }
+            match str_of(r, "textScript") {
+                Some("superscript") => s.insert("opentypeFlags".into(), json!({"SUPS": 1})),
+                Some("subscript") => s.insert("opentypeFlags".into(), json!({"SUBS": 1})),
+                _ => None,
+            };
             table.insert(key.to_string(), Value::Object(s));
             if per_unit.len() == units {
                 break;
@@ -569,10 +590,11 @@ impl Cx<'_> {
 
     /// The layer's fill and stroke.
     fn paints(&mut self, style: Option<&Value>, o: &mut Map<String, Value>) {
-        let fill = style.and_then(|s| s.get("fill")).and_then(|f| self.paint(f));
+        let size = o.get("size").and_then(|s| Some((num(s, "x")?, num(s, "y")?))).unwrap_or_default();
+        let fill = style.and_then(|s| s.get("fill")).and_then(|f| self.paint(f, size));
         o.insert("fills".into(), fill.into_iter().collect::<Vec<_>>().into());
         let stroke = style.and_then(|s| s.get("stroke"));
-        if let Some(p) = stroke.and_then(|s| self.paint(s)) {
+        if let Some(p) = stroke.and_then(|s| self.paint(s, size)) {
             let s = stroke.unwrap_or(&Value::Null);
             o.insert("strokes".into(), json!([p]));
             o.insert("strokeWeight".into(), num(s, "width").unwrap_or(1.0).max(0.0).into());
@@ -585,13 +607,16 @@ impl Cx<'_> {
         }
     }
 
-    fn paint(&mut self, p: &Value) -> Option<Value> {
+    /// An XD fill as a REST paint, on a layer of `size`.
+    fn paint(&mut self, p: &Value, size: (f64, f64)) -> Option<Value> {
         match str_of(p, "type")? {
             "none" => None,
             "solid" => Some(json!({"type": "SOLID", "color": color(p.get("color")?)})),
             "gradient" => {
                 let g = p.get("gradient")?;
-                let def = str_of(g, "ref").and_then(|r| self.resources.get("resources")?.get("gradients")?.get(r));
+                // The stops are in the shared resources, or in the layer itself.
+                let shared = str_of(g, "ref").and_then(|r| self.resources.get("resources")?.get("gradients")?.get(r));
+                let def = shared.or_else(|| g.get("meta")?.get("ux")?.get("gradientResources"));
                 if def.and_then(|d| str_of(d, "type")) != Some("linear") {
                     self.warn("gradients other than linear ones were skipped");
                     return None;
@@ -606,12 +631,16 @@ impl Cx<'_> {
                 Some(json!({"type": "GRADIENT_LINEAR", "gradientHandlePositions": [at("x1", "y1"), at("x2", "y2")], "gradientStops": stops}))
             }
             "pattern" => {
-                let uid = p.get("pattern").and_then(|p| p.get("meta")).and_then(|m| m.get("ux")).and_then(|u| str_of(u, "uid"));
-                let Some(uid) = uid.filter(|u| is_safe_name(u)) else {
+                let pattern = p.get("pattern").unwrap_or(&Value::Null);
+                let ux = pattern.get("meta").and_then(|m| m.get("ux")).unwrap_or(&Value::Null);
+                let Some(uid) = str_of(ux, "uid").filter(|u| is_safe_name(u)) else {
                     self.warn("image fills without an image in the file were skipped");
                     return None;
                 };
-                Some(json!({"type": "IMAGE", "imageRef": uid, "scaleMode": "FILL"}))
+                Some(match crop(pattern, ux, size) {
+                    Some(t) => json!({"type": "IMAGE", "imageRef": uid, "scaleMode": "STRETCH", "imageTransform": rows(t)}),
+                    None => json!({"type": "IMAGE", "imageRef": uid, "scaleMode": "FILL"}),
+                })
             }
             other => {
                 self.warn(format!("{} fills are not supported and were skipped", clip(other)));
@@ -806,6 +835,54 @@ impl Cx<'_> {
         };
         json!({"type": ty, "direction": direction, "duration": (seconds * 1000.0).clamp(0.0, MAX_MS).round(), "easing": {"type": easing}})
     }
+}
+
+/// `path` with its open outlines closed, and whether that added an edge to any (one that ends where
+/// it starts gains none).
+fn close_outlines(path: &BezPath) -> (BezPath, bool) {
+    let mut out = BezPath::new();
+    let (mut start, mut new_edge) = (None, false);
+    let mut close = |out: &mut BezPath, start: Option<Point>| {
+        if let Some(end) = out.elements().last().and_then(PathEl::end_point) {
+            new_edge |= Some(end) != start;
+            out.close_path();
+        }
+    };
+    for e in path.elements() {
+        if let PathEl::MoveTo(p) = e {
+            close(&mut out, start);
+            start = Some(*p);
+        }
+        out.push(*e);
+    }
+    close(&mut out, start);
+    (out, new_edge)
+}
+
+/// Where the box of a zoomed, moved or flipped image fill sits in its image (unit box to unit
+/// image), or `None` when the image just covers the box. XD scales the image to cover the `w` × `h`
+/// box, zooms it by `scale` around the box's centre and moves it by the offsets, which are shares of
+/// the image's size before the zoom; `flipX` then mirrors the image where it stands (measured in XD,
+/// #4280).
+fn crop(pattern: &Value, ux: &Value, (w, h): (f64, f64)) -> Option<Affine> {
+    let (scale, dx, dy) = (num(ux, "scale").unwrap_or(1.0), num(ux, "offsetX").unwrap_or(0.0), num(ux, "offsetY").unwrap_or(0.0));
+    let flip = ux.get("flipX").and_then(Value::as_bool) == Some(true);
+    if str_of(ux, "scaleBehavior") != Some("cover") || ((scale, dx, dy) == (1.0, 0.0, 0.0) && !flip) {
+        return None;
+    }
+    let (iw, ih) = (num(pattern, "width")?, num(pattern, "height")?);
+    if ![w, h, iw, ih, scale].iter().all(|v| *v > 0.0) {
+        return None;
+    }
+    let cover = (w / iw).max(h / ih);
+    let (cw, ch) = (iw * cover, ih * cover);
+    let (zw, zh) = (cw * scale, ch * scale);
+    let (x, y) = ((w - zw) / 2.0 + dx * cw, (h - zh) / 2.0 + dy * ch);
+    let mut t = [w / zw, 0.0, 0.0, h / zh, -x / zw, -y / zh];
+    if flip {
+        (t[0], t[4]) = (-t[0], 1.0 - t[4]);
+    }
+    t.iter().all(|v| v.is_finite()).then(|| Affine::new(t))
 }
 
 /// Character spacing `spacing` (in thousandths of the font size) and line spacing `line` (the

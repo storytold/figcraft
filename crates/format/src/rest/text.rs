@@ -180,7 +180,7 @@ fn type_style(cx: &mut Ctx, s: &Value, base: &TextStyle) -> TextStyle {
             .collect();
     }
     if let Some(size) = num(s, "fontSize").filter(|x| *x > 0.0) {
-        t.font_size = size.clamp(0.5, 10_000.0);
+        t.font_size = size.clamp(figcraft_doc::MIN_DRAWN_SIZE, figcraft_doc::MAX_DRAWN_SIZE);
     }
     let px = len(s, "lineHeightPx");
     let pct = len(s, "lineHeightPercentFontSize");

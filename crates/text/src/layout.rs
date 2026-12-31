@@ -111,7 +111,7 @@ impl Decoration {
     /// The line's outline: a bar, a row of dots or a wave, `thickness` thick.
     pub fn path(&self) -> BezPath {
         use figcraft_geom::kurbo::Shape;
-        let (r, th) = (self.rect, self.thickness.max(0.01));
+        let (r, th) = (self.rect, self.thickness.max(1e-5));
         let cy = r.center().y;
         match self.kind {
             DecorationStyle::Solid => r.to_path(0.1),
@@ -122,13 +122,15 @@ impl Decoration {
                     if x > r.x1 - th / 2.0 + 1e-9 && !p.elements().is_empty() {
                         break;
                     }
-                    p.extend(figcraft_geom::kurbo::Circle::new((x, cy), th / 2.0).to_path(0.05));
+                    p.extend(figcraft_geom::kurbo::Circle::new((x, cy), th / 2.0).to_path((th / 10.0).min(0.05)));
                     x += th * 2.0;
                 }
                 p
             }
             DecorationStyle::Wavy => {
-                let (amp, period) = wave(th);
+                // The band holds the swing either side of the line; six swings make a wave.
+                let amp = ((r.height() - th) / 2.0).max(1e-5);
+                let period = amp * 6.0;
                 let n = (((r.width() / period) * 8.0).ceil() as usize).clamp(2, MAX_DECO_STEPS);
                 let at = |i: usize, side: f64| {
                     let x = r.x0 + r.width() * i as f64 / n as f64;
@@ -147,12 +149,6 @@ impl Decoration {
             }
         }
     }
-}
-
-/// A wavy line's swing either side of its centre and its wavelength, for a thickness.
-fn wave(th: f64) -> (f64, f64) {
-    let amp = th * 0.75 + 0.5;
-    (amp, amp * 6.0)
 }
 
 /// A decoration length in px (`auto`: what the font says).
@@ -1567,7 +1563,9 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
                 let size = sanitize_size(st.font_size);
                 let s = size / f.upem;
                 let look = st.look();
-                let th = deco_len(look.thickness, size, (f.underline_thickness * s).max(0.5)).clamp(0.1, size);
+                // The least lengths of a line, in units; they shrink with text under 12 units.
+                let least = |units: f64| units * (size / 12.0).min(1.0);
+                let th = deco_len(look.thickness, size, (f.underline_thickness * s).max(least(0.5))).clamp(least(0.1), size);
                 let underline = st.decoration == TextDecoration::Underline;
                 // The line's top edge (an underline's own offset is measured from the baseline).
                 let top = match look.offset {
@@ -1589,9 +1587,9 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
                     }
                     None => g0.style,
                 };
-                let swing = if look.style == DecorationStyle::Wavy { wave(th).0 } else { 0.0 };
+                let swing = if look.style == DecorationStyle::Wavy { th * 0.75 + least(0.5) } else { 0.0 };
                 // Skip ink: the underline stops a little before each glyph crossing it.
-                let gap = th.max(1.0);
+                let gap = th.max(least(1.0));
                 let cuts = if underline && look.skip_ink {
                     ink_cuts(gl.get(j..k).unwrap_or(&[]), top - gap / 2.0 - swing, top + th + gap / 2.0 + swing, gap)
                 } else {
@@ -1599,7 +1597,7 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
                 };
                 let mut from = x0;
                 for (c0, c1) in cuts.into_iter().chain([(x1, x1)]) {
-                    if c0.min(x1) > from + 0.5 {
+                    if c0.min(x1) > from + least(0.5) {
                         let rect = Rect::new(from, top - swing, c0.min(x1), top + th + swing);
                         decos.push(Decoration { rect, style, kind: look.style, thickness: th });
                     }
@@ -2117,7 +2115,7 @@ fn add_ellipsis(out: &mut TextLayout, wrap: Option<f64>) {
 }
 
 fn sanitize_size(s: f64) -> f64 {
-    if s.is_finite() { s.clamp(0.5, 5000.0) } else { 12.0 }
+    if s.is_finite() { s.clamp(figcraft_doc::MIN_DRAWN_SIZE, figcraft_doc::MAX_DRAWN_SIZE) } else { 12.0 }
 }
 
 /// A character drawn as a colour emoji by default: flags and the pictograph blocks.
