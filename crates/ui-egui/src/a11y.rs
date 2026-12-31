@@ -1363,7 +1363,8 @@ pub fn slider_actions(resp: &Response, label: &str, value: f64, min: f64, max: f
                         Some(accesskit::ActionData::NumericValue(v)) => Some(*v),
                         Some(accesskit::ActionData::Value(s)) => s.trim().parse::<f64>().ok(),
                         _ => None,
-                    };
+                    }
+                    .filter(|v| v.is_finite());
                     if let Some(v) = next {
                         out = Some(v.clamp(min, max));
                     }

@@ -1142,6 +1142,10 @@ fn paint_type_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &
             let base = paint.preview_color();
             let choosing = i == 2;
             let keeping_gradient = i == 1 && matches!(paint.kind, PaintKind::Gradient(_));
+            let old_gradient_stops = match &paint.kind {
+                PaintKind::Gradient(g) => Some(g.stops.len()),
+                _ => None,
+            };
             set_image_pending(ui.ctx(), choosing.then_some(target).filter(|_| !matches!(paint.kind, PaintKind::Image(_))));
             paint.kind = match i {
                 0 => PaintKind::Solid { color: base.with_alpha(1.0) },
@@ -1159,6 +1163,11 @@ fn paint_type_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &
                     }
                 },
             };
+            if let Some(n) = old_gradient_stops
+                && !matches!(paint.kind, PaintKind::Gradient(_))
+            {
+                clear_stop_drafts(ui.ctx(), 0..n);
+            }
             if !choosing && !keeping_gradient {
                 write(app, target, paint, false);
             }
@@ -1517,6 +1526,7 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
             StrokeKind::Outside,
         );
         if resp.clicked() || resp.drag_started() {
+            settle_open_stop(app, ui.ctx(), target, paint, &mut g);
             sel = i;
         }
         if resp.dragged()
@@ -1534,6 +1544,7 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
     if bresp.clicked()
         && let Some(p) = bresp.interact_pointer_pos()
     {
+        settle_open_stop(app, ui.ctx(), target, paint, &mut g);
         let pos = ((p.x - bar.min.x) / bar.width()).clamp(0.0, 1.0);
         g.stops.push(ColorStop { position: pos, color: g.sample(pos) });
         sel = g.stops.len() - 1;
@@ -1546,6 +1557,7 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
         ui.with_layout(end, |ui| {
             ui.add_space(16.0);
             if icons::button(ui, Icon::Plus, 24.0, false, tr("Add stop")).clicked() {
+                settle_open_stop(app, ui.ctx(), target, paint, &mut g);
                 let mut order: Vec<usize> = (0..g.stops.len()).collect();
                 order.sort_by(|&a, &b| g.stops[a].position.total_cmp(&g.stops[b].position).then(a.cmp(&b)));
                 let rank = order.iter().position(|&idx| idx == sel).unwrap_or(0);
@@ -1617,13 +1629,7 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
                 app.ui.stop_picker_anchor = Some(sw_resp.rect);
             }
             if sw_resp.clicked() {
-                if app.ui.stop_picker_popover.is_some() {
-                    paint.kind = PaintKind::Gradient(g.clone());
-                    commit_pending_stop_edits(app, ui.ctx(), target, paint);
-                    if let PaintKind::Gradient(updated) = &paint.kind {
-                        g = updated.clone();
-                    }
-                }
+                settle_open_stop(app, ui.ctx(), target, paint, &mut g);
                 if active_stop {
                     finish(app);
                     app.ui.stop_picker_popover = None;
@@ -2269,6 +2275,18 @@ fn commit_pending_image_edits(app: &mut FigApp, ctx: &egui::Context, target: &Pi
     }
     if img.filters != before {
         write(app, target, paint, false);
+    }
+}
+
+/// Commit any pending draft in the currently open secondary stop popover and refresh `g` so
+/// subsequent gradient edits do not overwrite it.
+fn settle_open_stop(app: &mut FigApp, ctx: &egui::Context, target: &PickerTarget, paint: &mut Paint, g: &mut Gradient) {
+    if app.ui.stop_picker_popover.is_some() {
+        paint.kind = PaintKind::Gradient(g.clone());
+        commit_pending_stop_edits(app, ctx, target, paint);
+        if let PaintKind::Gradient(updated) = &paint.kind {
+            *g = updated.clone();
+        }
     }
 }
 
@@ -3673,8 +3691,8 @@ mod tests {
         let sw = u.ctx.read_response(Id::unique(("cp_stop_swatch", 0usize))).unwrap().rect.center();
         click(&mut u, sw);
         assert!(u.app.ui.stop_picker_popover.is_some());
-        let sec_hex = u.ctx.read_response(Id::unique("cp_hex").with("click")).expect("secondary Hex").rect.center();
-        let sec_alpha = u.ctx.read_response(Id::unique("cp_a").with("field")).expect("secondary Alpha").rect.center();
+        let sec_hex = u.ctx.read_response(Id::unique(("cp_hex", "stop", 0usize)).with("click")).expect("secondary Hex").rect.center();
+        let sec_alpha = u.ctx.read_response(Id::unique(("cp_a", "stop", 0usize)).with("field")).expect("secondary Alpha").rect.center();
         click(&mut u, sec_hex);
         enter(&mut u);
         assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(), Some(style_id.as_str()));
@@ -3687,7 +3705,7 @@ mod tests {
         click(&mut u, model_dd);
         let css_opt = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "CSS");
         click(&mut u, css_opt);
-        let sec_css = u.ctx.read_response(Id::unique("cp_css").with("click")).expect("secondary CSS").rect.center();
+        let sec_css = u.ctx.read_response(Id::unique(("cp_css", "stop", 0usize)).with("click")).expect("secondary CSS").rect.center();
         click(&mut u, sec_css);
         enter(&mut u);
         assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(), Some(style_id.as_str()));
