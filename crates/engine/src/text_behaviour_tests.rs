@@ -1122,3 +1122,38 @@ fn left_aligned_auto_width_text_still_grows_to_the_right() {
     s.execute("node.set", &json!({"id": t, "props": {"characters": "abcdefghijklmnop"}})).unwrap();
     assert_eq!(s.doc().unwrap().world_transform(t), left);
 }
+
+/// A soft hyphen draws nothing, so the caret passes it with the letter beside it and it belongs to
+/// its word; the text, and so what is copied, keeps it (#3973).
+#[test]
+fn soft_hyphens_belong_to_their_word() {
+    let mut s = Session::new();
+    let src = "die Donau\u{AD}dampf fahrt";
+    let t = text(&mut s, src, json!({"fontSize": 24}));
+    begin(&mut s, t, Some(8), false).unwrap();
+    for (k, want) in [("Right", 10), ("Right", 11), ("Left", 10), ("Left", 8)] {
+        key(&mut s, k, false, false, false).unwrap();
+        assert_eq!(caret(&s), (want, want), "{k}");
+    }
+    select_word(&mut s, 6).unwrap();
+    assert_eq!(caret(&s), (4, 15), "the whole word");
+    key(&mut s, "Right", false, true, false).unwrap();
+    assert_eq!(caret(&s).1, 21, "on by whole words");
+    assert_eq!(chars(&s, t), src);
+}
+
+/// Where a line breaks at a soft hyphen, the arrows stop before its hyphen, and Shift selects it.
+#[test]
+fn arrows_reach_the_hyphen_a_line_ends_with() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let props = json!({"fontSize": 24, "textAutoResize": "height"});
+    let t = id(s.execute("text.create", &json!({"text": "Donau\u{AD}dampfschifffahrt", "x": 0, "y": 0, "width": 120, "props": props})).unwrap());
+    begin(&mut s, t, Some(4), false).unwrap();
+    for (k, want) in [("Right", 5), ("Right", 6), ("Left", 5), ("Left", 4), ("Right", 5)] {
+        key(&mut s, k, false, false, false).unwrap();
+        assert_eq!(caret(&s), (want, want), "{k}");
+    }
+    key(&mut s, "Right", true, false, false).unwrap();
+    assert_eq!(caret(&s), (5, 6), "the hyphen alone");
+}

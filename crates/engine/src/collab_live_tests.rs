@@ -299,6 +299,157 @@ fn a_group_of_commands_syncs_as_one_step() {
     assert!(room.server.replica() == &start, "all three are taken back");
 }
 
+/// Typing ended by deleting its text syncs as a step of its own before the delete (#3925).
+#[test]
+fn typing_ended_by_deleting_its_text_is_a_step_of_its_own() {
+    let mut room = Room::new(base(), 2, 7);
+    let t = crate::params::id_of(&room.s(0).execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap()["id"]).unwrap();
+    room.settle();
+    let s = room.s(0);
+    crate::textedit::begin(s, t, Some(5), false).unwrap();
+    crate::textedit::insert(s, "!").unwrap();
+    s.execute("edit.delete", &json!({"ids": [t]})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(room.s(0).status()["undo"], 3, "the text, the typing and the delete");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    let text = room.server.document().node(t).and_then(|n| n.kind.text().map(|d| d.characters.clone()));
+    assert_eq!(text.as_deref(), Some("Hello!"), "the delete alone is taken back");
+}
+
+/// Typing, then a batch that deletes its text and goes on editing another: the typing and the batch
+/// reach collaborators at once, each a step of its own, before any typing in the other (#3925).
+#[test]
+fn a_batch_that_deletes_the_text_being_edited_and_edits_another_syncs_both_steps() {
+    let mut room = Room::new(base(), 2, 7);
+    let a = crate::params::id_of(&room.s(0).execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap()["id"]).unwrap();
+    let b = crate::params::id_of(&room.s(0).execute("text.create", &json!({"text": "Other", "x": 0, "y": 100})).unwrap()["id"]).unwrap();
+    room.settle();
+    let steps = room.s(0).status()["undo"].as_u64().unwrap();
+    let s = room.s(0);
+    crate::textedit::begin(s, a, Some(5), false).unwrap();
+    crate::textedit::insert(s, "!").unwrap();
+    let batch =
+        json!({"commands": [{"command": "edit.delete", "params": {"ids": [a]}}, {"command": "text.edit.begin", "params": {"id": b, "caret": 5}}]});
+    s.execute("command.batch", &batch).unwrap();
+    assert_eq!(s.ds().unwrap().text_edit.as_ref().map(|te| te.id), Some(b), "editing goes on in the other text");
+    room.settle();
+    // What comes back waits for the editing in the other text; the server has both already.
+    assert!(room.server.document().node(a).is_none(), "the batch went out");
+    assert_eq!(room.s(0).status()["undo"].as_u64(), Some(steps + 2), "the typing and the batch");
+    let text = |room: &Room| room.server.document().node(a).and_then(|n| n.kind.text().map(|d| d.characters.clone()));
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(text(&room).as_deref(), Some("Hello!"), "the batch alone is taken back");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(text(&room).as_deref(), Some("Hello"), "then the typing");
+}
+
+/// An agent's rename of the text being typed reaches collaborators after the typing so far, each a
+/// step of its own: undoing the rename leaves the typing, and undoing again takes that back (#3925).
+#[test]
+fn an_agents_rename_of_the_text_being_typed_syncs_after_the_typing() {
+    let mut room = Room::new(base(), 2, 7);
+    let t = crate::params::id_of(&room.s(0).execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap()["id"]).unwrap();
+    room.settle();
+    let steps = room.s(0).status()["undo"].as_u64().unwrap();
+    let s = room.s(0);
+    crate::textedit::begin(s, t, Some(5), false).unwrap();
+    crate::textedit::insert(s, "!").unwrap();
+    s.execute_as(Some("Claude"), "node.set", &json!({"id": t, "props": {"name": "Agent's"}})).unwrap();
+    crate::textedit::end(s).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(room.s(0).status()["undo"].as_u64(), Some(steps + 2), "the typing and the rename");
+    let state = |room: &Room| room.server.document().node(t).map(|n| (n.name.clone(), n.kind.text().map(|d| d.characters.clone())));
+    assert_eq!(state(&room), Some(("Agent's".into(), Some("Hello!".into()))));
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    let (name, text) = state(&room).unwrap();
+    assert!(name != "Agent's" && text.as_deref() == Some("Hello!"), "the rename alone is taken back");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(state(&room).and_then(|s| s.1).as_deref(), Some("Hello"), "then the typing");
+}
+
+/// An agent sets the text of new text being put on a path, then the typing is dropped (entering
+/// Dev Mode): the agent's text reaches collaborators and stays, and undo takes it back, then the
+/// text on the path (#3925).
+#[test]
+fn an_agents_text_in_new_text_on_a_path_syncs_and_stays_when_the_typing_is_dropped() {
+    let mut room = Room::new(base(), 2, 7);
+    let v = crate::params::id_of(&room.s(0).execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 700})).unwrap()["id"]).unwrap();
+    room.settle();
+    let s = room.s(0);
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    for kind in [crate::tools::PointerKind::Down, crate::tools::PointerKind::Up] {
+        s.pointer(&crate::tools::PointerEvent::at(kind, 90.0, 703.0, 1.0)).unwrap();
+    }
+    let t = s.ds().unwrap().text_edit.as_ref().map(|te| te.id).expect("typing starts on the path");
+    s.execute_as(Some("Claude"), "text.set", &json!({"id": t, "characters": "Agent's"})).unwrap();
+    s.drop_gesture().unwrap();
+    crate::textedit::end(s).unwrap();
+    room.settle();
+    room.check();
+    let state = |room: &Room| {
+        let doc = room.server.document();
+        (doc.node(v).is_some(), doc.node(t).and_then(|n| n.kind.text().map(|d| d.characters.clone())))
+    };
+    assert_eq!(state(&room), (false, Some("Agent's".into())), "the agent's text stays");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(state(&room), (false, Some(String::new())), "undo takes the agent's text back");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(state(&room), (true, None), "then the text on the path");
+}
+
+/// An agent renames new text being put on a path, then the text is left empty, also with the
+/// typing dropped first (entering Dev Mode): the path comes back for collaborators too, and undo
+/// and redo keep every copy sound (#3925).
+#[test]
+fn an_agents_rename_of_empty_text_on_a_path_gives_the_path_back_to_collaborators() {
+    for drop in [false, true] {
+        let mut room = Room::new(base(), 2, 7);
+        let v = crate::params::id_of(&room.s(0).execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 700})).unwrap()["id"]).unwrap();
+        room.settle();
+        let s = room.s(0);
+        s.set_tool(crate::tools::ToolId::TextOnPath);
+        for kind in [crate::tools::PointerKind::Down, crate::tools::PointerKind::Up] {
+            s.pointer(&crate::tools::PointerEvent::at(kind, 90.0, 703.0, 1.0)).unwrap();
+        }
+        let t = s.ds().unwrap().text_edit.as_ref().map(|te| te.id).expect("typing starts on the path");
+        s.execute_as(Some("Claude"), "node.set", &json!({"id": t, "props": {"name": "Agent's"}})).unwrap();
+        if drop {
+            s.drop_gesture().unwrap();
+        }
+        s.execute("text.edit.end", &json!({})).unwrap();
+        room.settle();
+        room.check();
+        let state = |room: &Room| {
+            let doc = room.server.document();
+            assert_eq!(doc.validate(), Vec::<String>::new(), "{drop}");
+            (doc.node(v).is_some(), doc.node(t).is_some())
+        };
+        assert_eq!(state(&room), (true, false), "{drop}: the path comes back");
+        for (cmd, want) in [("edit.undo", (false, true)), ("edit.undo", (false, true)), ("edit.undo", (true, false)), ("edit.redo", (false, true))] {
+            room.s(0).execute(cmd, &json!({})).unwrap();
+            room.settle();
+            room.check();
+            assert_eq!(state(&room), want, "{drop}: {cmd}");
+        }
+    }
+}
+
 #[test]
 fn an_undo_waits_for_its_edit_and_shows_at_once() {
     let mut room = Room::new(base(), 2, 6);

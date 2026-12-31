@@ -15,7 +15,7 @@ pub mod fontdb;
 mod layout;
 mod onpath;
 
-pub use breaks::{backspace_step, grapheme_step, keep_all_matches_css};
+pub use breaks::{backspace_step, caret_step, chars_before, grapheme_step, keep_all_matches_css};
 pub use color::{ColorBitmap, ColorInk, ColorLayer};
 pub use fontdb::{
     Axis, CRAFT_FONTS, Coords, EMOJI_FAMILIES, Face, FaceIdentity, FontDb, LocalFont, NamedInstance, Rescan, StandIn, add_local_fonts, axis_label,
@@ -197,6 +197,8 @@ mod onpath_tests;
 mod rtl_list_tests;
 #[cfg(test)]
 mod saved_breaks_tests;
+#[cfg(test)]
+mod soft_hyphen_tests;
 #[cfg(test)]
 mod tail_tests;
 #[cfg(test)]

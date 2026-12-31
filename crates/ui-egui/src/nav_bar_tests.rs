@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use egui::accesskit::{Action, ActionRequest, Role, TreeId};
+use egui::accesskit::{Action, ActionRequest, Role, Toggled, TreeId};
 use egui::{Event, Key, Pos2, pos2};
 use figcraft_engine::{Prefs, Session};
 use serde_json::json;
@@ -129,6 +129,70 @@ fn the_window_edge_brings_the_bar_out_over_the_layers_panel() {
     assert!(out(&u));
     u.frame(vec![Event::PointerGone]);
     assert!(!out(&u));
+}
+
+/// The bar's Preferences button opens and closes them, and a window too short for it under the tabs
+/// leaves it out rather than drawing it over them.
+#[test]
+fn preferences_open_from_the_bottom_of_the_bar() {
+    let mut u = ui(false);
+    let at = control(&mut u, Role::Button, "Preferences").expect("the bar's Preferences button");
+    let last = control(&mut u, Role::Button, "Variables").expect("the bar's Variables button");
+    assert!(at.x < layers::RAIL_WIDTH && at.y > last.y, "on the bar, under the tabs: {at:?}");
+    click(&mut u, at);
+    assert!(u.app.ui.preferences);
+    u.app.ui.preferences = false;
+    u.screen.y = last.y + 40.0;
+    u.frame(vec![]);
+    assert!(control(&mut u, Role::Button, "Preferences").is_none(), "no room under the tabs");
+}
+
+/// The state the Preferences button tells assistive technology.
+fn preferences_pressed(u: &mut Ui) -> Option<Toggled> {
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let (_, n) = nodes.iter().find(|(_, n)| n.role() == Role::Button && n.label() == Some("Preferences")).expect("the Preferences button");
+    n.toggled()
+}
+
+#[test]
+fn the_preferences_button_tells_whether_they_are_open() {
+    let mut u = ui(false);
+    assert_eq!(preferences_pressed(&mut u), Some(Toggled::False));
+    let at = control(&mut u, Role::Button, "Preferences").unwrap();
+    click(&mut u, at);
+    assert_eq!(preferences_pressed(&mut u), Some(Toggled::True));
+    // Dismissed from the window itself, not by the button.
+    u.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    u.frame(vec![]);
+    assert!(!u.app.ui.preferences, "Escape closes Preferences");
+    assert_eq!(preferences_pressed(&mut u), Some(Toggled::False));
+}
+
+/// A wide Design panel in a small window pushes the toolbar over the rail: Preferences stay clear
+/// of it and take their click, with the bar docked or out on its own, on either side.
+#[test]
+fn preferences_stay_clear_of_a_toolbar_over_the_rail() {
+    for (auto_hide, mirrored) in [(false, false), (false, true), (true, false)] {
+        let case = format!("auto-hide {auto_hide}, mirrored {mirrored}");
+        let mut u = ui_with(session(auto_hide), mirrored);
+        u.screen = egui::vec2(800.0, 700.0);
+        u.app.ui.left_collapsed = true;
+        u.app.ui.right_width = 500.0;
+        u.frame(vec![]);
+        if auto_hide {
+            point(&mut u, pos2(1.0, 300.0));
+        }
+        let at = control(&mut u, Role::Button, "Preferences").unwrap_or_else(|| panic!("{case}: the button shows"));
+        let kind = crate::toolbar::kind(&u.app);
+        let bar = crate::toolbar::covered(kind, &u.app, &u.ctx, u.app.canvas.rect);
+        assert!(bar.x_range().contains(at.x), "{case}: the toolbar reaches over the rail: {bar:?} {at:?}");
+        assert!(at.y < bar.min.y, "{case}: above the toolbar: {bar:?} {at:?}");
+        point(&mut u, at);
+        click(&mut u, at);
+        assert!(u.app.ui.preferences, "{case}: the click opens Preferences");
+    }
 }
 
 #[test]

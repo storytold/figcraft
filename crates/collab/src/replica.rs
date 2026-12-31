@@ -155,6 +155,11 @@ impl Replica {
         &self.doc
     }
 
+    /// Take ownership of the synced document when the replica is no longer needed.
+    pub fn into_document(self) -> Document {
+        self.doc
+    }
+
     /// Mutable access to the document for allocation settings (client id, id counter). Edits made
     /// here bypass syncing: make them with [`diff`](crate::diff) and [`apply`](Self::apply).
     pub fn document_mut(&mut self) -> &mut Document {

@@ -198,8 +198,28 @@ impl FigApp {
     }
 
     pub fn toast(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
-        self.ui.notices.push(&msg, figcraft_engine::cmd::comment::now_secs());
+        self.toast_as(msg.into(), None);
+    }
+
+    /// Toast engine error `e` in the UI language ([`i18n::engine_error`]); the notifications the
+    /// control channel reads keep the engine's English.
+    pub fn toast_engine(&mut self, e: &figcraft_engine::EngineError) {
+        self.toast_translated(i18n::engine_error(e), e.to_string());
+    }
+
+    /// Toast an engine refusal's reason `why` (its English, as [`figcraft_engine::MESSAGES`] has
+    /// it) in the UI language ([`i18n::engine_reason`]); the notifications keep the English.
+    pub(crate) fn toast_reason(&mut self, why: &str) {
+        self.toast_translated(i18n::engine_reason(why).to_owned(), why.to_owned());
+    }
+
+    fn toast_translated(&mut self, shown: String, english: String) {
+        let english = (shown != english).then_some(english);
+        self.toast_as(shown, english);
+    }
+
+    fn toast_as(&mut self, msg: String, english: Option<String>) {
+        self.ui.notices.push_translated(&msg, english.as_deref(), figcraft_engine::cmd::comment::now_secs());
         self.ui.toast = Some((msg, ToastClock::Raised));
     }
 
@@ -393,11 +413,32 @@ impl FigApp {
         });
     }
 
+    /// What the navigation bar, when `docked`, leaves of `room` for the side panels and the canvas.
+    /// Worked out before the bar draws, so it keeps clear of the toolbar as the panels do.
+    pub(super) fn beside_rail(room: egui::Rect, docked: bool, mirrored: bool) -> egui::Rect {
+        match (docked, mirrored) {
+            (false, _) => room,
+            (true, false) => room.with_min_x(room.min.x + crate::layers::RAIL_WIDTH),
+            (true, true) => room.with_max_x(room.max.x - crate::layers::RAIL_WIDTH),
+        }
+    }
+
+    /// The navigation bar in its place at the window's edge (`side`), its controls clear of what
+    /// the `toolbar` covers.
+    pub(super) fn docked_rail(&mut self, ui: &mut egui::Ui, side: egui::Panel, toolbar: Option<egui::Rect>) {
+        let t = theme::Tokens::get(ui.ctx());
+        side.exact_size(crate::layers::RAIL_WIDTH).resizable(false).frame(egui::Frame::NONE.fill(t.panel)).show(ui, |ui| {
+            a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
+            self.above_toolbar(ui, toolbar, crate::layers::rail);
+        });
+    }
+
     /// The navigation bar when it hides itself (`view.autoHideNavBar`): it comes out over the layers
     /// panel (the canvas keeps its width) when the pointer reaches the window's edge in `room`, and
     /// stays while the pointer is on it, the main menu it opened is open or one of its controls has
-    /// the keyboard. Pointer moves already draw frames, so this asks for none.
-    pub(super) fn nav_bar_peek(&mut self, ctx: &egui::Context, room: egui::Rect, mirrored: bool) {
+    /// the keyboard. Its controls keep clear of what the `toolbar` covers. Pointer moves already draw
+    /// frames, so this asks for none.
+    pub(super) fn nav_bar_peek(&mut self, ctx: &egui::Context, room: egui::Rect, mirrored: bool, toolbar: Option<egui::Rect>) {
         /// How far in from the window's edge the pointer brings the bar out.
         const EDGE: f32 = 4.0;
         let at_edge = |w: f32| if mirrored { room.with_min_x(room.max.x - w) } else { room.with_max_x(room.min.x + w) };
@@ -417,7 +458,7 @@ impl FigApp {
             ui.set_max_size(bar.size());
             ui.painter().rect(bar, 0.0, t.panel, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
             a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
-            self.ui.nav_bar_focus = crate::layers::rail(self, ui);
+            self.ui.nav_bar_focus = self.above_toolbar(ui, toolbar, crate::layers::rail);
         });
     }
 

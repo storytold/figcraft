@@ -903,6 +903,10 @@ pub const FIGMA_MAIN_KEY: &str = "fig.mainKey";
 /// property name.
 pub const FIGMA_MAIN_PROPS: &str = "fig.mainProps";
 
+/// The REST id of a layer within its keyed component. On an instance copy only the main
+/// layer's part is kept. This is a relative match for relinking, never a global paste identity.
+pub const FIGMA_LIBRARY_LAYER: &str = "fig.libraryLayer";
+
 impl Node {
     /// The paints a vector's regions or a text's style and runs draw with besides the layer's own
     /// fills.

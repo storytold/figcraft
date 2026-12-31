@@ -53,9 +53,9 @@ pub(super) fn store_clipboard(
     Ok(())
 }
 
-type Copied = (Vec<(NodeId, Vec<Node>)>, BTreeMap<String, ImageData>, Option<figcraft_geom::Rect>);
+pub(crate) type Copied = (Vec<(NodeId, Vec<Node>)>, BTreeMap<String, ImageData>, Option<figcraft_geom::Rect>);
 
-fn copied(doc: &Document, ids: &[NodeId]) -> Copied {
+pub(crate) fn copied(doc: &Document, ids: &[NodeId]) -> Copied {
     let ids = z_sorted(doc, &roots(doc, ids));
     let mut nodes = Vec::new();
     let mut images = BTreeMap::new();
@@ -393,6 +393,8 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     };
     let into_set = as_variants && copy_local && copied_variants_set(doc, &clip.nodes) == Some(parent);
     let mut out = Vec::new();
+    // Instances made of copied mains: pasted into a component set they stay instances.
+    let mut linked = Vec::new();
     let mut all = BTreeMap::new();
     for (root, nodes) in &clip.nodes {
         if clip.source_doc == 0
@@ -423,6 +425,7 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
             doc.get_mut(instance)?.transform = doc.world_transform(parent).inverse() * shift * n.transform;
             keep_a_cropped_images_proportions(doc, instance, parent);
             out.push(instance);
+            linked.push(instance);
             continue;
         }
         let mut map = BTreeMap::new();
@@ -447,6 +450,7 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     if mains_as_instances && copy_local {
         for (copy, instance) in crate::components::mains_to_instances(doc, &all)? {
             out.iter_mut().filter(|c| **c == copy).for_each(|c| *c = instance);
+            linked.push(instance);
         }
         all.retain(|_, c| doc.contains(*c));
     }
@@ -471,6 +475,20 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     }
     drop_dangling_bindings(doc, all.values().copied());
     crate::library::count_inserted(doc, &out);
+    // Layers pasted into a component set become variants of it.
+    if !into_set && doc.node(parent).is_some_and(|p| matches!(p.kind, NodeKind::ComponentSet { .. })) {
+        let layers: Vec<NodeId> = out.iter().copied().filter(|o| !linked.contains(o)).collect();
+        let arriving: Vec<(NodeId, Option<NodeId>)> = layers.iter().map(|l| (*l, None)).collect();
+        for (layer, component) in crate::cmd::component::adopt_into_sets(doc, &arriving)? {
+            out.iter_mut().filter(|o| **o == layer).for_each(|o| *o = component);
+        }
+        // The set grows around the variants that came in; what adoption left alone (a section, say)
+        // changes nothing.
+        let added = |o: &NodeId| doc.node(*o).is_some_and(|n| n.parent == Some(parent) && matches!(n.kind, NodeKind::Component { .. }));
+        if out.iter().any(added) {
+            crate::cmd::component::fit_set(doc, parent);
+        }
+    }
     Ok(out)
 }
 
@@ -799,8 +817,10 @@ pub(super) fn paste_replace(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(svg) = string(p, "svg") {
         let mut scratch = Document::new("svg");
         let page = scratch.first_page().ok_or_else(|| bad("edit.pasteReplace", "no page"))?;
-        let frame = figcraft_svg::import_svg(&mut scratch, svg.as_bytes(), page, 0.0, 0.0, "Pasted SVG")
+        let imported = figcraft_svg::import_svg_with_notes(&mut scratch, svg.as_bytes(), page, 0.0, 0.0, "Pasted SVG")
             .map_err(|e| bad("edit.pasteReplace", e.to_string()))?;
+        let frame = imported.frame;
+        crate::cmd::file::scale_import(&mut scratch, frame, s.import_scale())?;
         if s.prefs.import_assets_as_groups && !scratch.get(frame)?.children.is_empty() {
             crate::cmd::structure::frame_to_group(&mut scratch, frame)?;
         }
@@ -810,7 +830,13 @@ pub(super) fn paste_replace(s: &mut Session, p: &Value) -> Result<Value> {
         p.as_object_mut().map(|o| o.remove("svg"));
         let out = paste_replace(s, &p);
         s.clipboard = ours;
-        return out;
+        // What the import left out is reported with the replacement, as an import's notes are.
+        return out.map(|mut v| {
+            if !imported.notes.is_empty() {
+                v["warnings"] = json!(imported.notes);
+            }
+            v
+        });
     }
     let targets = req_targets("edit.pasteReplace", s, p)?;
     let mut out = Vec::new();

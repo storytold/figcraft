@@ -112,10 +112,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
         Command::Convert(a) => confined(&a.roots, || files::convert(&a.input, &a.output, &a.library, a.strict, io)),
         Command::Render(a) => confined(&a.roots, || files::render(&a.file, &a.out, a.scale.scale, a.page.as_deref(), io)),
         Command::Run(a) => confined(&a.roots, || files::run_script(&a.script, a.input.as_deref(), a.out.as_deref(), a.strict, io)),
-        Command::Commands(a) => {
-            commands(a.json, a.filter.as_deref(), io);
-            Ok(0)
-        }
+        Command::Commands(a) => commands(&a, io),
         // `--attach` conflicts with the roots: the app runs the commands, only its own roots can confine them.
         Command::Mcp(_) => mcp(mcp_plan.ok_or_else(|| CliError::Failed("no MCP plan".into()))?, io),
         Command::Plugin { command: PluginCommand::Publish(a) } => publish_plugin(&a.folder, &a.server, a.key.as_deref(), io),
@@ -130,12 +127,82 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
     }
 }
 
-fn commands(as_json: bool, filter: Option<&str>, io: &mut Io) {
-    let f = filter.map(str::to_lowercase).unwrap_or_default();
-    let list: Vec<&figcraft_engine::CommandSpec> = figcraft_engine::all_commands()
-        .iter()
-        .filter(|c| f.is_empty() || c.id.to_lowercase().contains(&f) || c.label.to_lowercase().contains(&f) || c.params.to_lowercase().contains(&f))
-        .collect();
+/// How many `commands --filter` matches are shown with their parameters; more are listed one a line.
+const FILTER_SHOWN: usize = 10;
+
+/// `commands`: the ids given, everything (`--all`, `--json`), the matches of `--filter`, or else an
+/// overview of ids and labels grouped by prefix, short enough to read whole.
+fn commands(a: &args::CommandsArgs, io: &mut Io) -> CliResult<i32> {
+    use figcraft_engine::CommandSpec;
+    if !a.ids.is_empty() {
+        let list = a
+            .ids
+            .iter()
+            .map(|id| {
+                figcraft_engine::find_command(id)
+                    .ok_or_else(|| CliError::Failed(figcraft_engine::EngineError::UnknownCommand(id.clone()).to_string()))
+            })
+            .collect::<CliResult<Vec<&CommandSpec>>>()?;
+        print_commands(&list, a.json, io);
+        return Ok(0);
+    }
+    let f = a.filter.as_deref().map(str::to_lowercase).unwrap_or_default();
+    let matching = |params: bool| -> Vec<&CommandSpec> {
+        figcraft_engine::all_commands()
+            .iter()
+            .filter(|c| {
+                f.is_empty()
+                    || c.id.to_lowercase().contains(&f)
+                    || c.label.to_lowercase().contains(&f)
+                    || (params && c.params.to_lowercase().contains(&f))
+            })
+            .collect()
+    };
+    if a.json || a.all {
+        print_commands(&matching(true), a.json, io);
+    } else if f.is_empty() {
+        overview(io);
+    } else {
+        let mut list = matching(false);
+        if list.is_empty() {
+            list = matching(true);
+        }
+        if list.len() <= FILTER_SHOWN {
+            print_commands(&list, false, io);
+        } else {
+            for c in &list {
+                outln!(io, "{}  {}", c.id, c.label);
+            }
+            outln!(io, "\n{} commands match; `figcraft-cli commands ID...` shows their parameters", list.len());
+        }
+    }
+    Ok(0)
+}
+
+/// Every command id, a line per prefix, with its label unless each of its words is already in the
+/// id (`select: next (Select next sibling), …`, but `branch: merge, …` for Merge branch).
+fn overview(io: &mut Io) {
+    let all = figcraft_engine::all_commands();
+    let mut groups: std::collections::BTreeMap<&str, Vec<String>> = std::collections::BTreeMap::new();
+    for c in all {
+        let (prefix, rest) = c.id.split_once('.').unwrap_or(("", c.id));
+        let id = c.id.to_lowercase();
+        let restates = c.label.split(|ch: char| !ch.is_alphanumeric()).all(|w| id.contains(&w.to_lowercase()));
+        let entry = if restates { rest.to_string() } else { format!("{rest} ({})", c.label) };
+        groups.entry(prefix).or_default().push(entry);
+    }
+    for (prefix, entries) in groups {
+        outln!(io, "{prefix}: {}", entries.join(", "));
+    }
+    outln!(
+        io,
+        "\n{} commands. `figcraft-cli commands ID...` shows parameters, `--filter TEXT` searches, `--all` lists every command with its parameters, `--json` for machines.",
+        all.len()
+    );
+}
+
+/// `list` with labels, shortcuts, undoable flags (`*`) and parameters, as text or JSON.
+fn print_commands(list: &[&figcraft_engine::CommandSpec], as_json: bool, io: &mut Io) {
     if as_json {
         let v: Vec<Value> = list
             .iter()
@@ -262,7 +329,7 @@ fn attach_token(addr: &str, app: &craft_control::auth::App) -> Option<String> {
 }
 
 /// The roots a headless MCP session is confined to: both kinds are required, and the servers in
-/// `allowed_servers` (ws:// or wss:// addresses without a query or key) are the only ones
+/// `allowed_servers` (ws:// or wss:// addresses, see [`allowed_servers`]) are the only ones
 /// `collab.join`, `collab.publish` and `collab.share` may reach.
 fn mcp_roots(roots: &RootArgs, allowed_servers: &[String]) -> CliResult<figcraft_engine::file_access::Roots> {
     if roots.automation_read_root.is_empty() || roots.automation_write_root.is_empty() {
@@ -272,7 +339,8 @@ fn mcp_roots(roots: &RootArgs, allowed_servers: &[String]) -> CliResult<figcraft
     Ok(roots.with_allowed_servers(self::allowed_servers(allowed_servers)?))
 }
 
-/// `--automation-allow-server`: ws:// or wss:// server URLs without a query or key.
+/// `--automation-allow-server`: ws:// or wss:// server URLs without a query or key, but for the
+/// `cert=` pin of a session an app hosts with its own certificate.
 fn allowed_servers(allowed_servers: &[String]) -> CliResult<Vec<String>> {
     allowed_servers
         .iter()
@@ -499,8 +567,14 @@ mod mcp_roots_tests {
         let allowed = mcp_roots(&roots, &[server]).unwrap();
         assert_eq!(allowed.allowed_servers(), ["wss://figcraft.example.com:443/"]);
 
-        let with_key = "wss://figcraft.example.com/?key=secret".to_string();
-        assert!(matches!(mcp_roots(&roots, &[with_key]), Err(CliError::Usage(message)) if !message.contains("secret")));
+        // A certificate's pin stays with its address; a key is refused beside it too.
+        let pin = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+        let pinned = format!("wss://10.0.0.1:47900/?cert={pin}");
+        assert_eq!(mcp_roots(&roots, std::slice::from_ref(&pinned)).unwrap().allowed_servers(), [pinned.as_str()]);
+        for bad in ["wss://figcraft.example.com/?key=secret".to_string(), format!("{pinned}&key=secret"), "wss://figcraft.example.com/?".to_string()]
+        {
+            assert!(matches!(mcp_roots(&roots, &[bad]), Err(CliError::Usage(message)) if !message.contains("secret")));
+        }
         let _ = std::fs::remove_dir_all(path);
     }
 }

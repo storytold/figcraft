@@ -30,6 +30,8 @@ use crate::FigApp;
 
 mod canvas_paste;
 pub(crate) use canvas_paste::full_canvas_event;
+mod host_files;
+pub(crate) use host_files::HostFiles;
 
 /// Each pass of the root window, first in `App::ui`: hands the runtime the native window it answers the hit test of
 /// (Windows) and fits the window to its monitor once.
@@ -78,9 +80,10 @@ pub fn headless_context() -> egui::Context {
     ctx
 }
 
-/// Who FigCraft is to the framework's dialogs (the update dialogs show its name and icon).
-pub(crate) fn host() -> Arc<Host> {
-    let builder = Host::builder(AppInfo { id: "figcraft", name: "FigCraft", version: env!("CARGO_PKG_VERSION") });
+/// Who FigCraft is to the framework's dialogs (the update dialogs show its name and icon), and the file service
+/// their Browse… buttons pick through.
+pub(crate) fn host(files: Arc<HostFiles>) -> Arc<Host> {
+    let builder = Host::builder(AppInfo { id: "figcraft", name: "FigCraft", version: env!("CARGO_PKG_VERSION") }).files(files);
     #[cfg(not(target_arch = "wasm32"))]
     let builder =
         builder.app_icon(craft_host::AppIconSource::new(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.figcraft.png")));

@@ -35,11 +35,11 @@ mod select_matching_tests;
 #[cfg(test)]
 mod vector_clipboard_tests;
 
-pub(crate) use clipboard::apply_copied_props;
 pub use clipboard::{
     CLIP_CLOSE, CLIP_OPEN, DesignClipboardMetadata, copy_to_clipboard, design_clipboard_buffer, design_clipboard_file, design_clipboard_metadata,
     paste_into,
 };
+pub(crate) use clipboard::{apply_copied_props, copied};
 use clipboard::{copy, copy_props, copy_props_of, cut, paste, paste_design_layers, paste_over, paste_props, paste_replace};
 use props::{
     batch_rename, effect_add, effect_copy, effect_paste, effect_result, find_replace, paint_copy, paint_list, paint_paste, paint_set, pattern_fill,
@@ -96,7 +96,8 @@ fn node_find(s: &mut Session, p: &Value) -> Result<Value> {
         None => 100,
         Some(v) => v.as_u64().filter(|n| *n <= 10000).ok_or_else(|| bad(cmd, "`limit` must be an integer from 0 to 10000"))? as usize,
     };
-    let root = opt_id(cmd, p, "root")?.map_or_else(|| s.page(), Ok)?;
+    let asked_root = opt_id(cmd, p, "root")?;
+    let root = asked_root.map_or_else(|| s.page(), Ok)?;
     let doc = s.doc()?;
     // Keep one child iterator per ancestor, not a materialised subtree or all pending siblings.
     let mut stack = vec![doc.get(root)?.children.iter()];
@@ -124,7 +125,13 @@ fn node_find(s: &mut Session, p: &Value) -> Result<Value> {
             ids.push(id);
         }
     }
-    Ok(json!({"ids": ids, "total": total}))
+    let mut out = json!({"ids": ids, "total": total});
+    // Without a root only the page shown was searched: say which, and how many pages were not, so
+    // a layer on another page isn't taken for missing (#3930).
+    if asked_root.is_none() {
+        out["page"] = json!({"id": root, "name": doc.get(root)?.name, "otherPages": doc.pages.len().saturating_sub(1)});
+    }
+    Ok(out)
 }
 
 const HISTORY_PARAMS: &str = "{scope? (\"page\" default: the newest step that changed layers on the page shown (a page deleted while it showed counts there), or only the file (a style, a variable, a setting), taken back on its own when steps on other pages came after it; the page stays shown | \"file\": the file's next step, on whichever page, going there)} → {undone | redone, elsewhere? {id, name, after} (when the page shown has nothing to take back: the page the file's next step is on; after: true when the page's own step waits for a later step on that page: one that changed the same layers, or any later step when it changed styles, variables or settings)}";
@@ -446,14 +453,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "node.find",
             "Find layers",
-            "{root? (strict descendants; default current page), name?, type? (canonical layer type), text?, component? (main component name), orphaned?: bool (instances without a main if true, with a main if false), limit? (0-10000; default 100)}: every filter must match; name, text and component are case-insensitive substrings, type is exact (any case); returns {ids, total} and does not select",
+            "{root? (strict descendants; default current page), name?, type? (canonical layer type), text?, component? (main component name), orphaned?: bool (instances without a main if true, with a main if false), limit? (0-10000; default 100)}: every filter must match; name, text and component are case-insensitive substrings, type is exact (any case); returns {ids, total, page? {id, name, otherPages} (without root: the page searched, and how many others were not; pass a page id as root to search it)} and does not select",
             false,
             node_find
         ),
         spec!(
             "node.reparent",
             "Move layer into",
-            "{ids?, parent, index? (final position among parent's children, bottom first; default top)}",
+            "{ids?, parent, index? (final position among parent's children, bottom first; default top)}; layers moved into a component set become variants, returned as `variants` when wrapped",
             true,
             |s, p| reparent(s, p, "node.reparent", false)
         ),
@@ -716,7 +723,29 @@ pub fn roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
 
 /// Ids sorted in document (z) order.
 pub fn z_sorted(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
-    let Some(page) = ids.first().and_then(|i| doc.page_of(*i)) else { return ids.to_vec() };
+    if ids.len() < 2 {
+        return ids.to_vec();
+    }
+    let Some(page) = doc.page_of(ids[0]) else { return ids.to_vec() };
+    // Siblings already have a stacking order. Copying them need not walk their
+    // subtrees or index unrelated layers elsewhere on the page.
+    if let Some(parent) = doc.node(ids[0]).and_then(|n| n.parent).and_then(|p| doc.node(p))
+        && ids.iter().all(|id| doc.node(*id).is_some_and(|n| n.parent == Some(parent.id)))
+    {
+        let mut pending = std::collections::HashMap::with_capacity(ids.len());
+        for id in ids {
+            *pending.entry(*id).or_insert(0) += 1;
+        }
+        let mut ordered = Vec::with_capacity(ids.len());
+        for id in &parent.children {
+            if let Some(count) = pending.remove(id) {
+                ordered.extend(std::iter::repeat_n(*id, count));
+                if pending.is_empty() {
+                    return ordered;
+                }
+            }
+        }
+    }
     let order: BTreeMap<NodeId, usize> = doc.subtree(page).into_iter().enumerate().map(|(i, id)| (id, i)).collect();
     let mut v = ids.to_vec();
     v.sort_by_key(|i| order.get(i).copied().unwrap_or(usize::MAX));

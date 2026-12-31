@@ -964,6 +964,70 @@ fn a_shared_branch_history_reaches_everyone_and_survives_a_server_restart() {
     assert_eq!(kept[0].description, "Renamed the card");
 }
 
+/// Removing autosaves from a shared branch's history deletes them for everyone by id, so a history
+/// that hasn't heard that someone named one of them must not remove it in bulk or to make room.
+#[test]
+fn an_autosave_someone_named_survives_a_stale_cleanup_of_a_shared_branch() {
+    check_stale_cleanup(false, false);
+}
+
+#[test]
+fn an_autosave_someone_named_survives_offline_cleanup_of_a_shared_branch() {
+    check_stale_cleanup(true, false);
+}
+
+#[test]
+fn an_autosave_someone_named_survives_cleanup_of_a_reopened_archived_branch() {
+    check_stale_cleanup(false, true);
+}
+
+fn check_stale_cleanup(offline: bool, archived: bool) {
+    let mut room = Room::new(base(), 2, 73);
+    room.settle();
+    let (_, r) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "Cleanup"}))["id"].as_str().unwrap().to_string();
+    ok(room.s(0), "node.set", json!({"id": r, "props": {"name": "Checkpointed"}}));
+    let auto = ok(room.s(0), "version.autosave", json!({}))["version"]["id"].clone();
+    room.settle();
+    if archived {
+        ok(room.s(0), "branch.archive", json!({"id": id}));
+        room.settle();
+        ok(room.s(0), "branch.open", json!({"id": id}));
+    }
+    ok(room.s(1), "branch.open", json!({"id": id}));
+    if offline {
+        room.disconnect(0);
+    }
+    // Bo names the autosave and the server has it before Ada hears of it.
+    ok(room.s(1), "version.rename", json!({"id": auto, "name": "Promoted"}));
+    room.send_up(1);
+    let disabled = |r: crate::Result<Value>| matches!(r, Err(crate::EngineError::Disabled(..)));
+    assert!(disabled(room.s(0).execute("version.delete", &json!({"auto": true}))), "no bulk removal of a shared branch's autosaves");
+    // Ada's history is full of named versions apart from that autosave: a named save doesn't drop it.
+    let ada = room.s(0).ds_mut().unwrap();
+    let filler = ada.versions.iter().find(|v| v.id == auto).unwrap().clone();
+    let mut n = 0;
+    while ada.versions.len() < figcraft_format::MAX_VERSIONS {
+        n += 1;
+        let mut v = filler.clone();
+        (v.id, v.name, v.auto) = (format!("filler{n}"), format!("Filler {n}"), false);
+        ada.versions_mut().push(v);
+    }
+    assert!(disabled(room.s(0).execute("file.saveVersion", &json!({"name": "One more"}))), "a full shared history refuses");
+    if offline {
+        room.reconnect(0);
+    }
+    room.settle();
+    room.restart();
+    room.settle();
+    for who in [0, 1] {
+        assert!(version_names(room.s(who)).iter().any(|n| n == "Promoted"), "person {who} keeps the named version");
+    }
+    let state = room.server.state().unwrap();
+    let kept = &state.branch_versions.iter().find(|h| h.branch == id).unwrap().versions;
+    assert!(kept.iter().any(|v| v.id == auto && v.name == "Promoted" && !v.auto), "the server keeps it named");
+}
+
 #[test]
 fn branch_versions_saved_while_disconnected_reach_everyone_on_reconnect() {
     let mut room = Room::new(base(), 2, 53);
