@@ -901,14 +901,15 @@ fn hides_children(n: &figcraft_doc::Node, dimmed: bool) -> bool {
     dimmed || !n.visible || n.hides_contents()
 }
 
-fn vertical_flow(n: &figcraft_doc::Node) -> bool {
-    n.layout.as_ref().is_some_and(|layout| layout.mode == figcraft_doc::LayoutMode::Vertical)
+fn auto_layout_flow(n: &figcraft_doc::Node) -> bool {
+    n.layout.is_some()
 }
 
-/// Follow a vertical flow from top to bottom; elsewhere start at the top of the stacking order.
+/// Follow auto-layout flow order (vertical, horizontal, or grid reading order); elsewhere start
+/// at the top of the stacking order.
 fn panel_children(n: &figcraft_doc::Node) -> impl Iterator<Item = &NodeId> {
     let mut children = n.children.iter();
-    let forward = vertical_flow(n);
+    let forward = auto_layout_flow(n);
     std::iter::from_fn(move || if forward { children.next() } else { children.next_back() })
 }
 
@@ -1296,11 +1297,11 @@ fn drop_layers(app: &mut FigApp, doc: &Document, rows: &[Row], moving: &[NodeId]
     }
     let parent = if zone == 0 { Some(target) } else { doc.node(target).and_then(|n| n.parent) };
     let Some(parent) = parent.and_then(|id| doc.node(id)) else { return };
-    let forward = vertical_flow(parent);
+    let forward = auto_layout_flow(parent);
     let mut pending: BTreeSet<_> = moving.iter().copied().collect();
     let index = (zone != 0).then(|| {
         let idx = doc.index_in_parent(target).unwrap_or(0);
-        // Above means before the target in a vertical flow, after it in a stack.
+        // Above means before the target in an auto-layout flow, after it in a stack.
         let gap = if (zone < 0) != forward { idx + 1 } else { idx };
         // `index` is the final position: the dragged layers below the gap leave it.
         let below = parent.children.iter().take(gap).filter(|c| pending.contains(c)).count();

@@ -364,3 +364,135 @@ fn dropping_a_layer_one_place_over_moves_it_one_place() {
     u.button(to, false);
     assert_eq!(kids(&u), [b, c, a], "dropped between a and b");
 }
+
+#[test]
+fn horizontal_and_grid_auto_layout_layers_follow_flow_order_and_keep_order_across_mode_switches() {
+    let mut s = Session::new();
+    let frame = id(s.execute("node.create", &json!({"type": "frame", "width": 300, "height": 200, "props": {"layout": "vertical"}})).unwrap());
+    let rect = |s: &mut Session, name: &str| {
+        id(s.execute("node.create", &json!({"type": "rectangle", "parent": frame, "width": 60, "height": 30, "name": name})).unwrap())
+    };
+    let (a, b, c) = (rect(&mut s, "A"), rect(&mut s, "B"), rect(&mut s, "C"));
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.insert(frame);
+
+    let assert_abc_rows = |u: &mut Ui, mode: &str| {
+        let (ya, yb, yc) = (u.row_at(a).y, u.row_at(b).y, u.row_at(c).y);
+        assert!(ya < yb && yb < yc, "{mode}: expected A ({ya}) < B ({yb}) < C ({yc})");
+    };
+
+    // Vertical: A, B, C top to bottom.
+    assert_abc_rows(&mut u, "vertical");
+
+    // Switching to horizontal keeps panel order A, B, C (matching left-to-right canvas order).
+    u.app.run("node.set", json!({"id": frame, "props": {"layout": "horizontal"}}));
+    u.frame(vec![]);
+    let canvas_left = |u: &Ui, id: NodeId| u.app.session.doc().unwrap().world_bounds(id).unwrap().x0;
+    assert!(canvas_left(&u, a) < canvas_left(&u, b) && canvas_left(&u, b) < canvas_left(&u, c));
+    assert_abc_rows(&mut u, "horizontal");
+
+    // Switching to grid keeps panel order A, B, C (matching reading order on canvas).
+    u.app.run("node.set", json!({"id": frame, "props": {"layout": "grid", "gridColumns": 2, "gridRows": 2}}));
+    u.frame(vec![]);
+    assert_abc_rows(&mut u, "grid");
+
+    // Switching back to vertical keeps A, B, C without flipping.
+    u.app.run("node.set", json!({"id": frame, "props": {"layout": "vertical"}}));
+    u.frame(vec![]);
+    assert_abc_rows(&mut u, "vertical again");
+
+    // Dragging C above A in horizontal layout moves C to the left on canvas and top of panel,
+    // and keyboard ArrowDown moves focus from C to A.
+    u.app.run("node.set", json!({"id": frame, "props": {"layout": "horizontal"}}));
+    u.frame(vec![]);
+    let (a_pos, c_pos) = (u.row_at(a), u.row_at(c));
+    let above_a = a_pos - vec2(0.0, 4.0);
+    u.drag_to(c_pos, above_a);
+    u.button(above_a, false);
+    assert!(canvas_left(&u, c) < canvas_left(&u, a), "dropping C above A moves it left on canvas");
+    assert!(u.row_at(c).y < u.row_at(a).y && u.row_at(a).y < u.row_at(b).y, "panel order follows drop");
+
+    u.app.run("select.set", json!({"ids": [c]}));
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let press = |u: &mut Ui, key| {
+        u.frame(
+            [true, false]
+                .into_iter()
+                .map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() })
+                .collect(),
+        );
+    };
+    for _ in 0..4 {
+        press(&mut u, egui::Key::F6);
+        if u.app.ui.nav.region == crate::a11y::Region::Layers {
+            break;
+        }
+    }
+    assert_eq!(u.app.ui.nav.region, crate::a11y::Region::Layers);
+    press(&mut u, egui::Key::ArrowDown);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.selection(), vec![a]);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "A");
+
+    // Dragging B above C in grid layout moves B to the first grid cell (row 1, col 1).
+    u.app.run("node.set", json!({"id": frame, "props": {"layout": "grid", "gridColumns": 2, "gridRows": 2}}));
+    u.frame(vec![]);
+    let (c_pos, b_pos) = (u.row_at(c), u.row_at(b));
+    let above_c = c_pos - vec2(0.0, 4.0);
+    u.drag_to(b_pos, above_c);
+    u.button(above_c, false);
+    assert_eq!(u.app.session.doc().unwrap().node(frame).unwrap().children, vec![b, c, a]);
+    assert!(u.row_at(b).y < u.row_at(c).y && u.row_at(c).y < u.row_at(a).y);
+}
+
+#[test]
+fn grouped_drop_between_horizontal_or_grid_and_stacked_keeps_visible_order() {
+    for mode in ["horizontal", "grid"] {
+        for source_flow in [true, false] {
+            let mut s = Session::new();
+            let container = |s: &mut Session, x, flow| {
+                let props = if flow {
+                    if mode == "grid" { json!({"layout": "grid", "gridColumns": 2, "gridRows": 2}) } else { json!({"layout": "horizontal"}) }
+                } else {
+                    json!({})
+                };
+                id(s.execute("node.create", &json!({"type": "frame", "x": x, "width": 200, "height": 160, "props": props})).unwrap())
+            };
+            let source = container(&mut s, 0, source_flow);
+            let target = container(&mut s, 260, !source_flow);
+            let rect = |s: &mut Session, parent, name| {
+                id(s.execute("node.create", &json!({"type": "rectangle", "parent": parent, "width": 50, "height": 30, "name": name})).unwrap())
+            };
+            let (a, b) = if source_flow {
+                (rect(&mut s, source, "A"), rect(&mut s, source, "B"))
+            } else {
+                let b = rect(&mut s, source, "B");
+                (rect(&mut s, source, "A"), b)
+            };
+            let c = rect(&mut s, target, "C");
+            s.execute("select.set", &json!({"ids": [b, a]})).unwrap();
+            let mut u = Ui::new(s);
+            u.app.ui.expanded.extend([source, target]);
+            let top = u.row_at(a);
+            assert!(top.y < u.row_at(b).y, "{mode} (source_flow={source_flow}): A above B");
+            let above_c = u.row_at(c) - vec2(0.0, 4.0);
+            u.drag_to(top, above_c);
+            u.button(above_c, false);
+
+            let (a_row, b_row, c_row) = (u.row_at(a), u.row_at(b), u.row_at(c));
+            assert!(a_row.y < b_row.y && b_row.y < c_row.y, "{mode} (source_flow={source_flow}): A, B, C visible order");
+            let doc = u.app.session.doc().unwrap();
+            assert!(doc.node(source).unwrap().children.is_empty());
+            let want = if source_flow { vec![c, b, a] } else { vec![a, b, c] };
+            assert_eq!(doc.node(target).unwrap().children, want);
+
+            u.app.run("edit.undo", json!({}));
+            let doc = u.app.session.doc().unwrap();
+            assert_eq!(doc.node(a).unwrap().parent, Some(source));
+            assert_eq!(doc.node(b).unwrap().parent, Some(source));
+            assert_eq!(doc.node(target).unwrap().children, vec![c]);
+        }
+    }
+}
