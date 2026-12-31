@@ -418,10 +418,10 @@ fn hiding_the_fill_does_not_make_a_hole_of_a_nested_outline() {
     }
 }
 
-/// Every way to nest three outlines, alone and over another region: with no fill to draw, the pieces of a region are
-/// the same as shown, and the other region has no part in them.
+/// Every way to nest three outlines over those of another region. Hiding the fill the two share changes nothing, and
+/// a region that draws less than the other has no part in how that one splits.
 #[test]
-fn regions_that_draw_nothing_split_as_when_shown_and_alone() {
+fn regions_split_by_what_draws_as_much_as_they_do() {
     let square = |inset: i32, turned: bool| {
         let (a, b) = (inset, 200 - inset);
         if turned { format!("M{a} {a}V{b}H{b}V{a}Z ") } else { format!("M{a} {a}H{b}V{b}H{a}Z ") }
@@ -434,19 +434,81 @@ fn regions_that_draw_nothing_split_as_when_shown_and_alone() {
     let nested = |turns: u32, insets: [i32; 3]| (0..3).map(|i| square(insets[i], turns & (1 << i) != 0)).collect::<String>();
     let regions: Vec<_> = [WindingRule::NonZero, WindingRule::EvenOdd].into_iter().flat_map(|w| (0..8).map(move |turns| (w, turns))).collect();
     let pieces = |n: &VectorNetwork, fills: &[Paint]| (n.islands(fills).len(), n.without_holes(fills).len());
+    let hidden = vec![Paint { visible: false, ..painted()[0].clone() }];
+    let top = |n: &VectorNetwork| n.regions.iter().any(|r| r.loops.iter().flatten().any(|i| n.vertices[n.segments[*i].a].x % 20.0 == 10.0));
     for &(winding, turns) in &regions {
-        let alone = network(&nested(turns, [10, 30, 50]), winding);
-        let hidden = pieces(&alone, &[]);
-        assert_eq!(hidden, pieces(&alone, &painted()), "{winding:?}, turns {turns:03b}");
+        let alone = pieces(&network(&nested(turns, [10, 30, 50]), winding), &painted());
         for &(other_winding, other_turns) in &regions {
-            let other = network(&nested(other_turns, [0, 20, 40]), other_winding);
             let mut both = VectorNetwork::from_path(&BezPath::from_svg(&(nested(other_turns, [0, 20, 40]) + &nested(turns, [10, 30, 50]))).unwrap());
             let mut region = both.regions.pop().unwrap();
             let own_loops = region.loops.split_off(3);
             both.regions = vec![Region { winding: other_winding, ..region.clone() }, Region { loops: own_loops, winding, ..region }];
-            let others = pieces(&other, &[]);
             let case = format!("{winding:?}, turns {turns:03b}, over {other_winding:?}, turns {other_turns:03b}");
-            assert_eq!(pieces(&both, &[]), (others.0 + hidden.0, others.1 + hidden.1), "{case}");
+            let shown = pieces(&both, &painted());
+            assert_eq!([pieces(&both, &hidden), pieces(&both, &[])], [shown; 2], "{case}: hidden, none");
+            // (the layer's fills, the other region's)
+            let less =
+                [(painted(), hidden.clone()), (painted(), vec![]), (hidden.clone(), hidden.clone()), (hidden.clone(), vec![]), (vec![], vec![])];
+            for (layer, other_fills) in less {
+                both.regions[0].fills = Some(other_fills.clone());
+                let of_top = |split: Vec<VectorNetwork>| split.iter().filter(|n| top(n)).count();
+                let counts = (of_top(both.islands(&layer)), of_top(both.without_holes(&layer)));
+                assert_eq!(counts, alone, "{case}: the layer's fills {layer:?}, the other's {other_fills:?}");
+            }
+        }
+    }
+}
+
+/// A shape in two rings that draws nothing stays with one of them, however it winds, and never joins the two.
+#[test]
+fn an_unpainted_shape_does_not_join_the_rings_around_it() {
+    for turns in 0..8 {
+        let mut n = VectorNetwork::default();
+        let mut at =
+            |x: f64, turned: bool| if turned { square_reversed(&mut n, x, x, 180.0 - 2.0 * x) } else { square(&mut n, x, x, 180.0 - 2.0 * x) };
+        let rings: Vec<_> = [(0.0, turns & 1 != 0), (20.0, false), (40.0, false), (60.0, turns & 2 != 0)].map(|(x, turned)| at(x, turned)).into();
+        let dot = at(80.0, turns & 4 != 0);
+        let emptied = vec![rings[0].clone(), rings[3].clone(), dot];
+        n.regions = vec![
+            Region { loops: rings, winding: WindingRule::EvenOdd, ..Default::default() },
+            Region { loops: emptied, fills: Some(vec![]), ..Default::default() },
+        ];
+        let rings = n.islands(&painted()).iter().filter(|p| p.regions.iter().any(|r| r.fills.is_none())).count();
+        assert_eq!(rings, 2, "turns {turns:03b}");
+    }
+}
+
+/// Two shapes flattened into one vector, a region each on the layer's fill, never come apart; the
+/// emptied centre of a ring does. Hiding the layer's fill changes neither.
+#[test]
+fn hiding_a_shared_fill_keeps_flattened_shapes_together_and_a_hole_apart() {
+    let hidden = |p: &Paint| Paint { visible: false, ..p.clone() };
+    let clear = |p: &Paint| Paint { opacity: 0.0, ..p.clone() };
+    let shared = [painted(), painted().iter().map(hidden).collect(), painted().iter().map(clear).collect(), vec![]];
+    let emptied = [vec![], painted().iter().map(hidden).collect(), painted().iter().map(clear).collect()];
+    for layer in &shared {
+        for turned in [false, true] {
+            for inner_first in [false, true] {
+                let mut flattened = VectorNetwork::default();
+                let outer = square(&mut flattened, 0.0, 0.0, 100.0);
+                let inner = if turned { square_reversed(&mut flattened, 20.0, 20.0, 60.0) } else { square(&mut flattened, 20.0, 20.0, 60.0) };
+                let mut ring = flattened.clone();
+                flattened.regions =
+                    vec![Region { loops: vec![outer.clone()], ..Default::default() }, Region { loops: vec![inner.clone()], ..Default::default() }];
+                let case = format!("the layer's fills {layer:?}, turned {turned}, the inner first {inner_first}");
+                if inner_first {
+                    flattened.regions.reverse();
+                }
+                assert_eq!((flattened.islands(layer).len(), flattened.without_holes(layer).len()), (1, 1), "{case}");
+                for centre in &emptied {
+                    let around = Region { loops: vec![outer.clone(), inner.clone()], winding: WindingRule::EvenOdd, ..Default::default() };
+                    ring.regions = vec![around, Region { loops: vec![inner.clone()], fills: Some(centre.clone()), ..Default::default() }];
+                    if inner_first {
+                        ring.regions.reverse();
+                    }
+                    assert_eq!((ring.islands(layer).len(), ring.without_holes(layer).len()), (1, 2), "{case}, the centre's fills {centre:?}");
+                }
+            }
         }
     }
 }

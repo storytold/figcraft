@@ -12,8 +12,8 @@
 //! - pieces that fill the same spot, in one region or in two.
 //!
 //! Each region is taken as filled on its own by its own rule, as the renderer fills a vector whose
-//! regions have paints or a paint frame of their own; one whose fills, its own or the layer's, were
-//! removed or hidden leaves its spot empty. Once pieces with crossing loops are joined,
+//! regions have paints or a paint frame of their own; one that draws less than the piece looked at leaves
+//! its spot empty (`Drawn`), so hiding the fill they share changes nothing. Once pieces with crossing loops are joined,
 //! the rest nest: each lies wholly inside or outside every loop of the others. They are placed
 //! outermost first, each read at one of its own points, so neither the order of the loops nor the
 //! size of the shapes changes the result. The reading is exact for loops that don't cross
@@ -260,20 +260,15 @@ impl VectorNetwork {
             if let Some(p) = placed.get_mut(piece) {
                 *p = true;
             }
-            // A region that draws nothing counts only for its own outlines, not for what is painted in its hole.
-            let outlined_in = |r: usize| {
-                let in_region = loops.iter().any(|l| l.piece == piece && l.region == r);
-                in_region && (self.is_hole(piece, loops, &placed, layer_fills) || self.fills_through(piece, r, loops, &placed))
-            };
-            let counts = |r: usize| self.region_draws(r, layer_fills) || outlined_in(r);
-            let filling: Vec<usize> =
-                windings.into_iter().filter(|((r, _), w)| self.region_fills(*r, *w) && counts(*r)).map(|((_, g), _)| g).collect();
-            // None: the piece is drawn in an empty spot and stands alone. One: it is a hole in that
-            // group's fill or lies on it, and only together do they draw the same. (Placed groups
-            // never fill a spot twice, so there is no more than one.)
-            let around = filling.first().copied();
+            let least = self.piece_drawn(piece, loops, layer_fills);
+            let counts = |r: usize, w: i32| self.region_fills(r, w) && self.region_drawn(r, layer_fills) >= least;
+            // The group that fills the spot, if any: the piece is a hole in its fill or lies on it, and only
+            // together do they draw the same. A shape and one that draws less may both fill it, apart: the
+            // piece goes with the first, and never joins the two.
+            let filling = windings.into_iter().filter(|((r, _), w)| counts(*r, *w)).map(|((r, g), _)| (self.region_drawn(r, layer_fills), g));
+            let around = filling.max_by_key(|(drawn, _)| *drawn).map(|(_, g)| g);
             let onto = around.and_then(|g| places.iter().find(|p| sets.find(p.piece) == g)).map_or(piece, |p| p.piece);
-            join_all(sets, std::iter::once(piece).chain(filling));
+            sets.join(piece, onto);
             places.push(Placed { piece, onto });
         }
         places
@@ -285,47 +280,60 @@ impl VectorNetwork {
         if even_odd { winding % 2 != 0 } else { winding != 0 }
     }
 
-    /// Whether region `r` has something to draw, its own fills or the layer's: they weren't all
-    /// removed, hidden or made transparent.
-    fn region_draws(&self, r: usize, layer_fills: &[Paint]) -> bool {
+    /// How much region `r` draws, with its own fills or the layer's.
+    fn region_drawn(&self, r: usize, layer_fills: &[Paint]) -> Drawn {
         let own_fills = self.regions.get(r).and_then(|r| r.fills.as_deref());
-        own_fills.unwrap_or(layer_fills).iter().any(|paint| paint.visible && paint.opacity > 0.0)
+        if own_fills.unwrap_or(layer_fills).iter().any(|paint| paint.visible && paint.opacity > 0.0) {
+            return Drawn::Shown;
+        }
+        match own_fills {
+            None => Drawn::WithTheLayer,
+            Some([]) => Drawn::Emptied,
+            Some(_) => Drawn::Hidden,
+        }
     }
 
-    /// Whether `piece`, which lies on a filled spot, leaves the inside of each of its loops empty: no
-    /// region fills it, or only ones that draw nothing: its own there, and those it has no outline in.
-    /// Only the `placed` pieces count: one deeper in the hole doesn't fill it.
+    /// How much the regions with an outline in `piece` draw: the most any of them does.
+    fn piece_drawn(&self, piece: usize, loops: &[FillLoop], layer_fills: &[Paint]) -> Drawn {
+        let drawn = loops.iter().filter(|l| l.piece == piece).map(|l| self.region_drawn(l.region, layer_fills));
+        drawn.max().unwrap_or(Drawn::Emptied)
+    }
+
+    /// Whether `piece`, which lies on a filled spot, leaves the inside of each of its loops empty: only
+    /// regions that draw less than it fill it. Only the `placed` pieces count: one deeper in the hole
+    /// doesn't fill it.
     fn is_hole(&self, piece: usize, loops: &[FillLoop], placed: &[bool], layer_fills: &[Paint]) -> bool {
-        loops.iter().filter(|l| l.piece == piece).all(|own| {
-            let Some(windings) = windings_inside(own, loops, placed) else { return false };
-            let outlined_in = |r: usize| loops.iter().any(|l| l.piece == piece && l.region == r);
-            let emptied = |r: usize, around: i32| !self.region_draws(r, layer_fills) && !(outlined_in(r) && self.region_fills(r, around));
-            windings.into_iter().all(|(r, (around, inside))| !self.region_fills(r, inside) || emptied(r, around))
-        })
-    }
-
-    /// Whether region `r` fills both sides of a loop of `piece`, which is no hole in it then.
-    fn fills_through(&self, piece: usize, r: usize, loops: &[FillLoop], placed: &[bool]) -> bool {
-        loops.iter().filter(|l| l.piece == piece && l.region == r).any(|own| {
-            let windings = windings_inside(own, loops, placed).and_then(|windings| windings.get(&r).copied());
-            windings.is_some_and(|(around, inside)| self.region_fills(r, around) && self.region_fills(r, inside))
-        })
+        let least = self.piece_drawn(piece, loops, layer_fills);
+        let fills = |r: usize, winding: i32| self.region_fills(r, winding) && self.region_drawn(r, layer_fills) >= least;
+        loops
+            .iter()
+            .filter(|l| l.piece == piece)
+            .all(|own| windings_inside(own, loops, placed).is_some_and(|windings| !windings.into_iter().any(|(r, winding)| fills(r, winding))))
     }
 }
 
-/// How often each region's `placed` loops wind around the inside of the loop `own`: without those of its
-/// piece, so as they do around the piece, and with them.
-fn windings_inside(own: &FillLoop, loops: &[FillLoop], placed: &[bool]) -> Option<std::collections::BTreeMap<usize, (i32, i32)>> {
+/// How often each region's `placed` loops wind around the inside of the loop `own`.
+fn windings_inside(own: &FillLoop, loops: &[FillLoop], placed: &[bool]) -> Option<std::collections::BTreeMap<usize, i32>> {
     let spot = point_inside(&own.path, own.bbox)?;
-    let mut windings: std::collections::BTreeMap<usize, (i32, i32)> = std::collections::BTreeMap::new();
+    let mut windings = std::collections::BTreeMap::new();
     let counted = |l: &&FillLoop| placed.get(l.piece).copied().unwrap_or(false) && l.bbox.contains(spot);
     for l in loops.iter().filter(counted) {
-        let winding = l.path.winding(spot);
-        let (around, inside) = windings.entry(l.region).or_insert((0, 0));
-        *inside += winding;
-        *around += if l.piece == own.piece { 0 } else { winding };
+        *windings.entry(l.region).or_insert(0) += l.path.winding(spot);
     }
     Some(windings)
+}
+
+/// How much a region draws, the least first. One that draws less than another has no part in how the
+/// other splits; two that draw as much split as if shown, so a fill they share can be hidden.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Drawn {
+    /// Its own fills were removed.
+    Emptied,
+    /// Its own fills are hidden or transparent.
+    Hidden,
+    /// It takes the layer's fills, which don't show.
+    WithTheLayer,
+    Shown,
 }
 
 /// A loop the fill check reads: its outline and box, its region, a point of its piece, and its
@@ -362,14 +370,6 @@ fn point_inside(path: &BezPath, bbox: Rect) -> Option<Point> {
 fn crossing_x(seg: PathSeg, y: f64) -> Option<f64> {
     let (a, b) = (seg.start(), seg.end());
     ((a.y <= y) != (b.y <= y)).then_some(a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y))
-}
-
-/// Join every piece in `pieces` into one.
-fn join_all(sets: &mut Islands, mut pieces: impl Iterator<Item = usize>) {
-    let Some(first) = pieces.next() else { return };
-    for p in pieces {
-        sets.join(p, first);
-    }
 }
 
 /// Join the pieces of curves that cross or touch where at least one of the two is part of a loop
