@@ -206,7 +206,7 @@ pub fn guard(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp)) {
     if let Err(e) = res {
         let msg = e.downcast_ref::<&str>().map(ToString::to_string).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into());
         log::error!("UI panic: {msg}");
-        app.toast(trf("Internal error (please report): {msg}", &[("msg", &msg)]));
+        app.toast_translated(trf("Internal error (please report): {msg}", &[("msg", &msg)]), format!("Internal error (please report): {msg}"));
         // A pass that panicked never reached `end_input_frame`: its batch's replies say so, and
         // neither the control queue nor the clipboard fence waits for it.
         app.applied_roots = None;

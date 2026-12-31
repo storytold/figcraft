@@ -46,18 +46,23 @@ fn finish(app: &mut FigApp, params: Value, text: String, issue: Option<&str>) {
     app.ui.last_copy_generation = app.session.clipboard.layers_generation;
     let missing: Vec<_> = r["missingImages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !missing.is_empty() {
-        let mut note = trf("Pasted design layers; the clipboard didn't carry the images of: {layers}", &[("layers", &missing.join(", "))]);
+        let layers = missing.join(", ");
+        let mut note = trf("Pasted design layers; the clipboard didn't carry the images of: {layers}", &[("layers", &layers)]);
+        // The notifications the control channel reads stay in English.
+        let mut english = format!("Pasted design layers; the clipboard didn't carry the images of: {layers}");
         if let Some(issue) = issue {
             let why = tr(issue);
             note.push(' ');
             note.push_str(why);
+            english.push(' ');
+            english.push_str(issue);
             if let Some(report) = &mut app.ui.import_report {
                 report.notes.push(issue.to_owned());
                 report.shown.push(why.to_string());
                 report.note_count += 1;
             }
         }
-        app.toast(note);
+        app.toast_translated(note, english);
     } else if let Some(n) = r["warnings"].as_array().map(Vec::len).filter(|n| *n != 0) {
         app.toast(trn("Pasted design layers; {n} kinds of content were left out", n, &[]));
     }
