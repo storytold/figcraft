@@ -968,9 +968,13 @@ pub fn toggle(resp: &Response, tip: &str, on: bool) {
     });
 }
 
-/// A static, non-editable text label.
+/// Give text a name. An input keeps its editing role when named by its caption.
 pub fn label(resp: &Response, text: &str) {
-    node(resp, text, |n| n.set_role(Role::Label));
+    node(resp, text, |n| {
+        if !matches!(n.role(), Role::TextInput | Role::MultilineTextInput) {
+            n.set_role(Role::Label);
+        }
+    });
 }
 
 /// A heading over a group of controls (a Preferences section), for a screen reader's list of headings.
