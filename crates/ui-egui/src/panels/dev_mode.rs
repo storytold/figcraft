@@ -6,6 +6,7 @@
 //! (links for developers), measurements kept on the canvas and the plugins that only read the
 //! document.
 
+use crate::controls::EditorUi as _;
 use std::sync::{Arc, mpsc};
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -553,7 +554,7 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
     }
     if let Some(why) = &play.refused {
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(PAD as i8, 6)).show(ui, |ui| {
-            let r = ui.add(egui::Label::new(egui::RichText::new(why).font(regular(11.0)).color(t.danger)).wrap());
+            let r = ui.add(crate::controls::Caption::new(egui::RichText::new(why).font(regular(11.0)).color(t.danger)).wrap());
             crate::a11y::announce(&r, why);
         });
     }
@@ -783,7 +784,7 @@ fn variant_values(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId, 
                 };
                 ui.allocate_ui_with_layout(vec2(col, 24.0), layout, |ui| {
                     ui.set_min_width(col);
-                    ui.add(egui::Label::new(format!("{property}: {option}")).truncate());
+                    ui.add(crate::controls::Caption::new(format!("{property}: {option}")).truncate());
                 });
                 if let Some(v) = widgets::text_field(ui, Id::unique(("code_connect_value", owner, lang.id(), property, option)), current, col, option)
                 {
@@ -1513,7 +1514,7 @@ pub fn focus_bar(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
         icons::paint(ui.painter(), Rect::from_center_size(ui.cursor().min + vec2(7.0, 12.0), vec2(14.0, 14.0)), icon, t.icon_secondary);
         ui.add_space(20.0);
         let name = widgets::elide(ui, &n.name, 260.0);
-        ui.label(egui::RichText::new(name).font(semibold(11.0)).color(t.text));
+        ui.caption(egui::RichText::new(name).font(semibold(11.0)).color(t.text));
         if let Some(b) = crate::canvas::status_badge(ui.painter(), n, ui.cursor().min + vec2(0.0, 12.0)) {
             ui.add_space(b.width());
         }
@@ -1526,7 +1527,7 @@ pub fn focus_bar(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
                 out = Some(FocusAction::Previous);
             }
             let pos = at.map_or_else(|| trn("{n} ready", list.len(), &[]), |k| trf("{n} of {total}", &[("n", &(k + 1)), ("total", &list.len())]));
-            ui.label(egui::RichText::new(pos).font(regular(11.0)).color(t.text_secondary));
+            ui.caption(egui::RichText::new(pos).font(regular(11.0)).color(t.text_secondary));
             if widgets::icon_button(ui, Icon::ChevronRight, tr("Next ready for dev")) {
                 out = Some(FocusAction::Next);
             }

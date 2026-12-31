@@ -5,11 +5,12 @@ use super::picker::{FontPick, font_picker};
 #[cfg(test)]
 use super::spacing::{parse_letter_spacing, parse_line_height};
 use super::{Align2, Arc, Color32, CornerRadius, FIELD_H, Icon, Id, Rect, Sense, Stroke, StrokeKind, Tokens, Ui, icons, pos2, regular, tr, vec2};
+use crate::controls::EditorUi as _;
 
 pub(super) fn caption(ui: &mut Ui, s: &str) {
     let t = Tokens::get(ui.ctx());
     ui.add_space(6.0);
-    ui.label(egui::RichText::new(s).font(regular(10.5)).color(t.text_secondary));
+    ui.caption(egui::RichText::new(s).font(regular(10.5)).color(t.text_secondary));
 }
 
 /// A segmented control with short text labels (decoration, case, list…); `tip`s are English keys
