@@ -877,6 +877,37 @@ fn a_match_scales_the_lengths_it_has_itself() {
     }
 }
 
+/// #4286: with the variants edited together, a match that fills or hugs takes the size of a scaled layer that doesn't, and
+/// its size is fixed from then on.
+#[test]
+fn a_filling_or_hugging_match_takes_the_scaled_size() {
+    for sizing in ["fill", "hug"] {
+        let mut s = Session::new();
+        let layers = [0, 1000].map(|x| {
+            let [art, holder, frame] = [80, 200, 500].map(|size| {
+                let frame = json!({"x": x, "y": 0, "width": size, "height": size});
+                id_of(&ex(&mut s, "frame.create", frame)["id"]).unwrap()
+            });
+            let held = rect(&mut s, f64::from(x), 0.0, 30.0, 30.0);
+            for (layer, parent) in [(held, art), (art, holder), (holder, frame)] {
+                ex(&mut s, "node.reparent", json!({"ids": [layer], "parent": parent}));
+            }
+            ex(&mut s, "node.set", json!({"id": holder, "props": {"name": "Holder", "layout": "horizontal"}}));
+            ex(&mut s, "node.set", json!({"id": art, "props": {"name": "Art", "layout": "horizontal"}}));
+            if x > 0 {
+                ex(&mut s, "node.set", json!({"id": art, "props": {"sizingH": sizing, "sizingV": sizing}}));
+            }
+            (art, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
+        });
+        ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(_, variant)| variant)}));
+        ex(&mut s, "component.multiEditVariants", json!({}));
+        ex(&mut s, "transform.scale", json!({"ids": [layers[0].0], "factor": 2}));
+        let size = |id: NodeId| s.doc().unwrap().node(id).map(|n| (n.width, n.height)).unwrap();
+        assert_eq!(size(layers[1].0), size(layers[0].0), "{sizing}");
+        assert!(near(size(layers[0].0).0, 160.0), "{sizing}: the scaled layer");
+    }
+}
+
 /// #4286: a matching frame that hugs what it holds keeps its tiles, and the style they come from, when it keeps its size:
 /// also when the scaling is so little that its size would be within a pixel of growing with it.
 #[test]

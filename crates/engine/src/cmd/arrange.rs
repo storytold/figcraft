@@ -826,7 +826,10 @@ pub(crate) fn scale_counterpart_details(doc: &mut Document, before: &Document, i
     }
     scale_lengths(n, scaling.k);
     if placed {
-        (n.child_layout, n.layout) = (was.child_layout.clone(), was.layout.clone());
+        // Not whether it fills or hugs: the size it takes makes that fixed.
+        let (limits, old) = (&mut n.child_layout, &was.child_layout);
+        (limits.min_w, limits.max_w, limits.min_h, limits.max_h) = (old.min_w, old.max_w, old.min_h, old.max_h);
+        n.layout.clone_from(&was.layout);
         (n.grids, n.guides) = (was.grids.clone(), was.guides.clone());
         scale_layout_lengths(n, scaling.k);
     }
