@@ -1141,6 +1141,7 @@ fn paint_type_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &
             }
         }
         if let Some(i) = clicked {
+            commit_pending_solid_edits(app, ui.ctx(), target, paint);
             let base = paint.preview_color();
             let choosing = i == 2;
             let keeping_gradient = i == 1 && matches!(paint.kind, PaintKind::Gradient(_));
@@ -1496,6 +1497,7 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
                 write(app, target, paint, false);
             }
             if icons::button(ui, Icon::Swap, 24.0, false, tr("Flip gradient")).clicked() {
+                settle_open_stop(app, ui.ctx(), target, paint, &mut g);
                 for s in &mut g.stops {
                     s.position = 1.0 - s.position;
                 }
@@ -5150,6 +5152,80 @@ mod tests {
         };
         assert_eq!(color.to_rgba8(), [0x00, 0xff, 0x00, 0xff], "pending solid hex edit should be preserved");
         assert!((fill.opacity - 0.5).abs() < 1e-4, "solid paint opacity should be preserved, got {}", fill.opacity);
+    }
+
+    #[test]
+    fn switching_solid_to_gradient_commits_pending_hex_draft() {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id = crate::present_tests::id(&r);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        write(&mut u.app, &target, &Paint::solid(Color::from_hex("#ff0000").unwrap()), false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+
+        let hex = u.ctx.read_response(Id::unique("cp_hex").with("click")).expect("solid Hex field").rect.center();
+        click_at(&mut u, hex);
+        u.frame(vec![]);
+        u.frame(vec![egui::Event::Text("00ff00".into())]);
+
+        let grad_tab = crate::panel_width_tests::control(&mut u, egui::accesskit::Role::Button, "Gradient").expect("Gradient tab");
+        click_at(&mut u, grad_tab);
+        u.frame(vec![]);
+
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient fill after clicking Gradient tab");
+        };
+        assert_eq!(
+            g.stops[0].color.to_rgba8(),
+            [0x00, 0xff, 0x00, 0xff],
+            "switching Solid to Gradient should commit pending Hex draft before sampling base color"
+        );
+    }
+
+    #[test]
+    fn flipping_gradient_commits_pending_stop_position_draft() {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id = crate::present_tests::id(&r);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let grad = Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                ColorStop { position: 0.0, color: Color::from_hex("#ff0000").unwrap() },
+                ColorStop { position: 1.0, color: Color::from_hex("#0000ff").unwrap() },
+            ],
+            ..Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap())
+        };
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        write(&mut u.app, &target, &Paint::gradient(grad), false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+
+        let pos0 = u.ctx.read_response(Id::unique(("cp_stop_pos", 0usize)).with("field")).expect("stop 0 position field").rect.center();
+        click_at(&mut u, pos0);
+        u.frame(vec![]);
+        u.frame(vec![egui::Event::Text("25".into())]);
+
+        let flip = crate::panel_width_tests::control(&mut u, egui::accesskit::Role::Button, "Flip gradient").expect("Flip gradient button");
+        click_at(&mut u, flip);
+        u.frame(vec![]);
+
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient fill");
+        };
+        assert!(
+            (g.stops[0].position - 0.75).abs() < 1e-4,
+            "flipping gradient should commit pending stop position 25% and flip it to 75%, got {}",
+            g.stops[0].position
+        );
     }
 }
 
