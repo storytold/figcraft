@@ -707,6 +707,153 @@ mod segment_stroke_branches {
         check_version_restore(None);
     }
 
+    mod delayed_strokes {
+        use super::*;
+
+        fn update(base_changes: Vec<Change>, head_changes: Vec<Change>) -> ClientMsg {
+            ClientMsg::Branch(Box::new(BranchReq::UpdateFromMain { id: "b1".into(), base_changes, head_changes }))
+        }
+
+        fn refused_update(s: &mut Server, old: u32, request: ClientMsg) {
+            let before = s.state().unwrap();
+            s.journaling(true);
+            let out = s.receive(old, request);
+            assert!(
+                matches!(out.as_slice(), [Outgoing::To(to, ServerMsg::Branch(ev))] if *to == old
+                    && matches!(ev.as_ref(), BranchEvent::Rejected { reason, .. } if reason.contains("segment") && reason.contains("reconnect"))),
+                "{out:?}"
+            );
+            assert_eq!(s.state().unwrap(), before);
+            assert!(s.take_journal().is_empty());
+        }
+
+        fn check_update(rename: bool) {
+            let (mut d, page, frame) = doc();
+            let original = path(0.0, Some(ink(2.0)));
+            let id = d.create(page, original.clone(), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+            let (mut s, editor, old) = clients(d);
+            start(&mut s, editor, vec![]);
+            let painted = path(0.0, Some(ink(6.0)));
+            let paint = Change::Set { id, prop: Prop::Kind, value: Json::of(&painted).unwrap() };
+            let name = Change::Set { id: frame, prop: Prop::Name, value: Json::of("Renamed").unwrap() };
+            let visible: Vec<_> = rename.then_some(name).into_iter().collect();
+            let mut changes = visible.clone();
+            changes.push(paint);
+            s.receive(editor, ClientMsg::Changes { base_seq: 0, batch_id: next_batch(), changes: changes.clone() });
+            assert_eq!(s.document().node(id).unwrap().kind, painted);
+
+            refused_update(&mut s, old, update(visible.clone(), visible.clone()));
+            // The new base and the merged head must both account for the ink.
+            refused_update(&mut s, old, update(changes.clone(), visible.clone()));
+            refused_update(&mut s, old, update(visible.clone(), changes.clone()));
+
+            // A capable editor can take main as the base and keep the branch's
+            // own weight. The next legacy update has no change from main to miss.
+            s.receive(editor, update(changes, visible));
+            let branch = &s.state().unwrap().branches[0];
+            assert!(branch.base_diff.is_empty());
+            assert_eq!(branch_head(&s).node(id).unwrap().kind, original);
+            s.receive(old, update(vec![], vec![]));
+            assert_eq!(s.state().unwrap().branches[0].rev, branch.rev + 1);
+            assert_eq!(branch_head(&s).node(id).unwrap().kind, original);
+        }
+
+        #[test]
+        fn an_empty_update_cannot_omit_a_weight_change_on_main() {
+            check_update(false);
+        }
+
+        #[test]
+        fn a_rename_in_an_update_does_not_cover_a_weight_change_on_main() {
+            check_update(true);
+        }
+
+        #[test]
+        fn a_cleared_override_cannot_be_skipped_but_an_explicit_deletion_still_works() {
+            let (mut d, page, _) = doc();
+            let id = d.create(page, path(0.0, Some(ink(2.0))), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+            let (mut s, editor, old) = clients(d);
+            start(&mut s, editor, vec![]);
+            let plain = path(0.0, None);
+            let clear = Change::Set { id, prop: Prop::Kind, value: Json::of(&plain).unwrap() };
+            s.receive(editor, ClientMsg::Changes { base_seq: 0, batch_id: next_batch(), changes: vec![clear] });
+            assert_eq!(s.document().node(id).unwrap().kind, plain);
+            refused_update(&mut s, old, update(vec![], vec![]));
+
+            let delete = vec![Change::Delete { id }];
+            s.receive(editor, ClientMsg::Changes { base_seq: s.seq(), batch_id: next_batch(), changes: delete.clone() });
+            assert!(!s.document().contains(id));
+            s.receive(old, update(delete.clone(), delete));
+            let branch = &s.state().unwrap().branches[0];
+            assert_eq!(branch.rev, 1);
+            assert!(branch.base_diff.is_empty());
+            assert!(!branch_head(&s).contains(id));
+        }
+
+        #[test]
+        fn a_checkpoint_in_flight_must_not_lose_the_deleted_branch_vectors_stroke() {
+            let (d, page, _) = doc();
+            let (mut s, editor, old) = clients(d);
+            let id = NodeId((u64::from(editor) << 32) | 10);
+            let guid = NodeGuid::fresh();
+            let create = |stroke, token: Option<NodeGuid>| {
+                let props = token.into_iter().map(|g| (Prop::Guid, Json::of(&g).unwrap())).collect();
+                Change::Create { id, kind: Json::of(&path(0.0, stroke)).unwrap(), parent: Some(page), position: "a5".into(), props }
+            };
+            start(&mut s, editor, vec![create(Some(ink(6.0)), Some(guid))]);
+            let complete = s.state().unwrap().branches[0].head_diff.clone();
+            let stripped = create(None, Some(guid));
+            s.receive(editor, branch_edit(Change::Delete { id }));
+            assert!(!branch_head(&s).contains(id));
+            s.journaling(true);
+            refused_save(&mut s, old, vec![stripped]);
+            refused_save(&mut s, old, vec![create(None, None)]);
+            assert!(s.take_journal().is_empty());
+
+            // A newer editor can still save the actual checkpoint. An older
+            // editor can save a deletion or a distinct, explicitly new layer.
+            s.receive(editor, save("v1", complete.clone()));
+            s.receive(old, save("v2", vec![]));
+            s.receive(old, save("v3", vec![create(None, Some(NodeGuid::fresh()))]));
+            let history = &s.state().unwrap().branch_versions[0].versions;
+            assert_eq!(history.len(), 3);
+            assert_eq!(history[0].diff, complete);
+            assert!(history[1].diff.is_empty());
+        }
+
+        #[test]
+        fn a_deleted_heads_stroke_may_differ_from_what_an_empty_checkpoint_inherits() {
+            for last in [Some(ink(2.0)), Some(ink(6.0)), None] {
+                let (mut d, page, _) = doc();
+                let id = d.create(page, path(0.0, Some(ink(2.0))), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+                let (mut s, editor, old) = clients(d);
+                let paint = Change::Set { id, prop: Prop::Kind, value: Json::of(&path(0.0, last)).unwrap() };
+                start(&mut s, editor, vec![paint]);
+                s.receive(editor, branch_edit(Change::Delete { id }));
+                assert!(!branch_head(&s).contains(id));
+                let inherited = last == Some(ink(2.0));
+                if !inherited {
+                    refused_save(&mut s, old, vec![]);
+                }
+                s.receive(if inherited { old } else { editor }, save("v1", vec![]));
+                assert!(s.state().unwrap().branch_versions[0].versions[0].diff.is_empty());
+            }
+        }
+
+        #[test]
+        fn a_plain_branch_only_path_may_be_saved_after_deletion() {
+            let (d, page, _) = doc();
+            let (mut s, editor, old) = clients(d);
+            let plain = branch_path(editor, page, None);
+            start(&mut s, editor, vec![plain.clone()]);
+            let Change::Create { id, .. } = &plain else { panic!() };
+            s.receive(editor, branch_edit(Change::Delete { id: *id }));
+            assert!(!branch_head(&s).contains(*id));
+            s.receive(old, save("v1", vec![plain]));
+            assert_eq!(s.state().unwrap().branch_versions[0].versions.len(), 1);
+        }
+    }
+
     #[test]
     fn a_styled_checkpoint_does_not_block_local_edits_saves_or_undo_of_a_different_shape() {
         let (mut d, page, _) = doc();

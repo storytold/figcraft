@@ -183,11 +183,22 @@ Every synced thing is an **object** with an id, a type and a set of **properties
   them. On refusal the sender alone receives `Rejected` and the current
   `Active` state at the same revision. Archiving remains available.
 
+  On `UpdateFromMain`, both the proposed base and the proposed head must
+  include main's edge changes since the branch base, even for an empty diff
+  or a rename. Without such changes the branch can keep its own strokes.
+  A refused update leaves both revisions unchanged. The sender should
+  reconnect to refresh any local changes to the base.
+
   The same check applies to a shared version saved from the branch base,
-  even if its diff omits the vector. A branch edit or save names no source
-  version. When the incoming path matches a saved path of this generation
-  and shape, an older editor must preserve its edge settings, including a
-  cleared override. This can block an indistinguishable local edit or undo.
+  even if its diff omits the vector. If the branch head lost the layer
+  while the save was in flight, a checkpoint containing that generation
+  must preserve the last recorded edge settings. A checkpoint omitting
+  the layer or carrying a different known generation remains valid.
+
+  A branch edit or save names no source version. When the incoming path
+  matches a saved path of this generation and shape, an older editor must
+  preserve its edge settings, including a cleared override. This can block
+  an indistinguishable local edit or undo.
   An editor announcing `segment-strokes` can deliberately keep main's
   settings or clear the strokes. Older servers lack this guard.
 

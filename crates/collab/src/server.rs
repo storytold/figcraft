@@ -1607,15 +1607,48 @@ impl Server {
         }
     }
 
-    /// An older editor may send no vector change at all, even if an edge
-    /// changed colour or weight. Ignore changes made only on main.
-    fn misses_stroke_changes(branch: &BranchData, destination: &Replica) -> bool {
-        branch.head.document().nodes().any(|n| {
+    /// An older editor may send no vector change at all. Check the actual
+    /// source against the common base, then each proposed destination.
+    fn misses_stroke_changes(base: &Replica, source: &Replica, destinations: &[&Replica]) -> bool {
+        source.document().nodes().any(|n| {
             let NodeKind::Vector { network } = &n.kind else { return false };
-            let head = StrokeTarget { id: n.id, guid: n.guid, network: Some(network) };
-            let matches = |other: &Replica| head.source(other).map_or_else(|| !network.has_segment_strokes(), |v| head.same_strokes(v));
-            !matches(&branch.base) && !matches(destination)
+            let path = StrokeTarget { id: n.id, guid: n.guid, network: Some(network) };
+            let matches = |other: &Replica| path.source(other).map_or_else(|| !network.has_segment_strokes(), |v| path.same_strokes(v));
+            !matches(base) && destinations.iter().any(|d| !matches(d))
         })
+    }
+
+    /// A named version can be in flight when its source is deleted. Even an
+    /// empty diff can bring back the base's old paint for that generation.
+    fn misses_deleted_strokes(branch: &BranchData, version: &Replica, diff: &[Change]) -> bool {
+        if branch.head_deleted_guids.is_empty() {
+            return false;
+        }
+        let tokens = Self::vector_tokens(&branch.base, diff);
+        branch.head_deleted_guids.iter().any(|(&id, &guid)| {
+            let guid = if tokens.get(&id) == Some(&false) { NodeGuid::ZERO } else { guid };
+            let deleted = StrokeTarget { id, guid, network: None };
+            deleted.source(version).is_some_and(|network| !branch.head_deleted_strokes.matches(id, network))
+        })
+    }
+
+    fn vector_tokens(before: &Replica, changes: &[Change]) -> BTreeMap<NodeId, bool> {
+        let mut changed = BTreeMap::new();
+        for change in changes {
+            match change {
+                // Only the last creation establishes the generation. A later
+                // kind write cannot turn a locally derived token into proof
+                // that the source layer had a different identity.
+                Change::Create { id, props, .. } => {
+                    changed.insert(*id, props.iter().any(|(p, _)| *p == Prop::Guid));
+                }
+                Change::Set { id, prop: Prop::Kind, .. } => {
+                    changed.entry(*id).or_insert_with(|| before.document().contains(*id));
+                }
+                _ => {}
+            }
+        }
+        changed
     }
 
     /// An older editor may send either a replacement or a creation when bringing
@@ -1633,22 +1666,7 @@ impl Server {
         if self.reads(from).segment_strokes {
             return false;
         }
-        let mut changed = BTreeMap::new();
-        for change in changes {
-            match change {
-                // Only the last creation establishes the generation. A later
-                // kind write cannot turn a locally derived token into proof
-                // that the source layer had a different identity.
-                Change::Create { id, props, .. } => {
-                    changed.insert(*id, props.iter().any(|(p, _)| *p == Prop::Guid));
-                }
-                Change::Set { id, prop: Prop::Kind, .. } => {
-                    changed.entry(*id).or_insert_with(|| before.document().contains(*id));
-                }
-                _ => {}
-            }
-        }
-        changed.into_iter().any(|(id, known)| {
+        Self::vector_tokens(before, changes).into_iter().any(|(id, known)| {
             // A later deletion in this batch leaves the replacement only in
             // the undo record. An ignored change has no capture at all.
             let (guid, network) = match after.document().node(id) {
@@ -1902,6 +1920,9 @@ impl Server {
         let Some((next_head, head_applied)) = self.apply_branch(from, &branch.head, &head_changes, from_main) else {
             return self.branch_reject(from, id, "branch head update couldn't be applied");
         };
+        if !self.reads(from).segment_strokes && Self::misses_stroke_changes(&branch.base, &self.state, &[&next_base, &next_head]) {
+            return self.branch_reject(from, id, "Update FigCraft and reconnect to sync a branch with per-segment strokes.");
+        }
         if self
             .branch_entries_ok(
                 from,
@@ -1986,7 +2007,7 @@ impl Server {
         let Some(b) = self.branches.iter_mut().find(|b| b.id == id && b.status == BranchStatus::Active) else {
             return self.branch_reject(from, id, "the branch isn't active");
         };
-        if legacy_merge && Self::misses_stroke_changes(b, &self.state) {
+        if legacy_merge && Self::misses_stroke_changes(&b.base, &b.head, &[&self.state]) {
             // The sender already marked the branch merged. A rejection
             // alone rolls back its edits but leaves that local status set.
             let current = BranchEvent::State { id: id.into(), author: from, rev: b.rev, status: b.status };
@@ -2167,7 +2188,9 @@ impl Server {
         };
         // A checkpoint is a diff from the base. The head can be the only
         // copy of a styled vector, even when the diff itself is empty.
-        if !self.reads(from).segment_strokes && Self::misses_stroke_changes(b, &doc) {
+        if !self.reads(from).segment_strokes
+            && (Self::misses_stroke_changes(&b.base, &b.head, &[&doc]) || Self::misses_deleted_strokes(b, &doc, &v.diff))
+        {
             return reject("Update FigCraft to save a version with per-segment strokes.");
         }
         if self.branch_entries_ok(from, b.base.document(), &v.diff, doc.document(), &existing, Some(&b.removed)).is_none() {

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use figcraft_doc::{Node, NodeGuid, NodeId, NodeKind, SegmentStroke, color::Color};
+use figcraft_doc::{Node, NodeGuid, NodeId, NodeKind, SegmentStroke, VectorNetwork, color::Color};
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
@@ -19,6 +19,13 @@ struct Edge {
     b: usize,
     rgba: Option<[f32; 4]>,
     weight: Option<f64>,
+}
+
+fn stroke_edges(network: &VectorNetwork) -> impl Iterator<Item = Edge> + '_ {
+    network.segments.iter().enumerate().filter_map(|(index, s)| {
+        let stroke = s.stroke?;
+        Some(Edge { index, a: s.a, b: s.b, rgba: stroke.color.map(|c| [c.r, c.g, c.b, c.a]), weight: stroke.weight })
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -45,16 +52,22 @@ impl DeletedStrokes {
             return;
         }
         let mut edges = Vec::new();
-        for (index, s) in network.segments.iter().enumerate() {
-            let Some(stroke) = s.stroke else { continue };
+        for edge in stroke_edges(network) {
             if edges.len() == *remaining {
                 edges = Vec::new();
                 break;
             }
-            edges.push(Edge { index, a: s.a, b: s.b, rgba: stroke.color.map(|c| [c.r, c.g, c.b, c.a]), weight: stroke.weight });
+            edges.push(edge);
         }
         *remaining -= edges.len();
         self.0.insert(n.id, Arc::new(Saved { guid: n.guid, segments: network.segments.len(), edges }));
+    }
+
+    /// Compare a delayed checkpoint against the last deletion, including an
+    /// explicit clear. A truncated record cannot prove the strokes survived.
+    pub(crate) fn matches(&self, id: NodeId, network: &VectorNetwork) -> bool {
+        let Some(saved) = self.0.get(&id) else { return !network.has_segment_strokes() };
+        !saved.edges.is_empty() && network.segments.len() == saved.segments && stroke_edges(network).eq(saved.edges.iter().cloned())
     }
 
     /// An editor can restore a layer, clear its strokes and delete it again
