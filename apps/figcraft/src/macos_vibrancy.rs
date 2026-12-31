@@ -10,22 +10,51 @@
 //! tags or modifications to the window hierarchy.
 
 use objc2::{ClassType, rc::Retained, runtime::NSObjectProtocol};
-use objc2_app_kit::{NSApplication, NSVisualEffectView};
-use objc2_foundation::MainThreadMarker;
+use objc2_app_kit::{
+    NSApplication, NSAppearance, NSAppearanceCustomization,
+    NSView, NSVisualEffectView,
+};
+use objc2_foundation::{MainThreadMarker, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use window_vibrancy::{apply_vibrancy, clear_vibrancy, NSVisualEffectMaterial};
 
-pub fn install(cc: &eframe::CreationContext<'_>) -> bool {
+pub struct Vibrancy {
+    view: Retained<NSView>,
+    dark: Option<bool>,
+}
+
+impl Vibrancy {
+    pub fn update_appearance(&mut self, dark: bool) {
+        if self.dark == Some(dark) {
+            return;
+        }
+
+        let name = if dark {
+            "NSAppearanceNameDarkAqua"
+        } else {
+            "NSAppearanceNameAqua"
+        };
+
+        if let Some(appearance) =
+            NSAppearance::appearanceNamed(&NSString::from_str(name))
+        {
+            self.view.setAppearance(Some(&appearance));
+            self.dark = Some(dark);
+        }
+    }
+}
+
+pub fn install(cc: &eframe::CreationContext<'_>) -> Option<Vibrancy> {
     let Some(mtm) = MainThreadMarker::new() else {
-        return false;
+        return None;
     };
 
     let Ok(handle) = cc.window_handle() else {
-        return false;
+        return None;
     };
 
     let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-        return false;
+        return None;
     };
 
     // Find the native content view matching our window handle.
@@ -40,7 +69,7 @@ pub fn install(cc: &eframe::CreationContext<'_>) -> bool {
         })
     else {
         log::warn!("Could not find Figcraft's native view");
-        return false;
+        return None;
     };
 
     // Remember the existing subviews.
@@ -54,7 +83,7 @@ pub fn install(cc: &eframe::CreationContext<'_>) -> bool {
         Some(10.0),
     ) {
         log::warn!("Failed to apply vibrancy: {e}");
-        return false;
+        return None;
     }
 
     // Find the newly added visual effect view.
@@ -75,7 +104,10 @@ pub fn install(cc: &eframe::CreationContext<'_>) -> bool {
             if let Some(layer) = child.layer() {
                 // Keep the vibrancy layer behind wgpu's Metal rendering layer.
                 layer.setZPosition(-1.0);
-                return true;
+                return Some(Vibrancy {
+                  view: child.clone(),
+                  dark: None,
+                });
             }
         }
     }
@@ -84,8 +116,8 @@ pub fn install(cc: &eframe::CreationContext<'_>) -> bool {
     log::warn!("Could not position vibrancy layer");
 
     if let Err(e) = clear_vibrancy(cc) {
-     log::warn!("Failed to clear vibrancy: {e}");
+        log::warn!("Failed to clear vibrancy: {e}");
     }
 
-    false
+    None
 }

@@ -106,6 +106,9 @@ struct App {
     /// Native macOS menu bar (app menu with guarded Quit + Window menu for macOS tiling).
     #[cfg(target_os = "macos")]
     native_menu: Option<craft_menu::NativeMenu>,
+    /// Native tab bar vibrancy and its last applied appearance.
+    #[cfg(target_os = "macos")]
+    vibrancy: Option<macos_vibrancy::Vibrancy>,
     /// The Nightly session record this window owns: finished on the controlled exit, where macOS
     /// ends the process and `run_native` never returns.
     nightly: crate::nightly_session::Shared,
@@ -229,6 +232,10 @@ impl eframe::App for App {
         // about to draw.
         if let Some(events) = with_app(|fig| {
             fig.before_input_with_system_theme(ctx, raw_input.system_theme);
+            #[cfg(target_os = "macos")]
+            if let Some(vibrancy) = self.vibrancy.as_mut() {
+                vibrancy.update_appearance(fig.is_dark());
+            }
             figcraft_ui_egui::windows::take_input(fig, raw_input.viewport_id)
         }) {
             raw_input.events.extend(events);
@@ -726,15 +733,14 @@ fn main() -> eframe::Result {
             let tablet = craft_tablet::egui::Tablet::start(&cc.egui_ctx, cc.winit_window().cloned(), craft_tablet::egui::Options::new("figcraft"));
             // Enable native macOS tab bar vibrancy.
             #[cfg(target_os = "macos")]
-            {
-                let installed = macos_vibrancy::install(cc);
-                cc.egui_ctx.data_mut(|data| {
-                    data.insert_temp(
-                        egui::Id::unique(figcraft_ui_egui::MACOS_VIBRANCY_ID),
-                        installed,
-                    );
-                });
-            }
+            let vibrancy = macos_vibrancy::install(cc);
+            #[cfg(target_os = "macos")]
+            cc.egui_ctx.data_mut(|data| {
+                data.insert_temp(
+                    egui::Id::unique(figcraft_ui_egui::MACOS_VIBRANCY_ID),
+                    vibrancy.is_some(),
+                );
+            });
             Ok(Box::new(App {
                 queue,
                 control,
@@ -754,6 +760,8 @@ fn main() -> eframe::Result {
                 apple_events: apple_events.connect(&cc.egui_ctx),
                 #[cfg(target_os = "macos")]
                 native_menu,
+                #[cfg(target_os = "macos")]
+                vibrancy,
             }))
         }),
     );
