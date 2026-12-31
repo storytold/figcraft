@@ -561,41 +561,61 @@ fn a_pattern_scales_by_what_its_source_leaves() {
 }
 
 /// #4286: with the variants edited together, the matching flattened shape of another variant grows with the scaled one, and
-/// its tiles once, whatever size it had, with rounded points and in a group too.
+/// the tiles it has itself once: whatever its size, from the same source or its own, which grows too or not.
 #[test]
 fn scaling_a_flattened_shape_scales_its_match_in_another_variant() {
     use figcraft_color::{ImageScaleMode, Paint, PaintKind, PatternPaint};
-    let fills = ["image", "pattern", "image and pattern"].into_iter().flat_map(|fills| [false, true].map(|with_source| (fills, with_source)));
-    let ways = fills.flat_map(|way| [(way, 2.0, false), (way, 1.3, false), (way, 2.0, true)]);
-    let ways = ways.flat_map(|way| ["alone", "rounded", "in a group"].map(|place| (way, place)));
-    for ((((tiles, with_source), factor, by_dragging), place), match_width) in ways.flat_map(|way| [(way, 80), (way, 100)]) {
+    let fills = ["image", "pattern", "image and pattern"].into_iter();
+    // Beside a solid, the regions keep fills of their own.
+    let kinds = fills.flat_map(|tiles| ["layer's", "region's", "only the match flattened"].map(|drawn| (tiles, drawn)));
+    let sources = ["one", "one scaled", "two", "two, first scaled", "two, second scaled", "two, both scaled"];
+    let kinds = kinds.flat_map(|kind| sources.map(|sources| (kind, sources)));
+    let ways = [(2.0, false), (1.3, false), (2.0, true)].into_iter().flat_map(|way| ["alone", "rounded", "in a group"].map(|place| (way, place)));
+    let ways: Vec<_> = ways.flat_map(|way| [(way, 80), (way, 100)]).collect();
+    let cases = kinds.flat_map(|kind| ways.iter().map(move |way| (kind, *way)));
+    for (((tiles, drawn), sources), (((factor, by_dragging), place), match_width)) in cases {
+        let case = format!("{tiles}, {drawn}, {sources}, {place}, by {factor}, dragged {by_dragging}, match {match_width} wide");
         let mut s = Session::new();
-        let source = rect(&mut s, 500.0, 0.0, 8.0, 8.0);
-        let image = Paint::image("picture", ImageScaleMode::Tile);
-        let pattern = Paint { kind: PaintKind::Pattern(PatternPaint { spacing: (3.0, 0.0), ..PatternPaint::new(source.0) }), ..image.clone() };
-        let paints = [("image", image), ("pattern", pattern)].into_iter().filter(|(name, _)| tiles.contains(name));
-        let paints: Vec<Paint> = paints.map(|(_, paint)| paint).collect();
-        let layers = [(0, 80), (1000, match_width)].map(|(x, width)| {
+        let first = rect(&mut s, 500.0, 0.0, 8.0, 8.0);
+        let second = if sources.starts_with("two") { rect(&mut s, 600.0, 0.0, 8.0, 8.0) } else { first };
+        let layers = [(0, 80, first), (1000, match_width, second)].map(|(x, width, source)| {
+            let image = Paint::image("picture", ImageScaleMode::Tile);
+            let pattern = PaintKind::Pattern(PatternPaint { spacing: (3.0, 0.0), ..PatternPaint::new(source.0) });
+            let pattern = Paint { kind: pattern, ..image.clone() };
+            let paints = [("image", image), ("pattern", pattern)].into_iter().filter(|(name, _)| tiles.contains(name));
+            let mut flattened = if drawn == "region's" { vec![rect(&mut s, f64::from(x), 50.0, 80.0, 30.0)] } else { vec![] };
             let shape = rect(&mut s, f64::from(x), 0.0, 80.0, 40.0);
-            s.doc_mut().unwrap().get_mut(shape).unwrap().fills = paints.clone();
-            let flat = id_of(&ex(&mut s, "vector.flatten", json!({"ids": [shape]}))["id"]).unwrap();
-            ex(&mut s, "node.set", json!({"id": flat, "props": {"name": "Art", "width": width}}));
+            s.doc_mut().unwrap().get_mut(shape).unwrap().fills = paints.map(|(_, paint)| paint).collect();
+            flattened.push(shape);
+            let art = if x == 0 && drawn == "only the match flattened" {
+                shape
+            } else {
+                id_of(&ex(&mut s, "vector.flatten", json!({"ids": flattened}))["id"]).unwrap()
+            };
+            ex(&mut s, "node.set", json!({"id": art, "props": {"name": "Art", "width": width}}));
             let frame = id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 200, "height": 200}))["id"]).unwrap();
-            ex(&mut s, "node.reparent", json!({"ids": [flat], "parent": frame}));
-            let mut held = flat;
+            ex(&mut s, "node.reparent", json!({"ids": [art], "parent": frame}));
+            let mut held = art;
             if place == "rounded" {
-                ex(&mut s, "node.set", json!({"id": flat, "props": {"cornerRadius": 5}}));
+                ex(&mut s, "node.set", json!({"id": art, "props": {"cornerRadius": 5}}));
             } else if place == "in a group" {
-                held = id_of(&ex(&mut s, "object.group", json!({"ids": [flat]}))["id"]).unwrap();
+                held = id_of(&ex(&mut s, "object.group", json!({"ids": [art]}))["id"]).unwrap();
                 ex(&mut s, "node.set", json!({"id": held, "props": {"name": "Holder"}}));
             }
-            (flat, held, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
+            (art, held, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
         });
         ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(.., variant)| variant)}));
         ex(&mut s, "component.multiEditVariants", json!({}));
-        let flats = layers.map(|(flat, ..)| flat);
-        let before = flats.map(|flat| tiles_of(&s, flat));
-        let scaled = if with_source { vec![layers[0].1, source] } else { vec![layers[0].1] };
+        let scales_first = ["one scaled", "two, first scaled", "two, both scaled"].contains(&sources);
+        let scales_second = ["one scaled", "two, second scaled", "two, both scaled"].contains(&sources);
+        let mut scaled = vec![layers[0].1];
+        scaled.extend(scales_first.then_some(first));
+        scaled.extend((scales_second && second != first).then_some(second));
+        let arts = layers.map(|(art, ..)| art);
+        let is_vector = arts.map(|art| matches!(s.doc().unwrap().node(art).unwrap().kind, NodeKind::Vector { .. }));
+        let before = [0, 1].map(|i| if is_vector[i] { tiles_of(&s, arts[i]) } else { Vec::new() });
+        let size = |s: &Session, id: NodeId| s.doc().unwrap().node(id).map(|n| (n.width, n.height)).unwrap();
+        let height_before = size(&s, arts[0]).1;
         if by_dragging {
             let r = s.doc().unwrap().bounds_of(&scaled).unwrap();
             ex(&mut s, "select.set", json!({"ids": scaled}));
@@ -604,18 +624,92 @@ fn scaling_a_flattened_shape_scales_its_match_in_another_variant() {
         } else {
             ex(&mut s, "transform.scale", json!({"ids": scaled, "factor": factor}));
         }
-        let case = format!("{tiles}, with its source {with_source}, {place}, by {factor}, dragged {by_dragging}, match {match_width} wide");
-        let size = |id: NodeId| s.doc().unwrap().node(id).map(|n| (n.width, n.height)).unwrap();
-        let ((width, height), matching) = (size(flats[0]), size(flats[1]));
+        let ((width, height), matching) = (size(&s, arts[0]), size(&s, arts[1]));
         let k = width / 80.0;
-        assert!(k > 1.0 && (k - factor).abs() < 0.03, "{case}: {k} times");
+        assert!(k > 1.0 && (k - factor).abs() < 0.03 && near(height, k * height_before), "{case}: {k} times");
         assert!(near(matching.0, width) && near(matching.1, height), "{case}: {matching:?}");
         // A pattern alone, of a source that stays, is stretched with its shape, and this match changes its proportions.
-        let is_stretched = tiles == "pattern" && !with_source && match_width != 80;
-        for (flat, before) in flats.into_iter().zip(before).take(if is_stretched { 1 } else { 2 }) {
-            let after = tiles_of(&s, flat);
-            assert_eq!(after.len(), before.len(), "{case}");
-            assert!(after.iter().zip(&before).all(|(a, b)| near(*a, k * b)), "{case}: {before:?} to {after:?}");
+        let is_stretched = tiles == "pattern" && !scales_second && match_width != 80;
+        for i in [0, 1].into_iter().filter(|i| is_vector[*i] && !(*i == 1 && is_stretched)) {
+            let after = tiles_of(&s, arts[i]);
+            assert_eq!(after.len(), before[i].len(), "{case}");
+            assert!(after.iter().zip(&before[i]).all(|(a, b)| near(*a, k * b)), "{case}, {i}: {:?} to {after:?}", before[i]);
         }
     }
+}
+
+/// #4286: with the variants edited together, the tiles of a match grow as much as it does: once when two scaled shapes have
+/// the same match, and not when the match keeps its size.
+#[test]
+fn the_tiles_of_a_match_grow_as_much_as_it_does() {
+    use figcraft_color::{ImageScaleMode, Paint};
+    let cases = [("two selected", 2.0), ("a rounded point", 2.0), ("in a frame", 1.0), ("vector edited", 1.0)];
+    for ((case, growth), beside_a_solid) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
+        let mut s = Session::new();
+        let layers = [0, 1000, 2000].map(|x| {
+            // Beside a solid, the regions keep fills of their own.
+            let mut shapes = if beside_a_solid { vec![rect(&mut s, f64::from(x), 50.0, 80.0, 30.0)] } else { vec![] };
+            let shape = rect(&mut s, f64::from(x), 0.0, 80.0, 40.0);
+            s.doc_mut().unwrap().get_mut(shape).unwrap().fills = vec![Paint::image("picture", ImageScaleMode::Tile)];
+            shapes.push(shape);
+            let art = id_of(&ex(&mut s, "vector.flatten", json!({"ids": shapes}))["id"]).unwrap();
+            if case == "a rounded point"
+                && let NodeKind::Vector { network } = &mut s.doc_mut().unwrap().get_mut(art).unwrap().kind
+            {
+                network.vertices[0].radius = 4.0;
+            }
+            ex(&mut s, "node.set", json!({"id": art, "props": {"name": "Art"}}));
+            let [inner, outer] =
+                [100, 200].map(|size| id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": size, "height": size}))["id"]).unwrap());
+            ex(&mut s, "node.set", json!({"id": inner, "props": {"name": "Holder"}}));
+            ex(&mut s, "node.reparent", json!({"ids": [art], "parent": inner}));
+            ex(&mut s, "node.reparent", json!({"ids": [inner], "parent": outer}));
+            (art, inner, id_of(&ex(&mut s, "component.create", json!({"ids": [outer]}))["id"]).unwrap())
+        });
+        ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(.., variant)| variant)}));
+        ex(&mut s, "component.multiEditVariants", json!({}));
+        let [first, second, matching] = layers.map(|(art, ..)| art);
+        let look = |s: &Session| {
+            let n = s.doc().unwrap().node(matching).unwrap();
+            let NodeKind::Vector { network } = &n.kind else { panic!("not a vector") };
+            [vec![n.width, n.height, network.vertices[0].radius], tiles_of(s, matching)].concat()
+        };
+        let before = look(&s);
+        let scaled = match case {
+            "two selected" => vec![first, second],
+            "in a frame" => vec![layers[0].1],
+            _ => vec![first],
+        };
+        if case == "vector edited" {
+            ex(&mut s, "vector.edit.begin", json!({"id": first}));
+        }
+        ex(&mut s, "transform.scale", json!({"ids": scaled, "factor": 2}));
+        let after = look(&s);
+        let grew = after.iter().zip(&before).all(|(a, b)| near(*a, growth * b));
+        assert!(grew, "{case}, beside a solid {beside_a_solid}: {before:?} to {after:?}");
+    }
+}
+
+/// #4286: a matching text's tiles grow with its characters, whose box is only laid out after the edit.
+#[test]
+fn the_tiles_of_a_matching_text_grow_with_it() {
+    use figcraft_color::{ImageScaleMode, Paint, PaintKind};
+    let mut s = Session::new();
+    let layers = [0, 1000].map(|x| {
+        let frame = id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 200, "height": 200}))["id"]).unwrap();
+        let text = id_of(&ex(&mut s, "text.create", json!({"text": "Tiles", "x": x, "y": 0}))["id"]).unwrap();
+        s.doc_mut().unwrap().get_mut(text).unwrap().fills = vec![Paint::image("picture", ImageScaleMode::Tile)];
+        ex(&mut s, "node.reparent", json!({"ids": [text], "parent": frame}));
+        (text, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
+    });
+    ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(_, variant)| variant)}));
+    ex(&mut s, "component.multiEditVariants", json!({}));
+    ex(&mut s, "transform.scale", json!({"ids": [layers[0].0], "factor": 2}));
+    let look = |id: NodeId| {
+        let n = s.doc().unwrap().node(id).unwrap();
+        let PaintKind::Image(img) = &n.fills[0].kind else { panic!("no image") };
+        (n.width, img.scale)
+    };
+    assert!(near(look(layers[0].0).1, 2.0));
+    assert_eq!(look(layers[1].0), look(layers[0].0));
 }

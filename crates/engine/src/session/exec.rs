@@ -555,6 +555,10 @@ impl Session {
         if !spec.history || (NOT_EDITS.iter().any(|p| id.starts_with(p)) && !LIBRARY_EDITS.contains(&id)) {
             return Ok(());
         }
+        // Scaling carries its own edit over, as it has to know how all the variants' patterns grow.
+        if id == "transform.scale" {
+            return Ok(());
+        }
         let Some(ds) = self.docs.iter().find(|d| d.uid == *uid) else { return Ok(()) };
         if !ds.view.variant_multi_edit || Arc::ptr_eq(&ds.doc, bdoc) {
             return Ok(());
@@ -642,7 +646,7 @@ impl Session {
             },
             false => None,
         };
-        let edit = components::VariantEdit { text, paths, props, bind, styles: &links, applied, targets: &targets, ranged };
+        let edit = components::VariantEdit { text, paths, props, bind, styles: &links, applied, targets: &targets, ranged, scaled: None };
         let mirror = |s: &mut Session| {
             if let Some(ds) = s.docs.iter_mut().find(|d| d.uid == *uid) {
                 components::mirror_variant_edits(ds.doc_mut(), bdoc, edit);

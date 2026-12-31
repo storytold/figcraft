@@ -905,7 +905,7 @@ impl Session {
         // applied: the drag keeps the last frame that fit.
         let mut refused = false;
         let variants = crate::cmd::arrange::scaled_variants(self.ds()?);
-        let shown = self.preview(|doc, _| {
+        let shown = self.preview_with_variants(|doc, _| {
             if !nodes.iter().all(|(id, ..)| crate::cmd::arrange::scale_fits(doc, *id, k.abs())) {
                 refused = true;
                 return Err(crate::error::bad("transform.scale", "past the scale range"));

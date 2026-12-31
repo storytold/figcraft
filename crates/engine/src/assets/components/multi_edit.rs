@@ -5,8 +5,9 @@ use figcraft_geom::{Affine, Point, Vec2};
 use serde_json::{Map, Value};
 
 use super::{BTreeSet, Document, Node, NodeId, NodeKind, owning_component, refused_override, variant_set};
+use crate::cmd::arrange::{Growth, scale_counterpart_tiles};
 use crate::cmd::{lists, styles};
-use figcraft_doc::{Region, RegionPaintSpace, Segment, TextData, VectorNetwork, Vertex};
+use figcraft_doc::TextData;
 
 /// Fields an edit never carries to another layer: its type, identity and place in the tree; what
 /// ties it to a main component (the main layer it mirrors, its overrides, property bindings, an
@@ -101,8 +102,6 @@ struct Plan {
     /// `node.set` properties, each set applied on its own: the new size (a resize, as the W and H
     /// fields do it) and the corners.
     props: Vec<Map<String, Value>>,
-    /// The size came with paint spaces that kept their units ([`kept_paint_units`]).
-    keeps_units: bool,
     /// Variable bindings set (`Some`) or taken away, by field.
     binds: Vec<(String, Option<String>)>,
     /// The styles the command linked (or unlinked, `None`), by field (`fillStyle`, …).
@@ -163,6 +162,9 @@ pub struct VariantEdit<'a> {
     /// The edit styled a text's chars or paragraphs (a range, the selected chars or the edited
     /// paragraphs), even all of them: what lies over them ([`TEXT_RANGES`]) stays its own.
     pub ranged: bool,
+    /// The Scale tool scaled the layers by this factor, and the sources of patterns grew by these: the tiles of each
+    /// counterpart grow as it does.
+    pub scaled: Option<(f64, &'a Growth)>,
 }
 
 /// Link layer `id` to style `sid` for `field` (`None`: unlink it) as the command did; `applied`
@@ -262,10 +264,13 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
             let text_link = |c: &Change| c.key() == "styles" && c.path.get(1) == Some(&Seg::Key("text".into()));
             changes.retain(|c| !(TEXT_RANGES.contains(&c.key()) || text_link(c)));
         }
+        if edit.scaled.is_some() {
+            changes.retain(|c| !["fills", "strokes"].contains(&c.key()));
+        }
         // Geometry that follows from something else stays each layer's own: new characters lay a
         // text out anew, an edited path refits a vector's box, a parent's resize places its
         // children by their constraints (the counterpart's own resize places its children).
-        let reshaped = reshaped(old, new) || (paths && matches!(new.kind, NodeKind::Vector { .. }));
+        let reshaped = (edit.scaled.is_none() && reshaped(old, new)) || (paths && matches!(new.kind, NodeKind::Vector { .. }));
         let parent_resized =
             new.parent.and_then(|p| before.node(p).zip(doc.node(p))).is_some_and(|(a, b)| (a.width, a.height) != (b.width, b.height));
         let derived = text.is_some() || typed || reshaped || parent_resized;
@@ -282,7 +287,8 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
         props.extend(corner_props(old, new, edit.props));
         props.retain(|p| !p.is_empty());
         let links: Vec<(String, Option<String>)> = links.iter().map(|(f, s)| (f.to_string(), s.map(str::to_string))).collect();
-        if changes.is_empty() && moved.is_none() && props.is_empty() && binds.is_empty() && links.is_empty() && typed_chars.is_none() {
+        let nothing = changes.is_empty() && moved.is_none() && props.is_empty() && binds.is_empty() && links.is_empty();
+        if nothing && typed_chars.is_none() && edit.scaled.is_none() {
             continue;
         }
         let Some(path) = name_path(before, variant, *id) else { continue };
@@ -300,7 +306,6 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
                     changes: changes.clone(),
                     moved,
                     props: props.clone(),
-                    keeps_units: kept_paint_units(old, new),
                     binds: binds.clone(),
                     styles: links.clone(),
                     fills,
@@ -346,8 +351,8 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
                 // What the counterpart can't take (a corner style on a polygon) isn't set.
                 let _ = crate::cmd::props::apply("node.set", doc, twin, props);
             }
-            if p.keeps_units {
-                before.node(twin).into_iter().for_each(|was| keep_paint_units(doc, was));
+            if let Some((k, growth)) = edit.scaled {
+                scale_counterpart_tiles(doc, before, twin, k, growth);
             }
             for (field, sid) in &p.styles {
                 apply_style(doc, twin, field, sid.as_deref(), edit.applied);
@@ -495,57 +500,13 @@ fn changed_spans(keep: &[(usize, usize)], n: usize, m: usize) -> Vec<(usize, usi
 }
 
 /// Whether the edit changed a vector's path other than by scaling it with its box (a resize): a
-/// point moved, a radius rounded; its box then follows from the path. What fills it doesn't count.
+/// point moved, a radius rounded; its box then follows from the path.
 fn reshaped(old: &Node, new: &Node) -> bool {
     let (NodeKind::Vector { network: a }, NodeKind::Vector { network: b }) = (&old.kind, &new.kind) else { return false };
     let scale = |o: f64, n: f64| if o > 1e-9 { n / o } else { 1.0 };
-    let (sx, sy) = (scale(old.width, new.width), scale(old.height, new.height));
     let mut resized = a.clone();
-    resized.scale(sx, sy);
-    if same_outline(&resized, b) {
-        return false;
-    }
-    // The Scale tool takes the rounding of the points along.
-    resized.vertices.iter_mut().for_each(|v| v.radius *= sx);
-    (sx - sy).abs() > 1e-9 * sx || !same_outline(&resized, b)
-}
-
-/// Whether two networks have the same points, segments and loops, but for rounding.
-fn same_outline(a: &VectorNetwork, b: &VectorNetwork) -> bool {
-    let near = |(x, y): (f64, f64), (u, v): (f64, f64)| [(x, u), (y, v)].iter().all(|(p, q)| (p - q).abs() <= 1e-9 * p.abs().max(1.0));
-    let same_point = |(v, w): (&Vertex, &Vertex)| {
-        near((v.x, v.y), (w.x, w.y)) && near((v.radius, 0.0), (w.radius, 0.0)) && Vertex { x: w.x, y: w.y, radius: w.radius, ..*v } == *w
-    };
-    let same_segment = |(s, t): (&Segment, &Segment)| (s.a, s.b) == (t.a, t.b) && near(s.ta, t.ta) && near(s.tb, t.tb);
-    let same_region = |(r, q): (&Region, &Region)| r.loops == q.loops && r.winding == q.winding;
-    (a.vertices.len(), a.segments.len(), a.regions.len()) == (b.vertices.len(), b.segments.len(), b.regions.len())
-        && a.vertices.iter().zip(&b.vertices).all(same_point)
-        && a.segments.iter().zip(&b.segments).all(same_segment)
-        && a.regions.iter().zip(&b.regions).all(same_region)
-}
-
-/// The paint spaces that vector `n` draws the layer's own fills in.
-fn layer_paint_spaces(n: &Node) -> impl Iterator<Item = &RegionPaintSpace> {
-    let network = if let NodeKind::Vector { network } = &n.kind { Some(network) } else { None };
-    network.into_iter().flat_map(|net| &net.regions).filter(|r| r.fills.is_none()).filter_map(|r| r.paint_space.as_ref())
-}
-
-/// Whether the edit scaled the layer's fills by themselves (the Scale tool, for tiles) and kept the units of the paint
-/// spaces they are drawn in: the box of such a space then grew, as it doesn't in a resize.
-fn kept_paint_units(old: &Node, new: &Node) -> bool {
-    layer_paint_spaces(old).zip(layer_paint_spaces(new)).any(|(a, b)| (a.width, a.height) != (b.width, b.height))
-}
-
-/// Give the paint spaces that counterpart `was` draws the layer's fills in their old units back, in boxes as large as the
-/// resize made them: it took the scaled fills, which would grow twice.
-fn keep_paint_units(doc: &mut Document, was: &Node) {
-    let Some(NodeKind::Vector { network }) = doc.node_mut(was.id).map(|n| &mut n.kind) else { return };
-    let spaces = network.regions.iter_mut().filter(|r| r.fills.is_none()).filter_map(|r| r.paint_space.as_mut());
-    for (space, was) in spaces.zip(layer_paint_spaces(was)).filter(|(_, was)| was.transform.determinant().abs() > 1e-12) {
-        let [sx, _, _, sy, ..] = (space.transform * was.transform.inverse()).as_coeffs();
-        let ([a, b, c, d, ..], [.., x, y]) = (was.transform.as_coeffs(), space.transform.as_coeffs());
-        *space = RegionPaintSpace { width: space.width * sx, height: space.height * sy, transform: Affine::new([a, b, c, d, x, y]) };
-    }
+    resized.scale(scale(old.width, new.width), scale(old.height, new.height));
+    resized != *b
 }
 
 /// Whether `n`'s width (`is_w`) or height follows from something else: its content (hugging, an
@@ -953,6 +914,14 @@ pub fn variant_counterparts(doc: &Document, id: NodeId) -> Vec<NodeId> {
             others.filter_map(|o| find(doc, o, &path)).filter(|t| doc.node(*t).is_some_and(|m| m.kind.type_name() == ty)).collect()
         }
     }
+}
+
+/// The layers `ids` and all the layers of the variant sets they are in, which an edit of them can reach.
+pub(crate) fn with_their_variants(doc: &Document, ids: impl Iterator<Item = NodeId>) -> BTreeSet<NodeId> {
+    let mut out: BTreeSet<NodeId> = ids.collect();
+    let sets: BTreeSet<NodeId> = out.iter().filter_map(|id| variant_set(doc, owning_component(doc, *id)?)).collect();
+    out.extend(sets.into_iter().flat_map(|set| doc.subtree(set)));
+    out
 }
 
 /// The layer at `path` ([`name_path`]) below `root`.
