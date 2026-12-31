@@ -648,20 +648,6 @@ fn stored_from_step(before: Option<f64>, stepped: f64, stored: f64, fixed_decima
     (lo - slack..=hi + slack).contains(&stored)
 }
 
-#[cfg(test)]
-mod step_tests {
-    use super::stored_from_step;
-
-    #[test]
-    fn stored_from_step_accepts_fixed_decimal_rounding() {
-        assert!(stored_from_step(Some(0.0), 4.66, 4.7, Some(1)));
-        assert!(stored_from_step(Some(0.0), -4.66, -4.7, Some(1)));
-        assert!(stored_from_step(None, 4.66, 4.7, Some(1)));
-        assert!(!stored_from_step(Some(0.0), 4.66, 4.8, Some(1)));
-        assert!(!stored_from_step(Some(0.0), 4.66, 4.7, None));
-    }
-}
-
 /// Drop a text field draft when the active selection, document, or string value has changed since the edit began.
 fn sync_text_field_owner(ui: &mut Ui, id: Id, current_val: &str) -> (Option<String>, Option<SelectionSnapshot>) {
     let editing_id = id.with("editing");
@@ -2454,4 +2440,18 @@ pub fn sublabels(ui: &mut Ui, a: &str, b: Option<&str>) {
 /// Width of one of the two field columns in a panel `w` wide (leaving the icon column).
 pub fn col_width(w: f32) -> f32 {
     ((w - PAD - PAD_RIGHT - GUTTER * 2.0 - 24.0) / 2.0).max(40.0)
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::stored_from_step;
+
+    #[test]
+    fn stored_from_step_accepts_fixed_decimal_rounding() {
+        assert!(stored_from_step(Some(0.0), 4.66, 4.7, Some(1)));
+        assert!(stored_from_step(Some(0.0), -4.66, -4.7, Some(1)));
+        assert!(stored_from_step(None, 4.66, 4.7, Some(1)));
+        assert!(!stored_from_step(Some(0.0), 4.66, 4.8, Some(1)));
+        assert!(!stored_from_step(Some(0.0), 4.66, 4.7, None));
+    }
 }
