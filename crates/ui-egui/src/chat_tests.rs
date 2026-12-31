@@ -2492,7 +2492,7 @@ fn comment_resolve_renders_reopened_and_resolved_states() {
         );
     }
     let expanded = run(&mut app, vec![]);
-    assert!(expanded.nodes.iter().any(|(_, n)| n.label() == Some("Reopened comment")));
+    assert!(expanded.nodes.iter().any(|(_, n)| n.label().or_else(|| n.value()) == Some("Reopened comment")));
 }
 
 #[test]

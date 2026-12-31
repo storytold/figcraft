@@ -3064,7 +3064,14 @@ fn code_block(ui: &mut Ui, t: &Tokens, ids: CodeBlockIds, lang: &str, code: &str
 /// report completed changes.
 pub(crate) fn format_step_title(title: &StepTitle, state: ToolState) -> String {
     let completed = state == ToolState::Ok;
-    match title {
+    if let Some(s) = format_step_title_item(title, completed) {
+        return s;
+    }
+    format_step_title_action(title, completed)
+}
+
+fn format_step_title_item(title: &StepTitle, completed: bool) -> Option<String> {
+    Some(match title {
         StepTitle::ReadComments => tr("Read comments").to_string(),
         StepTitle::AddedComment => if completed { tr("Added comment") } else { tr("Add comment") }.to_string(),
         StepTitle::RepliedToComment => if completed { tr("Replied to comment") } else { tr("Reply to comment") }.to_string(),
@@ -3108,6 +3115,12 @@ pub(crate) fn format_step_title(title: &StepTitle, state: ToolState) -> String {
         StepTitle::UpdatedLayerProperties => if completed { tr("Updated layer properties") } else { tr("Update layer properties") }.to_string(),
         StepTitle::DeletedLayer => if completed { tr("Deleted layer") } else { tr("Delete layer") }.to_string(),
         StepTitle::MovedLayer => if completed { tr("Moved layer") } else { tr("Move layer") }.to_string(),
+        _ => return None,
+    })
+}
+
+fn format_step_title_action(title: &StepTitle, completed: bool) -> String {
+    match title {
         StepTitle::BatchCommands(1) => tr("Batch (1 command)").to_string(),
         StepTitle::BatchCommands(n) => trf("Batch ({count} commands)", &[("count", n)]),
         StepTitle::Batch => tr("Batch commands").to_string(),
@@ -3143,6 +3156,7 @@ pub(crate) fn format_step_title(title: &StepTitle, state: ToolState) -> String {
         StepTitle::DesignSystemCreate => tr("Design system: make the 00 · Design System page").to_string(),
         StepTitle::DesignSystemRead => tr("Design system: read the 00 · Design System page").to_string(),
         StepTitle::Raw(s) => s.clone(),
+        _ => String::new(),
     }
 }
 
@@ -3386,7 +3400,14 @@ fn offscreen_tool_group_a11y(ui: &Ui, ctx: EntryContext, tools: &[Entry], slot: 
                 ui.data_mut(|d| d.insert_temp(raw_id, show_raw));
             }
             if show_raw {
-                offscreen_selectable_text(ui, slot.rect, slot.entry_id.with(("tool-raw-text", step_idx)), tr("Raw tool details"), &shown_raw);
+                let raw_resp = ui.interact(slot.rect, slot.entry_id.with(("tool-raw-text", step_idx)), Sense::hover());
+                raw_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MultilineTextInput, ui.is_enabled(), tr("Raw tool details")));
+                ui.ctx().accesskit_node_builder(raw_resp.id, |n| {
+                    n.set_role(egui::accesskit::Role::MultilineTextInput);
+                    n.set_label(tr("Raw tool details"));
+                    n.set_value(shown_raw.as_str());
+                    n.set_read_only();
+                });
             }
         }
         if !layers.is_empty()
@@ -6794,7 +6815,20 @@ mod tests {
         let _ = frame(600.0, Some(0.0), vec![]);
         let open_onscreen = frame(600.0, Some(0.0), vec![]);
         let open_tree = open_onscreen.platform_output.accesskit_update.expect("open details onscreen tree");
-        let raw_text_id = accesskit_selectable_id(&open_tree, "Raw tool details", &format!("get_node\n{payload}"));
+        let raw_node_id = |tree: &egui::accesskit::TreeUpdate, expected: &str| {
+            tree.nodes
+                .iter()
+                .find_map(|(id, n)| {
+                    (n.role() == egui::accesskit::Role::MultilineTextInput
+                        && n.is_read_only()
+                        && n.label() == Some("Raw tool details")
+                        && n.value() == Some(expected))
+                    .then_some(*id)
+                })
+                .unwrap_or_else(|| panic!("missing read-only Raw tool details node"))
+        };
+        let expected_raw = format!("get_node\n{payload}");
+        let raw_text_id = raw_node_id(&open_tree, &expected_raw);
         let anchor_y_after = accesskit_node_rect(&open_tree, anchor_id).min.y;
         assert!(anchor_y_after > anchor_y_before, "opening Details must grow cached height ({anchor_y_before} -> {anchor_y_after})");
 
@@ -6804,7 +6838,7 @@ mod tests {
         assert!(visible_text_span(&offscreen, "Details").is_none());
         let off_tree = offscreen.platform_output.accesskit_update.expect("offscreen tree");
         assert_eq!(accesskit_button(&off_tree, "Details").0, details_id);
-        assert_eq!(accesskit_selectable_id(&off_tree, "Raw tool details", &format!("get_node\n{payload}")), raw_text_id);
+        assert_eq!(raw_node_id(&off_tree, &expected_raw), raw_text_id);
 
         // Clicking Details off-screen toggles it closed, and scrolling back reflects the collapsed height.
         let _ = frame(260.0, None, click(details_id));

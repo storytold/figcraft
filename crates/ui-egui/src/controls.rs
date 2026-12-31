@@ -2238,7 +2238,16 @@ mod tests {
         let (mut h, _) = Harness::new();
         h.app.ui.left_tab = crate::LeftTab::Agent;
         h.app.ui.left_collapsed = false;
-        h.app.chat.entries.push(Entry::Tool { title: "Running tool".into(), summary: String::new(), state: ToolState::Running, layers: Vec::new() });
+        h.app.chat.entries.push(Entry::Tool {
+            title: "Running tool".into(),
+            step_title: None,
+            label: String::new(),
+            summary: String::new(),
+            step_summary: None,
+            raw: String::new(),
+            state: ToolState::Running,
+            layers: Vec::new(),
+        });
         for i in 0..40 {
             h.app.chat.entries.push(Entry::Assistant(format!("Paragraph {i}: a long enough message so the conversation overflows the scroll area.")));
         }
