@@ -57,6 +57,9 @@ const TEXT_RANGES: &[&str] = &["style", "runs", "paragraphs", "list"];
 /// What places a layer, which a layer inside an instance takes from its main.
 const PLACING: &[&str] = &["constraints", "child_layout", "layout"];
 
+/// What a scaling changes of a layer that each counterpart scales of its own.
+const SCALED: &[&str] = &["fills", "strokes", "stroke", "effects", "child_layout", "layout", "grids", "guides"];
+
 /// Lists whose items an edit changes field by field when the counterpart's list is like the edited
 /// layer's (as long, each changed item of the same kind); otherwise the list goes over whole.
 const LISTS: &[&str] = &["fills", "strokes", "effects", "grids"];
@@ -95,7 +98,6 @@ impl Change {
 
 /// What goes to one counterpart.
 struct Plan {
-    edited: NodeId,
     twin: NodeId,
     /// The changed fields.
     changes: Vec<Change>,
@@ -265,7 +267,7 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
             changes.retain(|c| !(TEXT_RANGES.contains(&c.key()) || text_link(c)));
         }
         if edit.scaled.is_some() {
-            changes.retain(|c| !["fills", "strokes"].contains(&c.key()));
+            changes.retain(|c| !SCALED.contains(&c.key()));
         }
         // Geometry that follows from something else stays each layer's own: new characters lay a
         // text out anew, an edited path refits a vector's box, a parent's resize places its
@@ -304,7 +306,6 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
             // over to still takes the typing.
             if let Some(twin) = find(before, *other, &path).filter(|t| text.is_some() || !edited.contains(t)) {
                 plans.push(Plan {
-                    edited: *id,
                     twin,
                     changes: changes.clone(),
                     moved,
@@ -330,7 +331,7 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
         // A counterpart inside an instance takes only what an instance overrides: the edit without
         // the move and placing, or nothing.
         let unplaced: Vec<Change> = p.changes.iter().filter(|c| !PLACING.contains(&c.key())).cloned().collect();
-        let taken = [(p.changes.clone(), p.moved), (unplaced, None)].into_iter().any(|(changes, moved)| {
+        let taken = [(p.changes.clone(), p.moved, true), (unplaced, None, false)].into_iter().any(|(changes, moved, placed)| {
             *doc = snapshot.clone();
             let mut n = apply(&orig, &changes, p.fills);
             if let (Some(chars), NodeKind::Text(t)) = (&p.typed, &mut n.kind) {
@@ -355,7 +356,7 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
                 let _ = crate::cmd::props::apply("node.set", doc, twin, props);
             }
             if let Some(scaled) = edit.scaled {
-                scale_counterpart_details(doc, before, twin, p.edited, scaled);
+                scale_counterpart_details(doc, before, twin, placed, scaled);
             }
             for (field, sid) in &p.styles {
                 apply_style(doc, twin, field, sid.as_deref(), edit.applied);

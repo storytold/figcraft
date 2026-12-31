@@ -798,38 +798,66 @@ fn the_tiles_of_a_shape_beside_a_text_grow_evenly() {
     assert!(was_rounded, "no text ended off the factor");
 }
 
-/// #4286: with the variants edited together, each corner, point, side and edge of a match keeps what it has of its own: the
-/// radii and weights grow with the match, whatever the scaled layer's are.
+/// #4286: with the variants edited together, a match scales the radii, weights, shadows and spacing that it has itself, by the
+/// same factor: a value it has for one corner, point, side or edge isn't lost to the scaled layer's.
 #[test]
-fn the_radii_and_weights_of_a_match_stay_its_own() {
+fn a_match_scales_the_lengths_it_has_itself() {
+    use figcraft_doc::{EffectKind, SegmentStroke};
     let lengths = |s: &Session, id: NodeId| {
         let n = s.doc().unwrap().node(id).unwrap();
-        let NodeKind::Vector { network } = &n.kind else { return [n.corners.radii.to_vec(), n.stroke.sides.unwrap().to_vec()].concat() };
-        let edges = network.segments.iter().filter_map(|edge| edge.stroke?.weight);
-        network.vertices.iter().map(|v| v.radius).chain(edges).collect()
+        let mut all = [&n.corners.radii[..], &n.stroke.dashes, &[n.stroke.weight]].concat();
+        all.extend(n.stroke.sides.into_iter().flatten());
+        all.extend(n.effects.iter().map(|effect| match &effect.kind {
+            EffectKind::DropShadow(shadow) => shadow.radius,
+            other => panic!("no shadow: {other:?}"),
+        }));
+        all.extend(n.layout.iter().flat_map(|layout| [&layout.padding[..], &[layout.gap]].concat()));
+        all.extend(n.child_layout.max_w);
+        if let NodeKind::Vector { network } = &n.kind {
+            all.extend(network.vertices.iter().map(|v| v.radius));
+            all.extend(network.segments.iter().filter_map(|edge| edge.stroke?.weight));
+        }
+        all
     };
-    let places = [("alone", 2.0), ("filling a frame", 2.0), ("in a frame", 1.0)];
-    for (flattened, (place, growth)) in [false, true].into_iter().flat_map(|flattened| places.map(|place| (flattened, place))) {
+    let kinds = ["rectangle", "vector", "frame"];
+    let places = ["alone", "in a frame", "filling a frame", "itself filling a frame"];
+    for (kind, place) in kinds.into_iter().flat_map(|kind| places.map(|place| (kind, place))) {
         let mut s = Session::new();
-        let layers = [0, 1000].map(|x| {
-            let shape = rect(&mut s, f64::from(x), 0.0, 80.0, 40.0);
-            let art = if flattened { id_of(&ex(&mut s, "vector.flatten", json!({"ids": [shape]}))["id"]).unwrap() } else { shape };
-            ex(&mut s, "node.set", json!({"id": art, "props": {"name": "Art", "cornerRadius": 5}}));
-            let n = s.doc_mut().unwrap().get_mut(art).unwrap();
-            let own = if x == 0 { 5.0 } else { 0.0 };
-            if let NodeKind::Vector { network } = &mut n.kind {
-                network.vertices[0].radius = own;
-                network.segments[0].stroke = Some(figcraft_doc::SegmentStroke { weight: Some(own + 1.0), color: None });
-            } else {
-                n.corners.radii[0] = own;
-                n.stroke.sides = Some([own, 1.0, 1.0, 1.0]);
+        // The match has other lengths, and no radius or weight in one place.
+        let layers = [(0, 5.0, 5.0), (1000, 3.0, 0.0)].map(|(x, length, one)| {
+            let frame_of =
+                |s: &mut Session, w: i32, h: i32| id_of(&ex(s, "frame.create", json!({"x": x, "y": 0, "width": w, "height": h}))["id"]).unwrap();
+            let art = match kind {
+                "frame" => frame_of(&mut s, 80, 40),
+                _ => rect(&mut s, f64::from(x), 0.0, 80.0, 40.0),
+            };
+            let art = if kind == "vector" { id_of(&ex(&mut s, "vector.flatten", json!({"ids": [art]}))["id"]).unwrap() } else { art };
+            ex(&mut s, "node.set", json!({"id": art, "props": {"name": "Art", "cornerRadius": length}}));
+            ex(&mut s, "effect.add", json!({"ids": [art], "type": "dropShadow"}));
+            if kind == "frame" {
+                ex(&mut s, "node.set", json!({"id": art, "props": {"layout": "horizontal"}}));
             }
-            let [holder, frame] = [json!({"x": x, "y": 0, "width": 80, "height": 40}), json!({"x": x, "y": 0, "width": 300, "height": 300})]
-                .map(|frame| id_of(&ex(&mut s, "frame.create", frame)["id"]).unwrap());
+            let n = s.doc_mut().unwrap().get_mut(art).unwrap();
+            (n.stroke.weight, n.stroke.dashes) = (length, vec![length, 2.0 * length]);
+            n.child_layout.max_w = Some(100.0 + length);
+            if let EffectKind::DropShadow(shadow) = &mut n.effects[0].kind {
+                shadow.radius = length;
+            }
+            if let Some(layout) = &mut n.layout {
+                (layout.padding, layout.gap) = ([one, length, length, length], length);
+            }
+            if let NodeKind::Vector { network } = &mut n.kind {
+                network.vertices[0].radius = one;
+                network.segments[0].stroke = Some(SegmentStroke { weight: Some(one + 1.0), color: None });
+            } else {
+                n.corners.radii[0] = one;
+                n.stroke.sides = Some([one, length, length, length]);
+            }
+            let (holder, frame) = (frame_of(&mut s, 80, 40), frame_of(&mut s, 300, 300));
             ex(&mut s, "node.set", json!({"id": holder, "props": {"name": "Holder"}}));
             ex(&mut s, "node.reparent", json!({"ids": [art], "parent": holder}));
             ex(&mut s, "node.reparent", json!({"ids": [holder], "parent": frame}));
-            if place == "filling a frame" {
+            if place.ends_with("filling a frame") {
                 ex(&mut s, "node.set", json!({"id": holder, "props": {"layout": "horizontal"}}));
                 ex(&mut s, "node.set", json!({"id": art, "props": {"sizingH": "fill", "sizingV": "fill"}}));
             }
@@ -838,13 +866,13 @@ fn the_radii_and_weights_of_a_match_stay_its_own() {
         ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(.., variant)| variant)}));
         ex(&mut s, "component.multiEditVariants", json!({}));
         let before = layers.map(|(art, ..)| lengths(&s, art));
-        let scaled = if place == "alone" { layers[0].0 } else { layers[0].1 };
+        let scaled = if ["alone", "itself filling a frame"].contains(&place) { layers[0].0 } else { layers[0].1 };
         ex(&mut s, "transform.scale", json!({"ids": [scaled], "factor": 2}));
         let after = layers.map(|(art, ..)| lengths(&s, art));
-        for i in [0, 1] {
-            let k = if i == 0 { 2.0 } else { growth };
-            let grew = after[i].iter().zip(&before[i]).all(|(a, b)| near(*a, k * b));
-            assert!(grew, "{place}, flattened {flattened}, variant {i}: {:?} to {:?}", before[i], after[i]);
+        for (variant, (after, before)) in after.iter().zip(&before).enumerate() {
+            assert_eq!(after.len(), before.len(), "{kind}, {place}, variant {variant}");
+            let grew = after.iter().zip(before).all(|(a, b)| near(*a, 2.0 * b));
+            assert!(grew, "{kind}, {place}, variant {variant}: {before:?} to {after:?}");
         }
     }
 }

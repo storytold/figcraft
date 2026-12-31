@@ -5,7 +5,6 @@ use std::collections::{BTreeSet, HashMap};
 use figcraft_color::{ImageScaleMode, Paint, PaintKind};
 use figcraft_doc::{
     Document, EffectKind, LetterSpacing, LineHeight, Node, NodeId, NodeKind, RegionPaintSpace, Sizing, TextAutoResize, TextData, TextStyle,
-    VectorNetwork,
 };
 use figcraft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
@@ -574,7 +573,7 @@ pub(crate) fn scale_with_patterns(
         None => scaled.collect(),
     };
     let nodes = || reached.iter().filter_map(|i| before.node(*i));
-    if nodes().any(|n| has_tiles(n) || (variants.is_some() && has_side_lengths(n))) {
+    if nodes().any(has_tiles) {
         let source = |paint: &Paint| match &paint.kind {
             PaintKind::Pattern(pattern) => Some(NodeId(pattern.source)),
             _ => None,
@@ -630,69 +629,10 @@ pub(crate) fn scale_node_among(doc: &mut Document, id: NodeId, scaling: &Scaling
         if let NodeKind::Vector { network } = &mut n.kind {
             // Resizing the box alone uses `network.scale` and keeps radii and explicit edge weights.
             network.scale(k, k);
-            network.vertices.iter_mut().for_each(|v| v.radius *= k);
-            scale_edge_weights(network, k);
         }
         scale_tiles(n, &spaces, [k; 2], tiles_growth, scaling);
-        let cl = &mut n.child_layout;
-        for v in [&mut cl.min_w, &mut cl.max_w, &mut cl.min_h, &mut cl.max_h].into_iter().flatten() {
-            *v *= k;
-        }
-        for g in &mut n.grids {
-            g.size *= k;
-            g.gutter *= k;
-            g.offset *= k;
-        }
-        for g in &mut n.guides {
-            g.offset *= k;
-        }
-        n.stroke.weight *= k;
-        if let Some(sides) = n.stroke.sides.as_mut() {
-            for v in sides.iter_mut() {
-                *v *= k;
-            }
-        }
-        for d in &mut n.stroke.dashes {
-            *d *= k;
-        }
-        n.corners.radii = n.corners.radii.map(|r| r * k);
-        for e in &mut n.effects {
-            match &mut e.kind {
-                EffectKind::DropShadow(sh) | EffectKind::InnerShadow(sh) => {
-                    sh.radius *= k;
-                    sh.spread *= k;
-                    sh.offset = (sh.offset.0 * k, sh.offset.1 * k);
-                }
-                EffectKind::LayerBlur(b) | EffectKind::BackgroundBlur(b) => *b = b.scaled(k),
-                EffectKind::Noise(nz) => {
-                    nz.size *= k;
-                    nz.size_y = nz.size_y.map(|v| v * k);
-                }
-                EffectKind::Texture(t) => {
-                    t.size *= k;
-                    t.size_y = t.size_y.map(|v| v * k);
-                    t.radius *= k;
-                }
-                EffectKind::Glass(g) => {
-                    g.depth *= k;
-                    // From the frost it draws with (an older file's past 100 draws at 100).
-                    g.frost = (g.sanitized().frost * k).min(figcraft_doc::Glass::MAX_FROST);
-                }
-                EffectKind::Shader(s) => {
-                    // From the period it draws with (a stored one past the range draws at its end).
-                    let (lo, hi) = figcraft_doc::Shader::SCALE_RANGE;
-                    s.scale = (s.sanitized().scale * k).clamp(lo, hi);
-                }
-            }
-        }
-        if let Some(l) = n.layout.as_mut() {
-            l.gap *= k;
-            l.cross_gap *= k;
-            l.padding = l.padding.map(|x| x * k);
-            for t in l.column_tracks.iter_mut().chain(l.row_tracks.iter_mut()).filter(|t| t.sizing == Sizing::Fixed) {
-                t.value *= k;
-            }
-        }
+        scale_lengths(n, k);
+        scale_layout_lengths(n, k);
         if let NodeKind::Text(t) = &mut n.kind {
             let scale = |st: &mut TextStyle| {
                 st.font_size *= k;
@@ -740,6 +680,79 @@ pub(crate) fn scale_node_among(doc: &mut Document, id: NodeId, scaling: &Scaling
     Ok(())
 }
 
+/// Scale the lengths that a layer is drawn with: its stroke's, its corners', its effects', and those that a vector's points
+/// and edges have of their own.
+fn scale_lengths(n: &mut Node, k: f64) {
+    n.stroke.weight *= k;
+    if let Some(sides) = n.stroke.sides.as_mut() {
+        for v in sides.iter_mut() {
+            *v *= k;
+        }
+    }
+    for d in &mut n.stroke.dashes {
+        *d *= k;
+    }
+    n.corners.radii = n.corners.radii.map(|r| r * k);
+    for e in &mut n.effects {
+        match &mut e.kind {
+            EffectKind::DropShadow(sh) | EffectKind::InnerShadow(sh) => {
+                sh.radius *= k;
+                sh.spread *= k;
+                sh.offset = (sh.offset.0 * k, sh.offset.1 * k);
+            }
+            EffectKind::LayerBlur(b) | EffectKind::BackgroundBlur(b) => *b = b.scaled(k),
+            EffectKind::Noise(nz) => {
+                nz.size *= k;
+                nz.size_y = nz.size_y.map(|v| v * k);
+            }
+            EffectKind::Texture(t) => {
+                t.size *= k;
+                t.size_y = t.size_y.map(|v| v * k);
+                t.radius *= k;
+            }
+            EffectKind::Glass(g) => {
+                g.depth *= k;
+                // From the frost it draws with (an older file's past 100 draws at 100).
+                g.frost = (g.sanitized().frost * k).min(figcraft_doc::Glass::MAX_FROST);
+            }
+            EffectKind::Shader(s) => {
+                // From the period it draws with (a stored one past the range draws at its end).
+                let (lo, hi) = figcraft_doc::Shader::SCALE_RANGE;
+                s.scale = (s.sanitized().scale * k).clamp(lo, hi);
+            }
+        }
+    }
+    if let NodeKind::Vector { network } = &mut n.kind {
+        network.vertices.iter_mut().for_each(|v| v.radius *= k);
+        let weights = network.segments.iter_mut().filter_map(|edge| edge.stroke.as_mut()?.weight.as_mut());
+        weights.for_each(|weight| *weight *= k);
+    }
+}
+
+/// Scale the lengths that a layer lays out with: the limits of its size, its spacing, and its grids and guides.
+fn scale_layout_lengths(n: &mut Node, k: f64) {
+    let cl = &mut n.child_layout;
+    for v in [&mut cl.min_w, &mut cl.max_w, &mut cl.min_h, &mut cl.max_h].into_iter().flatten() {
+        *v *= k;
+    }
+    for g in &mut n.grids {
+        g.size *= k;
+        g.gutter *= k;
+        g.offset *= k;
+    }
+    for g in &mut n.guides {
+        g.offset *= k;
+    }
+    if let Some(l) = n.layout.as_mut() {
+        l.gap *= k;
+        l.cross_gap *= k;
+        l.padding = l.padding.map(|x| x * k);
+        for t in l.column_tracks.iter_mut().chain(l.row_tracks.iter_mut()).filter(|t| t.sizing == Sizing::Fixed) {
+            t.value *= k;
+        }
+    }
+}
+
 /// The paint spaces of a vector's regions.
 fn paint_spaces(n: &Node) -> Vec<Option<RegionPaintSpace>> {
     let NodeKind::Vector { network } = &n.kind else { return Vec::new() };
@@ -785,42 +798,37 @@ fn has_tiles(n: &Node) -> bool {
     })
 }
 
-/// Whether a layer has corners, points, sides or edges with a radius or weight of their own.
-fn has_side_lengths(n: &Node) -> bool {
-    let has_radii = n.corners.radii.iter().any(|radius| *radius != 0.0);
-    let NodeKind::Vector { network } = &n.kind else { return has_radii || n.stroke.sides.is_some() };
-    has_radii || network.vertices.iter().any(|v| v.radius != 0.0) || network.segments.iter().any(|edge| edge.stroke.is_some())
-}
-
 /// The fills that characters, and a mention among them, have of their own.
 fn own_fills(style: &mut TextStyle) -> [Option<&mut Vec<Paint>>; 2] {
     [style.fills.as_mut(), style.mention.as_mut().and_then(|m| m.fills.as_mut())]
 }
 
-/// Scale the tiles that `id`, the counterpart in another variant of the `scaled` layer, had `before` as much as it grows,
-/// and each radius and weight that its corners, points, sides and edges had.
-pub(crate) fn scale_counterpart_details(doc: &mut Document, before: &Document, id: NodeId, scaled: NodeId, scaling: &Scaling) {
+/// Scale what `id`, the counterpart in another variant of a scaled layer, had `before`: its tiles as much as it grows, and
+/// its lengths as the scaled layer's; those it lays out with where it is `placed` by itself.
+pub(crate) fn scale_counterpart_details(doc: &mut Document, before: &Document, id: NodeId, placed: bool, scaling: &Scaling) {
     let (Some(was), Some(n)) = (before.node(id), doc.node_mut(id)) else { return };
     // A text's tiles go by its font size, which its box is rounded from.
     let grown = match (was.kind.text(), n.kind.text()) {
         (Some(old), Some(new)) => font_growth(&old.style, &new.style),
         _ => scaling.tiles_growth(was),
     };
-    // The scaled layer's own radii and weights get `k` times their size, even where its frame holds its size.
-    let lengths_grown = if scaling.by_k.contains(&scaled) { grown } else { scaling.k };
-    // From the paints it had, as several scaled layers can have the same counterpart.
+    // From what it had, as several scaled layers can have the same counterpart.
     (n.fills, n.strokes) = (was.fills.clone(), was.strokes.clone());
-    n.corners.radii = was.corners.radii.map(|radius| radius * lengths_grown);
-    n.stroke.sides = was.stroke.sides.map(|sides| sides.map(|weight| weight * lengths_grown));
+    (n.stroke, n.corners.radii, n.effects) = (was.stroke.clone(), was.corners.radii, was.effects.clone());
     match (&mut n.kind, &was.kind) {
         (NodeKind::Vector { network }, NodeKind::Vector { network: old }) => {
             network.regions.iter_mut().zip(&old.regions).for_each(|(region, old)| region.fills.clone_from(&old.fills));
-            network.vertices.iter_mut().zip(&old.vertices).for_each(|(v, old)| v.radius = old.radius * lengths_grown);
+            network.vertices.iter_mut().zip(&old.vertices).for_each(|(v, old)| v.radius = old.radius);
             network.segments.iter_mut().zip(&old.segments).for_each(|(edge, old)| edge.stroke = old.stroke);
-            scale_edge_weights(network, lengths_grown);
         }
         (NodeKind::Text(text), NodeKind::Text(old)) => scale_character_tiles(text, old, scaling),
         _ => {}
+    }
+    scale_lengths(n, scaling.k);
+    if placed {
+        (n.child_layout, n.layout) = (was.child_layout.clone(), was.layout.clone());
+        (n.grids, n.guides) = (was.grids.clone(), was.guides.clone());
+        scale_layout_lengths(n, scaling.k);
     }
     let now = [grown_side(was.width, n.width), grown_side(was.height, n.height)].map(|side| side.unwrap_or(1.0));
     scale_tiles(n, &paint_spaces(was), now, grown, scaling);
@@ -884,12 +892,6 @@ fn scale_tile(paint: &mut PaintKind, k: f64, scaling: &Scaling, fixed_space: boo
         }
         _ => {}
     }
-}
-
-/// Scale the weights that edges of a vector have of their own.
-fn scale_edge_weights(network: &mut VectorNetwork, k: f64) {
-    let weights = network.segments.iter_mut().filter_map(|edge| edge.stroke.as_mut()?.weight.as_mut());
-    weights.for_each(|weight| *weight *= k);
 }
 
 fn scale_range_error() -> crate::EngineError {
