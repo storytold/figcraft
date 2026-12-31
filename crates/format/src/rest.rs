@@ -2020,7 +2020,10 @@ pub(crate) fn network(v: &Value) -> Option<VectorNetwork> {
     let coord = |x: f64| x.is_finite() && x.abs() <= MAX_COORD;
     let fits = net.vertices.len() + net.segments.len() + entries <= MAX_PATH_ELEMENTS
         && net.vertices.iter().all(|p| coord(p.x) && coord(p.y) && coord(p.radius))
-        && net.segments.iter().all(|s| [s.ta.0, s.ta.1, s.tb.0, s.tb.1].into_iter().all(coord));
+        && net.segments.iter().all(|s| {
+            [s.ta.0, s.ta.1, s.tb.0, s.tb.1].into_iter().all(coord)
+                && s.stroke.and_then(|stroke| stroke.weight).is_none_or(|weight| (0.0..=MAX_SIZE).contains(&weight))
+        });
     if !fits {
         return None;
     }

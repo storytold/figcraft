@@ -662,8 +662,14 @@ fn scale_network(
             space.transform *= Affine::scale(1.0 / k);
         }
     }
+    // Resizing the box alone uses `network.scale` and keeps radii and explicit edge weights.
     for v in &mut network.vertices {
         v.radius *= k;
+    }
+    for edge in &mut network.segments {
+        if let Some(weight) = edge.stroke.as_mut().and_then(|s| s.weight.as_mut()) {
+            *weight *= k;
+        }
     }
 }
 

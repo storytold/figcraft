@@ -335,6 +335,29 @@ fn a_ring_splits_once_the_shape_that_fills_it_is_hidden() {
     }
 }
 
+#[test]
+fn split_preserves_strokes_when_reversing_a_two_segment_loop() {
+    use figcraft_doc::SegmentStroke;
+
+    let mut s = Session::new();
+    // The line and the curve share both endpoints. Splitting off the square turns both edges round.
+    let path = "M30 20V80Q100 50 30 20Z M110 0H130V20H110Z";
+    let v = id(&run(&mut s, "vector.create", json!({"path": path}))["id"]);
+    let NodeKind::Vector { network } = &mut s.doc_mut().unwrap().node_mut(v).unwrap().kind else { panic!("a vector") };
+    network.segments[0].stroke = Some(SegmentStroke { color: Some(figcraft_color::Color::new(0.8, 0.1, 0.4, 0.5)), weight: None });
+    network.segments[1].stroke = Some(SegmentStroke { color: None, weight: Some(5.0) });
+    let original = [network.segments[0], network.segments[1]];
+
+    let split = run(&mut s, "vector.split", json!({"ids": [v]}));
+    let piece = s.doc().unwrap().node(id(&split["ids"][0])).unwrap();
+    let NodeKind::Vector { network } = &piece.kind else { panic!("a vector") };
+    assert_eq!(network.segments.len(), original.len());
+    for (before, after) in original.iter().zip(&network.segments) {
+        assert_eq!((after.a, after.b, after.ta, after.tb), (before.b, before.a, before.tb, before.ta));
+        assert_eq!(after.stroke, before.stroke);
+    }
+}
+
 /// A shape with a hole of two segments splits, and one whose inner outline is filled stays whole: as it is drawn, flattened
 /// or not, with sharp or rounded corners. A piece of its own beside it leaves the hole in its shape.
 #[test]

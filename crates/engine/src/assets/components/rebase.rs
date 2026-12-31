@@ -1,5 +1,5 @@
-use super::diff::{diff_groups, rebound_groups, variable_groups};
-use super::instances::{field_group, path_map};
+use super::diff::{diff_groups, rebound_groups, same_explicit_weights, variable_groups};
+use super::instances::{drawn_scale, field_group, path_map};
 use super::{BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeId, NodeKind, default_instance_name, holds_content};
 
 /// Bounded source and parent lookups while a rebase reads an unchanged document.
@@ -191,6 +191,7 @@ pub fn rebase_instance_with(doc: &mut Document, inst: NodeId, mains: &mut MainPa
         diff_groups(a, b).into_iter().filter(|g| !matches!(*g, "size" | "position")).map(str::to_string).collect()
     };
     let mut updates = Vec::new();
+    let mut unscaled_weights = Vec::new();
     let mut sources = RebaseSources::new(doc);
     let root_owners = sources.owners(inst).unwrap_or_default();
     let placed_source = sources.placed(inst, &root_owners);
@@ -217,6 +218,11 @@ pub fn rebase_instance_with(doc: &mut Document, inst: NodeId, mains: &mut MainPa
             bound.extend(variable_groups(n, m));
             overrides.extend(value_groups(m, n).into_iter().filter(|g| !bound.contains(&g.as_str())));
             overrides.extend(rebound_groups(n, m).into_iter().map(str::to_string));
+            // A box resize leaves edge weights alone. An equal, nonzero
+            // weight is still an override if the rebuild will scale the main.
+            if !overrides.contains("segmentStrokes") && same_explicit_weights(n, m) {
+                unscaled_weights.push(*id);
+            }
             if matches!((&m.kind, &n.kind), (NodeKind::Instance { component: a, .. }, NodeKind::Instance { component: b, .. }) if a != b) {
                 overrides.insert("component".into());
             }
@@ -255,6 +261,15 @@ pub fn rebase_instance_with(doc: &mut Document, inst: NodeId, mains: &mut MainPa
         if let Some(n) = doc.node_mut(id) {
             n.source = main;
             n.overrides = if main.is_some() { overrides } else { BTreeSet::new() };
+        }
+    }
+    // Imported layers can lack source ids until the loop above. Use the
+    // same scale inference as the rebuild, with all those links in place.
+    if !unscaled_weights.is_empty() && (drawn_scale(doc, inst, component) - 1.0).abs() > 1e-9 {
+        for id in unscaled_weights {
+            if let Some(n) = doc.node_mut(id) {
+                n.overrides.insert("segmentStrokes".into());
+            }
         }
     }
     if let Some(n) = doc.node_mut(inst) {
