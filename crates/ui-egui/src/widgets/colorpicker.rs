@@ -576,9 +576,14 @@ fn page_colors(app: &FigApp, ui: &Ui) -> Vec<Color> {
 /// Colour models the value row can show.
 const MODELS: [&str; 7] = ["Hex", "RGB", "HSL", "HSB", "LCH", "OKLCH", "CSS"];
 
-/// The model dropdown with its fields and the alpha field. Returns a new colour and whether the
-/// edit is done (false while a field is being scrubbed).
-fn model_fields(ui: &mut Ui, c: Color) -> Option<(Color, bool)> {
+/// The model dropdown with its fields and the alpha field. When editing a gradient stop, `scope`
+/// isolates field IDs per stop so a pending edit cannot spill onto another stop after switching.
+/// Returns a new colour and whether the edit is done (false while a field is being scrubbed).
+fn model_fields(ui: &mut Ui, c: Color, scope: Option<usize>) -> Option<(Color, bool)> {
+    let field_id = |base: &'static str| match scope {
+        Some(i) => Id::unique((base, "stop", i)),
+        None => Id::unique(base),
+    };
     let model_id = Id::unique("cp_model");
     let model: usize = ui.data(|d| d.get_temp(model_id)).unwrap_or(0).min(MODELS.len() - 1);
     let mut out: Option<Color> = None;
@@ -599,7 +604,11 @@ fn model_fields(ui: &mut Ui, c: Color) -> Option<(Color, bool)> {
         // `decimals` places shown; `step` is what a scrub or arrow moves by.
         let num = |ui: &mut Ui, id: &str, v: f64, w: f32, decimals: i32, step: f64| {
             let p = 10f64.powi(decimals);
-            match widgets::number_field(ui, Id::unique(("cp_f", id)), widgets::Lead::None, Some((v * p).round() / p), "", w, step) {
+            let fid = match scope {
+                Some(i) => Id::unique(("cp_f", "stop", i, id)),
+                None => Id::unique(("cp_f", id)),
+            };
+            match widgets::number_field(ui, fid, widgets::Lead::None, Some((v * p).round() / p), "", w, step) {
                 Some(widgets::FieldEdit::Set(x)) => Some((x, true)),
                 Some(widgets::FieldEdit::Scrub(x, end)) => Some((x, end)),
                 None => None,
@@ -625,7 +634,7 @@ fn model_fields(ui: &mut Ui, c: Color) -> Option<(Color, bool)> {
                 let Some(spec) = Polar::of(name) else { return };
                 // The values last shown or typed stay while the colour is theirs: a chroma lowered to
                 // fit sRGB, or a hue on a grey, isn't read back from the colour on the next frame.
-                let kept_id = Id::unique("cp_polar");
+                let kept_id = field_id("cp_polar");
                 let rgba = c.to_rgba8();
                 let vals = ui
                     .data(|d| d.get_temp::<(&'static str, [f64; 3], [u8; 4])>(kept_id))
@@ -655,19 +664,19 @@ fn model_fields(ui: &mut Ui, c: Color) -> Option<(Color, bool)> {
                 ui.data_mut(|d| d.insert_temp(kept_id, (name, kept, shown)));
             }
             "CSS" => {
-                if let Some(text) = widgets::text_field(ui, Id::unique("cp_css"), &c.to_css(), 152.0, "") {
+                if let Some(text) = widgets::text_field(ui, field_id("cp_css"), &c.to_css(), 152.0, "") {
                     out = Color::parse_css(&text);
                 }
             }
             _ => {
-                if let Some(h) = widgets::text_field(ui, Id::unique("cp_hex"), &c.to_hex(), 101.0, "") {
+                if let Some(h) = widgets::text_field(ui, field_id("cp_hex"), &c.to_hex(), 101.0, "") {
                     out = Color::from_hex_or_name(&h).map(|h| h.with_alpha(if h.a < 1.0 { h.a } else { c.a }));
                 }
             }
         }
         if MODELS.get(model) != Some(&"CSS") {
             let alpha = Some((f64::from(out.unwrap_or(c).a) * 100.0).round());
-            let edit = match widgets::number_field(ui, Id::unique("cp_a"), widgets::Lead::None, alpha, "%", if wide { 40.0 } else { 44.0 }, 1.0) {
+            let edit = match widgets::number_field(ui, field_id("cp_a"), widgets::Lead::None, alpha, "%", if wide { 40.0 } else { 44.0 }, 1.0) {
                 Some(widgets::FieldEdit::Set(v)) => Some((v, true)),
                 Some(widgets::FieldEdit::Scrub(v, end)) => Some((v, end)),
                 None => None,
@@ -838,8 +847,10 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, overlay: &SvContrastOverlay
     // A white line with a dark edge, seen on any hue and brightness.
     for line in overlay.lines {
         let points: Vec<_> = line.iter().map(|&(s, b)| pos2(rect.min.x + s * rect.width(), rect.min.y + (1.0 - b) * rect.height())).collect();
-        ui.painter().add(egui::Shape::line(points.clone(), Stroke::new(3.0, Color32::from_black_alpha(80))));
-        ui.painter().add(egui::Shape::line(points, Stroke::new(1.5, Color32::WHITE)));
+        for seg in widgets::rounded::clip_polyline_to_rounded_rect(&points, rect, SV_RADIUS) {
+            ui.painter().add(egui::Shape::line(seg.clone(), Stroke::new(3.0, Color32::from_black_alpha(80))));
+            ui.painter().add(egui::Shape::line(seg, Stroke::new(1.5, Color32::WHITE)));
+        }
     }
     ui.painter().rect_stroke(rect, CornerRadius::same(SV_RADIUS as u8), Stroke::new(1.0, Tokens::get(ui.ctx()).border), StrokeKind::Inside);
     let resp = ui.interact(rect, Id::unique("cp_sv"), Sense::click_and_drag());
@@ -1261,7 +1272,9 @@ fn bipolar_slider_key(ui: &Ui, v: &mut f32) {
 fn bipolar_slider(ui: &mut Ui, id: Id, v: &mut f32, width: f32, name: &str, t: &Tokens) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(vec2(width, widgets::FIELD_H), Sense::hover());
     let resp = ui.interact(rect, id, Sense::drag() | Sense::focusable_noninteractive());
-    crate::a11y::slider(&resp, name, Some(f64::from(*v)), -1.0, 1.0);
+    if let Some(next) = crate::a11y::slider_actions(&resp, name, f64::from(*v), -1.0, 1.0, 0.01) {
+        *v = ((next as f32) * 100.0).round() / 100.0;
+    }
     let track = Rect::from_center_size(rect.center(), vec2((width - 12.0).max(8.0), 4.0));
     let pointer =
         if resp.drag_stopped() { ui.input(|i| i.pointer.latest_pos()).or_else(|| resp.interact_pointer_pos()) } else { resp.interact_pointer_pos() };
@@ -1583,17 +1596,15 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
                 None => None,
             };
             if let Some((v, end)) = pos_edit {
-                let next = (v / 100.0).clamp(0.0, 1.0) as f32;
-                if let Some(st) = g.stops.get_mut(i)
-                    && (st.position - next).abs() > 1e-6
-                {
-                    st.position = next;
-                    sel = i;
+                let next_pos = (v / 100.0).clamp(0.0, 1.0) as f32;
+                if (next_pos - stop.position).abs() > 1e-6 {
+                    if let Some(st) = g.stops.get_mut(i) {
+                        st.position = next_pos;
+                    }
                     changed = true;
-                    done |= end;
-                } else if end {
-                    done = true;
                 }
+                done |= end;
+                sel = i;
             }
             // Swatch button (20pt) — opens/toggles the secondary colour-picker popover for this stop.
             let (sw_box, _) = ui.allocate_exact_size(vec2(20.0, widgets::FIELD_H), Sense::hover());
@@ -1635,10 +1646,10 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
                     if let Some(st) = g.stops.get_mut(i) {
                         st.color = next;
                     }
-                    sel = i;
                     changed = true;
                     done = true;
                 }
+                sel = i;
             }
             // Opacity % field (42pt).
             let alpha_name = trf("Opacity, stop {n}", &[("n", &stop_n)]);
@@ -1657,16 +1668,14 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
             };
             if let Some((v, end)) = alpha_edit {
                 let next_a = (v / 100.0).clamp(0.0, 1.0) as f32;
-                if let Some(st) = g.stops.get_mut(i)
-                    && (st.color.a - next_a).abs() > 1e-6
-                {
-                    st.color = st.color.with_alpha(next_a);
-                    sel = i;
+                if (next_a - stop.color.a).abs() > 1e-6 {
+                    if let Some(st) = g.stops.get_mut(i) {
+                        st.color = st.color.with_alpha(next_a);
+                    }
                     changed = true;
-                    done |= end;
-                } else if end {
-                    done = true;
                 }
+                done |= end;
+                sel = i;
             }
             // Remove stop button (24pt).
             ui.add_enabled_ui(can_remove, |ui| {
@@ -1810,7 +1819,11 @@ fn color_editor_body(
         done |= d;
     }
     // Colour model fields (Hex, RGB, HSL, HSB, LCH, OKLCH or CSS) + alpha.
-    if let Some((c, d)) = model_fields(ui, nc) {
+    let scope = match &paint.kind {
+        PaintKind::Gradient(_) => Some(ui.data(|d| d.get_temp::<usize>(sel_stop_id)).unwrap_or(0)),
+        _ => None,
+    };
+    if let Some((c, d)) = model_fields(ui, nc, scope) {
         if c.to_rgba8() != nc.to_rgba8() {
             nc = c;
             hsb = Hsb::from_color(nc);
@@ -2129,20 +2142,24 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
                 ui.add_space(BOTTOM_PAD);
             });
             if stop_closed || closed {
+                commit_pending_stop_edits(app, ctx, &target, &mut paint);
                 finish(app);
                 app.ui.stop_picker_anchor = None;
             } else if app.ui.picker.is_some() {
                 app.ui.stop_picker_popover = Some(stop_pop);
             }
         } else {
+            commit_pending_stop_edits(app, ctx, &target, &mut paint);
             finish(app);
             app.ui.stop_picker_anchor = None;
         }
     }
     if closed {
+        commit_pending_stop_edits(app, ctx, &target, &mut paint);
         set_image_pending(ctx, None);
         close(app);
     } else if pop.tab_clicked && crate::style_picker::open_for_paint(app, &target, pop.rect.min.y) {
+        commit_pending_stop_edits(app, ctx, &target, &mut paint);
         set_image_pending(ctx, None);
         if app.ui.stop_picker_popover.is_some() {
             finish(app);
@@ -2186,6 +2203,89 @@ pub fn close_if_open(app: &mut FigApp) -> bool {
     }
     close(app);
     true
+}
+
+/// Flush any unsubmitted text draft in a gradient stop's hex, CSS, opacity, or position fields
+/// before dismissing the picker or secondary stop popover on an outside press.
+fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &PickerTarget, paint: &mut Paint) {
+    let PaintKind::Gradient(g) = &mut paint.kind else {
+        return;
+    };
+    let sel_stop_id = stop_id();
+    let sel: usize = ctx.data(|d| d.get_temp(sel_stop_id)).unwrap_or(0).min(g.stops.len().saturating_sub(1));
+    let mut changed = false;
+
+    let take_draft = |id: Id| -> Option<String> {
+        let edit_id = id.with("editing");
+        let draft = ctx.data(|d| d.get_temp::<String>(edit_id))?;
+        ctx.data_mut(|d| {
+            d.remove::<String>(edit_id);
+        });
+        Some(draft)
+    };
+
+    for i in 0..g.stops.len() {
+        let Some(stop) = g.stops.get_mut(i) else { continue };
+        if let Some(h) = take_draft(Id::unique(("cp_stop_hex", i)))
+            && let Some(parsed) = Color::from_hex_or_name(&h)
+        {
+            let next = parsed.with_alpha(if parsed.a < 1.0 { parsed.a } else { stop.color.a });
+            if next.to_rgba8() != stop.color.to_rgba8() {
+                stop.color = next;
+                changed = true;
+            }
+        }
+        if let Some(pos_s) = take_draft(Id::unique(("cp_stop_pos", i)))
+            && let Ok(v) = pos_s.trim().trim_end_matches('%').trim().parse::<f64>()
+        {
+            let next_pos = (v / 100.0).clamp(0.0, 1.0) as f32;
+            if (next_pos - stop.position).abs() > 1e-6 {
+                stop.position = next_pos;
+                changed = true;
+            }
+        }
+        if let Some(a_s) = take_draft(Id::unique(("cp_stop_a", i)))
+            && let Ok(v) = a_s.trim().trim_end_matches('%').trim().parse::<f64>()
+        {
+            let next_a = (v / 100.0).clamp(0.0, 1.0) as f32;
+            if (next_a - stop.color.a).abs() > 1e-6 {
+                stop.color = stop.color.with_alpha(next_a);
+                changed = true;
+            }
+        }
+    }
+
+    if let Some(stop) = g.stops.get_mut(sel) {
+        if let Some(h) = take_draft(Id::unique(("cp_hex", "stop", sel)))
+            && let Some(parsed) = Color::from_hex_or_name(&h)
+        {
+            let next = parsed.with_alpha(if parsed.a < 1.0 { parsed.a } else { stop.color.a });
+            if next.to_rgba8() != stop.color.to_rgba8() {
+                stop.color = next;
+                changed = true;
+            }
+        }
+        if let Some(css) = take_draft(Id::unique(("cp_css", "stop", sel)))
+            && let Some(next) = Color::parse_css(&css)
+            && next.to_rgba8() != stop.color.to_rgba8()
+        {
+            stop.color = next;
+            changed = true;
+        }
+        if let Some(a_s) = take_draft(Id::unique(("cp_a", "stop", sel)))
+            && let Ok(v) = a_s.trim().trim_end_matches('%').trim().parse::<f64>()
+        {
+            let next_a = (v / 100.0).clamp(0.0, 1.0) as f32;
+            if (next_a - stop.color.a).abs() > 1e-6 {
+                stop.color = stop.color.with_alpha(next_a);
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        write(app, target, paint, false);
+    }
 }
 
 /// The colour picker closes (its X, a press outside it, Escape, or another popover took over):
@@ -2383,7 +2483,7 @@ fn paint_contrast_pair(painter: &egui::Painter, rect: Rect, fg: Color32, bg: Col
 /// The compact contrast bar above the colour area: dual-colour preview and ratio on the start,
 /// pass/fail badge and settings dropdown (Category + Level) on the end. Clicking a failing badge
 /// requests the nearest passing colour.
-fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, fg: Color, t: &Tokens) -> (bool, bool) {
+fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, _fg: Color, t: &Tokens) -> (bool, bool) {
     let contrast = app.session.doc().ok().and_then(|d| figcraft_engine::contrast::of_layer(d, id, at));
     let aaa = app.session.prefs.contrast_aaa;
     let level = if aaa { "AAA" } else { "AA" };
@@ -2400,7 +2500,7 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, fg
             let why =
                 trf("{level} needs {needed}:1 against {backdrop}", &[("level", &level), ("needed", &needed), ("backdrop", &c.backdrop.to_css_hex())]);
             let mark = if pass { (Icon::Check, t.icon) } else { (Icon::Close, t.danger) };
-            (Some((ratio, c.backdrop)), name, why, Some(mark))
+            (Some((ratio, c.color, c.backdrop)), name, why, Some(mark))
         }
         None => {
             let name = tr("Contrast: no solid color behind").to_string();
@@ -2427,9 +2527,9 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, fg
     let settings_was_open = ui.data(|d| d.get_temp::<bool>(settings_open_id)).unwrap_or(false);
     widgets::start_row(ui, 16.0, |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        if let Some((ratio, backdrop)) = &ratio_num {
+        if let Some((ratio, fg_used, backdrop)) = &ratio_num {
             let (disc, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-            paint_contrast_pair(ui.painter(), disc, doc_c32(ui.ctx(), fg), doc_c32(ui.ctx(), *backdrop), t.border);
+            paint_contrast_pair(ui.painter(), disc, doc_c32(ui.ctx(), *fg_used), doc_c32(ui.ctx(), *backdrop), t.border);
             let num_g = ui.painter().layout_no_wrap(ratio.clone(), regular(12.0), t.text);
             let suf_g = ui.painter().layout_no_wrap(" : 1".to_string(), regular(12.0), t.text_secondary);
             let total_w = num_g.size().x + suf_g.size().x;

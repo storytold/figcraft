@@ -1850,7 +1850,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             commit_edit(app, e);
         }
         if matches!(app.ui.picker, Some(PickerTarget::Style { .. })) {
-            app.ui.picker = None;
+            crate::colorpicker::close(app);
         }
         ctx.data_mut(|d| {
             d.remove::<(String, String)>(binding_return_id());

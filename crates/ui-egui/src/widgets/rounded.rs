@@ -92,6 +92,66 @@ fn lerp_vertex(a: Vertex, b: Vertex, t: f32) -> Vertex {
     Vertex { pos: a.pos.lerp(b.pos, t), uv: a.uv.lerp(b.uv, t), color: lerp_color(a.color, b.color, t) }
 }
 
+/// Clip a polyline against the rounded rectangle `(rect, radius)` using Cyrus-Beck segment
+/// clipping, returning contiguous runs that stay inside the rounded boundary.
+pub(crate) fn clip_polyline_to_rounded_rect(points: &[Pos2], rect: Rect, radius: f32) -> Vec<Vec<Pos2>> {
+    if points.len() < 2 || !rect.is_positive() {
+        return Vec::new();
+    }
+    let clip = rounded_rect_points(rect, radius);
+    if clip.len() < 3 {
+        return Vec::new();
+    }
+    let mut runs: Vec<Vec<Pos2>> = Vec::new();
+    for seg in points.windows(2) {
+        let p0 = seg[0];
+        let p1 = seg[1];
+        let mut t0 = 0.0f32;
+        let mut t1 = 1.0f32;
+        let mut visible = true;
+        for i in 0..clip.len() {
+            let a = clip[i];
+            let b = clip[(i + 1) % clip.len()];
+            let d0 = signed_inside(a, b, p0);
+            let d1 = signed_inside(a, b, p1);
+            if d0 < 0.0 && d1 < 0.0 {
+                visible = false;
+                break;
+            }
+            if d0 < 0.0 || d1 < 0.0 {
+                let denom = d0 - d1;
+                if denom.abs() > 1e-12 {
+                    let t = (d0 / denom).clamp(0.0, 1.0);
+                    if d0 < 0.0 {
+                        t0 = t0.max(t);
+                    } else {
+                        t1 = t1.min(t);
+                    }
+                    if t0 > t1 {
+                        visible = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !visible {
+            continue;
+        }
+        let q0 = p0.lerp(p1, t0);
+        let q1 = p0.lerp(p1, t1);
+        if q0.distance_sq(q1) <= 1e-8 {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run) if run.last().is_some_and(|prev| prev.distance_sq(q0) <= 1e-6) => {
+                run.push(q1);
+            }
+            _ => runs.push(vec![q0, q1]),
+        }
+    }
+    runs
+}
+
 /// Clip a convex polygon of positions against a clockwise convex clip polygon using
 /// Sutherland-Hodgman clipping.
 pub(crate) fn clip_rect_against_poly(cell: Rect, clip: &[Pos2]) -> Vec<Pos2> {
@@ -376,5 +436,23 @@ mod tests {
             let shapes = shapes_from(|p| crate::widgets::paint_swatch(p, bounds, paint));
             assert_shapes_within_rounded_rect(&shapes, bounds, 2.0);
         }
+    }
+
+    #[test]
+    fn polyline_across_rounded_corners_is_clipped_inside() {
+        let bounds = Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 100.0));
+        let r = 12.0;
+        let line = [pos2(0.0, 12.0), pos2(12.0, 12.0), pos2(12.0, 0.0), pos2(50.0, 50.0), pos2(108.0, 108.0)];
+        let runs = clip_polyline_to_rounded_rect(&line, bounds, r);
+        assert!(!runs.is_empty());
+        for run in &runs {
+            assert!(run.len() >= 2);
+            for p in run {
+                assert!(point_in_rounded_rect(*p, bounds, r), "polyline point {p:?} escaped rounded rect");
+            }
+        }
+        // A line strictly across the clipped-off top-left corner yields nothing.
+        let outside = [pos2(10.0, 11.0), pos2(11.0, 10.0)];
+        assert!(clip_polyline_to_rounded_rect(&outside, bounds, r).is_empty());
     }
 }
