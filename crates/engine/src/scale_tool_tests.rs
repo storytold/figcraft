@@ -281,33 +281,35 @@ fn scale_node_scales_vector_point_corner_radius() {
     }
 }
 
+/// How the tiles of the last region's paints lie in a layer: (from tile to layer, the space between two there).
+fn tiles_of(s: &Session, id: NodeId) -> Vec<f64> {
+    use figcraft_color::PaintKind;
+    use figcraft_geom::Affine;
+    let doc = s.doc().unwrap();
+    let n = doc.node(id).unwrap();
+    let NodeKind::Vector { network } = &n.kind else { panic!("not a vector") };
+    let region = network.regions.last().unwrap();
+    let space = region.paint_frame(n.width, n.height).2;
+    let paints = region.fills.as_ref().unwrap_or(&n.fills).iter();
+    let lies = paints.flat_map(|paint| {
+        let (tile, spacing) = match &paint.kind {
+            PaintKind::Image(img) => (Affine::new(img.tile_transform) * Affine::scale(img.scale), 0.0),
+            PaintKind::Pattern(p) => {
+                let source = doc.node(NodeId(p.source)).unwrap();
+                (Affine::scale_non_uniform(p.scale * source.width, p.scale * source.height), p.spacing.0)
+            }
+            other => panic!("no tiles: {other:?}"),
+        };
+        (space * tile).as_coeffs().into_iter().chain([space.as_coeffs()[0] * spacing])
+    });
+    lies.collect()
+}
+
 /// #4286: a flattened shape's tiles grow with it exactly once: tiled images, and patterns whether their source grows too
 /// or not, in fills of the region's own or the layer's.
 #[test]
 fn scaling_a_flattened_shape_scales_its_tiles_once() {
     use figcraft_color::{ImageScaleMode, Paint, PaintKind, PatternPaint};
-    use figcraft_geom::Affine;
-    // How the tiles of the last region's paints lie in the layer: (from tile to layer, the space between two there).
-    let tiles_of = |s: &Session, id: NodeId| {
-        let doc = s.doc().unwrap();
-        let n = doc.node(id).unwrap();
-        let NodeKind::Vector { network } = &n.kind else { panic!("not a vector") };
-        let region = network.regions.last().unwrap();
-        let space = region.paint_frame(n.width, n.height).2;
-        let paints = region.fills.as_ref().unwrap_or(&n.fills).iter();
-        let lies = paints.flat_map(|paint| {
-            let (tile, spacing) = match &paint.kind {
-                PaintKind::Image(img) => (Affine::new(img.tile_transform) * Affine::scale(img.scale), 0.0),
-                PaintKind::Pattern(p) => {
-                    let source = doc.node(NodeId(p.source)).unwrap();
-                    (Affine::scale_non_uniform(p.scale * source.width, p.scale * source.height), p.spacing.0)
-                }
-                other => panic!("no tiles: {other:?}"),
-            };
-            (space * tile).as_coeffs().into_iter().chain([space.as_coeffs()[0] * spacing])
-        });
-        lies.collect::<Vec<_>>()
-    };
     // Beside a solid, the regions keep fills of their own.
     let cases = [
         "image",
@@ -555,5 +557,65 @@ fn a_pattern_scales_by_what_its_source_leaves() {
         ex(&mut s, "transform.scale", json!({"ids": [flat, other], "factor": 2}));
         let tile = scale_of(&s, flat) * s.doc().unwrap().node(source).unwrap().width;
         assert!(near(tile, 16.0), "editing {editing}: {tile}");
+    }
+}
+
+/// #4286: with the variants edited together, the matching flattened shape of another variant grows with the scaled one, and
+/// its tiles once, whatever size it had, with rounded points and in a group too.
+#[test]
+fn scaling_a_flattened_shape_scales_its_match_in_another_variant() {
+    use figcraft_color::{ImageScaleMode, Paint, PaintKind, PatternPaint};
+    let fills = ["image", "pattern", "image and pattern"].into_iter().flat_map(|fills| [false, true].map(|with_source| (fills, with_source)));
+    let ways = fills.flat_map(|way| [(way, 2.0, false), (way, 1.3, false), (way, 2.0, true)]);
+    let ways = ways.flat_map(|way| ["alone", "rounded", "in a group"].map(|place| (way, place)));
+    for ((((tiles, with_source), factor, by_dragging), place), match_width) in ways.flat_map(|way| [(way, 80), (way, 100)]) {
+        let mut s = Session::new();
+        let source = rect(&mut s, 500.0, 0.0, 8.0, 8.0);
+        let image = Paint::image("picture", ImageScaleMode::Tile);
+        let pattern = Paint { kind: PaintKind::Pattern(PatternPaint { spacing: (3.0, 0.0), ..PatternPaint::new(source.0) }), ..image.clone() };
+        let paints = [("image", image), ("pattern", pattern)].into_iter().filter(|(name, _)| tiles.contains(name));
+        let paints: Vec<Paint> = paints.map(|(_, paint)| paint).collect();
+        let layers = [(0, 80), (1000, match_width)].map(|(x, width)| {
+            let shape = rect(&mut s, f64::from(x), 0.0, 80.0, 40.0);
+            s.doc_mut().unwrap().get_mut(shape).unwrap().fills = paints.clone();
+            let flat = id_of(&ex(&mut s, "vector.flatten", json!({"ids": [shape]}))["id"]).unwrap();
+            ex(&mut s, "node.set", json!({"id": flat, "props": {"name": "Art", "width": width}}));
+            let frame = id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 200, "height": 200}))["id"]).unwrap();
+            ex(&mut s, "node.reparent", json!({"ids": [flat], "parent": frame}));
+            let mut held = flat;
+            if place == "rounded" {
+                ex(&mut s, "node.set", json!({"id": flat, "props": {"cornerRadius": 5}}));
+            } else if place == "in a group" {
+                held = id_of(&ex(&mut s, "object.group", json!({"ids": [flat]}))["id"]).unwrap();
+                ex(&mut s, "node.set", json!({"id": held, "props": {"name": "Holder"}}));
+            }
+            (flat, held, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
+        });
+        ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(.., variant)| variant)}));
+        ex(&mut s, "component.multiEditVariants", json!({}));
+        let flats = layers.map(|(flat, ..)| flat);
+        let before = flats.map(|flat| tiles_of(&s, flat));
+        let scaled = if with_source { vec![layers[0].1, source] } else { vec![layers[0].1] };
+        if by_dragging {
+            let r = s.doc().unwrap().bounds_of(&scaled).unwrap();
+            ex(&mut s, "select.set", json!({"ids": scaled}));
+            ex(&mut s, "tool.scale", json!({}));
+            drag(&mut s, (r.x1, r.y1), (r.x1 + r.width() * (factor - 1.0), r.y1 + r.height() * (factor - 1.0)), false);
+        } else {
+            ex(&mut s, "transform.scale", json!({"ids": scaled, "factor": factor}));
+        }
+        let case = format!("{tiles}, with its source {with_source}, {place}, by {factor}, dragged {by_dragging}, match {match_width} wide");
+        let size = |id: NodeId| s.doc().unwrap().node(id).map(|n| (n.width, n.height)).unwrap();
+        let ((width, height), matching) = (size(flats[0]), size(flats[1]));
+        let k = width / 80.0;
+        assert!(k > 1.0 && (k - factor).abs() < 0.03, "{case}: {k} times");
+        assert!(near(matching.0, width) && near(matching.1, height), "{case}: {matching:?}");
+        // A pattern alone, of a source that stays, is stretched with its shape, and this match changes its proportions.
+        let is_stretched = tiles == "pattern" && !with_source && match_width != 80;
+        for (flat, before) in flats.into_iter().zip(before).take(if is_stretched { 1 } else { 2 }) {
+            let after = tiles_of(&s, flat);
+            assert_eq!(after.len(), before.len(), "{case}");
+            assert!(after.iter().zip(&before).all(|(a, b)| near(*a, k * b)), "{case}: {before:?} to {after:?}");
+        }
     }
 }
