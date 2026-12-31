@@ -421,7 +421,12 @@ fn decoration_shapes() {
     let count = dots.elements().iter().filter(|e| matches!(e, figcraft_geom::kurbo::PathEl::MoveTo(_))).count();
     assert_eq!(count, 25, "dotted: a 2 px dot every 4 px");
     let wave = Decoration { rect: Rect::new(0.0, 7.0, 100.0, 15.0), ..d(DecorationStyle::Wavy) };
-    let b = wave.path().bounding_box();
+    let mut used = 0;
+    let wave = wave.within_budget(&mut used);
+    assert_eq!(wave.kind, DecorationStyle::Wavy);
+    let path = wave.path();
+    assert_eq!(used, path.elements().len() - 1, "both edges contribute samples; closing the path does not");
+    let b = path.bounding_box();
     assert!((b.x0, b.x1) == (0.0, 100.0) && b.y0 >= 7.0 - EPS && b.y1 <= 15.0 + EPS, "wavy: across, within the band {b:?}");
 }
 

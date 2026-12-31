@@ -80,16 +80,38 @@ fn the_scan_reads_names_like_a_whole_file_read() {
     }
 }
 
-fn indexed_test_font(bytes: &[u8], case: &str) -> Vec<u8> {
-    struct TempFile(std::path::PathBuf);
-    impl Drop for TempFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
+struct TestFont(std::path::PathBuf);
+
+impl Drop for TestFont {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
-    let file = TempFile(std::env::temp_dir().join(format!("figcraft-font-index-{case}-{}.ttc", std::process::id())));
-    std::fs::write(&file.0, bytes).unwrap();
+}
+
+impl TestFont {
+    fn create(path: std::path::PathBuf, bytes: &[u8]) -> std::io::Result<Self> {
+        use std::io::Write;
+        let mut writer = std::fs::File::create_new(&path)?;
+        let file = Self(path);
+        let result = writer.write_all(bytes);
+        drop(writer);
+        result?;
+        Ok(file)
+    }
+}
+
+fn indexed_test_font(bytes: &[u8], case: &str) -> Vec<u8> {
+    let path = std::env::temp_dir().join(format!("figcraft-font-index-{case}-{}.ttc", std::process::id()));
+    let file = TestFont::create(path, bytes).unwrap();
     index_bytes(&file.0, bytes.len()).unwrap()
+}
+
+#[test]
+fn a_font_fixture_leaves_an_occupied_path_unchanged() {
+    let path = std::env::temp_dir().join(format!("figcraft-font-occupied-{}.ttc", std::process::id()));
+    let first = TestFont::create(path, b"first").unwrap();
+    assert!(matches!(TestFont::create(first.0.clone(), b"second"), Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists));
+    assert_eq!(std::fs::read(&first.0).unwrap(), b"first");
 }
 
 fn synthetic_font_collection(first: u32) -> Vec<u8> {
@@ -769,11 +791,7 @@ fn index_bytes_reads_no_more_than_about_the_files_size() {
         bytes[rec + 8..rec + 12].copy_from_slice(&u32::try_from(2000 + 10_000 * k).unwrap().to_be_bytes());
         bytes[rec + 12..rec + 16].copy_from_slice(&200_000u32.to_be_bytes());
     }
-    let file = std::env::temp_dir().join(format!("figcraft-font-budget-{}.ttf", std::process::id()));
-    std::fs::write(&file, &bytes).unwrap();
-    let indexed = index_bytes(&file, bytes.len());
-    let _ = std::fs::remove_file(&file);
-    let indexed = indexed.unwrap();
+    let indexed = indexed_test_font(&bytes, "budget");
     assert_eq!(indexed[240_000], 0xAA, "the first ranges are read");
     assert_eq!(indexed[600_000], 0, "the ranges past the budget are not");
 }

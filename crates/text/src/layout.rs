@@ -2205,6 +2205,12 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CARET_POSITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CARET_EDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl TextLayout {
     /// A box (layout coordinates) holding everything the text paints: each glyph's advance box,
     /// grown by half its size for ascenders, descenders and overhangs, plus decorations. None when
@@ -2281,6 +2287,8 @@ impl TextLayout {
             for g in glyphs.iter().filter(|g| g.char_end > g.char_start) {
                 let stop = g.char_end.min(owner.char_end);
                 while let Some(i) = pending.range(g.char_start.max(owner.char_start)..).next().copied().filter(|i| *i < stop) {
+                    #[cfg(test)]
+                    CARET_POSITIONS.set(CARET_POSITIONS.get() + 1);
                     pending.remove(&i);
                     if let Some(slot) = at.get_mut(i - from) {
                         let frac = (i - g.char_start) as f64 / (g.char_end - g.char_start) as f64;
@@ -2318,6 +2326,8 @@ impl TextLayout {
 
     /// Where a line's text ends: its right edge, or its left edge for a right-to-left paragraph.
     fn line_end_x(&self, line: &Line) -> f64 {
+        #[cfg(test)]
+        CARET_EDGES.set(CARET_EDGES.get() + 1);
         let glyphs = self.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]).iter().filter(|g| g.char_end > g.char_start);
         if line.rtl {
             glyphs.map(|g| g.x).fold(f64::INFINITY, f64::min).min(line.x + line.width)

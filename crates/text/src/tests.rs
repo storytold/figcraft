@@ -577,6 +577,30 @@ fn arrows_move_visually_through_right_to_left_runs() {
 }
 
 #[test]
+fn visual_steps_use_the_first_owner_of_a_wrapped_cluster() {
+    use crate::fontdb::fallback_tests::synthetic_font_with;
+    use crate::layout::{CARET_EDGES, CARET_POSITIONS};
+    let family = "Caret Cluster Test";
+    load_font_bytes(synthetic_font_with(family, 500, &[], &[]));
+    let mut l = shaped(family, "A", &[]);
+    let a = Glyph { char_start: 0, char_end: 4, x: 10.0, advance: 40.0, rtl: true, ..l.glyphs[0].clone() };
+    let b = Glyph { char_start: 2, char_end: 6, x: 100.0, ..a.clone() };
+    l.glyphs = vec![a, b.clone(), Glyph { x: 150.0, ..b }];
+    let first = Line { char_start: 0, char_end: 4, glyph_start: 0, glyph_end: 1, rtl: true, ..l.lines[0].clone() };
+    l.lines = vec![first.clone(), Line { char_start: 2, char_end: 8, glyph_start: 1, glyph_end: 3, x: 100.0, width: 90.0, ..first }];
+    assert_eq!(l.caret(2), (30.0, 0));
+    assert_eq!(l.caret(4), (120.0, 1));
+    assert_eq!(l.caret(6), (100.0, 1));
+    for (index, right, next, edges) in [(4, true, 3, 2), (5, false, 6, 2), (6, false, 2, 3), (6, true, 5, 3)] {
+        CARET_POSITIONS.set(0);
+        CARET_EDGES.set(0);
+        assert_eq!(l.visual_step(index, right), Some(next));
+        assert_eq!(CARET_POSITIONS.get(), 4);
+        assert_eq!(CARET_EDGES.get(), edges);
+    }
+}
+
+#[test]
 fn selection_through_text_end_stays_inside_auto_width_box() {
     if !have_fonts() {
         return;
