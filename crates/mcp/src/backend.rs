@@ -45,6 +45,12 @@ pub trait Backend {
     /// Call one method. `Ok` carries the `result`, `Err` the error message.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
 
+    /// Documents to advertise during MCP discovery. A backend that can start a window must
+    /// override this to inspect only an already available session.
+    fn list_design_documents(&mut self) -> Result<Vec<crate::DesignDocument>, String> {
+        crate::design_documents(self)
+    }
+
     /// Call once, preserving whether the request might have taken effect.
     fn call_with_outcome(&mut self, method: &str, params: Value) -> Result<Value, CallFailure> {
         self.call(method, params).map_err(CallFailure::app_error)

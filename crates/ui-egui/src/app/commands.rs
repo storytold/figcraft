@@ -138,8 +138,10 @@ impl FigApp {
         }
     }
 
-    /// Show command `id`'s error. One that needs a selection is quietly ignored with nothing
-    /// selected (automation still gets the error).
+    /// Show command `id`'s error: the toast in the UI language ([`FigApp::toast_engine`]), the last
+    /// error and the notifications (which the control channel reports) and the log in the engine's
+    /// English. One that needs a selection is quietly ignored with nothing selected (automation
+    /// still gets the error).
     pub(crate) fn failed(&mut self, id: &str, e: &figcraft_engine::EngineError) {
         if e.is_nothing_selected() {
             return;
@@ -147,7 +149,8 @@ impl FigApp {
         let msg = e.to_string();
         // A plugin's failure text may carry CR or terminal controls: log it escaped.
         log::warn!("{id}: {}", msg.escape_debug());
-        self.show_error(msg);
+        self.toast_engine(e);
+        self.ui.last_error = Some(msg);
     }
 
     /// Show an error as a toast, kept as the last error.
@@ -221,6 +224,25 @@ impl FigApp {
         self.ui.focus_markdown = true;
     }
 
+    /// Open the Assets panel, restoring a hidden or minimized interface, and focus its search bar.
+    fn open_assets_panel(&mut self) {
+        if self.session.ds().is_ok_and(|d| d.view.ui_hidden) {
+            self.run("view.toggleUi", json!({"on": false}));
+        }
+        if self.session.ds().is_ok_and(|d| d.view.ui_minimized) {
+            self.run("view.minimize", json!({"on": false}));
+        }
+        self.ui.left_tab = LeftTab::Assets;
+        self.ui.open_left_panel();
+        self.ui.versions = Default::default();
+        self.ui.libraries = false;
+        self.ui.design_map = false;
+        self.ui.assets_search_focus = self.session.ds().is_ok_and(|d| !d.view.ui_hidden && !d.view.ui_minimized);
+        if let Some(ctx) = &self.ui_context {
+            ctx.request_repaint();
+        }
+    }
+
     /// Act on UI requests queued by commands (dialogs, panels).
     pub fn handle_ui_requests(&mut self) {
         let reqs = std::mem::take(&mut self.session.ui_requests);
@@ -241,7 +263,7 @@ impl FigApp {
                     if let Some(id) = r.data.get("id").and_then(figcraft_engine::params::id_of)
                         && let Err(e) = figcraft_engine::board::edit_text(&mut self.session, id)
                     {
-                        self.toast(e.to_string());
+                        self.toast_engine(&e);
                     }
                 }
                 "document.editSource" => self.edit_document_source(),
@@ -252,7 +274,8 @@ impl FigApp {
                 // A document's variable link (`document.followLink`): the engine found the variable.
                 "variable.open" => {
                     if let (Some(c), Some(id)) = (r.data["collection"].as_str(), r.data["id"].as_str()) {
-                        self.ui.variables = Some(crate::variables_panel::Editor::at_variable(c.into(), id.into()));
+                        let next = crate::variables_panel::Editor::at_variable(c.into(), id.into());
+                        crate::variables_panel::replace(self, Some(next));
                     }
                 }
                 "panel.prototype" => self.ui.right_tab = RightTab::Prototype,
@@ -282,11 +305,7 @@ impl FigApp {
                 }
                 "focus.region" => self.ui.nav.step(r.data.get("step").and_then(Value::as_i64).unwrap_or(1).clamp(-4, 4) as i32),
                 "panel.layers" => self.ui.left_tab = LeftTab::File,
-                "panel.assets" => {
-                    self.ui.left_tab = LeftTab::Assets;
-                    self.ui.open_left_panel();
-                    self.ui.versions = Default::default();
-                }
+                "panel.assets" => self.open_assets_panel(),
                 "panel.moreShapes" => {
                     self.ui.left_tab = LeftTab::Shapes;
                     self.ui.open_left_panel();
@@ -475,6 +494,8 @@ impl FigApp {
     /// recovery deadlines. It never reads UI input, so it must not scan events, run shortcuts or
     /// lay out anything.
     pub fn background_tick(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::dialogs::poll_watchface(self);
         // The agents link follows the launcher's switch and the agent settings without a restart.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(agents) = self.agents.as_mut() {

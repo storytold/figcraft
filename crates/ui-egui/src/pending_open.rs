@@ -3,6 +3,9 @@
 //! before it does (rather than a window that freezes without a word). A file with no path to read
 //! (every drop in the browser) waits behind the card until its contents arrive.
 
+use crate::controls::EditorUi as _;
+use craft_ui::contract::{Props as _, Show as _};
+use craft_ui::display::{Spinner, SpinnerSize};
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll, Waker};
 
@@ -203,19 +206,19 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
     crate::dialogs::window("", ctx).id(egui::Id::unique("pending_open")).title_bar(false).movable(false).interactable(false).fade_in(false).show(
         ctx,
         |ui| {
-            ui.set_width(480.0);
-            ui.label(egui::RichText::new(title).font(semibold(13.0)));
+            ui.set_width(crate::dialogs::body_width(ctx, 480.0));
+            ui.caption(egui::RichText::new(title).font(semibold(13.0)));
             ui.add_space(12.0);
             for p in pending {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(16.0));
-                    ui.label(p.label.as_str());
+                    Spinner::new().extent(SpinnerSize::Md).label(p.label.clone()).show(ui);
+                    ui.add(crate::controls::Caption::new(p.label.as_str()).wrap());
                 });
             }
             ui.add_space(16.0);
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(12.0));
-                ui.label(egui::RichText::new(tr("Opening the file…")).color(t.text_secondary));
+                Spinner::new().extent(SpinnerSize::Sm).show(ui);
+                ui.caption(egui::RichText::new(tr("Opening the file…")).color(t.text_secondary));
             });
         },
     );

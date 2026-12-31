@@ -146,6 +146,7 @@ fn fill_slot_items(doc: &mut Document, before: &Document, slot: NodeId) {
 
 /// Overrides for layers edited inside instances; the instances to rebuild go into `resync`.
 fn record_overrides(doc: &mut Document, before: &Document, changed: &[NodeId], resync: &mut BTreeSet<NodeId>) {
+    let mut scaled = BTreeMap::new();
     for &id in changed {
         let (Some(n), Some(b)) = (doc.node(id), before.node(id)) else { continue };
         let Some(inst) = owning_instance(doc, id) else { continue };
@@ -157,7 +158,21 @@ fn record_overrides(doc: &mut Document, before: &Document, changed: &[NodeId], r
             // Switching the main or a property value of an instance isn't an override.
             resync.insert(id);
         }
-        let (raw, groups, cleared) = override_groups(doc, before, id, n, b, inst, top_root);
+        let (raw, mut groups, mut cleared) = override_groups(doc, before, id, n, b, inst, top_root);
+        // A box resize leaves the edge weights alone. An edit can also put
+        // them back to the unscaled main's values. In either case compare
+        // with what the next rebuild will draw, once per instance.
+        if (raw.contains(&"size") || raw.contains(&"segmentStrokes"))
+            && let Some(src) = n.source.and_then(|s| doc.node(s))
+            && super::diff::same_explicit_weights(n, src)
+        {
+            if *scaled.entry(inst).or_insert_with(|| in_scaled_instance(doc, inst)) {
+                groups.push("segmentStrokes");
+                cleared.retain(|g| *g != "segmentStrokes");
+            } else if n.overrides.contains("segmentStrokes") {
+                cleared.push("segmentStrokes");
+            }
+        }
         let lost = b.overrides.iter().any(|g| !n.overrides.contains(g));
         let nested_switch = !top_root && raw.iter().any(|g| matches!(*g, "component" | "props"));
         if (!groups.is_empty() || !cleared.is_empty())
@@ -563,6 +578,12 @@ fn follows_main_geometry(doc: &Document, id: NodeId) -> bool {
 /// layer's size, so the layers in it can't take their main layers' places as they are.
 fn sized_own(n: &Node) -> bool {
     n.overrides.contains("size") || n.overrides.contains("resizing")
+}
+
+/// Every instance of main component `comp` (and of the components that hold those instances)
+/// follows it, as it does after an edit of the main.
+pub fn follow_main(doc: &mut Document, comp: NodeId) {
+    rebuild_instances(doc, &BTreeSet::from([comp]), None);
 }
 
 /// Rebuild every instance of `comps` (and of the components that hold those instances, and so on

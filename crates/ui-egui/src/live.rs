@@ -13,6 +13,9 @@
 //! and it fades a few seconds after the last change (frames are asked for only until then).
 //! Spotlight: your avatar's menu asks everyone to follow you; a banner says so and stops it.
 
+use crate::controls::EditorUi as _;
+use craft_ui::contract::{Props as _, Show as _};
+use craft_ui::display::{Spinner, SpinnerSize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -32,6 +35,7 @@ use crate::theme::{ACCENT, Tokens, regular, semibold};
 use crate::widgets;
 
 pub mod agent;
+pub mod private;
 
 /// In the browser: what joining needs (a page can't host, and https pages can't reach `ws://`).
 const BROWSER_NOTE: &str = tr_noop(
@@ -119,6 +123,8 @@ pub struct LiveUi {
     focus_join: bool,
     /// Share on the local network (else online, through the server in Preferences).
     pub local: bool,
+    /// Share privately instead, with people let in one by one ([`private`]).
+    pub private: bool,
     /// What the code a local network share starts with lets people do: edit, or only look (the
     /// edit code then doesn't show until it is picked).
     pub local_access: Access,
@@ -524,7 +530,7 @@ pub fn chat_box(app: &mut FigApp, ctx: &egui::Context) {
     if resp.changed() {
         chat.typed = Some(now);
         if let Err(e) = app.session.live_chat(&chat.text) {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
             return;
         }
     }
@@ -595,7 +601,7 @@ pub fn connection_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) ->
                 try_now = button(ui, label);
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(text).font(regular(11.0)).color(ink)).truncate());
+                ui.add(crate::controls::Caption::new(egui::RichText::new(text).font(regular(11.0)).color(ink)).truncate());
             });
         });
     });
@@ -614,6 +620,10 @@ pub fn connection_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) ->
 /// While you spotlight, or someone does and you stopped following them: a banner on the canvas to
 /// stop, or to follow again.
 pub fn spotlight_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
+    // Someone waiting to be let in comes first: the two share one place.
+    if private::knock_banner(app, ctx, canvas) {
+        return;
+    }
     let live = app.session.live();
     let (text, button, cmd, params) = if live.spotlighting {
         (tr("You're spotlighting: others are asked to follow your view").to_string(), tr("Stop"), "collab.spotlight", json!({"on": false}))
@@ -624,7 +634,7 @@ pub fn spotlight_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
     };
     let t = Tokens::get(ctx);
     let clicked = widgets::canvas_banner(ctx, egui::Id::unique("live_spotlight"), canvas, |ui| {
-        ui.label(egui::RichText::new(text).font(regular(11.0)).color(t.text));
+        ui.caption(egui::RichText::new(text).font(regular(11.0)).color(t.text));
         widgets::button(ui, button, true, true).clicked()
     });
     if clicked {
@@ -810,11 +820,12 @@ pub fn share_popover(app: &mut FigApp, anchor: &egui::Response) {
             let published = app.session.live().published.is_some();
             let share = app.session.live().share.clone().filter(|_| status.active());
             let title = if status.active() { tr("Live session") } else { tr("Share this file") };
-            ui.label(egui::RichText::new(title).font(semibold(12.0)));
+            ui.caption(egui::RichText::new(title).font(semibold(12.0)));
             // Connecting with a tab already chosen and nobody's welcome yet: the upload.
             let publishing = status == Status::Connecting && role.is_none() && app.session.live().doc_uid.is_some();
             let (line, col) = match (&status, role) {
                 (Status::Off, _) => (String::new(), t.text_secondary),
+                (Status::Live, _) if share.as_ref().is_some_and(|s| s.via == Via::Private) => (private::status_line(others), t.success),
                 // On the server and not shared at the moment: the file is its owner's alone.
                 (Status::Live, _) if share.as_ref().is_some_and(|s| s.links.is_none()) => (tr("Not shared").to_string(), t.text_secondary),
                 (Status::Live, _) if share.as_ref().is_some_and(|s| s.via == Via::Online) => {
@@ -847,13 +858,14 @@ pub fn share_popover(app: &mut FigApp, anchor: &egui::Response) {
             }
             match (&status, role, &share) {
                 (Status::Off | Status::Failed { .. }, ..) => start_ui(app, ui, &t),
+                (Status::Live, _, Some(share)) if share.via == Via::Private => private::share_ui(app, ui, &t),
                 (Status::Live, _, Some(share)) if share.links.is_none() => private_ui(app, ui, &t, share),
                 (_, _, Some(share)) => share_ui(app, ui, &t, share),
                 (Status::Live, Some(Role::Host), _) => host_ui(app, ui),
                 _ => guest_ui(app, ui, &t),
             }
         });
-        ui.separator();
+        ui.rule();
         if menu_item(ui, tr("Export…"), "") {
             app.ui.export_preview = true;
             ui.close();
@@ -1042,9 +1054,12 @@ fn joining_dialog(app: &mut FigApp, ctx: &egui::Context) -> bool {
         match &failed {
             None => {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(14.0));
+                    Spinner::new().extent(SpinnerSize::Md).label(tr("Joining live session…")).show(ui);
                     widgets::label(ui, tr("Joining live session…"), t.text);
                 });
+                if let Some((id, _)) = app.ui.live.joining {
+                    private::code_line(app, ui, &t, id);
+                }
             }
             Some(reason) => widgets::label(ui, reason, t.danger),
         }
@@ -1105,13 +1120,18 @@ fn start_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         return;
     }
     // Without a server in Preferences only the local network is left.
-    let local = hosts && (app.ui.live.local || server.is_empty());
-    if server.is_empty() {
-        widgets::label(ui, tr("Sharing on the local network (online sharing is off: no server is set in Preferences)."), t.text_secondary);
-    } else if hosts && let Some(i) = widgets::segmented_text(ui, &[tr("Online"), tr("Local network")], usize::from(local)) {
-        app.ui.live.local = i == 1;
+    let private = hosts && app.ui.live.private;
+    let local = hosts && !private && (app.ui.live.local || server.is_empty());
+    if hosts {
+        private::mode_choice(ui, &mut app.ui.live, !server.is_empty());
     }
-    if local {
+    if server.is_empty() && !private {
+        widgets::label(ui, tr("Sharing on the local network (online sharing is off: no server is set in Preferences)."), t.text_secondary);
+    }
+    if private {
+        widgets::label(ui, tr(private::NOTE), t.text_secondary);
+        local_access_choice(app, ui);
+    } else if local {
         widgets::label(ui, tr("People on your network join with a code. Nothing goes through a server."), t.text_secondary);
         local_access_choice(app, ui);
     } else {
@@ -1119,9 +1139,9 @@ fn start_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         expiry_choice(app, ui, t);
     }
     if widgets::button(ui, tr("Start sharing"), true, true).clicked() {
-        start_sharing(app, local, &server);
+        start_sharing(app, local || private, &server);
     }
-    join_and_advanced(app, ui, t, |app, ui, t| share_advanced(app, ui, t, local, &server));
+    join_and_advanced(app, ui, t, |app, ui, t| share_advanced(app, ui, t, local || private, &server));
 }
 
 /// What the code of a local network share lets people do, picked before it starts: edit the file,
@@ -1153,10 +1173,14 @@ fn online_share_params(app: &FigApp) -> Value {
     params
 }
 
-/// Start sharing the open file on the local network, or online on `server` (the one in
-/// Preferences).
+/// Start sharing the open file from this app (`local`: on the local network, or privately), or
+/// online on `server` (the one in Preferences).
 fn start_sharing(app: &mut FigApp, local: bool, server: &str) {
-    let mut params = if local { json!({"via": "local", "access": app.ui.live.local_access.id()}) } else { online_share_params(app) };
+    let mut params = if local {
+        json!({"via": if app.ui.live.private { "private" } else { "local" }, "access": app.ui.live.local_access.id()})
+    } else {
+        online_share_params(app)
+    };
     if local && app.ui.live.this_computer {
         params["bind"] = json!("local");
     }
@@ -1230,7 +1254,7 @@ pub fn name_field(app: &mut FigApp, ui: &mut Ui, id: egui::Id, width: f32) {
 /// Under what starts a share: the join field, then the Advanced part (`advanced` draws it while
 /// it is open).
 fn join_and_advanced(app: &mut FigApp, ui: &mut Ui, t: &Tokens, advanced: impl FnOnce(&mut FigApp, &mut Ui, &Tokens)) {
-    ui.separator();
+    ui.rule();
     widgets::label(ui, tr("Join with a code"), t.text);
     join_row(app, ui, JOIN_WIDTH);
     if widgets::disclosure(ui, tr("Advanced"), app.ui.live.advanced) {
@@ -1341,7 +1365,7 @@ fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
         Some(code) => {
             ui.vertical_centered(|ui| {
                 ui.add_space(2.0);
-                ui.label(egui::RichText::new(&code).font(egui::FontId::monospace(if online { 24.0 } else { 15.0 })).color(t.text))
+                ui.caption(egui::RichText::new(&code).font(egui::FontId::monospace(if online { 24.0 } else { 15.0 })).color(t.text))
                     .on_hover_text(tr("Others type this under Share ▸ Join with a code"));
             });
             ui.horizontal(|ui| {
@@ -1380,7 +1404,7 @@ fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
         widgets::label(ui, &trf("These codes and links stop working on {date}.", &[("date", &date)]), t.text_secondary);
     }
     let here = trf("Here: {names}", &[("names", &names.join(", "))]);
-    ui.label(egui::RichText::new(widgets::elide(ui, &here, ui.available_width())).font(regular(11.0)).color(t.text_secondary)).on_hover_text(here);
+    ui.caption(egui::RichText::new(widgets::elide(ui, &here, ui.available_width())).font(regular(11.0)).color(t.text_secondary)).on_hover_text(here);
     if let Some(h) = &hosting {
         host_line(ui, t, &h.operator, &h.terms);
         expiry_line(ui, t, h.expires);
@@ -1501,7 +1525,7 @@ fn host_line(ui: &mut Ui, t: &Tokens, operator: &str, terms: &str) {
             if !operator.is_empty() {
                 widgets::label(ui, "·", t.text_secondary);
             }
-            ui.hyperlink_to(egui::RichText::new(tr("Terms")).font(regular(11.0)), terms).on_hover_text(terms);
+            ui.web_link(egui::RichText::new(tr("Terms")).font(regular(11.0)), terms).on_hover_text(terms);
         }
     });
 }
@@ -1562,7 +1586,7 @@ fn link_rows(app: &mut FigApp, ui: &mut Ui, rows: &[(&str, &String, &str)]) {
             ui.vertical(|ui| {
                 ui.set_width(w);
                 widgets::label(ui, label, t.text_secondary);
-                ui.label(egui::RichText::new(widgets::elide(ui, value, w)).font(regular(10.5)).monospace());
+                ui.caption(egui::RichText::new(widgets::elide(ui, value, w)).font(regular(10.5)).monospace());
             });
             if widgets::button(ui, tr("Copy"), false, true).on_hover_text(trf("Copy the {label}", &[("label", &label.to_lowercase())])).clicked() {
                 app.clipboard_set_text(value);
@@ -1827,7 +1851,7 @@ pub fn inspect(app: &FigApp) -> serde_json::Value {
         "joinDialog": app.ui.live.join.is_some(),
         "joinField": app.ui.live.code,
         "code": l.share.as_ref().and_then(Share::code),
-        "share": l.share.as_ref().map(|s| json!({"via": s.via, "access": s.access.id(), "shared": s.links.is_some()})),
+        "share": l.share.as_ref().map(|s| json!({"via": s.via, "access": l.shared_access().map(Access::id), "shared": s.is_shared()})),
         "local": app.ui.live.local,
         "advanced": app.ui.live.advanced,
         "publishDialog": app.ui.live.publish.is_some(),

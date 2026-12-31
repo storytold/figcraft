@@ -5,6 +5,7 @@
 //! side by side in one step (`file.import {files}`). An image leaves the queue only once it is
 //! placed: one that can't be keeps its place, and the user is told why.
 
+use crate::controls::EditorUi as _;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -184,7 +185,7 @@ pub fn banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
     let n = waiting(app);
     let t = Tokens::get(ctx);
     let action = crate::widgets::canvas_banner(ctx, Id::unique("place_queue_banner"), canvas, |ui| {
-        ui.label(egui::RichText::new(trf("Images to place: {n}", &[("n", &n)])).font(semibold(11.0)).color(t.text));
+        ui.caption(egui::RichText::new(trf("Images to place: {n}", &[("n", &n)])).font(semibold(11.0)).color(t.text));
         ui.add_space(4.0);
         let cancel = crate::widgets::button(ui, tr("Cancel"), false, true).clicked();
         let all = crate::widgets::button(ui, tr("Place all"), true, true).clicked();

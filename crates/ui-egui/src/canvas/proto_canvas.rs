@@ -354,11 +354,12 @@ fn arrow(painter: &egui::Painter, pts: &[Pos2; 4], col: Color32) {
 pub(crate) fn plus_handle(painter: &egui::Painter, c: Pos2, hot: bool) {
     let fill = crate::theme::canvas_accent(painter.ctx());
     // The "+" in ink that reads on the fill: white, or black on a white or near-white accent.
-    let ink = crate::theme::ink_on(fill);
+    let ink = crate::theme::text_ink(Color32::WHITE, fill);
+    let width = crate::icons::ICON_STROKE;
     painter.circle_filled(c, HANDLE_R + if hot { 1.0 } else { 0.0 }, fill);
-    painter.circle_stroke(c, HANDLE_R + if hot { 1.0 } else { 0.0 }, Stroke::new(1.5, Color32::WHITE));
-    painter.line_segment([c - vec2(3.5, 0.0), c + vec2(3.5, 0.0)], Stroke::new(1.5, ink));
-    painter.line_segment([c - vec2(0.0, 3.5), c + vec2(0.0, 3.5)], Stroke::new(1.5, ink));
+    painter.circle_stroke(c, HANDLE_R + if hot { 1.0 } else { 0.0 }, Stroke::new(width, Color32::WHITE));
+    painter.line_segment([c - vec2(3.5, 0.0), c + vec2(3.5, 0.0)], Stroke::new(width, ink));
+    painter.line_segment([c - vec2(0.0, 3.5), c + vec2(0.0, 3.5)], Stroke::new(width, ink));
 }
 
 /// Draw connections, handles and a connection being dragged.
@@ -520,9 +521,9 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
     if crate::a11y::active(&ctx) {
         tag_nodes(app, ui);
     }
-    // A colour picker's eyedropper takes the press: sampling a colour for the picker (an overlay
-    // background's, edited in the interaction editor) keeps the editor and its picker open.
-    if drag.is_none() && moving.is_none() && app.session.tool.pick_only {
+    // A colour picker's eyedropper or a scrubby zoom chord/drag takes the press ahead of starting
+    // a new prototype connection or flow-start drag.
+    if drag.is_none() && moving.is_none() && (app.session.tool.pick_only || app.canvas.scrubby_zoom_armed || app.canvas.scrubby_zoom.is_some()) {
         return false;
     }
     let (pos, press, down, released) = ctx.input(|i| {
@@ -1163,11 +1164,14 @@ mod tests {
         let before = navs(&u);
         u.ctx.enable_accesskit();
         use egui::accesskit::Role;
-        // The Layers list also shows both frame names. Match the control's role as well.
-        for (role, name) in [(Role::ComboBox, "Old destination"), (Role::MenuItem, "New destination")] {
+        // The Layers list also shows both frame names. The destination is a child of its page in the picker.
+        let qualified = format!("{} / Old destination", doc.node(page).unwrap().name);
+        for (role, name) in [(Role::ComboBox, qualified.as_str()), (Role::TreeItem, "New destination")] {
             u.frame(vec![]);
             let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
-            let control = update.nodes.iter().map(|(_, n)| n).find(|n| n.role() == role && (n.value() == Some(name) || n.label() == Some(name)));
+            let control = update.nodes.iter().map(|(_, n)| n).find(|n| {
+                n.role() == role && (role != Role::TreeItem || n.level() == Some(2)) && (n.value() == Some(name) || n.label() == Some(name))
+            });
             let r = control.and_then(|n| n.bounds()).unwrap_or_else(|| panic!("no {role:?} for {name}"));
             click(&mut u, pos2((r.x0 + r.x1) as f32 * 0.5, (r.y0 + r.y1) as f32 * 0.5), Modifiers::NONE);
         }

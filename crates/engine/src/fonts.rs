@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::{Collection, Document, NodeId, NodeKind, StyleKind, TextStyle, VariableId, VariableValue, Variables};
 use serde_json::{Value, json};
+use unicode_properties::{EmojiStatus, UnicodeEmoji};
+use unicode_script::{Script, UnicodeScript};
 
 use crate::cmd::CommandSpec;
 use crate::params::{get, req_targets};
@@ -162,6 +164,189 @@ pub fn missing_warning(family: &str, styles: &[String]) -> Option<String> {
         })
         .collect();
     Some(format!("{family} isn't installed: its text draws in a fallback font{lost}. {next}"))
+}
+
+/// Characters an installed family + style lacks, which draw in another font (#3957).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fallback {
+    /// As the text sets it.
+    pub family: String,
+    pub style: String,
+    /// The family they draw in; `None` when they draw as missing glyphs: no fallback font has them.
+    pub draws_in: Option<String>,
+    /// What they are: see [`fallback_kind`].
+    pub kind: &'static str,
+    /// Each grapheme cluster once, in order, at most [`MAX_FALLBACK_CHARS`].
+    pub chars: Vec<String>,
+    /// All the distinct clusters, listed or not.
+    pub count: usize,
+    /// Names of the first [`MAX_FALLBACK_LAYERS`] text layers with them.
+    pub layers: Vec<String>,
+    pub layer_count: usize,
+}
+
+/// What [`fallback_chars`] found, and whether it looked at all of the document's text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fallbacks {
+    pub found: Vec<Fallback>,
+    /// False when a limit cut the scan short: text layers past [`MAX_FALLBACK_TEXTS`] weren't
+    /// looked at, or entries past [`MAX_FALLBACKS`] were left out, so there may be more.
+    pub complete: bool,
+}
+
+/// Characters and layer names [`Fallback`] lists at most, so a long document stays readable.
+const MAX_FALLBACK_CHARS: usize = 40;
+const MAX_FALLBACK_LAYERS: usize = 5;
+/// [`fallback_chars`] entries at most, and text layers it lays out: the work a file can cause.
+const MAX_FALLBACKS: usize = 256;
+const MAX_FALLBACK_TEXTS: usize = 20_000;
+
+impl Fallback {
+    /// As `file.fontReport` and `info --json` report it.
+    pub fn to_json(&self) -> Value {
+        json!({"family": self.family, "style": self.style, "drawsIn": self.draws_in, "kind": self.kind,
+            "chars": self.chars, "count": self.count, "layers": self.layers, "layerCount": self.layer_count})
+    }
+
+    /// One line for a person:
+    /// `"Merriweather" Regular lacks 1 character (gaps), drawn in Segoe UI Symbol: ✓ (in "Title")`.
+    pub fn message(&self) -> String {
+        let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+        let more = if self.count > self.chars.len() { format!(" and {} more", self.count - self.chars.len()) } else { String::new() };
+        let layers = self.layers.iter().map(|l| format!("\"{l}\"")).collect::<Vec<_>>().join(", ");
+        let other = self.layer_count.saturating_sub(self.layers.len());
+        let other = if other > 0 { format!(" and {}", plural(other, "more layer", "more layers")) } else { String::new() };
+        let drawn = self.draws_in.as_ref().map_or_else(|| "drawn as missing glyphs".to_string(), |f| format!("drawn in {f}"));
+        format!(
+            "\"{}\" {} lacks {} ({}), {drawn}: {}{more} (in {layers}{other})",
+            self.family,
+            self.style,
+            plural(self.count, "character", "characters"),
+            self.kind,
+            self.chars.join(" ")
+        )
+    }
+}
+
+impl Fallbacks {
+    /// A line for a person per entry, then one saying the scan stopped short, if it did.
+    pub fn messages(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self.found.iter().map(Fallback::message).collect();
+        if !self.complete {
+            lines.push(format!(
+                "characters drawn in a fallback font were looked for in the first {MAX_FALLBACK_TEXTS} text layers and listed for {MAX_FALLBACKS} family, style and font combinations at most: there may be more"
+            ));
+        }
+        lines
+    }
+}
+
+/// What a missing cluster `cl` is, from its characters and the Unicode scripts the face it is set
+/// in has letters of (`own_has_script`): `emoji` (shown as emoji: the emoji selector U+FE0F, a
+/// keycap, or a character Unicode shows as emoji by default, such as 😀, ⌚ or a flag, unless the
+/// text selector U+FE0E asks for text), `script` (letters of a script the face has none of:
+/// Chinese in a Latin font) or `gaps` (anything else: ✓, ⅐, a rare letter of a script it has).
+pub fn fallback_kind(cl: &[char], own_has_script: impl Fn(Script) -> bool) -> &'static str {
+    let presentation = |c: char| {
+        matches!(
+            c.emoji_status(),
+            EmojiStatus::EmojiPresentation
+                | EmojiStatus::EmojiPresentationAndModifierBase
+                | EmojiStatus::EmojiPresentationAndEmojiComponent
+                | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+        )
+    };
+    if !cl.contains(&'\u{FE0E}') && cl.iter().any(|&c| matches!(c, '\u{FE0F}' | '\u{20E3}') || presentation(c)) {
+        return "emoji";
+    }
+    match cl.iter().map(|c| c.script()).find(|s| !matches!(s, Script::Common | Script::Inherited | Script::Unknown)) {
+        Some(s) if !own_has_script(s) => "script",
+        _ => "gaps",
+    }
+}
+
+/// Whether a cluster's shaped `glyphs` don't all come from `own`, or leave one missing (glyph 0).
+/// The shaper can draw a character `own` doesn't map with one it does (U+2011 with U+2010's
+/// glyph), which needs no report.
+fn drawn_elsewhere_or_missing(glyphs: &[figcraft_text::Glyph], own: &figcraft_text::Face) -> bool {
+    glyphs.iter().any(|g| g.face.id != own.id || g.gid == 0)
+}
+
+/// The characters of `doc`'s text that the installed family and style they are set in lacks, with
+/// the font they draw in, as laid out (text cut off by truncation draws nothing). One the face has
+/// stays unlisted even when another font draws it (a colour emoji face's 😀). Text in a family
+/// that isn't installed draws all in a stand-in: [`missing`] reports it, so it isn't listed here.
+pub fn fallback_chars(doc: &Document) -> Fallbacks {
+    fallback_chars_within(doc, MAX_FALLBACK_TEXTS, MAX_FALLBACKS)
+}
+
+/// [`fallback_chars`], laying out `max_texts` text layers and keeping `max_entries` entries at most.
+fn fallback_chars_within(doc: &Document, max_texts: usize, max_entries: usize) -> Fallbacks {
+    type Found = (Vec<String>, BTreeSet<String>, BTreeSet<NodeId>, Vec<String>);
+    let mut found: BTreeMap<(String, String, Option<String>, &'static str), Found> = BTreeMap::new();
+    // The scripts each face has letters of, by face id, read once from its characters.
+    let mut scripts: BTreeMap<u32, Vec<Script>> = BTreeMap::new();
+    let mut complete = true;
+    for (i, n) in doc.nodes().filter(|n| matches!(n.kind, NodeKind::Text(_))).enumerate() {
+        if i >= max_texts {
+            complete = false;
+            break;
+        }
+        let NodeKind::Text(t) = &n.kind else { continue };
+        let Some((layout, _)) = figcraft_text::layout_node(n) else { continue };
+        // Laid out first: layout takes the font database itself.
+        let own: Vec<_> = {
+            let mut db = figcraft_text::db().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            layout.styles.iter().map(|s| db.find(&s.font_family, &s.font_style)).collect()
+        };
+        let chars: Vec<char> = t.characters.chars().collect();
+        // The glyphs of one cluster (a letter and its marks) follow each other with its range.
+        for glyphs in layout.glyphs.chunk_by(|a, b| (a.char_start, a.char_end, a.style) == (b.char_start, b.char_end, b.style)) {
+            let Some(g) = glyphs.first() else { continue };
+            let (Some(style), Some(Some(own))) = (layout.styles.get(g.style), own.get(g.style)) else { continue };
+            let cl = chars.get(g.char_start..g.char_end).unwrap_or(&[]);
+            if cl.first().is_none_or(|c| c.is_whitespace() || c.is_control()) || own.covers(cl) || !drawn_elsewhere_or_missing(glyphs, own) {
+                continue;
+            }
+            let own_scripts = scripts.entry(own.id).or_insert_with(|| {
+                let mut s: Vec<Script> = own.chars().filter(|c| c.is_alphabetic()).map(|c| c.script()).collect();
+                s.sort_unstable_by_key(|s| s.full_name());
+                s.dedup();
+                s
+            });
+            let kind = fallback_kind(cl, |s| own_scripts.contains(&s));
+            // Laid out in its own face, or with a glyph still missing (a mark the fallback that
+            // has its letter lacks), the cluster found no fallback font with it.
+            let draws_in = (g.face.id != own.id && glyphs.iter().all(|g| g.gid != 0)).then(|| g.face.family.clone());
+            let key = (style.font_family.trim().to_string(), style.font_style.trim().to_string(), draws_in, kind);
+            if found.len() >= max_entries && !found.contains_key(&key) {
+                complete = false;
+                continue;
+            }
+            let (listed, all, layers, names) = found.entry(key).or_default();
+            let cluster: String = cl.iter().collect();
+            if all.insert(cluster.clone()) && listed.len() < MAX_FALLBACK_CHARS {
+                listed.push(cluster);
+            }
+            if layers.insert(n.id) && names.len() < MAX_FALLBACK_LAYERS {
+                names.push(n.name.chars().filter(|c| !c.is_control()).take(120).collect());
+            }
+        }
+    }
+    let found = found
+        .into_iter()
+        .map(|((family, style, draws_in, kind), (chars, all, layers, names))| Fallback {
+            family,
+            style,
+            draws_in,
+            kind,
+            chars,
+            count: all.len(),
+            layers: names,
+            layer_count: layers.len(),
+        })
+        .collect();
+    Fallbacks { found, complete }
 }
 
 /// A layer's or text style's font bindings, by field.
@@ -649,6 +834,101 @@ pub fn specs() -> Vec<CommandSpec> {
     #[cfg(not(target_arch = "wasm32"))]
     list.extend(download::specs());
     list
+}
+
+/// A synthetic TrueType font named `family`, style `style`: outline-less glyphs for `chars`
+/// and nothing else, for tests that need fonts with known characters on every machine.
+#[cfg(any(test, feature = "test-support"))]
+pub fn synthetic_font(family: &str, style: &str, chars: &[char]) -> Vec<u8> {
+    let mut chars = chars.to_vec();
+    chars.sort_unstable(); // cmap groups go in order
+    let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
+    let be32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_be_bytes());
+    let glyphs = 1 + chars.len() as u16;
+    let mut head = Vec::new();
+    for x in [0x0001_0000u32, 0x0001_0000, 0, 0x5F0F_3CF5] {
+        be32(&mut head, x);
+    }
+    be16(&mut head, 0); // flags
+    be16(&mut head, 1000); // unitsPerEm
+    head.extend_from_slice(&[0; 16]); // created, modified
+    for x in [0u16, (-200i16) as u16, 500, 800, 0, 8, 2, 0, 0] {
+        be16(&mut head, x); // bbox, macStyle, lowestRecPPEM, direction hint, short loca, glyph format
+    }
+    let mut hhea = 0x0001_0000u32.to_be_bytes().to_vec();
+    for x in [800u16, (-200i16) as u16, 0, 500, 0, 0, 500, 1, 0, 0, 0, 0, 0, 0, 0, glyphs] {
+        be16(&mut hhea, x);
+    }
+    let mut maxp = 0x0001_0000u32.to_be_bytes().to_vec();
+    be16(&mut maxp, glyphs);
+    for x in [0u16, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0] {
+        be16(&mut maxp, x);
+    }
+    let mut hmtx = Vec::new();
+    for _ in 0..glyphs {
+        be16(&mut hmtx, 500);
+        be16(&mut hmtx, 0);
+    }
+    // cmap: one Windows full-repertoire subtable, format 12, a group per char → glyphs 1...
+    let mut cmap = Vec::new();
+    for x in [0u16, 1, 3, 10] {
+        be16(&mut cmap, x);
+    }
+    be32(&mut cmap, 12);
+    be16(&mut cmap, 12);
+    be16(&mut cmap, 0);
+    for x in [16 + 12 * chars.len() as u32, 0, chars.len() as u32] {
+        be32(&mut cmap, x);
+    }
+    for (i, c) in chars.iter().enumerate() {
+        for x in [*c as u32, *c as u32, 1 + i as u32] {
+            be32(&mut cmap, x);
+        }
+    }
+    let strings = [(1u16, family.to_string()), (2, style.to_string()), (6, format!("{family}-{style}").replace(' ', ""))];
+    let mut name = Vec::new();
+    for x in [0u16, strings.len() as u16, 6 + 12 * strings.len() as u16] {
+        be16(&mut name, x);
+    }
+    let mut storage = Vec::new();
+    for (id, s) in &strings {
+        let utf16: Vec<u8> = s.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for x in [3u16, 1, 0x409, *id, utf16.len() as u16, storage.len() as u16] {
+            be16(&mut name, x);
+        }
+        storage.extend(utf16);
+    }
+    name.extend(storage);
+    let mut post = 0x0003_0000u32.to_be_bytes().to_vec();
+    post.extend_from_slice(&[0; 28]);
+    let tables: [(&[u8; 4], Vec<u8>); 9] = [
+        (b"cmap", cmap),
+        (b"glyf", vec![0; 4]),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"loca", vec![0; 2 * (usize::from(glyphs) + 1)]),
+        (b"maxp", maxp),
+        (b"name", name),
+        (b"post", post),
+    ];
+    let mut font = 0x0001_0000u32.to_be_bytes().to_vec();
+    for x in [tables.len() as u16, 128, 3, 16] {
+        be16(&mut font, x);
+    }
+    let mut offset = 12 + 16 * tables.len();
+    for (tag, data) in &tables {
+        font.extend_from_slice(*tag);
+        be32(&mut font, 0);
+        be32(&mut font, offset as u32);
+        be32(&mut font, data.len() as u32);
+        offset += data.len().next_multiple_of(4);
+    }
+    for (_, data) in &tables {
+        font.extend_from_slice(data);
+        font.resize(font.len().next_multiple_of(4), 0);
+    }
+    font
 }
 
 #[cfg(not(target_arch = "wasm32"))]

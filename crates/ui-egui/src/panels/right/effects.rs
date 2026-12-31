@@ -554,7 +554,7 @@ fn grid_label(g: &LayoutGrid) -> String {
 }
 
 /// Fixed-size columns or rows counted Auto: as many as fit.
-fn auto_count(g: &LayoutGrid) -> bool {
+pub(crate) fn auto_count(g: &LayoutGrid) -> bool {
     g.count == 0 && g.align != GridAlign::Stretch
 }
 

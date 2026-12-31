@@ -9,6 +9,9 @@ use crate::change::{Change, Json, Prop, Target};
 use crate::frac::{self, FIRST_KEY};
 use crate::{Error, docprops};
 
+mod deleted_strokes;
+pub use deleted_strokes::DeletedStrokes;
+
 /// Fractional position keys by node.
 pub type Positions = imbl::OrdMap<NodeId, String>;
 
@@ -49,6 +52,8 @@ pub struct Applied {
     /// The repeat of each deleted group that had one, captured likewise: a restoration from a peer
     /// that doesn't read repeats arrives without it, and the server puts it back.
     pub deleted_repeats: std::collections::BTreeMap<NodeId, Box<figcraft_doc::Repeat>>,
+    /// Settings an older editor cannot put on the edges of a restored vector.
+    pub deleted_strokes: DeletedStrokes,
     /// Changes skipped in [`Mode::Lenient`].
     pub skipped: usize,
 }
@@ -101,10 +106,8 @@ impl Replica {
         Ok((r, left_out, clamped))
     }
 
-    /// Apply `changes` strictly. When they don't apply together — history written under older
-    /// rules, or changes that apply one by one but fail the batch's checks together — apply those
-    /// that do, one by one in order, and leave the rest out of `changes`, as long as `may_leave_out`
-    /// allows it (otherwise that change's error). Returns how many were left out.
+    /// Apply the batch strictly. On failure, retry the batch without refused images that `may_leave_out` permits.
+    /// If that batch fails, try each change in order. Return the number of changes left out.
     pub(crate) fn apply_kept(&mut self, changes: &mut Vec<Change>, may_leave_out: impl Fn(&Change) -> bool) -> Result<usize, Error> {
         let mut all = self.clone();
         if all.apply(changes, Mode::Strict).is_ok() {
@@ -117,7 +120,7 @@ impl Replica {
         let mut candidate = self.clone();
         let mut omitted = Vec::new();
         if candidate
-            .apply_batch(changes, Mode::Strict, |i, c| {
+            .apply_batch(changes, Mode::Strict, |_| {}, |i, c| {
                 if c.is_image() && may_leave_out(c) {
                     omitted.push(i);
                     true
@@ -180,6 +183,11 @@ impl Replica {
         &self.doc
     }
 
+    /// Take ownership of the synced document when the replica is no longer needed.
+    pub fn into_document(self) -> Document {
+        self.doc
+    }
+
     /// Mutable access to the document for allocation settings (client id, id counter). Edits made
     /// here bypass syncing: make them with [`diff`](crate::diff) and [`apply`](Self::apply).
     pub fn document_mut(&mut self) -> &mut Document {
@@ -232,27 +240,44 @@ impl Replica {
     /// Apply `changes` in order. Node changes come first in a batch made by [`diff`](crate::diff);
     /// any order is accepted. Pages are re-listed by their keys at the end.
     pub fn apply(&mut self, changes: &[Change], mode: Mode) -> Result<Applied, Error> {
-        self.apply_batch(changes, mode, |_, _| false)
+        self.apply_observed(changes, mode, |_| {})
     }
 
-    fn apply_batch(&mut self, changes: &[Change], mode: Mode, mut omit: impl FnMut(usize, &Change) -> bool) -> Result<Applied, Error> {
+    /// Report only the operations that took effect. In a lenient batch a
+    /// skipped creation must not supply the identity of an earlier layer.
+    pub(crate) fn apply_observed(&mut self, changes: &[Change], mode: Mode, accepted: impl FnMut(usize)) -> Result<Applied, Error> {
+        self.apply_batch(changes, mode, accepted, |_, _| false)
+    }
+
+    fn apply_batch(
+        &mut self,
+        changes: &[Change],
+        mode: Mode,
+        mut accepted: impl FnMut(usize),
+        mut omit: impl FnMut(usize, &Change) -> bool,
+    ) -> Result<Applied, Error> {
         self.doc.take_dirty();
         let mut out = Applied::default();
+        let mut edges_left = crate::server::MAX_DELETED;
         let (mut relist, mut relist_all) = (BTreeSet::new(), false);
         let mut index = docprops::Index::default();
         for (i, c) in changes.iter().enumerate() {
             // While a snapshot is applied, on the web the heap grows in large steps instead of
             // page by page ([`crate::heap`]); a live batch doesn't reserve anything.
             crate::heap::keep_ahead();
-            match self.apply_one(c, &mut out, &mut index) {
+            match self.apply_one(c, &mut out, &mut index, &mut edges_left) {
                 Ok(Relist::No) => {}
                 Ok(Relist::Page(p)) => {
                     relist.insert(p);
                 }
                 Ok(Relist::All) => relist_all = true,
                 Err(e) if mode == Mode::Strict && !omit(i, c) => return Err(e),
-                Err(_) => out.skipped += 1,
+                Err(_) => {
+                    out.skipped += 1;
+                    continue;
+                }
             }
+            accepted(i);
         }
         if relist_all || !relist.is_empty() {
             self.relist_pages(relist, relist_all);
@@ -265,7 +290,7 @@ impl Replica {
     }
 
     /// Apply one change. Returns what of the page list needs rebuilding.
-    fn apply_one(&mut self, c: &Change, out: &mut Applied, index: &mut docprops::Index) -> Result<Relist, Error> {
+    fn apply_one(&mut self, c: &Change, out: &mut Applied, index: &mut docprops::Index, edges_left: &mut usize) -> Result<Relist, Error> {
         match c {
             Change::Create { id, kind, parent, position, props } => {
                 frac::validate(position).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -359,8 +384,11 @@ impl Replica {
                 for g in &gone {
                     if let Some(n) = self.doc.node(*g) {
                         out.deleted_guids.insert(*g, n.guid);
+                        out.deleted_strokes.capture(n, edges_left);
                         if let Some(r) = &n.repeat {
                             out.deleted_repeats.insert(*g, r.clone());
+                        } else {
+                            out.deleted_repeats.remove(g);
                         }
                     }
                 }

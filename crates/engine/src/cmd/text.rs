@@ -492,8 +492,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 para(s, p, |t| t.word_break = mode)
             }
         ),
-        spec!("text.sizeUp", "Increase font size", "{ids?}", true, |s, p| style(s, p, |st| st.font_size = (st.font_size + 1.0).min(5000.0))),
-        spec!("text.sizeDown", "Decrease font size", "{ids?}", true, |s, p| style(s, p, |st| st.font_size = (st.font_size - 1.0).max(1.0))),
+        spec!("text.sizeUp", "Increase font size", "{ids?}", true, |s, p| style(s, p, |st| st.font_size =
+            (st.font_size + 1.0).min(st.font_size.max(5000.0)))),
+        spec!("text.sizeDown", "Decrease font size", "{ids?}", true, |s, p| style(s, p, |st| st.font_size =
+            (st.font_size - 1.0).max(st.font_size.min(1.0)))),
         spec!("text.weightUp", "Increase font weight", "{ids?}", true, |s, p| step_weight(s, p, true)),
         spec!("text.weightDown", "Decrease font weight", "{ids?}", true, |s, p| step_weight(s, p, false)),
         spec!("text.lineHeightUp", "Increase line height", "{ids?}", true, |s, p| {
@@ -731,10 +733,17 @@ pub fn specs() -> Vec<CommandSpec> {
                 ok()
             }
         ),
-        spec!("text.edit.begin", "Edit text", "{id, caret? (char index; default select all)}", false, |s, p| {
+        spec!("text.edit.begin", "Edit text", "{id, caret? (char index; default select all)} (shows the text's page)", false, |s, p| {
             let id = req_id("text.edit.begin", p, "id")?;
             let caret = num(p, "caret").map(|c| c.max(0.0) as usize);
+            // A text is edited where it shows: editing ends when another page does. A text with no
+            // page to show (in the library store) is refused before editing changes anything.
+            let doc = s.doc()?;
+            doc.get(id)?;
+            let page =
+                doc.page_of(id).filter(|p| doc.pages.contains(p)).ok_or_else(|| bad("text.edit.begin", format!("layer {id} is on no page")))?;
             textedit::begin(s, id, caret, false)?;
+            s.ds_mut()?.open_page(page);
             ok()
         }),
         spec!("text.edit.insert", "Type text", "{text}", true, |s, p| {

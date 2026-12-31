@@ -5,6 +5,7 @@
 //! Variables editor uses it to pick alias targets too, and the interaction editor the variables of
 //! set variable actions and conditions.
 
+use crate::controls::EditorUi as _;
 use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -301,7 +302,7 @@ pub fn group_caption(ui: &mut Ui, lib: Option<&PublishedLibrary>, coll: &Collect
         Some(l) => format!("{} · {}", l.manifest.name, coll.name),
         None => coll.name.clone(),
     };
-    widgets::at_start(ui, |ui| ui.label(egui::RichText::new(text).font(regular(10.0)).color(t.menu_dim)));
+    widgets::at_start(ui, |ui| ui.caption(egui::RichText::new(text).font(regular(10.0)).color(t.menu_dim)));
 }
 
 /// Open the picker for `field` of `ids` at `at`.
@@ -656,7 +657,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
         egui::Frame::NONE.fill(t.menu).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
             ui.set_width(240.0);
             widgets::start_row(ui, 0.0, |ui| {
-                ui.label(egui::RichText::new(tr("Variables")).font(semibold(11.0)).color(t.menu_text));
+                ui.caption(egui::RichText::new(tr("Variables")).font(semibold(11.0)).color(t.menu_text));
             });
             ui.add_space(4.0);
             let r = ui.add(egui::TextEdit::singleline(&mut query).hint_text(tr("Search")).font(regular(11.0)).desired_width(224.0));
@@ -690,7 +691,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
                 };
                 let any = !groups(&doc, &libs, |lib, v| (!local_only || lib.is_none()) && accepted.contains(&v.kind)).is_empty();
                 let msg = if any { fit } else { none };
-                widgets::at_start(ui, |ui| ui.label(egui::RichText::new(msg).font(regular(11.0)).color(t.menu_dim)));
+                widgets::at_start(ui, |ui| ui.caption(egui::RichText::new(msg).font(regular(11.0)).color(t.menu_dim)));
             }
         });
     });

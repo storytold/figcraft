@@ -267,7 +267,13 @@ fn eq_vertex(a: &Vertex, b: &Vertex) -> bool {
 }
 
 fn eq_segment(a: &Segment, b: &Segment) -> bool {
-    a.a == b.a && a.b == b.b && eq_f64(&a.ta.0, &b.ta.0) && eq_f64(&a.ta.1, &b.ta.1) && eq_f64(&a.tb.0, &b.tb.0) && eq_f64(&a.tb.1, &b.tb.1)
+    a.a == b.a
+        && a.b == b.b
+        && eq_f64(&a.ta.0, &b.ta.0)
+        && eq_f64(&a.ta.1, &b.ta.1)
+        && eq_f64(&a.tb.0, &b.tb.0)
+        && eq_f64(&a.tb.1, &b.tb.1)
+        && a.stroke.map(|s| s.to_bits()) == b.stroke.map(|s| s.to_bits())
 }
 
 fn eq_region(a: &Region, b: &Region) -> bool {

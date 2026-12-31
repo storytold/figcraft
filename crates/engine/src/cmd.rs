@@ -147,6 +147,7 @@ fn registry() -> &'static Registry {
         list.extend(crate::timer_music::specs());
         list.extend(crate::board_table::specs());
         list.extend(crate::board_templates::specs());
+        list.extend(crate::board_own_templates::specs());
         list.extend(crate::board_mermaid::specs());
         let mut index = HashMap::new();
         for (i, s) in list.iter().enumerate() {

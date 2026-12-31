@@ -163,6 +163,84 @@ Every synced thing is an **object** with an id, a type and a set of **properties
   strokes, effects, auto layout, text content and runs, component data, bindings, prototype
   interactions…). Large or list-valued fields (fills, text runs, vector networks) are a single
   property each: replaced whole, last writer wins.
+  A client that preserves vector edge strokes announces `segment-strokes` in
+  `Hello::client_version`. An older editor can join and edit other properties.
+  If its whole-vector replacement would erase the existing edge strokes, this
+  server rejects the batch and returns the current property. This also applies
+  when the same batch then deletes the vector, including on a shared branch.
+  The server also rejects a merge or an update from main when an older
+  editor would lose the source vector's edge strokes, even when both sides
+  already have that vector. A merge reaches main as ordinary changes.
+  While an active branch holds a styled version of a vector, this guard
+  can therefore also block an older editor's local replacement or restoration
+  of that vector on main. A deletion can restore an older weight or ink the
+  source explicitly cleared. A different known generation of the same id
+  is independent. A creation with no known token is checked by id alone.
+  The server tracks the last successful creation and any subsequent token
+  write on each side. A skipped duplicate, a kind write or a token restored
+  from a local deletion cannot identify the source of a transfer. A kind
+  write can still edit the branch's own layer. A zero token stays zero on
+  replay. It cannot prove a new generation, so a compatible local undo
+  restores the saved ink. An incompatible restoration is refused.
+  Other properties remain editable.
+
+  An older editor can mark a branch `Merged` only once main has its edge
+  changes. An accepted rename or an empty merge batch alone does not confirm
+  them. On refusal the sender alone receives `Rejected` and the current
+  `Active` state at the same revision. Archiving remains available.
+
+  On `UpdateFromMain`, both the proposed base and the proposed head must
+  include main's edge changes since the branch base, even for an empty diff
+  or a rename. Without such changes the branch can keep its own strokes.
+  A refused update leaves both revisions unchanged. The sender should
+  reconnect to refresh any local changes to the base.
+
+  If main deletes a layer while a transfer is in flight, the server checks
+  the last recorded edge settings for that generation, including a cleared
+  override. This applies when a branch or checkpoint first receives the
+  layer and when the batch deletes it again. Taking main's deletion into
+  the base still allows the branch to keep its own head. Editors without
+  `node-guid` can omit a generation change along with its edge settings.
+  For a delayed update or checkpoint the server checks the deleted source
+  by id in that case, even if the transfer contains only a rename.
+
+  A merge in the other direction carries no branch id. Once a layer has
+  disappeared from a branch, the server cannot distinguish a delayed
+  merge from a local edit to the live layer on main. A branch deletion
+  alone therefore does not block that edit.
+
+  A shared version saved from the branch base must retain the head's ink,
+  even if its diff omits the vector. If the branch head lost the layer
+  while the save was in flight, a checkpoint containing that generation
+  must preserve the last recorded edge settings. A checkpoint omitting
+  the layer or carrying a different known generation remains valid.
+
+  A branch edit or save names no source version. When the incoming path
+  matches a saved path of this generation and shape, an older editor must
+  preserve its edge settings, including a cleared override. This can block
+  an indistinguishable local edit or undo. Without a conflicting version,
+  a tokenless undo on a branch uses its own deletion record. An explicit
+  token for a different layer cannot claim that exception.
+  An editor announcing `segment-strokes` can deliberately keep main's
+  settings or clear the strokes. Older servers lack this guard.
+
+  When an older editor undoes a deletion, the server restores the edge settings
+  before broadcasting the vector. It remembers them with the deleted layer's
+  generation, separately on the main document and on each branch's base and head.
+  For each id the server uses the last successful creation and its final token,
+  including any later token writes in the batch. If the batch then deletes the
+  vector or an ancestor, the server checks the edge settings saved at deletion
+  against the transfer source.
+  These records survive snapshots and journal replay. A shared branch journals
+  a deletion with the changes leading up to it, so even the last complete
+  record before a crash can restore the final edge settings. The live branch,
+  its snapshot and a replay all use the group repeat in effect at deletion.
+  Peers still receive just the net changes. See [server backups](server.md#backups) before
+  an upgrade or rollback. Each set holds at most
+  262,144 edge overrides. If the server still knows the deletion but could not
+  keep all the settings for that vector, or if its segment count or the saved
+  endpoints no longer match, it asks the editor to upgrade. A new generation
+  with the same numeric id does not inherit the deleted layer's strokes.
 - **Tree structure** is two properties on the child: `parent` (an object id) and `position` (a
   **fractional index** string, e.g. between `"a0"` and `"a1"` sits `"a0V"`). A parent's children
   are its children sorted by `position`, so two clients inserting into the same frame never
@@ -339,7 +417,7 @@ Client → server:
 
 | Message | Meaning |
 |---|---|
-| `Hello {protocol, file, token, name, color, client_version, resume?}` | Join a file's session; `resume {session, client_id, seq}` when coming back after a dropped connection. |
+| `Hello {protocol, file, token, name, color, client_version, resume?}` | Join a file's session; `resume {session, client_id, seq, secret}` when coming back after a dropped connection. |
 | `Changes {base_seq, batch_id, changes: [Change]}` | One user action's changes (one undo step). |
 | `Presence {cursor?, selection?, viewport?, editing_text? {node, caret, selection?}}` | Ephemeral; throttled to ~30 Hz, latest wins. |
 | `Ack {seq}` | Highest sequence applied (lets the server trim per-client buffers). |
@@ -354,6 +432,7 @@ Client → server:
 | `Admin {rename {file, name} \| listing \| reports \| block {ip} \| unblock {ip} \| blocked}` | Later managing requests: rename a file on the server, the files with what the operator moderates by, the reports, blocking addresses (an IPv6 address: its /64). Owner tokens may only rename their file. |
 | `Report {reason}` | On a joined connection, only to a server that sent `Hosting`: report the file to the operator (at most 500 characters kept; ten an hour per address). |
 | `Plugins {list {query} \| fetch {id, version?} \| publish {bundle} \| unpublish {id, version?}}` | A request on a plugin directory connection; each gets one `Plugins` reply, in order. `bundle` is a plugin bundle's bytes (`figcraft_plugin::bundle`). |
+| `Plugins {received {id}}` | Newer: sent only after a `bundleWithInstalls` reply, to say that bundle of plugin `id` arrived in full, which counts it as an install once the server has also written all of it out (once; nothing for a plugin other than the one sent last). Answered, once counted, with `Plugins noted {installs}`, the plugin's count then (null when the claim matched no bundle sent). A client that doesn't send it (one from before the counts) has its download counted once the server has written it all out. |
 | `Plugins {publishWithHosts {bundle}}` | Newer: publish a bundle whose plugin reads from the web (`permissions.network`). A client sends it only to a server that opened with `readyWithHosts`; against an older one it refuses to publish the plugin itself. |
 | `Resolve {protocol, client_version, code}` | Instead of `Hello`: ask which file a join code opens (the code's nine symbols). Answered with `Resolved`, then the server closes the connection; a code it doesn't know, too many wrong ones from the address, or a session hosted by an app is `Refused` with the reason. |
 | `Images {keys}` | Only to a server that sent a `CatchUp::Lean` welcome: the bytes of these images of the file (content-hash keys, at most 1,024; other keys are ignored). Answered with `Images`. |
@@ -364,7 +443,7 @@ Server → client:
 
 | Message | Meaning |
 |---|---|
-| `Welcome {session, client_id, seq, catch_up: Snapshot, Delta, Packed or DeltaSnapshot, processed, peers, access}` | Join accepted: the full document, or for a reconnecting client the batches it missed; `Packed` is the full document compressed (deflate of the snapshot's postcard bytes), sent only to clients whose hello announced `packed`, which read it back within the size an uncompressed welcome could have had; `DeltaSnapshot` is a direct compressed mirror-delta and deduplicated-vector snapshot (`FCDS` header + version byte + exact inflated length + deflate), sent only to clients whose hello announced `delta-snapshot` (and `design-review`), enforcing inflated-byte, node-count and materialized-memory budgets during streaming decode; what the server did with that client's batches (`processed {last_batch, refused}`); `access` is `edit`, `view` (a view link: every batch is refused) or `comment` (a comment link: a batch is refused unless every change in it is to comment threads: a thread's `put` or `remove`, their order or the whole list). |
+| `Welcome {session, client_id, seq, catch_up: Snapshot, Delta, Packed or DeltaSnapshot, processed, peers, access, secret}` | Use the nonzero `secret` for reconnect. Join accepted: the full document, or for a reconnecting client the batches it missed; `Packed` is the full document compressed (deflate of the snapshot's postcard bytes), sent only to clients whose hello announced `packed`, which read it back within the size an uncompressed welcome could have had; `DeltaSnapshot` is a direct compressed mirror-delta and deduplicated-vector snapshot (`FCDS` header + version byte + exact inflated length + deflate), sent only to clients whose hello announced `delta-snapshot` (and `design-review`), enforcing inflated-byte, node-count and materialized-memory budgets during streaming decode; what the server did with that client's batches (`processed {last_batch, refused}`); `access` is `edit`, `view` (a view link: every batch is refused) or `comment` (a comment link: a batch is refused unless every change in it is to comment threads: a thread's `put` or `remove`, their order or the whole list). |
 | `Changes {seq, author, batch_id, changes}` | Accepted changes, in order, to everyone (the author gets its own back as confirmation). |
 | `Reject {batch_id, reason, fixes: [Change]}` | A batch (or part of it) was invalid: the current values to roll back to. |
 | `Presence {client_id, …}` / `PeerJoined` / `PeerLeft` | Other people's cursors, selections and arrivals. |
@@ -378,6 +457,7 @@ Server → client:
 | `Reported {error?}` | The answer to `Report`: kept, or why not. |
 | `Plugins {ready {publisher} \| list [entry] \| bundle {entry, bundle} \| published entry \| removed [version] \| failed {reason}}` | A plugin directory connection's answer: opened (with the key or not), the latest version of each plugin with the versions kept, a bundle and its entry (its SHA-256 among them), kept, unpublished, or why not. |
 | `Plugins {readyWithHosts {publisher} \| listWithHosts [entry] \| bundleWithHosts {entry, bundle} \| publishedWithHosts entry}` | Newer, sent only to a client whose `OpenPlugins` `client_version` announces `plugin-hosts`: the same answers, each entry with `hosts`, the hosts its plugin reads from the web (empty when it doesn't). The older answers carry entries without `hosts`, as an older server sends them, so an older client reads them as before (and refuses to install a plugin that reads the web). |
+| `Plugins {listWithInstalls [(entry, rating, installs)] \| bundleWithInstalls {entry, installs, bundle}}` | Newer still, sent only to a client whose `client_version` announces `plugin-installs` beside `plugin-ratings` (and `plugin-team-libraries`): the listing with each plugin's ratings and `installs`, how many times it was installed (each completed download, at most once a day per address), and a bundle with the count as it would be with that download (`noted` gives the count once it is counted). The count goes beside the entry, never in it, so every other answer's bytes stay as they were; a client that doesn't read counts gets the answers it reads, and reads a missing count as unknown, as from an older server. |
 | `Resolved {file, token}` | The answer to `Resolve`: the file the code opens and its link's token, which the client then joins with in an ordinary `Hello` on a new connection (so reconnects, access and revocation are the link's). |
 | `Images {images: [{key, width, height, bytes}], missing, done}` | The answer to `Images`, in one or more messages within the size limit (the last `done`): the images' raw bytes, and the keys the file no longer holds. |
 | `Admin {code {code}}` | The answer to `Admin code`: the link's new join code, shown this once (the server keeps only what it needs to recognise it). |
@@ -696,9 +776,7 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   ways keeps the other person's, and layers a new client can't make aren't sent; in those cases
   your whole version also opens beside it as an unsaved "offline copy", so nothing is lost. A
   session that gets out of step, or a server that no longer knows you, does the same by itself. A
-  reconnect resumes as the same
-  client: the guest's connection keeps the session id, client id and last sequence number from
-  the messages it read and sends them in its next `Hello` (see Offline and reconnect).
+  reconnecting guest sends `Hello.resume` (see Offline and reconnect).
 - Upload status (#2945): a session you joined or published says where your changes stand, and
   calls them saved only once the server has confirmed them (a live connection or a saved local
   file says nothing about that). Publishing goes Preparing, Uploading, Waiting for the server to
@@ -781,6 +859,82 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   the ones that go with the code shown, so a view-only or comment share never hands out the edit
   secret); picking one later changes nothing for who already joined. A host without an IPv4
   address gets no codes and shares its links.
+- **Private session** (`collab.share {via: "private"}`, Share ▸ Private): the app hosts the session
+  itself for people it lets in one by one, with no server in between.
+  - Always over TLS with the session's own certificate, on this machine too, and never with a join
+    code: a code has no room for the pin, so a code's join would not be encrypted.
+  - Each person gets an invite of their own (`collab.invite {access}`: edit, comment or view): an ordinary
+    pinned `wss://` invite link with a 128-bit secret that works for one person, once. The session
+    has no link of its own, and its other tokens let nobody in (nor a library connection).
+  - A hello with an unused invite **waits**: it is not answered, and nothing of the file is sent.
+    The person hosting sees the name given, the address and what the invite allows, and lets them
+    in (`collab.admit {request}`) or turns them away (`collab.decline {request}`, which also ends
+    the invite). At most 16 people wait at once, two per invite, ten minutes each. Letting one in
+    turns away whoever else waits with the same invite. Someone waiting from an address the host
+    removed meanwhile is refused instead. A session keeps 256 invites; past that `collab.invite`
+    fails. An invite or an answer the session doesn't get to within two seconds fails and is never
+    acted on later. A name is shown without the characters that can't be seen, or that turn the
+    text around them the other way.
+  - **Code to compare.** Both ends of a TLS connection work out the same eight digits from it (the
+    exporter, label `EXPORTER-figcraft-session-code`). The host sees the code of who waits; their
+    app shows them theirs to read out. Someone who got hold of a leaked link has another connection,
+    so another code. A client that shows it says so (`session-code` in its `client_version`), so
+    the host isn't told to expect one from an app that can't.
+  - **Coming back.** A used invite only brings back the client that came in with it, proven by the
+    reconnect secret of its welcome (an id whose secret was forgotten doesn't pass). Removing someone
+    ends their invite as well as barring their address.
+  - **Older apps.** Nothing here is new on the wire. A client that waits hears a `Pong` every few
+    seconds, which every version ignores, so it doesn't count the host as gone (45 s). So 0.19.0 and
+    later, which read pinned links, join a private session by pasting its invite where they join a
+    network share; they show no code. Earlier versions can't read a pinned link and can't join.
+  - **Other networks** (`collab.outside {on}`, Share ▸ Private ▸ Let people on other networks join):
+    off until the person hosting turns it on. The app asks the home router (UPnP IGD) to forward one
+    TCP port to it, and the unused invites name the router's public address while it does; the
+    same invites with the host's own address (`near`) are for people on its network, whom many
+    routers don't lead back in from outside. The
+    certificate pin, the invite's secret and the lobby hold as before: the router only lets
+    connections arrive. The mapping is a 20-minute lease renewed at half of it, and is removed when
+    sharing stops or this is turned off; a router that only allows permanent ones gets one, which a
+    crash leaves behind. It fails, and says why, when no router answers, the router refuses, or the
+    router itself has no public address (the provider shares one between customers).
+    Only a router that answers from a local address and describes itself at that same address is
+    asked. When two answer and name different public addresses, neither is asked, and the host is
+    told which two: any device can claim to be the router. One that is alone in answering can't be
+    told apart; it could keep people out, and not read the session or stand in for the host, whose
+    certificate the invite pins. Guests need nothing new. Turned off and on again, or sharing stopped and started again
+    on the same port, the new request waits until the old one has finished with the router (at
+    most 30 seconds; whether or not the router removed the mapping), and news of an earlier request
+    is ignored (each is numbered). The address is given out only while the router confirms both the
+    mapping and a public address. Once it is lost, the invites name it no longer, before the router is
+    asked to close what is left (`private.outside.status` is `asking` until that is done, then
+    `failed`). Removal names only the outside port, so the router is asked first
+    where that port leads: one that leads to another device by then is left alone. A router
+    did what it was asked only when a whole SOAP answer to that request says so, whatever its HTTP
+    status. An opening without that word isn't given out and is undone; after a removal without it
+    the router is asked whose the port is now. A port is asked for only once the router says that
+    nobody has it, and renewed only while it leads nowhere else: some routers let a computer's new
+    mapping replace one it had for another program, or one made by hand. A port that a crash left
+    open is therefore not used again while it is there; the session gets another one. A router
+    that doesn't remove the mapping when asked, or doesn't say whose it is, or never answered the
+    request to open it, is reported
+    (`private.outside.status` `kept`, with the router's address and the port): the
+    port may still be open there, though an invite and the host are still needed to get in.
+    Stopping doesn't wait for the router; quitting the app does, at most 8.5 seconds, also for a
+    port turned off just before. One it still kept, or gave no word on by then, is told at the
+    next start. A router is asked only for ports 47901 to 47916, and no session on the network
+    listens on one of those, private or not: it is refused when `port` names one. While other networks
+    are let in, a private session has a second listener, on the first of them that is free, beside its
+    own port, and only at the address the router leads to. It closes when this is turned off, when sharing stops, and when the router says the port
+    isn't open. So a port left open by this session, an earlier one, a crash or another window leads
+    to nobody, or to a session that is open to other networks itself. When it closes, whoever came
+    in that way and was let in stays in the session; whoever still waits, or hasn't said hello yet,
+    is turned away, and their invite stays valid. When a renewal fails, the mapping is removed
+    before the listener closes: its port may be another session's a moment later. Which ports
+    routers kept is one list for all sessions: a port that another session opens again is no
+    longer reported.
+  - Not there: hole punching or a relay for hosts whose router can't do that (a VPN or a port
+    forwarded by hand still works), and PCP or NAT-PMP. The browser can't join (it can't pin a
+    certificate).
 - **In the browser** a code joins like a link (the page asks the server over its own WebSocket,
   then opens the session's); it shares online through the server in Preferences as the desktop
   app does, and not on the local network (a page can't listen).
@@ -812,11 +966,10 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   open already comes to the front instead.
 - **After a crash, nothing is lost** (`collab.recoverFile`, the desktop app's recovery). The
   recovery copy of a recorded file has a note written after it: the server, the file, and the
-  app's `resume` there when the copy was made (session, client id, the last sequence number it
-  had); so the copy is that confirmed state plus the app's own unconfirmed changes. The next start
+  app's `resume` there when the copy was made, including its last sequence number; so the copy is that confirmed state plus the app's own unconfirmed changes. The next start
   joins the file as its owner with that `resume`, its `seq` set past any real one so the welcome
-  carries the whole document, and keeps the copy until the file arrives. A server that still
-  knows the client gives it its id back, and the new sync client numbers its batches after the
+  carries the whole document, and keeps the copy until the file arrives. If the resume succeeds,
+  the sync client numbers its batches after the
   last one the server processed for that id (`Welcome.processed`), so they aren't taken for
   repeats. Then the copy is compared with the server's document (the same diff an edit syncs as):
   nothing differs: the copy goes; it differs, the app is the same client and the server's
@@ -1115,11 +1268,15 @@ rejected if their objects were deleted meanwhile).
 
 Decisions, as built:
 
-- **Same identity.** `Hello.resume` carries the session id (random per server, kept in its saved
-  state), the client id and the last sequence number applied. A client this session gave its id to
-  keeps it (a stale connection with that id is taken over); anyone else joins as new. A client
-  welcomed as new after all (the server restarted without its state) starts over from the
-  snapshot and is told how many unsent changes couldn't be kept.
+- **Same identity.** `Hello.resume` carries `session`, `client_id`, `seq` and the nonzero `secret`
+  from `Welcome`. `seq` is the last sequence number the client applied. The session id must match.
+  The server must still recognize the client id as one it issued. If the server has a live secret
+  for that id, the secret must match. A successful resume can replace a stale connection.
+  After a restart, a disconnected id with a saved verifier requires the matching secret.
+  For a disconnected id without a verifier, the first eligible resume sets its secret.
+  This also applies to ids known only from journal replay. A failed resume does not claim the old id.
+  If the join succeeds as a new client, the client starts from the snapshot and is told how many
+  unsent changes it could not keep.
 - **Catch-up.** The server keeps a log of accepted batches (`Limits::max_log_batches`, default
   10 000, `max_log_changes`, default 1 000 000, and `max_log_bytes`, default 64 MiB, which a
   desktop host uses as they are and `figcraft-server` takes from its `max_log_mb`). If every batch
@@ -1143,7 +1300,7 @@ Decisions, as built:
   value can't be told apart). An undo or redo lost in flight is made again from the caught-up
   state, treating what others wrote meanwhile as later than the step.
 - **Over the network.** The guest's connection keeps what it needs to resume from the messages it
-  reads (the welcome's session and client id, the last sequence number) and sends it in the next
+  reads (the session id, client id and secret from `Welcome`, and the last sequence number applied) and sends it in the next
   `Hello`; the engine takes the connection's "reconnecting" status as the client going offline and
   the next welcome as its catch-up, in order with the batches before it. What the engine sent for
   a dropped connection is not carried over (the client sends again what the server didn't get),
@@ -1154,6 +1311,12 @@ Decisions, as built:
   reconnect and what was done with their batches, deleted ids, the log), as one serde value; the
   standalone server stores it as each file's snapshot, with a journal of the changes since
   (`Server::journaling`, `Server::replay`).
+  The snapshot stores a server-only verifier for each issued id that has one. It does not store
+  the resume secret. With no verifiers, the writer uses format 1 if both stroke fields are empty.
+  It uses format 2 if either stroke field has entries and there are no verifiers. Format 2 stores
+  the main stroke records first, then the branch records in `(base, head)` order. With a verifier,
+  the writer uses format 3. The verifier map follows both stroke fields. Older servers that read
+  only formats 1 and 2 cannot open format 3. The journal still uses format 1.
 
 Tests: random sessions where clients drop and come back mid-session converge, with the default log
 and with logs short enough that long absences fall back to snapshots; targeted tests cover a lost
@@ -1195,7 +1358,8 @@ chooses to share on the network; the default is the invite link with a random to
   can join until the session stops: share it like a password. It never travels in the WebSocket
   request (the path is `/`), so proxies don't log it; FigCraft never logs it (logs name addresses
   and ports only), and errors about links never echo the link. A host reachable from other
-  machines serves pinned TLS (above). A share with a join code, and a host on this machine only,
+  machines serves pinned TLS (above), and so does a private session, whose invites alone let nobody
+  in: the person hosting does. A share with a join code, and a host on this machine only,
   are not encrypted (`ws://`): on a shared network, others on the path could read a code share's
   presence and token, so use a trusted LAN or a VPN for those; TLS for a `figcraft-server` comes
   from a reverse proxy in front of it.

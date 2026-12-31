@@ -369,7 +369,7 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                                 Ok(_) => *last_value = Some(value),
                                 Err(e) if !drag.told => {
                                     drag.told = true;
-                                    app.toast(e.to_string());
+                                    app.toast_engine(&e);
                                 }
                                 Err(_) => {}
                             }
@@ -405,7 +405,7 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                                 *target = nearest;
                                 *swap = swapping;
                             }
-                            Err(e) => app.toast(e.to_string()),
+                            Err(e) => app.toast_engine(&e),
                         }
                     }
                 }

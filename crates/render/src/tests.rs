@@ -283,6 +283,130 @@ fn frame_clips_children() {
 }
 
 #[test]
+fn segment_stroke_export_includes_the_whole_overridden_weight() {
+    use figcraft_geom::Point;
+    let mut doc = figcraft_doc::Document::new("Wide edge");
+    let page = doc.first_page().unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0)], false);
+    net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { weight: Some(20.0), color: Some(Color::BLACK) });
+    let id = doc.create(page, NodeKind::Vector { network: net.into() }, "Line", 10.0, 30.0, 40.0, 1.0).unwrap();
+    let n = doc.get_mut(id).unwrap();
+    n.fills.clear();
+    n.strokes.clear();
+    n.stroke.weight = 1.0;
+    n.stroke.align = StrokeAlign::Center;
+    let bb = crate::export_bounds(&doc, id).unwrap();
+    assert!((bb.y0 - 20.0).abs() < 1e-6 && (bb.y1 - 40.0).abs() < 1e-6, "{bb:?}");
+    let pix = crate::render_node(&doc, id, 1.0).unwrap();
+    assert_eq!(pix.height(), 20);
+    assert_eq!(px(&pix, 20, 1), [0, 0, 0, 255]);
+    assert_eq!(px(&pix, 20, 18), [0, 0, 0, 255]);
+}
+
+#[test]
+fn segment_stroke_keeps_both_miters_across_a_colour_change() {
+    use figcraft_geom::Point;
+    let mut doc = figcraft_doc::Document::new("Joins");
+    let page = doc.first_page().unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(40.0, 40.0), Point::new(0.0, 40.0)], true);
+    net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { weight: None, color: Some(Color::from_hex("00FF00").unwrap()) });
+    let id = doc.create(page, NodeKind::Vector { network: net.into() }, "Loop", 10.0, 10.0, 40.0, 40.0).unwrap();
+    let n = doc.get_mut(id).unwrap();
+    n.fills.clear();
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.weight = 8.0;
+    n.stroke.align = StrokeAlign::Center;
+    let pix = render_view(&doc, page, &view(64, 64), &Options::default()).unwrap();
+    let paper = px(&pix, 2, 2);
+    let inherited = px(&pix, 7, 30);
+    assert_ne!(inherited, paper);
+    for x in [7, 52] {
+        assert_eq!(px(&pix, x, 7), inherited, "the outer tip of the miter at x = {x}");
+    }
+
+    // One dash wraps across the top left. The top right lies in a gap.
+    doc.get_mut(id).unwrap().stroke.dashes = vec![12.0, 10.0];
+    let dashed = render_view(&doc, page, &view(64, 64), &Options::default()).unwrap();
+    assert_eq!(px(&dashed, 7, 7), inherited);
+    assert_eq!(px(&dashed, 52, 7), paper);
+}
+
+#[test]
+fn segment_stroke_preserves_the_layer_dash_phase_through_a_colour_change() {
+    use figcraft_geom::Point;
+    let draw = |styled| {
+        let mut doc = figcraft_doc::Document::new("Dashes");
+        let page = doc.first_page().unwrap();
+        let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(15.0, 0.0), Point::new(30.0, 0.0)], false);
+        if styled {
+            net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { weight: None, color: Some(Color::from_hex("00FF00").unwrap()) });
+        }
+        let id = doc.create(page, NodeKind::Vector { network: net.into() }, "Line", 10.0, 10.0, 30.0, 1.0).unwrap();
+        let n = doc.get_mut(id).unwrap();
+        n.fills.clear();
+        n.strokes = vec![Paint::solid(Color::BLACK)];
+        n.stroke.weight = 4.0;
+        n.stroke.dashes = vec![10.0, 10.0];
+        render_view(&doc, page, &view(64, 64), &Options::default()).unwrap()
+    };
+    let (plain, styled) = (draw(false), draw(true));
+    assert_ne!(px(&plain, 11, 10), px(&styled, 11, 10));
+    for x in 25..40 {
+        assert_eq!(px(&styled, x, 10), px(&plain, x, 10), "the inherited edge at x = {x}");
+    }
+}
+
+#[test]
+fn segment_stroke_replaces_only_its_edge_and_follows_layer_changes_elsewhere() {
+    use figcraft_geom::Point;
+    let mut d = figcraft_doc::Document::new("Segment strokes");
+    let page = d.first_page().unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(40.0, 40.0), Point::new(0.0, 40.0)], true);
+    let green = Color::from_hex("00FF00").unwrap();
+    net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { color: Some(green), weight: Some(8.0) });
+    net.segments[2].stroke = Some(figcraft_doc::SegmentStroke { color: Some(green.with_alpha(0.0)), weight: None });
+    let id = d.create(page, NodeKind::Vector { network: net.into() }, "Loop", 10.0, 10.0, 40.0, 40.0).unwrap();
+    let n = d.get_mut(id).unwrap();
+    n.fills.clear();
+    n.stroke.align = StrokeAlign::Center;
+    n.stroke.weight = 2.0;
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    let draw = |d: &figcraft_doc::Document| render_view(d, page, &view(64, 64), &Options::default()).unwrap();
+    let pix = draw(&d);
+    let paper = px(&pix, 3, 3);
+    assert_eq!(px(&pix, 30, 7), [0, 255, 0, 255]);
+    assert_eq!(px(&pix, 10, 30), [0, 0, 0, 255]);
+    assert_eq!(px(&pix, 30, 50), paper, "the layer stroke must not show through");
+    d.get_mut(id).unwrap().strokes.clear();
+    let no_layer = draw(&d);
+    assert_eq!(px(&no_layer, 10, 30), paper);
+    assert_eq!(px(&no_layer, 30, 10), [0, 255, 0, 255]);
+}
+
+#[test]
+fn segment_stroke_aligns_to_the_whole_fill_even_when_the_edge_is_open() {
+    use figcraft_geom::Point;
+    let mut doc = figcraft_doc::Document::new("Segment alignment");
+    let page = doc.first_page().unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(40.0, 40.0), Point::new(0.0, 40.0)], true);
+    net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { weight: Some(6.0), color: None });
+    let id = doc.create(page, NodeKind::Vector { network: net.into() }, "Loop", 10.0, 10.0, 40.0, 40.0).unwrap();
+    let n = doc.get_mut(id).unwrap();
+    n.fills = vec![Paint::solid(Color::WHITE)];
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.weight = 2.0;
+    n.stroke.align = StrokeAlign::Inside;
+    let pix = render_view(&doc, page, &view(64, 64), &Options::default()).unwrap();
+    assert_eq!(px(&pix, 30, 8), px(&pix, 2, 2));
+    assert_eq!(px(&pix, 30, 14), [0, 0, 0, 255]);
+    assert_eq!(px(&pix, 14, 30), [255, 255, 255, 255]);
+    doc.get_mut(id).unwrap().stroke.align = StrokeAlign::Outside;
+    let pix = render_view(&doc, page, &view(64, 64), &Options::default()).unwrap();
+    assert_eq!(px(&pix, 30, 6), [0, 0, 0, 255]);
+    assert_eq!(px(&pix, 30, 12), [255, 255, 255, 255]);
+}
+
+#[test]
 fn strokes_align() {
     let (mut d, p, r) = doc_with_rect(Color::WHITE);
     let n = d.get_mut(r).unwrap();

@@ -97,6 +97,10 @@ impl Backend for AsAgent<'_> {
         self.inner.call(method, params)
     }
 
+    fn list_design_documents(&mut self) -> Result<Vec<crate::DesignDocument>, String> {
+        self.inner.list_design_documents()
+    }
+
     fn call_with_outcome(&mut self, method: &str, params: Value) -> Result<Value, CallFailure> {
         let params = self.signed(method, params);
         self.inner.call_with_outcome(method, params)

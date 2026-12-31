@@ -331,9 +331,11 @@ endpoint's models (`GET {base}/models`) as the check that the key works, then pi
 `config::pick_model`: the preset's preferred family, newest first, skipping small and non-chat
 models. A refused key, an unreachable host and a missing local server each get a plain message.
 
-Everything else — endpoint, key, model by hand, reasoning, reads images, prices, the review pass —
-is under **Advanced** on the Connections screen. Switching model or connection is the model chip
-in the composer.
+Everything else — endpoint, key, model by hand, reads images, prices, the review pass — is under
+**Advanced** on the Connections screen (alongside the active connection's **Reasoning** fallback).
+Switching model, connection, and **Thinking effort** (for API-key models that support configurable
+effort) is done directly from the model chip in the composer (`Model · Effort ▾` when a non-Auto
+effort is active, or `Model ▾` otherwise).
 
 Connections are stored in `<settings folder>/agents.json`, mode `0600` on Unix because the file
 holds API keys. A connection left with neither a key nor a model (an older, half-finished setup)
@@ -491,9 +493,48 @@ sees or replies. One pass per turn, so the cost is one extra request with one im
 
 ## Reasoning effort
 
-Connections › Advanced has a **Reasoning** choice: Auto (nothing is sent), None, Low, Medium or
-High. For OpenAI-compatible endpoints it becomes `reasoning_effort` (`"none"` for None). The
-Anthropic adapter leaves the provider's own default alone in this version.
+For OpenAI-compatible API-key models that support configurable effort, the composer's model chip
+opens a per-model **Thinking effort** submenu listing only the levels that model supports. When the
+endpoint's `/models` catalog advertises capabilities — OpenRouter (`supported_parameters` and
+`reasoning.supported_efforts`), DeepSeek (`effort.supported_levels`), or OpenCode
+(`capabilities.reasoning.effort`) — those entries are authoritative (and an advertised model with
+no `reasoning_effort` support stays a direct item). Otherwise FigCraft falls back to model-id
+heuristics: on direct OpenAI (`api.openai.com` and regional `*.api.openai.com`), `gpt-5.4+`
+(`gpt-5.4`, `gpt-5.5`, etc.), `gpt-6-sol`, and `gpt-6-luna` offer only Auto and None because Chat
+Completions function tools require `"none"`; Responses-API-only and Responses-only-tool models
+(`gpt-6.1-terra`, `gpt-6.1+`/`gpt-6.2+` Sol, `gpt-6*` Astra, `gpt-5*-pro`, `gpt-5*-codex`,
+`o1-pro`, `o3-pro`, and `*-deep-research`) stay direct model items with no effort submenu because
+FigCraft sends turns to `/chat/completions`; and pre-5.4 Chat Completions models (`gpt-5.1`–`5.3`
+with Auto through High; base `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `o1`, `o3`, and `o4-mini` with
+Auto, Low, Medium and High) keep their supported levels. On direct DeepSeek (`api.deepseek.com`
+and regional `*.api.deepseek.com`) and for DeepSeek's `effort.supported_levels` catalog entries,
+choices are restricted to Auto and None when the model supports disabling thinking, and direct
+model items with no effort submenu for mandatory-thinking models (`deepseek-reasoner`,
+`deepseek-r1`), because DeepSeek requires replaying streamed `reasoning_content` on subsequent
+assistant tool-call messages while thinking is active and FigCraft's OpenAI Chat Completions
+adapter currently discards it. For those direct DeepSeek models that support disabling thinking,
+tool-bearing `Auto` requests (`api.deepseek.com` / `*.api.deepseek.com`) also send
+`reasoning_effort: "none"` (while tool-less requests omit it) so multi-turn agent tool calls
+succeed without `reasoning_content` replay; `deepseek-reasoner`, `deepseek-r1`, and `deepseek-chat`
+omit `reasoning_effort` at every effort level, including tool-bearing `Auto` requests. On
+non-direct OpenAI-compatible gateways,
+DeepSeek V4 / Flash omit Medium (a compatibility alias for High), offering Auto, None, Low and
+High; Auto, None, Low, Medium and High apply to `gpt-5.1+`, `gpt-6-sol`, `gpt-6-luna`,
+`gpt-6.1-terra`, `deepseek-v3.2`, `qwen3`, `kimi-k3`, `glm-5`, `gemini-2.5` Flash, and
+OpenAI-compatible `claude-sonnet-4.6`/`claude-haiku-5*`; Auto, Low, Medium and High apply to
+`o1`/`o3`/`o4-mini`, base `gpt-5`, `gpt-5.*-codex`, `gpt-6.1-sol`, `gpt-6.2-astra`, `gpt-6*-codex`,
+`gpt-oss`, `gemini-2.5-pro`, `gemini-3`, `qwen3.8-max`, and OpenAI-compatible
+`claude-sonnet-5.5+`/`claude-opus-5.5+`/`claude-fable-5*`/`claude-mythos-5*`; Auto, Medium and
+High apply to `gpt-5.*-pro`; and Auto and High apply to `gpt-5-pro`. Picking a
+level sets the model and effort together and shows `Model · Effort ▾` on the chip when non-Auto;
+Connections › Advanced exposes the same choices for the active model. Models without configurable
+effort (such as `gpt-4.1`, `gpt-4o`, `*-chat`, `*-coder`, `*-instruct`, `*-embed`, `*-rerank`,
+`*-safeguard`, `*-search`, `*-audio`, `*-realtime`, `*-transcribe`, `*-tts`, `*-image`,
+`*-deep-research`, `gpt-6*-cyber`, and earlier `claude-*`) stay direct checkable items in the model
+menu and omit `reasoning_effort` on requests, even if another model previously used a non-Auto
+effort. The Anthropic adapter leaves the provider's own default alone, and command-line
+subscriptions (Claude Code, Codex, OpenCode) stay direct model choices until CLI effort forwarding
+is enabled.
 
 Some reasoning models (OpenAI's GPT-6 family, for one) take the agent's tools on Chat Completions
 only with `reasoning_effort` set to `"none"`, and answer anything else with a 400 that says so.

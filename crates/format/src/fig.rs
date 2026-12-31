@@ -46,6 +46,10 @@ mod missing_image_tests;
 mod paste_relink_tests;
 #[cfg(test)]
 mod paste_style_tests;
+// Reads the process's peak memory, which these two systems give without a dependency.
+#[cfg(test)]
+#[cfg(any(target_os = "linux", windows))]
+mod peak_memory_tests;
 #[cfg(test)]
 mod prop_value_tests;
 #[cfg(test)]

@@ -17,7 +17,6 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-figcraft-doc = { workspace = true }
 figcraft-collab = { workspace = true }
 figcraft-collab-net = { workspace = true }
 # Checking a team library before keeping it (read as files using it read it).
@@ -45,4 +44,5 @@ rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 zip = { workspace = true }
 wat = { workspace = true }
 figcraft-engine = { workspace = true }
+figcraft-doc = { workspace = true }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
