@@ -522,11 +522,16 @@ fn check_destination(s: &Session, i: usize, path: &str, overwrite: bool) -> Resu
     let check = if !own_file {
         SaveCheck::Unchecked
     } else if overwrite {
-        // An open branch can defer a reload without a conflict. Either way, refresh
-        // saw a specific external save. The CLI can also overwrite without a refresh.
         match &ds.disk_change {
             Some(DiskChange::Conflict(stamp) | DiskChange::Deferred(stamp)) => SaveCheck::Overwrite(stamp.clone()),
-            None => SaveCheck::Unchecked,
+            Some(DiskChange::Missing) => SaveCheck::MustBeMissing,
+            None => {
+                // A failed refresh has no stamp to verify. The CLI can still overwrite without a refresh.
+                if let Some(failure) = ds.refresh_failure.as_ref().filter(|f| f.stamp.is_none() && ds.path.as_ref() == Some(&f.path)) {
+                    return Err(EngineError::Other(failure.message.clone()));
+                }
+                SaveCheck::Unchecked
+            }
         }
     } else {
         SaveCheck::own_file(ds)

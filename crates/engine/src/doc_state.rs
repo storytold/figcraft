@@ -236,12 +236,13 @@ pub struct Preedit {
     pub cursor: usize,
 }
 
-/// The external save that refresh last observed. Branch tabs can defer
-/// reloading even when the main document still matches the saved snapshot.
+/// What refresh observed while the tab kept its own document.
 #[derive(Clone, Debug)]
 pub(crate) enum DiskChange {
     Conflict(library::Stamp),
     Deferred(library::Stamp),
+    /// A recovery copy whose original was still absent at refresh.
+    Missing,
 }
 
 /// Per-document editing state.
@@ -310,7 +311,7 @@ pub struct DocState {
     pub(crate) on_disk: Option<library::Stamp>,
     /// A failed external refresh and its next automatic retry (transient, never saved).
     pub refresh_failure: Option<cmd::file::RefreshFailure>,
-    /// Another app's save that refresh could not load (transient, never saved).
+    /// The external change awaiting a reload or a save (transient, never saved).
     pub(crate) disk_change: Option<DiskChange>,
     /// Image fills being edited in another app (`image.editInPhotoCraft`; not saved).
     pub(crate) image_edits: Vec<cmd::image::ImageEdit>,

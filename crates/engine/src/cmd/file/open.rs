@@ -217,10 +217,22 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // A recovery copy without a stamp still owns its missing path. If the original
         // reappears, keep both versions until the user chooses what to do with them.
-        if ds.on_disk.is_none() && (!crate::branches::needs_copy(s, ds) || crate::file_access::is_gone(path)) {
-            failures.push((i, None));
-            changes.push((i, None));
-            continue;
+        if ds.on_disk.is_none() {
+            if !crate::branches::needs_copy(s, ds) {
+                failures.push((i, None));
+                continue;
+            }
+            if crate::file_access::is_gone(path) {
+                // An original seen on a previous refresh may have moved. Stop showing the
+                // conflict, but an overwrite still needs that exact file, even if it returns.
+                let change = match &ds.disk_change {
+                    Some(DiskChange::Conflict(stamp) | DiskChange::Deferred(stamp)) => DiskChange::Deferred(stamp.clone()),
+                    _ => DiskChange::Missing,
+                };
+                changes.push((i, Some(change)));
+                failures.push((i, None));
+                continue;
+            }
         }
         let stamp = match crate::library::stat(path) {
             Ok(stamp) => stamp,
@@ -260,15 +272,13 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
                 new_conflicts.push(message.clone());
             }
             conflict_messages.push(message);
-            Some(DiskChange::Conflict(stamp.clone()))
-        } else if has_branch_tabs && ds.is_dirty() {
-            // Undo can restore the saved contents. Replace the old conflict with
-            // the stamp that an explicit Revert would need to confirm.
-            Some(DiskChange::Deferred(stamp.clone()))
+            DiskChange::Conflict(stamp.clone())
         } else {
-            None
+            // Even a clean tab may keep the old document (open branches, an edit in
+            // progress or a failed read). Only a successful reload replaces this state.
+            DiskChange::Deferred(stamp.clone())
         };
-        changes.push((i, change));
+        changes.push((i, Some(change)));
         if edited
             || ds.branch_of.is_some()
             || ds.interaction.is_some()
