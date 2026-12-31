@@ -175,6 +175,11 @@ impl Popover {
         self
     }
 
+    /// Clear any cached anchor placement so the next frame repositions fresh (e.g. on retargeting).
+    pub fn clear_anchor(&mut self) {
+        self.anchored_y = None;
+    }
+
     /// Draws the panel and fills its slot with `body`; true when it asked to close — the X,
     /// Escape or a press outside it (outside [`Hold`]'s rects) on this frame.
     pub fn show(&mut self, ctx: &Context, open: Open, hold: Hold<'_>, body: impl FnOnce(&mut Ui)) -> bool {
@@ -187,6 +192,8 @@ impl Popover {
         let pos = match self.place {
             Place::At(p) => clamp(p, self.size, screen),
             Place::Auto => {
+                let reused =
+                    matches!(open, Open::Anchor(a) | Open::AnchorMirrored(a) if self.anchored_y.is_some_and(|(ay, _)| (ay - a.y).abs() < 0.5));
                 let cached_y = |a: Pos2| self.anchored_y.filter(|&(ay, _)| (ay - a.y).abs() < 0.5).map_or(a.y, |(_, py)| py);
                 let p = match open {
                     Open::At(p) => p,
@@ -194,7 +201,10 @@ impl Popover {
                     Open::AnchorMirrored(a) => open_pos(pos2(a.x, cached_y(a)), self.size, screen) + vec2(self.size.x, 0.0),
                 };
                 let p = clamp(p, self.size, screen);
-                if !first && let Open::Anchor(a) | Open::AnchorMirrored(a) = open {
+                if !first
+                    && !reused
+                    && let Open::Anchor(a) | Open::AnchorMirrored(a) = open
+                {
                     self.anchored_y = Some((a.y, p.y));
                 }
                 p

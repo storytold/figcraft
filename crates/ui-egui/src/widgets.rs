@@ -411,6 +411,17 @@ pub(crate) fn fmt_num_local(v: f64) -> String {
     fmt_num_in(v, crate::i18n::current_code())
 }
 
+/// Format `v` with a fixed number of fractional digits in the active UI locale.
+pub(crate) fn fmt_num_fixed_local(v: f64, decimals: usize) -> String {
+    if !v.is_finite() {
+        return String::new();
+    }
+    let scale = 10f64.powi(decimals as i32);
+    let r = (v * scale).round() / scale;
+    let r = if r == 0.0 { 0.0 } else { r };
+    crate::i18n::local_numbers_in(&format!("{r:.decimals$}"), crate::i18n::current_code())
+}
+
 /// What a number field's variable button did.
 pub enum BindEvent {
     /// Open the variable picker below this point.
@@ -427,7 +438,22 @@ pub fn number_field(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, suffix:
 
 /// [`number_field`] with its value right-aligned inside the box (for stacked numeric columns).
 pub fn number_field_right(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, suffix: &str, width: f32, step: f64) -> Option<FieldEdit> {
-    number_field_impl(ui, id, lead, value, suffix, width, step, None, Empty::Text(tr("Mixed")), true).0?.settled()
+    number_field_impl(ui, id, lead, value, suffix, width, step, None, Empty::Text(tr("Mixed")), true, None).0?.settled()
+}
+
+/// [`number_field_right`] preserving `decimals` fractional digits in both idle and editing text.
+#[allow(clippy::too_many_arguments)]
+pub fn number_field_right_fixed(
+    ui: &mut Ui,
+    id: Id,
+    lead: Lead,
+    value: Option<f64>,
+    suffix: &str,
+    width: f32,
+    step: f64,
+    decimals: usize,
+) -> Option<FieldEdit> {
+    number_field_impl(ui, id, lead, value, suffix, width, step, None, Empty::Text(tr("Mixed")), true, Some(decimals)).0?.settled()
 }
 
 /// Ask number field `id` to open for typing on its next frame, its text selected (a tool that
@@ -473,7 +499,7 @@ pub fn number_field_mixed(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, s
 /// [`number_field`] that shows `empty` (dim) for no value instead of "Mixed" (e.g. "Auto"): there
 /// is no value to edit relative to, so `+4` is 4.
 pub fn number_field_or(ui: &mut Ui, id: Id, value: Option<f64>, empty: &str, width: f32, step: f64) -> Option<FieldEdit> {
-    number_field_impl(ui, id, Lead::None, value, "", width, step, None, Empty::Text(empty), false).0?.settled()
+    number_field_impl(ui, id, Lead::None, value, "", width, step, None, Empty::Text(empty), false, None).0?.settled()
 }
 
 /// [`number_field`] that can bind a variable: `binding` None = not bindable, `Some(None)` = shows
@@ -491,7 +517,7 @@ pub fn number_field_bindable(
     binding: Option<Option<&str>>,
     empty: Empty<'_>,
 ) -> (Option<Edit>, Option<BindEvent>) {
-    number_field_impl(ui, id, lead, value, suffix, width, step, binding, empty, false)
+    number_field_impl(ui, id, lead, value, suffix, width, step, binding, empty, false, None)
 }
 
 /// A save admitted for another document cannot make this reused field commit its cached draft.
@@ -666,9 +692,25 @@ fn paint_number_field_lead(ui: &mut Ui, lead: &Lead, lead_rect: Rect, rect: Rect
 
 /// Paint an idle number field's formatted value, left- or right-aligned inside `edit_rect`.
 #[allow(clippy::too_many_arguments)]
-fn paint_number_field_value(ui: &Ui, rect: Rect, edit_rect: Rect, value: Option<f64>, suffix: &str, empty: &str, right_align: bool, t: &Tokens) {
+fn paint_number_field_value(
+    ui: &Ui,
+    rect: Rect,
+    edit_rect: Rect,
+    value: Option<f64>,
+    suffix: &str,
+    empty: &str,
+    right_align: bool,
+    fixed_decimals: Option<usize>,
+    t: &Tokens,
+) {
     let s = match value {
-        Some(v) => format!("{}{}", fmt_num_local(v), suffix),
+        Some(v) => {
+            let num = match fixed_decimals {
+                Some(d) => fmt_num_fixed_local(v, d),
+                None => fmt_num_local(v),
+            };
+            format!("{num}{suffix}")
+        }
         None => empty.to_string(),
     };
     let col = if value.is_some() { t.text } else { t.text_secondary };
@@ -701,6 +743,7 @@ fn number_field_impl(
     binding: Option<Option<&str>>,
     empty: Empty<'_>,
     right_align: bool,
+    fixed_decimals: Option<usize>,
 ) -> (Option<Edit>, Option<BindEvent>) {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
@@ -792,14 +835,18 @@ fn number_field_impl(
     let cmd_held_before = ui.data(|d| d.get_temp::<bool>(cmd_press_id)).unwrap_or(false);
     let (cmd_pressed, any_down) = ui.input(|i| (field_resp.is_pointer_button_down_on() && i.modifiers.command, i.pointer.any_down()));
     ui.data_mut(|d| d.insert_temp(cmd_press_id, cmd_pressed || (cmd_held_before && any_down)));
+    let fmt_val = |v: f64| match fixed_decimals {
+        Some(d) => fmt_num_fixed_local(v, d),
+        None => fmt_num_local(v),
+    };
     if started {
-        editing = Some(if typed_now { String::new() } else { value.map(fmt_num_local).unwrap_or_default() });
+        editing = Some(if typed_now { String::new() } else { value.map(fmt_val).unwrap_or_default() });
         // Whether Cmd/Ctrl was held on the click that began the edit: a padding field then sets
         // every side ([`edit_began_with_command`]). The flag lives as long as the edit.
         let with_command = !typed_now && (cmd_pressed || cmd_held_before || ui.input(|i| i.modifiers.command));
         ui.data_mut(|d| {
             d.insert_temp(editing_id, editing.clone().unwrap_or_default());
-            d.insert_temp(kept_id, value.map(fmt_num_local).unwrap_or_default());
+            d.insert_temp(kept_id, value.map(fmt_val).unwrap_or_default());
             if let Some(ref s) = cur_snap {
                 d.insert_temp(owner_id, s.clone());
             }
@@ -852,7 +899,7 @@ fn number_field_impl(
                 match typed_number(&text, value, suffix, empty) {
                     Some(Edit::All(FieldEdit::Set(v))) => {
                         let nv = stepped(v, 1.0, by);
-                        text = fmt_num_local(nv);
+                        text = fmt_val(nv);
                         // The stepped value stays selected: typing replaces it.
                         ui.data_mut(|d| {
                             d.insert_temp(kept_id, text.clone());
@@ -882,7 +929,7 @@ fn number_field_impl(
             }
         }
         None => {
-            paint_number_field_value(ui, rect, edit_rect, value, suffix, empty.text(), right_align, &t);
+            paint_number_field_value(ui, rect, edit_rect, value, suffix, empty.text(), right_align, fixed_decimals, &t);
         }
     }
     // The variable button shows while the pointer is over a bindable field.
