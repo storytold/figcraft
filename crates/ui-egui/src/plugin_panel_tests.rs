@@ -816,3 +816,32 @@ fn plugin_event_presses_a_named_image() {
     let err = s.execute("plugin.event", &json!({"id": "org.test.pictures", "control": ""})).unwrap_err();
     assert!(err.to_string().contains("control"), "{err}");
 }
+
+#[test]
+fn docked_actions_wrap_below_a_full_width_preview_and_still_dispatch() {
+    let spec = json!({"title":"Actions","placement":"sidebar","controls":[
+        {"type":"image","label":"Wide preview","data":png(400,60)},
+        {"type":"button","name":"one","label":"First action"},
+        {"type":"button","name":"two","label":"Second action"},
+        {"type":"button","name":"three","label":"Third action"},
+        {"type":"button","name":"last","label":"Last action"}
+    ]});
+    let mut s = Session::new();
+    open_plugin(&mut s, "org.test.wrap", 10, &module_showing(&spec));
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    let bounds = |label: &str| nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some(label)).unwrap().bounds().unwrap();
+    let preview = bounds("Wide preview");
+    let first = bounds("First action");
+    let last = bounds("Last action");
+    let edge = f64::from(u.app.canvas.rect.left());
+    assert!(last.y0 >= first.y1 && last.x1 <= edge, "{first:?} {last:?} {edge}");
+    assert!(preview.x1 >= bounds("Close Actions").x0 && preview.x1 <= edge, "{preview:?} {edge}");
+    let at = centre(&mut u, "Last action", egui::accesskit::Role::Button);
+    u.button(at, true);
+    u.button(at, false);
+    assert_eq!(last_event(&u)["control"], "last");
+}
