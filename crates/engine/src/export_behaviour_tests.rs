@@ -791,6 +791,17 @@ fn a_file_too_large_to_draw_leaves_the_others_to_export() {
     assert!(s.execute("file.exportLayers", &json!({"ids": [page]})).is_err(), "only the failing file: an error");
 }
 
+#[test]
+fn a_layer_batch_reports_a_draw_error_even_with_a_valid_output() {
+    let mut s = Session::new();
+    let wide = rect(&mut s, 0.0, 0.0, 9000.0, 10.0, "#FF0000", None);
+    let icon = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#0000FF", None);
+    ex(&mut s, "export.add", json!({"ids": [wide, icon], "setting": {"size": "2x", "format": "png"}}));
+    for assets in [false, true] {
+        assert!(s.execute("file.exportLayers", &json!({"ids": [wide, icon], "assets": assets})).is_err());
+    }
+}
+
 /// An app layout's files belong together: when one density can't be drawn (a 6,000-unit layer's
 /// iOS 3x passes the 16,384-pixel side), the export is an error and writes no Contents.json naming
 /// the missing image.

@@ -300,6 +300,19 @@ impl FigApp {
         motion::end_frame(self);
     }
 
+    /// Apply navigation after the outgoing panels have committed their fields on focus loss.
+    fn finish_panel_navigation(&mut self, ctx: &egui::Context, page: Option<layers::PageAction>, file: Option<u64>) {
+        match page {
+            Some(layers::PageAction::Add) => self.run("page.add", json!({})),
+            Some(layers::PageAction::Select(page)) => self.run("page.select", json!({"id": page})),
+            None => None,
+        };
+        if let Some(index) = file.and_then(|uid| self.session.docs.iter().position(|d| d.uid == uid && self.shows(uid))) {
+            self.run("doc.switch", json!({"index": index}));
+            ctx.request_repaint();
+        }
+    }
+
     fn frame_body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // Before anything reads the keys: the window's Escape, which the runtime routes to no
@@ -370,9 +383,7 @@ impl FigApp {
         let embed_canvas = view_only && crate::view_only::canvas(self);
         // A presentation in a window of its own plays on whatever this window shows.
         present::show_window(self, &ctx);
-        if !view_only {
-            tabs::tab_bar(self, ui);
-        }
+        let switch_after_field = if view_only { None } else { tabs::tab_bar(self, ui, typing && field_save.is_none()) };
         // Control/window work and this pass's physical tab click may have replaced the owner.
         // A shared field ID in that replacement must never consume the old commit marker.
         let field_save = shortcuts::revalidate_field_save(self, &ctx, field_save);
@@ -545,12 +556,7 @@ impl FigApp {
                     self.above_toolbar(ui, bar, right::right_panel)
                 });
         }
-        // Let the outgoing page's fields commit on focus loss before replacing their rows.
-        match page_action {
-            Some(layers::PageAction::Add) => self.run("page.add", json!({})),
-            Some(layers::PageAction::Select(page)) => self.run("page.select", json!({"id": page})),
-            None => None,
-        };
+        self.finish_panel_navigation(&ctx, page_action, switch_after_field);
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
             let worker = self.worker.take();
             let mut worker = worker.unwrap_or_else(|| render_worker::Worker::new(ctx.clone()));

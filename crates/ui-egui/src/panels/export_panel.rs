@@ -573,7 +573,8 @@ fn exported_toast(app: &mut FigApp, r: &Value, layout: bool) {
     let names: Vec<&str> = failed.iter().filter_map(|f| f["name"].as_str()).collect();
     app.toast(if !names.is_empty() {
         let error = failed[0]["error"].as_str().unwrap_or_default();
-        trn("Exported {n} files; {names} couldn't be exported: {error}", files.len(), &[("names", &names.join(", ")), ("error", &error)])
+        let exported = trn("Exported {n} files", files.len(), &[]);
+        trf("{exported}; {names} couldn't be exported: {error}", &[("exported", &exported), ("names", &names.join(", ")), ("error", &error)])
     } else if left_out > 0 {
         trn("{n} layers were left out: too many files for one export", left_out, &[])
     } else if changed {
@@ -742,6 +743,61 @@ mod tests {
         assert!(!shown.iter().any(|(l, _)| l == "Page 1@2x.png"), "page A's stay with page A");
     }
 
+    fn quick_click(u: &mut crate::layers_drag_tests::Ui, pos: egui::Pos2) {
+        // The shell normally holds events after a press for the next frame. Deliver this click
+        // directly to egui so both events reach the panels in the same pass.
+        struct Click(Option<egui::Pos2>);
+        impl egui::Plugin for Click {
+            fn debug_name(&self) -> &'static str {
+                "quick click"
+            }
+
+            fn input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+                if let Some(pos) = self.0.take() {
+                    for pressed in [true, false] {
+                        input.events.push(egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        });
+                    }
+                }
+            }
+        }
+        u.frame(vec![egui::Event::PointerMoved(pos)]);
+        u.ctx.add_plugin(Click(Some(pos)));
+        u.frame(vec![]);
+    }
+
+    #[test]
+    fn a_suffix_draft_stays_in_its_file_when_switching_tabs() {
+        use egui::accesskit::Role;
+
+        let mut s = Session::new();
+        let page = s.page().unwrap();
+        ex(&mut s, "export.add", json!({"ids": [page], "setting": {"suffix": "-a"}}));
+        ex(&mut s, "file.new", json!({"name": "Second"}));
+        assert_eq!(s.page().unwrap(), page);
+        ex(&mut s, "export.add", json!({"ids": [page], "setting": {"suffix": "-b"}}));
+        ex(&mut s, "doc.switch", json!({"index": 0}));
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        let first = crate::panel_width_tests::control(&mut u, Role::Tab, "Untitled").unwrap();
+        let second = crate::panel_width_tests::control(&mut u, Role::Tab, "Second").unwrap();
+        let suffix = labelled(&mut u).into_iter().find(|(l, _)| l == "-a").unwrap().1;
+        click(&mut u, suffix);
+        u.frame(vec![egui::Event::Text("-draft".into())]);
+        assert_eq!(suffixes(&u.app.session, page), ["-a"]);
+        quick_click(&mut u, second);
+        assert_eq!(u.app.session.active, 1);
+        assert_eq!(suffixes(&u.app.session, page), ["-b"]);
+        click(&mut u, first);
+        assert_eq!(u.app.session.active, 0);
+        assert_eq!(suffixes(&u.app.session, page), ["-draft"]);
+        u.app.run("edit.undo", json!({}));
+        assert_eq!(suffixes(&u.app.session, page), ["-a"]);
+    }
+
     #[test]
     fn a_suffix_draft_stays_on_the_page_it_was_typed_on() {
         use egui::accesskit::Role;
@@ -761,10 +817,7 @@ mod tests {
             u.frame(vec![egui::Event::Text("-draft".into())]);
             let page_row = |name: &str| shown.iter().find(|(label, _)| label == name).unwrap().1;
             let pos = crate::panel_width_tests::control(&mut u, role, target).unwrap();
-            u.frame(vec![egui::Event::PointerMoved(pos)]);
-            // A quick click can arrive as one frame, with no intervening draw on pointer down.
-            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-            u.frame(vec![button(true), button(false)]);
+            quick_click(&mut u, pos);
             let opened = u.app.session.page().unwrap();
             if target == "B" {
                 assert_eq!(opened, b);
