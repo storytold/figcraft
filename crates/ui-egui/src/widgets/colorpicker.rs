@@ -200,7 +200,7 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
         PickerTarget::Paint { fills, index, ids } => {
             let n = doc.node(*ids.first()?)?;
             // Regions selected in vector edit mode: the picker edits their own fills (#1875).
-            if *fills && let Some(Some(list)) = figcraft_engine::vectoredit::selected_regions_fills(&app.session, ids) {
+            if *fills && let Some(Some(list)) = figcraft_engine::vectoredit::selected_regions_fills_in(&app.session, doc, ids) {
                 return list.get(*index).cloned();
             }
             // A text's fills are its characters' (none to pick while they differ, #1856).
@@ -3836,6 +3836,80 @@ mod tests {
     }
 
     #[test]
+    fn blend_mode_hover_preview_keeps_saved_mode_checked_for_vector_region() {
+        use crate::live_tests::{flat, has_text, text_center};
+        use egui::accesskit::{Role, Toggled};
+
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("vector.edit.begin", &json!({"ids": [id]})).unwrap();
+        s.execute("vector.edit.select", &json!({"regions": [0]})).unwrap();
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let mut paint = Paint::solid(Color::from_hex("#ff0000").unwrap());
+        paint.blend = BlendMode::Multiply;
+        write(&mut u.app, &target, &paint, false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let picker_rect = u.app.ui.picker_popover.as_ref().expect("picker popover").rect;
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let out = u.frame_output(vec![]);
+        let blend = out
+            .platform_output
+            .accesskit_update
+            .expect("an AccessKit update")
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                if n.role() == Role::Button && n.label() == Some("Blend mode: Multiply") {
+                    let b = n.bounds()?;
+                    let center = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+                    picker_rect.contains(center).then_some(center)
+                } else {
+                    None
+                }
+            })
+            .expect("Blend mode: Multiply button inside picker");
+        u.button(blend, true);
+        u.button(blend, false);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let screen = text_center(&flat(&u.frame_output(vec![]).shapes), "    Screen");
+        u.frame(vec![egui::Event::PointerMoved(screen)]);
+        u.frame(vec![egui::Event::PointerMoved(screen)]);
+        let out = u.frame_output(vec![egui::Event::PointerMoved(screen)]);
+        assert!(u.app.session.ds().unwrap().text_preview.is_some(), "hovering Screen should activate live preview");
+        let preview_fills = figcraft_engine::vectoredit::selected_regions_fills(&u.app.session, &[id]).flatten().expect("region fills");
+        assert_eq!(preview_fills[0].blend, BlendMode::Screen, "live region fill should preview Screen");
+        let shapes = flat(&out.shapes);
+        assert!(has_text(&shapes, "✓ Multiply"), "saved Multiply should remain checked during vector-region hover preview");
+        assert!(!has_text(&shapes, "✓ Screen"), "hovered Screen preview should not appear checked for vector region");
+        let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        assert!(
+            nodes.iter().any(|(_, n)| n.label() == Some("Multiply") && n.toggled() == Some(Toggled::True)),
+            "saved Multiply menu item should stay checked in AccessKit for vector region"
+        );
+        assert!(
+            !nodes.iter().any(|(_, n)| n.label() == Some("Screen") && n.toggled() == Some(Toggled::True)),
+            "hovered Screen menu item should not be marked checked in AccessKit for vector region"
+        );
+        assert!(
+            nodes.iter().any(|(_, n)| {
+                n.role() == Role::Button
+                    && n.label() == Some("Blend mode: Multiply")
+                    && n.bounds().is_some_and(|b| picker_rect.contains(pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)))
+            }),
+            "blend button label should continue reflecting saved Multiply during vector-region hover preview"
+        );
+    }
+
+    #[test]
     fn gradient_stop_non_zero_row_edits_removal_binding_and_stroke_swap() {
         use egui::accesskit::Role;
 
@@ -3899,15 +3973,24 @@ mod tests {
         assert_eq!(g.stops[1].color.to_rgba8()[..3], [0x44, 0x55, 0x66], "expected stop 2 RGB #445566");
         assert!((g.stops[1].color.a - 0.4).abs() < 0.02, "expected stop 2 alpha ~0.4, got {}", g.stops[1].color.a);
 
-        // Surviving fill stop binding shifts down when an earlier stop is removed and stays put when a later stop is removed.
+        // Surviving fill stop binding shifts down when an earlier stop is removed, and selecting
+        // middle stop 2 (index 1) in a 3-stop gradient exercises the `idx < sel` decrement branch.
         let add = crate::panel_width_tests::control(&mut u, Role::Button, "Add stop").expect("Add stop");
         click(&mut u, add);
         u.app.session.execute("variable.bind", &json!({"ids": [id], "field": "fills/0/stops/1/color", "variable": blue_id})).unwrap();
         for _ in 0..3 {
             u.frame(vec![]);
         }
+        let stop2_knob = u.ctx.read_response(Id::unique(("cp_stopk", 1usize))).expect("stop 2 ramp knob").rect.center();
+        click(&mut u, stop2_knob);
+        assert_eq!(u.ctx.data(|d| d.get_temp::<usize>(stop_id())), Some(1), "stop 2 (index 1) should be selected before removing stop 1");
         let rm1 = crate::panel_width_tests::control(&mut u, Role::Button, "Remove stop 1").expect("Remove stop 1");
         click(&mut u, rm1);
+        assert_eq!(
+            u.ctx.data(|d| d.get_temp::<usize>(stop_id())),
+            Some(0),
+            "removing stop 1 while middle stop 2 is selected should decrement selection from 1 to 0"
+        );
         let node = u.app.session.doc().unwrap().node(id).unwrap();
         assert_eq!(node.bound.get("fills/0/stops/0/color").map(String::as_str), Some(blue_id.as_str()), "binding should shift to stop 0");
         assert!(!node.bound.contains_key("fills/0/stops/1/color"), "old stop 1 binding slot should be cleared");
