@@ -176,10 +176,12 @@ Every synced thing is an **object** with an id, a type and a set of **properties
   of that vector on main. A deletion can restore an older weight or ink the
   source explicitly cleared. A different known generation of the same id
   is independent. A creation with no known token is checked by id alone.
-  The server uses the last successful creation on each side. A skipped
-  duplicate or a later kind change cannot supply a missing token. A token
-  restored from a local deletion keeps replicas in sync but does not
-  identify the source generation of a transfer.
+  The server tracks the last successful creation and any subsequent token
+  write on each side. A skipped duplicate, a kind write or a token restored
+  from a local deletion cannot identify the source of a transfer. A kind
+  write can still edit the branch's own layer. A zero token stays zero on
+  replay. It cannot prove a new generation, so a compatible local undo
+  restores the saved ink. An incompatible restoration is refused.
   Other properties remain editable.
 
   An older editor can mark a branch `Merged` only once main has its edge
@@ -197,7 +199,10 @@ Every synced thing is an **object** with an id, a type and a set of **properties
   the last recorded edge settings for that generation, including a cleared
   override. This applies when a branch or checkpoint first receives the
   layer and when the batch deletes it again. Taking main's deletion into
-  the base still allows the branch to keep its own head.
+  the base still allows the branch to keep its own head. Editors without
+  `node-guid` can omit a generation change along with its edge settings.
+  For a delayed update or checkpoint the server checks the deleted source
+  by id in that case, even if the transfer contains only a rename.
 
   A merge in the other direction carries no branch id. Once a layer has
   disappeared from a branch, the server cannot distinguish a delayed

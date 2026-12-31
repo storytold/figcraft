@@ -810,6 +810,268 @@ mod segment_stroke_branches {
                 assert_eq!(replay.state().unwrap(), s.state().unwrap());
             }
 
+            mod legacy_identity {
+                use super::*;
+
+                fn without_tokens(s: &mut Server) -> u32 {
+                    let version = client_version().replace(" segment-strokes", "").replace(" node-guid", "");
+                    s.join(hello_of(&version)).unwrap().0
+                }
+
+                fn kind(id: NodeId, y: f64, weight: Option<f64>) -> Change {
+                    Change::Set { id, prop: Prop::Kind, value: Json::of(&path(y, weight.map(ink))).unwrap() }
+                }
+
+                fn token(id: NodeId, guid: NodeGuid) -> Change {
+                    Change::Set { id, prop: Prop::Guid, value: Json::of(&guid).unwrap() }
+                }
+
+                // Both sides of the branch still hold G1. Only main saw G2.
+                fn delayed(previous: Option<f64>, current: Option<f64>, y: f64) -> (Server, u32, u32, Layer, NodeGuid) {
+                    let (mut s, editor, old, layer) = initial(previous);
+                    let guid = NodeGuid::fresh();
+                    let delete = Change::Delete { id: layer.id };
+                    main_edit(&mut s, editor, delete.clone());
+                    main_edit(&mut s, editor, layer.create(current, Some(guid)));
+                    main_edit(&mut s, editor, kind(layer.id, y, current));
+                    main_edit(&mut s, editor, delete);
+                    assert_eq!(s.state().unwrap().deleted_guids[&layer.id], guid);
+                    assert_eq!(branch_head(&s).node(layer.id).unwrap().guid, layer.guid);
+                    (s, editor, old, layer, guid)
+                }
+
+                #[test]
+                fn a_kind_only_diff_cannot_borrow_the_receivers_generation() {
+                    let (mut s, editor, _, layer, guid) = delayed(None, Some(6.0), 1.0);
+                    let old = without_tokens(&mut s);
+                    let from = crate::Replica::new(branch_head(&s));
+                    let mut visible = from.document().clone();
+                    let n = visible.get_mut(layer.id).unwrap();
+                    n.guid = guid;
+                    n.kind = path(1.0, None);
+                    let diff = crate::diff_restoring(&from, &visible).unwrap().changes;
+                    assert!(diff.contains(&token(layer.id, guid)));
+                    let edits = crate::change::strip_guid_changes(diff);
+                    assert_eq!(edits, vec![kind(layer.id, 1.0, None)]);
+                    refused(&mut s, old, update(edits.clone(), edits.clone()));
+                    refused(&mut s, old, update(edits.clone(), vec![]));
+                    refused(&mut s, old, update(vec![], edits.clone()));
+                    s.receive(editor, update(edits.clone(), edits));
+                    assert_eq!(branch_head(&s).node(layer.id).unwrap().kind, path(1.0, None));
+                }
+
+                #[test]
+                fn a_later_delete_or_skipped_duplicate_does_not_hide_a_replacement() {
+                    let (s, _, _, layer, _) = delayed(None, Some(6.0), 1.0);
+                    let mut s = Server::restore(s.state().unwrap(), "tok", Limits::default()).unwrap();
+                    let old = without_tokens(&mut s);
+                    let mut edits = vec![kind(layer.id, 1.0, None), layer.create(None, Some(layer.guid))];
+                    refused(&mut s, old, update(edits.clone(), edits.clone()));
+                    edits.push(Change::Delete { id: layer.id });
+                    refused(&mut s, old, update(edits.clone(), edits));
+                }
+
+                #[test]
+                fn a_guid_only_diff_still_transfers_a_vector() {
+                    let (mut s, _, old, layer, guid) = delayed(None, Some(6.0), 0.0);
+                    for g in [guid, NodeGuid::ZERO] {
+                        let edits = vec![token(layer.id, g)];
+                        refused(&mut s, old, update(edits.clone(), edits));
+                    }
+                }
+
+                #[test]
+                fn explicit_guid_before_or_after_kind_keeps_a_distinct_generation_independent() {
+                    for reverse in [false, true] {
+                        let (mut s, _, old, layer, guid) = delayed(None, Some(6.0), 1.0);
+                        let fresh = NodeGuid::fresh();
+                        let edits = |g| {
+                            let mut edits = vec![token(layer.id, g), kind(layer.id, 1.0, None)];
+                            if reverse {
+                                edits.reverse();
+                            }
+                            update(edits.clone(), edits)
+                        };
+                        refused(&mut s, old, edits(guid));
+                        refused(&mut s, old, edits(NodeGuid::ZERO));
+                        s.receive(old, edits(fresh));
+                        assert_eq!(branch_head(&s).node(layer.id).unwrap().guid, fresh);
+                    }
+                }
+
+                #[test]
+                fn an_invisible_change_of_generation_can_leave_a_rename_or_an_empty_diff() {
+                    for (before, after) in [(None, Some(6.0)), (Some(2.0), Some(6.0)), (Some(2.0), None), (Some(2.0), Some(2.0))] {
+                        let (mut s, _, _, layer, _) = delayed(before, after, 0.0);
+                        let old = without_tokens(&mut s);
+                        if before != after {
+                            refused(&mut s, old, update(vec![], vec![]));
+                            let rename = Change::Set { id: layer.id, prop: Prop::Name, value: Json::of("Path 2").unwrap() };
+                            refused(&mut s, old, update(vec![rename.clone()], vec![rename]));
+                        } else {
+                            s.receive(old, update(vec![], vec![]));
+                            assert_eq!(s.state().unwrap().branches[0].rev, 1);
+                        }
+                        s.receive(old, update(vec![Change::Delete { id: layer.id }], vec![]));
+                        assert!(s.state().unwrap().branches[0].base_diff.is_empty());
+                        assert_eq!(branch_head(&s).node(layer.id).unwrap().kind, path(0.0, before.map(ink)));
+                    }
+                }
+
+                #[test]
+                fn an_empty_update_cannot_keep_old_ink_when_a_live_replacement_is_plain() {
+                    let (mut s, editor, _, layer) = initial(Some(2.0));
+                    let old = without_tokens(&mut s);
+                    main_edit(&mut s, editor, Change::Delete { id: layer.id });
+                    main_edit(&mut s, editor, layer.create(None, Some(NodeGuid::fresh())));
+                    refused(&mut s, old, update(vec![], vec![]));
+                }
+
+                #[test]
+                fn a_plain_replacement_on_the_branch_cannot_be_ignored_by_a_save_or_a_merge() {
+                    let (mut s, editor, _, layer) = initial(Some(2.0));
+                    let old = without_tokens(&mut s);
+                    s.receive(editor, branch_edit(token(layer.id, NodeGuid::fresh())));
+                    s.receive(editor, branch_edit(kind(layer.id, 0.0, None)));
+                    let before = s.state().unwrap();
+                    s.journaling(true);
+                    let out = s.receive(old, finish(BranchStatus::Merged));
+                    let [Outgoing::To(to, ServerMsg::Branch(error)), Outgoing::To(client, ServerMsg::Branch(current))] = out.as_slice() else {
+                        panic!("expected a rejection and a state correction for the sender, got {out:?}");
+                    };
+                    assert_eq!((*to, *client), (old, old));
+                    assert!(matches!(error.as_ref(), BranchEvent::Rejected { .. }));
+                    assert!(matches!(current.as_ref(), BranchEvent::State { status: BranchStatus::Active, rev, .. }
+                        if *rev == before.branches[0].rev));
+                    assert_eq!(s.state().unwrap(), before);
+                    refused_save(&mut s, old, vec![]);
+                    assert!(s.take_journal().is_empty());
+                }
+
+                #[test]
+                fn a_checkpoint_cannot_use_the_base_token_for_a_deleted_replacement_head() {
+                    let (mut s, editor, _, layer) = initial(None);
+                    let old = without_tokens(&mut s);
+                    s.receive(editor, branch_edit(token(layer.id, NodeGuid::fresh())));
+                    s.receive(editor, branch_edit(kind(layer.id, 1.0, Some(6.0))));
+                    s.receive(editor, branch_edit(Change::Delete { id: layer.id }));
+                    s.journaling(true);
+                    refused_save(&mut s, old, vec![kind(layer.id, 1.0, None)]);
+                    refused_save(&mut s, old, vec![]);
+                    assert!(s.take_journal().is_empty());
+                    s.receive(old, save("v1", vec![Change::Delete { id: layer.id }]));
+                    assert_eq!(s.state().unwrap().branch_versions[0].versions.len(), 1);
+                }
+
+                #[test]
+                fn a_history_restore_checks_the_source_but_ordinary_branch_edits_and_saves_remain_local() {
+                    let (mut s, editor, _, layer, _) = delayed(None, Some(6.0), 1.0);
+                    let old = without_tokens(&mut s);
+                    s.receive(editor, save("v1", vec![token(layer.id, NodeGuid::fresh()), kind(layer.id, 1.0, Some(6.0))]));
+                    refused(&mut s, old, branch_edit(kind(layer.id, 1.0, None)));
+                    refused_save(&mut s, old, vec![kind(layer.id, 1.0, None)]);
+                    let local = kind(layer.id, 2.0, None);
+                    s.receive(old, branch_edit(local.clone()));
+                    assert_eq!(branch_head(&s).node(layer.id).unwrap().kind, path(2.0, None));
+                    s.receive(old, save("v2", vec![local]));
+                    assert_eq!(s.state().unwrap().branch_versions[0].versions.len(), 2);
+                }
+
+                #[test]
+                fn a_tokenless_merge_into_an_existing_layer_checks_the_active_branch() {
+                    let (mut s, editor, _, layer) = initial(None);
+                    let old = without_tokens(&mut s);
+                    s.receive(editor, branch_edit(token(layer.id, NodeGuid::fresh())));
+                    s.receive(editor, branch_edit(kind(layer.id, 1.0, Some(6.0))));
+                    let stripped = kind(layer.id, 1.0, None);
+                    s.journaling(true);
+                    let (reason, _) = rejected(&mut s, old, vec![stripped.clone()]);
+                    assert!(reason.contains("segment"));
+                    assert!(matches!(s.take_journal().as_slice(), [Journal::Refused { .. }]));
+                    s.receive(editor, finish(BranchStatus::Archived));
+                    main_edit(&mut s, old, stripped);
+                }
+
+                #[test]
+                fn a_branch_head_replacement_does_not_inherit_the_base_diffs_explicit_token() {
+                    let (mut s, _, old, layer, _) = delayed(None, Some(6.0), 1.0);
+                    let create = |head_diff| {
+                        ClientMsg::Branch(Box::new(BranchReq::Create {
+                            id: "b2".into(),
+                            name: "Delayed".into(),
+                            time: 2,
+                            base_seq: 0,
+                            base_diff: vec![layer.create(None, Some(layer.guid))],
+                            head_diff,
+                        }))
+                    };
+                    let replacement = kind(layer.id, 1.0, None);
+                    refused(&mut s, old, create(vec![replacement.clone()]));
+                    s.receive(old, create(vec![token(layer.id, layer.guid), replacement]));
+                    assert_eq!(s.state().unwrap().branches.len(), 2);
+                }
+
+                #[test]
+                fn a_zero_token_cannot_force_incompatible_undo_or_prevent_a_capable_reset() {
+                    let (mut s, editor, old, layer, _) = reused(Some(2.0), Some(6.0));
+                    let mut create = layer.create(None, Some(NodeGuid::ZERO));
+                    let Change::Create { kind, .. } = &mut create else { unreachable!() };
+                    let points = [Point::ZERO, Point::new(4.0, 0.0), Point::new(8.0, 1.0)];
+                    *kind = Json::of(&NodeKind::Vector { network: VectorNetwork::from_points(&points, false).into() }).unwrap();
+                    refused(&mut s, old, branch_edit(create));
+                    s.receive(editor, branch_edit(layer.create(None, Some(NodeGuid::ZERO))));
+                    assert_eq!(branch_head(&s).node(layer.id).unwrap().kind, path(0.0, None));
+                }
+
+                #[test]
+                fn a_branch_undo_with_explicit_zero_restores_local_ink_and_replays() {
+                    let (mut s, _, old, layer, _) = reused(Some(2.0), Some(6.0));
+                    let before = s.state().unwrap();
+                    s.journaling(true);
+                    s.receive(old, branch_edit(layer.create(None, Some(NodeGuid::ZERO))));
+                    let head = branch_head(&s);
+                    let n = head.node(layer.id).unwrap();
+                    assert_eq!(n.kind, path(0.0, Some(ink(2.0))));
+                    assert!(n.guid.is_zero());
+                    let records = s.take_journal();
+                    assert!(matches!(records.as_slice(), [Journal::BranchEdit { .. }]));
+                    let mut replay = Server::restore(before, "tok", Limits::default()).unwrap();
+                    for record in records {
+                        replay.replay(record).unwrap();
+                    }
+                    assert_eq!(replay.state().unwrap(), s.state().unwrap());
+                }
+
+                #[test]
+                fn a_main_undo_restores_ink_when_either_token_is_zero() {
+                    for saved_zero in [false, true] {
+                        let (mut d, page, _) = doc();
+                        let id = d.create(page, path(0.0, Some(ink(6.0))), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+                        let layer = Layer { id, page, guid: d.node(id).unwrap().guid };
+                        if saved_zero {
+                            d.get_mut(id).unwrap().guid = NodeGuid::ZERO;
+                        }
+                        let (mut s, editor, old) = clients(d);
+                        main_edit(&mut s, editor, Change::Delete { id });
+                        let guid = if saved_zero { layer.guid } else { NodeGuid::ZERO };
+                        main_edit(&mut s, old, layer.create(None, Some(guid)));
+                        let node = s.document().node(id).unwrap();
+                        assert_eq!(node.kind, path(0.0, Some(ink(6.0))));
+                        assert_eq!(node.guid, guid);
+                    }
+                }
+
+                #[test]
+                fn zero_on_a_transfer_must_preserve_the_source_and_the_local_undo_record() {
+                    let (mut s, _, old, layer, _) = reused(Some(2.0), Some(6.0));
+                    let edits = vec![layer.create(None, Some(NodeGuid::ZERO))];
+                    refused(&mut s, old, update(edits.clone(), edits));
+                    let (mut s, _, old, layer, _) = reused(Some(2.0), Some(2.0));
+                    let edits = vec![layer.create(None, Some(NodeGuid::ZERO))];
+                    accepted(&mut s, old, edits, layer.id, NodeGuid::ZERO, path(0.0, Some(ink(2.0))));
+                }
+            }
+
             #[test]
             fn a_tokenless_update_cannot_borrow_the_previous_generations_guid() {
                 let (mut s, editor, old, layer, guid) = reused(None, Some(6.0));

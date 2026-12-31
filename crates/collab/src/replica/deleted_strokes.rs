@@ -41,6 +41,12 @@ struct Saved {
 pub struct DeletedStrokes(BTreeMap<NodeId, Arc<Saved>>);
 
 impl DeletedStrokes {
+    /// Zero means unknown. Only two different known tokens identify
+    /// independent generations of a reused id.
+    pub(crate) fn distinct_generations(a: NodeGuid, b: NodeGuid) -> bool {
+        !a.is_zero() && !b.is_zero() && a != b
+    }
+
     pub(super) fn capture(&mut self, n: &Node, remaining: &mut usize) {
         // A subtree delete can remove many styled vectors at once. Bound
         // the transient capture and its journal record as well as storage.
@@ -136,7 +142,7 @@ impl DeletedStrokes {
             let Change::Create { id, kind, props, .. } = change else { continue };
             let Some(saved) = self.0.get(id) else { continue };
             if let Some((_, guid)) = props.iter().rfind(|(p, _)| *p == Prop::Guid)
-                && guid.read::<NodeGuid>("guid")? != saved.guid
+                && Self::distinct_generations(guid.read::<NodeGuid>("guid")?, saved.guid)
             {
                 continue;
             }

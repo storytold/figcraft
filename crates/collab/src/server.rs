@@ -125,9 +125,31 @@ struct VersionData {
     doc: Replica,
 }
 
-/// Whether the sender identified each vector. A token rejoined for replay
-/// must not establish the identity of a layer transferred from elsewhere.
-type StrokeTokens = BTreeMap<NodeId, bool>;
+/// A kind write keeps the local layer, but says nothing about the identity
+/// of a vector copied from another document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StrokeOrigin {
+    InPlace,
+    TokenlessCreate,
+    Supplied,
+}
+
+struct StrokeTokens {
+    reads_guid: bool,
+    changes: BTreeMap<NodeId, StrokeOrigin>,
+}
+
+impl StrokeTokens {
+    /// An editor without node-guid can also omit the whole change when
+    /// only the generation and edge settings differ.
+    fn source_guid(&self, id: NodeId, guid: NodeGuid) -> NodeGuid {
+        match self.changes.get(&id) {
+            Some(StrokeOrigin::Supplied) => guid,
+            None if self.reads_guid => guid,
+            _ => NodeGuid::ZERO,
+        }
+    }
+}
 
 /// The vector left by an older editor's transfer or undo. A later delete
 /// in the same batch can leave only the layer's identity.
@@ -135,6 +157,7 @@ type StrokeTokens = BTreeMap<NodeId, bool>;
 struct StrokeTarget<'a> {
     id: NodeId,
     guid: NodeGuid,
+    in_place: bool,
     network: Option<&'a VectorNetwork>,
     // A create followed by a delete leaves its paint only in the undo record.
     captured: Option<&'a DeletedStrokes>,
@@ -142,11 +165,11 @@ struct StrokeTarget<'a> {
 
 impl StrokeTarget<'_> {
     fn same_generation(self, guid: NodeGuid) -> bool {
-        self.guid.is_zero() || guid.is_zero() || self.guid == guid
+        !DeletedStrokes::distinct_generations(self.guid, guid)
     }
 
     fn local_to(self, replica: &Replica) -> bool {
-        replica.document().node(self.id).is_some_and(|node| node.guid == self.guid)
+        replica.document().node(self.id).is_some_and(|node| self.in_place || node.guid == self.guid)
     }
 
     fn source(self, replica: &Replica) -> Option<&VectorNetwork> {
@@ -1626,17 +1649,20 @@ impl Server {
 
     /// An older editor may send no vector change at all. Check the actual
     /// source against the common base, then each proposed destination.
-    fn misses_stroke_changes(base: &Replica, source: &Replica, destinations: &[&Replica]) -> bool {
+    fn misses_stroke_changes(base: &Replica, source: &Replica, destinations: &[&Replica], reads_guid: bool) -> bool {
         source.document().nodes().any(|n| {
             let NodeKind::Vector { network } = &n.kind else { return false };
-            let path = StrokeTarget { id: n.id, guid: n.guid, network: Some(network), captured: None };
+            // A plain replacement is invisible to peers missing both fields.
+            // Compare by id as well when the previous generation carried ink.
+            let guid = if reads_guid || network.has_segment_strokes() { n.guid } else { NodeGuid::ZERO };
+            let path = StrokeTarget { id: n.id, guid, in_place: false, network: Some(network), captured: None };
             let matches = |other: &Replica| path.source(other).map_or_else(|| !network.has_segment_strokes(), |v| path.same_strokes(v));
             !matches(base) && destinations.iter().any(|d| !matches(d))
         })
     }
 
     /// Main can delete the source while a branch transfer is in flight.
-    /// A tokenless creation cannot prove it was a different generation.
+    /// A tokenless transfer cannot prove it was a different generation.
     fn loses_from_main(&self, target: StrokeTarget<'_>) -> bool {
         if target.loses_from(&self.state) {
             return true;
@@ -1651,19 +1677,27 @@ impl Server {
         target.captured.is_some_and(|capture| !self.deleted_strokes.matches_capture(target.id, capture))
     }
 
-    fn misses_update_from_main(&self, base: &Replica, next_base: &Replica, next_head: &Replica) -> bool {
-        if Self::misses_stroke_changes(base, &self.state, &[next_base, next_head]) {
+    fn misses_update_from_main(
+        &self,
+        base: &Replica,
+        next_base: &Replica,
+        next_head: &Replica,
+        base_tokens: &StrokeTokens,
+        head_tokens: &StrokeTokens,
+    ) -> bool {
+        if Self::misses_stroke_changes(base, &self.state, &[next_base, next_head], base_tokens.reads_guid) {
             return true;
         }
         // A stroke-only change followed by deletion can leave no incoming
         // vector diff. Taking the deletion into the base still permits a
         // local resolution that keeps the branch's own head.
         self.deleted_guids.iter().any(|(&id, &guid)| {
-            let source = StrokeTarget { id, guid, network: None, captured: None };
+            let source = StrokeTarget { id, guid: base_tokens.source_guid(id, guid), in_place: false, network: None, captured: None };
             let Some(before) = source.source(base) else { return false };
             let Some(after) = source.source(next_base) else { return false };
+            let head = StrokeTarget { guid: head_tokens.source_guid(id, guid), ..source };
             let differs = |path| !self.deleted_strokes.matches(id, path);
-            differs(before) && (differs(after) || source.source(next_head).is_some_and(differs))
+            differs(before) && (differs(after) || head.source(next_head).is_some_and(differs))
         })
     }
 
@@ -1674,8 +1708,7 @@ impl Server {
             return false;
         }
         branch.head_deleted_guids.iter().any(|(&id, &guid)| {
-            let guid = if tokens.get(&id) == Some(&false) { NodeGuid::ZERO } else { guid };
-            let deleted = StrokeTarget { id, guid, network: None, captured: None };
+            let deleted = StrokeTarget { id, guid: tokens.source_guid(id, guid), in_place: false, network: None, captured: None };
             deleted.source(version).is_some_and(|network| !branch.head_deleted_strokes.matches(id, network))
         })
     }
@@ -1689,21 +1722,25 @@ impl Server {
         mode: Mode,
     ) -> Result<(Replica, Applied, StrokeTokens), Error> {
         let mut next = before.clone();
-        let mut changed = StrokeTokens::new();
-        if self.reads(from).segment_strokes {
+        let reads = self.reads(from);
+        let mut changed = StrokeTokens { reads_guid: reads.node_guid, changes: BTreeMap::new() };
+        if reads.segment_strokes {
             let applied = next.apply(changes, mode)?;
             return Ok((next, applied, changed));
         }
         let applied = next.apply_observed(changes, mode, |i| {
             match &changes[i] {
-                // Only the last creation establishes the generation. A later
-                // kind write cannot turn a locally derived token into proof
-                // that the source layer had a different identity.
+                // A creation starts a new lifetime. A successful token write
+                // can also identify an existing vector, in either field order.
                 Change::Create { id, props, .. } => {
-                    changed.insert(*id, !injected.contains(&i) && props.iter().any(|(p, _)| *p == Prop::Guid));
+                    let supplied = !injected.contains(&i) && props.iter().any(|(p, _)| *p == Prop::Guid);
+                    changed.changes.insert(*id, if supplied { StrokeOrigin::Supplied } else { StrokeOrigin::TokenlessCreate });
+                }
+                Change::Set { id, prop: Prop::Guid, .. } => {
+                    changed.changes.insert(*id, StrokeOrigin::Supplied);
                 }
                 Change::Set { id, prop: Prop::Kind, .. } => {
-                    changed.entry(*id).or_insert_with(|| before.document().contains(*id));
+                    changed.changes.entry(*id).or_insert(StrokeOrigin::InPlace);
                 }
                 _ => {}
             }
@@ -1721,7 +1758,7 @@ impl Server {
         applied: &Applied,
         loses_source: impl Fn(StrokeTarget<'_>) -> bool,
     ) -> bool {
-        tokens.iter().any(|(&id, &known)| {
+        tokens.changes.iter().any(|(&id, &origin)| {
             // A later deletion in this batch leaves the replacement only in
             // the undo record. An ignored change has no capture at all.
             let (guid, network) = match after.document().node(id) {
@@ -1735,7 +1772,7 @@ impl Server {
                 }
             };
             let captured = network.is_none().then_some(&applied.deleted_strokes);
-            let target = StrokeTarget { id, guid: if known { guid } else { NodeGuid::ZERO }, network, captured };
+            let target = StrokeTarget { id, guid: tokens.source_guid(id, guid), in_place: origin == StrokeOrigin::InPlace, network, captured };
             let unstyled = network.map_or_else(|| !applied.deleted_strokes.contains(id), |n| !n.has_segment_strokes());
             (unstyled && target.source(before).is_some_and(VectorNetwork::has_segment_strokes)) || loses_source(target)
         })
@@ -1969,13 +2006,13 @@ impl Server {
             return self.branch_reject(from, id, e.to_string());
         }
         let from_main = |target: StrokeTarget<'_>| self.loses_from_main(target);
-        let Some((next_base, base_applied, _)) = self.apply_branch(from, &branch.base, &base_changes, &base_injected, from_main) else {
+        let Some((next_base, base_applied, base_tokens)) = self.apply_branch(from, &branch.base, &base_changes, &base_injected, from_main) else {
             return self.branch_reject(from, id, "branch base update couldn't be applied");
         };
-        let Some((next_head, head_applied, _)) = self.apply_branch(from, &branch.head, &head_changes, &head_injected, from_main) else {
+        let Some((next_head, head_applied, head_tokens)) = self.apply_branch(from, &branch.head, &head_changes, &head_injected, from_main) else {
             return self.branch_reject(from, id, "branch head update couldn't be applied");
         };
-        if !self.reads(from).segment_strokes && self.misses_update_from_main(&branch.base, &next_base, &next_head) {
+        if !self.reads(from).segment_strokes && self.misses_update_from_main(&branch.base, &next_base, &next_head, &base_tokens, &head_tokens) {
             return self.branch_reject(from, id, "Update FigCraft and reconnect to sync a branch with per-segment strokes.");
         }
         if self
@@ -2058,11 +2095,12 @@ impl Server {
         if status == BranchStatus::Active {
             return self.branch_reject(from, id, "can't reopen a merged or archived branch");
         }
-        let legacy_merge = status == BranchStatus::Merged && !self.reads(from).segment_strokes;
+        let reads = self.reads(from);
+        let legacy_merge = status == BranchStatus::Merged && !reads.segment_strokes;
         let Some(b) = self.branches.iter_mut().find(|b| b.id == id && b.status == BranchStatus::Active) else {
             return self.branch_reject(from, id, "the branch isn't active");
         };
-        if legacy_merge && Self::misses_stroke_changes(&b.base, &b.head, &[&self.state]) {
+        if legacy_merge && Self::misses_stroke_changes(&b.base, &b.head, &[&self.state], reads.node_guid) {
             // The sender already marked the branch merged. A rejection
             // alone rolls back its edits but leaves that local status set.
             let current = BranchEvent::State { id: id.into(), author: from, rev: b.rev, status: b.status };
@@ -2243,7 +2281,7 @@ impl Server {
         // A checkpoint is a diff from the base. The head can be the only
         // copy of a styled vector, even when the diff itself is empty.
         if !self.reads(from).segment_strokes
-            && (Self::misses_stroke_changes(&b.base, &b.head, &[&doc]) || Self::misses_deleted_strokes(b, &doc, &tokens))
+            && (Self::misses_stroke_changes(&b.base, &b.head, &[&doc], tokens.reads_guid) || Self::misses_deleted_strokes(b, &doc, &tokens))
         {
             return reject("Update FigCraft to save a version with per-segment strokes.");
         }
