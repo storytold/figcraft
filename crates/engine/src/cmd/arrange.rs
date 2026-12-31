@@ -697,7 +697,7 @@ pub(crate) fn scale_node_among(doc: &mut Document, id: NodeId, k: f64, growth: &
 /// The paint spaces of a vector's regions.
 fn paint_spaces(n: &Node) -> Vec<Option<RegionPaintSpace>> {
     let NodeKind::Vector { network } = &n.kind else { return Vec::new() };
-    network.regions.iter().map(|r| r.paint_space.clone()).collect()
+    network.regions.iter().map(|r| r.paint_space).collect()
 }
 
 /// Scale the tiles of layer `n`, whose outline is scaled already, by `k`. A region's paint space grew with the outline and
