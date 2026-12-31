@@ -410,6 +410,63 @@ fn add_beside_clears_the_rows_above_and_below() {
     }
 }
 
+/// #4326: a clear place takes the copy when the usual one is past the limit, and nothing moves.
+#[test]
+fn add_beside_takes_a_nearer_place_clear_of_the_other_rows() {
+    // (the notes and the frame after the one copied, the layer below, what else sticks out of that frame, where the copy
+    // goes)
+    type Case<'a> = (&'a [[f64; 4]], [f64; 4], Option<[f64; 4]>, f64);
+    let row: [[f64; 4]; 2] = [[210.0, 10.0, 20.0, 20.0], [700.0, 0.0, 200.0, 100.0]];
+    let cases: [Case; 5] = [
+        (&row, [385.0, 120.0, 15.0, 40.0], None, 235.0),
+        (&row, [500.0, 120.0, 15.0, 40.0], None, 330.0),
+        (&[], [400.0, 120.0, 100.0, 40.0], None, 250.0),
+        (&[], [250.0, 120.0, 100.0, 40.0], None, 300.0),
+        (&[], [500.0, 120.0, 20.0, 40.0], Some([150.0, 10.0, 160.0, 20.0]), 350.0),
+    ];
+    for (after, below, sticking_out, place) in cases {
+        for locked in [true, false] {
+            let mut s = Session::new();
+            let a = frame(&mut s, 0.0, 0.0);
+            let layer = |s: &mut Session, [x, y, width, height]: [f64; 4]| {
+                let kind = if height == 100.0 { "frame.create" } else { "shape.rectangle" };
+                id_of(&s.execute(kind, &json!({"x": x, "y": y, "width": width, "height": height})).unwrap()["id"]).unwrap()
+            };
+            for child in [Some([50.0, 120.0, 100.0, 40.0]), sticking_out].into_iter().flatten() {
+                let child = layer(&mut s, child);
+                s.execute("node.reparent", &json!({"ids": [child], "parent": a})).unwrap();
+            }
+            s.execute("node.set", &json!({"id": a, "props": {"clip": false}})).unwrap();
+            let others: Vec<_> = after.iter().chain([&below]).map(|r| (layer(&mut s, *r), r[0])).collect();
+            for (id, _) in &others {
+                s.execute("node.set", &json!({"id": id, "props": {"locked": locked}})).unwrap();
+            }
+            let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).unwrap()["id"]).unwrap();
+            assert_eq!(left(&s, copy), place, "beside {after:?}, above {below:?}, locked {locked}");
+            assert!(others.iter().all(|(id, x)| left(&s, *id) == *x), "nothing moves beside {after:?}, above {below:?}");
+        }
+    }
+}
+
+/// #4326: the copy stops before a locked note where what sticks out below it lands past the note, and the frame there
+/// makes room for that.
+#[test]
+fn add_beside_puts_what_sticks_out_past_a_locked_note() {
+    let mut s = Session::new();
+    let a = frame(&mut s, 0.0, 0.0);
+    let mut layer = |x: f64, y: f64, width: f64, height: f64| {
+        id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap()["id"]).unwrap()
+    };
+    let (child, note, next) = (layer(240.0, 120.0, 50.0, 40.0), layer(480.0, 10.0, 30.0, 180.0), layer(540.0, 0.0, 200.0, 230.0));
+    s.execute("node.reparent", &json!({"ids": [child], "parent": a})).unwrap();
+    s.execute("node.set", &json!({"id": a, "props": {"clip": false}})).unwrap();
+    s.execute("node.set", &json!({"id": note, "props": {"locked": true}})).unwrap();
+    let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).unwrap()["id"]).unwrap();
+    assert!(left(&s, copy) + 200.0 <= 480.0, "the copy ends before the note: {}", left(&s, copy));
+    let copied_child = left(&s, copy) + 240.0;
+    assert!(copied_child >= 510.0 && copied_child + 50.0 <= left(&s, next), "{copied_child}, next at {}", left(&s, next));
+}
+
 /// #4326: what sticks out to the left of a frame that moves may stay before the copy, but never lands on it, on the
 /// frame beside it or on a note.
 #[test]

@@ -189,11 +189,11 @@ impl Row {
     /// something further than the frame's width and the gap beside it. `None`: a locked layer would have to move.
     pub(super) fn room_beside(&self) -> Option<Room> {
         let b = self.copied.rect;
-        let in_the_row = self.alone().room_within(f64::INFINITY);
+        let in_the_row = self.alone().room_within(f64::INFINITY)?;
         let gap = self.right.iter().map(|n| n.rect.x0 - b.x1).min_by(f64::total_cmp).or_else(|| left_gap(b, &self.staying));
         let step = b.width() + gap.unwrap_or(DEFAULT_GAP);
-        let limit = in_the_row.as_ref().map_or(step, |room| step.max(self.reach(room)));
-        self.room_within(limit).filter(|room| !self.stays_in(room)).or(in_the_row)
+        let limit = step.max(self.reach(&in_the_row));
+        Some(self.room_within(limit).filter(|room| !self.stays_in(room)).unwrap_or(in_the_row))
     }
 
     /// How far the copy is from the frame, or the layer that moves the most from its place.
@@ -204,22 +204,25 @@ impl Row {
     /// The room for a copy that takes nothing further than `limit`: the first clear part of the gap that holds it, at
     /// the spacing of the frames or centred with less. Only without one do layers move, as little as possible.
     fn room_within(&self, limit: f64) -> Option<Room> {
+        let blocked = self.copied.blocked(self.right.iter().flat_map(Neighbour::boxes).chain(&self.staying).chain(&self.staying_past));
         let spacing = self.spacing();
         let parts = self.clear_parts();
-        let blocked = self.copied.blocked(self.right.iter().flat_map(Neighbour::boxes).chain(&self.staying).chain(&self.staying_past));
-        let is_near = |room: &Room| self.reach(room) <= limit + ROUNDING;
-        let part_with = |space: f64| parts.iter().find_map(|part| self.centred_in(*part, spacing, space, &blocked).filter(is_near));
-        // Less than the spacing only where a locked layer or the limit leaves no more.
+        let part_with = |space: f64| parts.iter().find_map(|part| self.centred_in(*part, spacing, space, &blocked, limit));
+        // Less than the spacing only where a locked layer or the limit leaves no more, and none only for the limit.
         let near = spacing.min(USABLE);
         let fits = [Fit { space: spacing, leave: spacing }, Fit { space: near, leave: near }, Fit { space: near, leave: 0.0 }];
-        let made = || fits.iter().find_map(|fit| self.room_made(fit, &blocked, limit));
+        let made = || match self.right.is_empty() {
+            true => self.past_the_last(&blocked, limit).map(|at| Room { at, moves: Vec::new() }),
+            false => fits.iter().find_map(|fit| self.room_made(fit, limit)),
+        };
+        let touching = || limit.is_finite().then(|| self.room_made(&Fit { space: 0.0, leave: 0.0 }, limit)).flatten();
         let unmoved = || made().filter(|room| room.moves.is_empty() && !self.stays_in(room));
-        part_with(near).or_else(unmoved).or_else(|| part_with(0.0)).or_else(made)
+        part_with(near).or_else(unmoved).or_else(|| part_with(0.0)).or_else(made).or_else(touching)
     }
 
     /// The place in the clear `part` for a copy with `least` space on both sides or more, up to the `spacing`: the
-    /// nearest one that isn't `blocked`.
-    fn centred_in(&self, (from, to): (f64, f64), spacing: f64, least: f64, blocked: &[(f64, f64)]) -> Option<Room> {
+    /// nearest one that isn't `blocked`, at most `limit` from the frame.
+    fn centred_in(&self, (from, to): (f64, f64), spacing: f64, least: f64, blocked: &[(f64, f64)], limit: f64) -> Option<Room> {
         let Copied { rect, left, right, .. } = &self.copied;
         let spare = to - from - rect.width();
         if spare + ROUNDING < left.max(least) + right.max(least) {
@@ -227,8 +230,11 @@ impl Row {
         }
         let beside = ((spare - left - right) / 2.0).clamp(0.0, USABLE);
         let space = spacing.min(spare / 2.0).max(left + beside).min(spare - right - beside).max(0.0);
-        let wanted = from + space;
-        let (first, last) = (from + left.max(least), to - rect.width() - right.max(least));
+        let (first, last) = (from + left.max(least), (to - rect.width() - right.max(least)).min(rect.x0 + limit));
+        let wanted = (from + space).min(last);
+        if last + ROUNDING < first {
+            return None;
+        }
         let at = match blocked.iter().find(|stretch| is_within(wanted, stretch)) {
             None => Some(wanted),
             Some((start, end)) => {
@@ -280,11 +286,28 @@ impl Row {
         parts
     }
 
+    /// The place past the last frame of the row, at the gap on its left: the first clear one from there on, or the last
+    /// clear one before `limit` when that is further.
+    fn past_the_last(&self, blocked: &[(f64, f64)], limit: f64) -> Option<f64> {
+        let Copied { rect: b, left, right, .. } = &self.copied;
+        let gap = left_gap(*b, &self.staying).unwrap_or(DEFAULT_GAP);
+        let next_clear = |at: f64| self.clear_of(&self.staying_past, blocked, at, gap);
+        let wanted = b.x1 + gap.max(*left);
+        let is_near = |at: &f64| *at <= b.x0 + limit + ROUNDING;
+        let past = Some(next_clear(wanted)).filter(is_near);
+        let beside_layers = self.staying_past.iter().filter(|r| self.has(r)).flat_map(|r| [r.x0 - b.width() - right, r.x1 + left]);
+        let edges = blocked.iter().flat_map(|(start, end)| [*start, *end]).chain(beside_layers);
+        let clear = edges.filter(|at| *at + ROUNDING >= b.x1 + left && is_near(at) && next_clear(*at) <= *at);
+        past.or_else(|| clear.max_by(f64::total_cmp))
+    }
+
     /// The place for the copy that moves no layer further than another place would, the first of them, with nothing
-    /// further than `limit`. Some of the places start past what is `blocked`.
-    fn room_made(&self, fit: &Fit, blocked: &[(f64, f64)], limit: f64) -> Option<Room> {
+    /// further than `limit`.
+    fn room_made(&self, fit: &Fit, limit: f64) -> Option<Room> {
+        let is_near = |by: f64| by <= limit + ROUNDING;
         let least = |at: f64| self.right.iter().map(|n| self.missing(n, at, fit.space)).fold(0.0, f64::max);
-        let mut places: Vec<(f64, f64)> = self.places(fit.space, blocked).into_iter().map(|at| (least(at), at)).collect();
+        let near = self.places(fit.space).into_iter().filter(|at| is_near(*at - self.copied.rect.x0));
+        let mut places: Vec<(f64, f64)> = near.map(|at| (least(at), at)).collect();
         places.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
         let mut best: Option<(f64, Room)> = None;
         for (least, at) in places {
@@ -293,7 +316,7 @@ impl Row {
             }
             let Some(moves) = self.moves_for(at, fit) else { continue };
             let most = moves.iter().map(|(_, by)| *by).fold(0.0, f64::max);
-            if most.max(at - self.copied.rect.x0) > limit + ROUNDING {
+            if !is_near(most) {
                 continue;
             }
             let better = best.as_ref().is_none_or(|(m, room)| (most - m).abs() <= ROUNDING && at < room.at || most + ROUNDING < *m);
@@ -305,29 +328,23 @@ impl Row {
     }
 
     /// The places a copy can go once the row makes room: beside the frame, past each layer of the gap and past each
-    /// `passed` stretch.
-    fn places(&self, space: f64, passed: &[(f64, f64)]) -> Vec<f64> {
+    /// one, in the row or not, that what sticks out of the copy would lie on.
+    fn places(&self, space: f64) -> Vec<f64> {
         let Copied { rect: b, left, .. } = &self.copied;
         let staying: Vec<Rect> = self.staying.iter().chain(&self.staying_past).copied().collect();
         let blocked = self.copied.blocked(staying.iter());
         // The place past the edge `x` of a layer.
         let past = |x: f64, space: f64| x + space.max(*left);
-        if self.right.is_empty() {
-            let gap = left_gap(*b, &self.staying).unwrap_or(DEFAULT_GAP);
-            return vec![self.clear_of(&self.staying_past, &blocked, past(b.x1, gap), gap)];
-        }
         let ends_in_gap = |n: &Neighbour| match self.is_in_the_gap(n) {
             true => vec![n.boxes().filter(|r| self.has(r)).map(|r| r.x1).fold(n.rect.x1, f64::max)],
             false => n.past.iter().filter(|r| self.has(r)).map(|r| r.x1).filter(|x| *x > b.x1 && *x < self.gap_end).collect(),
         };
         let past_notes = self.right.iter().flat_map(ends_in_gap).map(|x| past(x, space.min(USABLE)));
         let past_staying = staying.iter().filter(|r| self.has(r)).map(|r| r.x1).filter(|x| *x > b.x1 && *x <= self.gap_end).map(|x| past(x, space));
+        let past_others = self.right.iter().flat_map(Neighbour::boxes).chain(&staying).flat_map(|r| self.copied.blocked(std::iter::once(r)));
         let first = past(b.x1, space);
-        let starts = std::iter::once(first)
-            .chain(past_notes)
-            .chain(past_staying)
-            .chain(passed.iter().map(|(_, end)| *end))
-            .filter(|at| *at + ROUNDING >= first);
+        let starts =
+            std::iter::once(first).chain(past_notes).chain(past_staying).chain(past_others.map(|(_, end)| end)).filter(|at| *at + ROUNDING >= first);
         starts.map(|at| self.clear_of(&staying, &blocked, at, space)).collect()
     }
 
