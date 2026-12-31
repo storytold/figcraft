@@ -159,11 +159,12 @@ fn start(app: &mut FigApp, file: Value) {
         let task = (|| {
             let limit = figcraft_engine::svg_input_byte_limit();
             let bytes = if let Some(path) = file["path"].as_str() {
-                figcraft_engine::file_access::read_capped(path, limit as u64).map_err(|_| "The source SVG could not be read.")?
+                figcraft_engine::file_access::read_capped(path, limit as u64)
+                    .map_err(|_| crate::i18n::tr_noop("The source SVG could not be read."))?
             } else if let Some(data) = file["data"].as_str().filter(|d| d.len() <= limit.div_ceil(3) * 4) {
-                STANDARD.decode(data).map_err(|_| "The source SVG could not be decoded.")?
+                STANDARD.decode(data).map_err(|_| crate::i18n::tr_noop("The source SVG could not be decoded."))?
             } else {
-                return Err("The source SVG exceeds the import limit.".to_owned());
+                return Err(crate::i18n::tr_noop("The source SVG exceeds the import limit.").to_owned());
             };
             let source_renditions::MatchedRows { rows, unmatched: skipped, notes } = source_renditions::match_rows(&doc, &bytes, None)?;
             let saved = dir.as_deref().map_or(0, |dir| save(dir, &rows));
@@ -197,7 +198,7 @@ pub(super) fn poll(app: &mut FigApp) {
     let result = match p.result.try_recv() {
         Ok(r) => r,
         Err(TryRecvError::Empty) => return,
-        Err(TryRecvError::Disconnected) => Err("The source SVG matcher stopped unexpectedly.".into()),
+        Err(TryRecvError::Disconnected) => Err(crate::i18n::tr_noop("The source SVG matcher stopped unexpectedly.").into()),
     };
     let Some(p) = app.design_paste.appearances.take() else {
         return;
@@ -227,7 +228,7 @@ pub(super) fn poll(app: &mut FigApp) {
                 )));
             }
         }
-        Err(e) => app.show_error(e),
+        Err(e) => app.show_error(tr(&e).to_string()),
     }
 }
 

@@ -37,7 +37,7 @@ pub fn paste(
     if let Some(source) = source {
         return desktop::start(app, app.services.design_image_dir(), source, bytes, params, text);
     }
-    finish(app, params, text, Some("The clipboard has no usable source file or image connection."));
+    finish(app, params, text, Some(crate::i18n::tr_noop("The clipboard has no usable source file or image connection.")));
 }
 
 fn finish(app: &mut FigApp, params: Value, text: String, issue: Option<&str>) {

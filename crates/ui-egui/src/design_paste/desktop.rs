@@ -14,7 +14,7 @@ use std::{
 const TOKEN: &str = "clipboard-image-access";
 pub(super) static CACHE_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(super) const CACHE: &str = "clipboard-images";
-const SETUP: &str = "To download missing fills, enter a read-only access token under Preferences → Clipboard images.";
+const SETUP: &str = crate::i18n::tr_noop("To download missing fills, enter a read-only access token under Preferences → Clipboard images.");
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -80,7 +80,7 @@ pub(super) fn start(
         }
     });
     if started.is_err() {
-        return finish(app, pending.params, pending.text, Some("The image loader could not start."));
+        return finish(app, pending.params, pending.text, Some(crate::i18n::tr_noop("The image loader could not start.")));
     }
     app.design_paste.pending = Some(pending);
     app.toast(tr("Loading images for pasted layers…"));
@@ -102,7 +102,7 @@ pub(crate) fn poll(app: &mut FigApp) {
     let result = match p.result.try_recv() {
         Ok(r) => r,
         Err(TryRecvError::Empty) => return,
-        Err(TryRecvError::Disconnected) => (Value::Null, Value::Null, Some("The image loader stopped unexpectedly.")),
+        Err(TryRecvError::Disconnected) => (Value::Null, Value::Null, Some(crate::i18n::tr_noop("The image loader stopped unexpectedly."))),
     };
     let Some(mut p) = app.design_paste.pending.take() else { return };
     // Never insert late layers into a different file, selection, page, or undo history. The
@@ -138,7 +138,7 @@ fn read_fills(dir: Option<&Path>, source: &figcraft_engine::cmd::edit::DesignCli
         .filter(|(key, v)| design_images::valid_reference(key) && figcraft_format::rest::is_missing_image(v))
         .map(|(key, _)| key.to_owned());
     let refs: Vec<_> = missing.by_ref().take(MAX_COUNT).collect();
-    let mut problem = missing.next().map(|_| "The paste reached its image count limit.");
+    let mut problem = missing.next().map(|_| crate::i18n::tr_noop("The paste reached its image count limit."));
     let mut renditions = super::appearances::read(dir, &doc);
     let cache = dir.map(|d| d.join(CACHE).join(&source.file));
     let mut map = serde_json::Map::new();
@@ -182,7 +182,7 @@ fn read_fills(dir: Option<&Path>, source: &figcraft_engine::cmd::edit::DesignCli
     let token = dir.and_then(|d| file_access::read_capped(d.join(TOKEN), 2048).ok()).and_then(|b| String::from_utf8(b).ok());
     let token = token.as_deref().map(str::trim).filter(|t| !t.is_empty());
     if !absent.is_empty() && budget.exhausted() {
-        problem = problem.or(Some("The paste reached its download limit."));
+        problem = problem.or(Some(crate::i18n::tr_noop("The paste reached its download limit.")));
     } else if !absent.is_empty() {
         if let Some(t) = token {
             let (images, note) = design_images::fetch(&source.file, &absent, t, &mut budget);

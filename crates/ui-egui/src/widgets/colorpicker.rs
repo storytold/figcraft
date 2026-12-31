@@ -1875,7 +1875,7 @@ fn gamut_warning(ui: &mut Ui, t: &Tokens) {
     widgets::start_row(ui, 16.0, |ui| {
         let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
         icons::paint(ui.painter(), r, Icon::GamutWarning, t.icon_secondary);
-        widgets::label(ui, "Outside sRGB", t.text_secondary);
+        widgets::label(ui, tr("Outside sRGB"), t.text_secondary);
     })
     .response
     .tip("sRGB screens and files can't show this Display P3 color: the canvas shows the nearest sRGB color, P3 exports keep it");
