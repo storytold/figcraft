@@ -135,7 +135,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "frame.addBeside",
             "Add frame beside",
-            "{id? (a frame placed on the page; default: the one selected), empty? (true: an empty frame of its size instead of a copy)} → {id}  the copy (edit.duplicate) or empty frame goes to its right and is selected: in the first clear part of its row that holds it, before the next frame, section or layer at least half its width, at the spacing of the frames around (at most 100) or centred with less, nothing moving. Without one it goes where the least moving makes room: the layers in its way move right by what is missing, up to the first gap in the row that takes the move. It keeps the spacing of the frames around, or the whole gap when that is narrower than the frame, and less only where a locked layer leaves no more. With only smaller layers on its right it goes past them; with nothing there, at the gap to its nearest neighbour on the left, else 100. What sticks out of an unclipped frame counts as a layer; one undo step",
+            "{id? (a frame placed on the page; default: the one selected), empty? (true: an empty frame of its size instead of a copy)} → {id}  the copy (edit.duplicate) or empty frame goes to its right and is selected: in the first clear part of its row that holds it, before the next frame, section or layer at least half its width, at the spacing of the frames around (the least gap; at most 100, unless the gaps are even and narrower than the frame) or centred with less, nothing moving. Without one it goes where the least moving makes room: each layer in its way moves right only as far as it must, the gaps further on shrinking to that spacing first, and to less only where a locked layer leaves no more. With only smaller layers on its right it goes past them; with nothing there, at the gap to its nearest neighbour on the left, else 100. What sticks out of an unclipped frame, the copy included, counts as a layer; one undo step",
             true,
             add_beside
         ),
@@ -152,23 +152,23 @@ fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
     let page = n.parent.filter(|q| doc.node(*q).is_some_and(Node::is_page));
     let (Some(page), NodeKind::Frame) = (page, &n.kind) else { return Err(bad(CMD, "takes a frame placed directly on the page")) };
     let b = doc.world_bounds(id).ok_or_else(|| bad(CMD, "the frame has no bounds"))?;
-    let row = Row::around(doc, page, id, b)?;
-    let Some(room) = row.room_beside(b) else {
+    let empty = boolean(p, "empty") == Some(true);
+    let row = Row::around(doc, page, id, b, empty)?;
+    let Some(room) = row.room_beside() else {
         // A locked layer is never moved for another; pushing the rest past it would overlap it.
         return Err(EngineError::Disabled(CMD.into(), "a locked layer to its right is in the way".into()));
     };
     // A layer that stays (it starts left of the frame's right edge) but reaches into the new
     // frame's place would end up under it.
-    if row.stays_in(&room, b) {
+    if row.stays_in(&room) {
         return Err(EngineError::Disabled(CMD.into(), "a layer reaching past its right edge is in the way".into()));
     }
     let step = room.at - b.x0;
     let index = doc.index_in_parent(id).map(|i| i + 1);
     let (w, h, transform) = (n.width, n.height, n.transform);
-    let empty = boolean(p, "empty") == Some(true);
     let doc = s.doc_mut()?;
-    for c in room.moving {
-        super::arrange::move_world(doc, c, room.push, 0.0)?;
+    for (c, by) in room.moves {
+        super::arrange::move_world(doc, c, by, 0.0)?;
     }
     // Run in this command, not through `execute`, so the push and the new frame are one undo step.
     let made = if empty {
