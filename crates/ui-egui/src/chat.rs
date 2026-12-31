@@ -2953,9 +2953,15 @@ fn code_block(ui: &mut Ui, t: &Tokens, ids: CodeBlockIds, lang: &str, code: &str
                     }
                 });
             });
-            egui::ScrollArea::both().id_salt(("agent-code", n, code.len())).max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
-                craft_ui::text::SelectableText::new(tr("Code"), code).id(ids.body).mono().show(ui);
-            });
+            crate::controls::show_nested_scroll_area(
+                ui,
+                ("agent-code", n, code.len()),
+                egui::ScrollArea::both().max_height(320.0).auto_shrink([false, true]),
+                [true, true],
+                |ui| {
+                    craft_ui::text::SelectableText::new(tr("Code"), code).id(ids.body).mono().show(ui);
+                },
+            );
         },
     );
     ui.add_space(4.0);
@@ -3407,11 +3413,17 @@ fn exports_card(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Toke
                 ui.data_mut(|d| d.insert_temp(open_id, open));
             }
             if open {
-                egui::ScrollArea::vertical().id_salt(("agent-offer-rest", n)).max_height(200.0).show(ui, |ui| {
-                    for (idx, line) in rows[OFFER_ROWS..].iter().enumerate() {
-                        offered_row(ui, t, entry_id.with(("export-row-more", idx)), line);
-                    }
-                });
+                crate::controls::show_nested_scroll_area(
+                    ui,
+                    ("agent-offer-rest", n),
+                    egui::ScrollArea::vertical().max_height(200.0),
+                    [false, true],
+                    |ui| {
+                        for (idx, line) in rows[OFFER_ROWS..].iter().enumerate() {
+                            offered_row(ui, t, entry_id.with(("export-row-more", idx)), line);
+                        }
+                    },
+                );
             }
         }
         if rows.is_empty() {
@@ -6108,5 +6120,219 @@ mod tests {
         let final_out = frame(None, vec![]);
         let final_tree = final_out.platform_output.accesskit_update.as_ref().expect("final tree");
         assert!(accesskit_node_rect(final_tree, first_id).max.y < 0.0, "scrolling away after ScrollIntoView from below must not snap back");
+    }
+
+    fn visible_text_clip_rect(out: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
+        fn find(shape: &egui::Shape, clip: egui::Rect, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, clip, text)),
+                egui::Shape::Text(t) => {
+                    let value = t.galley.text();
+                    let start = value[..value.find(text)?].chars().count();
+                    let at = |i| t.pos + t.galley.pos_from_cursor(egui::text::CCursor::new(i)).center().to_vec2();
+                    let (from, to) = (at(start), at(start + text.chars().count()));
+                    (clip.contains(from) && clip.contains(to)).then_some(clip)
+                }
+                _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|s| find(&s.shape, s.clip_rect, text))
+    }
+
+    fn assert_nested_export_row_visible(
+        out: &egui::FullOutput,
+        viewport_h: f32,
+        target_id: egui::accesskit::NodeId,
+        more_id: egui::accesskit::NodeId,
+        export_btn_id: egui::accesskit::NodeId,
+        label: &str,
+        context: &str,
+    ) {
+        let tree = out.platform_output.accesskit_update.as_ref().expect("settled tree");
+        assert_eq!(accesskit_label_id(tree, label), target_id, "{context}: target export row must keep its AccessKit NodeId");
+        let target_rect = accesskit_node_rect(tree, target_id);
+        let more_rect = accesskit_node_rect(tree, more_id);
+        let export_btn_rect = accesskit_node_rect(tree, export_btn_id);
+        let card_list_min_y = more_rect.max.y;
+        let card_list_max_y = export_btn_rect.min.y;
+        assert!(
+            card_list_max_y > 0.0 && card_list_min_y < viewport_h,
+            "{context}: export card nested list [{card_list_min_y}, {card_list_max_y}] must stay visible inside [0, {viewport_h}]"
+        );
+        assert!(
+            target_rect.min.y >= -0.5 && target_rect.max.y <= viewport_h + 0.5,
+            "{context}: target row {label:?} must lie inside outer chat viewport [0, {viewport_h}], got {target_rect:?}"
+        );
+        assert!(
+            target_rect.min.y >= card_list_min_y - 1.0 && target_rect.max.y <= card_list_max_y + 1.0,
+            "{context}: target row {label:?} {target_rect:?} must lie inside nested export list slot [{card_list_min_y}, {card_list_max_y}]"
+        );
+        let clip = visible_text_clip_rect(out, label).unwrap_or_else(|| panic!("{context}: target row {label:?} must be visibly painted"));
+        assert!(clip.height() <= 201.0, "{context}: nested export list clip rect must stay within 200pt max height, got {clip:?}");
+        assert!(
+            target_rect.min.y >= clip.min.y - 1.0 && target_rect.max.y <= clip.max.y + 1.0,
+            "{context}: target row {label:?} {target_rect:?} must lie inside its nested list clip rect {clip:?}"
+        );
+    }
+
+    #[test]
+    fn scroll_into_view_on_nested_export_rows_keeps_card_and_target_visible() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, NodeId, TreeId};
+        use figcraft_agent::readonly::OfferedAsset;
+
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, Tokens::light());
+
+        let viewport_h = 280.0_f32;
+        let spacer = (0..18).map(|n| format!("Spacer note line {n} separating the export card from the viewport.")).collect::<Vec<_>>().join("\n");
+        let assets: Vec<OfferedAsset> = (0..28)
+            .map(|k| OfferedAsset { id: k as u64 + 1, name: format!("Asset {k}"), kind: "export".into(), exports: vec!["PNG 2x".into()] })
+            .collect();
+        app.chat.entries = vec![
+            Entry::User("Export everything".into()),
+            Entry::Note(spacer.clone()),
+            Entry::Exports { assets: assets.clone(), document: Some(1), jobs: None, roots: Vec::new() },
+            Entry::Note(spacer),
+            Entry::Assistant("Trailing summary line one.\nTrailing summary line two.".into()),
+        ];
+
+        let action_req = |action, id: NodeId| {
+            vec![egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: TreeId::ROOT, target_node: id, data: None })]
+        };
+        let wheel = |dy| {
+            vec![
+                egui::Event::PointerMoved(pos2(140.0, viewport_h * 0.5)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Wheel,
+                    delta: vec2(0.0, dy),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        // Expand the export offer and cache heights while scrolled to the top.
+        let _ = chat_frame(&mut app, &ctx, viewport_h, Some(0.0), vec![]);
+        let collapsed_tree = chat_frame(&mut app, &ctx, viewport_h, Some(0.0), vec![]).0.platform_output.accesskit_update.expect("collapsed tree");
+        let more_id = accesskit_button(&collapsed_tree, "+20 more").0;
+        let _ = chat_frame(&mut app, &ctx, viewport_h, Some(0.0), action_req(AkAction::Click, more_id));
+        let _ = chat_frame(&mut app, &ctx, viewport_h, Some(0.0), vec![]);
+        let initial_tree = chat_frame(&mut app, &ctx, viewport_h, None, vec![]).0.platform_output.accesskit_update.expect("expanded tree");
+
+        let first_more_label = "Asset 8 · PNG 2x";
+        let mid_more_label = "Asset 17 · PNG 2x";
+        let last_more_label = "Asset 27 · PNG 2x";
+        let first_more_id = accesskit_label_id(&initial_tree, first_more_label);
+        let mid_more_id = accesskit_label_id(&initial_tree, mid_more_label);
+        let last_more_id = accesskit_label_id(&initial_tree, last_more_label);
+        let export_btn_id = accesskit_button(&initial_tree, "Export").0;
+        let export_notice_id = accesskit_label_id(&initial_tree, "Nothing is written until you export.");
+
+        assert!(accesskit_node_rect(&initial_tree, last_more_id).min.y > viewport_h, "expanded export card must begin offscreen below the viewport");
+
+        // 1. From above (card offscreen below), ScrollIntoView on the bottom nested row reveals both card and row.
+        let _ = chat_frame(&mut app, &ctx, viewport_h, None, action_req(AkAction::ScrollIntoView, last_more_id));
+        let _ = chat_frame(&mut app, &ctx, viewport_h, None, vec![]);
+        let settled = chat_frame(&mut app, &ctx, viewport_h, None, vec![]).0;
+        assert_nested_export_row_visible(&settled, viewport_h, last_more_id, more_id, export_btn_id, last_more_label, "offscreen below -> row 27");
+
+        // 2. Scroll outer chat back to top (card offscreen below while inner list is STILL scrolled to bottom),
+        //    then ScrollIntoView on the first nested row (row 8) must scroll the inner list back up and keep both visible.
+        let _ = chat_frame(&mut app, &ctx, viewport_h, Some(0.0), vec![]);
+        let _ = chat_frame(&mut app, &ctx, viewport_h, None, vec![]);
+        let _ = chat_frame(&mut app, &ctx, viewport_h, None, action_req(AkAction::ScrollIntoView, first_more_id));
+        let _ = chat_frame(&mut app, &ctx, viewport_h, None, vec![]);
+        let settled_top_row = chat_frame(&mut app, &ctx, viewport_h, None, vec![]).0;
+        assert_nested_export_row_visible(
+            &settled_top_row,
+            viewport_h,
+            first_more_id,
+            more_id,
+            export_btn_id,
+            first_more_label,
+            "offscreen below (inner at bottom) -> row 8",
+        );
+
+        // 3. Card is now onscreen with the inner list at row 8; verify row 27's pre-scroll rect lies completely outside
+        //    the card (below export-notice), then ScrollIntoView on row 27 must keep the card and row 27 visible.
+        let pre_tree = settled_top_row.platform_output.accesskit_update.as_ref().expect("pre-scroll tree");
+        let pre_last = accesskit_node_rect(pre_tree, last_more_id);
+        let pre_notice = accesskit_node_rect(pre_tree, export_notice_id);
+        assert!(pre_last.min.y > pre_notice.max.y, "pre-scroll row 27 {pre_last:?} must lie completely below the export card notice {pre_notice:?}");
+        let _ = chat_frame(&mut app, &ctx, viewport_h, None, action_req(AkAction::ScrollIntoView, last_more_id));
+        let _ = chat_frame(&mut app, &ctx, viewport_h, None, vec![]);
+        let settled_from_onscreen = chat_frame(&mut app, &ctx, viewport_h, None, vec![]).0;
+        assert_nested_export_row_visible(
+            &settled_from_onscreen,
+            viewport_h,
+            last_more_id,
+            more_id,
+            export_btn_id,
+            last_more_label,
+            "onscreen card (inner at top) -> row 27",
+        );
+
+        // 4. From below the export card (card offscreen above), ScrollIntoView on a middle row and bottom row reveals each.
+        for (target_id, label, ctx_label) in
+            [(mid_more_id, mid_more_label, "offscreen above -> row 17"), (last_more_id, last_more_label, "offscreen above -> row 27")]
+        {
+            let _ = chat_frame(&mut app, &ctx, viewport_h, Some(10_000.0), vec![]);
+            let below_tree = chat_frame(&mut app, &ctx, viewport_h, None, vec![]).0.platform_output.accesskit_update.expect("below tree");
+            assert!(accesskit_node_rect(&below_tree, target_id).max.y < 0.0, "{ctx_label}: export card must lie above the viewport");
+            let _ = chat_frame(&mut app, &ctx, viewport_h, None, action_req(AkAction::ScrollIntoView, target_id));
+            let _ = chat_frame(&mut app, &ctx, viewport_h, None, vec![]);
+            let settled_below = chat_frame(&mut app, &ctx, viewport_h, None, vec![]).0;
+            assert_nested_export_row_visible(&settled_below, viewport_h, target_id, more_id, export_btn_id, label, ctx_label);
+        }
+
+        // 5. Subsequent mouse-wheel scrolling away must not snap back.
+        let _ = chat_frame(&mut app, &ctx, viewport_h, None, wheel(-viewport_h * 3.0));
+        for _ in 0..10 {
+            let _ = chat_frame(&mut app, &ctx, viewport_h, None, vec![]);
+        }
+        let after_wheel = chat_frame(&mut app, &ctx, viewport_h, None, vec![]).0;
+        let after_tree = after_wheel.platform_output.accesskit_update.as_ref().expect("after-wheel tree");
+        assert!(
+            accesskit_node_rect(after_tree, last_more_id).max.y < 0.0,
+            "mouse-wheel scrolling away after nested export ScrollIntoView must not snap back"
+        );
+
+        // 6. When the export card already fits onscreen at the top of a tall 520pt viewport,
+        //    ScrollIntoView on row 27 must still keep the card and row 27 visible.
+        let mut full_app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let full_ctx = crate::framework::headless_context();
+        full_ctx.enable_accesskit();
+        crate::theme::apply(&full_ctx, Tokens::light());
+        let full_h = 520.0_f32;
+        full_app.chat.entries = vec![
+            Entry::Exports { assets, document: Some(1), jobs: None, roots: Vec::new() },
+            Entry::Note((0..20).map(|n| format!("Trailing filler line {n}.")).collect::<Vec<_>>().join("\n")),
+        ];
+        let _ = chat_frame(&mut full_app, &full_ctx, full_h, Some(0.0), vec![]);
+        let t0 = chat_frame(&mut full_app, &full_ctx, full_h, Some(0.0), vec![]).0.platform_output.accesskit_update.expect("full collapsed tree");
+        let full_more = accesskit_button(&t0, "+20 more").0;
+        let _ = chat_frame(&mut full_app, &full_ctx, full_h, Some(0.0), action_req(AkAction::Click, full_more));
+        let _ = chat_frame(&mut full_app, &full_ctx, full_h, Some(0.0), vec![]);
+        let full_pre = chat_frame(&mut full_app, &full_ctx, full_h, None, vec![]).0;
+        let full_pre_tree = full_pre.platform_output.accesskit_update.as_ref().expect("full expanded tree");
+        let full_last = accesskit_label_id(full_pre_tree, last_more_label);
+        let full_export_btn = accesskit_button(full_pre_tree, "Export").0;
+        let full_notice = accesskit_label_id(full_pre_tree, "Nothing is written until you export.");
+        let full_list_clip = visible_text_clip_rect(&full_pre, first_more_label).expect("first nested row visible in nested export list");
+        assert!(
+            full_list_clip.height() > 0.0 && full_list_clip.height() <= 201.0,
+            "nested list clip must be bounded by 200pt, got {full_list_clip:?}"
+        );
+        assert!(
+            accesskit_node_rect(full_pre_tree, full_last).min.y > accesskit_node_rect(full_pre_tree, full_notice).max.y,
+            "row 27 must lie completely below the 200pt export card before scrolling"
+        );
+        let _ = chat_frame(&mut full_app, &full_ctx, full_h, None, action_req(AkAction::ScrollIntoView, full_last));
+        let _ = chat_frame(&mut full_app, &full_ctx, full_h, None, vec![]);
+        let full_settled = chat_frame(&mut full_app, &full_ctx, full_h, None, vec![]).0;
+        assert_nested_export_row_visible(&full_settled, full_h, full_last, full_more, full_export_btn, last_more_label, "full 200pt list -> row 27");
     }
 }

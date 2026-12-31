@@ -841,6 +841,220 @@ pub fn polite_error_notice(ui: &mut Ui, message: &str) -> Response {
     error_notice_with(ui, message, craft_ui::contract::Politeness::Polite)
 }
 
+/// Keeps a scroll target inside `bounds` so a widget clipped inside a nested `ScrollArea` never
+/// makes an outer scroll pane overshoot past its row. When `rect` is clipped only horizontally
+/// (for example, inside a horizontally scrolled code block), the vertical overlap with `bounds` is
+/// preserved.
+fn clamp_target_rect(rect: egui::Rect, bounds: egui::Rect) -> egui::Rect {
+    let clamped = rect.intersect(bounds);
+    if clamped.is_positive() {
+        return clamped;
+    }
+    let y_min = rect.min.y.max(bounds.min.y);
+    let y_max = rect.max.y.min(bounds.max.y);
+    if y_min < y_max {
+        return egui::Rect::from_x_y_ranges(bounds.x_range(), y_min..=y_max);
+    }
+    bounds
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct NestedScrollOverride {
+    frame: u64,
+    layer_id: egui::LayerId,
+    target_id: egui::Id,
+    rect: egui::Rect,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Default)]
+struct NestedScrollSlot(Option<NestedScrollOverride>);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Default)]
+struct PendingNestedOffset(Option<(u64, egui::Vec2)>);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn nested_scroll_override_id() -> egui::Id {
+    egui::Id::unique("figcraft.controls.nested_scroll_override")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn nested_focus_override_id() -> egui::Id {
+    egui::Id::unique("figcraft.controls.nested_focus_override")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn take_nested_override(ui: &Ui, key: egui::Id, frame: u64, layer_id: egui::LayerId, target_id: egui::Id) -> Option<egui::Rect> {
+    ui.data_mut(|d| {
+        let ov = d.get_temp::<NestedScrollSlot>(key)?.0?;
+        if ov.frame == frame && ov.layer_id == layer_id && ov.target_id == target_id {
+            d.remove_temp::<NestedScrollSlot>(key);
+            Some(ov.rect)
+        } else {
+            None
+        }
+    })
+}
+
+fn take_nested_scroll_override(ui: &Ui, frame: u64, layer_id: egui::LayerId, target_id: egui::Id) -> Option<egui::Rect> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        take_nested_override(ui, nested_scroll_override_id(), frame, layer_id, target_id)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (ui, frame, layer_id, target_id);
+        None
+    }
+}
+
+fn take_nested_focus_override(ui: &Ui, frame: u64, layer_id: egui::LayerId, target_id: egui::Id) -> Option<egui::Rect> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        take_nested_override(ui, nested_focus_override_id(), frame, layer_id, target_id)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (ui, frame, layer_id, target_id);
+        None
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn record_nested_override(ui: &Ui, key: egui::Id, layer_id: egui::LayerId, target_id: egui::Id, rect: egui::Rect) {
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.data_mut(|d| {
+        d.insert_temp(key, NestedScrollSlot(Some(NestedScrollOverride { frame, layer_id, target_id, rect })));
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn accesskit_scroll_request(ui: &Ui) -> Option<egui::accesskit::NodeId> {
+    ui.input(|i| {
+        let mut target = None;
+        for event in &i.raw.events {
+            if let egui::Event::AccessKitActionRequest(req) = event
+                && req.target_tree == egui::accesskit::TreeId::ROOT
+                && req.action == egui::accesskit::Action::ScrollIntoView
+            {
+                target = Some(req.target_node);
+            }
+        }
+        target
+    })
+}
+
+fn layer_widget_count(ctx: &egui::Context, layer_id: egui::LayerId) -> usize {
+    ctx.viewport(|v| v.this_pass.widgets.layers().find(|(l, _)| **l == layer_id).map_or(0, |(_, widgets)| widgets.len()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reveal_in_nested_scroll_area<R>(
+    ui: &Ui,
+    pending_key: egui::Id,
+    out: &egui::scroll_area::ScrollAreaOutput<R>,
+    axes: [bool; 2],
+    prev_offset: egui::Vec2,
+    raw_rect: egui::Rect,
+) -> egui::Rect {
+    let mut desired_offset = prev_offset;
+    for d in 0..2 {
+        if !axes[d] {
+            continue;
+        }
+        let max_offset = (out.content_size[d] - out.inner_rect.size()[d]).max(0.0);
+        let target_delta = if raw_rect.size()[d] > out.inner_rect.size()[d] {
+            raw_rect.min[d] - out.inner_rect.min[d]
+        } else {
+            raw_rect.center()[d] - out.inner_rect.center()[d]
+        };
+        desired_offset[d] = (prev_offset[d] + target_delta).clamp(0.0, max_offset);
+    }
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.data_mut(|d| {
+        d.insert_temp(pending_key, PendingNestedOffset(Some((frame, desired_offset))));
+    });
+    ui.ctx().request_repaint();
+    clamp_target_rect(raw_rect.translate(prev_offset - desired_offset), out.inner_rect)
+}
+
+/// Shows a nested [`egui::ScrollArea`] inside a virtualized outer scroll list.
+///
+/// When AccessKit sends `ScrollIntoView` for a child while this nested scroll area is offscreen or
+/// clipped by the outer list, egui's built-in scroll target calculation reads the clipped/inverted
+/// `content_ui.clip_rect()`. Computing the inner offset against `out.inner_rect` scrolls the nested
+/// list accurately on the next layout pass and records the target's post-scroll bounds for
+/// [`VirtualFocusPass`] so the outer list reveals the scrolled child without overshooting past its
+/// container.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn show_nested_scroll_area<R>(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + Copy + std::fmt::Debug,
+    mut scroll_area: egui::ScrollArea,
+    axes: [bool; 2],
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let pending_key = ui.make_persistent_id(id_salt).with("nested_scroll_pending");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let pending = ui.data_mut(|d| d.remove_temp::<PendingNestedOffset>(pending_key)).and_then(|p| p.0);
+    if let Some((req_frame, offset)) = pending
+        && frame <= req_frame.saturating_add(4)
+    {
+        if axes[0] {
+            scroll_area = scroll_area.horizontal_scroll_offset(offset.x);
+        }
+        if axes[1] {
+            scroll_area = scroll_area.vertical_scroll_offset(offset.y);
+        }
+    }
+    let scroll_node = accesskit_scroll_request(ui);
+    let focused_id = ui.memory(|m| m.focused());
+    let layer_id = ui.layer_id();
+    let start_widget = (scroll_node.is_some() || focused_id.is_some()).then(|| layer_widget_count(ui.ctx(), layer_id));
+    let mut prev_offset = egui::Vec2::ZERO;
+    let out = scroll_area.id_salt(id_salt).show_viewport(ui, |ui, viewport| {
+        prev_offset = viewport.min.to_vec2();
+        add_contents(ui)
+    });
+    let Some(start_widget) = start_widget else {
+        return out;
+    };
+    let mut scroll_target_id = None;
+    let mut has_focus_widget = false;
+    ui.ctx().viewport(|v| {
+        if let Some(slice) = v.this_pass.widgets.layers().find(|(l, _)| **l == layer_id).and_then(|(_, widgets)| widgets.get(start_widget..)) {
+            for w in slice {
+                if scroll_node.is_some_and(|node| w.id.accesskit_id() == node) {
+                    scroll_target_id = Some(w.id);
+                }
+                if focused_id == Some(w.id) {
+                    has_focus_widget = true;
+                }
+            }
+        }
+    });
+    if let Some(target_id) = scroll_target_id
+        && let Some(resp) = ui.ctx().read_response(target_id)
+    {
+        let revealed = reveal_in_nested_scroll_area(ui, pending_key, &out, axes, prev_offset, resp.rect);
+        record_nested_override(ui, nested_scroll_override_id(), layer_id, target_id, revealed);
+        if focused_id == Some(target_id) {
+            record_nested_override(ui, nested_focus_override_id(), layer_id, target_id, revealed);
+        }
+    }
+    if has_focus_widget
+        && let Some(fid) = focused_id
+        && Some(fid) != scroll_target_id
+        && let Some(resp) = ui.ctx().read_response(fid)
+    {
+        let visible = clamp_target_rect(resp.rect, out.inner_rect);
+        record_nested_override(ui, nested_focus_override_id(), layer_id, fid, visible);
+    }
+    out
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RevealKind {
     Approximate,
@@ -978,12 +1192,7 @@ impl VirtualFocusPass {
 
     pub(crate) fn begin_row(&self, ui: &Ui) -> RowMark {
         let candidate = ui.memory(|m| m.focus_candidates().len());
-        let widget = if self.accessible {
-            let layer_id = self.layer_id;
-            ui.ctx().viewport(|v| v.this_pass.widgets.layers().find(|(l, _)| **l == layer_id).map_or(0, |(_, widgets)| widgets.len()))
-        } else {
-            0
-        };
+        let widget = if self.accessible { layer_widget_count(ui.ctx(), self.layer_id) } else { 0 };
         RowMark { candidate, widget }
     }
 
@@ -1034,7 +1243,9 @@ impl VirtualFocusPass {
                 _ => false,
             };
             if !already_revealed {
-                let target = ui.ctx().read_response(fid).map_or(fallback_rect, |r| r.rect);
+                let target = take_nested_focus_override(ui, self.frame, self.layer_id, fid)
+                    .or_else(|| ui.ctx().read_response(fid).map(|r| r.rect))
+                    .map_or(fallback_rect, |rect| clamp_target_rect(rect, fallback_rect));
                 let from_pointer = self.state.last_pointer_press.is_some_and(|(pf, pos)| {
                     (self.pointer_down || self.frame <= pf.saturating_add(1)) && pos.is_none_or(|p| target.contains(p) || fallback_rect.contains(p))
                 });
@@ -1050,10 +1261,9 @@ impl VirtualFocusPass {
         if let Some((target_id, target_row)) = self.scroll_target
             && target_row == row
         {
-            let target = ui.ctx().read_response(target_id).map_or(fallback_rect, |r| {
-                let clamped = r.rect.intersect(fallback_rect);
-                if clamped.is_positive() { clamped } else { r.rect }
-            });
+            let target = take_nested_scroll_override(ui, self.frame, self.layer_id, target_id)
+                .or_else(|| ui.ctx().read_response(target_id).map(|r| r.rect))
+                .map_or(fallback_rect, |rect| clamp_target_rect(rect, fallback_rect));
             let align = if target.height() > ui.clip_rect().height() { Some(egui::Align::Min) } else { Some(egui::Align::Center) };
             ui.scroll_to_rect_animation(target, align, egui::style::ScrollAnimation::none());
             if !exact {
@@ -2595,5 +2805,139 @@ mod tests {
         let (release_changed, release_val, _) = run(vec![button(p1, false)]);
         assert_eq!(release_val, moved_val);
         assert!(!release_changed, "releasing a slider without changing its rounded value must not report changed()");
+    }
+
+    #[test]
+    fn virtual_focus_pass_clamps_nested_scroll_targets_to_row_bounds() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, TreeId};
+
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, crate::theme::Tokens::light());
+
+        let viewport_h = 200.0_f32;
+        let row_rect_out = std::cell::Cell::new(egui::Rect::NOTHING);
+        let h_target_y_out = std::cell::Cell::new(egui::Rangef::NOTHING);
+        let mut time = 0.0_f64;
+
+        let mut run = |outer_offset: Option<f32>, events: Vec<Event>| {
+            time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, viewport_h))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut outer = egui::ScrollArea::vertical().id_salt("vfp_outer").auto_shrink([false, false]);
+                if let Some(y) = outer_offset {
+                    outer = outer.vertical_scroll_offset(y);
+                }
+                outer.show(ui, |ui| {
+                    ui.set_width(240.0);
+                    let scope = ui.scope_id();
+                    let mut focus = super::VirtualFocusPass::begin(ui, scope.with("focus"));
+
+                    // Row 0: a plain nested vertical ScrollArea (without show_nested_scroll_area)
+                    // whose far-down button lies completely below the row's fallback_rect.
+                    let start0 = focus.begin_row(ui);
+                    let y0 = ui.cursor().min.y;
+                    let x0 = ui.cursor().min.x;
+                    egui::ScrollArea::vertical().id_salt("vfp_nested_v").max_height(80.0).show(ui, |ui| {
+                        for idx in 0..24 {
+                            let resp = ui.add(super::Action::new(format!("Nested item {idx}")).id(scope.with(("nested-v", idx))));
+                            crate::a11y::button(&resp, &format!("Nested item {idx}"));
+                        }
+                    });
+                    let rect0 = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x0 + 240.0, ui.cursor().min.y));
+                    row_rect_out.set(rect0);
+                    focus.end_row(ui, 0, start0, rect0);
+
+                    // Row 1: tall row containing a horizontally scrolled nested ScrollArea near its bottom.
+                    let start1 = focus.begin_row(ui);
+                    let y1 = ui.cursor().min.y;
+                    ui.allocate_space(egui::vec2(240.0, 500.0));
+                    egui::ScrollArea::horizontal().id_salt("vfp_nested_h").horizontal_scroll_offset(0.0).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.allocate_space(egui::vec2(600.0, 20.0));
+                            let resp = ui.add(super::Action::new("Far right action").id(scope.with("nested-h-right")));
+                            crate::a11y::button(&resp, "Far right action");
+                            h_target_y_out.set(resp.rect.y_range());
+                        });
+                    });
+                    let rect1 = egui::Rect::from_min_max(egui::pos2(x0, y1), egui::pos2(x0 + 240.0, ui.cursor().min.y));
+                    focus.end_row(ui, 1, start1, rect1);
+
+                    // Trailing space so an unclamped ScrollIntoView/Focus rect could scroll completely past Row 0.
+                    ui.allocate_space(egui::vec2(240.0, 800.0));
+                    focus.finish(ui);
+                });
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        let _ = run(Some(0.0), vec![]);
+        let initial = run(Some(0.0), vec![]);
+        let tree = initial.platform_output.accesskit_update.expect("initial tree");
+        let deep_v_id = tree.nodes.iter().find(|(_, n)| n.label() == Some("Nested item 23")).expect("nested item 23").0;
+        let far_h_id = tree.nodes.iter().find(|(_, n)| n.label() == Some("Far right action")).expect("far right action").0;
+
+        // 1. ScrollIntoView on deep vertical item outside Row 0's fallback_rect must keep Row 0 visible (not scroll past it).
+        let _ = run(
+            None,
+            vec![Event::AccessKitActionRequest(ActionRequest {
+                action: AkAction::ScrollIntoView,
+                target_tree: TreeId::ROOT,
+                target_node: deep_v_id,
+                data: None,
+            })],
+        );
+        let _ = run(None, vec![]);
+        let _ = run(None, vec![]);
+        let settled_row0 = row_rect_out.get();
+        assert!(
+            settled_row0.max.y > 0.0 && settled_row0.min.y < viewport_h,
+            "ScrollIntoView on a vertically overflowing nested widget must keep its row visible in [0, {viewport_h}], got {settled_row0:?}"
+        );
+
+        // 2. Focus on deep vertical item must likewise clamp to Row 0 and never scroll past it.
+        let _ = run(Some(0.0), vec![]);
+        let _ = run(
+            None,
+            vec![Event::AccessKitActionRequest(ActionRequest {
+                action: AkAction::Focus,
+                target_tree: TreeId::ROOT,
+                target_node: deep_v_id,
+                data: None,
+            })],
+        );
+        let _ = run(None, vec![]);
+        let _ = run(None, vec![]);
+        let focused_row0 = row_rect_out.get();
+        assert!(
+            focused_row0.max.y > 0.0 && focused_row0.min.y < viewport_h,
+            "Focus on a vertically overflowing nested widget must keep its row visible in [0, {viewport_h}], got {focused_row0:?}"
+        );
+
+        // 3. ScrollIntoView on a horizontally clipped widget inside tall Row 1 must preserve its Y range
+        //    and scroll the outer pane to the bottom of Row 1 rather than falling back to the top of Row 1.
+        let _ = run(Some(0.0), vec![]);
+        let _ = run(
+            None,
+            vec![Event::AccessKitActionRequest(ActionRequest {
+                action: AkAction::ScrollIntoView,
+                target_tree: TreeId::ROOT,
+                target_node: far_h_id,
+                data: None,
+            })],
+        );
+        let _ = run(None, vec![]);
+        let _ = run(None, vec![]);
+        let h_y = h_target_y_out.get();
+        assert!(
+            h_y.min >= 0.0 && h_y.max <= viewport_h,
+            "ScrollIntoView on a horizontally clipped widget must reveal its vertical band inside [0, {viewport_h}], got {h_y:?}"
+        );
     }
 }
