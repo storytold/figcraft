@@ -1370,11 +1370,11 @@ pub fn slider_actions(resp: &Response, label: &str, value: f64, min: f64, max: f
                     false
                 }
                 accesskit::Action::Increment => {
-                    out = Some((value + step).clamp(min, max));
+                    out = Some((out.unwrap_or(value) + step).clamp(min, max));
                     false
                 }
                 accesskit::Action::Decrement => {
-                    out = Some((value - step).clamp(min, max));
+                    out = Some((out.unwrap_or(value) - step).clamp(min, max));
                     false
                 }
                 _ => true,

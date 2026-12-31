@@ -1088,6 +1088,23 @@ fn finish_number_edit(ui: &mut Ui, id: Id, text: &str, value: Option<f64>, suffi
     changed.then(|| typed_number(text, value, suffix, empty)).flatten()
 }
 
+/// Take and clear a pending number-field draft if it differs from the field's `"kept"` display
+/// text, parsing it with the shared numeric parser (supporting relative edits, decimal commas,
+/// and arithmetic). Returns `None` when no draft exists, when the text was untouched, or when it
+/// cannot be parsed.
+pub(crate) fn take_number_draft(ctx: &egui::Context, id: Id, current: f64, suffix: &str) -> Option<f64> {
+    let text = ctx.data(|d| d.get_temp::<String>(id.with("editing")))?;
+    let kept = ctx.data(|d| d.get_temp::<String>(id.with("kept"))).unwrap_or_default();
+    forget_field_draft(ctx, id);
+    if text == kept {
+        return None;
+    }
+    match typed_number(&text, Some(current), suffix, Empty::Text(""))? {
+        Edit::All(FieldEdit::Set(v)) => Some(v),
+        _ => None,
+    }
+}
+
 /// Commit the focused number field when a press lands outside it, before the click's handler can
 /// remove it from this frame's layout (another layer, page, file or tab).
 pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> Option<f64>, suffix: &str) -> Option<Edit> {

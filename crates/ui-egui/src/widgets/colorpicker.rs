@@ -880,8 +880,7 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, overlay: &SvContrastOverlay
         };
         let target_pos = pos2(rect.min.x + ts * rect.width(), rect.min.y + (1.0 - tb) * rect.height());
         let preview_pos = knob.lerp(target_pos, eased);
-        let [r, g, b, _] = target_color.to_rgba8();
-        ui.painter().circle_filled(preview_pos, 4.0, Color32::from_rgb(r, g, b));
+        ui.painter().circle_filled(preview_pos, 4.0, doc_c32(ui.ctx(), target_color));
         ui.painter().circle_stroke(preview_pos, 4.5, Stroke::new(1.5, Color32::WHITE));
         ui.painter().circle_stroke(preview_pos, 5.5, Stroke::new(1.0, Color32::from_black_alpha(90)));
     } else {
@@ -1624,6 +1623,13 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
                 app.ui.stop_picker_anchor = Some(sw_resp.rect);
             }
             if sw_resp.clicked() {
+                if app.ui.stop_picker_popover.is_some() {
+                    paint.kind = PaintKind::Gradient(g.clone());
+                    commit_pending_stop_edits(app, ui.ctx(), target, paint);
+                    if let PaintKind::Gradient(updated) = &paint.kind {
+                        g = updated.clone();
+                    }
+                }
                 if active_stop {
                     finish(app);
                     app.ui.stop_picker_popover = None;
@@ -2205,8 +2211,8 @@ pub fn close_if_open(app: &mut FigApp) -> bool {
     true
 }
 
-/// Flush any unsubmitted text draft in a gradient stop's hex, CSS, opacity, or position fields
-/// before dismissing the picker or secondary stop popover on an outside press.
+/// Flush any unsubmitted text or numeric draft in a gradient stop's fields before dismissing the
+/// picker, dismissing the secondary stop popover, or switching active stops.
 fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &PickerTarget, paint: &mut Paint) {
     let PaintKind::Gradient(g) = &mut paint.kind else {
         return;
@@ -2215,7 +2221,7 @@ fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &Pic
     let sel: usize = ctx.data(|d| d.get_temp(sel_stop_id)).unwrap_or(0).min(g.stops.len().saturating_sub(1));
     let mut changed = false;
 
-    let take_draft = |id: Id| -> Option<String> {
+    let take_text_draft = |id: Id| -> Option<String> {
         let edit_id = id.with("editing");
         let draft = ctx.data(|d| d.get_temp::<String>(edit_id))?;
         ctx.data_mut(|d| {
@@ -2226,7 +2232,7 @@ fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &Pic
 
     for i in 0..g.stops.len() {
         let Some(stop) = g.stops.get_mut(i) else { continue };
-        if let Some(h) = take_draft(Id::unique(("cp_stop_hex", i)))
+        if let Some(h) = take_text_draft(Id::unique(("cp_stop_hex", i)))
             && let Some(parsed) = Color::from_hex_or_name(&h)
         {
             let next = parsed.with_alpha(if parsed.a < 1.0 { parsed.a } else { stop.color.a });
@@ -2235,18 +2241,16 @@ fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &Pic
                 changed = true;
             }
         }
-        if let Some(pos_s) = take_draft(Id::unique(("cp_stop_pos", i)))
-            && let Ok(v) = pos_s.trim().trim_end_matches('%').trim().parse::<f64>()
-        {
+        let cur_pos = (f64::from(stop.position) * 100.0).round();
+        if let Some(v) = widgets::take_number_draft(ctx, Id::unique(("cp_stop_pos", i)), cur_pos, "%") {
             let next_pos = (v / 100.0).clamp(0.0, 1.0) as f32;
             if (next_pos - stop.position).abs() > 1e-6 {
                 stop.position = next_pos;
                 changed = true;
             }
         }
-        if let Some(a_s) = take_draft(Id::unique(("cp_stop_a", i)))
-            && let Ok(v) = a_s.trim().trim_end_matches('%').trim().parse::<f64>()
-        {
+        let cur_a = (f64::from(stop.color.a) * 100.0).round();
+        if let Some(v) = widgets::take_number_draft(ctx, Id::unique(("cp_stop_a", i)), cur_a, "%") {
             let next_a = (v / 100.0).clamp(0.0, 1.0) as f32;
             if (next_a - stop.color.a).abs() > 1e-6 {
                 stop.color = stop.color.with_alpha(next_a);
@@ -2256,29 +2260,83 @@ fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &Pic
     }
 
     if let Some(stop) = g.stops.get_mut(sel) {
-        if let Some(h) = take_draft(Id::unique(("cp_hex", "stop", sel)))
-            && let Some(parsed) = Color::from_hex_or_name(&h)
-        {
-            let next = parsed.with_alpha(if parsed.a < 1.0 { parsed.a } else { stop.color.a });
-            if next.to_rgba8() != stop.color.to_rgba8() {
-                stop.color = next;
-                changed = true;
+        let model: usize = ctx.data(|d| d.get_temp(Id::unique("cp_model"))).unwrap_or(0).min(MODELS.len() - 1);
+        let model_name = MODELS.get(model).copied().unwrap_or("Hex");
+        match model_name {
+            "RGB" => {
+                let [r, gr, b, _] = stop.color.to_rgba8();
+                let mut rgb = [f64::from(r), f64::from(gr), f64::from(b)];
+                let mut rgb_changed = false;
+                for (k, ch_id) in ["r", "g", "b"].into_iter().enumerate() {
+                    if let Some(x) = widgets::take_number_draft(ctx, Id::unique(("cp_f", "stop", sel, ch_id)), rgb[k], "") {
+                        rgb[k] = x.clamp(0.0, 255.0);
+                        rgb_changed = true;
+                    }
+                }
+                if rgb_changed {
+                    let next = Color::new(rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0, stop.color.a);
+                    if next.to_rgba8() != stop.color.to_rgba8() {
+                        stop.color = next;
+                        changed = true;
+                    }
+                }
+            }
+            "HSL" | "HSB" | "LCH" | "OKLCH" => {
+                if let Some(spec) = Polar::of(model_name) {
+                    let kept_id = Id::unique(("cp_polar", "stop", sel));
+                    let rgba = stop.color.to_rgba8();
+                    let mut v3 = ctx
+                        .data(|d| d.get_temp::<(&'static str, [f64; 3], [u8; 4])>(kept_id))
+                        .filter(|(m, _, k)| *m == model_name && *k == rgba)
+                        .map_or_else(|| spec.values(stop.color), |(_, v, _)| v);
+                    let mut polar_changed = false;
+                    for (k, f) in spec.fields().iter().enumerate() {
+                        let p = 10f64.powi(f.decimals);
+                        let cur = (v3[k] * p).round() / p;
+                        if let Some(x) = widgets::take_number_draft(ctx, Id::unique(("cp_f", "stop", sel, f.id)), cur, "") {
+                            v3[k] = if f.wraps { x.rem_euclid(360.0) } else { x.clamp(0.0, f.max) };
+                            polar_changed = true;
+                        }
+                    }
+                    if polar_changed {
+                        let next = spec.color(v3).with_alpha(stop.color.a);
+                        ctx.data_mut(|d| d.insert_temp(kept_id, (model_name, v3, next.to_rgba8())));
+                        if next.to_rgba8() != stop.color.to_rgba8() {
+                            stop.color = next;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            "CSS" => {
+                if let Some(css) = take_text_draft(Id::unique(("cp_css", "stop", sel)))
+                    && let Some(next) = Color::parse_css(&css)
+                    && next.to_rgba8() != stop.color.to_rgba8()
+                {
+                    stop.color = next;
+                    changed = true;
+                }
+            }
+            _ => {
+                if let Some(h) = take_text_draft(Id::unique(("cp_hex", "stop", sel)))
+                    && let Some(parsed) = Color::from_hex_or_name(&h)
+                {
+                    let next = parsed.with_alpha(if parsed.a < 1.0 { parsed.a } else { stop.color.a });
+                    if next.to_rgba8() != stop.color.to_rgba8() {
+                        stop.color = next;
+                        changed = true;
+                    }
+                }
             }
         }
-        if let Some(css) = take_draft(Id::unique(("cp_css", "stop", sel)))
-            && let Some(next) = Color::parse_css(&css)
-            && next.to_rgba8() != stop.color.to_rgba8()
-        {
-            stop.color = next;
-            changed = true;
-        }
-        if let Some(a_s) = take_draft(Id::unique(("cp_a", "stop", sel)))
-            && let Ok(v) = a_s.trim().trim_end_matches('%').trim().parse::<f64>()
-        {
-            let next_a = (v / 100.0).clamp(0.0, 1.0) as f32;
-            if (next_a - stop.color.a).abs() > 1e-6 {
-                stop.color = stop.color.with_alpha(next_a);
-                changed = true;
+        if model_name != "CSS" {
+            let cur_a = (f64::from(stop.color.a) * 100.0).round();
+            if let Some(v) = widgets::take_number_draft(ctx, Id::unique(("cp_a", "stop", sel)), cur_a, "%") {
+                let next_a = (v / 100.0).clamp(0.0, 1.0) as f32;
+                if (next_a - stop.color.a).abs() > 1e-6 {
+                    stop.color = stop.color.with_alpha(next_a);
+                    changed = true;
+                }
             }
         }
     }
