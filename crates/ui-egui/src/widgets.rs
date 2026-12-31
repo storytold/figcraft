@@ -589,7 +589,7 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>, fixed_decimal
     let stepped_from: Option<Option<f64>> = ui.data_mut(|d| d.remove_temp(id.with("adopt")));
     if let Some(before) = stepped_from
         && let Some(Some(nv)) = owner_val
-        && let Some(c) = current_val.filter(|&c| stored_from_step(before, nv, c))
+        && let Some(c) = current_val.filter(|&c| stored_from_step(before, nv, c, fixed_decimals))
         && !selection_changed
         && let Some(text) = editing.as_mut()
         && ui.data(|d| d.get_temp::<String>(kept_id)).as_deref() == Some(text.as_str())
@@ -627,11 +627,39 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>, fixed_decimal
 }
 
 /// Whether `stored` is what a layer can keep for a step from `before` to `stepped`: a value
-/// between the two (a clamp toward the range), give or take single precision's rounding.
-fn stored_from_step(before: Option<f64>, stepped: f64, stored: f64) -> bool {
-    let (lo, hi) = before.map_or((stepped, stepped), |b| (b.min(stepped), b.max(stepped)));
+/// between the two (a clamp toward the range) or `stepped` rounded to `fixed_decimals`, give or
+/// take single precision's rounding.
+fn stored_from_step(before: Option<f64>, stepped: f64, stored: f64, fixed_decimals: Option<usize>) -> bool {
+    let rounded = fixed_decimals.map(|d| {
+        let scale = 10_f64.powi(d.min(15) as i32);
+        (stepped * scale).round() / scale
+    });
+    let mut lo = stepped;
+    let mut hi = stepped;
+    if let Some(b) = before {
+        lo = lo.min(b);
+        hi = hi.max(b);
+    }
+    if let Some(r) = rounded {
+        lo = lo.min(r);
+        hi = hi.max(r);
+    }
     let slack = f64::from(f32::EPSILON) * lo.abs().max(hi.abs());
     (lo - slack..=hi + slack).contains(&stored)
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::stored_from_step;
+
+    #[test]
+    fn stored_from_step_accepts_fixed_decimal_rounding() {
+        assert!(stored_from_step(Some(0.0), 4.66, 4.7, Some(1)));
+        assert!(stored_from_step(Some(0.0), -4.66, -4.7, Some(1)));
+        assert!(stored_from_step(None, 4.66, 4.7, Some(1)));
+        assert!(!stored_from_step(Some(0.0), 4.66, 4.8, Some(1)));
+        assert!(!stored_from_step(Some(0.0), 4.66, 4.7, None));
+    }
 }
 
 /// Drop a text field draft when the active selection, document, or string value has changed since the edit began.
