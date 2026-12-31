@@ -35,7 +35,11 @@ fn apply_variants(doc: &mut Document, paints: &[(NodeId, f32)], warnings: &mut W
         let Some(PaintKind::Image(img)) = doc.node(id).and_then(|n| n.fills.first()).map(|p| &p.kind) else { continue };
         let source = img.image.clone();
         let Some(key) = variants.apply(doc, &source, degrees) else {
-            warnings.add("bitmap hue changes were skipped for images that could not be adjusted safely".into());
+            let reason = match variants.formats.get(&source) {
+                Some(Err(reason)) => *reason,
+                _ => SKIPPED_HUE,
+            };
+            warnings.add(reason.into());
             continue;
         };
         if let Some(PaintKind::Image(img)) = doc.node_mut(id).and_then(|n| n.fills.first_mut()).map(|p| &mut p.kind) {
@@ -51,9 +55,11 @@ fn apply_variants(doc: &mut Document, paints: &[(NodeId, f32)], warnings: &mut W
     }
 }
 
+const SKIPPED_HUE: &str = "bitmap hue changes were skipped for images that could not be adjusted safely";
+
 struct Variants {
     // Inspect the container once per content key, including rejected sources.
-    formats: BTreeMap<String, Option<(Format, bool)>>,
+    formats: BTreeMap<String, Result<(Format, bool), &'static str>>,
     #[cfg(test)]
     inspections: usize,
     // The source's content key and the normalized angle in degrees, including failed attempts.
@@ -82,7 +88,7 @@ impl Variants {
             return None;
         }
         // A rejected container needs no further work, whatever the angle.
-        if matches!(self.formats.get(source), Some(None)) {
+        if matches!(self.formats.get(source), Some(Err(_))) {
             return None;
         }
         let key = (source.to_owned(), degrees.to_bits());
@@ -108,20 +114,24 @@ impl Variants {
     fn inspect(&mut self, source: &str, bytes: &[u8]) -> Option<(Format, bool)> {
         // Even a header-only animation check can inflate a PNG colour profile.
         // Its result depends on the source, not on the angle or the pixel decode.
-        *self.formats.entry(source.to_owned()).or_insert_with(|| {
+        let result = self.formats.entry(source.to_owned()).or_insert_with(|| {
             #[cfg(test)]
             {
                 self.inspections += 1;
             }
-            let format = craft_image_codecs::detect(bytes)?;
+            let format = craft_image_codecs::detect(bytes).ok_or(SKIPPED_HUE)?;
             if (matches!(format, Format::Avif | Format::Heif) && !still_heif(bytes))
                 || crate::jpeg::finer_than_first(bytes)
-                || craft_image_codecs::has_unretained_source_data(bytes).ok()?
+                || craft_image_codecs::has_unretained_source_data(bytes).unwrap_or(true)
             {
-                return None;
+                return Err(SKIPPED_HUE);
             }
-            Some((format, crate::keeps_stored_orientation(bytes)))
-        })
+            if format == Format::Avif && check_avif_grid(bytes).is_none() {
+                return Err("bitmap hue was skipped because the AVIF grid has repeated, unreadable or more than 64 tile references");
+            }
+            Ok((format, crate::keeps_stored_orientation(bytes)))
+        });
+        result.as_ref().ok().copied()
     }
 
     fn bake(&mut self, doc: &mut Document, source: &str, degrees: f32, mut limits: Limits) -> Option<String> {
@@ -184,6 +194,47 @@ fn still_heif(src: &[u8]) -> bool {
             || matches!(brand, b"avcs" | b"vvis" | b"evbs" | b"evms" | b"jpgs" | b"j2ks" | b"j2is" | b"jxss")
     });
     !sequence && craft_media::isobmff::boxes::boxes(src).all(|item| item.is_ok_and(|b| b.kind != b"moov" && b.kind != b"moof"))
+}
+
+/// The pinned AVIF reader decodes each dimg input separately. For one hue change
+/// allow at most an 8 by 8 grid's worth of inputs, including alpha. This is a
+/// limit of the importer, not the format. Never decode a repeated tile in a grid.
+fn check_avif_grid(src: &[u8]) -> Option<()> {
+    use craft_media::isobmff::boxes::{Reader, boxes, find};
+    use std::collections::BTreeSet;
+
+    let mut inputs = BTreeSet::new();
+    for item in boxes(find(src, b"meta")?.get(4..)?) {
+        let item = item.ok()?;
+        if item.kind != b"iref" {
+            continue;
+        }
+        let mut refs = Reader::new(item.payload);
+        let (version, _) = refs.full_header().ok()?;
+        let id = |r: &mut Reader<'_>| match version {
+            0 => r.u16().ok().map(u32::from),
+            1 => r.u32().ok(),
+            _ => None,
+        };
+        for entry in boxes(refs.rest()) {
+            let entry = entry.ok()?;
+            if entry.kind != b"dimg" {
+                continue;
+            }
+            let mut r = Reader::new(entry.payload);
+            let grid = id(&mut r)?;
+            let count = r.u16().ok()?;
+            if count == 0 || inputs.len() + usize::from(count) > 64 {
+                return None;
+            }
+            for _ in 0..count {
+                if !inputs.insert((grid, id(&mut r)?)) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(())
 }
 
 const PNG_HEADER: usize = 8 + 12 + 13; // Signature and IHDR.
@@ -283,18 +334,19 @@ fn rotate(image: &mut Image, degrees: f32) {
 mod tests {
     use super::*;
 
-    // Two AV1 samples made in memory. The primary item indexes the first sample.
+    fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    // Two AV1 samples made in memory. The primary item is the first sample
+    // or a two-cell grid whose right-hand item is selected by the test.
     // AVIF §§2, 3 and 6.3, https://aomediacodec.github.io/av1-avif/latest-approved.html
-    fn avif_with_track(width: u16, height: u16) -> (Vec<u8>, Vec<u8>) {
+    fn avif_with_track(width: u16, height: u16, right: Option<u16>) -> (Vec<u8>, Vec<u8>) {
         use craft_media::isobmff::{Av1Config, SampleEntry, boxes::boxes};
         use craft_video::av1::{Encoder, EncoderConfig, Frame};
-
-        fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-            let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
-            out.extend_from_slice(kind);
-            out.extend_from_slice(payload);
-            out
-        }
 
         let mut enc = Encoder::new(EncoderConfig::new(width.into(), height.into(), 10, 1)).unwrap();
         let stride = usize::from(width);
@@ -303,7 +355,8 @@ mod tests {
         let v = vec![170; pixels / 4];
         let frames = [90, 150].map(|luma| {
             let y = vec![luma; pixels];
-            enc.encode(&Frame { y: &y, u: &u, v: &v, y_stride: stride, uv_stride: stride / 2 }).unwrap()
+            let frame = Frame { y: &y, u: &u, v: &v, y_stride: stride, uv_stride: stride / 2 };
+            enc.encode_with_key(&frame, right.is_some()).unwrap()
         });
         let config = enc.av1c();
         let entry = SampleEntry::av1(Av1Config::parse(&config).unwrap(), width, height);
@@ -319,22 +372,51 @@ mod tests {
         let mut hdlr = [0; 25];
         hdlr[8..12].copy_from_slice(b"pict");
         meta.extend(bx(b"hdlr", &hdlr));
-        meta.extend(bx(b"pitm", &[0, 0, 0, 0, 0, 1]));
-        let mut iloc = vec![0, 0, 0, 0, 0x44, 0, 0, 1, 0, 1, 0, 0, 0, 1];
-        iloc.extend((offset as u32).to_be_bytes());
-        iloc.extend((frames[0].data.len() as u32).to_be_bytes());
-        meta.extend(bx(b"iloc", &iloc));
-        let mut iinf = vec![0, 0, 0, 0, 0, 1];
-        iinf.extend(bx(b"infe", b"\x02\0\0\0\0\x01\0\0av01\0"));
-        meta.extend(bx(b"iinf", &iinf));
         let mut ispe = vec![0; 4];
         ispe.extend(u32::from(width).to_be_bytes());
         ispe.extend(u32::from(height).to_be_bytes());
         let mut props = bx(b"ispe", &ispe);
         props.extend(bx(b"pixi", &[0, 0, 0, 0, 3, 8, 8, 8]));
         props.extend(bx(b"av1C", &config));
+        let mut items = vec![(b"av01", offset, frames[0].data.len())];
+        if let Some(second) = right {
+            let mut grid = vec![0, 0, 0, 1]; // One row, two columns.
+            grid.extend((2 * width).to_be_bytes());
+            grid.extend(height.to_be_bytes());
+            items.push((b"av01", offset + frames[0].data.len(), frames[1].data.len()));
+            items.push((b"grid", file.len() + 8, grid.len()));
+            file.extend(bx(b"mdat", &grid));
+            ispe[4..8].copy_from_slice(&(2 * u32::from(width)).to_be_bytes());
+            props.extend(bx(b"ispe", &ispe));
+            let mut inputs = vec![0, 3, 0, 2, 0, 1];
+            inputs.extend(second.to_be_bytes());
+            let mut refs = vec![0; 4];
+            refs.extend(bx(b"dimg", &inputs));
+            meta.extend(bx(b"iref", &refs));
+        }
+        let count = items.len() as u8;
+        meta.extend(bx(b"pitm", &[0, 0, 0, 0, 0, count]));
+        let mut iloc = vec![0, 0, 0, 0, 0x44, 0, 0, count];
+        let mut iinf = vec![0, 0, 0, 0, 0, count];
+        let mut ipma = vec![0, 0, 0, 0, 0, 0, 0, count];
+        for (id, (kind, start, size)) in (1u8..).zip(items) {
+            iloc.extend([0, id, 0, 0, 0, 1]);
+            iloc.extend((start as u32).to_be_bytes());
+            iloc.extend((size as u32).to_be_bytes());
+            let mut info = vec![2, 0, 0, 0, 0, id, 0, 0];
+            info.extend(kind);
+            info.push(0);
+            iinf.extend(bx(b"infe", &info));
+            if kind == b"grid" {
+                ipma.extend([0, id, 2, 4, 2]);
+            } else {
+                ipma.extend([0, id, 3, 1, 2, 0x83]);
+            }
+        }
+        meta.extend(bx(b"iloc", &iloc));
+        meta.extend(bx(b"iinf", &iinf));
         let mut iprp = bx(b"ipco", &props);
-        iprp.extend(bx(b"ipma", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 3, 1, 2, 0x83]));
+        iprp.extend(bx(b"ipma", &ipma));
         meta.extend(bx(b"iprp", &iprp));
         file.extend(bx(b"meta", &meta));
         (file, moov)
@@ -342,7 +424,7 @@ mod tests {
 
     #[test]
     fn bitmap_hue_keeps_an_avif_sequence_even_with_a_decodable_primary_item() {
-        let (still, track) = avif_with_track(32, 32);
+        let (still, track) = avif_with_track(32, 32, None);
         let mut declared = still.clone();
         declared[28..36].copy_from_slice(b"avismsf1");
         let mut animated = declared.clone();
@@ -386,9 +468,43 @@ mod tests {
     }
 
     #[test]
+    fn bitmap_hue_keeps_a_repeated_avif_tile_but_adjusts_distinct_tiles() {
+        use crate::sketch::fixture::{artboard, document, page, rect, sketch_zip};
+        use serde_json::json;
+
+        let layers = [1.0, -1.0].map(|hue| {
+            let mut layer = rect(if hue > 0.0 { "Left" } else { "Right" }, 0.0, 0.0, 128.0, 64.0);
+            layer["_class"] = json!("bitmap");
+            layer["image"] = json!({"_class": "MSJSONFileReference", "_ref": "images/shared"});
+            layer["style"]["colorControls"] = json!({"_class": "colorControls", "isEnabled": true, "hue": hue});
+            layer
+        });
+        let pages = [page("P", "Page", vec![artboard("A", "Board", 0.0, 0.0, 256.0, 128.0, layers.into())])];
+        for right in [1, 2] {
+            let (src, _) = avif_with_track(64, 64, Some(right));
+            // Both inputs decode, including the grid with one tile shown twice.
+            assert_eq!(craft_image_codecs::decode(&src).unwrap().dimensions(), (128, 64));
+            let zip = sketch_zip("50.2", 103, document(&["P"]), &pages, &[("images/shared", &src)]);
+            let (doc, warnings) = crate::sketch::import(&zip, "f").unwrap();
+            let skipped = warnings.iter().any(|w| w.contains("hue") && w.contains("skipped") && w.contains("AVIF grid"));
+            assert_eq!(skipped, right == 1, "{warnings:?}");
+            assert_eq!(doc.images.len(), usize::from(right));
+            for image in doc.images.values() {
+                let bytes = image.bytes().unwrap();
+                if right == 1 {
+                    assert_eq!(bytes.as_slice(), src);
+                } else {
+                    assert_eq!(craft_image_codecs::detect(&bytes), Some(Format::Png));
+                    assert_eq!(craft_image_codecs::decode(&bytes).unwrap().dimensions(), (128, 64));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn bitmap_hue_scales_the_av1_store_with_the_image() {
         // Even a 4:2:0 store for this frame needs more than 16 MiB.
-        let (still, _) = avif_with_track(640, 480);
+        let (still, _) = avif_with_track(640, 480, None);
         let mut doc = Document::new("AVIF");
         let (source, _, _) = crate::add_image(&mut doc, still).unwrap();
         let key = Variants::default().apply(&mut doc, &source, 120.0).unwrap();
@@ -488,7 +604,7 @@ mod tests {
 
     #[test]
     fn bitmap_hue_keeps_the_original_when_the_av1_store_does_not_fit() {
-        assert_skipped(avif_with_track(32, 32).0, 1 << 20);
+        assert_skipped(avif_with_track(32, 32, None).0, 1 << 20);
     }
 
     #[test]
