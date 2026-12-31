@@ -306,10 +306,17 @@ fn scaling_a_flattened_shape_scales_its_tiles_once() {
         lies.collect::<Vec<_>>()
     };
     // Beside a solid, the regions keep fills of their own.
-    let cases = ["image", "pattern", "image and pattern", "pattern and its source", "image, pattern and its source"]
-        .into_iter()
-        .flat_map(|tiles| [(tiles, true), (tiles, false)]);
-    for (tiles, beside_a_solid) in cases {
+    let cases = [
+        "image",
+        "pattern",
+        "image and pattern",
+        "pattern grouped with its source",
+        "image and pattern grouped with its source",
+        "pattern selected with its source",
+        "image and pattern selected with its source",
+    ];
+    let cases = cases.into_iter().flat_map(|tiles| [(tiles, true, false), (tiles, false, false), (tiles, true, true), (tiles, false, true)]);
+    for (tiles, beside_a_solid, by_dragging) in cases {
         let mut s = Session::new();
         let source = rect(&mut s, 500.0, 0.0, 8.0, 8.0);
         let mut ids = if beside_a_solid { vec![rect(&mut s, 0.0, 0.0, 50.0, 50.0)] } else { vec![] };
@@ -321,16 +328,29 @@ fn scaling_a_flattened_shape_scales_its_tiles_once() {
         let pattern = PaintKind::Pattern(PatternPaint { spacing: (3.0, 0.0), ..PatternPaint::new(source.0) });
         let pattern = Paint { kind: pattern, ..image.clone() };
         let paints = [("image", image), ("pattern", pattern)].into_iter().filter(|(name, _)| tiles.contains(name));
-        s.doc_mut().unwrap().get_mut(tiled).unwrap().fills = paints.map(|(_, paint)| paint).collect();
+        let paints: Vec<Paint> = paints.map(|(_, paint)| paint).collect();
+        let shown = paints.len();
+        s.doc_mut().unwrap().get_mut(tiled).unwrap().fills = paints;
         ids.push(tiled);
         let flat = id_of(&ex(&mut s, "vector.flatten", json!({"ids": ids}))["id"]).unwrap();
-        let mut scaled = flat;
-        if tiles.ends_with("its source") {
-            scaled = id_of(&ex(&mut s, "object.group", json!({"ids": [flat, source]}))["id"]).unwrap();
+        let mut scaled = vec![flat];
+        if tiles.contains("selected with") {
+            scaled.push(source);
+        } else if tiles.contains("grouped with") {
+            scaled = vec![id_of(&ex(&mut s, "object.group", json!({"ids": [flat, source]}))["id"]).unwrap()];
         }
         let before = tiles_of(&s, flat);
-        ex(&mut s, "transform.scale", json!({"ids": [scaled], "factor": 2}));
+        if by_dragging {
+            let r = s.doc().unwrap().bounds_of(&scaled).unwrap();
+            ex(&mut s, "select.set", json!({"ids": scaled}));
+            ex(&mut s, "tool.scale", json!({}));
+            drag(&mut s, (r.x1, r.y1), (r.x1 + r.width(), r.y1 + r.height()), false);
+        } else {
+            ex(&mut s, "transform.scale", json!({"ids": scaled, "factor": 2}));
+        }
         let after = tiles_of(&s, flat);
-        assert!(after.iter().zip(&before).all(|(a, b)| near(*a, 2.0 * b)), "{tiles}, beside a solid {beside_a_solid}: {before:?} to {after:?}");
+        let case = format!("{tiles}, beside a solid {beside_a_solid}, by dragging {by_dragging}: {before:?} to {after:?}");
+        assert_eq!((before.len(), after.len()), (7 * shown, 7 * shown), "{case}");
+        assert!(after.iter().zip(&before).all(|(a, b)| near(*a, 2.0 * b)), "{case}");
     }
 }

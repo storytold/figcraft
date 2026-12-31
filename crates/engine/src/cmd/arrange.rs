@@ -1,5 +1,7 @@
 //! Arrange: align, distribute, tidy, z-order, flips, rotations and numeric transforms.
 
+use std::collections::HashSet;
+
 use figcraft_doc::{Document, EffectKind, LetterSpacing, LineHeight, Node, NodeId, NodeKind, Sizing, TextAutoResize, TextStyle};
 use figcraft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
@@ -481,6 +483,18 @@ pub(crate) fn scale_fits(doc: &Document, id: NodeId, k: f64) -> bool {
 /// keeps its bindings, which draw at the variable's value times the factor; any other layer not
 /// inside an instance keeps the scaled value and drops the binding of each length it scaled.
 pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
+    let scaled = layers_within(doc, &[id]);
+    scale_node_among(doc, id, k, &scaled)
+}
+
+/// The layers of `ids` and all in them.
+pub(crate) fn layers_within(doc: &Document, ids: &[NodeId]) -> HashSet<NodeId> {
+    ids.iter().flat_map(|id| doc.subtree(*id)).collect()
+}
+
+/// [`scale_node`] for one of several layers scaled together: a pattern whose source is among the `scaled` grows
+/// with it.
+pub(crate) fn scale_node_among(doc: &mut Document, id: NodeId, k: f64, scaled: &HashSet<NodeId>) -> Result<()> {
     let k = if k.is_finite() && k > 0.0 { k } else { return Ok(()) };
     if !scale_fits(doc, id, k) {
         return Err(scale_range_error());
@@ -500,16 +514,15 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
     // An instance inside another instance of the subtree is covered by the outer factor through
     // `scale_of`'s product (#2090); only an instance with no instance above it, up to `id`, takes k.
     let covered = covered_by_instance(doc, &sub, id);
-    let scaled: std::collections::HashSet<u64> = sub.iter().map(|i| i.0).collect();
     // Tiles in document units: a tiled image's, and a pattern's when its source is scaled here too.
     let has_own_units = |paint: &figcraft_color::Paint| match &paint.kind {
         figcraft_color::PaintKind::Image(img) => img.scale_mode == figcraft_color::ImageScaleMode::Tile,
-        figcraft_color::PaintKind::Pattern(pattern) => scaled.contains(&pattern.source),
+        figcraft_color::PaintKind::Pattern(pattern) => scaled.contains(&NodeId(pattern.source)),
         _ => false,
     };
     // `fixed_space`: they are drawn in a paint space whose units don't grow, so every pattern has to.
     let tiles = |paints: &mut Vec<figcraft_color::Paint>, fixed_space: bool| {
-        paints.iter_mut().filter(|p| fixed_space || has_own_units(p)).for_each(|p| scale_tile(&mut p.kind, k, &scaled));
+        paints.iter_mut().filter(|p| fixed_space || has_own_units(p)).for_each(|p| scale_tile(&mut p.kind, k, scaled));
     };
     for (depth, i) in sub.iter().enumerate() {
         let n = doc.get_mut(*i)?;
@@ -642,7 +655,7 @@ fn draws_fills_in_a_paint_space(n: &Node) -> bool {
 }
 
 /// Scale the tiles of a paint by `k`; a pattern's own aren't where its source is one of the `scaled` layers.
-fn scale_tile(paint: &mut figcraft_color::PaintKind, k: f64, scaled: &std::collections::HashSet<u64>) {
+fn scale_tile(paint: &mut figcraft_color::PaintKind, k: f64, scaled: &HashSet<NodeId>) {
     match paint {
         figcraft_color::PaintKind::Image(img) if img.scale_mode == figcraft_color::ImageScaleMode::Tile => {
             img.scale *= k;
@@ -652,7 +665,7 @@ fn scale_tile(paint: &mut figcraft_color::PaintKind, k: f64, scaled: &std::colle
         }
         figcraft_color::PaintKind::Pattern(pattern) => {
             pattern.spacing = (pattern.spacing.0 * k, pattern.spacing.1 * k);
-            if !scaled.contains(&pattern.source) {
+            if !scaled.contains(&NodeId(pattern.source)) {
                 pattern.scale *= k;
             }
         }
@@ -704,9 +717,10 @@ fn scale_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if !ids.iter().all(|i| scale_fits(doc, *i, k)) {
         return Err(scale_range_error());
     }
+    let scaled = layers_within(doc, &ids);
     for i in ids {
         let Some(nb) = doc.world_bounds(i) else { continue };
-        scale_node(doc, i, k)?;
+        scale_node_among(doc, i, k, &scaled)?;
         // Keep relative position to the pivot.
         let target = Point::new(pivot.x + (nb.x0 - pivot.x) * k, pivot.y + (nb.y0 - pivot.y) * k);
         if let Some(after) = doc.world_bounds(i) {
