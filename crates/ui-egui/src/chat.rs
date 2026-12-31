@@ -1680,15 +1680,16 @@ impl Chat {
         for (block_idx, &(i, next_i, _, has_user_before)) in blocks.iter().enumerate() {
             let entry_ctx = EntryContext { tools_scope, i, next_i, last_user, last_changes, has_user_before };
             let streaming = self.running && matches!(self.entries[i], Entry::Assistant(_)) && next_i == self.entries.len();
-            let fp = self.entry_fingerprint(ui, entry_ctx);
+            let fp = (!accessible && !streaming).then(|| self.entry_fingerprint(ui, entry_ctx));
             let keep_for_keyboard = Some(block_idx) == first_focusable
                 || Some(block_idx) == last_focusable
                 || focused_block.is_some_and(|fb| block_idx == fb || block_idx + 1 == fb || fb + 1 == block_idx)
                 || Some(block_idx) == prev_of_focused
                 || Some(block_idx) == next_of_focused;
             let y0 = ui.cursor().min.y;
-            if !streaming
-                && !keep_for_keyboard
+            // AccessKit needs the real controls so focus keeps its ID when an entry scrolls into view.
+            if !keep_for_keyboard
+                && let Some(fp) = fp
                 && let Some(&(cached_fp, delta)) = cache.heights.get(&i)
                 && cached_fp == fp
             {
@@ -1696,10 +1697,7 @@ impl Chat {
                     continue;
                 }
                 if y0 + delta < clip.min.y || y0 > clip.max.y {
-                    let (_, rect) = ui.allocate_space(vec2(width, (delta - item_spacing_y).max(0.0)));
-                    if accessible {
-                        self.offscreen_entry_a11y(ui, entry_ctx, rect, action);
-                    }
+                    let _ = ui.allocate_space(vec2(width, (delta - item_spacing_y).max(0.0)));
                     continue;
                 }
             }
@@ -1801,7 +1799,7 @@ impl Chat {
             if focus.end_row(ui, i, start_candidate, entry_rect) {
                 (focused_block, prev_of_focused, next_of_focused) = compute_neighbors(focus.focused_row());
             }
-            if !streaming {
+            if let Some(fp) = fp {
                 let delta = (y1 - y0).max(0.0);
                 cache.heights.insert(i, (fp, delta));
             }
@@ -1848,56 +1846,6 @@ impl Chat {
                 }
             }
             Entry::Note(_) | Entry::Stats { .. } | Entry::ReadOnly => false,
-        }
-    }
-
-    fn offscreen_entry_a11y(&self, ui: &Ui, ctx: EntryContext, rect: egui::Rect, action: &mut Option<Action>) {
-        let EntryContext { tools_scope, i, next_i, last_user, last_changes, has_user_before } = ctx;
-        let slot = OffscreenSlot { base_id: tools_scope.with(("chat-offscreen", i)), rect };
-        match &self.entries[i] {
-            Entry::Tool { .. } => {
-                offscreen_tool_group_a11y(ui, tools_scope, i, &self.entries[i..next_i], slot, action);
-            }
-            Entry::User(text) => {
-                offscreen_label(ui, slot.rect, slot.base_id.with("text"), text);
-                if Some(i) == last_user && !self.running && offscreen_button(ui, slot.rect, slot.base_id.with("edit"), tr("Edit"), true).clicked() {
-                    *action = Some(Action::EditLast);
-                }
-            }
-            Entry::Refs { layers, images, skills } => {
-                offscreen_refs_a11y(ui, layers, images, skills, slot, action);
-            }
-            Entry::Assistant(text) => {
-                let streaming = self.running && next_i == self.entries.len();
-                offscreen_assistant_a11y(ui, text, streaming, slot, action);
-            }
-            Entry::Note(text) => offscreen_label(ui, slot.rect, slot.base_id.with("note"), text),
-            Entry::Stats { secs, tokens } => offscreen_label(ui, slot.rect, slot.base_id.with("stats"), &stats_line(*secs, *tokens)),
-            entry @ Entry::Changes { .. } => {
-                offscreen_changes_a11y(ui, i, entry, self.can_undo_with(i, last_changes), self.can_redo(i), slot, action);
-            }
-            Entry::Exports { assets, jobs, .. } => {
-                offscreen_exports_a11y(ui, tools_scope, i, &offer_rows(assets, jobs.as_deref()), slot, action);
-            }
-            Entry::Code { language, code } => {
-                let lang_label = if language.is_empty() { tr("Code") } else { language.as_str() };
-                offscreen_label(ui, slot.rect, slot.base_id.with("lang"), lang_label);
-                if offscreen_button(ui, slot.rect, slot.base_id.with("copy"), tr("Copy"), true).clicked() {
-                    *action = Some(Action::CopyText(code.clone()));
-                }
-                offscreen_selectable_text(ui, slot.rect, slot.base_id.with("body"), tr("Code"), code);
-            }
-            Entry::Error(text) => {
-                offscreen_label(ui, slot.rect, slot.base_id.with("title"), tr("Something went wrong"));
-                offscreen_selectable_text(ui, slot.rect, slot.base_id.with("body"), tr("Something went wrong"), text);
-                if !self.running && has_user_before && offscreen_button(ui, slot.rect, slot.base_id.with("retry"), tr("Try again"), true).clicked() {
-                    *action = Some(Action::Retry(i));
-                }
-                if offscreen_button(ui, slot.rect, slot.base_id.with("settings"), tr("Check the connection"), true).clicked() {
-                    *action = Some(Action::OpenSettings);
-                }
-            }
-            Entry::ReadOnly => {}
         }
     }
 
@@ -2771,8 +2719,7 @@ enum AssistantPart {
     Code { lang: String, code: String },
 }
 
-/// Parse the light Markdown an assistant answer uses (headings, bullets, bold/inline code markers
-/// and fenced code blocks) once so drawn answers and offscreen AccessKit text always match.
+/// Split an answer into text and fenced code blocks.
 fn parse_assistant_markdown(text: &str) -> Vec<AssistantPart> {
     let mut parts = Vec::new();
     let mut code: Option<(String, Vec<&str>)> = None;
@@ -2807,153 +2754,6 @@ fn parse_assistant_markdown(text: &str) -> Vec<AssistantPart> {
         parts.push(AssistantPart::Code { lang, code: lines.join("\n") });
     }
     parts
-}
-
-fn offscreen_label(ui: &Ui, rect: egui::Rect, id: egui::Id, text: &str) {
-    let resp = ui.interact(rect, id, Sense::hover());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
-}
-
-fn offscreen_selectable_text(ui: &Ui, rect: egui::Rect, id: egui::Id, label: &str, value: &str) {
-    let resp = ui.interact(rect, id, Sense::hover());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), label));
-    ui.ctx().accesskit_node_builder(resp.id, |n| {
-        n.set_label(label);
-        n.set_value(value);
-    });
-}
-
-fn offscreen_button(ui: &Ui, rect: egui::Rect, id: egui::Id, label: &str, enabled: bool) -> egui::Response {
-    let sense = if enabled { Sense::CLICK } else { Sense::hover() };
-    let resp = ui.interact(rect, id, sense);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-    a11y::named_button(&resp, label);
-    if !enabled {
-        a11y::disabled(&resp);
-    }
-    resp
-}
-
-fn offscreen_disclosure(ui: &Ui, rect: egui::Rect, id: egui::Id, label: &str, open: bool) -> egui::Response {
-    let resp = ui.interact(rect, id, Sense::CLICK);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    a11y::disclosure(&resp, label, open);
-    resp
-}
-
-#[derive(Clone, Copy)]
-struct OffscreenSlot {
-    base_id: egui::Id,
-    rect: egui::Rect,
-}
-
-fn offscreen_tool_group_a11y(ui: &Ui, tools_scope: egui::Id, start: usize, tools: &[Entry], slot: OffscreenSlot, action: &mut Option<Action>) {
-    let summary = tool_group_summary(tools);
-    let open_id = tools_scope.with(("agent-tools", start));
-    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-    if offscreen_disclosure(ui, slot.rect, slot.base_id.with("toggle"), &summary, open).clicked() {
-        ui.data_mut(|d| d.insert_temp(open_id, !open));
-    }
-    if open {
-        for (step_idx, e) in tools.iter().enumerate() {
-            let Entry::Tool { title, summary, layers, .. } = e else { continue };
-            offscreen_label(ui, slot.rect, slot.base_id.with(("title", step_idx)), title);
-            if !summary.is_empty() {
-                let shown: String = summary.chars().take(160).collect();
-                offscreen_label(ui, slot.rect, slot.base_id.with(("summary", step_idx)), &shown);
-            }
-            if !layers.is_empty()
-                && offscreen_button(ui, slot.rect, slot.base_id.with(("layers", step_idx)), &layer_count(layers.len()), true).clicked()
-            {
-                *action = Some(Action::ShowLayers(layers.clone()));
-            }
-        }
-    }
-}
-
-fn offscreen_refs_a11y(ui: &Ui, layers: &[LayerRef], images: &[String], skills: &[String], slot: OffscreenSlot, action: &mut Option<Action>) {
-    for (idx, s) in skills.iter().rev().enumerate() {
-        let _ =
-            offscreen_button(ui, slot.rect, slot.base_id.with(("skill", idx)), &trf("Layer {name}: select it", &[("name", &format!("/{s}"))]), true);
-    }
-    for (idx, img) in images.iter().rev().enumerate() {
-        offscreen_label(ui, slot.rect, slot.base_id.with(("image", idx)), &trf("Attached image {name}", &[("name", &img)]));
-    }
-    for (idx, l) in layers.iter().rev().enumerate() {
-        if offscreen_button(ui, slot.rect, slot.base_id.with(("layer", idx)), &trf("Layer {name}: select it", &[("name", &l.name)]), true).clicked() {
-            *action = Some(Action::SelectLayer(l.id));
-        }
-    }
-}
-
-fn offscreen_assistant_a11y(ui: &Ui, text: &str, streaming: bool, slot: OffscreenSlot, action: &mut Option<Action>) {
-    for (part_idx, part) in parse_assistant_markdown(text).into_iter().enumerate() {
-        match part {
-            AssistantPart::Blank => {}
-            AssistantPart::Heading(body) | AssistantPart::Bullet(body) | AssistantPart::Paragraph(body) => {
-                offscreen_label(ui, slot.rect, slot.base_id.with(("part", part_idx)), &body);
-            }
-            AssistantPart::Code { lang, code } => {
-                let lang_label = if lang.is_empty() { tr("Code") } else { lang.as_str() };
-                offscreen_label(ui, slot.rect, slot.base_id.with(("code-lang", part_idx)), lang_label);
-                if offscreen_button(ui, slot.rect, slot.base_id.with(("code-copy", part_idx)), tr("Copy"), true).clicked() {
-                    *action = Some(Action::CopyText(code.clone()));
-                }
-                offscreen_selectable_text(ui, slot.rect, slot.base_id.with(("code-body", part_idx)), tr("Code"), &code);
-            }
-        }
-    }
-    if !streaming && offscreen_button(ui, slot.rect, slot.base_id.with("copy"), tr("Copy"), true).clicked() {
-        *action = Some(Action::CopyText(text.to_string()));
-    }
-}
-
-fn offscreen_changes_a11y(ui: &Ui, i: usize, entry: &Entry, can_undo: bool, can_redo: bool, slot: OffscreenSlot, action: &mut Option<Action>) {
-    let Entry::Changes { layers, steps, undone, .. } = entry else { return };
-    let what = changes_status_text(layers.len(), *undone);
-    offscreen_label(ui, slot.rect, slot.base_id.with("status"), &what);
-    if !*undone && !layers.is_empty() && offscreen_button(ui, slot.rect, slot.base_id.with("show"), tr("Show"), true).clicked() {
-        *action = Some(Action::ShowLayers(layers.clone()));
-    }
-    if *undone {
-        if can_redo && offscreen_button(ui, slot.rect, slot.base_id.with("redo"), tr("Redo"), true).clicked() {
-            *action = Some(Action::RedoChanges(i));
-        }
-    } else if *steps > 0 && offscreen_button(ui, slot.rect, slot.base_id.with("undo"), tr("Undo"), can_undo).clicked() && can_undo {
-        *action = Some(Action::UndoChanges(i));
-    }
-}
-
-fn offscreen_exports_a11y(ui: &Ui, tools_scope: egui::Id, i: usize, rows: &[String], slot: OffscreenSlot, action: &mut Option<Action>) {
-    let title = if rows.is_empty() { tr("Nothing to export") } else { tr("Ready to export") };
-    offscreen_label(ui, slot.rect, slot.base_id.with("title"), title);
-    for (row_idx, line) in rows.iter().take(OFFER_ROWS).enumerate() {
-        offscreen_label(ui, slot.rect, slot.base_id.with(("row", row_idx)), line);
-    }
-    if rows.len() > OFFER_ROWS {
-        let open_id = tools_scope.with(("agent-offer-open", i));
-        let override_id = tools_scope.with(("agent-offer-override", i));
-        let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-        let more = trf("+{count} more", &[("count", &(rows.len() - OFFER_ROWS))]);
-        if offscreen_disclosure(ui, slot.rect, slot.base_id.with("more"), &more, open).clicked() {
-            let next = !open;
-            ui.data_mut(|d| {
-                d.insert_temp(open_id, next);
-                d.insert_temp(override_id, next);
-            });
-        }
-        if open {
-            for (row_idx, line) in rows[OFFER_ROWS..].iter().enumerate() {
-                offscreen_label(ui, slot.rect, slot.base_id.with(("row-rest", row_idx)), line);
-            }
-        }
-    }
-    if !rows.is_empty() {
-        if offscreen_button(ui, slot.rect, slot.base_id.with("export"), tr("Export"), true).clicked() {
-            *action = Some(Action::ExportAssets(i));
-        }
-        offscreen_label(ui, slot.rect, slot.base_id.with("notice"), tr("Nothing is written until you export."));
-    }
 }
 
 /// The agent's answer, with light Markdown (headings, bullets, bold) made plain and fenced code in
@@ -3221,12 +3021,9 @@ fn exports_card(ui: &mut Ui, tools_scope: egui::Id, t: &Tokens, rows: &[String],
         }
         if rows.len() > OFFER_ROWS {
             let open_id = tools_scope.with(("agent-offer-open", n));
-            let override_id = tools_scope.with(("agent-offer-override", n));
-            let open_override = ui.data_mut(|d| d.remove_temp::<bool>(override_id));
             let more = trf("+{count} more", &[("count", &(rows.len() - OFFER_ROWS))]);
             let collapsing = egui::CollapsingHeader::new(RichText::new(more).font(regular(10.0)).color(t.text_secondary))
                 .id_salt(("agent-offer", n))
-                .open(open_override)
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt(("agent-offer-rest", n)).max_height(200.0).show(ui, |ui| {
                         for line in &rows[OFFER_ROWS..] {
@@ -4941,7 +4738,7 @@ mod tests {
             )));
             h.app.chat.entries.push(Entry::Stats { secs: i as u64 + 1, tokens: 100 + i as u64 });
         }
-        // Settle layout so the height cache populates and offscreen messages take the virtualized skip path.
+        // Wait for the conversation to settle before reading its controls.
         h.frames(5);
         let out = h.frame_output(vec![]);
         let shapes = crate::live_tests::flat(&out.shapes);
@@ -5036,428 +4833,266 @@ mod tests {
     }
 
     #[test]
-    fn mixed_chat_with_empty_exports_and_disabled_changes_tabs_every_copy_both_ways() {
-        use egui::accesskit::{Action as AkAction, ActionRequest, Role as AkRole, TreeId};
-
-        let (mut h, _) = crate::live_tests::Harness::new();
-        h.ctx.enable_accesskit();
-        h.app.ui.left_tab = crate::LeftTab::Agent;
-        h.app.ui.left_collapsed = false;
-        h.frames(1);
-
-        let mut expected_copies = 0usize;
-        // Initial turn before non-interactive entries.
-        h.app.chat.entries.push(Entry::User("First request".into()));
-        h.app.chat.entries.push(Entry::Assistant("First reply".into()));
-        expected_copies += 1;
-
-        // Stale export card whose offer rows were cleared (e.g. by `reoffer`) has no focusable button.
-        h.app.chat.entries.push(Entry::Exports { assets: Vec::new(), document: Some(1), jobs: Some(Vec::new()), roots: Vec::new() });
-        // Changes card with no layers and disabled Undo (`live: false`) has no focusable button.
-        h.app.chat.entries.push(Entry::Changes { layers: Vec::new(), steps: 2, depth: 1, undone: false, live: false });
-        // Long intervening non-interactive note pushing subsequent replies well outside the viewport.
+    fn cached_chat_without_accesskit_tabs_past_empty_exports_and_disabled_changes_both_ways() {
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        crate::theme::apply(&ctx, Tokens::light());
         let filler = (0..36).map(|n| format!("Intervening explanation line {n} spanning the chat column.")).collect::<Vec<_>>().join("\n");
-        h.app.chat.entries.push(Entry::Note(filler));
-
-        // Subsequent replies after the empty export card, disabled changes card, and long note.
-        for i in 0..8 {
-            h.app.chat.entries.push(Entry::User(format!("Follow-up request {i} with enough lines to scroll.")));
-            h.app
-                .chat
-                .entries
-                .push(Entry::Assistant(format!("Follow-up answer {i}: first paragraph explaining the follow-up.\nSecond line of follow-up {i}.")));
-            expected_copies += 1;
+        app.chat.entries = vec![
+            Entry::User("First request".into()),
+            Entry::Assistant("First reply".into()),
+            Entry::Exports { assets: Vec::new(), document: Some(1), jobs: Some(Vec::new()), roots: Vec::new() },
+            Entry::Changes { layers: Vec::new(), steps: 2, depth: 1, undone: false, live: false },
+            Entry::Note(filler),
+        ];
+        let followups = 8;
+        for i in 0..followups {
+            app.chat.entries.push(Entry::User(format!("Follow-up request {i}.")));
+            app.chat.entries.push(Entry::Assistant(format!("Follow-up answer {i}.")));
         }
-
-        // Populate height cache so middle entries take the virtualized skip path.
-        h.frames(6);
-        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
-        let ordered = tree_order_nodes(&tree);
-        let first_copy_id = ordered
+        let mut frame = |events| chat_frame(&mut app, &ctx, 280.0, None, events).0;
+        let _ = frame(vec![]);
+        let out = frame(vec![]);
+        assert!(out.platform_output.accesskit_update.is_none());
+        let (from, to) = visible_text_span(&out, "Copy").expect("first visible Copy");
+        let center = from + (to - from) * 0.5;
+        let candidates: Vec<_> = ctx.memory(|m| m.focus_candidates().iter().map(|c| c.id).collect());
+        let first = candidates
             .iter()
-            .find_map(|(id, n)| (n.role() == AkRole::Button && n.label() == Some("Copy") && n.supports_action(AkAction::Focus)).then_some(*id))
-            .expect("first focusable Copy button");
-
-        h.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
-            action: AkAction::Focus,
-            target_tree: TreeId::ROOT,
-            target_node: first_copy_id,
-            data: None,
-        })]);
-        h.skip(0.3);
-        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
-        assert_eq!(tree.focus, first_copy_id);
-
-        let tab = |shift: bool| {
-            let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
-            vec![
-                egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers },
-                egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers },
-            ]
+            .filter_map(|&id| ctx.read_response(id).filter(|r| r.rect.contains(center)).map(|r| (r.rect.area(), id)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .expect("first Copy focus candidate")
+            .1;
+        ctx.memory_mut(|m| m.request_focus(first));
+        let _ = frame(vec![]);
+        assert_eq!(a11y::focused_name(&ctx), "Copy");
+        let mut next_copy = |modifiers| {
+            for _ in 0..2 {
+                let tab = |pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers };
+                let _ = frame(vec![tab(true), tab(false)]);
+                let _ = frame(vec![]);
+                match a11y::focused_name(&ctx).as_str() {
+                    "Copy" => return ctx.memory(|m| m.focused()).expect("focused Copy"),
+                    "Edit" => continue,
+                    name => panic!("unexpected focus: {name}"),
+                }
+            }
+            panic!("Tab did not reach the next Copy button");
         };
-
-        let mut forward = vec![first_copy_id];
-        for _ in 0..(expected_copies * 3) {
-            h.frame(tab(false));
-            h.skip(0.15);
-            let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
-            let label = tree.nodes.iter().find(|(id, _)| *id == tree.focus).and_then(|(_, n)| n.label());
-            if label == Some("Copy") {
-                if forward.last().copied() != Some(tree.focus) {
-                    forward.push(tree.focus);
-                }
-            } else if label != Some("Edit") {
-                break;
-            }
+        let mut forward = vec![first];
+        for _ in 0..followups {
+            let id = next_copy(egui::Modifiers::NONE);
+            assert!(!forward.contains(&id));
+            forward.push(id);
         }
-        assert_eq!(forward.len(), expected_copies, "Tab must skip empty Exports and disabled Changes to reach every offscreen Copy button");
-
-        let last_copy_id = *forward.last().unwrap();
-        h.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
-            action: AkAction::Focus,
-            target_tree: TreeId::ROOT,
-            target_node: last_copy_id,
-            data: None,
-        })]);
-        h.skip(0.3);
-
-        let mut backward = vec![last_copy_id];
-        for _ in 0..(expected_copies * 3) {
-            h.frame(tab(true));
-            h.skip(0.15);
-            let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
-            let label = tree.nodes.iter().find(|(id, _)| *id == tree.focus).and_then(|(_, n)| n.label());
-            if label == Some("Copy") {
-                if backward.last().copied() != Some(tree.focus) {
-                    backward.push(tree.focus);
-                }
-                if tree.focus == first_copy_id {
-                    break;
-                }
-            } else if label != Some("Edit") {
-                break;
-            }
+        assert!(forward.iter().any(|id| !candidates.contains(id)), "Tab must reach controls omitted from the first cached frame");
+        for &id in forward.iter().rev().skip(1) {
+            assert_eq!(next_copy(egui::Modifiers::SHIFT), id);
         }
-        backward.reverse();
-        assert_eq!(backward, forward, "Shift+Tab must skip non-interactive entries and revisit every Copy button");
     }
 
-    #[test]
-    fn pressing_pointer_in_long_code_block_does_not_scroll_chat() {
-        let (mut h, _) = crate::live_tests::Harness::new();
-        h.app.ui.left_tab = crate::LeftTab::Agent;
-        h.app.ui.left_collapsed = false;
-        h.frames(1);
+    fn chat_frame(
+        app: &mut FigApp,
+        ctx: &egui::Context,
+        height: f32,
+        offset: Option<f32>,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Option<Action>) {
+        app.before_input(ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, height))),
+            time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+            events,
+            ..Default::default()
+        };
+        let mut action = None;
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut list = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            if let Some(y) = offset {
+                list = list.vertical_scroll_offset(y);
+            }
+            list.show(ui, |ui| {
+                ui.set_width(280.0);
+                let t = Tokens::get(ui.ctx());
+                app.chat.messages(ui, &t, &mut action);
+            });
+        });
+        out.textures_delta.clear();
+        (out, action)
+    }
 
-        let code = (0..60).map(|i| format!("let line_{i:03} = {i};")).collect::<Vec<_>>().join("\n");
-        h.app.chat.entries.push(Entry::User("Show me a long snippet".into()));
-        h.app.chat.entries.push(Entry::Assistant(format!("Here is the snippet:\n```rust\n{code}\n```")));
-        for i in 0..8 {
-            h.app.chat.entries.push(Entry::Assistant(format!("Trailing reply {i} below the code block so the list scrolls.")));
-        }
-        h.frames(5);
-
-        let find_code_line = |shapes: &[egui::Shape]| {
-            shapes.iter().find_map(|s| match s {
-                egui::Shape::Text(t) if t.galley.text().contains("let line_002 = 2;") => {
-                    let row = t.galley.rows.iter().find(|r| r.text().contains("let line_002 = 2;"))?;
-                    let top_left = t.pos + row.pos.to_vec2();
-                    Some((top_left.y, egui::Rect::from_min_size(top_left, row.size).center()))
+    fn visible_text_span(out: &egui::FullOutput, text: &str) -> Option<(egui::Pos2, egui::Pos2)> {
+        fn find(shape: &egui::Shape, clip: egui::Rect, text: &str) -> Option<(egui::Pos2, egui::Pos2)> {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, clip, text)),
+                egui::Shape::Text(t) => {
+                    let value = t.galley.text();
+                    let start = value[..value.find(text)?].chars().count();
+                    let at = |i| t.pos + t.galley.pos_from_cursor(egui::text::CCursor::new(i)).center().to_vec2();
+                    let (from, to) = (at(start), at(start + text.chars().count()));
+                    (clip.contains(from) && clip.contains(to)).then_some((from, to))
                 }
                 _ => None,
-            })
-        };
-
-        // Ensure the top of the code block is visible in the viewport.
-        let mut shapes = crate::live_tests::flat(&h.frame_output(vec![]).shapes);
-        if find_code_line(&shapes).is_none() {
-            let chat_pos = pos2(120.0, 260.0);
-            for _ in 0..10 {
-                h.frame(vec![
-                    egui::Event::PointerMoved(chat_pos),
-                    egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point,
-                        source: egui::MouseWheelSource::Wheel,
-                        delta: vec2(0.0, 240.0),
-                        phase: egui::TouchPhase::Move,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ]);
-                shapes = crate::live_tests::flat(&h.frame_output(vec![]).shapes);
-                if find_code_line(&shapes).is_some() {
-                    break;
-                }
             }
         }
-        let (y_before, click_at) = find_code_line(&shapes).expect("visible code block line");
-
-        // Press and hold the primary pointer button inside the code block.
-        h.frame(vec![egui::Event::PointerMoved(click_at)]);
-        h.frame(vec![egui::Event::PointerButton {
-            pos: click_at,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        }]);
-        for _ in 0..3 {
-            shapes = crate::live_tests::flat(&h.frame_output(vec![]).shapes);
-        }
-        let (y_while_held, _) = find_code_line(&shapes).expect("code line stays visible while pointer is held");
-        assert!(
-            (y_while_held - y_before).abs() < 0.5,
-            "pressing the pointer in a code block must not scroll it under the cursor: before={y_before}, while_held={y_while_held}"
-        );
-
-        h.frame(vec![egui::Event::PointerButton {
-            pos: click_at,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
-        shapes = crate::live_tests::flat(&h.frame_output(vec![]).shapes);
-        let (y_after_release, _) = find_code_line(&shapes).expect("code line stays visible after release");
-        assert!(
-            (y_after_release - y_before).abs() < 0.5,
-            "releasing the pointer in a code block must keep the chat scroll steady: before={y_before}, after={y_after_release}"
-        );
+        out.shapes.iter().find_map(|s| find(&s.shape, s.clip_rect, text))
     }
 
     #[test]
-    fn offscreen_chat_entries_match_drawn_text_and_expose_activatable_actions() {
-        use egui::accesskit::{Action as AkAction, ActionRequest, Role as AkRole, TreeId};
+    fn dragging_a_selection_in_long_code_does_not_scroll_chat() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        crate::theme::apply(&ctx, Tokens::light());
+        let code = (0..60).map(|i| format!("let line_{i:03} = {i};")).collect::<Vec<_>>().join("\n");
+        app.chat.entries.push(Entry::User("Show me a long snippet".into()));
+        app.chat.entries.push(Entry::Assistant(format!("Here is the snippet:\n```rust\n{code}\n```")));
+        for i in 0..8 {
+            app.chat.entries.push(Entry::Assistant(format!("Trailing reply {i}.")));
+        }
+        let mut frame = |events| chat_frame(&mut app, &ctx, 280.0, None, events).0;
+        let part = "line_002";
+        let points = |out: &egui::FullOutput| visible_text_span(out, part).expect("both ends of the code selection are visible");
+        let _ = frame(vec![]);
+        let (from, to) = points(&frame(vec![]));
+        assert!(to.x - from.x > 10.0);
+        let stationary = |out: &egui::FullOutput| {
+            let (start, end) = points(out);
+            assert!(start.distance(from) < 0.5 && end.distance(to) < 0.5, "the visible code must stay under the pointer");
+        };
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let _ = frame(vec![Event::PointerMoved(from)]);
+        stationary(&frame(vec![button(from, true)]));
+        stationary(&frame(vec![Event::PointerMoved(to)]));
+        for _ in 0..12 {
+            stationary(&frame(vec![]));
+        }
+        stationary(&frame(vec![button(to, false)]));
+        let out = frame(vec![Event::Copy]);
+        stationary(&out);
+        assert!(out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == part)));
+    }
+
+    #[test]
+    fn offscreen_chat_entries_keep_their_controls_step_states_and_focus() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, Node, NodeId, Role as AkRole, TreeId, TreeUpdate};
         use figcraft_agent::readonly::OfferedAsset;
 
-        let build_sample_entries = || {
-            vec![
-                Entry::Tool {
-                    title: "shape.rectangle".into(),
-                    summary: "Created header frame 1200x64".into(),
-                    state: ToolState::Ok,
-                    layers: vec![42],
-                },
-                Entry::Refs {
-                    layers: vec![LayerRef { id: 7, name: "Hero Card".into() }],
-                    images: vec!["mockup.png".into()],
-                    skills: vec!["audit".into()],
-                },
-                Entry::Assistant("## Layout summary\n\n- Updated **Header** with `24px` padding\n\n```css\n.header { padding: 24px; }\n```".into()),
-                Entry::Changes { layers: vec![99], steps: 1, depth: 1, undone: false, live: false },
-                Entry::Exports {
-                    assets: vec![OfferedAsset { id: 1, name: "App Icon".into(), kind: "export".into(), exports: vec!["PNG 2x".into()] }],
-                    document: Some(1),
-                    jobs: None,
-                    roots: Vec::new(),
-                },
-            ]
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        crate::theme::apply(&ctx, Tokens::light());
+        app.chat.entries = vec![
+            Entry::User("First prompt".into()),
+            Entry::Assistant("First reply".into()),
+            Entry::Tool { title: "shape.rectangle".into(), summary: "Created header frame 1200x64".into(), state: ToolState::Ok, layers: vec![42] },
+            Entry::Tool { title: "shape.missing".into(), summary: "Layer not found".into(), state: ToolState::Failed, layers: vec![] },
+            Entry::Refs {
+                layers: vec![LayerRef { id: 7, name: "Hero Card".into() }],
+                images: vec!["mockup.png".into()],
+                skills: vec!["audit".into()],
+            },
+            Entry::Tool { title: "load.assets".into(), summary: String::new(), state: ToolState::Running, layers: vec![] },
+            Entry::Assistant("## Layout summary\n\n- Updated **Header** with `24px` padding\n\n```css\n.header { padding: 24px; }\n```".into()),
+            Entry::Changes { layers: vec![99], steps: 1, depth: 1, undone: false, live: false },
+            Entry::Exports {
+                assets: vec![OfferedAsset { id: 1, name: "App Icon".into(), kind: "export".into(), exports: vec!["PNG 2x".into()] }],
+                document: Some(1),
+                jobs: None,
+                roots: Vec::new(),
+            },
+        ];
+        for i in 0..30 {
+            app.chat.entries.push(Entry::Assistant(format!("Filler answer {i}.\nSecond line {i}.")));
+        }
+        fn button<'a>(tree: &'a TreeUpdate, label: &str) -> &'a (NodeId, Node) {
+            tree.nodes.iter().find(|(_, n)| n.role() == AkRole::Button && n.label() == Some(label)).unwrap_or_else(|| panic!("missing {label}"))
+        }
+        let mut frame = |offset, events| chat_frame(&mut app, &ctx, 900.0, offset, events);
+        let tree = |out: egui::FullOutput| out.platform_output.accesskit_update.expect("chat tree");
+        let request = |id: NodeId, action| {
+            vec![egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: TreeId::ROOT, target_node: id, data: None })]
         };
-
-        let run_panel = |entries: Vec<Entry>, open_tools: bool, scroll_to_bottom: bool| {
-            let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
-            let ctx = crate::framework::headless_context();
-            ctx.enable_accesskit();
-            crate::theme::apply(&ctx, Tokens::light());
-            app.chat.entries = entries;
-            let mut last_action = None;
-            let mut last_out: Option<egui::FullOutput> = None;
-            let mut toggled = false;
-            for step in 0..8 {
-                app.before_input(&ctx);
-                let mut events = Vec::new();
-                if open_tools
-                    && !toggled
-                    && step == 1
-                    && let Some(prev) = last_out.as_ref()
-                {
-                    let tree = prev.platform_output.accesskit_update.as_ref().unwrap();
-                    if let Some((toggle_id, _)) = tree.nodes.iter().find(|(_, n)| n.role() == AkRole::Button && n.label() == Some("1 step")) {
-                        events.push(egui::Event::AccessKitActionRequest(ActionRequest {
-                            action: AkAction::Click,
-                            target_tree: TreeId::ROOT,
-                            target_node: *toggle_id,
-                            data: None,
-                        }));
-                        toggled = true;
-                    }
-                }
-                if scroll_to_bottom && (3..7).contains(&step) {
-                    events.push(egui::Event::PointerMoved(pos2(140.0, 120.0)));
-                    events.push(egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point,
-                        source: egui::MouseWheelSource::Wheel,
-                        delta: vec2(0.0, -400.0),
-                        phase: egui::TouchPhase::Move,
-                        modifiers: egui::Modifiers::NONE,
-                    });
-                }
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 260.0))),
-                    time: Some(step as f64 * 0.1),
-                    events,
-                    ..Default::default()
-                };
-                let mut out = ctx.run_ui(input, |ui| {
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        ui.set_width(280.0);
-                        let t = Tokens::get(ui.ctx());
-                        let mut act = None;
-                        app.chat.messages(ui, &t, &mut act);
-                        if act.is_some() {
-                            last_action = act;
-                        }
-                    });
-                });
-                out.textures_delta.clear();
-                last_out = Some(out);
-            }
-            (app, ctx, last_out.unwrap())
-        };
-
-        // 1. Drawn in view (tall enough or scrolled at top, no extra padding entries).
-        let (_, _, drawn_out) = run_panel(build_sample_entries(), true, false);
-        let drawn_tree = drawn_out.platform_output.accesskit_update.expect("drawn AccessKit tree");
-        let collect_texts = |tree: &egui::accesskit::TreeUpdate| -> Vec<String> {
-            tree.nodes
+        let group = "2 steps, 1 failed";
+        // Populate the normal height cache before an accessibility client connects.
+        let _ = frame(None, vec![]);
+        let _ = frame(None, vec![]);
+        ctx.enable_accesskit();
+        let initial = tree(frame(None, vec![]).0);
+        let toggle = button(&initial, group).0;
+        let export = button(&initial, "Export").0;
+        for id in [toggle, button(&initial, "Running load.assets").0] {
+            let _ = frame(None, request(id, AkAction::Click));
+        }
+        let drawn = frame(None, vec![]).0;
+        assert!(visible_text_span(&drawn, group).is_some());
+        assert!(visible_text_span(&drawn, "Export").is_some());
+        let _ = frame(Some(10_000.0), vec![]);
+        let hidden = frame(None, vec![]).0;
+        assert!(visible_text_span(&hidden, group).is_none());
+        assert!(visible_text_span(&hidden, "Export").is_none());
+        assert!(visible_text_span(&hidden, "Layout summary").is_none());
+        for tree in [tree(drawn), tree(hidden)] {
+            let labels: Vec<_> = tree
+                .nodes
                 .iter()
                 .filter(|(_, n)| n.role() == AkRole::Label)
-                .flat_map(|(_, n)| [n.label(), n.value()].into_iter().flatten().map(str::to_owned))
-                .collect()
-        };
-        let drawn_texts = collect_texts(&drawn_tree);
-
-        // 2. Scrolled offscreen: put a non-interactive spacer entry first (so index 0 is kept, and
-        // our sample entries sit in the middle and are skipped by the virtualizer when scrolled to the bottom).
-        let mut offscreen_entries = vec![Entry::User("First prompt".into()), Entry::Assistant("First reply".into())];
-        offscreen_entries.extend(build_sample_entries());
-        for i in 0..16 {
-            offscreen_entries
-                .push(Entry::Assistant(format!("Filler answer {i} with several lines of text to push earlier entries offscreen.\nSecond line {i}.")));
+                .flat_map(|(_, n)| [n.label(), n.value()].into_iter().flatten())
+                .collect();
+            for probe in [
+                "Created header frame 1200x64",
+                "Attached image mockup.png",
+                "Layout summary",
+                "Updated Header with 24px padding",
+                ".header { padding: 24px; }",
+                "Changed 1 layer",
+                "Ready to export",
+                "App Icon · PNG 2x",
+                "Nothing is written until you export.",
+            ] {
+                assert!(labels.contains(&probe), "missing {probe:?}");
+            }
+            assert!(!labels.contains(&"mockup.png"));
+            assert!(!labels.iter().any(|s| ["## ", "**", "`"].iter().any(|&marker| s.contains(marker))));
+            let steps = ["✓", "shape.rectangle", "!", "shape.missing", "…", "load.assets"];
+            let states: Vec<_> = tree_order_nodes(&tree)
+                .into_iter()
+                .filter(|(_, n)| n.role() == AkRole::Label)
+                .filter_map(|(_, n)| steps.iter().copied().find(|s| n.label() == Some(*s) || n.value() == Some(*s)))
+                .collect();
+            assert_eq!(states, steps, "each expanded step has its own state before its title");
+            for (id, name) in [(toggle, group), (export, "Export")] {
+                let (actual, node) = button(&tree, name);
+                assert_eq!(*actual, id);
+                assert!(node.supports_action(AkAction::Focus) && node.supports_action(AkAction::Click));
+                assert!(!node.is_disabled());
+                if id == toggle {
+                    assert_eq!(node.is_expanded(), Some(true));
+                }
+            }
+            for (name, disabled) in [("Show 1 layer", false), ("Layer Hero Card: select it", false), ("Show", false), ("Undo", true)] {
+                assert_eq!(button(&tree, name).1.is_disabled(), disabled);
+            }
         }
-        let (mut app, ctx, offscreen_out) = run_panel(offscreen_entries, true, true);
-        let offscreen_shapes = crate::live_tests::flat(&offscreen_out.shapes);
-        assert!(
-            !crate::live_tests::has_text(&offscreen_shapes, "Layout summary"),
-            "sample markdown entry must be scrolled offscreen so it takes the virtualized path"
-        );
-        let offscreen_tree = offscreen_out.platform_output.accesskit_update.expect("offscreen AccessKit tree");
-        let offscreen_texts = collect_texts(&offscreen_tree);
-
-        // Every cleaned text probe appears in BOTH drawn and offscreen trees, with no raw markdown syntax.
-        for probe in [
-            "shape.rectangle",
-            "Created header frame 1200x64",
-            "Attached image mockup.png",
-            "Layout summary",
-            "Updated Header with 24px padding",
-            ".header { padding: 24px; }",
-            "Changed 1 layer",
-            "Ready to export",
-            "App Icon · PNG 2x",
-            "Nothing is written until you export.",
-        ] {
-            assert!(drawn_texts.iter().any(|t| t == probe), "drawn AccessKit must include {probe:?}, got {drawn_texts:?}");
-            assert!(offscreen_texts.iter().any(|t| t == probe), "offscreen AccessKit must include {probe:?}, got {offscreen_texts:?}");
+        for (id, label) in [(export, "Export"), (toggle, group)] {
+            let _ = frame(Some(10_000.0), vec![]);
+            assert!(visible_text_span(&frame(None, vec![]).0, label).is_none());
+            assert!(frame(None, request(id, AkAction::Focus)).1.is_none(), "focus does not activate a control");
+            for _ in 0..40 {
+                let _ = frame(None, vec![]);
+            }
+            let revealed = frame(None, vec![]).0;
+            assert!(visible_text_span(&revealed, label).is_some(), "focus reveals {label}");
+            let revealed = tree(revealed);
+            assert_eq!(revealed.focus, id);
+            assert_eq!(button(&revealed, label).0, id);
         }
-        for raw_marker in ["## ", "**", "`", "```"] {
-            assert!(
-                !offscreen_texts.iter().any(|t| t.contains(raw_marker)),
-                "offscreen text must strip markdown marker {raw_marker:?}: {offscreen_texts:?}"
-            );
-        }
-        // Attached image must never appear as its bare filename without the "Attached image " label.
-        assert!(!offscreen_texts.iter().any(|t| t == "mockup.png"), "offscreen image must use 'Attached image' label");
-
-        // Offscreen interactive controls remain individually discoverable with their states.
-        let (toggle_id, toggle_node) = offscreen_tree
-            .nodes
-            .iter()
-            .find(|(_, n)| n.role() == AkRole::Button && n.label() == Some("1 step"))
-            .expect("offscreen tool disclosure button");
-        assert_eq!(toggle_node.is_expanded(), Some(true), "offscreen open tool group must report expanded state");
-        assert!(
-            offscreen_tree.nodes.iter().any(|(_, n)| n.role() == AkRole::Button && n.label() == Some("Show 1 layer")),
-            "offscreen open tool step must expose Show 1 layer button"
-        );
-        assert!(
-            offscreen_tree.nodes.iter().any(|(_, n)| n.role() == AkRole::Button && n.label() == Some("Layer Hero Card: select it")),
-            "offscreen layer ref must expose select button"
-        );
-        assert!(
-            offscreen_tree.nodes.iter().any(|(_, n)| n.role() == AkRole::Button && n.label() == Some("Show") && !n.is_disabled()),
-            "offscreen Changes entry must expose enabled Show button"
-        );
-        assert!(
-            offscreen_tree.nodes.iter().any(|(_, n)| n.role() == AkRole::Button && n.label() == Some("Undo") && n.is_disabled()),
-            "offscreen Changes entry must expose disabled Undo button state"
-        );
-        let (export_id, export_node) =
-            offscreen_tree.nodes.iter().find(|(_, n)| n.role() == AkRole::Button && n.label() == Some("Export")).expect("offscreen Export button");
-        assert!(!export_node.is_disabled());
-
-        // Activating the offscreen Export button via AccessKit fires Action::ExportAssets.
-        app.before_input(&ctx);
-        let mut fired = None;
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 260.0))),
-                events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
-                    action: AkAction::Click,
-                    target_tree: TreeId::ROOT,
-                    target_node: *export_id,
-                    data: None,
-                })],
-                ..Default::default()
-            },
-            |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.set_width(280.0);
-                    let t = Tokens::get(ui.ctx());
-                    app.chat.messages(ui, &t, &mut fired);
-                });
-            },
-        );
-        out.textures_delta.clear();
-        assert!(matches!(fired, Some(Action::ExportAssets(_))), "clicking offscreen Export via AccessKit must emit ExportAssets");
-
-        // Activating the offscreen tool disclosure button collapses it.
-        app.before_input(&ctx);
-        let mut dummy = None;
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 260.0))),
-                events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
-                    action: AkAction::Click,
-                    target_tree: TreeId::ROOT,
-                    target_node: *toggle_id,
-                    data: None,
-                })],
-                ..Default::default()
-            },
-            |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.set_width(280.0);
-                    let t = Tokens::get(ui.ctx());
-                    app.chat.messages(ui, &t, &mut dummy);
-                });
-            },
-        );
-        out.textures_delta.clear();
-        // Run one more frame to read the updated collapsed state.
-        app.before_input(&ctx);
-        let mut out = ctx.run_ui(
-            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 260.0))), ..Default::default() },
-            |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.set_width(280.0);
-                    let t = Tokens::get(ui.ctx());
-                    app.chat.messages(ui, &t, &mut dummy);
-                });
-            },
-        );
-        out.textures_delta.clear();
-        let after_tree = out.platform_output.accesskit_update.expect("tree after collapse");
-        let (_, collapsed_toggle) =
-            after_tree.nodes.iter().find(|(_, n)| n.role() == AkRole::Button && n.label() == Some("1 step")).expect("collapsed tool toggle");
-        assert_eq!(collapsed_toggle.is_expanded(), Some(false), "clicking offscreen tool disclosure must collapse the step group");
+        let _ = frame(Some(10_000.0), vec![]);
+        assert!(visible_text_span(&frame(None, vec![]).0, group).is_none());
+        assert!(matches!(frame(None, request(export, AkAction::Click)).1, Some(Action::ExportAssets(8))));
+        let _ = frame(None, request(toggle, AkAction::Click));
+        let collapsed = tree(frame(None, vec![]).0);
+        assert_eq!(button(&collapsed, group).1.is_expanded(), Some(false));
     }
 
     #[test]
