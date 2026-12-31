@@ -798,13 +798,25 @@ fn split_pieces(network: &VectorNetwork, layer_fills: &[Paint]) -> Vec<VectorNet
     if islands.len() > 1 { islands } else { network.without_holes(layer_fills) }
 }
 
+/// Turn the loops of two segments round: a region with a paint frame winds them the other way than one without.
+fn turn_loops_of_two_segments(net: &mut VectorNetwork) {
+    let segments: std::collections::BTreeSet<usize> =
+        net.regions.iter().flat_map(|r| &r.loops).filter(|lp| lp.len() == 2).flatten().copied().collect();
+    for i in segments {
+        if let Some(s) = net.segments.get_mut(i) {
+            *s = Segment { a: s.b, b: s.a, ta: s.tb, tb: s.ta };
+        }
+    }
+}
+
 /// `network` drawn the same, with every region painted in the frame of its layer's box
 /// (`width` × `height`), so a gradient or image fill stays where it was when a piece's box is fitted
 /// to it. Regions without paints or a frame of their own fill as one, with one rule (even-odd when
 /// any asks for it); they become that one region first, as a region with a frame fills on its own.
 fn in_layer_paint_frame(network: &VectorNetwork, width: f64, height: f64) -> VectorNetwork {
     let mut net = network.clone();
-    if !net.regions.is_empty() && net.regions.iter().all(|r| r.fills.is_none() && r.paint_space.is_none()) {
+    if !net.regions.is_empty() && !net.fills_by_region() {
+        turn_loops_of_two_segments(&mut net);
         let winding = if net.regions.iter().any(|r| r.winding == WindingRule::EvenOdd) { WindingRule::EvenOdd } else { WindingRule::NonZero };
         let loops = std::mem::take(&mut net.regions).into_iter().flat_map(|r| r.loops).collect();
         net.regions = vec![Region { loops, winding, ..Default::default() }];

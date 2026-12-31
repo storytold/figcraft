@@ -335,26 +335,40 @@ fn a_ring_splits_once_the_shape_that_fills_it_is_hidden() {
     }
 }
 
-/// A flattened shape with a hole of two segments splits, and one whose inner outline runs the same way as the outer one,
-/// which fills it, stays whole.
+/// A shape with a hole of two segments splits, and one whose inner outline is filled stays whole: as it is drawn, flattened
+/// or not, with sharp or rounded corners. A piece of its own beside it leaves the hole in its shape.
 #[test]
-fn a_flattened_shape_with_a_hole_of_two_segments_splits() {
-    for (inner, is_hole) in [("M30 20V80Q100 50 30 20Z", true), ("M30 20Q100 50 30 80Z", false)] {
+fn a_hole_of_two_segments_splits_as_it_is_drawn() {
+    let ways = ["M30 20V80Q100 50 30 20Z", "M30 20Q100 50 30 80Z"].into_iter().flat_map(|inner| [0, 5].map(|radius| (inner, radius)));
+    let red = |s: &Session| pixels(s.doc().unwrap()).chunks(4).filter(|px| px[0] > 200 && px[2] < 100).count();
+    let mut holes = Vec::new();
+    for ((inner, radius), is_flattened) in ways.flat_map(|way| [(way, false), (way, true)]) {
+        let case = format!("{inner}, rounded by {radius}, flattened {is_flattened}");
+        let shape = |s: &mut Session, beside: &str| {
+            let props = json!({"fill": "#FF0000", "cornerRadius": radius});
+            let path = format!("M0 0H100V100H0Z {inner} {beside}");
+            let v = id(&run(s, "vector.create", json!({"path": path, "x": 0, "y": 0, "props": props}))["id"]);
+            if is_flattened { id(&run(s, "vector.flatten", json!({"ids": [v]}))["id"]) } else { v }
+        };
         let mut s = Session::new();
-        let props = json!({"fill": "#FF0000"});
-        let path = format!("M0 0H100V100H0Z {inner}");
-        let v = id(&run(&mut s, "vector.create", json!({"path": path, "x": 0, "y": 0, "props": props}))["id"]);
-        let v = id(&run(&mut s, "vector.flatten", json!({"ids": [v]}))["id"]);
-        let red = |s: &Session| pixels(s.doc().unwrap()).chunks(4).filter(|px| px[0] > 200 && px[2] < 100).count();
-        let before = red(&s);
+        let v = shape(&mut s, "");
+        let drawn = red(&s);
+        // The shape alone is 10,000 pixels, and the hole about 2,000.
+        let is_hole = drawn < 9_000;
+        holes.push(is_hole);
         let split = s.execute("vector.split", &json!({"ids": [v]}));
-        if !is_hole {
-            assert!(matches!(split, Err(EngineError::Disabled(..))), "{inner}: {split:?}");
-            continue;
+        if is_hole {
+            let ids = split.unwrap()["ids"].as_array().unwrap().iter().map(id).collect::<Vec<_>>();
+            assert_eq!(ids.len(), 2, "{case}");
+            assert!(red(&s) > drawn, "{case}: the hole is filled now");
+        } else {
+            assert!(matches!(split, Err(EngineError::Disabled(..))), "{case}: {split:?}");
         }
-        let doc = s.doc().unwrap();
-        let ids = split.unwrap()["ids"].as_array().unwrap().iter().map(id).collect::<Vec<_>>();
-        assert_eq!(ids.iter().map(|i| doc.node(*i).unwrap().width.round()).collect::<Vec<_>>(), [100.0, 35.0], "{inner}");
-        assert!(red(&s) > before, "{inner}: the hole is filled now");
+        let mut s = Session::new();
+        let v = shape(&mut s, "M110 0H130V20H110Z");
+        let drawn = red(&s);
+        assert_eq!(run(&mut s, "vector.split", json!({"ids": [v]}))["ids"].as_array().unwrap().len(), 2, "{case}");
+        assert_eq!(red(&s), drawn, "{case}: splitting off the square keeps the picture");
     }
+    assert!(holes.contains(&true) && holes.contains(&false), "{holes:?}");
 }

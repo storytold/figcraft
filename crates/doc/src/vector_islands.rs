@@ -183,9 +183,8 @@ impl VectorNetwork {
     fn join_crossing_fills(&self, sets: &mut Islands, layer_fills: &[Paint]) -> Vec<FillLoop> {
         let nv = self.vertices.len();
         let valid = |i: &usize| self.segments.get(*i).is_some_and(|s| s.a < nv && s.b < nv);
-        // As the renderer does: one by one when a region has fills or a paint space of its own, else all in one path. A
-        // loop of two segments winds one way in the first and the other way in the second.
-        let apart = self.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some());
+        // As the renderer does.
+        let apart = self.fills_by_region();
         let mut loops = Vec::new();
         let mut loop_segments = Vec::new();
         for (region, r) in self.regions.iter().enumerate() {

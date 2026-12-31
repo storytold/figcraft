@@ -557,14 +557,19 @@ impl VectorNetwork {
         Some(out)
     }
 
-    /// The point loop `lp` is walked from: the end of its first segment that its second does not
-    /// share.
+    /// The point loop `lp` is walked from: the end of its first segment that its second does not share. When they share
+    /// both, it is where the renderer starts, so that rounding a hole of two segments keeps it a hole.
     fn loop_start(&self, lp: &[usize]) -> Option<usize> {
         let first = self.segments.get(*lp.first()?)?;
-        match lp.get(1).and_then(|&i| self.segments.get(i)) {
-            Some(second) if first.a == second.a || first.a == second.b => Some(first.b),
-            _ => Some(first.a),
-        }
+        let is_shared = |v: usize| lp.get(1).and_then(|&i| self.segments.get(i)).is_some_and(|second| second.a == v || second.b == v);
+        let starts_at_b = is_shared(first.a) && !(is_shared(first.b) && self.fills_by_region());
+        Some(if starts_at_b { first.b } else { first.a })
+    }
+
+    /// Whether the renderer fills the regions one by one, as fills or a paint space of their own ask for, and not all in one
+    /// path. A loop of two segments winds one way in the first and the other way in the second.
+    pub fn fills_by_region(&self) -> bool {
+        self.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some())
     }
 
     /// The lookups [`Self::closing_segment`] needs, built once for a pass over every loop.
