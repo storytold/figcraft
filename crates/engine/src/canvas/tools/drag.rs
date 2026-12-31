@@ -910,7 +910,7 @@ impl Session {
                 return Err(crate::error::bad("transform.scale", "past the scale range"));
             }
             let ids: Vec<NodeId> = nodes.iter().map(|(id, ..)| *id).collect();
-            let scaled = crate::cmd::arrange::layers_within(doc, &ids);
+            let scaled = crate::cmd::arrange::layers_growing(doc, &ids);
             for (id, world, _, _) in &nodes {
                 let c = (inv * *world).as_coeffs();
                 doc.set_world_transform(*id, about * Affine::new([sign * c[0], sign * c[1], sign * c[2], sign * c[3], k * c[4], k * c[5]]))?;

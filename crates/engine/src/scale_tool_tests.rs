@@ -314,11 +314,22 @@ fn scaling_a_flattened_shape_scales_its_tiles_once() {
         "image and pattern grouped with its source",
         "pattern selected with its source",
         "image and pattern selected with its source",
+        "pattern selected with its source's main",
+        "image and pattern selected with its source's main",
+        "image and pattern selected with its resized source's main",
     ];
     let cases = cases.into_iter().flat_map(|tiles| [(tiles, true, false), (tiles, false, false), (tiles, true, true), (tiles, false, true)]);
     for (tiles, beside_a_solid, by_dragging) in cases {
         let mut s = Session::new();
-        let source = rect(&mut s, 500.0, 0.0, 8.0, 8.0);
+        let mut source = rect(&mut s, 500.0, 0.0, 8.0, 8.0);
+        let mut grown = source;
+        if tiles.ends_with("main") {
+            grown = id_of(&ex(&mut s, "component.create", json!({"ids": [source]}))["id"]).unwrap();
+            source = id_of(&ex(&mut s, "instance.create", json!({"component": grown, "x": 500, "y": 100}))["id"]).unwrap();
+            if tiles.contains("resized") {
+                ex(&mut s, "node.set", json!({"id": source, "props": {"width": 12}}));
+            }
+        }
         let mut ids = if beside_a_solid { vec![rect(&mut s, 0.0, 0.0, 50.0, 50.0)] } else { vec![] };
         let tiled = rect(&mut s, 60.0, 10.0, 80.0, 40.0);
         let mut image = Paint::image("picture", ImageScaleMode::Tile);
@@ -335,7 +346,7 @@ fn scaling_a_flattened_shape_scales_its_tiles_once() {
         let flat = id_of(&ex(&mut s, "vector.flatten", json!({"ids": ids}))["id"]).unwrap();
         let mut scaled = vec![flat];
         if tiles.contains("selected with") {
-            scaled.push(source);
+            scaled.push(grown);
         } else if tiles.contains("grouped with") {
             scaled = vec![id_of(&ex(&mut s, "object.group", json!({"ids": [flat, source]}))["id"]).unwrap()];
         }

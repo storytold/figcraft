@@ -483,17 +483,30 @@ pub(crate) fn scale_fits(doc: &Document, id: NodeId, k: f64) -> bool {
 /// keeps its bindings, which draw at the variable's value times the factor; any other layer not
 /// inside an instance keeps the scaled value and drops the binding of each length it scaled.
 pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
-    let scaled = layers_within(doc, &[id]);
+    let scaled = doc.subtree(id).into_iter().collect();
     scale_node_among(doc, id, k, &scaled)
 }
 
-/// The layers of `ids` and all in them.
-pub(crate) fn layers_within(doc: &Document, ids: &[NodeId]) -> HashSet<NodeId> {
-    ids.iter().flat_map(|id| doc.subtree(*id)).collect()
+/// The layers that grow when `ids` are scaled: those, all in them, and their instances elsewhere.
+pub(crate) fn layers_growing(doc: &Document, ids: &[NodeId]) -> HashSet<NodeId> {
+    let scaled: HashSet<NodeId> = ids.iter().flat_map(|id| doc.subtree(*id)).collect();
+    let instances = doc.nodes().filter(|n| main_giving_its_size(doc, n).is_some_and(|main| scaled.contains(&main))).map(|n| n.id);
+    instances.collect::<Vec<_>>().into_iter().chain(scaled).collect()
 }
 
-/// [`scale_node`] for one of several layers scaled together: a pattern whose source is among the `scaled` grows
-/// with it.
+/// The main component that the instance `n`, not a layer of another one, has its size from: none when its size is
+/// its own or that of the frame it fills.
+fn main_giving_its_size(doc: &Document, n: &Node) -> Option<NodeId> {
+    let NodeKind::Instance { component, .. } = &n.kind else { return None };
+    let main = doc.node(*component)?;
+    let is_its_size = |own: f64, of_main: f64| (own - of_main * n.scale_factor).abs() < 1e-6;
+    let fills = [n.child_layout.sizing_h, n.child_layout.sizing_v].contains(&Sizing::Fill);
+    let has_its_size = is_its_size(n.width, main.width) && is_its_size(n.height, main.height);
+    (n.source.is_none_or(|source| source == *component) && !fills && !n.overrides.contains("size") && has_its_size).then_some(*component)
+}
+
+/// [`scale_node`] for one of several layers scaled together: a pattern whose source is among the `scaled` layers
+/// (see [`layers_growing`]) grows with it.
 pub(crate) fn scale_node_among(doc: &mut Document, id: NodeId, k: f64, scaled: &HashSet<NodeId>) -> Result<()> {
     let k = if k.is_finite() && k > 0.0 { k } else { return Ok(()) };
     if !scale_fits(doc, id, k) {
@@ -717,7 +730,7 @@ fn scale_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if !ids.iter().all(|i| scale_fits(doc, *i, k)) {
         return Err(scale_range_error());
     }
-    let scaled = layers_within(doc, &ids);
+    let scaled = layers_growing(doc, &ids);
     for i in ids {
         let Some(nb) = doc.world_bounds(i) else { continue };
         scale_node_among(doc, i, k, &scaled)?;
