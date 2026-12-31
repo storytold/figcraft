@@ -495,15 +495,19 @@ sees or replies. One pass per turn, so the cost is one extra request with one im
 
 For OpenAI-compatible API-key models that support configurable effort, the composer's model chip
 opens a per-model **Thinking effort** submenu listing only the levels that model supports. When the
-endpoint's `/models` catalog advertises capabilities (such as OpenRouter's `supported_parameters`
-and `reasoning.supported_efforts`), those entries are authoritative (and an advertised model with no
-`reasoning_effort` support stays a direct item). Otherwise FigCraft falls back to model-id
-heuristics (for example Auto, None, Low, Medium and High on `gpt-5.1+`, `gpt-6-sol`, `gpt-6.1-terra`,
-`deepseek-flash`, `gemini-2.5` Flash, and OpenAI-compatible `claude-sonnet-4.6`/`claude-haiku-5*`;
-Auto, Low, Medium and High on `o1`/`o3`/`o4-mini`, base `gpt-5`, `gpt-5.*-codex`, `gpt-6.1-sol`,
+endpoint's `/models` catalog advertises capabilities — OpenRouter (`supported_parameters` and
+`reasoning.supported_efforts`), DeepSeek (`effort.supported_levels`), or OpenCode
+(`capabilities.reasoning.effort`) — those entries are authoritative (and an advertised model with
+no `reasoning_effort` support stays a direct item). Otherwise FigCraft falls back to model-id
+heuristics: on direct OpenAI (`api.openai.com`), GPT-6 Sol, Luna and Terra offer only Auto and None
+because Chat Completions function tools require `"none"`; DeepSeek V4 / Flash omit Medium (a
+compatibility alias for High), offering Auto, None, Low and High; Auto, None, Low, Medium and High
+apply to `gpt-5.1+`, non-direct `gpt-6-sol`/`gpt-6.1-terra`, `deepseek-v3.2`, `qwen3`, `kimi-k3`,
+`glm-5`, `gemini-2.5` Flash, and OpenAI-compatible `claude-sonnet-4.6`/`claude-haiku-5*`; Auto, Low,
+Medium and High apply to `o1`/`o3`/`o4-mini`, base `gpt-5`, `gpt-5.*-codex`, `gpt-6.1-sol`,
 `gpt-6.2-astra`, `gpt-oss`, `gemini-2.5-pro`, `gemini-3`, `qwen3.8-max`, and OpenAI-compatible
 `claude-sonnet-5.5+`/`claude-opus-5.5+`/`claude-fable-5*`/`claude-mythos-5*`; Auto, Medium and
-High on `gpt-5.*-pro`; and Auto and High on `gpt-5-pro`). Picking a
+High apply to `gpt-5.*-pro`; and Auto and High apply to `gpt-5-pro`. Picking a
 level sets the model and effort together and shows `Model · Effort ▾` on the chip when non-Auto;
 Connections › Advanced exposes the same choices for the active model. Models without configurable
 effort (such as `gpt-4.1`, `gpt-4o`, `*-chat`, `*-coder`, `*-instruct`, `*-embed`, `*-rerank`,

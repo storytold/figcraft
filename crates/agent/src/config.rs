@@ -115,6 +115,14 @@ impl Reasoning {
     /// Reasoning effort choices for models that accept `medium` and `high` (e.g. `gpt-5.2-pro`).
     pub const CHOICES_MEDIUM_HIGH: &'static [Reasoning] = &[Reasoning::Auto, Reasoning::Medium, Reasoning::High];
 
+    /// Reasoning effort choices for models that accept `"none"`, `"low"`, and `"high"` without a
+    /// distinct `"medium"` level (e.g. DeepSeek V4 / Flash where `"medium"` is an alias for `"high"`).
+    pub const CHOICES_NO_MEDIUM: &'static [Reasoning] = &[Reasoning::Auto, Reasoning::Off, Reasoning::Low, Reasoning::High];
+
+    /// Reasoning effort choices for Chat Completions models that only accept `"none"` with
+    /// function tools (e.g. direct OpenAI GPT-6 Sol, Luna, and Terra).
+    pub const CHOICES_OFF_ONLY: &'static [Reasoning] = &[Reasoning::Auto, Reasoning::Off];
+
     /// Reasoning effort choices for models that only accept `high` (e.g. `gpt-5-pro`).
     pub const CHOICES_HIGH_ONLY: &'static [Reasoning] = &[Reasoning::Auto, Reasoning::High];
 }
@@ -149,8 +157,9 @@ pub struct Provider {
     /// Model ids seen from this endpoint (`/models`), for the picker.
     #[serde(default)]
     pub models: Vec<String>,
-    /// Per-model thinking effort choices advertised by the endpoint's `/models` catalog (such as
-    /// OpenRouter's `supported_parameters` and `reasoning.supported_efforts`).
+    /// Per-model thinking effort choices advertised by the endpoint's `/models` catalog (OpenRouter
+    /// `supported_parameters`/`reasoning.supported_efforts`, DeepSeek `effort.supported_levels`, and
+    /// OpenCode `capabilities.reasoning.effort`).
     ///
     /// A present key is authoritative (an empty `Vec` means the catalog reports no
     /// `reasoning_effort` support for that model); absent keys fall back to model-id heuristics.
@@ -256,19 +265,24 @@ impl Provider {
     /// Configurable thinking / reasoning effort choices supported by `model_id` on this provider.
     ///
     /// Uses [`Self::model_efforts`] verbatim when the endpoint's `/models` catalog advertised
-    /// capabilities for `model_id` (an empty entry means no `reasoning_effort` support). Otherwise
-    /// falls back to model-id heuristics: `Reasoning::CHOICES` when the model accepts `"none"`
-    /// through `"high"` (such as `gpt-5.1+`, `gpt-6-sol`, `gpt-6.1-terra`, `deepseek-flash`,
-    /// `gemini-2.5` Flash, and OpenAI-compatible `claude-sonnet-4.6`/`claude-haiku-5*`),
-    /// `Reasoning::CHOICES_NO_OFF` for reasoning models that reject `"none"` (such as
-    /// `o1`/`o3`/`o4-mini`, base `gpt-5`, `gpt-5.*-codex`, `gpt-6.1-sol`, `gpt-6.2-astra`,
-    /// `gpt-oss`, `gemini-2.5-pro`, `gemini-3`, `qwen3.8-max`, and OpenAI-compatible
-    /// `claude-sonnet-5.5+`/`claude-opus-5.5+`/`claude-fable-5*`/`claude-mythos-5*`),
-    /// `Reasoning::CHOICES_MEDIUM_HIGH` for `gpt-5.*-pro`, `Reasoning::CHOICES_HIGH_ONLY` for
-    /// `gpt-5-pro`, and an empty slice for non-reasoning models (`gpt-4.1`, `gpt-4o`, `*-chat`,
-    /// `*-coder`, `*-instruct`, `*-embed`, `*-rerank`, `*-safeguard`, `gpt-6*-cyber`, earlier
-    /// `claude-*`, `deepseek-chat`) or providers whose adapter does not forward effort (Anthropic
-    /// Messages, and CLI subscriptions until upstream CLI reasoning forwarding lands).
+    /// capabilities for `model_id` (OpenRouter `supported_parameters`/`reasoning.supported_efforts`,
+    /// DeepSeek `effort.supported_levels`, or OpenCode `capabilities.reasoning.effort`; an empty
+    /// entry means no `reasoning_effort` support). Otherwise falls back to model-id heuristics:
+    /// `Reasoning::CHOICES_OFF_ONLY` on direct OpenAI (`api.openai.com`) for GPT-6 Sol/Luna/Terra
+    /// whose Chat Completions function tools only accept `"none"`, `Reasoning::CHOICES_NO_MEDIUM`
+    /// for DeepSeek V4 / Flash (where `"medium"` is an alias for `"high"`), `Reasoning::CHOICES`
+    /// when the model accepts `"none"` through `"high"` (such as `gpt-5.1+`, non-direct `gpt-6-sol`/
+    /// `gpt-6.1-terra`, `deepseek-v3.2`, `qwen3`, `kimi-k3`, `glm-5`, `gemini-2.5` Flash, and
+    /// OpenAI-compatible `claude-sonnet-4.6`/`claude-haiku-5*`), `Reasoning::CHOICES_NO_OFF` for
+    /// reasoning models that reject `"none"` (such as `o1`/`o3`/`o4-mini`, base `gpt-5`,
+    /// `gpt-5.*-codex`, `gpt-6.1-sol`, `gpt-6.2-astra`, `gpt-oss`, `gemini-2.5-pro`, `gemini-3`,
+    /// `qwen3.8-max`, and OpenAI-compatible `claude-sonnet-5.5+`/`claude-opus-5.5+`/`claude-fable-5*`/
+    /// `claude-mythos-5*`), `Reasoning::CHOICES_MEDIUM_HIGH` for `gpt-5.*-pro`,
+    /// `Reasoning::CHOICES_HIGH_ONLY` for `gpt-5-pro`, and an empty slice for non-reasoning models
+    /// (`gpt-4.1`, `gpt-4o`, `*-chat`, `*-coder`, `*-instruct`, `*-embed`, `*-rerank`, `*-safeguard`,
+    /// `gpt-6*-cyber`, earlier `claude-*`, `deepseek-chat`) or providers whose adapter does not
+    /// forward effort (Anthropic Messages, and CLI subscriptions until upstream CLI reasoning
+    /// forwarding lands).
     pub fn model_thinking_choices(&self, model_id: &str) -> &[Reasoning] {
         if self.kind != ApiKind::OpenAiCompletions {
             return &[];
@@ -280,7 +294,7 @@ impl Provider {
         if let Some(choices) = self.model_efforts.get(trimmed) {
             return choices.as_slice();
         }
-        model_thinking_fallback(trimmed)
+        model_thinking_fallback(trimmed, is_direct_openai(&self.base_url))
     }
 
     /// The active reasoning effort for `model_id`, or `None` when `model_id` has no configurable
@@ -358,7 +372,19 @@ fn claude_openai_compat_choices(base: &str) -> &'static [Reasoning] {
     &[]
 }
 
-fn gpt_model_choices(base: &str, has_prefix: &dyn Fn(&str) -> bool) -> Option<&'static [Reasoning]> {
+fn is_direct_openai(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let after_scheme = trimmed
+        .split_once("://")
+        .and_then(|(scheme, rest)| (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")).then_some(rest))
+        .unwrap_or(trimmed);
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = hostport.split(':').next().unwrap_or(hostport);
+    host.eq_ignore_ascii_case("api.openai.com")
+}
+
+fn gpt_model_choices(base: &str, has_prefix: &dyn Fn(&str) -> bool, direct_openai: bool) -> Option<&'static [Reasoning]> {
     if let Some(rest) = base.strip_prefix("gpt-5") {
         if rest.starts_with('.') {
             if rest.contains("-pro") {
@@ -384,21 +410,21 @@ fn gpt_model_choices(base: &str, has_prefix: &dyn Fn(&str) -> bool) -> Option<&'
         if base.contains("-astra") || base.contains("-pro") {
             return Some(Reasoning::CHOICES_NO_OFF);
         }
-        // Base `gpt-6-sol` and `gpt-6-luna` support `"none"` (and require it for Chat
-        // Completions tool calls).
-        if has_prefix("gpt-6-sol") || has_prefix("gpt-6-luna") {
-            return Some(Reasoning::CHOICES);
+        // Direct OpenAI Chat Completions requires `"none"` for function tools on GPT-6 Sol, Luna,
+        // and Terra; non-direct endpoints keep full choices (and retry with `"none"` if needed).
+        if has_prefix("gpt-6-sol") || has_prefix("gpt-6-luna") || has_prefix("gpt-6.1-terra") {
+            return Some(if direct_openai { Reasoning::CHOICES_OFF_ONLY } else { Reasoning::CHOICES });
         }
         // Later Sol revisions (`gpt-6.1-sol`, `gpt-6.2-sol`) reject `"none"`.
         if base.contains("-sol") {
             return Some(Reasoning::CHOICES_NO_OFF);
         }
-        return Some(Reasoning::CHOICES);
+        return Some(if direct_openai { Reasoning::CHOICES_OFF_ONLY } else { Reasoning::CHOICES });
     }
     None
 }
 
-fn model_thinking_fallback(model_id: &str) -> &'static [Reasoning] {
+fn model_thinking_fallback(model_id: &str, direct_openai: bool) -> &'static [Reasoning] {
     let id = model_id.to_ascii_lowercase();
     let bare = id.rsplit('/').next().unwrap_or(&id);
     let base = bare.split(':').next().unwrap_or(bare);
@@ -409,7 +435,7 @@ fn model_thinking_fallback(model_id: &str) -> &'static [Reasoning] {
     if has_prefix("o1") || has_prefix("o3") || has_prefix("o4") {
         return Reasoning::CHOICES_NO_OFF;
     }
-    if let Some(choices) = gpt_model_choices(base, &has_prefix) {
+    if let Some(choices) = gpt_model_choices(base, &has_prefix, direct_openai) {
         return choices;
     }
     if base.starts_with("claude-") {
@@ -426,14 +452,10 @@ fn model_thinking_fallback(model_id: &str) -> &'static [Reasoning] {
     {
         return Reasoning::CHOICES_NO_OFF;
     }
-    if has_prefix("deepseek-flash")
-        || has_prefix("deepseek-v3.2")
-        || has_prefix("deepseek-v4")
-        || has_prefix("qwen3")
-        || has_prefix("kimi-k3")
-        || has_prefix("glm-5")
-        || has_prefix("gemini-2.5")
-    {
+    if has_prefix("deepseek-flash") || has_prefix("deepseek-v4") {
+        return Reasoning::CHOICES_NO_MEDIUM;
+    }
+    if has_prefix("deepseek-v3.2") || has_prefix("qwen3") || has_prefix("kimi-k3") || has_prefix("glm-5") || has_prefix("gemini-2.5") {
         return Reasoning::CHOICES;
     }
     &[]
@@ -739,15 +761,13 @@ mod tests {
             "openai/gpt-6-sol",
             "gpt-6-luna",
             "gpt-6.1-terra",
-            "deepseek-flash",
-            "deepseek/deepseek-flash",
-            "deepseek-v4.1-flash",
             "gemini-2.5-flash",
             "anthropic/claude-sonnet-4.6",
             "anthropic/claude-haiku-5.5",
             "anthropic/claude-sonnet-5",
             "anthropic/claude-sonnet-5-20261221",
         ];
+        let no_medium = ["deepseek-flash", "deepseek/deepseek-flash", "deepseek-v4.1-flash"];
         // Models that reject "none" omit Reasoning::Off.
         let no_off = [
             "gpt-6.2-astra",
@@ -801,6 +821,7 @@ mod tests {
         ];
         let cases: &[(&[&str], &[Reasoning])] = &[
             (&full, Reasoning::CHOICES),
+            (&no_medium, Reasoning::CHOICES_NO_MEDIUM),
             (&no_off, Reasoning::CHOICES_NO_OFF),
             (&["gpt-5-pro", "gpt-5-pro-2025-10-06", "openai/gpt-5-pro-2025-10-06"], Reasoning::CHOICES_HIGH_ONLY),
             (&medium_high, Reasoning::CHOICES_MEDIUM_HIGH),
@@ -833,6 +854,8 @@ mod tests {
             ("gpt-5.5", Reasoning::Auto, Some(Reasoning::Auto)),
             ("gpt-5.5", Reasoning::High, Some(Reasoning::High)),
             ("deepseek-flash", Reasoning::High, Some(Reasoning::High)),
+            ("deepseek-flash", Reasoning::Medium, Some(Reasoning::Auto)),
+            ("deepseek-v4.1-flash", Reasoning::Medium, Some(Reasoning::Auto)),
             ("gpt-6.1-sol", Reasoning::High, Some(Reasoning::High)),
             ("gpt-oss:20b", Reasoning::High, Some(Reasoning::High)),
             ("gpt-5-pro", Reasoning::High, Some(Reasoning::High)),
@@ -873,6 +896,25 @@ mod tests {
             p.reasoning = reasoning;
             assert_eq!(p.effective_reasoning(model), expected, "{model} with {reasoning:?}");
         }
+    }
+
+    #[test]
+    fn direct_openai_gpt6_sol_luna_and_terra_only_offer_off() {
+        let Some(preset) = PRESETS.iter().find(|p| p.name == "OpenAI") else {
+            assert!(PRESETS.iter().any(|p| p.name == "OpenAI"), "OpenAI preset missing");
+            return;
+        };
+        let mut p = Provider::from_preset(preset);
+        for model in ["gpt-6-sol", "gpt-6-sol-2026-08-01", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-terra-2026-09-01"] {
+            assert_eq!(p.model_thinking_choices(model), Reasoning::CHOICES_OFF_ONLY, "{model}");
+            p.reasoning = Reasoning::Off;
+            assert_eq!(p.effective_reasoning(model), Some(Reasoning::Off), "{model} Off");
+            for level in [Reasoning::Low, Reasoning::Medium, Reasoning::High] {
+                p.reasoning = level;
+                assert_eq!(p.effective_reasoning(model), Some(Reasoning::Auto), "{model} {level:?}");
+            }
+        }
+        assert_eq!(p.model_thinking_choices("gpt-5.5"), Reasoning::CHOICES);
     }
 
     #[test]

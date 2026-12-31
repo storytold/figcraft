@@ -1702,7 +1702,7 @@ fn refreshed_catalog_updates_active_worker_effort_capabilities() {
     use serde_json::Value;
 
     let models = json!({"data": [{
-        "id": "deepseek/deepseek-v4.1-flash",
+        "id": "openai/gpt-5.5",
         "supported_parameters": ["reasoning", "reasoning_effort"],
         "reasoning": {"mandatory": false, "supported_efforts": ["max", "high", "low", "none"]}
     }]});
@@ -1711,8 +1711,8 @@ fn refreshed_catalog_updates_active_worker_effort_capabilities() {
     let Some((base, received)) = server else { return };
 
     let mut provider = Provider::new("OpenRouter", ApiKind::OpenAiCompletions, &base);
-    provider.model = "deepseek/deepseek-v4.1-flash".into();
-    provider.models = vec!["deepseek/deepseek-v4.1-flash".into()];
+    provider.model = "openai/gpt-5.5".into();
+    provider.models = vec!["openai/gpt-5.5".into()];
     provider.api_key = "k".into();
     provider.reasoning = Reasoning::Medium;
     let mut u = model_chip_ui(provider);
@@ -1728,13 +1728,9 @@ fn refreshed_catalog_updates_active_worker_effort_capabilities() {
     wait_until(&mut u, |app| !app.chat.running, "turn 1 completion");
 
     u.app.chat.fetch_models(&u.ctx);
-    wait_until(
-        &mut u,
-        |app| app.chat.agents.active().is_some_and(|p| p.model_efforts.contains_key("deepseek/deepseek-v4.1-flash")),
-        "catalog refresh",
-    );
+    wait_until(&mut u, |app| app.chat.agents.active().is_some_and(|p| p.model_efforts.contains_key("openai/gpt-5.5")), "catalog refresh");
     let label = model_chip_node(&mut u).and_then(|c| c.label().map(str::to_string)).unwrap_or_default();
-    assert!(label.contains("deepseek/deepseek-v4.1-flash") && !label.contains("Medium"), "chip should drop unsupported Medium: {label:?}");
+    assert!(label.contains("openai/gpt-5.5") && !label.contains("Medium"), "chip should drop unsupported Medium: {label:?}");
 
     crate::chat::send_in_place(&mut u.app, &u.ctx, "Second turn".into());
     let second_raw = received.recv_timeout(Duration::from_secs(10));
@@ -1745,6 +1741,49 @@ fn refreshed_catalog_updates_active_worker_effort_capabilities() {
     let second_body: Value = serde_json::from_str(&second_raw).unwrap_or(Value::Null);
     assert!(second_body.get("reasoning_effort").is_none(), "refreshed catalog must omit unsupported medium: {second_body}");
     wait_until(&mut u, |app| !app.chat.running, "turn 2 completion");
+}
+
+#[test]
+fn direct_openai_gpt6_sol_and_luna_only_offer_tool_usable_efforts() {
+    use egui::Key;
+    use figcraft_agent::config::{PRESETS, Provider, Reasoning};
+    use figcraft_agent::neutral::Message;
+
+    let preset = PRESETS.iter().find(|p| p.name == "OpenAI");
+    assert!(preset.is_some(), "OpenAI preset missing");
+    let Some(preset) = preset else { return };
+    let mut openai = Provider::from_preset(preset);
+    openai.models = vec!["gpt-6-sol".into(), "gpt-6-luna".into(), "gpt-5.5".into()];
+    openai.model = "gpt-6-sol".into();
+    openai.reasoning = Reasoning::High;
+    let mut u = model_chip_ui(openai);
+
+    let label = model_chip_node(&mut u).and_then(|c| c.label().map(str::to_string)).unwrap_or_default();
+    assert!(label.contains("gpt-6-sol") && !label.contains("High"), "direct OpenAI chip should drop stale High: {label:?}");
+
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "open direct OpenAI menu");
+    for model in ["gpt-6-sol", "gpt-6-luna"] {
+        assert!(model_chip_step_to(&mut u, model), "ArrowDown should reach {model}");
+        model_chip_press(&mut u, Key::ArrowRight);
+        let sub = assert_submenu_state(&mut u, model, true, model);
+        assert!(sub.iter().any(|n| n.label() == Some("Auto")) && sub.iter().any(|n| n.label() == Some("None")), "{model} must offer Auto and None");
+        for banned in ["Low", "Medium", "High"] {
+            assert!(!sub.iter().any(|n| n.label() == Some(banned)), "{model} must omit {banned} on direct OpenAI");
+        }
+        if model == "gpt-6-sol" {
+            model_chip_press(&mut u, Key::Escape);
+            assert_submenu_state(&mut u, model, false, "Escape from gpt-6-sol submenu");
+        }
+    }
+
+    assert!(model_chip_step_to(&mut u, "None"), "ArrowDown should reach None");
+    model_chip_press(&mut u, Key::Enter);
+    let active = u.app.chat.agents.active().cloned();
+    assert_eq!(active.as_ref().map(|p| (p.model.as_str(), p.reasoning)), Some(("gpt-6-luna", Reasoning::Off)));
+    let Some(active) = active else { return };
+    let tool = json!({"name": "run_command", "description": "d", "inputSchema": {"type": "object"}});
+    let body = figcraft_agent::openai::payload(&active, "s", &[Message::user_text("hi")], &[tool]);
+    assert_eq!(body.get("reasoning_effort").and_then(serde_json::Value::as_str), Some("none"));
 }
 
 #[test]

@@ -374,7 +374,26 @@ fn catalog_in(list: &Value, kind: ApiKind) -> Result<ModelCatalog, String> {
     Ok(ModelCatalog { models: ids, efforts })
 }
 
-fn efforts_from_model(entry: &Value) -> Option<Vec<config::Reasoning>> {
+fn map_efforts(arr: &[Value], allow_off: bool) -> Vec<config::Reasoning> {
+    use config::Reasoning;
+    let has = |name: &str| arr.iter().any(|v| v.as_str() == Some(name));
+    let mut choices = Vec::new();
+    if allow_off && has("none") {
+        choices.push(Reasoning::Off);
+    }
+    for (name, level) in [("low", Reasoning::Low), ("medium", Reasoning::Medium), ("high", Reasoning::High)] {
+        if has(name) {
+            choices.push(level);
+        }
+    }
+    if choices.is_empty() {
+        return Vec::new();
+    }
+    choices.insert(0, Reasoning::Auto);
+    choices
+}
+
+fn openrouter_efforts(entry: &Value) -> Option<Vec<config::Reasoning>> {
     use config::Reasoning;
     let supported_params = entry.get("supported_parameters").and_then(Value::as_array);
     let reasoning_obj = entry.get("reasoning").and_then(Value::as_object);
@@ -393,30 +412,48 @@ fn efforts_from_model(entry: &Value) -> Option<Vec<config::Reasoning>> {
     match reasoning.get("supported_efforts") {
         None => Some(Vec::new()),
         Some(Value::Null) => Some(if mandatory { Reasoning::CHOICES_NO_OFF } else { Reasoning::CHOICES }.to_vec()),
-        Some(Value::Array(arr)) => {
-            let has = |name: &str| arr.iter().any(|v| v.as_str() == Some(name));
-            let mut choices = Vec::new();
-            if !mandatory && has("none") {
-                choices.push(Reasoning::Off);
-            }
-            if has("low") {
-                choices.push(Reasoning::Low);
-            }
-            if has("medium") {
-                choices.push(Reasoning::Medium);
-            }
-            if has("high") {
-                choices.push(Reasoning::High);
-            }
-            if choices.is_empty() {
-                Some(Vec::new())
-            } else {
-                choices.insert(0, Reasoning::Auto);
-                Some(choices)
-            }
-        }
+        Some(Value::Array(arr)) => Some(map_efforts(arr, !mandatory)),
         Some(_) => Some(Vec::new()),
     }
+}
+
+fn deepseek_efforts(entry: &Value) -> Option<Vec<config::Reasoning>> {
+    use config::Reasoning;
+    let effort = entry.get("effort").and_then(Value::as_object)?;
+    let Some(levels) = effort.get("supported_levels").and_then(Value::as_array) else {
+        return Some(Vec::new());
+    };
+    let has = |name: &str| levels.iter().any(|v| v.as_str() == Some(name));
+    let mut matched = Vec::new();
+    for (name, level) in [("low", Reasoning::Low), ("medium", Reasoning::Medium), ("high", Reasoning::High)] {
+        if has(name) {
+            matched.push(level);
+        }
+    }
+    if matched.is_empty() && !has("none") {
+        return Some(Vec::new());
+    }
+    // DeepSeek's `supported_levels` lists thinking-enabled levels and omits `"none"` (thinking off).
+    let mut choices = Vec::with_capacity(matched.len() + 2);
+    choices.push(Reasoning::Auto);
+    choices.push(Reasoning::Off);
+    choices.extend(matched);
+    Some(choices)
+}
+
+fn opencode_efforts(entry: &Value) -> Option<Vec<config::Reasoning>> {
+    let reasoning = entry.get("capabilities").and_then(Value::as_object)?.get("reasoning").and_then(Value::as_object)?;
+    if reasoning.get("supported").and_then(Value::as_bool) == Some(false) {
+        return Some(Vec::new());
+    }
+    let Some(efforts) = reasoning.get("effort").and_then(Value::as_array) else {
+        return Some(Vec::new());
+    };
+    Some(map_efforts(efforts, true))
+}
+
+fn efforts_from_model(entry: &Value) -> Option<Vec<config::Reasoning>> {
+    openrouter_efforts(entry).or_else(|| deepseek_efforts(entry)).or_else(|| opencode_efforts(entry))
 }
 
 /// The limits an endpoint reports for one model, in tokens; `None` where it reports none.
@@ -633,5 +670,51 @@ mod model_catalog_tests {
         assert!(anthropic_catalog.is_ok(), "expected valid anthropic catalog: {anthropic_catalog:?}");
         let Ok(anthropic_catalog) = anthropic_catalog else { return };
         assert!(anthropic_catalog.efforts.is_empty());
+    }
+
+    #[test]
+    fn catalog_in_reads_deepseek_supported_levels_and_clamps_medium() {
+        let list = json!({"data": [
+            {"id": "deepseek-flash", "effort": {"supported_levels": ["low", "high", "max"], "default_level": "high"}},
+            {"id": "deepseek-v4-pro", "effort": {"supported_levels": ["low", "high", "max"], "default_level": "high"}},
+            {"id": "deepseek-high-only", "effort": {"supported_levels": ["high", "max"]}},
+            {"id": "deepseek-none", "effort": {"supported_levels": []}},
+        ]});
+        let catalog = catalog_in(&list, ApiKind::OpenAiCompletions);
+        assert!(catalog.is_ok(), "expected valid deepseek catalog: {catalog:?}");
+        let Ok(catalog) = catalog else { return };
+        assert_eq!(catalog.efforts.get("deepseek-flash").map(Vec::as_slice), Some(Reasoning::CHOICES_NO_MEDIUM));
+        assert_eq!(catalog.efforts.get("deepseek-v4-pro").map(Vec::as_slice), Some(Reasoning::CHOICES_NO_MEDIUM));
+        assert_eq!(catalog.efforts.get("deepseek-high-only").map(Vec::as_slice), Some(&[Reasoning::Auto, Reasoning::Off, Reasoning::High][..]));
+        assert_eq!(catalog.efforts.get("deepseek-none").map(Vec::as_slice), Some(&[][..]));
+
+        let mut p = super::Provider::new("DeepSeek", ApiKind::OpenAiCompletions, "https://api.deepseek.com/v1");
+        p.models = catalog.models;
+        p.model_efforts = catalog.efforts;
+        p.reasoning = Reasoning::Medium;
+        assert_eq!(p.effective_reasoning("deepseek-flash"), Some(Reasoning::Auto));
+    }
+
+    #[test]
+    fn catalog_in_reads_opencode_capabilities_reasoning_effort() {
+        let list = json!({"data": [
+            {"id": "deepseek-v4.1-flash", "capabilities": {"reasoning": {"supported": true, "effort": ["none", "low", "high", "max"]}}},
+            {"id": "glm-5.4", "capabilities": {"reasoning": {"supported": true, "effort": ["none", "low", "medium", "high"]}}},
+            {"id": "gpt-5.4-pro", "capabilities": {"reasoning": {"supported": true, "effort": ["medium", "high"]}}},
+            {"id": "gpt-5.4", "capabilities": {"reasoning": {"supported": true, "effort": ["none", "low", "medium", "high", "xhigh"]}}},
+            {"id": "kimi-k3", "capabilities": {"reasoning": {"supported": true, "effort": ["max"]}}},
+            {"id": "big-pickle", "capabilities": {"reasoning": {"supported": true}}},
+            {"id": "jev-1.13", "capabilities": {"reasoning": {"supported": false, "effort": ["low", "high"]}}},
+        ]});
+        let catalog = catalog_in(&list, ApiKind::OpenAiCompletions);
+        assert!(catalog.is_ok(), "expected valid opencode catalog: {catalog:?}");
+        let Ok(catalog) = catalog else { return };
+        assert_eq!(catalog.efforts.get("deepseek-v4.1-flash").map(Vec::as_slice), Some(Reasoning::CHOICES_NO_MEDIUM));
+        assert_eq!(catalog.efforts.get("glm-5.4").map(Vec::as_slice), Some(Reasoning::CHOICES));
+        assert_eq!(catalog.efforts.get("gpt-5.4-pro").map(Vec::as_slice), Some(Reasoning::CHOICES_MEDIUM_HIGH));
+        assert_eq!(catalog.efforts.get("gpt-5.4").map(Vec::as_slice), Some(Reasoning::CHOICES));
+        assert_eq!(catalog.efforts.get("kimi-k3").map(Vec::as_slice), Some(&[][..]));
+        assert_eq!(catalog.efforts.get("big-pickle").map(Vec::as_slice), Some(&[][..]));
+        assert_eq!(catalog.efforts.get("jev-1.13").map(Vec::as_slice), Some(&[][..]));
     }
 }

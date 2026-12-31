@@ -302,6 +302,7 @@ mod tests {
             ("gpt-6.2-astra", Reasoning::High, Some("high")),
             ("gpt-6-sol", Reasoning::Off, Some("none")),
             ("deepseek-flash", Reasoning::High, Some("high")),
+            ("deepseek-flash", Reasoning::Medium, None),
             ("deepseek-flash", Reasoning::Off, Some("none")),
             ("gpt-oss:20b", Reasoning::Off, None),
             ("gpt-oss:20b", Reasoning::High, Some("high")),
@@ -347,6 +348,32 @@ mod tests {
         let body = payload(&p, "s", &[Message::user_text("hi")], &tool());
         assert_eq!(body["reasoning_effort"], "none");
         assert_eq!(body["tools"][0]["function"]["name"], "run_command");
+    }
+
+    #[test]
+    fn direct_openai_tool_requests_never_send_discarded_gpt6_efforts() {
+        use crate::config::{PRESETS, Reasoning};
+        let preset = PRESETS.iter().find(|p| p.name == "OpenAI");
+        assert!(preset.is_some(), "OpenAI preset missing");
+        let Some(preset) = preset else { return };
+        let mut p = Provider::from_preset(preset);
+        let messages = vec![Message::user_text("hi")];
+        let tools = tool();
+        for model in ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra"] {
+            p.model = model.into();
+            let choices = p.model_thinking_choices(model).to_vec();
+            assert_eq!(choices, Reasoning::CHOICES_OFF_ONLY, "{model}");
+            for choice in choices {
+                p.reasoning = choice;
+                let effort = payload(&p, "s", &messages, &tools).get("reasoning_effort").and_then(Value::as_str).map(str::to_string);
+                assert!(matches!(effort.as_deref(), None | Some("none")), "{model} {choice:?} sent {effort:?}");
+            }
+            p.reasoning = Reasoning::High;
+            assert!(
+                payload(&p, "s", &messages, &tools).get("reasoning_effort").is_none(),
+                "{model} with stale High must omit reasoning_effort on direct OpenAI"
+            );
+        }
     }
 
     #[test]
