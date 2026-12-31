@@ -1,6 +1,9 @@
 //! Native-only review transaction. The worker owns no UI, picker or document write access.
 use super::{DocState, PreparedWatchface, RawCells, SampleMode, SetupError, SuggestionScope, WatchfaceKitFace, WatchfaceSetup, hint, note, recheck};
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
+use craft_ui::contract::{Props as _, Show as _};
+use craft_ui::display::{Spinner, SpinnerSize};
 use figcraft_engine::cmd::file::watchface_kit::{
     WatchfaceKitError,
     suggestion::{Padding, Pending, Requests},
@@ -198,8 +201,8 @@ impl WatchfaceSetup {
                         .horizontal(|ui| {
                             let valid = draft.validate().is_ok();
                             (
-                                ui.add_enabled(enabled && valid, egui::Button::new(tr("Apply suggested cells"))).clicked(),
-                                ui.button(tr("Discard suggestion")).clicked(),
+                                ui.add_enabled(enabled && valid, crate::controls::Action::new(tr("Apply suggested cells"))).clicked(),
+                                ui.action(tr("Discard suggestion")).clicked(),
                             )
                         })
                         .inner;
@@ -220,14 +223,14 @@ impl WatchfaceSetup {
         if self.suggesting() {
             ui.horizontal(|ui| {
                 let message = tr("Checking all 1,440 minutes in both modes…");
-                crate::a11y::progress(&ui.spinner(), message);
+                Spinner::new().extent(SpinnerSize::Control).label(message).show(ui);
                 crate::a11y::announce(&note(ui, message), message);
-                if ui.button(tr("Cancel suggestion")).clicked() {
+                if ui.action(tr("Cancel suggestion")).clicked() {
                     self.cancel_suggestion();
                 }
             });
         } else {
-            if ui.add_enabled(enabled && self.empty(), egui::Button::new(tr("Suggest cells"))).clicked()
+            if ui.add_enabled(enabled && self.empty(), crate::controls::Action::new(tr("Suggest cells"))).clicked()
                 && let Some(scope) = scope
             {
                 self.notice = self.start_suggestion(ui.ctx(), ds, scope).err();
