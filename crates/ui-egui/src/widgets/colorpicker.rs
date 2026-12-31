@@ -1698,6 +1698,8 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
     if let Some(idx) = remove_idx
         && g.stops.len() > 2
     {
+        clear_stop_drafts(ui.ctx(), idx..idx + 1);
+        settle_open_stop(app, ui.ctx(), target, paint, &mut g);
         clear_stop_drafts(ui.ctx(), idx..g.stops.len());
         g.stops.remove(idx);
         if sel >= g.stops.len() {
@@ -2255,7 +2257,23 @@ fn clear_all_picker_drafts(ctx: &egui::Context) {
     if stops > 0 {
         clear_stop_drafts(ctx, 0..stops);
     }
+    clear_solid_drafts(ctx);
     clear_image_drafts(ctx);
+}
+
+/// Discard pending unscoped solid-color drafts.
+fn clear_solid_drafts(ctx: &egui::Context) {
+    const CH_IDS: [&str; 15] =
+        ["r", "g", "b", "hsl_h", "hsl_s", "hsl_l", "hsb_h", "hsb_s", "hsb_b", "lch_l", "lch_c", "lch_h", "oklch_l", "oklch_c", "oklch_h"];
+    widgets::forget_field_draft(ctx, Id::unique("cp_hex"));
+    widgets::forget_field_draft(ctx, Id::unique("cp_css"));
+    widgets::forget_field_draft(ctx, Id::unique("cp_a"));
+    ctx.data_mut(|d| {
+        d.remove::<(&'static str, [f64; 3], [u8; 4])>(Id::unique("cp_polar"));
+    });
+    for ch_id in CH_IDS {
+        widgets::forget_field_draft(ctx, Id::unique(("cp_f", ch_id)));
+    }
 }
 
 /// Clear any pending image-adjustment numeric drafts.
@@ -2297,6 +2315,7 @@ pub(crate) fn flush_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context) {
 pub(crate) fn flush_pending_edits(app: &mut FigApp, ctx: &egui::Context) {
     let Some(target) = app.ui.picker.clone() else { return };
     let Some(mut paint) = current_paint(app, &target) else { return };
+    commit_pending_solid_edits(app, ctx, &target, &mut paint);
     commit_pending_stop_edits(app, ctx, &target, &mut paint);
     commit_pending_image_edits(app, ctx, &target, &mut paint);
 }
@@ -2406,91 +2425,134 @@ fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &Pic
         }
     }
 
-    if let Some(stop) = g.stops.get_mut(sel) {
-        let model: usize = ctx.data(|d| d.get_temp(Id::unique("cp_model"))).unwrap_or(0).min(MODELS.len() - 1);
-        let model_name = MODELS.get(model).copied().unwrap_or("Hex");
-        match model_name {
-            "RGB" => {
-                let [r, gr, b, _] = stop.color.to_rgba8();
-                let mut rgb = [f64::from(r), f64::from(gr), f64::from(b)];
-                let mut rgb_changed = false;
-                for (k, ch_id) in ["r", "g", "b"].into_iter().enumerate() {
-                    if let Some(x) = widgets::take_number_draft(ctx, Id::unique(("cp_f", "stop", sel, ch_id)), rgb[k], "") {
-                        rgb[k] = x.clamp(0.0, 255.0);
-                        rgb_changed = true;
-                    }
-                }
-                if rgb_changed {
-                    let next = Color::new(rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0, stop.color.a);
-                    if next.to_rgba8() != stop.color.to_rgba8() {
-                        stop.color = next;
-                        changed = true;
-                    }
-                }
-            }
-            "HSL" | "HSB" | "LCH" | "OKLCH" => {
-                if let Some(spec) = Polar::of(model_name) {
-                    let kept_id = Id::unique(("cp_polar", "stop", sel));
-                    let rgba = stop.color.to_rgba8();
-                    let mut v3 = ctx
-                        .data(|d| d.get_temp::<(&'static str, [f64; 3], [u8; 4])>(kept_id))
-                        .filter(|(m, _, k)| *m == model_name && *k == rgba)
-                        .map_or_else(|| spec.values(stop.color), |(_, v, _)| v);
-                    let mut polar_changed = false;
-                    for (k, f) in spec.fields().iter().enumerate() {
-                        let p = 10f64.powi(f.decimals);
-                        let cur = (v3[k] * p).round() / p;
-                        if let Some(x) = widgets::take_number_draft(ctx, Id::unique(("cp_f", "stop", sel, f.id)), cur, "") {
-                            v3[k] = if f.wraps { x.rem_euclid(360.0) } else { x.clamp(0.0, f.max) };
-                            polar_changed = true;
-                        }
-                    }
-                    if polar_changed {
-                        let next = spec.color(v3).with_alpha(stop.color.a);
-                        ctx.data_mut(|d| d.insert_temp(kept_id, (model_name, v3, next.to_rgba8())));
-                        if next.to_rgba8() != stop.color.to_rgba8() {
-                            stop.color = next;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            "CSS" => {
-                if let Some(css) = widgets::take_text_draft(ctx, Id::unique(("cp_css", "stop", sel)), &stop.color.to_css())
-                    && let Some(next) = Color::parse_css(&css)
-                    && next.to_rgba8() != stop.color.to_rgba8()
-                {
-                    stop.color = next;
-                    changed = true;
-                }
-            }
-            _ => {
-                if let Some(h) = widgets::take_text_draft(ctx, Id::unique(("cp_hex", "stop", sel)), &stop.color.to_hex())
-                    && let Some(parsed) = Color::from_hex_or_name(&h)
-                {
-                    let next = parsed.with_alpha(if parsed.a < 1.0 { parsed.a } else { stop.color.a });
-                    if next.to_rgba8() != stop.color.to_rgba8() {
-                        stop.color = next;
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if model_name != "CSS" {
-            let cur_a = (f64::from(stop.color.a) * 100.0).round();
-            if let Some(v) = widgets::take_number_draft(ctx, Id::unique(("cp_a", "stop", sel)), cur_a, "%") {
-                let next_a = (v / 100.0).clamp(0.0, 1.0) as f32;
-                if (next_a - stop.color.a).abs() > 1e-6 {
-                    stop.color = stop.color.with_alpha(next_a);
-                    changed = true;
-                }
-            }
-        }
+    if let Some(stop) = g.stops.get_mut(sel)
+        && let Some(next) = take_model_color_draft(ctx, stop.color, Some(sel))
+    {
+        stop.color = next;
+        changed = true;
     }
 
     if changed {
         write(app, target, paint, false);
     }
+}
+
+/// Flush any unsubmitted text or numeric draft in a solid paint's model fields before closing or
+/// switching the picker via a swatch control.
+fn commit_pending_solid_edits(app: &mut FigApp, ctx: &egui::Context, target: &PickerTarget, paint: &mut Paint) {
+    let PaintKind::Solid { color } = &paint.kind else {
+        return;
+    };
+    let doc = app.session.ds().ok().map(|d| d.uid);
+    let owner_matches = ctx.data(|d| d.get_temp::<PickerDraftOwner>(draft_owner_id())).is_none_or(|o| o.document == doc && o.target == *target);
+    if !owner_matches {
+        clear_all_picker_drafts(ctx);
+        return;
+    }
+    let displayed = color.with_alpha(color.a * paint.opacity);
+    if let Some(next) = take_model_color_draft(ctx, displayed, None) {
+        if let PaintKind::Solid { color } = &mut paint.kind {
+            *color = next.with_alpha(1.0);
+            paint.opacity = next.a;
+        }
+        write(app, target, paint, false);
+    }
+}
+
+/// Consume pending drafts for the active colour model (`cp_hex`, `cp_css`, `cp_f`, `cp_a`) using
+/// the same conversions as `model_fields`, scoped either to a gradient stop or an unscoped solid paint.
+fn take_model_color_draft(ctx: &egui::Context, mut color: Color, scope: Option<usize>) -> Option<Color> {
+    let field_id = |base: &'static str| match scope {
+        Some(i) => Id::unique((base, "stop", i)),
+        None => Id::unique(base),
+    };
+    let ch_field_id = |ch_id: &str| match scope {
+        Some(i) => Id::unique(("cp_f", "stop", i, ch_id)),
+        None => Id::unique(("cp_f", ch_id)),
+    };
+    let model: usize = ctx.data(|d| d.get_temp(Id::unique("cp_model"))).unwrap_or(0).min(MODELS.len() - 1);
+    let model_name = MODELS.get(model).copied().unwrap_or("Hex");
+    let mut changed = false;
+
+    match model_name {
+        "RGB" => {
+            let [r, gr, b, _] = color.to_rgba8();
+            let mut rgb = [f64::from(r), f64::from(gr), f64::from(b)];
+            let mut rgb_changed = false;
+            for (k, ch_id) in ["r", "g", "b"].into_iter().enumerate() {
+                if let Some(x) = widgets::take_number_draft(ctx, ch_field_id(ch_id), rgb[k], "") {
+                    rgb[k] = x.clamp(0.0, 255.0);
+                    rgb_changed = true;
+                }
+            }
+            if rgb_changed {
+                let next = Color::new(rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0, color.a);
+                if next.to_rgba8() != color.to_rgba8() {
+                    color = next;
+                    changed = true;
+                }
+            }
+        }
+        "HSL" | "HSB" | "LCH" | "OKLCH" => {
+            if let Some(spec) = Polar::of(model_name) {
+                let kept_id = field_id("cp_polar");
+                let rgba = color.to_rgba8();
+                let mut v3 = ctx
+                    .data(|d| d.get_temp::<(&'static str, [f64; 3], [u8; 4])>(kept_id))
+                    .filter(|(m, _, k)| *m == model_name && *k == rgba)
+                    .map_or_else(|| spec.values(color), |(_, v, _)| v);
+                let mut polar_changed = false;
+                for (k, f) in spec.fields().iter().enumerate() {
+                    let p = 10f64.powi(f.decimals);
+                    let cur = (v3[k] * p).round() / p;
+                    if let Some(x) = widgets::take_number_draft(ctx, ch_field_id(f.id), cur, "") {
+                        v3[k] = if f.wraps { x.rem_euclid(360.0) } else { x.clamp(0.0, f.max) };
+                        polar_changed = true;
+                    }
+                }
+                if polar_changed {
+                    let next = spec.color(v3).with_alpha(color.a);
+                    ctx.data_mut(|d| d.insert_temp(kept_id, (model_name, v3, next.to_rgba8())));
+                    if next.to_rgba8() != color.to_rgba8() {
+                        color = next;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        "CSS" => {
+            if let Some(css) = widgets::take_text_draft(ctx, field_id("cp_css"), &color.to_css())
+                && let Some(next) = Color::parse_css(&css)
+                && next.to_rgba8() != color.to_rgba8()
+            {
+                color = next;
+                changed = true;
+            }
+        }
+        _ => {
+            if let Some(h) = widgets::take_text_draft(ctx, field_id("cp_hex"), &color.to_hex())
+                && let Some(parsed) = Color::from_hex_or_name(&h)
+            {
+                let next = parsed.with_alpha(if parsed.a < 1.0 { parsed.a } else { color.a });
+                if next.to_rgba8() != color.to_rgba8() {
+                    color = next;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if model_name != "CSS" {
+        let cur_a = (f64::from(color.a) * 100.0).round();
+        if let Some(v) = widgets::take_number_draft(ctx, field_id("cp_a"), cur_a, "%") {
+            let next_a = (v / 100.0).clamp(0.0, 1.0) as f32;
+            if (next_a - color.a).abs() > 1e-6 {
+                color = color.with_alpha(next_a);
+                changed = true;
+            }
+        }
+    }
+
+    changed.then_some(color)
 }
 
 /// The colour picker closes (its X, a press outside it, Escape, or another popover took over):
@@ -5003,6 +5065,91 @@ mod tests {
             "pending image Exposure edit should be preserved when closing via opening swatch, got {}",
             img.filters.exposure
         );
+    }
+
+    #[test]
+    fn removing_earlier_stop_commits_pending_popover_hex_draft_of_surviving_stop() {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id = crate::present_tests::id(&r);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let grad = Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                ColorStop { position: 0.0, color: Color::from_hex("#ff0000").unwrap() },
+                ColorStop { position: 0.5, color: Color::from_hex("#888888").unwrap() },
+                ColorStop { position: 1.0, color: Color::from_hex("#0000ff").unwrap() },
+            ],
+            ..Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap())
+        };
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        write(&mut u.app, &target, &Paint::gradient(grad), false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+
+        // Open stop 3's (index 2) color popover and type a new Hex without pressing Enter.
+        let sw2 = u.ctx.read_response(Id::unique(("cp_stop_swatch", 2usize))).expect("stop 3 swatch").rect.center();
+        click_at(&mut u, sw2);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let hex2 = u.ctx.read_response(Id::unique(("cp_hex", "stop", 2usize)).with("click")).expect("stop 3 popover hex").rect.center();
+        click_at(&mut u, hex2);
+        u.frame(vec![]);
+        u.frame(vec![egui::Event::Text("00ff00".into())]);
+
+        // Remove stop 1 in the main picker while stop 3's popover still holds the pending draft.
+        let rm1 = crate::panel_width_tests::control(&mut u, egui::accesskit::Role::Button, "Remove stop 1").expect("Remove stop 1 button");
+        click_at(&mut u, rm1);
+        u.frame(vec![]);
+
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert_eq!(g.stops.len(), 2, "removing stop 1 should leave 2 stops");
+        assert_eq!(
+            g.stops[1].color.to_rgba8(),
+            [0x00, 0xff, 0x00, 0xff],
+            "surviving last stop should retain its pending popover Hex edit after removing stop 1"
+        );
+    }
+
+    #[test]
+    fn clicking_opening_sidebar_swatch_preserves_pending_solid_hex_edit() {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id = crate::present_tests::id(&r);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let mut solid = Paint::solid(Color::from_hex("#ff0000").unwrap());
+        solid.opacity = 0.5;
+        write(&mut u.app, &target, &solid, false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let opening_swatch = u.app.ui.picker_button.expect("opening sidebar solid swatch rect").center();
+
+        let hex = u.ctx.read_response(Id::unique("cp_hex").with("click")).expect("solid Hex field").rect.center();
+        click_at(&mut u, hex);
+        u.frame(vec![]);
+        u.frame(vec![egui::Event::Text("00ff00".into())]);
+
+        // Click the same sidebar swatch that opened the picker to close it.
+        click_at(&mut u, opening_swatch);
+        u.frame(vec![]);
+
+        assert!(u.app.ui.picker.is_none(), "clicking the opening swatch should close the picker");
+        let fill = &u.app.session.doc().unwrap().node(id).unwrap().fills[0];
+        let PaintKind::Solid { color } = &fill.kind else {
+            panic!("expected solid fill");
+        };
+        assert_eq!(color.to_rgba8(), [0x00, 0xff, 0x00, 0xff], "pending solid hex edit should be preserved");
+        assert!((fill.opacity - 0.5).abs() < 1e-4, "solid paint opacity should be preserved, got {}", fill.opacity);
     }
 }
 
