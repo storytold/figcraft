@@ -80,6 +80,12 @@ pub enum FieldEdit {
     Scrub(f64, bool),
 }
 
+/// Result of a number field that also accepts variable formula text (such as `{radius/control} + 4`).
+pub enum NumberOrFormula {
+    Edit(FieldEdit),
+    Formula(String),
+}
+
 /// What a field over several layers gives ([`number_field_mixed`]): one value for all of them, or
 /// (while it shows no single value: "Mixed") an edit relative to each layer's own (`+10`, `*2`, an
 /// arrow key's step).
@@ -471,6 +477,16 @@ pub fn number_field_or(ui: &mut Ui, id: Id, value: Option<f64>, empty: &str, wid
     number_field_impl(ui, id, Lead::None, value, "", width, step, None, Empty::Text(empty)).0?.settled()
 }
 
+/// [`number_field`] that also hands back formula text containing `{` or `}` (such as
+/// `{radius/control} + 4`) when it isn't a plain number or arithmetic expression.
+pub fn number_field_or_formula(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, width: f32, step: f64) -> Option<NumberOrFormula> {
+    let (edit, _, formula) = number_field_impl(ui, id, lead, value, "", width, step, None, Empty::Text(tr("Mixed")));
+    if let Some(f) = formula {
+        return Some(NumberOrFormula::Formula(f));
+    }
+    edit?.settled().map(NumberOrFormula::Edit)
+}
+
 /// [`number_field`] that can bind a variable: `binding` None = not bindable, `Some(None)` = shows
 /// a variable button on hover, `Some(Some(name))` = bound (shows the name; click to change, the
 /// detach button unbinds). No value shows `empty` ("Mixed", "Auto"); [`Empty::Auto`] also takes
@@ -486,7 +502,8 @@ pub fn number_field_bindable(
     binding: Option<Option<&str>>,
     empty: Empty<'_>,
 ) -> (Option<Edit>, Option<BindEvent>) {
-    number_field_impl(ui, id, lead, value, suffix, width, step, binding, empty)
+    let (edit, bind, _) = number_field_impl(ui, id, lead, value, suffix, width, step, binding, empty);
+    (edit, bind)
 }
 
 /// A save admitted for another document cannot make this reused field commit its cached draft.
@@ -672,14 +689,15 @@ fn number_field_impl(
     step: f64,
     binding: Option<Option<&str>>,
     empty: Empty<'_>,
-) -> (Option<Edit>, Option<BindEvent>) {
+) -> (Option<Edit>, Option<BindEvent>, Option<String>) {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
     if let Some(Some(name)) = binding {
-        return (None, bound_field(ui, id, lead, rect, name));
+        return (None, bound_field(ui, id, lead, rect, name), None);
     }
     let mut out: Option<Edit> = None;
+    let mut formula_out: Option<String> = None;
     let lead_w = match lead {
         Lead::None | Lead::Named(_) => 6.0,
         Lead::Text(s) => text_lead_width(ui, s, width),
@@ -842,8 +860,12 @@ fn number_field_impl(
                 a11y::spend_escape(ui);
                 clear_field_editor(ui, id);
             } else if r.lost_focus() || enter {
-                if let Some(e) = finish_number_edit(ui, id, &text, value, suffix, empty) {
+                let (e, f) = finish_number_or_formula(ui, id, &text, value, suffix, empty);
+                if let Some(e) = e {
                     out = Some(e);
+                }
+                if let Some(f) = f {
+                    formula_out = Some(f);
                 }
             } else if !r.ctx.memory(|m| m.has_focus(r.id)) && !started {
                 clear_field_editor(ui, id);
@@ -877,7 +899,7 @@ fn number_field_impl(
             bind = Some(BindEvent::Open(rect.left_bottom()));
         }
     }
-    (out, bind)
+    (out, bind, formula_out)
 }
 
 /// The width a text label takes at the start of a field `field_w` wide: the label as drawn plus
@@ -992,6 +1014,10 @@ pub(crate) fn number_draft(ui: &Ui, id: Id, value: f64) -> Option<f64> {
 }
 
 fn finish_number_edit(ui: &mut Ui, id: Id, text: &str, value: Option<f64>, suffix: &str, empty: Empty<'_>) -> Option<Edit> {
+    finish_number_or_formula(ui, id, text, value, suffix, empty).0
+}
+
+fn finish_number_or_formula(ui: &mut Ui, id: Id, text: &str, value: Option<f64>, suffix: &str, empty: Empty<'_>) -> (Option<Edit>, Option<String>) {
     // An unchanged (possibly rounded) display is never written back. A Cmd/Ctrl-begun edit
     // retyped as it was still applies the value to the other sides of a padding field.
     let changed = ui.data(|d| {
@@ -999,7 +1025,14 @@ fn finish_number_edit(ui: &mut Ui, id: Id, text: &str, value: Option<f64>, suffi
             || (d.get_temp::<bool>(id.with("cmdstart")) == Some(true) && d.get_temp::<bool>(id.with("edited")) == Some(true))
     });
     clear_field_editor(ui, id);
-    changed.then(|| typed_number(text, value, suffix, empty)).flatten()
+    if !changed {
+        return (None, None);
+    }
+    match typed_number(text, value, suffix, empty) {
+        Some(e) => (Some(e), None),
+        None if text.contains('{') || text.contains('}') => (None, Some(text.trim().to_string())),
+        None => (None, None),
+    }
 }
 
 /// Commit the focused number field when a press lands outside it, before the click's handler can
@@ -1196,6 +1229,91 @@ pub fn combo_field(ui: &mut Ui, id: Id, value: &str, width: f32, options: &[Stri
             }
         }
     });
+    out
+}
+
+/// An editable text field for a variable formula (such as `{radius/control} + 4`), showing an
+/// optional dim `badge` (`= 12`) at its right while idle. Starts editing on click, Enter/Space or
+/// direct typing while focused; Escape cancels and restores focus to the field; Enter or focus
+/// loss returns the committed text.
+pub fn formula_field(ui: &mut Ui, id: Id, value: &str, badge: Option<&str>, width: f32, name: &str, tooltip: &str) -> Option<String> {
+    cancel_retargeted_field_save(ui, id);
+    let t = Tokens::get(ui.ctx());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
+    let editing_id = id.with("editing");
+    let owner_id = id.with("owner_sel");
+    let (mut editing, cur_snap) = sync_text_field_owner(ui, id, value);
+    let resp = ui.interact(rect, id.with("click"), field_sense(editing.is_some()));
+    let a11y_value = match badge {
+        Some(b) => format!("{value} {b}"),
+        None => value.to_string(),
+    };
+    a11y::text(&resp, name, &a11y_value);
+    a11y::ring_around(ui, rect, &resp);
+    ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
+    if editing.is_some() {
+        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.focus), StrokeKind::Inside);
+    } else if resp.hovered() {
+        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
+    }
+    let on_field = ui.memory(|m| m.has_focus(resp.id));
+    let typed_now = editing.is_none() && on_field && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_))));
+    let started = editing.is_none() && (resp.clicked() || typed_now);
+    if started {
+        editing = Some(if typed_now { String::new() } else { value.to_string() });
+        ui.data_mut(|d| {
+            d.insert_temp(editing_id, editing.clone().unwrap_or_default());
+            if let Some(ref s) = cur_snap {
+                d.insert_temp(owner_id, s.clone());
+            }
+            d.insert_temp(id.with("owner_text"), value.to_string());
+        });
+        ui.memory_mut(|m| m.request_focus(id.with("te")));
+        if !typed_now {
+            select_all_next(ui, id.with("te"), value);
+        }
+    }
+    let mut out = None;
+    match editing {
+        Some(mut text) => {
+            let r = field_editor(ui, rect, id.with("te"), &mut text, "", false);
+            a11y::text(&r, name, &text);
+            a11y::own_focus(&r);
+            keep_focus(&r, started);
+            crate::shortcuts::release_field_for_save(&r);
+            let enter = !started && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc {
+                a11y::spend_escape(ui);
+                clear_field_editor(ui, id);
+                ui.memory_mut(|m| m.request_focus(resp.id));
+            } else if r.lost_focus() || enter {
+                out = Some(text);
+                clear_field_editor(ui, id);
+            } else if !r.ctx.memory(|m| m.has_focus(r.id)) && !started {
+                clear_field_editor(ui, id);
+            } else {
+                ui.data_mut(|d| d.insert_temp(editing_id, text));
+            }
+        }
+        None => {
+            let mut right_pad = 8.0;
+            if let Some(b) = badge {
+                let bw = ui.painter().layout_no_wrap(b.to_string(), regular(11.0), t.text_secondary).size().x;
+                if rect.width() - bw >= 64.0 {
+                    ui.painter().text(pos2(rect.max.x - 8.0, rect.center().y), Align2::RIGHT_CENTER, b, regular(11.0), t.text_secondary);
+                    right_pad = bw + 14.0;
+                }
+            }
+            let avail = (rect.width() - 8.0 - right_pad).max(0.0);
+            let fitted = elide(ui, value, avail);
+            let clip = Rect::from_min_max(pos2(rect.min.x + 8.0, rect.min.y), pos2((rect.max.x - right_pad).max(rect.min.x + 8.0), rect.max.y));
+            ui.painter().with_clip_rect(clip).text(pos2(rect.min.x + 8.0, rect.center().y), Align2::LEFT_CENTER, &fitted, regular(11.0), t.text);
+            if !tooltip.is_empty() {
+                resp.on_hover_text(tooltip);
+            }
+        }
+    }
     out
 }
 

@@ -1379,3 +1379,86 @@ fn a_one_sided_border_is_hit_across_its_width() {
     assert_eq!(hit(50.0, 50.0), Some(r));
     assert_eq!(hit(1.0, 59.0), None);
 }
+
+#[test]
+fn number_calculations_follow_modes_aliases_and_composition() {
+    let num_var = |id: &str, name: &str, values: &[(&str, VariableValue)]| Variable {
+        id: id.into(),
+        name: name.into(),
+        collection: "c1".into(),
+        kind: VariableType::Number,
+        values: values.iter().map(|(m, v)| ((*m).into(), v.clone())).collect(),
+        description: String::new(),
+        scopes: None,
+        hidden_from_publishing: false,
+        extends: None,
+        overrides: Default::default(),
+        code_syntax: Default::default(),
+    };
+    let nvar = |id: &str| NumberOperand::Variable { variable: id.into() };
+    let nlit = |x: f64| NumberOperand::Literal { literal: x };
+    let calc = |op, left, right| VariableValue::NumberCalc { op, left, right };
+
+    let mut v = Variables::default();
+    v.collections.push(Collection {
+        id: "c1".into(),
+        name: "Radius".into(),
+        modes: vec![Mode { id: "compact".into(), name: "Compact".into() }, Mode { id: "comfy".into(), name: "Comfy".into() }],
+        extends: None,
+    });
+    v.variables.push(num_var("control", "radius/control", &[("compact", VariableValue::Number(8.0)), ("comfy", VariableValue::Number(12.0))]));
+    v.variables.push(num_var("pad", "space/pad", &[("compact", VariableValue::Number(2.0)), ("comfy", VariableValue::Number(4.0))]));
+    v.variables.push(num_var("alias_ctrl", "radius/alias", &[("compact", VariableValue::Alias("control".into()))]));
+    v.variables.push(num_var("focus", "radius/focus", &[("compact", calc(NumberCalcOp::Add, nvar("control"), nlit(4.0)))]));
+    v.variables.push(num_var("inner", "radius/inner", &[("compact", calc(NumberCalcOp::Sub, nvar("focus"), nvar("pad")))]));
+    v.variables.push(num_var("double", "radius/double", &[("compact", calc(NumberCalcOp::Mul, nvar("alias_ctrl"), nlit(2.0)))]));
+    v.variables.push(num_var("half", "radius/half", &[("compact", calc(NumberCalcOp::Div, nvar("control"), nlit(2.0)))]));
+    v.variables.push(num_var(
+        "zero_div",
+        "radius/bad",
+        &[("compact", calc(NumberCalcOp::Div, nvar("control"), nlit(2.0))), ("comfy", calc(NumberCalcOp::Div, nvar("control"), nlit(0.0)))],
+    ));
+    v.variables.push(num_var("zero_alias", "radius/bad-alias", &[("compact", VariableValue::Alias("zero_div".into()))]));
+
+    let mode = |m: Option<&str>| -> std::collections::BTreeMap<String, String> {
+        m.map(|m| std::collections::BTreeMap::from([("c1".to_string(), m.to_string())])).unwrap_or_default()
+    };
+    let resolve_num = |id: &str, m: Option<&str>| match v.resolve(id, &mode(m)) {
+        Some(VariableValue::Number(x)) => Some(x),
+        None => None,
+        other => panic!("{id} resolved to {other:?}"),
+    };
+    assert_eq!(resolve_num("focus", None), Some(12.0));
+    assert_eq!(resolve_num("focus", Some("comfy")), Some(16.0));
+    assert_eq!(resolve_num("inner", None), Some(10.0));
+    assert_eq!(resolve_num("inner", Some("comfy")), Some(12.0));
+    assert_eq!(resolve_num("double", None), Some(16.0));
+    assert_eq!(resolve_num("double", Some("comfy")), Some(24.0));
+    assert_eq!(resolve_num("half", None), Some(4.0));
+    assert_eq!(resolve_num("half", Some("comfy")), Some(6.0));
+    assert_eq!(resolve_num("zero_div", Some("compact")), Some(4.0));
+    assert_eq!(resolve_num("zero_div", Some("comfy")), None, "divide by zero returns None");
+
+    // Flattener marks a calculation that fails in any mode (and aliases to it) unreferenceable.
+    let fl = v.flattener();
+    let alias_var = v.get_by_id("zero_alias").unwrap();
+    let alias_val = alias_var.value_or_first("compact").unwrap();
+    assert_eq!(fl.value(alias_var, "compact", alias_val), Some(VariableValue::Number(4.0)));
+    assert_eq!(fl.value(alias_var, "comfy", alias_val), None);
+
+    // Display formatting and references.
+    let focus_val = &v.get_by_id("focus").unwrap().values["compact"];
+    assert_eq!(focus_val.display_with(&|id| v.get_by_id(id).unwrap().name.clone()), "{radius/control} + 4");
+    let double_val = &v.get_by_id("double").unwrap().values["compact"];
+    assert_eq!(double_val.display_with(&|id| v.get_by_id(id).unwrap().name.clone()), "{radius/alias} × 2");
+    assert_eq!(v.get_by_id("inner").unwrap().values["compact"].references(), vec!["focus", "pad"]);
+    assert_eq!(focus_val.type_of(), None);
+
+    // Crafted cycles, overflow, negative zero, and the 32-variable limit terminate cleanly.
+    assert_eq!(NumberCalcOp::Mul.eval(0.0, -1.0).map(f64::to_bits), Some(0.0_f64.to_bits()));
+    assert_eq!(NumberCalcOp::Mul.eval(1e308, 10.0), None);
+    assert_eq!(NumberCalcOp::Div.eval(1.0, -0.0), None);
+    v.variables.push(num_var("loop1", "loop1", &[("compact", calc(NumberCalcOp::Add, nvar("loop2"), nlit(1.0)))]));
+    v.variables.push(num_var("loop2", "loop2", &[("compact", calc(NumberCalcOp::Add, nvar("loop1"), nlit(1.0)))]));
+    assert_eq!(v.resolve("loop1", &Default::default()), None);
+}

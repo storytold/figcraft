@@ -120,6 +120,107 @@ pub enum VariableValue {
         to: ColorOperand,
         t: f32,
     },
+    /// A binary arithmetic operation (`+`, `-`, `×`, `÷`) over two number operands, evaluated when
+    /// read so it follows its operands across modes, aliases and other calculations.
+    NumberCalc {
+        op: NumberCalcOp,
+        left: NumberOperand,
+        right: NumberOperand,
+    },
+}
+
+/// Arithmetic operation of a [`VariableValue::NumberCalc`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NumberCalcOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl NumberCalcOp {
+    /// Wire identifier used by `variable.create` and `variable.set`.
+    pub fn id(self) -> &'static str {
+        match self {
+            NumberCalcOp::Add => "add",
+            NumberCalcOp::Sub => "sub",
+            NumberCalcOp::Mul => "mul",
+            NumberCalcOp::Div => "div",
+        }
+    }
+
+    /// Operator symbol shown in formulas (`{radius/control} + 4`, `{space/base} × 2`).
+    pub fn symbol(self) -> &'static str {
+        match self {
+            NumberCalcOp::Add => "+",
+            NumberCalcOp::Sub => "-",
+            NumberCalcOp::Mul => "×",
+            NumberCalcOp::Div => "÷",
+        }
+    }
+
+    /// Parse an operator name or symbol (`add`/`+`, `sub`/`subtract`/`-`/`−`, `mul`/`multiply`/`*`/`×`,
+    /// `div`/`divide`/`/`/`÷`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "add" | "+" => Some(NumberCalcOp::Add),
+            "sub" | "subtract" | "-" | "−" => Some(NumberCalcOp::Sub),
+            "mul" | "multiply" | "*" | "×" => Some(NumberCalcOp::Mul),
+            "div" | "divide" | "/" | "÷" => Some(NumberCalcOp::Div),
+            _ => None,
+        }
+    }
+
+    /// Apply the operation to two finite numbers; `None` on non-finite inputs, division by zero, or
+    /// overflow. `-0.0` is normalised to `0.0`.
+    pub fn eval(self, a: f64, b: f64) -> Option<f64> {
+        if !a.is_finite() || !b.is_finite() {
+            return None;
+        }
+        let out = match self {
+            NumberCalcOp::Add => a + b,
+            NumberCalcOp::Sub => a - b,
+            NumberCalcOp::Mul => a * b,
+            NumberCalcOp::Div => {
+                if b == 0.0 {
+                    return None;
+                }
+                a / b
+            }
+        };
+        if !out.is_finite() {
+            return None;
+        }
+        Some(if out == 0.0 { 0.0 } else { out })
+    }
+}
+
+/// One operand of a number calculation: a variable (resolved when read, so it follows its own
+/// modes, aliases and calculations) or a fixed number. Tagged by key, matching [`ColorOperand`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NumberOperand {
+    Variable { variable: VariableId },
+    Literal { literal: f64 },
+}
+
+impl NumberOperand {
+    /// The variable it reads, if it reads one.
+    pub fn variable(&self) -> Option<&VariableId> {
+        match self {
+            NumberOperand::Variable { variable } => Some(variable),
+            NumberOperand::Literal { .. } => None,
+        }
+    }
+
+    /// The variable id it reads, for a remap (library import and swap re-point ids).
+    pub fn variable_mut(&mut self) -> Option<&mut VariableId> {
+        match self {
+            NumberOperand::Variable { variable } => Some(variable),
+            NumberOperand::Literal { .. } => None,
+        }
+    }
 }
 
 /// One operand of a colour calculation: a variable (resolved when read, so it follows its own modes,
@@ -163,8 +264,8 @@ impl VariableValue {
     }
 
     /// The type this value has on its own, which a typed literal needs. None for references
-    /// (aliases and colour calculations): what they read may be missing or loop, so only
-    /// resolving them gives a type, and an expression can't take one as a literal.
+    /// (aliases and calculations): what they read may be missing or loop, so only resolving them
+    /// gives a type, and an expression can't take one as a literal.
     pub fn type_of(&self) -> Option<VariableType> {
         match self {
             VariableValue::Color(_) => Some(VariableType::Color),
@@ -172,12 +273,12 @@ impl VariableValue {
             VariableValue::String(_) => Some(VariableType::String),
             VariableValue::Boolean(_) => Some(VariableType::Boolean),
             VariableValue::Easing(_) => Some(VariableType::Easing),
-            VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => None,
+            VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => None,
         }
     }
     /// The value on one line, as the panel shows it: `→ id` for an alias, `α 50% · id` and
-    /// `from + to @ 40%` for colour calculations, variables by id ([`Self::display_with`] names
-    /// them).
+    /// `from + to @ 40%` for colour calculations, `{id} + 4` for number calculations, variables by
+    /// id ([`Self::display_with`] names them).
     pub fn display(&self) -> String {
         self.display_with(&|id| id.to_string())
     }
@@ -191,6 +292,10 @@ impl VariableValue {
             // As the panel shows a colour (no `#`), with alpha digits when it isn't opaque.
             ColorOperand::Literal { literal } => literal.to_css_hex().trim_start_matches('#').to_string(),
         };
+        let num_operand = |op: &NumberOperand| match op {
+            NumberOperand::Variable { variable } => format!("{{{}}}", name(variable)),
+            NumberOperand::Literal { literal } => crate::text::trim_num(*literal),
+        };
         match self {
             VariableValue::Color(c) => c.to_hex(),
             VariableValue::Number(n) => crate::text::trim_num(*n),
@@ -200,6 +305,7 @@ impl VariableValue {
             VariableValue::Alias(a) => format!("→ {}", name(a)),
             VariableValue::ColorAlpha { variable, opacity } => format!("α {}% · {}", percent(*opacity), name(variable)),
             VariableValue::ColorMix { from, to, t } => format!("{} + {} @ {}%", operand(from), operand(to), percent(*t)),
+            VariableValue::NumberCalc { op, left, right } => format!("{} {} {}", num_operand(left), op.symbol(), num_operand(right)),
         }
     }
 
@@ -210,6 +316,7 @@ impl VariableValue {
             VariableValue::Alias(a) => vec![a],
             VariableValue::ColorAlpha { variable, .. } => vec![variable],
             VariableValue::ColorMix { from, to, .. } => from.variable().into_iter().chain(to.variable()).collect(),
+            VariableValue::NumberCalc { left, right, .. } => left.variable().into_iter().chain(right.variable()).collect(),
             _ => Vec::new(),
         }
     }
@@ -220,6 +327,7 @@ impl VariableValue {
             VariableValue::Alias(a) => vec![a],
             VariableValue::ColorAlpha { variable, .. } => vec![variable],
             VariableValue::ColorMix { from, to, .. } => from.variable_mut().into_iter().chain(to.variable_mut()).collect(),
+            VariableValue::NumberCalc { left, right, .. } => left.variable_mut().into_iter().chain(right.variable_mut()).collect(),
             _ => Vec::new(),
         }
     }
@@ -417,13 +525,13 @@ impl Variables {
     pub const RESOLVE_LIMIT: usize = 32;
 
     /// Resolve `id` in `modes` (collection → chosen mode; default mode otherwise), following aliases
-    /// and evaluating colour calculations (bounded, cycles and over-deep graphs return None).
+    /// and evaluating variable calculations (bounded, cycles and over-deep graphs return None).
     pub fn resolve(&self, id: &str, modes: &BTreeMap<CollectionId, ModeId>) -> Option<VariableValue> {
         self.resolve_memo(id, modes, &mut BTreeMap::new())
     }
 
-    /// `val`, a value of `var` shown in `mode`, as a format without colour calculations writes it:
-    /// a calculation becomes the colour it evaluates to there (other collections in their default
+    /// `val`, a value of `var` shown in `mode`, as a format without variable calculations writes it:
+    /// a calculation becomes the plain value it evaluates to there (other collections in their default
     /// modes), anything else stays as given. None: the calculation doesn't resolve.
     pub fn flattened(&self, var: &Variable, mode: &str, val: &VariableValue) -> Option<VariableValue> {
         self.flattened_as(&var.id, &var.collection, mode, val)
@@ -432,7 +540,7 @@ impl Variables {
     /// [`Self::flattened`] for a value of variable `id` in `collection`, which need not exist yet.
     pub fn flattened_as(&self, id: &str, collection: &str, mode: &str, val: &VariableValue) -> Option<VariableValue> {
         match val {
-            VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => {
+            VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => {
                 // `id` is in flight from the start, so a calculation that reads it back resolves to
                 // nothing, as it would through `resolve`.
                 let mut done = BTreeMap::from([(id.to_string(), None)]);
@@ -524,6 +632,11 @@ impl Variables {
                 let b = self.operand_color(to, modes, done)?;
                 Some(VariableValue::Color(mix_colors(&a, &b, *t)))
             }
+            VariableValue::NumberCalc { op, left, right } => {
+                let a = self.operand_number(left, modes, done)?;
+                let b = self.operand_number(right, modes, done)?;
+                Some(VariableValue::Number(op.eval(a, b)?))
+            }
             other => Some(other.clone()),
         }
     }
@@ -539,6 +652,22 @@ impl Variables {
             ColorOperand::Literal { literal } => Some(literal.sanitized()),
             ColorOperand::Variable { variable } => match self.resolve_memo(variable, modes, done)? {
                 VariableValue::Color(c) => Some(c),
+                _ => None,
+            },
+        }
+    }
+
+    /// A number operand: a finite literal, or a variable that must itself resolve to a finite number.
+    fn operand_number(
+        &self,
+        op: &NumberOperand,
+        modes: &BTreeMap<CollectionId, ModeId>,
+        done: &mut BTreeMap<String, Option<VariableValue>>,
+    ) -> Option<f64> {
+        match op {
+            NumberOperand::Literal { literal } => literal.is_finite().then_some(*literal),
+            NumberOperand::Variable { variable } => match self.resolve_memo(variable, modes, done)? {
+                VariableValue::Number(x) if x.is_finite() => Some(x),
                 _ => None,
             },
         }

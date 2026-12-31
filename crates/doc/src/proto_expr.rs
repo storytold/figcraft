@@ -252,7 +252,8 @@ fn as_text(v: &VariableValue) -> Option<String> {
         | VariableValue::Easing(_)
         | VariableValue::Alias(_)
         | VariableValue::ColorAlpha { .. }
-        | VariableValue::ColorMix { .. } => None,
+        | VariableValue::ColorMix { .. }
+        | VariableValue::NumberCalc { .. } => None,
     }
 }
 

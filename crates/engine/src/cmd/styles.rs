@@ -176,21 +176,21 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "variable.create",
             "Create variable",
-            "{collection, name, type: color|number|string|boolean|easing, value (default mode) | values {modeName: value}, description?}  an easing value is written as an interaction's easing (linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}; proto.interaction.bind binds one to an interaction); a value may also be {alias: variable} (same type); a colour value may also be {alpha: {variable, opacity 0..1}} (that variable's colour with its alpha replaced by the opacity) or {mix: {from, to, t}} (operands {variable: variable} or {literal: colour}; t is 0..1, 0 gives from and 1 to; blended per channel over the stored values, in the document's colour profile, including alpha; converting the profile keeps a mix's ends exact and moves its colours in between slightly), each alone in its object",
+            "{collection, name, type: color|number|string|boolean|easing, value (default mode) | values {modeName: value}, description?}  an easing value is written as an interaction's easing (linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}; proto.interaction.bind binds one to an interaction); a value may also be {alias: variable} (same type); a colour value may also be {alpha: {variable, opacity 0..1}} (that variable's colour with its alpha replaced by the opacity) or {mix: {from, to, t}} (operands {variable: variable} or {literal: colour}; t is 0..1, 0 gives from and 1 to; blended per channel over the stored values, in the document's colour profile, including alpha; converting the profile keeps a mix's ends exact and moves its colours in between slightly); a number value may also be {calc: {op: add|sub|mul|div, args: [{variable: variable} | {literal: number}, …]}} (two operands; follows its sources in every mode and through aliases), each alone in its object",
             true,
             var_create
         ),
         spec!(
             "variable.set",
             "Set variable value",
-            "{variable, mode? (name or id; default first), value (an easing variable's as in variable.create) | {alias: variable} (same type, no loops) | {alpha} | {mix} (colour variables; shapes as in variable.create; no loops)}",
+            "{variable, mode? (name or id; default first), value (an easing variable's as in variable.create) | {alias: variable} (same type, no loops) | {alpha} | {mix} (colour variables; shapes as in variable.create; no loops) | {calc} (number variables; shape as in variable.create; no loops)}",
             true,
             var_set
         ),
         spec!(
             "variable.delete",
             "Delete variable",
-            "{variable} (bound layers keep their values; variables aliasing it take its values; colour calculations reading it keep the colour they show)",
+            "{variable} (bound layers keep their values; variables aliasing it take its values; calculations reading it keep the values they show)",
             true,
             |s, p| {
                 let v = req_string("variable.delete", p, "variable")?;
@@ -1273,15 +1273,19 @@ fn set_modes(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
-/// A `value`/`values` entry of `kind`: a plain value of that type, `{alias: variable}`, or (colour
-/// variables) an `{alpha}`/`{mix}` calculation. An alias stays a name here — the caller binds it to
-/// an id; a calculation binds its own operands as they are checked. `for_id` is the variable being
-/// set when it already exists (a calculation may not lead back to it).
+/// A `value`/`values` entry of `kind`: a plain value of that type, `{alias: variable}`, (colour
+/// variables) an `{alpha}`/`{mix}` calculation, or (number variables) a `{calc}` calculation. An
+/// alias stays a name here — the caller binds it to an id; a calculation binds its own operands as
+/// they are checked. `for_id` is the variable being set when it already exists (a calculation may
+/// not lead back to it).
 fn var_value(cmd: &str, vars: &Variables, kind: VariableType, for_id: Option<&VariableId>, v: &Value) -> Result<VariableValue> {
-    // Calculations first: they refuse sibling keys, so `{alias, alpha}` is an error rather than
-    // quietly one of the two.
+    // Calculations first: they refuse sibling keys, so `{alias, alpha}` or `{alias, calc}` is an
+    // error rather than quietly one of the two.
     if v.get("alpha").is_some() || v.get("mix").is_some() {
         return super::variables::colour_calc(cmd, vars, kind, for_id, v);
+    }
+    if v.get("calc").is_some() {
+        return super::variables::number_calc(cmd, vars, kind, for_id, v);
     }
     if let Some(a) = v.get("alias").and_then(Value::as_str) {
         return Ok(VariableValue::Alias(a.to_string()));
@@ -1833,7 +1837,11 @@ fn apply_bindings_matching(doc: &mut Document, only: Option<&std::collections::B
                 VariableValue::String(x) => json!(x),
                 VariableValue::Boolean(b) => json!(b),
                 // Resolved values are plain, so these never occur here; no layer field takes an easing.
-                VariableValue::Easing(_) | VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => continue,
+                VariableValue::Easing(_)
+                | VariableValue::Alias(_)
+                | VariableValue::ColorAlpha { .. }
+                | VariableValue::ColorMix { .. }
+                | VariableValue::NumberCalc { .. } => continue,
             };
             sets.insert(field, jv);
         }

@@ -6,8 +6,8 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use figcraft_doc::{
-    CODE_PLATFORMS, Collection, CollectionId, ColorOperand, Document, ModeId, NodeId, NodeKind, Variable, VariableId, VariableType, VariableValue,
-    Variables, normalize_scopes, scope_known,
+    CODE_PLATFORMS, Collection, CollectionId, ColorOperand, Document, ModeId, NodeId, NodeKind, NumberCalcOp, NumberOperand, Variable, VariableId,
+    VariableType, VariableValue, Variables, normalize_scopes, scope_known,
 };
 use serde_json::{Value, json};
 
@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "variable.copy",
             "Copy variables",
-            "{variables [ids or names, in the order to paste them]}  → {text}: the variables (name, type, description and the value each mode shows, aliases and colour calculations resolved) as text that variable.paste reads, in this file or another",
+            "{variables [ids or names, in the order to paste them]}  → {text}: the variables (name, type, description and the value each mode shows, aliases and calculations resolved) as text that variable.paste reads, in this file or another",
             false,
             copy_variables
         ),
@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "variable.deleteCollection",
             "Delete collection",
-            "{collection} (with its variables; bound layers keep their values; variables elsewhere aliasing them take their values and colour calculations reading them keep the colour they show)",
+            "{collection} (with its variables; bound layers keep their values; variables elsewhere aliasing them take their values and calculations reading them keep the values they show)",
             true,
             delete_collection
         ),
@@ -297,7 +297,7 @@ fn plain_value(v: &VariableValue) -> Option<Value> {
         VariableValue::String(t) => Some(json!(t)),
         VariableValue::Boolean(b) => Some(json!(b)),
         VariableValue::Easing(e) => serde_json::to_value(e).ok(),
-        VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => None,
+        VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => None,
     }
 }
 
@@ -923,17 +923,89 @@ pub(crate) fn colour_calc(cmd: &str, vars: &Variables, kind: VariableType, for_i
     }
 }
 
-/// A calculation whose operands all exist can still read more variables than one resolve may (a
-/// mix of two long alias chains): refused when it is set, rather than left showing nothing. It is
-/// checked in `mode` with every other collection in its default mode, the modes exports write it
-/// in; another mode of a collection it reads, or a later change to what it reads, can still take
-/// it past the limit, as an alias chain can.
+/// `{"calc": {"op": "add"|"sub"|"mul"|"div", "args": [operand, operand]}}`: a number derived from
+/// two operands (`{variable: name-or-id}` or `{literal: number}`), checked the moment it is set
+/// (unknown operand, non-number operand, bad op/args, a reference back to the variable being
+/// defined). Names bind to ids here, matching [`colour_calc`].
+pub(crate) fn number_calc(cmd: &str, vars: &Variables, kind: VariableType, for_id: Option<&VariableId>, v: &Value) -> Result<VariableValue> {
+    if kind != VariableType::Number {
+        return Err(bad(cmd, "number calculations only fit number variables"));
+    }
+    let obj = v.as_object().filter(|o| o.len() == 1).ok_or_else(|| bad(cmd, "a number calculation is {calc: …} on its own"))?;
+    let c = obj
+        .get("calc")
+        .and_then(Value::as_object)
+        .filter(|c| c.keys().all(|k| k == "op" || k == "args"))
+        .ok_or_else(|| bad(cmd, "calc: {op, args}"))?;
+    let op = c.get("op").and_then(Value::as_str).and_then(NumberCalcOp::parse).ok_or_else(|| bad(cmd, "`op` must be add, sub, mul or div"))?;
+    let args = c
+        .get("args")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() == 2)
+        .ok_or_else(|| bad(cmd, "`args` must be two operands: [{variable: …} or {literal: number}, …]"))?;
+    let left = number_operand(cmd, vars, for_id, &args[0])?;
+    let right = number_operand(cmd, vars, for_id, &args[1])?;
+    Ok(VariableValue::NumberCalc { op, left, right })
+}
+
+/// A calculation whose operands all exist can still fail to resolve (a mix of two long alias
+/// chains past the 32-variable limit, a divide by zero, or arithmetic overflow): refused when it is
+/// set, rather than left showing nothing. It is checked in `mode` with every other collection in
+/// its default mode, the modes exports write it in; another mode of a collection it reads, or a
+/// later change to what it reads, can still take it past the limit or to zero, as an alias chain
+/// can.
 pub(crate) fn check_resolves(cmd: &str, vars: &Variables, id: &str, collection: &str, mode: &str, val: &VariableValue) -> Result<()> {
-    let calc = matches!(val, VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. });
-    if calc && vars.flattened_as(id, collection, mode, val).is_none() {
-        return Err(bad(cmd, format!("the colour calculation reads more than {} variables", Variables::RESOLVE_LIMIT)));
+    match val {
+        VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => {
+            if vars.flattened_as(id, collection, mode, val).is_none() {
+                return Err(bad(cmd, format!("the colour calculation reads more than {} variables", Variables::RESOLVE_LIMIT)));
+            }
+        }
+        VariableValue::NumberCalc { op, right, .. } => {
+            if *op == NumberCalcOp::Div && matches!(right, NumberOperand::Literal { literal } if *literal == 0.0) {
+                return Err(bad(cmd, "the number calculation divides by zero"));
+            }
+            if vars.flattened_as(id, collection, mode, val).is_none() {
+                if *op == NumberCalcOp::Div
+                    && let NumberOperand::Variable { variable } = right
+                    && let Some(VariableValue::Number(x)) =
+                        vars.resolve(variable, &std::collections::BTreeMap::from([(collection.to_string(), mode.to_string())]))
+                    && x == 0.0
+                {
+                    return Err(bad(cmd, "the number calculation divides by zero"));
+                }
+                return Err(bad(
+                    cmd,
+                    format!("the number calculation doesn't resolve to a finite number (or reads more than {} variables)", Variables::RESOLVE_LIMIT),
+                ));
+            }
+        }
+        _ => {}
     }
     Ok(())
+}
+
+/// A number calculation operand given by name: an existing number variable, never one that leads
+/// back to the variable being set. Returns its id.
+fn num_calc_operand(cmd: &str, vars: &Variables, for_id: Option<&VariableId>, name: &str) -> Result<VariableId> {
+    reference_target(vars, vars.get(name), VariableType::Number, for_id).map_err(|e| match e {
+        TargetError::Missing => bad(cmd, format!("no variable `{name}` to calculate from")),
+        TargetError::Kind(k) => bad(cmd, format!("number calculations take number variables: `{name}` is a {} one", k.id())),
+        TargetError::Loop => bad(cmd, "the number calculation would refer back to itself"),
+    })
+}
+
+/// A number calculation operand: `{variable: name-or-id}` or `{literal: number}` (strict JSON
+/// number, finite; `-0.0` stored as `0.0`).
+fn number_operand(cmd: &str, vars: &Variables, for_id: Option<&VariableId>, v: &Value) -> Result<NumberOperand> {
+    let shape = || bad(cmd, "calc operands are {variable: …} or {literal: number}");
+    let o = v.as_object().filter(|o| o.len() == 1).ok_or_else(shape)?;
+    if let Some(var) = o.get("variable") {
+        let name = var.as_str().ok_or_else(shape)?;
+        return Ok(NumberOperand::Variable { variable: num_calc_operand(cmd, vars, for_id, name)? });
+    }
+    let x = o.get("literal").ok_or_else(shape)?.as_f64().filter(|x| x.is_finite()).ok_or_else(|| bad(cmd, "calc literal must be a finite number"))?;
+    Ok(NumberOperand::Literal { literal: if x == 0.0 { 0.0 } else { x } })
 }
 
 /// `obj[key]` as a number from 0 to 1. Strict, unlike `fraction_of` (which reads numbers past 1 as

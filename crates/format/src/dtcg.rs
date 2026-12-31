@@ -28,7 +28,7 @@ const REM_PX: f64 = 16.0;
 /// (a collection without it, and every collection when `None`, in its default mode) and every
 /// mode's value is listed under `$extensions`. Colours are in `profile`, the file's colour profile.
 /// `unitless`: a number variable written as a plain number rather than a px dimension (opacity,
-/// font weight). Colour calculations are written as the colour they show; the warnings name what
+/// font weight). Variable calculations are written as the value they show; the warnings name what
 /// was left out.
 pub fn export(
     vars: &Variables,
@@ -87,6 +87,9 @@ pub fn export(
             let mut ext = Map::new();
             if c.modes.len() > 1 {
                 let modes: Map<String, Value> = c.modes.iter().filter_map(|m| Some((m.name.clone(), value_in(m)?))).collect();
+                if modes.len() < c.modes.len() {
+                    warnings.push(format!("`{}` was left out in one or more modes: it has no value that resolves", v.name));
+                }
                 ext.insert("modes".into(), Value::Object(modes));
             }
             if let Some(scopes) = &v.scopes {
@@ -142,7 +145,7 @@ fn insert(group: &mut Map<String, Value>, path: &[String], token: Value) -> bool
     true
 }
 
-/// A variable value as a token's `$value` (`None`: a colour calculation, which is flattened first).
+/// A variable value as a token's `$value` (`None`: a calculation, which is flattened first).
 fn token_value(vars: &Variables, val: &VariableValue, unitless: bool, profile: ColorProfile) -> Option<Value> {
     Some(match val {
         VariableValue::Color(c) => color_value(*c, profile),
@@ -157,7 +160,9 @@ fn token_value(vars: &Variables, val: &VariableValue, unitless: bool, profile: C
             let path: Vec<String> = std::iter::once(segment(&c.name)).chain(token_path(&t.name)).collect();
             json!(format!("{{{}}}", path.join(".")))
         }
-        VariableValue::Easing(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => return None,
+        VariableValue::Easing(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => {
+            return None;
+        }
     })
 }
 

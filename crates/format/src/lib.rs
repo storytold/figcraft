@@ -82,9 +82,9 @@ pub use craft_figcraft_format::{
 };
 #[cfg(test)]
 const JSON_LEVEL: i64 = 3;
-/// The export warning for colour calculations that resolve to nothing (an operand missing, or more
-/// than 32 variables to read), shared by the Penpot and `.fig` exports.
-pub(crate) const CALCULATIONS_LEFT_OUT: &str = "colour calculations that don't resolve were left out";
+/// The export warning for variable calculations that resolve to nothing (an operand missing, a
+/// divide by zero, or more than 32 variables to read), shared by the Penpot and `.fig` exports.
+pub(crate) const CALCULATIONS_LEFT_OUT: &str = "variable calculations that don't resolve were left out";
 
 /// One entry of a file's version history: a named snapshot of the document.
 #[derive(Clone, Debug)]

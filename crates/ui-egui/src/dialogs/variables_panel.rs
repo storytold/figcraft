@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 
 use egui::{Align2, Context, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
-use figcraft_doc::{Collection, ColorOperand, Document, PublishedLibrary, Variable, VariableType, VariableValue, Variables, scopes_for};
+use figcraft_doc::{
+    Collection, ColorOperand, Document, NumberCalcOp, PublishedLibrary, Variable, VariableType, VariableValue, Variables, scopes_for,
+};
 use figcraft_engine::cmd::variables::{alias_target, natural_cmp, tidy_name};
 use figcraft_engine::library;
 use serde_json::{Value, json};
@@ -2136,6 +2138,12 @@ fn value_cell(
         }
         return;
     }
+    // A number calculation shows its formula and resolved number inline; clicking or typing edits
+    // the formula directly (or replaces it with a plain number), and hover offers detach.
+    if matches!(val, VariableValue::NumberCalc { .. }) {
+        number_calc_cell(app, ui, view, (v, coll, mode), (id, val), (body, alias_btn, hovered));
+        return;
+    }
     if !editable {
         read_only_value(ui, val, body);
         return;
@@ -2176,11 +2184,12 @@ fn value_cell(
         }
         VariableValue::Number(x) => {
             let mut child = ui.new_child(UiBuilder::new().max_rect(body));
-            match widgets::number_field(&mut child, id.with("num"), Lead::None, Some(*x), "", body.width(), 1.0) {
-                Some(FieldEdit::Set(n)) => set(app, v, mode, json!(n)),
-                Some(FieldEdit::Scrub(n, done)) => {
+            match widgets::number_field_or_formula(&mut child, id.with("num"), Lead::None, Some(*x), body.width(), 1.0) {
+                Some(widgets::NumberOrFormula::Edit(FieldEdit::Set(n))) => set(app, v, mode, json!(n)),
+                Some(widgets::NumberOrFormula::Edit(FieldEdit::Scrub(n, done))) => {
                     crate::typography::live(app, "Edit variable", "variable.set", json!({"variable": v.id, "mode": mode, "value": n}), done)
                 }
+                Some(widgets::NumberOrFormula::Formula(text)) => apply_number_formula(app, view.vars, v, mode, &text),
                 None => {}
             }
         }
@@ -2204,11 +2213,209 @@ fn value_cell(
                 set(app, v, mode, json!(n));
             }
         }
-        VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => {}
+        VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => {}
     }
     if hovered && widgets::icon_button_at(ui, id.with("mkalias"), alias_btn, Icon::Variable, tr("Create alias")) {
         crate::variable_ui::open_alias(ui, &v.id, mode, v.kind, body.left_bottom());
     }
+}
+
+/// Render one `VariableValue::NumberCalc` cell: inline editable formula with resolved readout
+/// (`= 12`) and hover detach button, or a read-only display in library views.
+fn number_calc_cell(
+    app: &mut FigApp,
+    ui: &mut Ui,
+    view: &View,
+    (v, coll, mode): (&Variable, &Collection, &str),
+    (id, val): (Id, &VariableValue),
+    (body, alias_btn, hovered): (Rect, Rect, bool),
+) {
+    let reads: Vec<&str> = val.references().iter().filter_map(|id| view.vars.get_by_id(id)).map(|x| x.name.as_str()).collect();
+    let mut named: HashMap<&str, usize> = HashMap::new();
+    for x in view.vars.variables.iter().filter(|x| x.kind == VariableType::Number && reads.contains(&x.name.as_str())) {
+        *named.entry(x.name.as_str()).or_default() += 1;
+    }
+    let name = |id: &str| operand_name(view.vars, &named, id);
+    let formula = val.display_with(&name);
+    let shown = match view.vars.flattened(v, mode, val) {
+        Some(VariableValue::Number(x)) => Some(figcraft_doc::text::trim_num(x)),
+        _ => None,
+    };
+    let tip = match &shown {
+        Some(s) => format!("{formula} = {s}\n{}", tr("Calculated from other variables; it follows them")),
+        None => format!("{formula}\n{}", tr("Calculation doesn't resolve")),
+    };
+    if !view.editable() {
+        ui.interact(body, id.with("numcalc"), Sense::hover()).on_hover_text(tip);
+        let text = match &shown {
+            Some(s) => format!("{formula} = {s}"),
+            None => formula,
+        };
+        read_only_cell(ui, body, None, text, false);
+        return;
+    }
+    let mode_name = coll.modes.iter().find(|m| m.id == mode).map_or("", |m| m.name.as_str());
+    let cell_label = if mode_name.is_empty() { v.name.clone() } else { format!("{} · {mode_name}", v.name) };
+    let badge = match &shown {
+        Some(s) => format!("= {s}"),
+        None => "—".to_string(),
+    };
+    let mut child = ui.new_child(UiBuilder::new().max_rect(body));
+    if let Some(typed) = widgets::formula_field(&mut child, id.with("numcalc"), &formula, Some(&badge), body.width(), &cell_label, &tip) {
+        let trimmed = typed.trim();
+        if trimmed != formula.trim() {
+            if trimmed.contains('{') || trimmed.contains('}') {
+                apply_number_formula(app, view.vars, v, mode, trimmed);
+            } else if let Some(widgets::Typed::Value(n)) = widgets::parse(trimmed, false) {
+                set(app, v, mode, json!(n));
+            } else {
+                app.show_error(tr("Enter a number or a calculation like {radius/control} + 4").to_string());
+            }
+        }
+    }
+    if hovered {
+        detach(app, ui, view, v, coll, mode, (id.with("detach"), alias_btn), tr("Detach calculation"));
+    }
+}
+
+/// Parse a formula typed into a number variable's value field (e.g. `{radius/control} + 4`,
+/// `{space/base} * 2`, `100 - {offset}`) and apply it via `variable.set`.
+fn apply_number_formula(app: &mut FigApp, vars: &Variables, v: &Variable, mode: &str, text: &str) {
+    match parse_number_formula(text, vars, &v.collection) {
+        Ok(value) => set(app, v, mode, value),
+        Err(msg) => app.show_error(msg),
+    }
+}
+
+/// Parse `<operand> <op> <operand>` where each operand is `{variable}` or a finite number literal
+/// and `<op>` is one of `+`, `-`, `−`, `*`, `×`, `/`, `÷`. Variable names match ids, disambiguated
+/// `name (Collection)`, `Collection/name`, or plain variable names (preferring the current
+/// collection when two collections share a name).
+fn parse_number_formula(text: &str, vars: &Variables, current_collection: &str) -> Result<Value, String> {
+    let (left, rest) = parse_formula_operand(text, vars, current_collection)?;
+    let (op, rest) = parse_formula_op(rest).ok_or_else(|| tr("Enter a calculation like {radius/control} + 4 (operators: +, -, *, /)").to_string())?;
+    let (right, rest) = parse_formula_operand(rest, vars, current_collection)?;
+    if !rest.trim().is_empty() {
+        return Err(tr("A calculation takes two operands and one operator (+, -, *, /)").to_string());
+    }
+    Ok(json!({"calc": {"op": op.id(), "args": [left, right]}}))
+}
+
+fn parse_formula_op(s: &str) -> Option<(NumberCalcOp, &str)> {
+    let s = s.trim_start();
+    let ch = s.chars().next()?;
+    let op = match ch {
+        '+' => NumberCalcOp::Add,
+        '-' | '−' => NumberCalcOp::Sub,
+        '*' | '×' => NumberCalcOp::Mul,
+        '/' | '÷' => NumberCalcOp::Div,
+        _ => return None,
+    };
+    Some((op, &s[ch.len_utf8()..]))
+}
+
+fn parse_formula_operand<'a>(s: &'a str, vars: &Variables, current_collection: &str) -> Result<(Value, &'a str), String> {
+    let s = s.trim_start();
+    if let Some(after_open) = s.strip_prefix('{') {
+        let end = after_open.find('}').ok_or_else(|| tr("Close the variable name with }").to_string())?;
+        let raw = &after_open[..end];
+        let rest = &after_open[end + 1..];
+        let target = resolve_formula_var(vars, current_collection, raw)?;
+        return Ok((json!({"variable": target}), rest));
+    }
+    let mut i = 0;
+    if let Some(first) = s.chars().next()
+        && matches!(first, '+' | '-' | '−')
+    {
+        i += first.len_utf8();
+    }
+    let start = i;
+    let mut digits = String::new();
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    for (off, ch) in s[start..].char_indices() {
+        if ch.is_ascii_digit() {
+            saw_digit = true;
+            digits.push(ch);
+            i = start + off + ch.len_utf8();
+        } else if matches!(ch, '.' | ',') && !saw_dot {
+            saw_dot = true;
+            digits.push('.');
+            i = start + off + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !saw_digit {
+        return Err(tr("Enter a number or {variable} on each side of the operator").to_string());
+    }
+    let neg = s.starts_with('-') || s.starts_with('−');
+    let mut num: f64 = digits.parse().map_err(|_| tr("Enter a valid number").to_string())?;
+    if neg {
+        num = -num;
+    }
+    if !num.is_finite() {
+        return Err(tr("Enter a finite number").to_string());
+    }
+    if num == 0.0 {
+        num = 0.0;
+    }
+    // Optional `px` unit right after a literal (e.g. `{radius/control} + 4px`).
+    let mut rest = &s[i..];
+    let trimmed = rest.trim_start();
+    if let Some(after_px) = trimmed.strip_prefix("px").or_else(|| trimmed.strip_prefix("PX"))
+        && !after_px.starts_with(|c: char| c.is_ascii_alphabetic())
+    {
+        rest = after_px;
+    }
+    Ok((json!({"literal": num}), rest))
+}
+
+/// Resolve a variable reference written inside `{…}` in a number formula: exact id, disambiguated
+/// `name (Collection)`, plain name (preferring number variables and the current collection), or
+/// `Collection/name`. An unmatched name is returned verbatim so `variable.set` reports its
+/// standard missing-variable error.
+fn resolve_formula_var(vars: &Variables, current_collection: &str, raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(tr("Enter a variable name inside {…}").to_string());
+    }
+    if vars.get_by_id(name).is_some() {
+        return Ok(name.to_string());
+    }
+    if let Some((base, rest)) = name.rsplit_once(" (")
+        && let Some(coll_name) = rest.strip_suffix(')')
+    {
+        let mut by_coll: Vec<&Variable> =
+            vars.variables.iter().filter(|x| x.name == base && vars.collection_by_id(&x.collection).is_some_and(|c| c.name == coll_name)).collect();
+        if by_coll.len() > 1 {
+            by_coll.retain(|x| x.kind == VariableType::Number);
+        }
+        if let Some(found) = by_coll.first() {
+            return Ok(found.id.clone());
+        }
+    }
+    let matches: Vec<&Variable> = vars.variables.iter().filter(|x| x.name == name).collect();
+    let preferred: Vec<&Variable> = {
+        let nums: Vec<&Variable> = matches.iter().copied().filter(|x| x.kind == VariableType::Number).collect();
+        if !nums.is_empty() { nums } else { matches }
+    };
+    if preferred.len() == 1 {
+        return Ok(preferred[0].id.clone());
+    }
+    if preferred.len() > 1 {
+        let in_current: Vec<&Variable> = preferred.iter().copied().filter(|x| x.collection == current_collection).collect();
+        if in_current.len() == 1 {
+            return Ok(in_current[0].id.clone());
+        }
+        return Err(trf("More than one variable is named \"{name}\": add its collection in brackets", &[("name", &name)]));
+    }
+    let qualified: Vec<&Variable> =
+        vars.variables.iter().filter(|x| vars.collection_by_id(&x.collection).is_some_and(|c| format!("{}/{}", c.name, x.name) == name)).collect();
+    if qualified.len() == 1 {
+        return Ok(qualified[0].id.clone());
+    }
+    Ok(name.to_string())
 }
 
 /// The colour typed in a hex field that showed `was`: six digits (or a colour name) keep its
@@ -3025,5 +3232,48 @@ mod tests {
         let coll = &vars.collections[0];
         assert_eq!(drop_plan(vars, coll, &blue, "color", Some((find("color/red"), true))), None, "blue is already just below red");
         assert!(drop_plan(vars, coll, &blue, "color", Some((find("color/red"), false))).is_some(), "above red it moves");
+    }
+
+    #[test]
+    fn number_formula_parser_handles_operators_literals_and_disambiguation() {
+        let mut s = theme(&[("radius/control", 8.0), ("space/pad", 2.0), ("space/base", 4.0)]);
+        s.execute("variable.createCollection", &json!({"name": "Brand"})).unwrap();
+        s.execute("variable.create", &json!({"collection": "Brand", "name": "radius/control", "type": "number", "value": 16})).unwrap();
+        let vars = &s.doc().unwrap().variables;
+        let theme_id = &vars.collections[0].id;
+        let brand_id = &vars.collections[1].id;
+        let id_in = |coll: &str, name: &str| vars.variables.iter().find(|v| v.collection == coll && v.name == name).unwrap().id.clone();
+        let t_ctrl = id_in(theme_id, "radius/control");
+        let b_ctrl = id_in(brand_id, "radius/control");
+        let pad = id_in(theme_id, "space/pad");
+        let base = id_in(theme_id, "space/base");
+
+        // Standard add with slash in variable name; prefers current collection on duplicate name.
+        assert_eq!(
+            super::parse_number_formula("{radius/control} + 4", vars, theme_id).unwrap(),
+            json!({"calc": {"op": "add", "args": [{"variable": t_ctrl}, {"literal": 4.0}]}})
+        );
+        // Disambiguated `name (Collection)` picks the other collection's variable.
+        assert_eq!(
+            super::parse_number_formula("{radius/control (Brand)} - {space/pad}", vars, theme_id).unwrap(),
+            json!({"calc": {"op": "sub", "args": [{"variable": b_ctrl}, {"variable": pad}]}})
+        );
+        // Multi-digit decimal, decimal comma, `px`, Unicode operators, negative literal, literal on left.
+        assert_eq!(
+            super::parse_number_formula("{space/base} × 2.5px", vars, theme_id).unwrap(),
+            json!({"calc": {"op": "mul", "args": [{"variable": base}, {"literal": 2.5}]}})
+        );
+        assert_eq!(
+            super::parse_number_formula("-12,5 + {space/base}", vars, theme_id).unwrap(),
+            json!({"calc": {"op": "add", "args": [{"literal": -12.5}, {"variable": base}]}})
+        );
+        assert_eq!(
+            super::parse_number_formula("{space/base}÷-2", vars, theme_id).unwrap(),
+            json!({"calc": {"op": "div", "args": [{"variable": base}, {"literal": -2.0}]}})
+        );
+        // Malformed inputs fail cleanly.
+        for bad in ["{radius/control}", "{radius/control} +", "{radius/control + 4", "{radius/control} + 4 + 2", "{} + 4"] {
+            assert!(super::parse_number_formula(bad, vars, theme_id).is_err(), "expected error for {bad:?}");
+        }
     }
 }

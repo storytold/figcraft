@@ -1763,9 +1763,9 @@ impl<'a> Exporter<'a> {
                 let mut tokens = Map::new();
                 for var in variables.variables.iter().filter(|v| v.collection == collection.id) {
                     let Some(value) = var.value_or_first(&mode.id) else { continue };
-                    // Penpot tokens have no shape for colour calculations: the colour they resolve
-                    // to in this mode goes out as a plain colour token, and so does an alias to one
-                    // some set leaves out (its `{name}` would dangle whenever that set is active).
+                    // Penpot tokens have no shape for variable calculations: the value they resolve
+                    // to in this mode goes out as a plain token, and so does an alias to one some
+                    // set leaves out (its `{name}` would dangle whenever that set is active).
                     let Some(value) = flattener.value(var, &mode.id, value) else {
                         self.warn(crate::CALCULATIONS_LEFT_OUT);
                         continue;
@@ -1787,7 +1787,7 @@ impl<'a> Exporter<'a> {
                             ("color", json!(if a == 255 { format!("#{r:02x}{g:02x}{b:02x}") } else { format!("#{r:02x}{g:02x}{b:02x}{a:02x}") }))
                         }
                         // `flattened` leaves none: this format has no shape for a calculation.
-                        VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => continue,
+                        VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => continue,
                         // Penpot tokens have no easing type.
                         VariableValue::Easing(_) => continue,
                         VariableValue::Number(n) => ("number", json!(num_text(*n))),

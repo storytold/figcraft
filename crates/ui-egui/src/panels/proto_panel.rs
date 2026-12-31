@@ -557,7 +557,7 @@ pub(crate) fn value_json(v: &VariableValue) -> Value {
         VariableValue::Boolean(b) => json!(b),
         VariableValue::String(s) => json!(s),
         VariableValue::Easing(e) => json!(e),
-        VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => Value::Null,
+        VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => Value::Null,
     }
 }
 

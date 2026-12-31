@@ -675,6 +675,54 @@ fn colour_calculations_export_as_the_colour_they_show() {
 }
 
 #[test]
+fn number_calculations_are_written_as_the_number_they_show() {
+    use figcraft_doc::{Collection, Mode, NumberCalcOp, NumberOperand, VariableType, VariableValue};
+
+    let mut doc = Document::new("Number calcs");
+    doc.variables.collections.push(Collection {
+        id: "c1".into(),
+        name: "Radius".into(),
+        modes: vec![Mode { id: "light".into(), name: "Light".into() }, Mode { id: "dark".into(), name: "Dark".into() }],
+        extends: None,
+    });
+    doc.variables.variables.push(variable(
+        "v1",
+        "radius/control",
+        "c1",
+        VariableType::Number,
+        &[("light", VariableValue::Number(8.0)), ("dark", VariableValue::Number(12.0))],
+    ));
+    let plus4 = VariableValue::NumberCalc {
+        op: NumberCalcOp::Add,
+        left: NumberOperand::Variable { variable: "v1".into() },
+        right: NumberOperand::Literal { literal: 4.0 },
+    };
+    let div0 = VariableValue::NumberCalc {
+        op: NumberCalcOp::Div,
+        left: NumberOperand::Variable { variable: "v1".into() },
+        right: NumberOperand::Literal { literal: 0.0 },
+    };
+    doc.variables.variables.push(variable("v2", "radius/focus", "c1", VariableType::Number, &[("light", plus4.clone()), ("dark", plus4)]));
+    doc.variables.variables.push(variable("v3", "radius/bad", "c1", VariableType::Number, &[("light", div0.clone()), ("dark", div0)]));
+    doc.variables.variables.push(variable(
+        "v4",
+        "radius/bad-alias",
+        "c1",
+        VariableType::Number,
+        &[("light", VariableValue::Alias("v3".into())), ("dark", VariableValue::Alias("v3".into()))],
+    ));
+    let (bytes, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w == crate::CALCULATIONS_LEFT_OUT), "{warnings:?}");
+    let tokens = tokens(&bytes);
+    assert_eq!(tokens["Radius/Light"]["radius"]["focus"]["$value"], "12");
+    assert_eq!(tokens["Radius/Light"]["radius"]["focus"]["$type"], "number");
+    assert_eq!(tokens["Radius/Dark"]["radius"]["focus"]["$value"], "16");
+    assert!(["Radius/Light", "Radius/Dark"].iter().all(|set| tokens[set]["radius"].get("bad").is_none()));
+    assert!(["Radius/Light", "Radius/Dark"].iter().all(|set| tokens[set]["radius"].get("bad-alias").is_none()));
+    assert!(!tokens.to_string().contains("{radius.bad"), "no dangling reference");
+}
+
+#[test]
 fn imported_penpot_tokens_are_written_back_verbatim() {
     let mut doc = Document::new("Kept tokens");
     let p = page(&doc);

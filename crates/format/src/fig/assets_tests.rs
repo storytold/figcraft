@@ -413,6 +413,50 @@ fn colour_calculations_are_written_as_the_colour_they_show() {
     assert_eq!(shown, ["#FFFFFF80", "#DF6060"]);
 }
 
+/// A number calculation has no encoding here: it is written as the number it shows in each mode,
+/// and one that can't resolve (divide by zero, missing operand) is left out with a warning.
+#[test]
+fn number_calculations_are_written_as_the_number_they_show() {
+    use figcraft_doc::{NumberCalcOp, NumberOperand};
+
+    let mut doc = themed();
+    let v_ctrl = var(
+        "v-ctrl",
+        "radius/control",
+        "c-theme",
+        VariableType::Number,
+        &[("m-light", VariableValue::Number(8.0)), ("m-dark", VariableValue::Number(12.0))],
+    );
+    let add = VariableValue::NumberCalc {
+        op: NumberCalcOp::Add,
+        left: NumberOperand::Variable { variable: "v-ctrl".into() },
+        right: NumberOperand::Literal { literal: 4.0 },
+    };
+    let div0 = VariableValue::NumberCalc {
+        op: NumberCalcOp::Div,
+        left: NumberOperand::Variable { variable: "v-ctrl".into() },
+        right: NumberOperand::Literal { literal: 0.0 },
+    };
+    doc.variables.variables.push(v_ctrl);
+    doc.variables.variables.push(var("v-focus", "radius/focus", "c-theme", VariableType::Number, &[("m-light", add.clone()), ("m-dark", add)]));
+    doc.variables.variables.push(var("v-broken-num", "radius/broken", "c-theme", VariableType::Number, &[("m-light", div0)]));
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().any(|w| w == crate::CALCULATIONS_LEFT_OUT), "{warnings:?}");
+    let (back, _) = import(&bytes, "x").unwrap();
+    assert!(back.variables.get("radius/broken").is_none_or(|v| v.values.is_empty()), "left out, not written as something else");
+    let theme = back.variables.collections.iter().find(|c| c.name == "Theme").unwrap();
+    let focus = back.variables.get("radius/focus").unwrap();
+    let shown: Vec<f64> = theme
+        .modes
+        .iter()
+        .map(|m| match focus.values.get(&m.id) {
+            Some(VariableValue::Number(x)) => *x,
+            other => panic!("{}: {other:?}", m.name),
+        })
+        .collect();
+    assert_eq!(shown, [12.0, 16.0]);
+}
+
 /// A style of each kind linked from a layer, and one that nothing uses.
 fn styled() -> Document {
     let mut doc = Document::new("Styled");

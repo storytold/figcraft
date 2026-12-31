@@ -131,7 +131,9 @@ fn raw(v: &VariableValue) -> Value {
         VariableValue::String(s) => json!(s),
         VariableValue::Boolean(b) => json!(b),
         VariableValue::Alias(a) => json!({"type": "VARIABLE_ALIAS", "id": a}),
-        VariableValue::Easing(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => Value::Null,
+        VariableValue::Easing(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. } => {
+            Value::Null
+        }
     }
 }
 
@@ -242,7 +244,7 @@ impl Ctx<'_> {
             }
         }
         if unreadable {
-            self.warn("variable values that don't match their type (or composed colours) were skipped");
+            self.warn("variable values that don't match their type (or composed colours or calculations) were skipped");
         }
         if values.is_empty() {
             self.warn("variables without readable values were skipped");
