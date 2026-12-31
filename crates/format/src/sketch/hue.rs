@@ -10,6 +10,7 @@
 //! - FigCraft's original bitmap controls
 //!   <https://github.com/storytold/figcraft/blob/5b9e18317d25736cf89523ce0505c41ccfd3da1a/crates/format/src/sketch/style.rs#L246-L247>
 //! - W3C PNG (Third Edition), §§5.3 and 11.3.2, <https://www.w3.org/TR/png-3/>
+//! - AVIF §§3 and 6.3, <https://aomediacodec.github.io/av1-avif/latest-approved.html>
 
 use std::collections::BTreeMap;
 
@@ -25,7 +26,10 @@ pub(crate) fn apply_bitmap_hues(doc: &mut Document, paints: &[(NodeId, f32)], wa
     if paints.is_empty() {
         return;
     }
-    let mut variants = Variants { max_images, ..Default::default() };
+    apply_variants(doc, paints, warnings, Variants { max_images, ..Default::default() });
+}
+
+fn apply_variants(doc: &mut Document, paints: &[(NodeId, f32)], warnings: &mut Warnings, mut variants: Variants) {
     for &(id, degrees) in paints {
         let Some(PaintKind::Image(img)) = doc.node(id).and_then(|n| n.fills.first()).map(|p| &p.kind) else { continue };
         let source = img.image.clone();
@@ -89,8 +93,12 @@ impl Variants {
 fn bake(doc: &mut Document, source: &str, degrees: f32, limits: Limits, remaining: &mut u64) -> Option<String> {
     let data = doc.images.get(source)?;
     let bytes = data.bytes()?;
+    let format = craft_image_codecs::detect(&bytes)?;
     // Never flatten animations, additional pages or channels into a single frame.
-    if crate::jpeg::finer_than_first(&bytes) || craft_image_codecs::has_unretained_source_data(&bytes).ok()? {
+    if (format == Format::Avif && !still_avif(&bytes))
+        || crate::jpeg::finer_than_first(&bytes)
+        || craft_image_codecs::has_unretained_source_data(&bytes).ok()?
+    {
         return None;
     }
     let opts = DecodeOptions { keep_orientation: crate::keeps_stored_orientation(&bytes), limits };
@@ -104,11 +112,19 @@ fn bake(doc: &mut Document, source: &str, degrees: f32, limits: Limits, remainin
     if !image.layout().is_rgb() || !matches!(image.sample_type(), SampleType::U8 | SampleType::U16) {
         return None;
     }
+    let mut colour = PngColour::default();
+    if format == Format::Png {
+        colour = png_colour(&bytes)?;
+        if colour.icc && image.icc.is_none() {
+            image.icc = Some(read_png_profile(&bytes, limits, remaining)?);
+        }
+    }
     rotate(&mut image, degrees);
     let mut png = craft_image_codecs::encode(&image, Format::Png, &EncodeOptions { embed_metadata: false, ..Default::default() }).ok()?;
     drop(image);
-    if craft_image_codecs::detect(&bytes) == Some(Format::Png) {
-        keep_png_colour(&bytes, &mut png)?;
+    if colour.chunks.iter().any(Option::is_some) {
+        png.get(..PNG_HEADER)?;
+        png.splice(PNG_HEADER..PNG_HEADER, colour.chunks.into_iter().flatten().flatten().copied());
     }
     if png.len() as u64 > ImageData::MAX_BYTES {
         return None;
@@ -117,38 +133,88 @@ fn bake(doc: &mut Document, source: &str, degrees: f32, limits: Limits, remainin
     Some(crate::add_image(doc, png).ok()?.0)
 }
 
-/// The codec carries ICC and cICP, but the renderer also reads PNG gamma and primaries.
-/// Retain the three fixed-size colour declarations with their original checksums, once
-/// each. Other metadata (including any embedded thumbnail) stays out of the new PNG.
-fn keep_png_colour(src: &[u8], png: &mut Vec<u8>) -> Option<()> {
-    const HEADER: usize = 8 + 12 + 13; // Signature and IHDR.
-    let mut chunks = src.get(HEADER..)?;
-    let mut colour = [None; 3];
+/// An AVIF sequence can also have a decodable primary still. Keep the whole source
+/// when it declares a sequence or has a movie, even if a brand is missing.
+#[cfg(not(target_arch = "wasm32"))]
+fn still_avif(src: &[u8]) -> bool {
+    !craft_image_codecs::ftyp_brands(src).any(|brand| matches!(brand, b"avis" | b"msf1"))
+        && craft_media::isobmff::boxes::boxes(src).all(|item| item.is_ok_and(|b| b.kind != b"moov" && b.kind != b"moof"))
+}
+
+// Neither the AVIF decoder nor the ISO BMFF reader ships in the browser build.
+#[cfg(target_arch = "wasm32")]
+fn still_avif(_: &[u8]) -> bool {
+    false
+}
+
+const PNG_HEADER: usize = 8 + 12 + 13; // Signature and IHDR.
+
+/// The encoder writes ICC and cICP. Only the three fixed-size declarations
+/// the renderer also reads are copied verbatim, before any palette or data.
+#[derive(Default)]
+struct PngColour<'a> {
+    chunks: [Option<&'a [u8]>; 3],
+    icc: bool,
+}
+
+fn png_colour(src: &[u8]) -> Option<PngColour<'_>> {
+    let mut chunks = src.get(PNG_HEADER..)?;
+    let mut colour = PngColour::default();
+    let mut past_header = false;
     loop {
         let kind = chunks.get(4..8)?;
-        if kind == b"IDAT" {
-            break;
-        }
         let size = u32::from_be_bytes(chunks.get(..4)?.try_into().ok()?) as usize;
         let (chunk, rest) = chunks.split_at_checked(size.checked_add(12)?)?;
+        chunks = rest;
         let slot = match kind {
+            b"IEND" => break,
+            b"IDAT" | b"PLTE" => {
+                past_header = true;
+                continue;
+            }
             b"gAMA" if size == 4 => Some(0),
             b"cHRM" if size == 32 => Some(1),
             b"sRGB" if size == 1 => Some(2),
-            _ => None,
+            b"iCCP" if !colour.icc && size > 3 => {
+                colour.icc = true;
+                None
+            }
+            b"gAMA" | b"cHRM" | b"sRGB" | b"iCCP" => return None,
+            _ => continue,
         };
-        if let Some(i) = slot
-            && colour[i].replace(chunk).is_some()
-        {
+        if past_header || slot.is_some_and(|i| colour.chunks[i].replace(chunk).is_some()) {
             return None;
         }
-        chunks = rest;
+        let mut crc = flate2::Crc::new();
+        crc.update(&chunk[4..8 + size]);
+        if chunk[8 + size..] != crc.sum().to_be_bytes() {
+            return None;
+        }
     }
-    if colour.iter().any(Option::is_some) {
-        png.get(..HEADER)?;
-        png.splice(HEADER..HEADER, colour.into_iter().flatten().flatten().copied());
+    if colour.icc && colour.chunks[2].is_some() {
+        return None;
     }
-    Some(())
+    Some(colour)
+}
+
+/// A compressed profile can outgrow a tiny bitmap's pixel budget. Reopen just
+/// the header with room for the renderer's 4 MiB ICC limit and decoder overhead.
+/// Reserve the reader and the retained copy. Failed attempts stay charged.
+fn read_png_profile(src: &[u8], limits: Limits, remaining: &mut u64) -> Option<Vec<u8>> {
+    const MAX_PROFILE: u64 = 4 << 20;
+    let max_alloc = (*remaining / 2).min(MAX_PROFILE + 64 * 1024);
+    if max_alloc <= limits.max_alloc {
+        return None;
+    }
+    *remaining -= 2 * max_alloc;
+    let reader = craft_image_codecs::PngDecodeRows::new_streaming(src, &Limits { max_alloc, ..limits }).ok()?;
+    let profile = reader.icc_profile()?;
+    let size = profile.len() as u64;
+    if size > MAX_PROFILE {
+        return None;
+    }
+    *remaining += 2 * max_alloc.checked_sub(size)?;
+    Some(profile.to_vec())
 }
 
 /// Approximate the adjustment with FigCraft's HSB colour wheel on straight RGB samples.
@@ -177,6 +243,197 @@ fn rotate(image: &mut Image, degrees: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Two AV1 samples made in memory. The primary item indexes the first sample.
+    // AVIF §§2, 3 and 6.3, https://aomediacodec.github.io/av1-avif/latest-approved.html
+    #[cfg(not(target_arch = "wasm32"))]
+    fn avif_with_track() -> (Vec<u8>, Vec<u8>) {
+        use craft_media::isobmff::{Av1Config, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions, boxes::boxes};
+        use craft_video::av1::{Encoder, EncoderConfig, Frame};
+
+        fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        let mut enc = Encoder::new(EncoderConfig::new(32, 32, 10, 1)).unwrap();
+        let frames =
+            [90, 150].map(|luma| enc.encode(&Frame { y: &[luma; 1024], u: &[90; 256], v: &[170; 256], y_stride: 32, uv_stride: 16 }).unwrap());
+        let config = enc.av1c();
+        let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).unwrap();
+        let entry = SampleEntry::av1(Av1Config::parse(&config).unwrap(), 32, 32);
+        let id = mux.add_track(TrackConfig::new(entry, 10)).unwrap();
+        for p in &frames {
+            mux.write_sample(id, WriteSample { data: &p.data, duration: 1, composition_offset: 0, is_sync: p.keyframe }).unwrap();
+        }
+        let mut file = mux.finish().unwrap().into_inner();
+        let top = |kind: &[u8; 4]| boxes(&file).map(Result::unwrap).find(|b| b.kind == kind).unwrap();
+        let ftyp = top(b"ftyp").payload_range();
+        let offset = top(b"mdat").payload_range().start;
+        let movie = top(b"moov").offset;
+        let mut moov = file.split_off(movie);
+        let handler = moov.windows(4).position(|s| s == b"vide").unwrap();
+        moov[handler..handler + 4].copy_from_slice(b"pict");
+        file[ftyp].copy_from_slice(b"avif\0\0\0\0avifmif1miafMA1Bavio");
+
+        let mut meta = vec![0; 4];
+        let mut hdlr = [0; 25];
+        hdlr[8..12].copy_from_slice(b"pict");
+        meta.extend(bx(b"hdlr", &hdlr));
+        meta.extend(bx(b"pitm", &[0, 0, 0, 0, 0, 1]));
+        let mut iloc = vec![0, 0, 0, 0, 0x44, 0, 0, 1, 0, 1, 0, 0, 0, 1];
+        iloc.extend((offset as u32).to_be_bytes());
+        iloc.extend((frames[0].data.len() as u32).to_be_bytes());
+        meta.extend(bx(b"iloc", &iloc));
+        let mut iinf = vec![0, 0, 0, 0, 0, 1];
+        iinf.extend(bx(b"infe", b"\x02\0\0\0\0\x01\0\0av01\0"));
+        meta.extend(bx(b"iinf", &iinf));
+        let mut props = bx(b"ispe", &[0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 32]);
+        props.extend(bx(b"pixi", &[0, 0, 0, 0, 3, 8, 8, 8]));
+        props.extend(bx(b"av1C", &config));
+        let mut iprp = bx(b"ipco", &props);
+        iprp.extend(bx(b"ipma", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 3, 1, 2, 0x83]));
+        meta.extend(bx(b"iprp", &iprp));
+        file.extend(bx(b"meta", &meta));
+        (file, moov)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn bitmap_hue_keeps_an_avif_sequence_even_with_a_decodable_primary_item() {
+        let (still, track) = avif_with_track();
+        let mut declared = still.clone();
+        declared[28..36].copy_from_slice(b"avismsf1");
+        let mut animated = declared.clone();
+        animated.extend_from_slice(&track);
+        let mut unbranded = still.clone();
+        unbranded.extend(track);
+        // Give the AV1 decoder room for its reference frames, so a failed decode
+        // cannot masquerade as protecting the animation.
+        let limits = Limits { max_alloc: 16 << 20, max_pixels: 32 * 32, ..Default::default() };
+        for (src, convert) in [(still, true), (animated, false), (unbranded, false), (declared, false)] {
+            let opts = DecodeOptions { keep_orientation: false, limits };
+            let decoded = craft_image_codecs::decode_with(&src, &opts).unwrap();
+            assert_eq!(decoded.dimensions(), (32, 32));
+            let mut doc = Document::new("AVIF");
+            let (key, _, _) = crate::add_image(&mut doc, src.clone()).unwrap();
+            let mut left = 16 << 20;
+            let result = bake(&mut doc, &key, 120.0, limits, &mut left);
+            if convert {
+                let png = doc.images[&result.unwrap()].bytes().unwrap();
+                assert_eq!(craft_image_codecs::detect(&png), Some(Format::Png));
+            } else {
+                assert!(result.is_none());
+                assert_eq!(doc.images.len(), 1);
+            }
+            assert_eq!(doc.images[&key].bytes().unwrap().as_slice(), src);
+        }
+    }
+
+    // Lengthen one UTF-16 description in FigCraft's generated Display P3 profile.
+    // ICC.1:2022 §§7.3, 10.15. The colour transform itself is unchanged.
+    fn large_profile_png() -> (Vec<u8>, Vec<u8>) {
+        fn word(bytes: &[u8]) -> u32 {
+            u32::from_be_bytes(bytes[..4].try_into().unwrap())
+        }
+        const EXTRA: u32 = 65536;
+        fn grow(bytes: &mut [u8]) {
+            let len = word(bytes) + EXTRA;
+            bytes[..4].copy_from_slice(&len.to_be_bytes());
+        }
+        let mut icc = figcraft_doc::color::ColorProfile::DisplayP3.icc();
+        let table_end = 132 + word(&icc[128..]) as usize * 12;
+        let tags = &mut icc[132..table_end];
+        let description = tags.chunks_exact(12).find(|t| &t[..4] == b"desc").unwrap();
+        let at = word(&description[4..]) as usize;
+        for tag in tags.chunks_exact_mut(12) {
+            if &tag[..4] == b"desc" {
+                grow(&mut tag[8..]);
+            } else if word(&tag[4..]) as usize > at {
+                grow(&mut tag[4..]);
+            }
+        }
+        assert_eq!(&icc[at..at + 4], b"mluc");
+        let text = at + word(&icc[at + 24..]) as usize;
+        grow(&mut icc[at + 20..]);
+        grow(&mut icc);
+        icc.splice(text..text, [0, b'A'].into_iter().cycle().take(EXTRA as usize));
+        let mut red = Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgb, vec![255, 0, 0]).unwrap();
+        red.icc = Some(icc.clone());
+        let png = craft_image_codecs::encode(&red, Format::Png, &EncodeOptions::default()).unwrap();
+        assert!(png.len() < 4096 && icc.len() > 64 * 1024);
+        (png, icc)
+    }
+
+    #[test]
+    fn bitmap_hue_keeps_a_large_png_profile_on_a_tiny_bitmap() {
+        let (png, icc) = large_profile_png();
+        assert_eq!(craft_image_codecs::embedded_icc(&png).unwrap().as_ref(), Some(&icc));
+        let mut doc = Document::new("Tiny Display P3");
+        let (source, _, _) = crate::add_image(&mut doc, png).unwrap();
+        let key = Variants::default().apply(&mut doc, &source, 120.0).unwrap();
+        let adjusted = doc.images[&key].bytes().unwrap();
+        assert!(png_colour(&adjusted).unwrap().icc);
+        let decoded = craft_image_codecs::decode(&adjusted).unwrap();
+        assert_eq!(decoded.data(), [0, 255, 0]);
+        assert_eq!(decoded.icc.as_ref(), Some(&icc));
+    }
+
+    #[test]
+    fn bitmap_hue_profile_retry_does_not_read_pixels_or_exceed_the_budget() {
+        let (mut png, icc) = large_profile_png();
+        // The IDAT stream is broken but the colour declaration is intact.
+        let data = png.windows(4).position(|w| w == b"IDAT").unwrap() + 4;
+        png[data] = 0;
+        assert!(craft_image_codecs::decode(&png).is_err());
+        let limits = Limits { max_alloc: 64 * 1024, ..Default::default() };
+        let mut remaining = 1024 * 1024;
+        assert_eq!(read_png_profile(&png, limits, &mut remaining).unwrap(), icc);
+        assert!(remaining < 1024 * 1024);
+        remaining = 64 * 1024;
+        assert!(read_png_profile(&png, limits, &mut remaining).is_none());
+    }
+
+    #[test]
+    fn bitmap_hue_keeps_the_original_when_the_profile_does_not_fit() {
+        use figcraft_doc::color::{ImageScaleMode, Paint};
+        use figcraft_doc::{Node, NodeKind};
+
+        let (png, _) = large_profile_png();
+        let mut doc = Document::new("No room for ICC");
+        let page = doc.first_page().unwrap();
+        let (key, _, _) = crate::add_image(&mut doc, png.clone()).unwrap();
+        let id = doc.alloc_id();
+        let mut node = Node::new(id, NodeKind::Rectangle, "Tiny", 1.0, 1.0);
+        node.fills = vec![Paint::image(key.clone(), ImageScaleMode::Fill)];
+        doc.insert(node, page, None).unwrap();
+        let mut warnings = Warnings::default();
+        // Enough to decode the pixel and store a plain PNG, too little for the ICC profile.
+        let variants = Variants { remaining: 68 * 1024, ..Default::default() };
+        apply_variants(&mut doc, &[(id, 120.0)], &mut warnings, variants);
+        assert!(warnings.seen().any(|w| w.contains("hue") && w.contains("skipped")));
+        assert!(used_images(&doc).iter().eq([&key]));
+        assert_eq!(doc.images[&key].bytes().unwrap().as_slice(), png);
+    }
+
+    #[test]
+    fn bitmap_hue_rejects_duplicate_late_or_damaged_png_profiles() {
+        let (mut png, _) = large_profile_png();
+        let at = png.windows(4).position(|w| w == b"iCCP").unwrap() - 4;
+        let end = at + 12 + u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+        let mut duplicate = png.clone();
+        duplicate.splice(at..at, png[at..end].iter().copied());
+        assert!(png_colour(&duplicate).is_none());
+        let mut late = png.clone();
+        let profile: Vec<_> = late.drain(at..end).collect();
+        let iend = late.len() - 12;
+        late.splice(iend..iend, profile);
+        assert!(png_colour(&late).is_none());
+        png[end - 1] ^= 1;
+        assert!(png_colour(&png).is_none());
+    }
 
     #[test]
     fn bitmap_hue_does_not_displace_a_later_original_on_reopen() {
