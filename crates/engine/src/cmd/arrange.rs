@@ -509,7 +509,6 @@ pub(crate) fn scale_with_patterns(
     if !sources.is_empty() {
         let mut scaled = doc.clone();
         edit(&mut scaled, &growth)?;
-        super::styles::detach_edited(&mut scaled, &super::styles::bound_before(doc, ids));
         if all_variants {
             crate::components::mirror_variant_edits(&mut scaled, doc, crate::components::VariantEdit::default());
         }
@@ -519,18 +518,13 @@ pub(crate) fn scale_with_patterns(
     edit(doc, &growth)
 }
 
-/// How many times its size in `before` the layer `id` has in `after`, of the two sides together; `k` when text in it
-/// changed, whose box ends on a whole pixel, and it is that near.
+/// How many times its size in `before` the layer `id` has in `after`, by the side that grew the most like the factor `k`:
+/// a pattern has one scale for both, and a limit on the other side holds it as it holds the source.
 fn growth_of(before: &Document, after: &Document, id: NodeId, k: f64) -> Option<f64> {
     let (old, new) = (before.node(id)?, after.node(id)?);
-    let is_k_times = |old: f64, new: f64| (new - old * k).abs() <= 1.0;
-    let is_changed_text = |n: &Node| matches!(n.kind, NodeKind::Text(_)) && after.node(n.id).is_none_or(|after| after.kind != n.kind);
-    let has_changed_text = || before.subtree(id).into_iter().filter_map(|i| before.node(i)).any(is_changed_text);
-    if is_k_times(old.width, new.width) && is_k_times(old.height, new.height) && has_changed_text() {
-        return Some(k);
-    }
-    let growth = (new.width / old.width * (new.height / old.height)).sqrt();
-    Some(if growth.is_finite() && growth > 0.0 { growth } else { 1.0 })
+    let off = |growth: f64| (growth / k).ln().abs();
+    let grown = [new.width / old.width, new.height / old.height].into_iter().filter(|growth| growth.is_finite() && *growth > 0.0);
+    Some(grown.min_by(|a, b| off(*a).total_cmp(&off(*b))).unwrap_or(1.0))
 }
 
 /// [`scale_node`] for one of several layers scaled together, where pattern sources grow by `growth`: what they don't,

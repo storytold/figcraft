@@ -912,11 +912,14 @@ impl Session {
             }
             let ids: Vec<NodeId> = nodes.iter().map(|(id, ..)| *id).collect();
             crate::cmd::arrange::scale_with_patterns(doc, &ids, k.abs(), all_variants, |doc, growth| {
+                let bound = crate::cmd::styles::bound_before(doc, &ids);
                 for (id, world, _, _) in &nodes {
                     let c = (inv * *world).as_coeffs();
                     doc.set_world_transform(*id, about * Affine::new([sign * c[0], sign * c[1], sign * c[2], sign * c[3], k * c[4], k * c[5]]))?;
                     crate::cmd::arrange::scale_node_among(doc, *id, k.abs(), growth)?;
                 }
+                // As `preview` does after the edit, so that a copy measured before has the same bindings.
+                crate::cmd::styles::detach_edited(doc, &bound);
                 Ok(())
             })
         });

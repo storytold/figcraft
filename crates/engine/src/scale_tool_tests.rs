@@ -298,7 +298,10 @@ fn scaling_a_flattened_shape_scales_its_tiles_once() {
         let lies = paints.flat_map(|paint| {
             let (tile, spacing) = match &paint.kind {
                 PaintKind::Image(img) => (Affine::new(img.tile_transform) * Affine::scale(img.scale), 0.0),
-                PaintKind::Pattern(p) => (Affine::scale(p.scale * doc.node(NodeId(p.source)).unwrap().width), p.spacing.0),
+                PaintKind::Pattern(p) => {
+                    let source = doc.node(NodeId(p.source)).unwrap();
+                    (Affine::scale_non_uniform(p.scale * source.width, p.scale * source.height), p.spacing.0)
+                }
                 other => panic!("no tiles: {other:?}"),
             };
             (space * tile).as_coeffs().into_iter().chain([space.as_coeffs()[0] * spacing])
@@ -324,10 +327,14 @@ fn scaling_a_flattened_shape_scales_its_tiles_once() {
         "image and pattern grouped with its limited source",
         "image and pattern a little, its text source not",
         "image and pattern a little, selected with its text source",
+        "image and pattern a little, selected with its filling text source",
+        "image and pattern selected with its bound source",
         "pattern selected with its source's variant",
         "image and pattern selected with its source's variant",
     ];
     let cases = cases.into_iter().flat_map(|tiles| [(tiles, true, false), (tiles, false, false), (tiles, true, true), (tiles, false, true)]);
+    // A drag doesn't scale a layer of an instance.
+    let cases = cases.filter(|(tiles, _, by_dragging)| !(*by_dragging && tiles.contains("bound")));
     for (tiles, beside_a_solid, by_dragging) in cases {
         let mut s = Session::new();
         let mut source = match tiles.contains("text") {
@@ -347,6 +354,22 @@ fn scaling_a_flattened_shape_scales_its_tiles_once() {
             ex(&mut s, "component.combineVariants", json!({"ids": variants}));
             ex(&mut s, "component.multiEditVariants", json!({}));
         }
+        if tiles.contains("bound") {
+            // A layer of an instance, whose size a variable gives.
+            let main = id_of(&ex(&mut s, "component.create", json!({"ids": [source]}))["id"]).unwrap();
+            let frame = id_of(&ex(&mut s, "frame.create", json!({"x": 500, "y": 100, "width": 60, "height": 60}))["id"]).unwrap();
+            ex(&mut s, "node.reparent", json!({"ids": [main], "parent": frame}));
+            let outer = id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap();
+            let copy = id_of(&ex(&mut s, "instance.create", json!({"component": outer, "x": 500, "y": 200}))["id"]).unwrap();
+            let doc = s.doc().unwrap();
+            source = doc.subtree(copy).into_iter().find(|i| near(doc.node(*i).unwrap().width, 8.0)).unwrap();
+            grown = source;
+            ex(&mut s, "variable.createCollection", json!({"name": "Sizes"}));
+            ex(&mut s, "variable.create", json!({"collection": "Sizes", "name": "eight", "type": "number", "value": 8}));
+            for field in ["width", "height"] {
+                ex(&mut s, "variable.bind", json!({"ids": [source], "field": field, "variable": "eight"}));
+            }
+        }
         if tiles.ends_with("main") {
             grown = id_of(&ex(&mut s, "component.create", json!({"ids": [source]}))["id"]).unwrap();
             source = id_of(&ex(&mut s, "instance.create", json!({"component": grown, "x": 500, "y": 100}))["id"]).unwrap();
@@ -359,11 +382,12 @@ fn scaling_a_flattened_shape_scales_its_tiles_once() {
         let fills = ("filling", json!({"sizingH": "fill", "sizingV": "fill"}));
         let mut in_layout = source;
         if let Some((_, props)) = limits.into_iter().chain([fills]).find(|(name, _)| tiles.contains(name)) {
-            in_layout = id_of(&ex(&mut s, "frame.create", json!({"x": 700, "y": 100, "width": 8, "height": 8}))["id"]).unwrap();
+            let (w, h) = if tiles.contains("text") { (20, 20) } else { (8, 8) };
+            in_layout = id_of(&ex(&mut s, "frame.create", json!({"x": 700, "y": 100, "width": w, "height": h}))["id"]).unwrap();
             ex(&mut s, "node.reparent", json!({"ids": [source], "parent": in_layout}));
             ex(&mut s, "node.set", json!({"id": in_layout, "props": {"layout": "horizontal"}}));
             ex(&mut s, "node.set", json!({"id": source, "props": props}));
-            assert!(near(s.doc().unwrap().node(source).unwrap().width, 8.0));
+            assert!(near(s.doc().unwrap().node(source).unwrap().width, f64::from(w)));
         }
         let mut ids = if beside_a_solid { vec![rect(&mut s, 0.0, 0.0, 50.0, 50.0)] } else { vec![] };
         let tiled = rect(&mut s, 60.0, 10.0, 80.0, 40.0);
@@ -394,14 +418,17 @@ fn scaling_a_flattened_shape_scales_its_tiles_once() {
             ex(&mut s, "tool.scale", json!({}));
             drag(&mut s, (r.x1, r.y1), (r.x1 + r.width() * (factor - 1.0), r.y1 + r.height() * (factor - 1.0)), false);
         } else {
-            ex(&mut s, "transform.scale", json!({"ids": scaled, "factor": factor}));
+            // A layer of an instance can only grow in place, so about its own corner.
+            let r = if tiles.contains("bound") { bounds(&s, source) } else { s.doc().unwrap().bounds_of(&scaled).unwrap() };
+            ex(&mut s, "transform.scale", json!({"ids": scaled, "factor": factor, "cx": r.x0, "cy": r.y0}));
         }
         let (after, before, k) = (tiles_of(&s, flat), before.0, s.doc().unwrap().node(flat).unwrap().width / before.1);
         let case = format!("{tiles}, beside a solid {beside_a_solid}, by dragging {by_dragging}: {before:?} to {after:?}");
         assert_eq!((before.len(), after.len()), (7 * shown, 7 * shown), "{case}");
-        // The box of a text that grows ends on a whole pixel.
-        let is_rounded = |a: f64, b: f64| tiles.ends_with("with its text source") && (a - b).abs() < 1.0;
-        assert!(after.iter().zip(&before).all(|(a, b)| near(*a, k * b) || is_rounded(*a, k * b)), "{case}");
+        // The box of a text that grows ends on a whole pixel, scaled with the pattern.
+        let is_side = |i: usize| i / 7 == shown - 1 && [0, 3].contains(&(i % 7));
+        let is_rounded = |i: usize, a: f64, b: f64| tiles.ends_with("with its text source") && is_side(i) && (a - b).abs() < k;
+        assert!(after.iter().zip(&before).enumerate().all(|(i, (a, b))| near(*a, k * b) || is_rounded(i, *a, k * b)), "{case}");
         assert!(k > 1.0 && (k - factor).abs() < 0.03, "{case}: {k} times");
     }
 }
@@ -452,5 +479,33 @@ fn a_pattern_is_measured_by_how_its_source_really_grows() {
         ex(&mut s, "transform.scale", json!({"ids": [shape, main], "factor": 2}));
         let (width, spacing) = tile(&s, shape, copy);
         assert!(near(width, 8.0 * grows) && near(spacing, 3.0 * grows), "at most {limit}: {width} and {spacing}");
+    }
+}
+
+/// #4286: a pattern has one scale, so when its source can grow along one side only, that side is the one that grows with a
+/// flattened shape, and the other keeps to its limit as the source does.
+#[test]
+fn a_pattern_grows_along_the_side_its_source_can_grow() {
+    use figcraft_color::{ImageScaleMode, Paint, PaintKind, PatternPaint};
+    for (limit, sides) in [("maxWidth", (1.0, 2.0)), ("maxHeight", (2.0, 1.0))] {
+        let mut s = Session::new();
+        let main = rect(&mut s, 500.0, 0.0, 8.0, 8.0);
+        let main = id_of(&ex(&mut s, "component.create", json!({"ids": [main]}))["id"]).unwrap();
+        let copy = id_of(&ex(&mut s, "instance.create", json!({"component": main, "x": 500, "y": 100}))["id"]).unwrap();
+        let row = id_of(&ex(&mut s, "frame.create", json!({"x": 700, "y": 100, "width": 8, "height": 8}))["id"]).unwrap();
+        ex(&mut s, "node.reparent", json!({"ids": [copy], "parent": row}));
+        ex(&mut s, "node.set", json!({"id": row, "props": {"layout": "horizontal"}}));
+        ex(&mut s, "node.set", json!({"id": copy, "props": {limit: 8}}));
+        let shape = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+        let image = Paint::image("picture", ImageScaleMode::Tile);
+        let pattern = Paint { kind: PaintKind::Pattern(PatternPaint::new(copy.0)), ..image.clone() };
+        s.doc_mut().unwrap().get_mut(shape).unwrap().fills = vec![image, pattern];
+        let flat = id_of(&ex(&mut s, "vector.flatten", json!({"ids": [shape]}))["id"]).unwrap();
+        ex(&mut s, "transform.scale", json!({"ids": [flat, main], "factor": 2}));
+        let doc = s.doc().unwrap();
+        let PaintKind::Pattern(pattern) = &doc.node(flat).unwrap().fills[1].kind else { panic!("no pattern") };
+        let source = doc.node(copy).unwrap();
+        let tile = (pattern.scale * source.width / 8.0, pattern.scale * source.height / 8.0);
+        assert!(near(tile.0, sides.0) && near(tile.1, sides.1), "{limit}: {tile:?}");
     }
 }
