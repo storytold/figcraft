@@ -29,6 +29,7 @@ pub struct Shown {
     /// The document it lists: the window goes when that document closes.
     pub uid: u64,
     pub families: Vec<Missing>,
+    flatpak: bool,
     /// Fonts installed in another version than the file was saved with.
     pub other_versions: Vec<UsedFont>,
     /// Asked for before the installed fonts were indexed: the list comes once they are.
@@ -44,7 +45,20 @@ pub struct Shown {
 
 impl Shown {
     pub fn new(uid: u64, families: Vec<Missing>, indexing: bool) -> Self {
-        Self { uid, families, other_versions: Vec::new(), indexing, consent: None, listed: Weak::new(), fonts: 0 }
+        Self {
+            uid,
+            families,
+            flatpak: crate::services::in_flatpak(),
+            other_versions: Vec::new(),
+            indexing,
+            consent: None,
+            listed: Weak::new(),
+            fonts: 0,
+        }
+    }
+
+    fn show_flatpak_recovery(&self) -> bool {
+        self.flatpak && !self.indexing && self.families.iter().any(|m| m.source.is_some())
     }
 
     pub fn inspect(&self) -> Value {
@@ -53,6 +67,9 @@ impl Shown {
             "indexing": self.indexing,
             "consent": self.consent,
         });
+        if self.show_flatpak_recovery() {
+            shown["flatpakRecovery"] = json!(true);
+        }
         if !self.other_versions.is_empty() {
             shown["otherVersions"] = self.other_versions.iter().map(|u| json!({"family": u.recorded.family, "style": u.recorded.style})).collect();
         }
@@ -173,13 +190,14 @@ fn body(ui: &mut egui::Ui, t: &Tokens, shown: &Shown) -> Clicks {
     } else if shown.families.is_empty() {
         ui.label(tr("All the fonts this file uses are installed"));
     } else {
-        ui.label(
-            RichText::new(tr(
-                "This file uses fonts that aren't installed on this computer. Their text is drawn in a fallback font until you install them.",
-            ))
-            .color(t.text_secondary)
-            .font(regular(11.0)),
-        );
+        let explanation = if shown.show_flatpak_recovery() {
+            tr(
+                "Flatpak now shares fonts with other Craft apps. If a font you downloaded before the update is missing, choose Download to install it again. Your text uses a fallback font until then.",
+            )
+        } else {
+            tr("This file uses fonts that aren't installed on this computer. Their text is drawn in a fallback font until you install them.")
+        };
+        ui.label(RichText::new(explanation).color(t.text_secondary).font(regular(11.0)));
         ui.add_space(6.0);
         let jobs = downloads();
         egui::ScrollArea::vertical().id_salt("missing_fonts").max_height(260.0).show(ui, |ui| {

@@ -109,3 +109,28 @@ fn the_replace_menu_offers_installed_fonts_only() {
     assert_eq!(search_and_enter(false, &store).as_deref(), Some(store.as_str()), "the font menu offers it to download");
     assert_eq!(search_and_enter(true, &store), None, "the Replace menu doesn't");
 }
+
+#[test]
+fn flatpak_recovery_is_offered_only_when_a_missing_family_can_be_downloaded() {
+    let ctx = egui::Context::default();
+    let family = super::Missing { family: "Test family".into(), layers: 1, source: Some("Font store".into()), shown_in: vec![] };
+    let mut shown = super::Shown::new(1, vec![family], false);
+    let hint = |shown: &super::Shown| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            super::body(ui, &super::Tokens::get(&ctx), shown);
+        });
+        out.textures_delta.clear();
+        crate::import_report_tests::shown_texts(out.shapes).iter().any(|text| text.contains("Flatpak") && text.contains("Download"))
+    };
+    shown.flatpak = false;
+    assert!(!hint(&shown));
+    shown.flatpak = true;
+    assert!(hint(&shown));
+    assert_eq!(shown.inspect()["flatpakRecovery"], true);
+    shown.indexing = true;
+    assert!(!hint(&shown));
+    shown.indexing = false;
+    shown.families[0].source = None;
+    assert!(shown.inspect().get("flatpakRecovery").is_none());
+    assert!(!hint(&shown));
+}
