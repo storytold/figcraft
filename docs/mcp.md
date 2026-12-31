@@ -1686,7 +1686,13 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   move by their constraints). Size and place that follow from something else stay each layer's
   own: new text, a vector's points edited (vector edit mode, path commands, a new `path`), a
   parent's resize,
-  hugging or filling. It is
+  hugging or filling. The Scale tool and `transform.scale` don't copy fields: they scale each
+  matching layer, with all that is in it, by the same factor, as they would if it was selected
+  (its own size, text sizes, strokes, radii, effects, spacing and tiles, whatever the scaled layer
+  has), and move it as the scaled layer moved. A match in an instance keeps its place, and a grid
+  in an instance that doesn't scale keeps its fixed tracks. A match that is or holds an instance
+  whose scale would leave 0.001 to 1000 stays as it is, and scaling a variant itself leaves the
+  others as they are. It is
   the same undo step as the edit, for commands, canvas drags and resizes, and text typed on the
   canvas (the other variants take the text when the edit ends). A layer inside an instance takes
   only what an instance overrides (its fill, not its place). What changes the tree stays in its

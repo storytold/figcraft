@@ -646,7 +646,7 @@ impl Session {
             },
             false => None,
         };
-        let edit = components::VariantEdit { text, paths, props, bind, styles: &links, applied, targets: &targets, ranged, scaled: None };
+        let edit = components::VariantEdit { text, paths, props, bind, styles: &links, applied, targets: &targets, ranged };
         let mirror = |s: &mut Session| {
             if let Some(ds) = s.docs.iter_mut().find(|d| d.uid == *uid) {
                 components::mirror_variant_edits(ds.doc_mut(), bdoc, edit);

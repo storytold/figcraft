@@ -1671,7 +1671,7 @@ pub(crate) const LENGTH_FIELDS: &[&str] = &[
 
 /// The scale a layer's lengths are drawn at: the product of the scale factors of the instances it
 /// is or sits in.
-fn scale_of(doc: &Document, id: NodeId) -> f64 {
+pub(crate) fn scale_of(doc: &Document, id: NodeId) -> f64 {
     let factor = |i: NodeId| doc.node(i).filter(|n| matches!(n.kind, NodeKind::Instance { .. })).map_or(1.0, |n| n.scale_factor);
     let k = std::iter::once(id).chain(doc.ancestors(id)).map(factor).product::<f64>();
     if k.is_finite() && k > 0.0 { k } else { 1.0 }

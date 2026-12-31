@@ -654,7 +654,7 @@ fn scaling_a_flattened_shape_scales_its_match_in_another_variant() {
         let is_vector = arts.map(|art| matches!(s.doc().unwrap().node(art).unwrap().kind, NodeKind::Vector { .. }));
         let before = [0, 1].map(|i| if is_vector[i] { tiles_of(&s, arts[i]) } else { Vec::new() });
         let size = |s: &Session, id: NodeId| s.doc().unwrap().node(id).map(|n| (n.width, n.height)).unwrap();
-        let height_before = size(&s, arts[0]).1;
+        let sizes = arts.map(|art| size(&s, art));
         if by_dragging {
             let r = s.doc().unwrap().bounds_of(&scaled).unwrap();
             ex(&mut s, "select.set", json!({"ids": scaled}));
@@ -663,15 +663,13 @@ fn scaling_a_flattened_shape_scales_its_match_in_another_variant() {
         } else {
             ex(&mut s, "transform.scale", json!({"ids": scaled, "factor": factor}));
         }
-        let ((width, height), matching) = (size(&s, arts[0]), size(&s, arts[1]));
-        let k = width / 80.0;
-        assert!(k > 1.0 && (k - factor).abs() < 0.03 && near(height, k * height_before), "{case}: {k} times");
-        // A frame that hugs a layer doesn't resize its match, so that keeps its size.
-        let stays = place == "in a hugging frame";
-        let of_match = if stays { (f64::from(match_width), height_before) } else { (width, height) };
-        assert!(near(matching.0, of_match.0) && near(matching.1, of_match.1), "{case}: {matching:?}");
+        let k = size(&s, arts[0]).0 / 80.0;
+        assert!(k > 1.0 && (k - factor).abs() < 0.03, "{case}: {k} times");
+        for (art, (width, height)) in arts.into_iter().zip(sizes) {
+            let after = size(&s, art);
+            assert!(near(after.0, k * width) && near(after.1, k * height), "{case}: {width} by {height} to {after:?}");
+        }
         for i in [0, 1].into_iter().filter(|i| is_vector[*i]) {
-            let k = if i == 1 && stays { 1.0 } else { k };
             let after = tiles_of(&s, arts[i]);
             assert_eq!(after.len(), before[i].len(), "{case}");
             assert!(after.iter().zip(&before[i]).all(|(a, b)| near(*a, k * b)), "{case}, {i}: {:?} to {after:?}", before[i]);
@@ -680,13 +678,12 @@ fn scaling_a_flattened_shape_scales_its_match_in_another_variant() {
 }
 
 /// #4286: with the variants edited together, the tiles of a match grow as much as it does: once when two scaled shapes have
-/// the same match, and not when the match keeps its size.
+/// the same match, and not when the match fills a frame that stays.
 #[test]
 fn the_tiles_of_a_match_grow_as_much_as_it_does() {
     use figcraft_color::{ImageScaleMode, Paint, PaintKind, PatternPaint};
-    let grows = [("two selected", 2.0), ("a rounded point and a thick edge", 2.0)];
-    let stays = [("in a frame", 1.0), ("vector edited", 1.0), ("filling a frame that stays", 1.0)];
-    let cases = grows.into_iter().chain(stays);
+    let grows = ["two selected", "a rounded point and a thick edge", "in a frame", "vector edited"].map(|case| (case, 2.0));
+    let cases = grows.into_iter().chain([("filling a frame that stays", 1.0)]);
     for ((case, growth), beside_a_solid) in cases.flat_map(|case| [(case, false), (case, true)]) {
         let mut s = Session::new();
         let source = rect(&mut s, 0.0, 500.0, 8.0, 8.0);
@@ -877,67 +874,223 @@ fn a_match_scales_the_lengths_it_has_itself() {
     }
 }
 
-/// #4286: with the variants edited together, a match that fills or hugs takes the size of a scaled layer that doesn't, and
-/// its size is fixed from then on.
+/// #4286: with the variants edited together, a match ends up as if it had been scaled by itself: its sizes, what it draws and
+/// lays out with, its variables (#2090: kept in an instance that scales) and the layers in it that match none.
 #[test]
-fn a_filling_or_hugging_match_takes_the_scaled_size() {
-    for sizing in ["fill", "hug"] {
-        let mut s = Session::new();
-        let layers = [0, 1000].map(|x| {
-            let [art, holder, frame] = [80, 200, 500].map(|size| {
-                let frame = json!({"x": x, "y": 0, "width": size, "height": size});
-                id_of(&ex(&mut s, "frame.create", frame)["id"]).unwrap()
+fn a_match_scales_as_it_would_by_itself() {
+    let kinds = ["rectangle", "vector", "frame", "text"];
+    let places = ["in a frame", "in an instance", "in a scaled instance", "in an instance in an instance", "in an instance, matching a frame"];
+    let targets = ["the layer", "what holds it", "the variant's child"];
+    for case in 0..kinds.len() * places.len() * targets.len() * 8 {
+        let mut rest = case;
+        let mut next = |of: usize| {
+            let i = rest % of;
+            rest /= of;
+            i
+        };
+        let (kind, place, target) = (kinds[next(kinds.len())], places[next(places.len())], next(targets.len()));
+        let (is_bound, is_scaled_layer_bound, by_dragging) = (next(2) == 1, next(2) == 1, next(2) == 1);
+        // The match after scaling the other variant with both edited together, then after scaling the match alone.
+        let [together, alone] = [true, false].map(|together| {
+            let mut s = Session::new();
+            ex(&mut s, "variable.createCollection", json!({"name": "Theme"}));
+            for (name, value) in [("Round", 4), ("Zero", 0), ("Type", 10)] {
+                ex(&mut s, "variable.create", json!({"collection": "Theme", "name": name, "type": "number", "value": value}));
+            }
+            let new = |s: &mut Session, cmd: &str, p: Value| id_of(&ex(s, cmd, p)["id"]).unwrap();
+            let frame_of = |s: &mut Session, x: i32, w: i32| new(s, "frame.create", json!({"x": x, "y": 0, "width": w, "height": w}));
+            let wrap = |s: &mut Session, layer: NodeId, x: i32, w: i32, name: &str| {
+                let frame = frame_of(s, x, w);
+                ex(s, "node.set", json!({"id": frame, "props": {"name": name}}));
+                ex(s, "node.reparent", json!({"ids": [layer], "parent": frame}));
+                frame
+            };
+            let art = match kind {
+                "frame" => frame_of(&mut s, 5010, 40),
+                "text" => new(&mut s, "text.create", json!({"text": "Hello", "x": 5010, "y": 0})),
+                _ => rect(&mut s, 5010.0, 0.0, 40.0, 40.0),
+            };
+            let art = if kind == "vector" { new(&mut s, "vector.flatten", json!({"ids": [art]})) } else { art };
+            ex(&mut s, "node.set", json!({"id": art, "props": {"name": "Art"}}));
+            if kind == "frame" {
+                ex(&mut s, "node.set", json!({"id": art, "props": {"layout": "horizontal"}}));
+            }
+            let icon = wrap(&mut s, art, 5000, 60, "Icon");
+            let extra = rect(&mut s, 5000.0, 45.0, 10.0, 10.0);
+            ex(&mut s, "node.set", json!({"id": extra, "props": {"name": "Extra", "cornerRadius": 3, "strokes": ["#000000"]}}));
+            ex(&mut s, "node.reparent", json!({"ids": [extra], "parent": icon}));
+            let mut held = new(&mut s, "component.create", json!({"ids": [icon]}));
+            if place == "in an instance in an instance" {
+                let inner = new(&mut s, "instance.create", json!({"component": held, "x": 6000, "y": 0}));
+                let outer = wrap(&mut s, inner, 6000, 80, "Outer");
+                held = new(&mut s, "component.create", json!({"ids": [outer]}));
+            }
+            let layers = [0, 1000].map(|x| {
+                let held = new(&mut s, "instance.create", json!({"component": held, "x": x, "y": 0}));
+                let named = |s: &Session, name: &str| {
+                    let doc = s.doc().unwrap();
+                    doc.subtree(held).into_iter().find(|i| doc.node(*i).unwrap().name == name).unwrap()
+                };
+                if place == "in a frame" || (place.ends_with("a frame") && x == 0) {
+                    ex(&mut s, "component.detach", json!({"ids": [held]}));
+                    let extra = named(&s, "Extra");
+                    ex(&mut s, "edit.delete", json!({"ids": [extra]}));
+                } else if place == "in a scaled instance" && x > 0 {
+                    ex(&mut s, "transform.scale", json!({"ids": [held], "factor": 1.5}));
+                }
+                ex(&mut s, "node.set", json!({"id": held, "props": {"name": "Held"}}));
+                let holder = wrap(&mut s, held, x, 100, "Holder");
+                let variant = wrap(&mut s, holder, x, 500, "Variant");
+                (named(&s, "Art"), held, holder, new(&mut s, "component.create", json!({"ids": [variant]})))
             });
-            let held = rect(&mut s, f64::from(x), 0.0, 30.0, 30.0);
-            for (layer, parent) in [(held, art), (art, holder), (holder, frame)] {
-                ex(&mut s, "node.reparent", json!({"ids": [layer], "parent": parent}));
+            for (i, (art, ..)) in layers.iter().enumerate() {
+                let props = json!({"strokes": ["#000000"], "strokeWeight": 1 + i, "minWidth": 2 + i, "cornerRadius": 5 * i});
+                ex(&mut s, "node.set", json!({"id": art, "props": props}));
+                if i > 0 {
+                    ex(&mut s, "effect.add", json!({"ids": [art], "type": "dropShadow"}));
+                    if kind == "text" {
+                        ex(
+                            &mut s,
+                            "node.set",
+                            json!({"id": art, "props": {"fontSize": 14, "letterSpacing": 3, "lineHeight": 30, "paragraphSpacing": 10}}),
+                        );
+                        ex(&mut s, "text.style", json!({"id": art, "start": 0, "end": 2, "fontSize": 30}));
+                    } else {
+                        ex(&mut s, "node.set", json!({"id": art, "props": {"width": 50}}));
+                    }
+                }
+                if [is_scaled_layer_bound, is_bound][i] {
+                    let fields: &[(&str, &str)] = match kind {
+                        "text" => &[("strokeWeight", "Round"), ("fontSize", "Type"), ("paragraphSpacing", "Zero")],
+                        "frame" => &[("cornerRadius", "Round"), ("gap", "Round"), ("paddingLeft", "Zero")],
+                        _ => &[("cornerRadius", "Round"), ("minWidth", "Zero")],
+                    };
+                    for (field, variable) in fields {
+                        ex(&mut s, "variable.bind", json!({"ids": [art], "field": field, "variable": variable}));
+                    }
+                }
             }
-            ex(&mut s, "node.set", json!({"id": holder, "props": {"name": "Holder", "layout": "horizontal"}}));
-            ex(&mut s, "node.set", json!({"id": art, "props": {"name": "Art", "layout": "horizontal"}}));
-            if x > 0 {
-                ex(&mut s, "node.set", json!({"id": art, "props": {"sizingH": sizing, "sizingV": sizing}}));
+            ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(.., variant)| variant)}));
+            if together {
+                ex(&mut s, "component.multiEditVariants", json!({}));
             }
-            (art, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
+            let (art, held, holder, _) = layers[usize::from(!together)];
+            let scaled = [art, held, holder][target];
+            let r = bounds(&s, scaled);
+            if by_dragging && !(kind == "text" && target == 0) {
+                ex(&mut s, "select.set", json!({"ids": [scaled]}));
+                ex(&mut s, "tool.scale", json!({}));
+                drag(&mut s, (r.x1, r.y1), (r.x1 + r.width(), r.y1 + r.height()), false);
+            } else {
+                // Away from the pivot, which a layer in an instance can't.
+                let away = if target == 0 && place != "in a frame" { 0.0 } else { 7.0 };
+                ex(&mut s, "transform.scale", json!({"ids": [scaled], "factor": 2, "cx": r.x0 - away, "cy": r.y0}));
+            }
+            let look = |s: &Session| {
+                let doc = s.doc().unwrap();
+                let nodes = doc.subtree(layers[1].2).into_iter().map(|id| doc.node(id).unwrap().clone());
+                // A document's own ids are random.
+                nodes.map(|n| figcraft_doc::Node { guid: Default::default(), ..n }).collect::<Vec<_>>()
+            };
+            let scaled = look(&s);
+            for (name, value) in [("Round", 6), ("Zero", 3), ("Type", 12)] {
+                ex(&mut s, "variable.set", json!({"variable": name, "value": value}));
+            }
+            (scaled, look(&s))
         });
-        ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(_, variant)| variant)}));
-        ex(&mut s, "component.multiEditVariants", json!({}));
-        ex(&mut s, "transform.scale", json!({"ids": [layers[0].0], "factor": 2}));
-        let size = |id: NodeId| s.doc().unwrap().node(id).map(|n| (n.width, n.height)).unwrap();
-        assert_eq!(size(layers[1].0), size(layers[0].0), "{sizing}");
-        assert!(near(size(layers[0].0).0, 160.0), "{sizing}: the scaled layer");
+        let case = format!("{kind} {place}, {} scaled, bound {is_scaled_layer_bound}/{is_bound}, dragged {by_dragging}", targets[target]);
+        assert_eq!(together.0, alone.0, "{case}");
+        assert_eq!(together.1, alone.1, "{case}, once the variables have other values");
     }
 }
 
-/// #4286: a matching frame that hugs what it holds keeps its tiles, and the style they come from, when it keeps its size:
-/// also when the scaling is so little that its size would be within a pixel of growing with it.
+/// #4286: with the variants edited together, every match grows once when layers of several variants are scaled, also those
+/// that hold a scaled layer or are in one.
 #[test]
-fn the_tiles_of_a_hugging_match_that_stays_stay() {
-    use figcraft_color::{ImageScaleMode, Paint};
-    for factor in [1.05, 2.0] {
+fn matches_of_layers_scaled_in_several_variants_grow_once() {
+    let names = ["Outer", "Art", "Inner"];
+    for picked in
+        [["Art", "Outer", "Inner"], ["Outer", "Art", "Inner"], ["Outer", "Art", "Art"], ["Art", "Art", "Outer"], ["Outer", "Outer", "Inner"]]
+    {
         let mut s = Session::new();
-        let layers = [0, 1000].map(|x| {
-            let held = rect(&mut s, f64::from(x), 0.0, 16.0, 16.0);
-            let [hugging, holder, frame] = [16, 100, 500].map(|size| {
-                let frame = json!({"x": x, "y": 0, "width": size, "height": size});
-                id_of(&ex(&mut s, "frame.create", frame)["id"]).unwrap()
-            });
-            for (layer, parent) in [(held, hugging), (hugging, holder), (holder, frame)] {
+        let layers = [0, 1000, 2000].map(|x| {
+            let [variant, outer] =
+                [500, 100].map(|size| id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": size, "height": size}))["id"]).unwrap());
+            let [art, inner] = [10, 50].map(|dx| rect(&mut s, f64::from(x + dx), 10.0, 20.0, 20.0));
+            for (layer, name, parent) in [(outer, "Outer", variant), (art, "Art", outer), (inner, "Inner", outer)] {
                 ex(&mut s, "node.reparent", json!({"ids": [layer], "parent": parent}));
+                ex(&mut s, "node.set", json!({"id": layer, "props": {"name": name, "cornerRadius": 4}}));
             }
-            ex(&mut s, "node.set", json!({"id": holder, "props": {"name": "Holder", "layout": "horizontal"}}));
-            ex(&mut s, "node.set", json!({"id": hugging, "props": {"name": "Hugging", "layout": "horizontal"}}));
-            ex(&mut s, "node.set", json!({"id": hugging, "props": {"sizingH": "hug", "sizingV": "hug"}}));
-            s.doc_mut().unwrap().get_mut(hugging).unwrap().fills = vec![Paint::image("picture", ImageScaleMode::Tile)];
-            (hugging, holder, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
+            ([outer, art, inner], id_of(&ex(&mut s, "component.create", json!({"ids": [variant]}))["id"]).unwrap())
         });
-        ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(.., variant)| variant)}));
+        ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(_, variant)| variant)}));
         ex(&mut s, "component.multiEditVariants", json!({}));
-        let look = |s: &Session, id: NodeId| (s.doc().unwrap().node(id).unwrap().width, tiles_of(s, id));
-        let [scaled, matching] = layers.map(|(hugging, ..)| hugging);
-        let before = (look(&s, scaled), look(&s, matching));
-        ex(&mut s, "transform.scale", json!({"ids": [layers[0].1], "factor": factor}));
-        assert!(near(look(&s, scaled).1[0], factor * before.0.1[0]), "by {factor}: the scaled frame's tiles");
-        assert_eq!(look(&s, matching), before.1, "by {factor}: the match");
+        let look = |s: &Session| {
+            let look = |id: &NodeId| s.doc().unwrap().node(*id).map(|n| [n.width, n.corners.radii[0]]).unwrap();
+            layers.each_ref().map(|(ids, _)| ids.each_ref().map(look))
+        };
+        let before = look(&s);
+        let scaled: Vec<NodeId> = layers.iter().zip(picked).map(|((ids, _), name)| ids[names.iter().position(|n| *n == name).unwrap()]).collect();
+        ex(&mut s, "transform.scale", json!({"ids": scaled, "factor": 2}));
+        assert_eq!(look(&s), before.map(|variant| variant.map(|layer| layer.map(|length| 2.0 * length))), "{picked:?}");
+    }
+}
+
+/// #4286: the fixed tracks of a grid in an instance scale with the instance, also after its main changes. In an instance that
+/// doesn't scale they stay, and don't keep the grid or the layer it matches from scaling.
+#[test]
+fn the_tracks_of_a_grid_in_an_instance_scale_with_the_instance() {
+    let cases = ["frame", "instance", "grid"].map(|target| [(target, false), (target, true)]);
+    for (target, by_dragging) in cases.concat() {
+        let mut s = Session::new();
+        let [art, outer] = [40, 90].map(|size| {
+            let frame = json!({"x": 5000, "y": 0, "width": size, "height": size, "name": if size == 40 { "Art" } else { "Outer" }});
+            id_of(&ex(&mut s, "frame.create", frame)["id"]).unwrap()
+        });
+        ex(&mut s, "node.set", json!({"id": art, "props": {"layout": "grid", "columnTracks": [10, 10], "gap": 4, "cornerRadius": 4}}));
+        ex(&mut s, "node.reparent", json!({"ids": [art], "parent": outer}));
+        let main = id_of(&ex(&mut s, "component.create", json!({"ids": [outer]}))["id"]).unwrap();
+        let layers = [0, 1000].map(|x| {
+            let outer = id_of(&ex(&mut s, "instance.create", json!({"component": main, "x": x, "y": 0}))["id"]).unwrap();
+            if x == 0 {
+                ex(&mut s, "component.detach", json!({"ids": [outer]}));
+            }
+            let variant = id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 500, "height": 500}))["id"]).unwrap();
+            ex(&mut s, "node.reparent", json!({"ids": [outer], "parent": variant}));
+            let art = s.doc().unwrap().node(outer).unwrap().children[0];
+            ([outer, art], id_of(&ex(&mut s, "component.create", json!({"ids": [variant]}))["id"]).unwrap())
+        });
+        ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(_, variant)| variant)}));
+        ex(&mut s, "component.multiEditVariants", json!({}));
+        let look = |s: &Session, art: NodeId| {
+            let n = s.doc().unwrap().node(art).unwrap();
+            let layout = n.layout.as_ref().unwrap();
+            ([n.width, n.corners.radii[0], layout.gap], layout.column_tracks[0].value)
+        };
+        let [[frame, grid], [instance, _]] = layers.map(|(ids, _)| ids);
+        let scaled = match target {
+            "frame" => frame,
+            "instance" => instance,
+            _ => grid,
+        };
+        let (r, before) = (bounds(&s, scaled), look(&s, layers[1].0[1]));
+        if by_dragging {
+            ex(&mut s, "select.set", json!({"ids": [scaled]}));
+            ex(&mut s, "tool.scale", json!({}));
+            drag(&mut s, (r.x1, r.y1), (r.x1 + r.width(), r.y1 + r.height()), false);
+        } else {
+            ex(&mut s, "transform.scale", json!({"ids": [scaled], "factor": 2}));
+        }
+        let lengths = before.0.map(|length| 2.0 * length);
+        let track = if target == "grid" { before.1 } else { 2.0 * before.1 };
+        let case = format!("{target}, dragged {by_dragging}");
+        assert_eq!(look(&s, layers[0].0[1]), (lengths, 2.0 * before.1), "{case}: the frame's");
+        assert_eq!(look(&s, layers[1].0[1]), (lengths, track), "{case}: the instance's");
+        ex(&mut s, "component.multiEditVariants", json!({}));
+        let added = rect(&mut s, 5050.0, 60.0, 5.0, 5.0);
+        ex(&mut s, "node.reparent", json!({"ids": [added], "parent": main}));
+        assert_eq!(s.doc().unwrap().node(instance).unwrap().children.len(), 2, "{case}: the main changed");
+        assert_eq!(look(&s, layers[1].0[1]), (lengths, track), "{case}: after its main changed");
     }
 }
 

@@ -5,7 +5,6 @@ use figcraft_geom::{Affine, Point, Vec2};
 use serde_json::{Map, Value};
 
 use super::{BTreeSet, Document, Node, NodeId, NodeKind, owning_component, refused_override, variant_set};
-use crate::cmd::arrange::{Scaling, scale_counterpart_details};
 use crate::cmd::{lists, styles};
 use figcraft_doc::TextData;
 
@@ -56,9 +55,6 @@ const TEXT_RANGES: &[&str] = &["style", "runs", "paragraphs", "list"];
 
 /// What places a layer, which a layer inside an instance takes from its main.
 const PLACING: &[&str] = &["constraints", "child_layout", "layout"];
-
-/// What a scaling changes of a layer that each counterpart scales of its own.
-const SCALED: &[&str] = &["fills", "strokes", "stroke", "effects", "child_layout", "layout", "grids", "guides"];
 
 /// Lists whose items an edit changes field by field when the counterpart's list is like the edited
 /// layer's (as long, each changed item of the same kind); otherwise the list goes over whole.
@@ -165,8 +161,6 @@ pub struct VariantEdit<'a> {
     /// The edit styled a text's chars or paragraphs (a range, the selected chars or the edited
     /// paragraphs), even all of them: what lies over them ([`TEXT_RANGES`]) stays its own.
     pub ranged: bool,
-    /// The Scale tool scaled the layers so: the tiles of each counterpart grow as it does.
-    pub scaled: Option<&'a Scaling>,
 }
 
 /// Link layer `id` to style `sid` for `field` (`None`: unlink it) as the command did; `applied`
@@ -266,13 +260,10 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
             let text_link = |c: &Change| c.key() == "styles" && c.path.get(1) == Some(&Seg::Key("text".into()));
             changes.retain(|c| !(TEXT_RANGES.contains(&c.key()) || text_link(c)));
         }
-        if edit.scaled.is_some() {
-            changes.retain(|c| !SCALED.contains(&c.key()));
-        }
         // Geometry that follows from something else stays each layer's own: new characters lay a
         // text out anew, an edited path refits a vector's box, a parent's resize places its
         // children by their constraints (the counterpart's own resize places its children).
-        let reshaped = (edit.scaled.is_none() && reshaped(old, new)) || (paths && matches!(new.kind, NodeKind::Vector { .. }));
+        let reshaped = reshaped(old, new) || (paths && matches!(new.kind, NodeKind::Vector { .. }));
         let parent_resized =
             new.parent.and_then(|p| before.node(p).zip(doc.node(p))).is_some_and(|(a, b)| (a.width, a.height) != (b.width, b.height));
         let derived = text.is_some() || typed || reshaped || parent_resized;
@@ -286,13 +277,10 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
             }
         }
         let mut props = vec![size];
-        if edit.scaled.is_none() {
-            props.extend(corner_props(old, new, edit.props));
-        }
+        props.extend(corner_props(old, new, edit.props));
         props.retain(|p| !p.is_empty());
         let links: Vec<(String, Option<String>)> = links.iter().map(|(f, s)| (f.to_string(), s.map(str::to_string))).collect();
-        let nothing = changes.is_empty() && moved.is_none() && props.is_empty() && binds.is_empty() && links.is_empty();
-        if nothing && typed_chars.is_none() && edit.scaled.is_none() {
+        if changes.is_empty() && moved.is_none() && props.is_empty() && binds.is_empty() && links.is_empty() && typed_chars.is_none() {
             continue;
         }
         let Some(path) = name_path(before, variant, *id) else { continue };
@@ -331,7 +319,7 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
         // A counterpart inside an instance takes only what an instance overrides: the edit without
         // the move and placing, or nothing.
         let unplaced: Vec<Change> = p.changes.iter().filter(|c| !PLACING.contains(&c.key())).cloned().collect();
-        let taken = [(p.changes.clone(), p.moved, true), (unplaced, None, false)].into_iter().any(|(changes, moved, placed)| {
+        let taken = [(p.changes.clone(), p.moved), (unplaced, None)].into_iter().any(|(changes, moved)| {
             *doc = snapshot.clone();
             let mut n = apply(&orig, &changes, p.fills);
             if let (Some(chars), NodeKind::Text(t)) = (&p.typed, &mut n.kind) {
@@ -354,9 +342,6 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
                 }
                 // What the counterpart can't take (a corner style on a polygon) isn't set.
                 let _ = crate::cmd::props::apply("node.set", doc, twin, props);
-            }
-            if let Some(scaled) = edit.scaled {
-                scale_counterpart_details(doc, before, twin, placed, scaled);
             }
             for (field, sid) in &p.styles {
                 apply_style(doc, twin, field, sid.as_deref(), edit.applied);
@@ -920,12 +905,20 @@ pub fn variant_counterparts(doc: &Document, id: NodeId) -> Vec<NodeId> {
     }
 }
 
-/// The layers `ids` and all the layers of the variant sets they are in, which an edit of them can reach.
-pub(crate) fn with_their_variants(doc: &Document, ids: impl Iterator<Item = NodeId>) -> BTreeSet<NodeId> {
-    let mut out: BTreeSet<NodeId> = ids.collect();
-    let sets: BTreeSet<NodeId> = out.iter().filter_map(|id| variant_set(doc, owning_component(doc, *id)?)).collect();
-    out.extend(sets.into_iter().flat_map(|set| doc.subtree(set)));
-    out
+/// The layers in the other variants of its set that an edit of layer `id` goes over to.
+pub(crate) fn edited_with(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    let twins = || {
+        let variant = owning_component(doc, id).filter(|v| *v != id)?;
+        let path = name_path(doc, variant, id)?;
+        let others = doc.node(variant_set(doc, variant)?)?.children.iter().copied();
+        Some(others.filter(|o| *o != variant && owning_component(doc, *o) == Some(*o)).filter_map(|o| find(doc, o, &path)).collect())
+    };
+    twins().unwrap_or_default()
+}
+
+/// Where layer `n` is once it moved as another did from `old` to `new`, if that moved.
+pub(crate) fn moved_as(old: &Node, new: &Node, n: &Node) -> Option<Affine> {
+    Move::of(old, new).map(|moved| moved.on(n))
 }
 
 /// The layer at `path` ([`name_path`]) below `root`.

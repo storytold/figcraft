@@ -65,8 +65,8 @@ pub use guard::{check_override_edit, check_slot_edit, check_structure_edit, refu
 pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance_at, mains_to_instances, sync_instance};
 pub(crate) use instances::{copy_group, path_map};
 pub use map::{MapEntry, NO_DESCRIPTION, NO_DOCS_URL, dependency_map};
-pub(crate) use multi_edit::with_their_variants;
 pub use multi_edit::{VariantEdit, in_variant, mirror_variant_edits, variant_counterparts};
+pub(crate) use multi_edit::{edited_with, moved_as};
 #[cfg(test)]
 pub(crate) use patch::{FULL_REBUILD, PATCHED};
 pub use patch::{follow_main, sync_after_edit};
