@@ -4,6 +4,7 @@
 //! server's operator (`collab.manageFile` with the key). The key stays in this window only: it is
 //! never saved, and goes nowhere but its server.
 
+use crate::controls::EditorUi as _;
 use egui::{Id, Ui};
 use figcraft_engine::live::with_key;
 use serde_json::{Value, json};
@@ -174,7 +175,7 @@ fn activity(ui: &mut Ui, t: &Tokens, files: &[Value], active_only: &mut bool) {
     let (active, total) = counts(files);
     let status =
         trf("Last check · Active files {active}/{files} · Connections {total}", &[("active", &active), ("files", &files.len()), ("total", &total)]);
-    a11y::announce(&ui.label(egui::RichText::new(&status).color(t.text_secondary)), &status);
+    a11y::announce(&ui.caption(egui::RichText::new(&status).color(t.text_secondary)), &status);
     if widgets::checkbox(ui, *active_only, tr("Active sessions only")) {
         *active_only = !*active_only;
     }
@@ -190,7 +191,7 @@ fn row(ui: &mut Ui, t: &Tokens, f: &Value) -> Option<(String, String)> {
     let detail = crate::home::online::activity(f["updated"].as_u64().unwrap_or_default(), f["people"].as_u64().unwrap_or_default());
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.label(egui::RichText::new(name).font(semibold(12.0)).color(t.text));
+            ui.caption(egui::RichText::new(name).font(semibold(12.0)).color(t.text));
             widgets::label(ui, &detail, t.text_secondary);
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -289,8 +289,8 @@ impl WatchfaceSetup {
     ) -> Result<Option<PreparedWatchface>, SetupError> {
         use crate::i18n::tr;
         recheck(ds, &self.source, self.uid, self.page, self.source_revision)?;
-        ui.label(tr("HWHD09 · 466 × 466 · native reference resources only; not Huawei HWT."));
-        ui.label(tr("Choose the ACTIVE frame and text. The other pair is AOD."));
+        note(ui, tr("HWHD09 · 466 × 466 · native reference resources only; not Huawei HWT."));
+        note(ui, tr("Choose the ACTIVE frame and text. The other pair is AOD."));
         let suggested = self.suggested_active();
         for i in 0..2 {
             let id = self.candidates[i].root.id;
@@ -303,10 +303,10 @@ impl WatchfaceSetup {
                     let _ = self.assign_active(id);
                 }
                 if let Some(active) = self.active {
-                    ui.weak(if active == i { "ACTIVE" } else { "AOD" });
+                    hint(ui, if active == i { "ACTIVE" } else { "AOD" });
                 }
                 if suggested == Some(id) {
-                    ui.weak(tr("Name suggests ACTIVE; this is not an assignment."));
+                    hint(ui, tr("Name suggests ACTIVE; this is not an assignment."));
                 }
             });
         }
@@ -322,27 +322,37 @@ impl WatchfaceSetup {
         for (i, label) in ["ACTIVE", "AOD"].into_iter().enumerate() {
             ui.separator();
             ui.label(label);
-            egui::Grid::new(("watchface_raw", i)).num_columns(5).show(ui, |ui| {
-                for label in ["Role", "X", "Y", "Width", "Height"] {
-                    ui.label(tr(label));
-                }
-                ui.end_row();
-                for (j, label) in ["Hour tens", "Hour ones", "Colon", "Minute tens", "Minute ones"].into_iter().enumerate() {
-                    ui.label(tr(label));
-                    for (k, raw) in cells[i][j].iter_mut().enumerate() {
-                        let column = ["X", "Y", "Width", "Height"][k];
-                        // Cancelling a running suggestion changes the controls above the grid.
-                        // Keep the field being typed in focused through that layout change.
-                        changed |= ui
-                            .add(egui::TextEdit::singleline(raw).id(table.with((i, j, k))).desired_width(54.).min_size(egui::vec2(54., 0.)))
-                            .accessible_name(format!("{} {} {}", ["ACTIVE", "AOD"][i], tr(label), tr(column)))
-                            .on_hover_text(tr("Enter an explicit whole pixel number from 0 to 466; width and height must be positive."))
-                            .changed();
+            egui::ScrollArea::horizontal().id_salt(("watchface_raw_h", i)).auto_shrink([false, true]).show(ui, |ui| {
+                egui::Grid::new(("watchface_raw", i)).num_columns(5).show(ui, |ui| {
+                    for label in ["Role", "X", "Y", "Width", "Height"] {
+                        ui.label(tr(label));
                     }
                     ui.end_row();
-                }
+                    for (j, label) in ["Hour tens", "Hour ones", "Colon", "Minute tens", "Minute ones"].into_iter().enumerate() {
+                        ui.label(tr(label));
+                        for (k, raw) in cells[i][j].iter_mut().enumerate() {
+                            let column = ["X", "Y", "Width", "Height"][k];
+                            // Cancelling a running suggestion changes the controls above the grid.
+                            // Keep the field being typed in focused through that layout change.
+                            changed |= ui
+                                .add(egui::TextEdit::singleline(raw).id(table.with((i, j, k))).desired_width(54.).min_size(egui::vec2(54., 0.)))
+                                .accessible_name(format!("{} {} {}", ["ACTIVE", "AOD"][i], tr(label), tr(column)))
+                                .on_hover_text(tr("Enter an explicit whole pixel number from 0 to 466; width and height must be positive."))
+                                .changed();
+                        }
+                        ui.end_row();
+                    }
+                });
             });
         }
         changed
     }
+}
+
+pub(super) fn note(ui: &mut egui::Ui, text: impl AsRef<str>) -> egui::Response {
+    ui.add(crate::controls::Caption::new(text.as_ref()))
+}
+
+pub(super) fn hint(ui: &mut egui::Ui, text: &str) {
+    ui.add(crate::controls::Caption::new(egui::RichText::new(text).color(ui.visuals().weak_text_color())));
 }

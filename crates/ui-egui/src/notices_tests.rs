@@ -26,6 +26,22 @@ fn at(u: &mut Ui, label: &str) -> Pos2 {
     centre(named(u, label).first().unwrap_or_else(|| panic!("{label} shows")))
 }
 
+/// The nodes labelled `label` in reading order: depth first from the root, each parent's children in their order.
+/// (The update's node list is in no order: egui collects it from a hash map keyed by widget id.)
+fn read_in_order(u: &mut Ui, label: &str) -> Vec<egui::accesskit::Node> {
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let nodes: std::collections::HashMap<_, _> = update.nodes.into_iter().collect();
+    let (mut found, mut next) = (Vec::new(), vec![update.tree.expect("the tree").root]);
+    while let Some(id) = next.pop() {
+        let Some(node) = nodes.get(&id) else { continue };
+        if node.label() == Some(label) {
+            found.push(node.clone());
+        }
+        next.extend(node.children().iter().rev().copied());
+    }
+    found
+}
+
 fn press_key(u: &mut Ui, key: Key) {
     let e = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
     u.frame(vec![e(true), e(false)]);
@@ -49,13 +65,18 @@ fn the_bell_lists_missed_messages_copies_one_and_clears_them() {
 
     let clipboard = Arc::new(Mutex::new(None));
     u.app.services = Box::new(Clipboard(clipboard.clone()));
-    let copy = at(&mut u, "Copy");
+    // The newest message is the top row: its Copy is the first a screen reader reaches.
+    let copies: Vec<Pos2> = read_in_order(&mut u, "Copy").iter().map(centre).collect();
+    let [copy, older] = copies[..] else { panic!("a Copy link for each message, in reading order: {copies:?}") };
+    assert!(copy.y < older.y, "the Copy read first is the top one: {copy:?}, then {older:?}");
     u.app.control_synthetic = true;
     click(&mut u, copy);
     assert_eq!(*clipboard.lock().unwrap(), None, "an injected click leaves the system clipboard alone");
     u.app.control_synthetic = false;
     click(&mut u, copy);
     assert_eq!(clipboard.lock().unwrap().as_deref(), Some("Second thing"), "the newest message's Copy copies its text");
+    click(&mut u, older);
+    assert_eq!(clipboard.lock().unwrap().as_deref(), Some("First thing"), "and the older one's Copy copies its own");
 
     // The bell again closes the list, and what it showed is read.
     click(&mut u, bell);
