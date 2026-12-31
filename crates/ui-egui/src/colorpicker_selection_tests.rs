@@ -565,3 +565,68 @@ fn scrubbing_a_field_hides_the_selections_frame_until_let_go() {
     u.button(to, false);
     assert!(painted_around(&u.frame_output(vec![]), area, accent) > 0, "letting go brings the frame back");
 }
+
+#[test]
+fn multi_gradient_handles_edit_one_layer_and_keep_the_selection() {
+    let mut s = Session::new();
+    let mut layer =
+        |x| NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 120, "width": 140, "height": 200})).unwrap()["id"].as_u64().unwrap());
+    let (a, b) = (layer(60), layer(280));
+    s.execute("fill.set", &json!({"ids":[a,b],"paint":{"type":"linearGradient","stops":["#ff0000","#0000ff"]}})).unwrap();
+    s.execute("select.set", &json!({"ids":[a,b]})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.open_picker(PickerTarget::Paint { fills: true, index: 0, ids: vec![a, b] }, None);
+    for _ in 0..5 {
+        u.frame(vec![]);
+    }
+    let gradient = |u: &Ui, id| match &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind {
+        figcraft_color::PaintKind::Gradient(g) => g.clone(),
+        _ => panic!("missing gradient"),
+    };
+    let original = gradient(&u, a);
+    let depth = u.app.session.undo_depth().0;
+    let from = u.app.to_screen(350.0, 120.0);
+    let to = u.app.to_screen(280.0, 220.0);
+    u.drag_to(from, to);
+    u.button(to, false);
+    assert_ne!(gradient(&u, b).from, original.from);
+    assert_eq!(gradient(&u, a), original);
+    assert_eq!(u.app.session.selection(), [a, b]);
+    assert_eq!(u.app.session.undo_depth().0, depth + 1);
+    // The first layer's handles are still live. Delete removes its new stop, not the layers.
+    let middle = u.app.to_screen(130.0, 220.0);
+    u.button(middle, true);
+    u.button(middle, false);
+    assert_eq!(gradient(&u, a).stops.len(), original.stops.len() + 1);
+    assert!(crate::handles::remove_selected_stop(&mut u.app, &u.ctx));
+    assert_eq!(gradient(&u, a), original);
+    assert_ne!(gradient(&u, b).from, original.from);
+    for _ in 0..3 {
+        u.app.run("edit.undo", json!({}));
+    }
+    assert_eq!(gradient(&u, b), original);
+}
+
+#[test]
+fn the_mixed_gradient_picker_edits_only_the_chosen_layer() {
+    use crate::missing_fonts_tests::click_button;
+    let (mut u, a, b) = two();
+    for (id, name, end) in [(a, "Lake", "#0000ff"), (b, "Forest", "#00ff00")] {
+        u.app.run("node.set", json!({"ids":[id], "props":{"name":name}}));
+        u.app.run("fill.set", json!({"ids":[id],"paint":{"type":"linearGradient","stops":["#ff0000",end]}}));
+    }
+    u.app.run("select.set", json!({"ids":[a,b]}));
+    let paints = |u: &Ui, id| u.app.session.doc().unwrap().node(id).unwrap().fills.clone();
+    let before = (paints(&u, a), paints(&u, b));
+    click_button(&mut u, "Gradient 1");
+    let combo = crate::panel_width_tests::control(&mut u, egui::accesskit::Role::ComboBox, "Layer").expect("named layer menu");
+    u.button(combo, true);
+    u.button(combo, false);
+    click_button(&mut u, "2. Forest");
+    click_button(&mut u, "Flip");
+    assert_eq!(paints(&u, a), before.0);
+    assert_ne!(paints(&u, b), before.1);
+    u.app.run("select.set", json!({"ids":[a]}));
+    u.frame(vec![]);
+    assert!(u.app.ui.picker.is_none());
+}
