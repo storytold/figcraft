@@ -215,6 +215,15 @@ pub(crate) fn host_recorder(ctx: &egui::Context, id: egui::Id) {
     craft_ui::runtime::focus::host_canvas(ctx, id, KeyUse::RECORDER.with_edits(EditSet::ALL).with_claims(claims));
 }
 
+/// Declares a host search field `id` as claiming `Alt+2` so Windows and Linux's Alt+numpad code
+/// entry does not consume `Alt+2` while the search field has keyboard focus.
+pub(crate) fn host_alt_2_field(ctx: &egui::Context, id: egui::Id, keeps_tab: bool) {
+    static ALT_2: OnceLock<Vec<Chord>> = OnceLock::new();
+    let claims = ALT_2.get_or_init(|| Chord::parse("Alt+2").into_iter().collect());
+    let keys = if keeps_tab { KeyUse::TEXT_MULTILINE.with_keep(KeepKeys::Tab) } else { KeyUse::TEXT_MULTILINE };
+    craft_ui::runtime::focus::host_canvas(ctx, id, keys.with_claims(claims));
+}
+
 /// Puts the window's Escape (an Escape while none of FigCraft's widgets and no framework component has the keyboard,
 /// which the runtime routes to the window as its cancel) back into egui's input as a key press, first in the window's
 /// frame, so FigCraft's dialogs, menus, tools and shortcuts read it from egui as they read every other key. While a

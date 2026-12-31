@@ -761,6 +761,8 @@ pub struct UiState {
     pub palette_hi: usize,
     /// The palette ignores one outside click after opening (the click that opened it).
     pub palette_armed: bool,
+    /// One-shot request to focus the Assets panel search field on its next draw.
+    pub assets_search_focus: bool,
     /// Shift is held on Select matching (a menu row or the palette's highlighted row): the canvas
     /// outlines the layers it would select. Set by the menus, drawn by the canvas a frame later.
     pub match_preview: bool,
@@ -1067,6 +1069,7 @@ impl Default for UiState {
             palette_tab: menus::PaletteTab::All,
             palette_hi: 0,
             palette_armed: false,
+            assets_search_focus: false,
             match_preview: false,
             variant_preview: Vec::new(),
             context_menu_shown: false,
