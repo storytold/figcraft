@@ -5,7 +5,7 @@ use figcraft_geom::{Affine, Point, Vec2};
 use serde_json::{Map, Value};
 
 use super::{BTreeSet, Document, Node, NodeId, NodeKind, owning_component, refused_override, variant_set};
-use crate::cmd::arrange::{Growth, scale_counterpart_details};
+use crate::cmd::arrange::{Scaling, scale_counterpart_details};
 use crate::cmd::{lists, styles};
 use figcraft_doc::TextData;
 
@@ -162,9 +162,8 @@ pub struct VariantEdit<'a> {
     /// The edit styled a text's chars or paragraphs (a range, the selected chars or the edited
     /// paragraphs), even all of them: what lies over them ([`TEXT_RANGES`]) stays its own.
     pub ranged: bool,
-    /// The Scale tool scaled the layers by this factor, and the sources of patterns grew by these: the tiles of each
-    /// counterpart grow as it does.
-    pub scaled: Option<(f64, &'a Growth)>,
+    /// The Scale tool scaled the layers so: the tiles of each counterpart grow as it does.
+    pub scaled: Option<Scaling<'a>>,
 }
 
 /// Link layer `id` to style `sid` for `field` (`None`: unlink it) as the command did; `applied`
@@ -351,8 +350,8 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
                 // What the counterpart can't take (a corner style on a polygon) isn't set.
                 let _ = crate::cmd::props::apply("node.set", doc, twin, props);
             }
-            if let Some((k, growth)) = edit.scaled {
-                scale_counterpart_details(doc, before, twin, k, growth);
+            if let Some(scaled) = edit.scaled {
+                scale_counterpart_details(doc, before, twin, scaled);
             }
             for (field, sid) in &p.styles {
                 apply_style(doc, twin, field, sid.as_deref(), edit.applied);

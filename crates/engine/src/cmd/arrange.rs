@@ -493,6 +493,15 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
 /// How many times its size each layer gets from an edit; 1 for one that isn't there.
 pub(crate) type Growth = HashMap<NodeId, f64>;
 
+/// A scaling by `k`, for the other variants to follow.
+#[derive(Clone, Copy, Debug)]
+pub struct Scaling<'a> {
+    k: f64,
+    growth: &'a Growth,
+    /// The document as the scaling leaves it, once everything follows; `None` while that is found out.
+    settled: Option<&'a Document>,
+}
+
 /// Scale the layers `ids` by `k` with `edit`, and the other variants with them (edited together as `variants` says). Both
 /// are told how the sources of their patterns, wherever those are, grow. That is read off a first go on a copy, once
 /// instances follow it and auto layout has its say.
@@ -504,10 +513,10 @@ pub(crate) fn scale_with_patterns(
     edit: impl Fn(&mut Document, &Growth) -> Result<()>,
 ) -> Result<()> {
     let before = doc.clone();
-    let scale = |doc: &mut Document, growth: &Growth| {
+    let scale = |doc: &mut Document, growth: &Growth, settled: Option<&Document>| {
         edit(doc, growth)?;
         if let Some(variants) = variants {
-            let scaled = Some((k, growth));
+            let scaled = Some(Scaling { k, growth, settled });
             crate::components::mirror_variant_edits(doc, &before, crate::components::VariantEdit { scaled, ..variants });
         }
         Ok(())
@@ -522,13 +531,15 @@ pub(crate) fn scale_with_patterns(
         _ => None,
     };
     let sources: HashSet<NodeId> = reached.iter().filter_map(|i| doc.node(*i)).flat_map(|n| n.paints().filter_map(source)).collect();
-    if !sources.is_empty() {
-        let mut scaled = doc.clone();
-        scale(&mut scaled, &growth)?;
-        crate::derived::normalize(&mut scaled, &before);
-        growth.extend(sources.into_iter().filter_map(|i| Some((i, growth_of(&before, &scaled, i, k)?))));
+    let to_measure = !sources.is_empty() || (variants.is_some() && reached.iter().filter_map(|i| doc.node(*i)).any(has_scaled_details));
+    if !to_measure {
+        return scale(doc, &growth, None);
     }
-    scale(doc, &growth)
+    let mut settled = doc.clone();
+    scale(&mut settled, &growth, None)?;
+    crate::derived::normalize(&mut settled, &before);
+    growth.extend(sources.into_iter().filter_map(|i| Some((i, growth_of(&before, &settled, i, k)?))));
+    scale(doc, &growth, Some(&settled))
 }
 
 /// How scaling layers reaches the other variants, when they are edited together.
@@ -586,7 +597,7 @@ pub(crate) fn scale_node_among(doc: &mut Document, id: NodeId, k: f64, growth: &
             network.vertices.iter_mut().for_each(|v| v.radius *= k);
             scale_edge_weights(network, k);
         }
-        scale_tiles(n, &spaces, k, growth);
+        scale_tiles(n, &spaces, &Sides { now: (k, k), settled: (k, k) }, k, growth);
         let cl = &mut n.child_layout;
         for v in [&mut cl.min_w, &mut cl.max_w, &mut cl.min_h, &mut cl.max_h].into_iter().flatten() {
             *v *= k;
@@ -700,9 +711,21 @@ fn paint_spaces(n: &Node) -> Vec<Option<RegionPaintSpace>> {
     network.regions.iter().map(|r| r.paint_space).collect()
 }
 
-/// Scale the tiles of layer `n`, whose outline is scaled already, by `k`. A region's paint space grew with the outline and
-/// what is painted in it too, so one that draws tiles with units of their own gets the units back that it `had`.
-fn scale_tiles(n: &mut Node, had: &[Option<RegionPaintSpace>], k: f64, growth: &Growth) {
+/// How many times its size in `from` a layer has in `to`, for each side.
+fn sides_growth(from: &Node, to: &Node) -> (f64, f64) {
+    let ratio = |old: f64, new: f64| if old > 1e-9 && new > 1e-9 { new / old } else { 1.0 };
+    (ratio(from.width, to.width), ratio(from.height, to.height))
+}
+
+/// How a layer's sides have grown when its tiles scale, and how they will have once layout is done.
+struct Sides {
+    now: (f64, f64),
+    settled: (f64, f64),
+}
+
+/// Scale the tiles of layer `n` by `k`. A region's paint space grows with the outline and what is painted in it too, so one
+/// that draws tiles with units of their own ends up with the units that it `had`.
+fn scale_tiles(n: &mut Node, had: &[Option<RegionPaintSpace>], sides: &Sides, k: f64, growth: &Growth) {
     // Tiles in document units: a tiled image's, and a pattern's when its source grows too.
     let has_own_units = |paint: &Paint| match &paint.kind {
         PaintKind::Image(img) => img.scale_mode == ImageScaleMode::Tile,
@@ -720,7 +743,7 @@ fn scale_tiles(n: &mut Node, had: &[Option<RegionPaintSpace>], k: f64, growth: &
                 None => layer_in_fixed_space |= fixed.is_some(),
             }
             if let Some((space, had)) = fixed {
-                keep_units(space, had);
+                keep_units(space, had, sides);
             }
         }
     }
@@ -728,19 +751,27 @@ fn scale_tiles(n: &mut Node, had: &[Option<RegionPaintSpace>], k: f64, growth: &
     scale_paints(&mut n.strokes, k, growth, false);
 }
 
-/// Scale the tiles that `id`, the counterpart in another variant of a layer scaled by `k`, had `before` as much as it grew,
-/// and what else a vector's outline doesn't take along: the radii of its points and the weights of its edges.
-pub(crate) fn scale_counterpart_details(doc: &mut Document, before: &Document, id: NodeId, k: f64, growth: &Growth) {
-    let boxes = growth_of(before, doc, id, k).unwrap_or(1.0);
-    let (Some(was), Some(n)) = (before.node(id), doc.node_mut(id)) else { return };
-    // A text's box follows from its font size, later.
-    let grown = match (was.kind.text(), n.kind.text()) {
-        (Some(old), Some(new)) if old.style.font_size > 0.0 => new.style.font_size / old.style.font_size,
-        _ => boxes,
+/// Whether a layer has what [`scale_counterpart_details`] scales.
+fn has_scaled_details(n: &Node) -> bool {
+    let is_tiled = |paint: &Paint| match &paint.kind {
+        PaintKind::Image(img) => img.scale_mode == ImageScaleMode::Tile,
+        kind => matches!(kind, PaintKind::Pattern(_)),
     };
-    if (grown - 1.0).abs() < 1e-9 {
-        return;
-    }
+    let has_own_lengths =
+        |network: &VectorNetwork| network.vertices.iter().any(|v| v.radius != 0.0) || network.segments.iter().any(|edge| edge.stroke.is_some());
+    n.paints().any(is_tiled) || matches!(&n.kind, NodeKind::Vector { network } if has_own_lengths(network))
+}
+
+/// Scale the tiles that `id`, the counterpart in another variant of a scaled layer, had `before` as much as it grows, and
+/// what else a vector's outline doesn't take along: the radii of its points and the weights of its edges.
+pub(crate) fn scale_counterpart_details(doc: &mut Document, before: &Document, id: NodeId, scaled: Scaling) {
+    let Scaling { k, growth, settled: Some(settled) } = scaled else { return };
+    let (Some(was), Some(n), Some(end)) = (before.node(id), doc.node_mut(id), settled.node(id)) else { return };
+    // A text's tiles go by its font size, which its box is rounded from.
+    let grown = match (was.kind.text(), end.kind.text()) {
+        (Some(old), Some(new)) if old.style.font_size > 0.0 => new.style.font_size / old.style.font_size,
+        _ => growth_of(before, settled, id, k).unwrap_or(1.0),
+    };
     // From the paints it had, as several scaled layers can have the same counterpart.
     (n.fills, n.strokes) = (was.fills.clone(), was.strokes.clone());
     if let (NodeKind::Vector { network }, NodeKind::Vector { network: old }) = (&mut n.kind, &was.kind) {
@@ -750,17 +781,18 @@ pub(crate) fn scale_counterpart_details(doc: &mut Document, before: &Document, i
         network.segments.iter_mut().zip(&old.segments).for_each(|(edge, old)| edge.stroke = old.stroke);
         scale_edge_weights(network, grown);
     }
-    scale_tiles(n, &paint_spaces(was), grown, growth);
+    let sides = Sides { now: sides_growth(was, n), settled: sides_growth(was, end) };
+    scale_tiles(n, &paint_spaces(was), &sides, grown, growth);
 }
 
-/// Give the paint space `space` the units back that it `had`, in a box that grew as much as they did.
-fn keep_units(space: &mut RegionPaintSpace, had: &RegionPaintSpace) {
-    if had.transform.determinant().abs() < 1e-12 {
-        return;
-    }
-    let ([a, b, c, d, ..], [a1, b1, c1, d1, x, y]) = (had.transform.as_coeffs(), space.transform.as_coeffs());
-    let (sx, sy) = (a1.hypot(b1) / a.hypot(b), c1.hypot(d1) / c.hypot(d));
-    *space = RegionPaintSpace { width: space.width * sx, height: space.height * sy, transform: Affine::new([a, b, c, d, x, y]) };
+/// Give the paint space `space` the units that it `had`, once its layer has settled, in a box that grew as much.
+fn keep_units(space: &mut RegionPaintSpace, had: &RegionPaintSpace, sides: &Sides) {
+    let ((now_x, now_y), (x, y)) = (sides.now, sides.settled);
+    let ([a, b, c, d, ..], [.., dx, dy]) = (had.transform.as_coeffs(), space.transform.as_coeffs());
+    let grown = |a: f64, b: f64| if a.hypot(b) > 1e-12 { (a * x).hypot(b * y) / a.hypot(b) } else { 1.0 };
+    let transform = Affine::scale_non_uniform(now_x / x, now_y / y) * Affine::new([a, b, c, d, 0.0, 0.0]);
+    *space =
+        RegionPaintSpace { width: had.width * grown(a, b), height: had.height * grown(c, d), transform: Affine::translate((dx, dy)) * transform };
 }
 
 /// [`scale_tile`] for each of `paints`.

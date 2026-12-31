@@ -586,7 +586,10 @@ fn scaling_a_flattened_shape_scales_its_match_in_another_variant() {
     let kinds = fills.flat_map(|tiles| ["layer's", "region's", "only the match flattened"].map(|drawn| (tiles, drawn)));
     let sources = ["one", "one scaled", "two", "two, first scaled", "two, second scaled", "two, both scaled"];
     let kinds = kinds.flat_map(|kind| sources.map(|sources| (kind, sources)));
-    let ways = [(2.0, false), (1.3, false), (2.0, true)].into_iter().flat_map(|way| ["alone", "rounded", "in a group"].map(|place| (way, place)));
+    // In a frame that is scaled, the match only gets its size once the frame's layout or constraints give it one.
+    let in_frames = ["filling a frame", "filling nested frames", "in a hugging frame", "scale constraints", "stretch constraints"];
+    let places = ["alone", "rounded", "in a group"].into_iter().chain(in_frames);
+    let ways = places.flat_map(|place| [(2.0, false), (1.3, false), (2.0, true)].map(|way| (way, place)));
     let ways: Vec<_> = ways.flat_map(|way| [(way, 80), (way, 100)]).collect();
     let cases = kinds.flat_map(|kind| ways.iter().map(move |way| (kind, *way)));
     for (((tiles, drawn), sources), (((factor, by_dragging), place), match_width)) in cases {
@@ -617,6 +620,23 @@ fn scaling_a_flattened_shape_scales_its_match_in_another_variant() {
             } else if place == "in a group" {
                 held = id_of(&ex(&mut s, "object.group", json!({"ids": [art]}))["id"]).unwrap();
                 ex(&mut s, "node.set", json!({"id": held, "props": {"name": "Holder"}}));
+            } else if in_frames.contains(&place) {
+                let (layout, own) = match place {
+                    "scale constraints" => (json!({"opacity": 1}), json!({"constraints": {"horizontal": "scale", "vertical": "scale"}})),
+                    "stretch constraints" => (json!({"opacity": 1}), json!({"constraints": {"horizontal": "leftRight", "vertical": "topBottom"}})),
+                    "in a hugging frame" => (json!({"layout": "horizontal", "sizingH": "hug", "sizingV": "hug"}), json!({"opacity": 1})),
+                    _ => (json!({"layout": "horizontal"}), json!({"sizingH": "fill", "sizingV": "fill"})),
+                };
+                let height = s.doc().unwrap().node(art).unwrap().height;
+                for name in ["Holder", "Outer holder"].into_iter().take(if place == "filling nested frames" { 2 } else { 1 }) {
+                    let inside = held;
+                    held = id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": width, "height": height}))["id"]).unwrap();
+                    ex(&mut s, "node.reparent", json!({"ids": [held], "parent": frame}));
+                    ex(&mut s, "node.reparent", json!({"ids": [inside], "parent": held}));
+                    ex(&mut s, "node.set", json!({"id": held, "props": {"name": name}}));
+                    ex(&mut s, "node.set", json!({"id": held, "props": layout}));
+                    ex(&mut s, "node.set", json!({"id": inside, "props": own}));
+                }
             }
             (art, held, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
         });
@@ -643,10 +663,14 @@ fn scaling_a_flattened_shape_scales_its_match_in_another_variant() {
         let ((width, height), matching) = (size(&s, arts[0]), size(&s, arts[1]));
         let k = width / 80.0;
         assert!(k > 1.0 && (k - factor).abs() < 0.03 && near(height, k * height_before), "{case}: {k} times");
-        assert!(near(matching.0, width) && near(matching.1, height), "{case}: {matching:?}");
+        // A frame that hugs a layer doesn't resize its match, so that keeps its size.
+        let stays = place == "in a hugging frame";
+        let of_match = if stays { (f64::from(match_width), height_before) } else { (width, height) };
+        assert!(near(matching.0, of_match.0) && near(matching.1, of_match.1), "{case}: {matching:?}");
         // A pattern alone, of a source that stays, is stretched with its shape, and this match changes its proportions.
-        let is_stretched = tiles == "pattern" && !scales_second && match_width != 80;
+        let is_stretched = tiles == "pattern" && !scales_second && match_width != 80 && !stays;
         for i in [0, 1].into_iter().filter(|i| is_vector[*i] && !(*i == 1 && is_stretched)) {
+            let k = if i == 1 && stays { 1.0 } else { k };
             let after = tiles_of(&s, arts[i]);
             assert_eq!(after.len(), before[i].len(), "{case}");
             assert!(after.iter().zip(&before[i]).all(|(a, b)| near(*a, k * b)), "{case}, {i}: {:?} to {after:?}", before[i]);
@@ -658,15 +682,20 @@ fn scaling_a_flattened_shape_scales_its_match_in_another_variant() {
 /// the same match, and not when the match keeps its size.
 #[test]
 fn the_tiles_of_a_match_grow_as_much_as_it_does() {
-    use figcraft_color::{ImageScaleMode, Paint};
-    let cases = [("two selected", 2.0), ("a rounded point and a thick edge", 2.0), ("in a frame", 1.0), ("vector edited", 1.0)];
-    for ((case, growth), beside_a_solid) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
+    use figcraft_color::{ImageScaleMode, Paint, PaintKind, PatternPaint};
+    let grows = [("two selected", 2.0), ("a rounded point and a thick edge", 2.0)];
+    let stays = [("in a frame", 1.0), ("vector edited", 1.0), ("filling a frame that stays", 1.0)];
+    let cases = grows.into_iter().chain(stays);
+    for ((case, growth), beside_a_solid) in cases.flat_map(|case| [(case, false), (case, true)]) {
         let mut s = Session::new();
+        let source = rect(&mut s, 0.0, 500.0, 8.0, 8.0);
         let layers = [0, 1000, 2000].map(|x| {
             // Beside a solid, the regions keep fills of their own.
             let mut shapes = if beside_a_solid { vec![rect(&mut s, f64::from(x), 50.0, 80.0, 30.0)] } else { vec![] };
             let shape = rect(&mut s, f64::from(x), 0.0, 80.0, 40.0);
-            s.doc_mut().unwrap().get_mut(shape).unwrap().fills = vec![Paint::image("picture", ImageScaleMode::Tile)];
+            let image = Paint::image("picture", ImageScaleMode::Tile);
+            let pattern = Paint { kind: PaintKind::Pattern(PatternPaint::new(source.0)), ..image.clone() };
+            s.doc_mut().unwrap().get_mut(shape).unwrap().fills = vec![image, pattern];
             shapes.push(shape);
             let art = id_of(&ex(&mut s, "vector.flatten", json!({"ids": shapes}))["id"]).unwrap();
             if case == "a rounded point and a thick edge"
@@ -681,6 +710,10 @@ fn the_tiles_of_a_match_grow_as_much_as_it_does() {
             ex(&mut s, "node.set", json!({"id": inner, "props": {"name": "Holder"}}));
             ex(&mut s, "node.reparent", json!({"ids": [art], "parent": inner}));
             ex(&mut s, "node.reparent", json!({"ids": [inner], "parent": outer}));
+            if case == "filling a frame that stays" {
+                ex(&mut s, "node.set", json!({"id": inner, "props": {"layout": "horizontal"}}));
+                ex(&mut s, "node.set", json!({"id": art, "props": {"sizingH": "fill", "sizingV": "fill"}}));
+            }
             (art, inner, id_of(&ex(&mut s, "component.create", json!({"ids": [outer]}))["id"]).unwrap())
         });
         ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(.., variant)| variant)}));
@@ -693,11 +726,12 @@ fn the_tiles_of_a_match_grow_as_much_as_it_does() {
             [vec![n.width, n.height, network.vertices[0].radius, edge], tiles_of(s, matching)].concat()
         };
         let before = look(&s);
-        let scaled = match case {
+        let mut scaled = match case {
             "two selected" => vec![first, second],
             "in a frame" => vec![layers[0].1],
             _ => vec![first],
         };
+        scaled.push(source);
         if case == "vector edited" {
             ex(&mut s, "vector.edit.begin", json!({"id": first}));
         }
