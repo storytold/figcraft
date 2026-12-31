@@ -22,7 +22,7 @@ MIT OR Apache-2.0. The optional libraries below are for use in documents.
 | Language | Catalog | Notes |
 |---|---|---|
 | Japanese (`ja`) | `crates/ui-egui/locales/ja.toml` | Machine-drafted, then completed with AI assistance; native-speaker review still pending; stays a draft until a maintainer approves it. Written clean-room from the English catalog's meaning. |
-| Polish (`pl`, 18 shortcut and presentation corrections) | `crates/ui-egui/locales/pl.toml` | AI-assisted original wording from FigCraft’s English catalog and call sites (@wojko6); no other product’s localisation consulted. Native-speaker review of these corrections and maintainer approval pending. |
+| Polish (`pl`, 18 shortcut and presentation corrections) | `crates/ui-egui/locales/pl.toml` | AI-assisted original wording from FigCraft’s English catalog and call sites (@wojko6); no other product’s localisation consulted. Reviewed by the contributor, a native Polish speaker; maintainer approval pending. |
 | Persian (`fa`) | `crates/ui-egui/locales/fa.toml` | Machine-drafted with AI assistance from FigCraft's English catalog and engine command labels; written clean-room, no proprietary localisation consulted; native-speaker review and maintainer approval pending. |
 
 ## Icon libraries downloaded on request
