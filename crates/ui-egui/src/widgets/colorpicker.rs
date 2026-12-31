@@ -1534,10 +1534,13 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
         ui.with_layout(end, |ui| {
             ui.add_space(16.0);
             if icons::button(ui, Icon::Plus, 24.0, false, tr("Add stop")).clicked() {
-                let pos = if sel + 1 < g.stops.len() {
-                    (g.stops[sel].position + g.stops[sel + 1].position) * 0.5
-                } else if sel > 0 {
-                    (g.stops[sel - 1].position + g.stops[sel].position) * 0.5
+                let mut order: Vec<usize> = (0..g.stops.len()).collect();
+                order.sort_by(|&a, &b| g.stops[a].position.total_cmp(&g.stops[b].position).then(a.cmp(&b)));
+                let rank = order.iter().position(|&idx| idx == sel).unwrap_or(0);
+                let pos = if rank + 1 < order.len() {
+                    (g.stops[order[rank]].position + g.stops[order[rank + 1]].position) * 0.5
+                } else if rank > 0 {
+                    (g.stops[order[rank - 1]].position + g.stops[order[rank]].position) * 0.5
                 } else {
                     0.5
                 };

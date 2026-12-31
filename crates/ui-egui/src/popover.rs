@@ -192,20 +192,20 @@ impl Popover {
         let pos = match self.place {
             Place::At(p) => clamp(p, self.size, screen),
             Place::Auto => {
-                let reused =
-                    matches!(open, Open::Anchor(a) | Open::AnchorMirrored(a) if self.anchored_y.is_some_and(|(ay, _)| (ay - a.y).abs() < 0.5));
-                let cached_y = |a: Pos2| self.anchored_y.filter(|&(ay, _)| (ay - a.y).abs() < 0.5).map_or(a.y, |(_, py)| py);
+                let cached = match open {
+                    Open::Anchor(a) | Open::AnchorMirrored(a) => self.anchored_y.filter(|&(ay, _)| (ay - a.y).abs() < 0.5),
+                    Open::At(_) => None,
+                };
+                let cached_y = |a: Pos2| cached.map_or(a.y, |(_, py)| py);
                 let p = match open {
                     Open::At(p) => p,
                     Open::Anchor(a) => open_pos(pos2(a.x, cached_y(a)), self.size, screen),
                     Open::AnchorMirrored(a) => open_pos(pos2(a.x, cached_y(a)), self.size, screen) + vec2(self.size.x, 0.0),
                 };
                 let p = clamp(p, self.size, screen);
-                if !first
-                    && !reused
-                    && let Open::Anchor(a) | Open::AnchorMirrored(a) = open
-                {
-                    self.anchored_y = Some((a.y, p.y));
+                if !first && let Open::Anchor(a) | Open::AnchorMirrored(a) = open {
+                    let anchor_y = cached.map_or(a.y, |(ay, _)| ay);
+                    self.anchored_y = Some((anchor_y, p.y));
                 }
                 p
             }
