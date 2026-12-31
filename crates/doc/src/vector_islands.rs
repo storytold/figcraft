@@ -24,7 +24,7 @@
 
 use figcraft_color::Paint;
 use figcraft_geom::kurbo::{self, CubicBez, Line, ParamCurve, ParamCurveNearest, PathSeg};
-use figcraft_geom::{BezPath, Point, Rect, Shape};
+use figcraft_geom::{BezPath, Point, Rect, Shape, Vec2};
 
 use crate::vector::{Region, Segment, VectorNetwork, WindingRule};
 
@@ -183,7 +183,6 @@ impl VectorNetwork {
     fn join_crossing_fills(&self, sets: &mut Islands, layer_fills: &[Paint]) -> Vec<FillLoop> {
         let nv = self.vertices.len();
         let valid = |i: &usize| self.segments.get(*i).is_some_and(|s| s.a < nv && s.b < nv);
-        let most_drawn = self.most_drawn_beside(layer_fills);
         let mut loops = Vec::new();
         let mut loop_segments = Vec::new();
         for (region, r) in self.regions.iter().enumerate() {
@@ -195,14 +194,16 @@ impl VectorNetwork {
                 }
                 let path = self.loop_path(lp);
                 let bbox = path.bounding_box();
-                let shares = lp.iter().any(|i| most_drawn.get(*i).is_some_and(|most| *most > drawn));
-                let emptied = shares && point_inside(&path, bbox).is_some_and(|spot| self.is_in_a_hole(lp, spot, drawn, layer_fills));
-                loops.push(FillLoop { bbox, path, region, drawn, emptied, point, piece: point });
+                loops.push(FillLoop { bbox, path, region, drawn, emptied: false, point, piece: point });
                 loop_segments.extend(lp.iter().copied());
             }
         }
         if loops.len() < 2 {
             return loops;
+        }
+        let emptied = self.emptied(&loops);
+        for (l, emptied) in loops.iter_mut().zip(emptied) {
+            l.emptied = emptied;
         }
         loop_segments.sort_unstable();
         loop_segments.dedup();
@@ -280,26 +281,41 @@ impl VectorNetwork {
         !winding.emptied && if even_odd { winding.turns % 2 != 0 } else { winding.turns != 0 }
     }
 
-    /// For each segment, the most that a region it outlines draws.
-    fn most_drawn_beside(&self, layer_fills: &[Paint]) -> Vec<Drawn> {
-        let mut most = vec![Drawn::Emptied; self.segments.len()];
-        for region in &self.regions {
-            let drawn = drawn(region, layer_fills);
-            for i in region.loops.iter().flatten() {
-                if let Some(m) = most.get_mut(*i) {
-                    *m = drawn.max(*m);
-                }
-            }
+    /// Which of the `loops` outline the emptied centre of a region that draws more: that one lies around it, has some of the
+    /// same outline and leaves the inside empty.
+    fn emptied(&self, loops: &[FillLoop]) -> Vec<bool> {
+        let most = loops.iter().map(|l| l.drawn).max().unwrap_or_default();
+        if loops.iter().all(|l| l.drawn == most) {
+            return vec![false; loops.len()];
         }
-        most
+        let sides: Vec<Vec<(Rect, PathSeg)>> = loops.iter().map(|l| l.path.segments().map(|side| (side.bounding_box(), side)).collect()).collect();
+        let outlines: Vec<(&FillLoop, &[(Rect, PathSeg)])> = loops.iter().zip(sides.iter().map(Vec::as_slice)).collect();
+        outlines.iter().map(|own| own.0.drawn < most && self.is_emptied(*own, &outlines)).collect()
     }
 
-    /// Whether a region that draws more than `least` shares a segment of the loop `lp` and has a loop around `spot`, the
-    /// inside of `lp`. One that only lies beside it has none.
-    fn is_in_a_hole(&self, lp: &[usize], spot: Point, least: Drawn, layer_fills: &[Paint]) -> bool {
-        let shares = |r: &&Region| r.loops.iter().flatten().any(|i| lp.contains(i));
-        let around = |r: &Region| r.loops.iter().any(|l| self.loop_path(l).winding(spot) != 0);
-        self.regions.iter().filter(|r| drawn(r, layer_fills) > least).filter(shares).any(around)
+    /// [`Self::emptied`] for the loop `own` with its sides.
+    fn is_emptied(&self, (own, sides): (&FillLoop, &[(Rect, PathSeg)]), outlines: &[(&FillLoop, &[(Rect, PathSeg)])]) -> bool {
+        let gap = contact_gap(&own.bbox);
+        let draw_more = outlines.iter().filter(|(l, _)| l.drawn > own.drawn && l.bbox.inflate(gap, gap).overlaps(own.bbox));
+        let mut middle = None;
+        draw_more.into_iter().any(|(l, sides_beside)| {
+            shared_stretches(sides, sides_beside).any(|stretch| {
+                let middle = *middle.get_or_insert_with(|| point_inside(&own.path, own.bbox));
+                let beside = stretch.beside(10.0 * gap).into_iter().find(|p| own.path.winding(*p) != 0);
+                middle.into_iter().chain(beside).any(|spot| self.leaves_empty(l.region, spot, outlines))
+            })
+        })
+    }
+
+    /// Whether `region` lies around `spot` but doesn't fill it.
+    fn leaves_empty(&self, region: usize, spot: Point, outlines: &[(&FillLoop, &[(Rect, PathSeg)])]) -> bool {
+        let mut winding = Winding::default();
+        let mut is_around = false;
+        for (l, _) in outlines.iter().filter(|(l, _)| l.region == region && l.bbox.contains(spot)) {
+            is_around |= l.path.winding(spot) != 0;
+            winding.add(l, spot);
+        }
+        is_around && !self.region_fills(region, &winding)
     }
 
     /// Whether `piece`, which lies on a filled spot, leaves the inside of each of its loops empty. Only the
@@ -413,7 +429,7 @@ fn join_crossings(sets: &mut Islands, curves: &[(usize, CubicBez, bool)]) {
         .iter()
         .map(|curve| {
             let bounds = Shape::bounding_box(&curve.1);
-            let gap = 1e-6 * bounds.width().max(bounds.height());
+            let gap = contact_gap(&bounds);
             (bounds.inflate(gap, gap), gap, curve)
         })
         .collect();
@@ -444,6 +460,47 @@ fn curves_touch(a: &CubicBez, b: &CubicBez, gap: f64, halvings: usize) -> bool {
     let (bent, other) = if bend_a >= bend_b { (a, b) } else { (b, a) };
     let (first, second) = bent.subdivide();
     curves_touch(&first, other, gap, halvings + 1) || curves_touch(&second, other, gap, halvings + 1)
+}
+
+/// Where a side of an outline runs along one of another: the middle of that stretch.
+struct Stretch {
+    middle: Point,
+    /// The way the side runs there.
+    along: Vec2,
+}
+
+impl Stretch {
+    /// The points at `distance` on both sides of the middle.
+    fn beside(&self, distance: f64) -> [Point; 2] {
+        let off = Vec2::new(-self.along.y, self.along.x) * (distance / self.along.hypot().max(f64::MIN_POSITIVE));
+        [self.middle + off, self.middle - off]
+    }
+}
+
+/// The stretches where two outlines run along each other, not only cross or touch.
+fn shared_stretches<'a>(a: &'a [(Rect, PathSeg)], b: &'a [(Rect, PathSeg)]) -> impl Iterator<Item = Stretch> + 'a {
+    a.iter().flat_map(move |(box_a, p)| {
+        b.iter().filter_map(move |(box_b, q)| {
+            let gap = contact_gap(box_a).max(contact_gap(box_b));
+            box_a.inflate(gap, gap).overlaps(*box_b).then(|| shared_stretch(p, q, gap)).flatten()
+        })
+    })
+}
+
+/// How near a curve with this box has to come to another one to touch it.
+fn contact_gap(bounds: &Rect) -> f64 {
+    1e-6 * bounds.width().max(bounds.height())
+}
+
+/// The stretch of `a` that lies within `gap` of `b`, if there is one. It ends where one of the two does.
+fn shared_stretch(a: &PathSeg, b: &PathSeg, gap: f64) -> Option<Stretch> {
+    let place_on = |c: &PathSeg, p: Point| Some(c.nearest(p, 1e-12)).filter(|near| near.distance_sq <= gap * gap).map(|near| near.t);
+    let ends_of_a = [0.0, 1.0].into_iter().filter(|t| place_on(b, a.eval(*t)).is_some());
+    let ends = ends_of_a.chain([b.start(), b.end()].into_iter().filter_map(|p| place_on(a, p)));
+    let (from, to) = ends.fold((1.0, 0.0), |(from, to), t| (f64::min(from, t), f64::max(to, t)));
+    let at = |part: f64| from + (to - from) * part;
+    let runs_along = to - from > 1e-6 && [0.25, 0.5, 0.75].iter().all(|part| place_on(b, a.eval(at(*part))).is_some());
+    runs_along.then(|| Stretch { middle: a.eval(at(0.5)), along: a.eval(at(0.75)) - a.eval(at(0.25)) })
 }
 
 /// How far a curve can be from the straight line between its ends.

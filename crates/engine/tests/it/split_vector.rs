@@ -296,3 +296,41 @@ fn hiding_the_layers_fill_splits_nothing_else() {
         assert_eq!(made["ids"].as_array().unwrap().len(), 2, "shown {layer_shows}, {on_top}: the emptied centre");
     }
 }
+
+/// A ring flattened with a shape that exactly fills it, each with an outline of its own: hiding that shape's fill
+/// empties the centre, which then comes apart, filled as the ring is.
+#[test]
+fn a_ring_splits_once_the_shape_that_fills_it_is_hidden() {
+    for shape in ["shape.rectangle", "shape.ellipse"] {
+        for shows in [true, false] {
+            let mut s = Session::new();
+            let mut made = |at: i32, size: i32, fill: &str| {
+                id(&run(&mut s, shape, json!({"x": at, "y": at, "width": size, "height": size, "props": {"fill": fill}}))["id"])
+            };
+            let (around, hole, centre) = (made(0, 100, "#FF0000"), made(30, 40, "#FF0000"), made(30, 40, "#0000FF"));
+            let ring = id(&run(&mut s, "bool.subtract", json!({"ids": [around, hole]}))["id"]);
+            let ring = id(&run(&mut s, "vector.flatten", json!({"ids": [ring]}))["id"]);
+            let v = id(&run(&mut s, "vector.flatten", json!({"ids": [ring, centre]}))["id"]);
+            let NodeKind::Vector { network } = &mut s.doc_mut().unwrap().node_mut(v).unwrap().kind else { panic!("a vector") };
+            network.regions.last_mut().unwrap().fills.as_mut().unwrap()[0].visible = shows;
+            let split = s.execute("vector.split", &json!({"ids": [v]}));
+            if shows {
+                assert!(matches!(split, Err(EngineError::Disabled(..))), "{shape}: {split:?}");
+                continue;
+            }
+            let doc = s.doc().unwrap();
+            let pieces: Vec<_> = split.unwrap()["ids"].as_array().unwrap().iter().map(|i| doc.node(id(i)).unwrap()).collect();
+            let sizes: Vec<_> = pieces.iter().map(|n| n.width.round()).collect();
+            assert_eq!(sizes, [100.0, 40.0], "{shape}");
+            let shown = pixels(doc);
+            assert!(shown.chunks(4).any(|px| px[0] > 200 && px[2] < 100), "{shape}: red");
+            for n in pieces {
+                let NodeKind::Vector { network } = &n.kind else { panic!("a vector") };
+                assert!(
+                    network.regions.iter().any(|r| r.fills.as_ref().unwrap_or(&n.fills).iter().any(|p| p.visible)),
+                    "{shape}: a piece without fill"
+                );
+            }
+        }
+    }
+}

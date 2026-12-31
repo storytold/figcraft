@@ -355,6 +355,28 @@ fn a_ring_without_a_shown_fill_splits() {
     assert_eq!((n.islands(&[]).len(), n.without_holes(&[]).len()), (1, 2));
 }
 
+/// `n` with an outline of its own for each region, as shapes flattened together have: every other one runs the other way
+/// and has a point halfway along each side.
+fn with_outlines_apart(n: &VectorNetwork) -> VectorNetwork {
+    let mut apart = VectorNetwork::default();
+    for (i, region) in n.regions.iter().enumerate() {
+        let mut copied = |lp: &Vec<usize>| {
+            let sides: Vec<_> = n.loop_path(lp).segments().map(|side| side.to_cubic()).collect();
+            let points: Vec<Point> = match i % 2 {
+                0 => sides.iter().map(|side| side.p0).collect(),
+                _ => sides.iter().rev().flat_map(|side| [side.p3, side.p0.midpoint(side.p3)]).collect(),
+            };
+            let (v0, s0, count) = (apart.vertices.len(), apart.segments.len(), points.len());
+            apart.vertices.extend(points.iter().map(|p| Vertex::new(p.x, p.y)));
+            apart.segments.extend((0..count).map(|k| Segment::line(v0 + k, v0 + (k + 1) % count)));
+            (s0..s0 + count).collect::<Vec<_>>()
+        };
+        let loops = region.loops.iter().map(&mut copied).collect();
+        apart.regions.push(Region { loops, ..region.clone() });
+    }
+    apart
+}
+
 /// Three shapes one inside the other, a region per area: with the middle one emptied the inner one is a
 /// piece of its own, never left under the hole. (The fills of the outer, middle and inner areas.)
 #[test]
@@ -370,8 +392,9 @@ fn a_dot_in_an_emptied_hole_is_a_piece_of_its_own() {
         ([Some(painted()), Some(painted()), Some(painted())], &[], &[100.0]),
         ([None, None, None], &hidden(), &[100.0]),
     ];
+    let sizes = [1.0, 1000.0].into_iter().flat_map(|size| [(size, false), (size, true)]);
     for (fills, layer, expected) in cases {
-        for reversed in [false, true] {
+        for (size, reversed) in sizes.clone() {
             let mut n = VectorNetwork::default();
             let (outer, hole, dot) = (square(&mut n, 0.0, 0.0, 100.0), square(&mut n, 20.0, 20.0, 60.0), square(&mut n, 40.0, 40.0, 20.0));
             let areas = [vec![outer, hole.clone()], vec![hole, dot.clone()], vec![dot]];
@@ -381,8 +404,31 @@ fn a_dot_in_an_emptied_hole_is_a_piece_of_its_own() {
             if reversed {
                 n.regions.reverse();
             }
-            let widths: Vec<_> = n.islands(layer).iter().filter_map(|p| p.bounds()).map(|b| b.width()).collect();
-            assert_eq!(widths, expected, "{fills:?}, the layer's {layer:?}, reversed {reversed}");
+            n.scale(size, size);
+            for (n, outlines) in [(with_outlines_apart(&n), "apart"), (n, "shared")] {
+                let mut widths: Vec<_> = n.islands(layer).iter().filter_map(|p| p.bounds()).map(|b| b.width() / size).collect();
+                widths.sort_by(|p, q| q.total_cmp(p));
+                assert_eq!(widths, expected, "{fills:?}, the layer's {layer:?}, reversed {reversed}, {size} times, outlines {outlines}");
+            }
+        }
+    }
+}
+
+/// A ring with a dot in its centre, which another region fills: with that one hidden the three areas are pieces of their
+/// own, wherever the dot lies and whoever draws it.
+#[test]
+fn a_target_with_an_emptied_centre_splits_into_its_areas() {
+    let hidden = vec![Paint { visible: false, ..painted()[0].clone() }];
+    for dot_at in [32.0, 45.0, 58.0] {
+        for (centre, expected) in [(painted(), 1), (hidden.clone(), 3), (vec![], 3)] {
+            let mut n = VectorNetwork::default();
+            let (outer, hole, dot) = (square(&mut n, 0.0, 0.0, 100.0), square(&mut n, 30.0, 30.0, 40.0), square(&mut n, dot_at, dot_at, 10.0));
+            for (loops, fills) in [(vec![outer, hole.clone(), dot], painted()), (vec![hole], centre.clone())] {
+                n.regions.push(Region { loops, winding: WindingRule::EvenOdd, fills: Some(fills), ..Default::default() });
+            }
+            for n in [with_outlines_apart(&n), n] {
+                assert_eq!(n.without_holes(&[]).len(), expected, "the dot at {dot_at}, the centre {centre:?}");
+            }
         }
     }
 }
