@@ -491,8 +491,15 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
 pub(crate) type Growth = HashMap<NodeId, f64>;
 
 /// Scale the layers `ids` by `k` with `edit`, which is told how they and the sources of their patterns, wherever those
-/// are, grow. That is read off a first `edit` of a copy, once instances follow their main and auto layout has its say.
-pub(crate) fn scale_with_patterns(doc: &mut Document, ids: &[NodeId], k: f64, edit: impl Fn(&mut Document, &Growth) -> Result<()>) -> Result<()> {
+/// are, grow. That is read off a first `edit` of a copy, once the other variants (with `all_variants`) and instances
+/// follow it and auto layout has its say.
+pub(crate) fn scale_with_patterns(
+    doc: &mut Document,
+    ids: &[NodeId],
+    k: f64,
+    all_variants: bool,
+    edit: impl Fn(&mut Document, &Growth) -> Result<()>,
+) -> Result<()> {
     let mut growth: Growth = ids.iter().flat_map(|id| doc.subtree(*id)).map(|i| (i, k)).collect();
     let source = |paint: &figcraft_color::Paint| match &paint.kind {
         figcraft_color::PaintKind::Pattern(pattern) => Some(NodeId(pattern.source)),
@@ -503,19 +510,23 @@ pub(crate) fn scale_with_patterns(doc: &mut Document, ids: &[NodeId], k: f64, ed
         let mut scaled = doc.clone();
         edit(&mut scaled, &growth)?;
         super::styles::detach_edited(&mut scaled, &super::styles::bound_before(doc, ids));
+        if all_variants {
+            crate::components::mirror_variant_edits(&mut scaled, doc, crate::components::VariantEdit::default());
+        }
         crate::derived::normalize(&mut scaled, doc);
         growth.extend(sources.into_iter().filter_map(|i| Some((i, growth_of(doc, &scaled, i, k)?))));
     }
     edit(doc, &growth)
 }
 
-/// How many times its size in `before` the layer `id` has in `after`, of the two sides together; `k` when it holds
-/// text, whose box ends on a whole pixel, and is that near.
+/// How many times its size in `before` the layer `id` has in `after`, of the two sides together; `k` when text in it
+/// changed, whose box ends on a whole pixel, and it is that near.
 fn growth_of(before: &Document, after: &Document, id: NodeId, k: f64) -> Option<f64> {
     let (old, new) = (before.node(id)?, after.node(id)?);
     let is_k_times = |old: f64, new: f64| (new - old * k).abs() <= 1.0;
-    let holds_text = || before.subtree(id).into_iter().any(|i| before.node(i).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))));
-    if is_k_times(old.width, new.width) && is_k_times(old.height, new.height) && holds_text() {
+    let is_changed_text = |n: &Node| matches!(n.kind, NodeKind::Text(_)) && after.node(n.id).is_none_or(|after| after.kind != n.kind);
+    let has_changed_text = || before.subtree(id).into_iter().filter_map(|i| before.node(i)).any(is_changed_text);
+    if is_k_times(old.width, new.width) && is_k_times(old.height, new.height) && has_changed_text() {
         return Some(k);
     }
     let growth = (new.width / old.width * (new.height / old.height)).sqrt();
@@ -740,6 +751,7 @@ fn scale_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("transform.scale", "`factor` must be positive"));
     }
     let ids = req_targets("transform.scale", s, p)?;
+    let all_variants = s.ds()?.view.variant_multi_edit;
     let doc = s.doc_mut()?;
     let ids = roots(doc, &ids);
     let b = doc.bounds_of(&ids).unwrap_or_default();
@@ -748,7 +760,7 @@ fn scale_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if !ids.iter().all(|i| scale_fits(doc, *i, k)) {
         return Err(scale_range_error());
     }
-    scale_with_patterns(doc, &ids, k, |doc, growth| {
+    scale_with_patterns(doc, &ids, k, all_variants, |doc, growth| {
         for i in &ids {
             let Some(nb) = doc.world_bounds(*i) else { continue };
             scale_node_among(doc, *i, k, growth)?;

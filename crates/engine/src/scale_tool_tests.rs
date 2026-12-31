@@ -322,12 +322,31 @@ fn scaling_a_flattened_shape_scales_its_tiles_once() {
         "image and pattern selected with its half limited source's main",
         "image and pattern selected with its filling source's main",
         "image and pattern grouped with its limited source",
+        "image and pattern a little, its text source not",
+        "image and pattern a little, selected with its text source",
+        "pattern selected with its source's variant",
+        "image and pattern selected with its source's variant",
     ];
     let cases = cases.into_iter().flat_map(|tiles| [(tiles, true, false), (tiles, false, false), (tiles, true, true), (tiles, false, true)]);
     for (tiles, beside_a_solid, by_dragging) in cases {
         let mut s = Session::new();
-        let mut source = rect(&mut s, 500.0, 0.0, 8.0, 8.0);
+        let mut source = match tiles.contains("text") {
+            true => id_of(&ex(&mut s, "text.create", json!({"text": "Hi", "x": 500, "y": 0}))["id"]).unwrap(),
+            false => rect(&mut s, 500.0, 0.0, 8.0, 8.0),
+        };
         let mut grown = source;
+        if tiles.ends_with("variant") {
+            // The layer of the same name in the other variant, which edits reach too.
+            grown = rect(&mut s, 600.0, 0.0, 8.0, 8.0);
+            let variants = [(source, 500), (grown, 600)].map(|(layer, x)| {
+                let frame = id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 60, "height": 60}))["id"]).unwrap();
+                ex(&mut s, "node.reparent", json!({"ids": [layer], "parent": frame}));
+                ex(&mut s, "node.set", json!({"id": layer, "props": {"name": "Tile"}}));
+                id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap()
+            });
+            ex(&mut s, "component.combineVariants", json!({"ids": variants}));
+            ex(&mut s, "component.multiEditVariants", json!({}));
+        }
         if tiles.ends_with("main") {
             grown = id_of(&ex(&mut s, "component.create", json!({"ids": [source]}))["id"]).unwrap();
             source = id_of(&ex(&mut s, "instance.create", json!({"component": grown, "x": 500, "y": 100}))["id"]).unwrap();
@@ -366,19 +385,24 @@ fn scaling_a_flattened_shape_scales_its_tiles_once() {
         } else if tiles.contains("grouped with") {
             scaled = vec![id_of(&ex(&mut s, "object.group", json!({"ids": [flat, in_layout]}))["id"]).unwrap()];
         }
-        let before = tiles_of(&s, flat);
+        let before = (tiles_of(&s, flat), s.doc().unwrap().node(flat).unwrap().width);
+        // Little enough for the box of a text to stay within a pixel of it.
+        let factor = if tiles.contains("a little") { 1.04 } else { 2.0 };
         if by_dragging {
             let r = s.doc().unwrap().bounds_of(&scaled).unwrap();
             ex(&mut s, "select.set", json!({"ids": scaled}));
             ex(&mut s, "tool.scale", json!({}));
-            drag(&mut s, (r.x1, r.y1), (r.x1 + r.width(), r.y1 + r.height()), false);
+            drag(&mut s, (r.x1, r.y1), (r.x1 + r.width() * (factor - 1.0), r.y1 + r.height() * (factor - 1.0)), false);
         } else {
-            ex(&mut s, "transform.scale", json!({"ids": scaled, "factor": 2}));
+            ex(&mut s, "transform.scale", json!({"ids": scaled, "factor": factor}));
         }
-        let after = tiles_of(&s, flat);
+        let (after, before, k) = (tiles_of(&s, flat), before.0, s.doc().unwrap().node(flat).unwrap().width / before.1);
         let case = format!("{tiles}, beside a solid {beside_a_solid}, by dragging {by_dragging}: {before:?} to {after:?}");
         assert_eq!((before.len(), after.len()), (7 * shown, 7 * shown), "{case}");
-        assert!(after.iter().zip(&before).all(|(a, b)| near(*a, 2.0 * b)), "{case}");
+        // The box of a text that grows ends on a whole pixel.
+        let is_rounded = |a: f64, b: f64| tiles.ends_with("with its text source") && (a - b).abs() < 1.0;
+        assert!(after.iter().zip(&before).all(|(a, b)| near(*a, k * b) || is_rounded(*a, k * b)), "{case}");
+        assert!(k > 1.0 && (k - factor).abs() < 0.03, "{case}: {k} times");
     }
 }
 
