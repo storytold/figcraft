@@ -70,6 +70,7 @@ pub struct FileSnapshot {
     uid: u64,
     path: Option<String>,
     revision: u64,
+    history_revision: u64,
     doc: Arc<Document>,
     /// The document as last saved when the snapshot was taken: another save since makes it stale.
     saved: Arc<Document>,
@@ -84,6 +85,7 @@ impl FileSnapshot {
             uid: ds.uid,
             path: ds.path.clone(),
             revision: ds.revision,
+            history_revision: ds.history_revision(),
             doc: ds.doc.clone(),
             saved: ds.saved_doc.clone(),
             page: ds.page,
@@ -215,8 +217,8 @@ impl FileSnapshot {
     /// as [`crate::branches::sync`] clears it once its versions are in the branch.
     fn saved_as_of(self, s: &mut Session) -> bool {
         let Some(ds) = self.tab(s) else { return false };
-        // The history or branches may have changed since: then they still count as unsaved.
-        if ds.revision == self.revision {
+        // Syncing a branch tab's versions changes the main tab's history without advancing its revision.
+        if ds.revision == self.revision && ds.history_revision() == self.history_revision {
             ds.versions_changed = false;
         }
         ds.saved_doc = self.doc;

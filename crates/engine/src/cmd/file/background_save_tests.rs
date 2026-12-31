@@ -156,6 +156,36 @@ fn deferred_external_save(path: &str, repeat_rename: bool) -> (Session, Session)
 }
 
 #[test]
+fn disk_conflict_overwrite_saves_only_the_branch_history_in_its_snapshot() {
+    for background in [false, true] {
+        let path = file("branch-version-overwrite");
+        let (mut app, _) = deferred_external_save(&path, false);
+        app.execute("doc.switch", &json!({"index": 1})).unwrap();
+        let add_version = |s: &mut Session| {
+            s.execute("file.saveVersion", &json!({"name": "Branch draft"})).unwrap();
+            // The next command moves the new version into the main tab's branch history.
+            s.execute("version.list", &json!({})).unwrap();
+        };
+        let version_on_disk = || {
+            let loaded = figcraft_format::load_file_with_versions(std::path::Path::new(&path)).unwrap();
+            loaded.branches[0].versions.iter().any(|v| v.name == "Branch draft")
+        };
+        if background {
+            save_in_background(&mut app, json!({"overwrite": true}), add_version);
+            assert!(!version_on_disk());
+            assert!(app.docs[0].is_dirty(), "the main file still needs to save the branch version");
+            app.execute("file.save", &json!({})).unwrap();
+        } else {
+            add_version(&mut app);
+            app.execute("file.save", &json!({"overwrite": true})).unwrap();
+        }
+        assert!(version_on_disk());
+        assert!(app.docs.iter().all(|tab| !tab.is_dirty()));
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
 fn disk_conflict_api_overwrite_only_accepts_the_deferred_save_it_observed() {
     for repeat_rename in [true, false] {
         let path = file("deferred-overwrite");
