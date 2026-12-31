@@ -167,8 +167,10 @@ fn the_pens_path_is_as_wide_when_zoomed_out() {
         u.app.session.ds_mut().unwrap().view.zoom = zoom;
         u.app.run("tool.set", json!({"tool": "pen"}));
         let (a, b) = (egui::pos2(600.0, 400.0), egui::pos2(700.0, 450.0));
-        // The first point has a handle, so the segment is a curve.
-        for (p, to) in [(a, a + egui::vec2(0.0, -60.0)), (b, b)] {
+        // Both points are dragged, so the segment leaves and arrives along a handle; the one into the
+        // second point mirrors its drag.
+        let (out, into) = (a + egui::vec2(0.0, -60.0), b - egui::vec2(50.0, 30.0));
+        for (p, to) in [(a, out), (b, b + egui::vec2(50.0, 30.0))] {
             let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
             u.frame(vec![Event::PointerMoved(p), button(p, true)]);
             u.frame(vec![Event::PointerMoved(to)]);
@@ -178,16 +180,13 @@ fn the_pens_path_is_as_wide_when_zoomed_out() {
         let shapes = flat(&u.frame_output(vec![]).shapes);
         let near = |p: egui::Pos2, q: egui::Pos2| p.distance(q) < 1.0;
         shapes.iter().find_map(|s| match s {
-            Shape::CubicBezier(c)
-                if c.stroke.color == accent && near(c.points[0], a) && near(c.points[1], a + egui::vec2(0.0, -60.0)) && near(c.points[3], b) =>
-            {
+            Shape::CubicBezier(c) if c.stroke.color == accent && c.points.iter().zip([a, out, into, b]).all(|(p, q)| near(*p, q)) => {
                 Some(c.stroke.width)
             }
             _ => None,
         })
     });
-    assert!(widths[0].is_some_and(|w| w >= 1.0), "the segment is drawn: {widths:?}");
-    assert_eq!(widths[0], widths[1], "the same at 2%");
+    assert_eq!(widths, [Some(1.0); 2], "the curve is drawn one point wide at 100% and at 2%");
 }
 
 /// While drawing, the Pencil shows the stroke it will make, in its colour and weight (#256): in a
