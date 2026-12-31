@@ -13,8 +13,8 @@
 //!
 //! Each region is taken as filled on its own by its own rule, as the renderer fills a vector whose
 //! regions have paints or a paint frame of their own, whether its paints show or not. Only a region that
-//! shares an outline with one that draws more leaves its spot empty: the emptied centre of a ring. Once pieces
-//! with crossing loops are joined, the rest nest: each lies wholly inside or outside every loop of the others. They are placed
+//! shares an outline with one around it that draws more leaves its spot empty: the emptied centre of a ring.
+//! Once pieces with crossing loops are joined, the rest nest: each lies wholly inside or outside every loop of the others. They are placed
 //! outermost first, each read at one of its own points, so neither the order of the loops nor the
 //! size of the shapes changes the result. The reading is exact for loops that don't cross
 //! themselves; crossings are found on the curves halved into almost straight pieces.
@@ -194,8 +194,10 @@ impl VectorNetwork {
                     continue;
                 }
                 let path = self.loop_path(lp);
-                let emptied = lp.iter().any(|i| most_drawn.get(*i).is_some_and(|most| *most > drawn));
-                loops.push(FillLoop { bbox: path.bounding_box(), path, region, drawn, emptied, point, piece: point });
+                let bbox = path.bounding_box();
+                let shares = lp.iter().any(|i| most_drawn.get(*i).is_some_and(|most| *most > drawn));
+                let emptied = shares && point_inside(&path, bbox).is_some_and(|spot| self.is_in_a_hole(lp, spot, drawn, layer_fills));
+                loops.push(FillLoop { bbox, path, region, drawn, emptied, point, piece: point });
                 loop_segments.extend(lp.iter().copied());
             }
         }
@@ -292,6 +294,14 @@ impl VectorNetwork {
         most
     }
 
+    /// Whether a region that draws more than `least` shares a segment of the loop `lp` and has a loop around `spot`, the
+    /// inside of `lp`. One that only lies beside it has none.
+    fn is_in_a_hole(&self, lp: &[usize], spot: Point, least: Drawn, layer_fills: &[Paint]) -> bool {
+        let shares = |r: &&Region| r.loops.iter().flatten().any(|i| lp.contains(i));
+        let around = |r: &Region| r.loops.iter().any(|l| self.loop_path(l).winding(spot) != 0);
+        self.regions.iter().filter(|r| drawn(r, layer_fills) > least).filter(shares).any(around)
+    }
+
     /// Whether `piece`, which lies on a filled spot, leaves the inside of each of its loops empty. Only the
     /// `placed` pieces count: one deeper in the hole doesn't fill it.
     fn is_hole(&self, piece: usize, loops: &[FillLoop], placed: &[bool]) -> bool {
@@ -362,7 +372,7 @@ struct FillLoop {
     bbox: Rect,
     region: usize,
     drawn: Drawn,
-    /// Whether a region that draws more shares this outline, which leaves the inside empty.
+    /// Whether a region around it that draws more shares this outline, which leaves the inside empty.
     emptied: bool,
     point: usize,
     piece: usize,

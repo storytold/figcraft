@@ -450,6 +450,30 @@ fn hiding_a_fill_splits_no_shapes_with_outlines_of_their_own() {
     }
 }
 
+/// Of two areas side by side, hiding the fill of one makes no hole of it. They are one when a ring lies around them.
+#[test]
+fn an_area_beside_one_that_draws_is_no_hole() {
+    let hidden = vec![Paint { visible: false, ..painted()[0].clone() }];
+    for in_a_ring in [false, true] {
+        let mut n = VectorNetwork::default();
+        let left = square(&mut n, 0.0, 0.0, 100.0);
+        n.vertices.extend([Vertex::new(200.0, 0.0), Vertex::new(200.0, 100.0)]);
+        n.segments.extend([Segment::line(1, 4), Segment::line(4, 5), Segment::line(5, 2)]);
+        let (right, both) = (vec![4, 5, 6, 1], vec![0, 4, 5, 6, 2, 3]);
+        let on_the_left = square(&mut n, 30.0, 30.0, 30.0);
+        let right_fills = (!in_a_ring).then(painted);
+        n.regions = [(left, None), (right, right_fills), (on_the_left, None)]
+            .map(|(outline, fills)| Region { loops: vec![outline], fills, ..Default::default() })
+            .into();
+        if in_a_ring {
+            let around = square(&mut n, -50.0, -50.0, 300.0);
+            n.regions.push(Region { loops: vec![around, both], winding: WindingRule::EvenOdd, fills: Some(painted()), ..Default::default() });
+        }
+        let counts = [painted(), hidden.clone()].map(|fills| n.without_holes(&fills).len());
+        assert_eq!(counts, if in_a_ring { [1, 3] } else { [1, 1] }, "in a ring {in_a_ring}");
+    }
+}
+
 #[test]
 fn an_unpainted_shape_does_not_join_the_rings_around_it() {
     for turns in 0..8 {
