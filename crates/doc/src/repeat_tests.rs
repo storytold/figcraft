@@ -100,6 +100,25 @@ fn apply_keeps_each_copys_layers_together_and_refuses_past_its_budget() {
 }
 
 #[test]
+fn a_refused_fit_leaves_the_repeat_and_its_layers_in_place() {
+    for wrap in [false, true] {
+        let (mut d, groups, rect) = nested(2, 1);
+        let group = groups[0];
+        if wrap {
+            d.create(group, NodeKind::Rectangle, "Second", 12.0, 0.0, 4.0, 4.0).unwrap();
+        }
+        d.get_mut(group).unwrap().transform = figcraft_geom::Affine::scale_non_uniform(0.0, 1.0);
+        let _ = d.take_dirty();
+        d.mark_dirty([rect]);
+        let mut before = d.clone();
+        assert!(d.apply_repeat(group, 10).is_err());
+        assert_eq!(d, before);
+        assert_eq!(d.dirty(), before.dirty());
+        assert_eq!(d.alloc_id(), before.alloc_id());
+    }
+}
+
+#[test]
 fn an_export_copy_applies_nested_repeats_as_drawn() {
     let (d, groups, _) = nested(3, 2);
     let applied = d.with_repeats_applied(&[groups[0]]).unwrap();

@@ -576,7 +576,9 @@ impl<'a> Ctx<'a> {
                 Build::Layer(layer) => self.build_layer(layer, &mut work),
                 // A group or boolean fits its children once all of them are in.
                 Build::Fit(id) => {
-                    let _ = self.doc.fit_to_children(id);
+                    if self.doc.fit_to_children(id).is_err() {
+                        self.warn("A layer kept its imported bounds because it could not fit around its children.");
+                    }
                 }
             }
         }

@@ -134,9 +134,26 @@ impl Document {
     /// Make group `g`'s copies real layers in place of its repeat, as they are drawn, and fit it
     /// and the groups around it to them (their noise and texture keep their grain). The copies of
     /// several layers each go in a group of their own, so a mask keeps to its own copy. Returns
-    /// how many layers it made, and refuses (changing nothing) to make more than `budget`. A group
-    /// without a shown repeat is left alone.
+    /// how many layers it made. On error, the document stays unchanged. It makes at most `budget`
+    /// layers. A group without a shown repeat is left alone.
     pub fn apply_repeat(&mut self, g: NodeId, budget: usize) -> DocResult<usize> {
+        // Expansion edits only nodes, their IDs and their dirty marks. The node map is shared until it changes.
+        let nodes = self.nodes.clone();
+        let next_id = self.next_id;
+        let mut dirty = std::mem::take(&mut self.dirty);
+        let result = self.apply_repeat_in_place(g, budget);
+        if result.is_err() {
+            self.nodes = nodes;
+            self.next_id = next_id;
+            self.dirty = dirty;
+        } else {
+            dirty.0.extend(self.take_dirty());
+            self.dirty.0 = dirty.0;
+        }
+        result
+    }
+
+    fn apply_repeat_in_place(&mut self, g: NodeId, budget: usize) -> DocResult<usize> {
         let chain: Vec<(NodeId, Affine)> = std::iter::once(g).chain(self.ancestors(g)).map(|i| (i, self.world_transform(i))).collect();
         let made = self.expand_repeat(g, budget)?;
         if made == 0 {
