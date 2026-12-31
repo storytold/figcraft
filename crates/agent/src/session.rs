@@ -39,7 +39,7 @@ pub const MIN_REQUEST: usize = 60_000;
 /// The name every command runs as in the app (its avatar, its comment signature).
 pub const AGENT_NAME: &str = "FigCraft Agent";
 /// What the agent is told when it is handed the canvas to check its own work.
-const REVIEW_PROMPT: &str = "Automatic self-review: the canvas after your changes is attached. \
+pub(crate) const REVIEW_PROMPT: &str = "Automatic self-review: the canvas after your changes is attached. \
 Compare it with what the user asked for. Fix anything wrong with the tools (overlap, clipping, \
 spacing, hierarchy, contrast, text that does not fit). If it looks right, reply to the user in one \
 or two sentences; do not take another screenshot for review.
@@ -55,6 +55,8 @@ pub enum ChatEvent {
     ToolEnd { id: String, name: String, ok: bool, title: String, text: String },
     /// The agent wants to do something outside the canvas; `reply` takes the person's answer.
     Permission { id: String, name: String, args: Value, reason: String, reply: Sender<bool> },
+    /// The call `id` stopped waiting for its Allow (its run ended, or no answer in time): its card goes.
+    PermissionExpired { id: String },
     /// Assets the agent offers to export (Developer Mode): written only when the person confirms.
     ExportOffer(crate::readonly::Offer),
     /// Code a layer's `inspect.code` returned (Developer Mode), whole: shown as it is, however
@@ -101,14 +103,12 @@ pub struct Agent {
     pub sink: Option<Arc<dyn Fn(ChatEvent) + Send + Sync>>,
     /// Where a command-line agent runs (beside the saved chats); a temporary folder without one.
     pub workdir: Option<PathBuf>,
-    /// The command-line agent's conversation to resume, and which program it belongs to.
-    cli_session: Option<(ApiKind, String)>,
-    /// Last known mode of the command-line conversation. An interrupted switch can leave it unknown.
-    cli_read_only: Option<bool>,
-    /// FigCraft's tools served to a command-line agent, started on its first turn.
-    endpoint: Option<crate::mcp_http::Endpoint>,
-    /// Set by the endpoint when the command-line agent changed the document this turn.
-    cli_edited: Arc<AtomicBool>,
+    /// The command-line agents' conversation (craft-agent): the program it runs, its session to
+    /// resume and the endpoint that serves it FigCraft's tools.
+    cli: craft_agent::Agent,
+    /// The UI end of `cli`'s tool calls, until the first command-line turn starts the thread that
+    /// answers them ([`crate::tools::serve`]).
+    tool_bridge: Option<craft_agent::bridge::Bridge>,
     /// The skills `load_skill` answers from.
     pub skills: crate::skills::SkillBook,
     /// The limits the endpoint reports for the selected model, and the connection they were
@@ -152,6 +152,9 @@ impl Agent {
         tools.push(crate::brief::tool_definition());
         let read_tools = crate::readonly::tool_definitions(&tools);
         let session = format!("figcraft-{}", now_id());
+        // The thread that answers it waits for the window itself, so the remote needs no wake.
+        let (tool_bridge, tool_remote) = craft_agent::bridge::pair(Arc::new(|| {}));
+        let cli = craft_agent::Agent::new(cli_connection(&provider), Arc::new(crate::tools::FigContext), tool_remote);
         Self {
             provider,
             messages: Vec::new(),
@@ -172,10 +175,8 @@ impl Agent {
             reviewed: false,
             sink: None,
             workdir: None,
-            cli_session: None,
-            cli_read_only: None,
-            endpoint: None,
-            cli_edited: Arc::new(AtomicBool::new(false)),
+            cli,
+            tool_bridge: Some(tool_bridge),
             skills: Arc::new(std::sync::RwLock::new(crate::skills::builtins())),
             limits: None,
             max_steps: max_steps_from_env(),
@@ -185,9 +186,10 @@ impl Agent {
     /// Switch the model or the connection. A command-line agent's conversation lives in that
     /// program, so moving to another one starts a new conversation there.
     pub fn set_provider(&mut self, provider: Provider) {
-        if self.cli_session.as_ref().is_some_and(|(kind, _)| *kind != provider.kind) {
-            self.cli_session = None;
-            self.cli_read_only = None;
+        if provider.kind.cli_kind().is_some() {
+            self.cli.set_connection(cli_connection(&provider));
+        } else {
+            self.cli.set_resume(None);
         }
         self.provider = provider;
     }
@@ -205,8 +207,7 @@ impl Agent {
     pub fn clear(&mut self) {
         self.messages.clear();
         self.usage = Usage::default();
-        self.cli_session = None;
-        self.cli_read_only = None;
+        self.cli.clear();
     }
 
     /// Run one request to completion. Reports everything through `out`; returns the error the
@@ -360,8 +361,32 @@ impl Agent {
         Err(format!("the agent stopped after {max_steps} steps without finishing; ask it to continue (set {MAX_STEPS_ENV} for a higher limit)"))
     }
 
-    /// One turn through an installed command-line agent: it runs its own loop and calls
-    /// FigCraft's tools over MCP; the tool cards reach the panel from the MCP side.
+    /// Start the thread that answers the command-line agent's tool calls, once. A failed start
+    /// keeps the bridge, so the next turn tries again.
+    fn serve_tools(&mut self) -> Result<(), String> {
+        if self.tool_bridge.is_none() {
+            return Ok(());
+        }
+        let slot = Arc::new(std::sync::Mutex::new(self.tool_bridge.take()));
+        let (theirs, remote) = (slot.clone(), self.backend.clone());
+        let started = std::thread::Builder::new().name("figcraft-agent-tools".into()).spawn(move || {
+            let bridge = theirs.lock().ok().and_then(|mut b| b.take());
+            if let Some(bridge) = bridge {
+                crate::tools::serve(bridge, remote);
+            }
+        });
+        match started {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                self.tool_bridge = slot.lock().ok().and_then(|mut b| b.take());
+                Err(format!("can't serve FigCraft's tools: {e}"))
+            }
+        }
+    }
+
+    /// One turn through an installed command-line agent: craft-agent starts the program, which
+    /// runs its own loop and calls FigCraft's tools over MCP; the tool cards reach the panel from
+    /// the MCP side.
     fn run_cli_turn(
         &mut self,
         prompt: &str,
@@ -369,113 +394,34 @@ impl Agent {
         out: &dyn Fn(ChatEvent),
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
-        self.cli_edited.store(false, Ordering::Relaxed);
-        if self.cli_pass(prompt, images, out, cancel)? {
-            out(ChatEvent::Done { stopped: true });
-            return Ok(());
-        }
-        // One look at the canvas after a turn that changed it, as the API connections do: the
-        // program gets the picture in the same conversation and fixes what it sees.
-        if self.review.load(Ordering::Relaxed)
-            && self.cli_edited.load(Ordering::Relaxed)
-            && !cancel.load(Ordering::Relaxed)
-            && let Some(image) = self.look(out)
-        {
-            // The request itself is done; a model that can't take the picture leaves it at that.
-            match self.cli_pass(REVIEW_PROMPT, &[image], out, cancel) {
-                Ok(true) => {
-                    out(ChatEvent::Done { stopped: true });
-                    return Ok(());
-                }
-                Ok(false) => {}
-                Err(e) => out(ChatEvent::Text(format!("(The check of the result did not run: {})", crate::neutral::clip(&e, 200)))),
+        let sink = self.sink.clone().ok_or_else(|| "the agent has no panel to report to".to_string())?;
+        self.serve_tools()?;
+        // The panel's switches and skills are the same for both kinds of connection.
+        self.cli.permission = self.permission.clone();
+        self.cli.review = self.review.clone();
+        self.cli.read_only = self.read_only.clone();
+        self.cli.skills = self.skills.clone();
+        self.cli.workdir = self.workdir.clone();
+        self.cli.sink = Some(Arc::new(move |event| {
+            if let Some(event) = from_cli(event) {
+                sink(event);
             }
-        }
-        out(ChatEvent::Done { stopped: false });
-        Ok(())
-    }
-
-    /// Codex skips the system prompt on resume, so each resumed request states its mode.
-    /// Other programs get an explicit reminder when their last known mode differs.
-    fn cli_request(&self, prompt: &str, resumed: bool) -> String {
+        }));
+        self.cli.set_connection(cli_connection(&self.provider));
+        // One count of tokens for the conversation, whichever connection used them.
+        self.cli.set_usage(craft_agent::Usage { input: self.usage.input, output: self.usage.output });
+        let images: Vec<craft_agent::Image> = images.iter().map(|i| craft_agent::Image { mime: i.mime.clone(), data: i.data.clone() }).collect();
         let read_only = self.turn_read_only.load(Ordering::Relaxed);
-        if resumed && (self.provider.kind == ApiKind::Codex || self.cli_read_only != Some(read_only)) {
-            let note = if read_only { crate::readonly::NOTE } else { crate::readonly::LEFT_NOTE };
-            format!("{note}\n\n---\n\n{prompt}")
-        } else {
-            prompt.to_string()
-        }
-    }
-
-    /// Run the command-line agent once; `true` when the person stopped it.
-    fn cli_pass(
-        &mut self,
-        prompt: &str,
-        images: &[crate::neutral::Image],
-        out: &dyn Fn(ChatEvent),
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<bool, String> {
-        let kind = self.provider.kind;
-        let program = crate::cli::locate(kind)
-            .ok_or_else(|| format!("{} is not installed on this computer; install it or pick another connection", kind.label()))?;
-        if self.endpoint.is_none() {
-            let sink = self.sink.clone().ok_or_else(|| "the agent has no panel to report to".to_string())?;
-            let gate = crate::mcp_http::Gate {
-                permission: self.permission.clone(),
-                sink,
-                cancel: cancel.clone(),
-                edited: self.cli_edited.clone(),
-                skills: self.skills.clone(),
-                read_only: self.read_only.clone(),
-                turn_read_only: self.turn_read_only.clone(),
-            };
-            let endpoint = crate::mcp_http::start(self.backend.clone(), gate).map_err(|e| format!("can't serve FigCraft's tools: {e}"))?;
-            self.endpoint = Some(endpoint);
-        }
-        let endpoint = self.endpoint.as_ref().ok_or_else(|| "can't serve FigCraft's tools".to_string())?;
-        let workdir = self.workdir.clone().unwrap_or_else(|| std::env::temp_dir().join("figcraft-agent"));
-        let session = self.cli_session.as_ref().filter(|(k, _)| *k == kind).map(|(_, s)| s.clone());
-        let read_only = self.turn_read_only.load(Ordering::Relaxed);
-        let system = if read_only { format!("{}\n\n---\n{}", app_rules(), crate::readonly::NOTE) } else { app_rules() };
-        let prompt = self.cli_request(prompt, session.is_some());
-        let turn = crate::cli::Turn {
-            kind,
-            program: &program,
-            model: &self.provider.model,
-            session: session.as_deref(),
-            prompt: &prompt,
-            system: &system,
-            mcp_url: &endpoint.url,
-            mcp_token: &endpoint.token,
-            workdir: &workdir,
-            images,
+        let forward = |event| {
+            if let Some(event) = from_cli(event) {
+                out(event);
+            }
         };
-        let mut on_text = |t: &str| out(ChatEvent::Text(t.to_string()));
-        let outcome = crate::cli::run(&turn, &mut on_text, cancel);
-        self.took_cli_outcome(kind, read_only, outcome, out)
-    }
-
-    /// Record the launcher's result and report whether the person stopped the turn.
-    fn took_cli_outcome(&mut self, kind: ApiKind, read_only: bool, outcome: crate::cli::Outcome, out: &dyn Fn(ChatEvent)) -> Result<bool, String> {
-        if let Some(s) = outcome.session {
-            self.cli_session = Some((kind, s));
-        }
-        if !outcome.stopped && outcome.error.is_none() {
-            self.cli_read_only = Some(read_only);
-        } else if self.cli_read_only != Some(read_only) {
-            // The program may have received the new mode before the turn was interrupted.
-            self.cli_read_only = None;
-        }
-        self.usage.input = self.usage.input.saturating_add(outcome.usage.input);
-        self.usage.output = self.usage.output.saturating_add(outcome.usage.output);
-        out(ChatEvent::Usage(self.usage));
-        if outcome.stopped {
-            return Ok(true);
-        }
-        match outcome.error {
-            Some(e) => Err(e),
-            None => Ok(false),
-        }
+        let ran = self.cli.run_turn(prompt, None, &images, read_only, &forward, cancel);
+        let used = self.cli.usage();
+        self.usage = Usage { input: used.input, output: used.output };
+        out(ChatEvent::Done { stopped: ran? });
+        Ok(())
     }
 
     fn stream(&mut self, out: &dyn Fn(ChatEvent), cancel: &Arc<AtomicBool>) -> Result<Step, String> {
@@ -655,11 +601,10 @@ impl Agent {
 
     /// Save the model's conversation beside the document's chat.
     pub fn save_history(&self, path: &Path) -> Result<(), String> {
-        let (cli_kind, cli_session) = match &self.cli_session {
-            Some((k, s)) => (Some(*k), Some(s.clone())),
-            None => (None, None),
-        };
-        let cli_read_only = self.cli_session.as_ref().and(self.cli_read_only);
+        let resume = self.cli.resume();
+        let cli_kind = resume.as_ref().map(|r| ApiKind::from(r.kind));
+        let cli_read_only = resume.as_ref().and_then(|r| r.read_only);
+        let cli_session = resume.map(|r| r.session);
         let file = ContextFile { version: 1, messages: self.messages.clone(), usage: self.usage, cli_kind, cli_session, cli_read_only };
         let bytes = serde_json::to_vec(&file).map_err(|e| format!("can't encode the conversation: {e}"))?;
         crate::config::write_private(path, &bytes)
@@ -674,8 +619,8 @@ impl Agent {
         }
         self.messages = file.messages;
         self.usage = file.usage;
-        self.cli_session = file.cli_kind.zip(file.cli_session);
-        self.cli_read_only = file.cli_read_only;
+        let resume = file.cli_kind.and_then(ApiKind::cli_kind).zip(file.cli_session);
+        self.cli.set_resume(resume.map(|(kind, session)| craft_agent::Resume::new(kind, session, file.cli_read_only)));
         // Not trimmed here: the next request trims it once the model's own limits are known, so
         // a conversation the model has room for keeps its older steps.
         Ok(())
@@ -968,6 +913,30 @@ fn trim_messages(messages: &mut [Message], budget: usize) {
         }
         total = total.saturating_sub(before.saturating_sub(text.len()));
     }
+}
+
+/// The program and model a command-line connection runs (Claude Code for an API connection, which
+/// runs no program).
+fn cli_connection(provider: &Provider) -> craft_agent::Connection {
+    craft_agent::Connection::new(provider.kind.cli_kind().unwrap_or_default(), provider.model.clone())
+}
+
+/// A craft-agent event as the panel takes it.
+pub(crate) fn from_cli(event: craft_agent::ChatEvent) -> Option<ChatEvent> {
+    use craft_agent::ChatEvent as Cli;
+    Some(match event {
+        Cli::Text(t) => ChatEvent::Text(t),
+        Cli::ToolStart { id, name, args } => ChatEvent::ToolStart { id, name, args },
+        Cli::ToolEnd { id, name, ok, title, text } => ChatEvent::ToolEnd { id, name, ok, title, text },
+        Cli::Permission { id, name, args, reason, reply } => ChatEvent::Permission { id, name, args, reason, reply },
+        Cli::PermissionExpired { id } => ChatEvent::PermissionExpired { id },
+        Cli::Shown(craft_agent::Shown::Code { language, code }) => ChatEvent::Code { language, code },
+        Cli::Shown(craft_agent::Shown::App(card)) => ChatEvent::ExportOffer(serde_json::from_value(card).ok()?),
+        Cli::Usage(u) => ChatEvent::Usage(Usage { input: u.input, output: u.output }),
+        Cli::Error(e) => ChatEvent::Error(e),
+        Cli::Done { stopped } => ChatEvent::Done { stopped },
+        _ => return None,
+    })
 }
 
 /// What attached context becomes when there is no room left for any of it.
@@ -1853,60 +1822,29 @@ mod tests {
     }
 
     #[test]
-    fn a_resumed_command_line_conversation_is_told_when_developer_mode_changes() {
-        use crate::readonly::{LEFT_NOTE, NOTE};
-
-        enum End {
-            Ran,
-            Stopped,
-            Failed,
-        }
-        let dir = std::env::temp_dir().join(format!("figcraft-cli-mode-{}", std::process::id()));
+    fn a_saved_chat_resumes_the_command_line_conversation_in_its_mode() {
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-resume-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("chat.context.json");
-
         for kind in [ApiKind::Codex, ApiKind::ClaudeCode, ApiKind::OpenCode] {
+            let cli = kind.cli_kind().expect("a command-line agent");
             let mut agent = agent_for("https://api.example.com/v1", "m");
-            agent.provider.kind = kind;
-            let mut turn = |read_only: bool, note: Option<&str>, end: End| {
-                agent.turn_read_only.store(read_only, Ordering::Relaxed);
-                let request = agent.cli_request("next", agent.cli_session.is_some());
-                if let Some(note) = note {
-                    assert!(request.starts_with(note) && request.ends_with("next"), "{kind:?}: {request}");
-                } else {
-                    assert_eq!(request, "next", "{kind:?}");
-                }
-                let outcome = crate::cli::Outcome {
-                    session: Some("s-1".into()),
-                    usage: Usage::default(),
-                    stopped: matches!(end, End::Stopped),
-                    error: matches!(end, End::Failed).then(|| "could not start".to_string()),
-                };
-                let _ = agent.took_cli_outcome(kind, read_only, outcome, &|_| {});
-            };
-
-            turn(false, None, End::Ran);
-            // The program got the Developer Mode note and started answering before Stop.
-            // Switch straight back to Design in the same conversation.
-            turn(true, Some(NOTE), End::Stopped);
-            turn(false, Some(LEFT_NOTE), End::Ran);
-            turn(false, (kind == ApiKind::Codex).then_some(LEFT_NOTE), End::Ran);
-
-            // Retry in Developer Mode until a turn completes.
-            turn(true, Some(NOTE), End::Stopped);
-            turn(true, Some(NOTE), End::Failed);
-            turn(true, Some(NOTE), End::Ran);
-            turn(true, (kind == ApiKind::Codex).then_some(NOTE), End::Ran);
-            // Stop in Design and switch back to Developer Mode after reopening the chat.
-            turn(false, Some(LEFT_NOTE), End::Stopped);
-
-            agent.save_history(&path).expect("saved");
+            agent.set_provider(Provider::new("Agent", kind, ""));
+            // Its last turn ran in Developer Mode, in Design, or was interrupted while the mode changed.
+            for mode in [Some(true), Some(false), None] {
+                agent.cli.set_resume(Some(craft_agent::Resume::new(cli, "s-1", mode)));
+                agent.save_history(&path).expect("saved");
+                let mut back = agent_for("https://api.example.com/v1", "m");
+                back.set_provider(Provider::new("Agent", kind, ""));
+                back.load_history(&path).expect("loaded");
+                assert_eq!(back.cli.resume(), Some(craft_agent::Resume::new(cli, "s-1", mode)), "{kind:?} {mode:?}");
+            }
             let mut back = agent_for("https://api.example.com/v1", "m");
-            back.provider.kind = kind;
+            back.set_provider(Provider::new("Agent", kind, ""));
             back.load_history(&path).expect("loaded");
-            back.turn_read_only.store(true, Ordering::Relaxed);
-            assert!(back.cli_request("next", back.cli_session.is_some()).starts_with(NOTE), "{kind:?} resumed in Developer Mode");
-            assert_eq!(back.cli_request("first", false), "first", "new sessions get the system prompt");
+            // An API connection runs no program: its conversation starts over there.
+            back.set_provider(Provider::new("DeepSeek", ApiKind::OpenAiCompletions, "https://api.example.com/v1"));
+            assert_eq!(back.cli.resume(), None, "{kind:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -628,10 +628,7 @@ impl Store {
     /// temporary files (writes cut short) are removed.
     fn check(&self, path: &Path) -> Result<Entry, String> {
         for name in [SNAPSHOT, LOG, META, LINKS, USAGE, ACTIONS, ASSET_ACTIONS] {
-            let tmp = disk::temp_of(&path.join(name));
-            if tmp.exists() {
-                disk::remove_stale(&tmp);
-            }
+            disk::remove_stale(&disk::temp_of(&path.join(name)));
         }
         if let Ok(entries) = fs::read_dir(path) {
             for e in entries.flatten() {

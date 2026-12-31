@@ -86,13 +86,15 @@ faces that are. The release workflow leaves it unset.
 
 | Platform | Artifacts | Built on |
 |---|---|---|
-| macOS 11+ (universal) | `figcraft-<v>-macos-universal.dmg`, `figcraft-cli-<v>-macos-universal.zip` | `macos-15-xlarge` |
+| macOS 11+ (Apple silicon, Intel, and universal) | `figcraft-<v>-macos-<arch>.dmg`, `figcraft-cli-<v>-macos-<arch>.zip` | `macos-15-xlarge` |
 | Windows 10+ x64 / x86 / arm64 | `figcraft-<v>-windows-<arch>.msi`, `figcraft-<v>-windows-<arch>-portable.zip` | `windows-latest` (arm64 cross-compiled) |
 | Linux x86_64 / aarch64 | `figcraft-<v>-linux-<arch>.{AppImage,AppImage.zsync,deb,rpm,tar.gz,flatpak}` | `ubuntu-22.04` / `ubuntu-22.04-arm` (Flatpak: 24.04) |
 | Linux riscv64 | `figcraft-<v>-linux-riscv64.tar.gz` (CLI smoke-tested under QEMU; needs glibc ≥ 2.39) | cross-compiled on `ubuntu-24.04` against ports.ubuntu.com riscv64 libraries |
 | FreeBSD 15.1+ x86_64 | `figcraft-<v>-freebsd-x86_64.tar.gz` | FreeBSD 15.1 VM on `ubuntu-latest` |
 | Web | `figcraft-web-<v>.zip` (static site; [`packaging/web/README.md`](../packaging/web/README.md)) | `ubuntu-latest` |
 | Server, Linux x86_64 / aarch64 | `figcraft-server-<v>-linux-<arch>.tar.gz` (the collaboration server; [`server.md`](server.md)) | `ubuntu-22.04` / `ubuntu-22.04-arm` |
+
+For macOS, `<arch>` is `aarch64` for Apple silicon, `x86_64` for Intel, or `universal` during the transition.
 
 `figcraft-cli` ships in every desktop package (and its own macOS zip) when `apps/figcraft-cli`
 is in the workspace: `packaging/env.sh` sets `BINS`/`HAS_CLI` from that, and `package.ps1`,
@@ -163,7 +165,7 @@ Homebrew users install with `brew install --cask figcraft`. The cask lives in th
 [Homebrew/homebrew-cask](https://github.com/Homebrew/homebrew-cask/blob/HEAD/Casks/f/figcraft.rb)
 repository, not here: it installs the universal DMG on macOS and the AppImage on Linux, and
 Homebrew's autobump opens a `figcraft <version>` pull request there when a stable release is
-published, so a release needs no extra step. The cask builds its URLs from the asset names
+published, so the universal DMG must remain available during the transition. The cask builds its URLs from the asset names
 (`figcraft-<version>-macos-universal.dmg`, `figcraft-<version>-linux-<arch>.AppImage`) and finds
 new versions from the `v<version>` tags, so renaming those breaks it; fix the cask upstream in
 the same release.

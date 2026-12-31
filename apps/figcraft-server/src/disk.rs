@@ -562,32 +562,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sync_dir_logs_when_the_directory_cannot_be_opened() {
-        use std::sync::{Arc, Mutex, OnceLock};
-
-        struct Capture(Arc<Mutex<Vec<String>>>);
-        impl log::Log for Capture {
-            fn enabled(&self, _: &log::Metadata) -> bool {
-                true
-            }
-            fn log(&self, record: &log::Record) {
-                if let Ok(mut lines) = self.0.lock() {
-                    lines.push(record.args().to_string());
-                }
-            }
-            fn flush(&self) {}
-        }
-
-        static LINES: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
-        let lines = LINES.get_or_init(|| {
-            let lines = Arc::new(Mutex::new(Vec::new()));
-            let _ = log::set_boxed_logger(Box::new(Capture(lines.clone())));
-            log::set_max_level(log::LevelFilter::Warn);
-            lines
-        });
-
         let missing = std::env::temp_dir().join("figcraft-sync-dir-missing-dir");
-        sync_dir(Some(&missing));
-        let captured = lines.lock().map(|l| l.clone()).unwrap_or_default();
+        let (_, captured) = crate::test_log::capture(|| sync_dir(Some(&missing)));
         assert!(
             captured.iter().any(|line| line.contains("can't open") && line.contains("figcraft-sync-dir-missing-dir")),
             "the open failure is warned about, got {captured:?}"

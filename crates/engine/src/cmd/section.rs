@@ -139,7 +139,7 @@ fn focus(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(crate::EngineError::Disabled(cmd.into(), crate::PREVIEW_READ_ONLY.into()));
     }
     let doc = s.doc()?.clone();
-    let ready: Vec<NodeId> = dev_items(&doc, Some(DevStatus::ReadyForDev), None).into_iter().map(|i| i.id).collect();
+    let ready: Vec<NodeId> = dev_items(&doc, Some(DevStatus::ReadyForDev), false, None).into_iter().map(|i| i.id).collect();
     let id = match string(p, "direction") {
         Some(d) => {
             let step: isize = match d.to_ascii_lowercase().as_str() {

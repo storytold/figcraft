@@ -8,6 +8,14 @@ pub fn can_be_cover(doc: &Document, id: NodeId) -> bool {
     doc.node(id).is_some_and(|n| n.kind.is_frame_like() || (doc.kind == FileKind::Board && matches!(n.kind, NodeKind::Section { .. })))
 }
 
+/// Whether this layer carries a custom cover marker belonging to it.
+pub fn is_chosen_cover(doc: &Document, id: NodeId) -> bool {
+    let Some(n) = doc.node(id) else { return false };
+    let Some(marker) = n.plugin_data.get("figcraft.thumbnail") else { return false };
+    // Copies have a different generation token. Older files marked frames with plain "true".
+    can_be_cover(doc, id) && (u128::from_str_radix(marker, 16) == Ok(n.guid.0) || (marker == "true" && n.kind.is_frame_like()))
+}
+
 /// Thumbnail PNG of the chosen cover ([`can_be_cover`]), or the first page's content (file browsers / home screen).
 pub fn thumbnail(doc: &Document) -> Option<Vec<u8>> {
     let render = |page, b: figcraft_geom::Rect, solo| {
@@ -24,12 +32,7 @@ pub fn thumbnail(doc: &Document) -> Option<Vec<u8>> {
     };
     doc.ids()
         .find_map(|id| {
-            let n = doc.node(id)?;
-            let marker = n.plugin_data.get("figcraft.thumbnail")?;
-            // The marker holds the chosen layer's generation token, which a copy (here or pasted into
-            // another file) never shares; frames also keep the plain "true" that earlier files carry.
-            let chosen = u128::from_str_radix(marker, 16) == Ok(n.guid.0) || (marker == "true" && n.kind.is_frame_like());
-            if !chosen || !can_be_cover(doc, id) {
+            if !is_chosen_cover(doc, id) {
                 return None;
             }
             // Hidden library-store pages are not document pages.

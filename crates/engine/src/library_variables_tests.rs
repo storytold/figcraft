@@ -860,3 +860,104 @@ fn accepting_updates_keeps_variables_only_library_styles_use() {
     healthy(&s);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn refreshing_a_linked_component_keeps_retired_modes_cleared() {
+    let d = dir("retired-component");
+    let theme_path = path_str(&d.join("theme.figcraft"));
+    let kit_path = path_str(&d.join("kit.figcraft"));
+    let mut tokens = Session::new();
+    theme(&mut tokens);
+    ex(&mut tokens, "variable.addMode", json!({"collection": "Theme", "name": "Brand"}));
+    ex(&mut tokens, "variable.set", json!({"variable": "primary", "mode": "Brand", "value": "#ff00ff"}));
+    let theme_id = publish_to(&mut tokens, &theme_path);
+
+    let mut kit = Session::new();
+    ex(&mut kit, "library.add", json!({"path": theme_path}));
+    let chip = idv(&ex(&mut kit, "frame.create", json!({"name": "Chip", "x": 0, "y": 0, "width": 40, "height": 20})));
+    ex(&mut kit, "library.bindVariable", json!({"library": theme_id, "variable": "primary", "field": "fill", "ids": [chip]}));
+    ex(&mut kit, "library.setVariableMode", json!({"library": theme_id, "collection": "Theme", "mode": "Brand", "ids": [chip]}));
+    let main = idv(&ex(&mut kit, "component.create", json!({"ids": [chip]})));
+    let kit_id = publish_to(&mut kit, &kit_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": theme_path}));
+    ex(&mut s, "library.add", json!({"path": kit_path}));
+    let outer = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "library.setVariableMode", json!({"library": theme_id, "collection": "Theme", "mode": "Dark", "ids": [outer]}));
+    let inst = idv(&ex(&mut s, "library.place", json!({"library": kit_id, "component": "Chip", "x": 0, "y": 0})));
+    ex(&mut s, "node.reparent", json!({"ids": [inst], "parent": outer}));
+    assert_eq!(fill(&s, inst), "FF00FF");
+
+    ex(&mut tokens, "variable.removeMode", json!({"collection": "Theme", "mode": "Brand"}));
+    republish(&mut tokens);
+    ex(&mut kit, "node.set", json!({"ids": [main], "props": {"name": "Chip v2"}}));
+    republish(&mut kit);
+    let updated = ex(&mut s, "library.acceptUpdates", json!({}));
+    assert_eq!(updated["collections"], 1);
+    assert_eq!(updated["components"], 1);
+    assert_eq!(fill(&s, inst), "FFFFFF");
+
+    let path = path_str(&d.join("app.figcraft"));
+    ex(&mut s, "file.saveAs", json!({"path": path}));
+    let mut reopened = Session::empty();
+    ex(&mut reopened, "file.open", json!({"path": path}));
+    assert_eq!(fill(&reopened, inst), "FFFFFF", "the instance inherits Dark after reopening");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A mode the library drops: layers set to it (on the copy or an extension of it) inherit the mode
+/// around them again, other layers keep theirs, and undo brings the mode and the setting back.
+#[test]
+fn accepting_a_dropped_mode_clears_the_layers_set_to_it() {
+    let d = dir("retired");
+    let lib_path = path_str(&d.join("theme.figcraft"));
+    let mut lib = Session::new();
+    theme(&mut lib);
+    ex(&mut lib, "variable.addMode", json!({"collection": "Theme", "name": "Brand"}));
+    ex(&mut lib, "variable.set", json!({"variable": "primary", "mode": "Brand", "value": "#ff00ff"}));
+    let lid = publish_to(&mut lib, &lib_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    let outer = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    let branded = idv(&ex(&mut s, "frame.create", json!({"x": 10, "y": 10, "width": 100, "height": 100, "parent": outer})));
+    let dark = idv(&ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 100, "height": 100})));
+    let extended = idv(&ex(&mut s, "frame.create", json!({"x": 500, "y": 0, "width": 100, "height": 100})));
+    let rect = idv(&ex(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20, "parent": branded})));
+    ex(&mut s, "library.bindVariable", json!({"library": lid, "variable": "primary", "field": "fill", "ids": [rect]}));
+    ex(&mut s, "library.setVariableMode", json!({"library": lid, "collection": "Theme", "mode": "Dark", "ids": [outer, dark]}));
+    ex(&mut s, "library.setVariableMode", json!({"library": lid, "collection": "Theme", "mode": "Brand", "ids": [branded]}));
+    let coll = copy_of(&s, "primary").collection;
+    let ext = ex(&mut s, "library.extendCollection", json!({"library": lid, "collection": "Theme"}))["id"].as_str().unwrap().to_string();
+    ex(&mut s, "variable.setMode", json!({"ids": [extended], "collection": ext, "mode": "Brand"}));
+    let mode = |s: &Session, id: NodeId, c: &str| s.doc().unwrap().node(id).unwrap().var_modes.get(c).cloned();
+    let brand = mode(&s, branded, &coll);
+    assert!(brand.is_some() && mode(&s, extended, &ext) == brand);
+    assert_eq!(fill(&s, rect), "FF00FF");
+
+    ex(&mut lib, "variable.removeMode", json!({"collection": "Theme", "mode": "Brand"}));
+    republish(&mut lib);
+    ex(&mut s, "library.acceptUpdates", json!({}));
+    assert_eq!(mode(&s, branded, &coll), None, "the dropped mode is cleared");
+    assert_eq!(mode(&s, extended, &ext), None, "the extension dropped it too");
+    assert_eq!(fill(&s, rect), "FFFFFF", "the frame inherits Dark from around it");
+    assert!(mode(&s, dark, &coll).is_some() && mode(&s, dark, &coll) == mode(&s, outer, &coll), "a mode still published stays");
+    healthy(&s);
+
+    // Saved and reopened, the frame still inherits.
+    let path = path_str(&d.join("app.figcraft"));
+    ex(&mut s, "file.saveAs", json!({"path": path}));
+    let mut t = Session::empty();
+    ex(&mut t, "file.open", json!({"path": path}));
+    assert_eq!(mode(&t, branded, &coll), None);
+    assert_eq!(fill(&t, rect), "FFFFFF");
+
+    // Undo brings the mode, its value and the settings back together.
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(mode(&s, branded, &coll), brand);
+    assert_eq!(mode(&s, extended, &ext), brand);
+    assert_eq!(fill(&s, rect), "FF00FF");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -29,7 +29,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 | 13 | Vector tail: none left (boolean hit testing on the result landed 2026-10-11) | Feature | — | [target-app-parity](target-app-parity.md) |
 | 14 | Variables: extended collections checked on real libraries (the tail landed 2026-10-12) | Feature | 0–1 | [components-parity](components-parity.md) |
 | 15 | Prototyping: media triggers and actions; controllers on macOS, Linux and FreeBSD (controller buttons on key/gamepad triggers, widgets in prototypes landed) | Feature | 2–5 | [prototyping-parity](prototyping-parity.md) |
-| 16 | Dev Mode: renaming the file in Dev Mode to check; the editor extension is left to the MCP server (publishing mappings from the code repository landed 2026-10-30) | Feature | 1–2 | [dev-mode-parity](dev-mode-parity.md) |
+| 16 | Dev Mode: the editor extension is left to the MCP server (publishing mappings from the code repository landed 2026-10-30; the file name field refuses rename in Dev Mode) | Feature | 1–2 | [dev-mode-parity](dev-mode-parity.md) |
 | 17 | Branching: text runs merged whole, branch version history stays local (shared branches in live sessions landed 2026-11-26; live branches, export settings and guides item by item, and history entries for creation and updates landed 2026-10-24) | Feature | 1–2 | [collaboration-parity](collaboration-parity.md) |
 | 18 | Display P3 on screen: blocked upstream (egui-wgpu picks an 8-bit sRGB surface); gamut warning and soft-proof sRGB landed, as did several windows | Hardware | 4–8 | [hardware-parity](hardware-parity.md) |
 | 19 | AI features (with the agent and one-click tools found 2026-12-10) | AI | 36–70 | [target-app-parity](target-app-parity.md) |
@@ -100,7 +100,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   `.figcraft` path. Layers copied from another design app paste (`edit.pasteDesignLayers`, and
   Cmd/Ctrl+V when the clipboard's HTML holds a `.fig` canvas): read like a `.fig` file, with its
   warnings, size-checked (256 MB) before decoding. On desktop, the paste can restore missing
-  fills from signed image links on the clipboard. A read-only token in Preferences → Clipboard
+  fills from signed image links on the clipboard. A read-only token in Preferences → Integrations → Clipboard
   images also supports copies with expired or absent links. The paste reports unresolved fills.
 - **Fixed (2026-10-26, #1341):** generated FigJam sticky notes and shapes with text keep their
   background, text, typography, text paint and saved child bounds, including sticky author lines,
@@ -265,7 +265,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   messages and number formatting; CJK UI text on the web without the craft-fonts CJK build.
 - **Evidence (measured from source):** the layer landed 2026-10-11: catalogs in
   `crates/ui-egui/locales/` (measured 2026-11-03: 1,975 UI keys plus 641 command labels and 31
-  menu wordings, 2,647 entries), Preferences ▸ Language, `pref.language`; `en.toml` is complete,
+  menu wordings, 2,647 entries), Preferences ▸ General ▸ Language, `pref.language`; `en.toml` is complete,
   Spanish is held to completeness by the check, and the French, German, Brazilian Portuguese,
   Japanese, Korean, Simplified Chinese and Traditional Chinese machine drafts cover 95–100%
   (the Traditional Chinese draft covers all 2,647 entries; strings added since the other drafts
@@ -653,10 +653,11 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Landed (2026-10-30):** `figcraft-cli connect publish <file.figcraft> [--mappings
   figcraft.connect.json] [--dry-run]` publishes a code repository's mappings to a design file, so
   code owners keep them with the code and publish them from CI ([cli.md](cli.md)).
-- **Missing:** the file name field in the left panel still renames the file in Dev Mode
-  (`file.rename`); whether Figma allows that in Dev Mode needs checking before it changes. An
-  editor extension is out of scope: the MCP server already serves design data, code and the
-  connected snippets to agents and editors.
+- **Landed (2026-12-20):** the file name field in the left panel refuses a rename in Dev Mode
+  like File ▸ Rename (`dev_mode_refuses("file.rename")`): a click shows the same refusal message
+  instead of opening the inline editor, and the file keeps its name (#3691).
+- **Missing:** an editor extension is out of scope: the MCP server already serves design data,
+  code and the connected snippets to agents and editors.
 - **Estimate:** 1–2 h.
 
 ### 17. Branching and merging
@@ -975,7 +976,9 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   `select.matchingVariants` (Q in design files; on boards Q stays the sticky tool), with a layer
   inside a variant selected: the layer of the same type at the same name path in each other
   variant, or for a text named by its characters, the text of the same text style it pairs with by
-  x and y in the same parent. Select matching layers (`select.matching`) stays page-wide.
+  x and y in the same parent. Select matching layers (`select.matching`) selects the layer at
+  the same place (ancestor names, depth, order among same-named siblings) in each top-level layer
+  of the section.
 - **Sources:** the reference tool's help center articles on alignment (360039956914), matching
   objects (21523793229463), copy and paste (4409078832791), editing in bulk (21635177948567), find
   and replace (9141292269847) and frames (360041539473).

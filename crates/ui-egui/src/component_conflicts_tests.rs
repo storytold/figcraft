@@ -1,6 +1,7 @@
 //! The Design panel's warning about variants that share property values, driven through egui
 //! headless: it comes with Select conflicting variants, on the set and on a conflicting variant,
-//! and one click selects every variant in the conflicting groups.
+//! and one click selects every variant in the conflicting groups; and its warning about variant
+//! names that aren't `Property=Value` pairs, until they are renamed.
 
 use egui::accesskit::Node;
 use figcraft_doc::NodeId;
@@ -89,6 +90,23 @@ fn only_the_variants_that_conflict_are_selected() {
     let nodes = tree(&mut u);
     press(&mut u, &nodes, SELECT);
     assert_eq!(selection(&u), small, "the unique variant stays unselected");
+}
+
+#[test]
+fn a_variant_named_without_a_property_is_flagged_until_renamed() {
+    const INVALID: &str = "Some variant names aren't Property=Value pairs, so their values can't be chosen: rename them";
+    let (mut s, set) = set_of(&["State=Idle", "State=Busy"]);
+    let busy = variants(&s, set)[1];
+    s.execute("node.set", &json!({"ids": [busy], "props": {"name": "Busy"}})).unwrap();
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    let nodes = tree(&mut u);
+    assert!(shown(&nodes, INVALID) && !shown(&nodes, WARNING), "the set flags the name, not a conflict");
+    press(&mut u, &nodes, "Select invalid variants");
+    assert_eq!(selection(&u), vec![busy], "the button selects the malformed variant");
+    assert!(shown(&tree(&mut u), INVALID), "the variant itself warns too");
+    u.app.session.execute("node.set", &json!({"ids": [busy], "props": {"name": "State=Busy"}})).unwrap();
+    assert!(!shown(&tree(&mut u), INVALID), "renaming it clears the warning");
 }
 
 #[test]

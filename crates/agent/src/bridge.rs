@@ -6,17 +6,23 @@
 //! [`figcraft_mcp::Backend`] over that channel is what lets the agent reuse the MCP tool set
 //! unchanged, with the same behaviour an external MCP client gets.
 
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+
+/// What a request the window no longer runs answers.
+pub const NOT_WANTED: &str = "Not run: the user stopped the agent, or its turn ended";
 
 /// One control request from the agent thread to the UI thread.
 pub struct Call {
     pub method: String,
     pub params: Value,
     pub reply: Sender<Result<Value, String>>,
+    /// Whether the command-line agent's call this belongs to is still wanted ([`Remote::gated`]):
+    /// the window runs nothing once it says no (Stop, the turn's end).
+    pub wanted: Option<craft_agent::Wanted>,
 }
 
 /// The UI side: the calls the agent thread is waiting for.
@@ -32,17 +38,29 @@ pub struct Remote {
     agent: String,
     /// Wakes the window, which is idle between frames while the agent waits for an answer.
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// The tool call running now, for a remote made with [`Remote::gated`].
+    wanted: Arc<Mutex<Option<craft_agent::Wanted>>>,
 }
 
 /// A fresh pair: the UI keeps the bridge, the agent thread keeps the remote.
 pub fn pair(agent: impl Into<String>, wake: Arc<dyn Fn() + Send + Sync>) -> (Bridge, Remote) {
     let (tx, rx) = channel();
-    (Bridge { calls: rx }, Remote { tx, agent: agent.into(), wake })
+    (Bridge { calls: rx }, Remote { tx, agent: agent.into(), wake, wanted: Arc::default() })
 }
 
 impl Remote {
     /// How long one tool call waits for the UI before giving up.
     const WAIT: Duration = Duration::from_secs(600);
+
+    /// This remote with a tool call slot of its own ([`Self::set_wanted`]); its clones share it.
+    pub fn gated(&self) -> Self {
+        Self { wanted: Arc::default(), ..self.clone() }
+    }
+
+    /// The tool call the next requests belong to, until it is cleared with `None`.
+    pub fn set_wanted(&self, wanted: Option<craft_agent::Wanted>) {
+        *self.wanted.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = wanted;
+    }
 
     /// Send one control method and wait for its answer.
     pub fn request(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -54,8 +72,12 @@ impl Remote {
             // The app shows an AI agent's presence from this, and signs its comments.
             params["agent"] = json!(self.agent);
         }
+        let wanted = self.wanted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if wanted.as_ref().is_some_and(|w| !w()) {
+            return Err(NOT_WANTED.to_string());
+        }
         let (reply, answer) = channel();
-        self.tx.send(Call { method: method.to_string(), params, reply }).map_err(|_| "the window closed".to_string())?;
+        self.tx.send(Call { method: method.to_string(), params, reply, wanted }).map_err(|_| "the window closed".to_string())?;
         (self.wake)();
         match answer.recv_timeout(Self::WAIT) {
             Ok(r) => r,

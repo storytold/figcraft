@@ -45,6 +45,23 @@ FigCraft filters both families from every build in accordance with its asset pol
 
 egui's default fonts (compiled into the `egui`/`epaint` crates) keep their own licences (OFL / Apache-2.0 / Ubuntu Font Licence); see those crates.
 
+## FreeBSD package dependencies (not bundled)
+
+The FreeBSD `.pkg` declares these system packages as dependencies in
+[`packaging/freebsd/runtime-deps`](packaging/freebsd/runtime-deps). `pkg` installs them from the
+FreeBSD package repository; no file of theirs is in this repository or in the package. Licences
+are as the FreeBSD ports declare them.
+
+| Package | Licence | FreeBSD port | Use |
+|---|---|---|---|
+| `fontconfig` | MIT | `x11-fonts/fontconfig` | System font lookup (fontique) |
+| `libX11`, `libXcursor`, `libXi` | MIT | `x11/libX11`, `x11/libXcursor`, `x11/libXi` | X11 windowing and input (winit) |
+| `libxkbcommon` | MIT | `x11/libxkbcommon` | Keyboard layouts (winit) |
+| `wayland` | MIT | `graphics/wayland` | Wayland windowing (winit) |
+| `vulkan-loader` | Apache-2.0 | `graphics/vulkan-loader` | Vulkan rendering (wgpu) |
+| `libglvnd` | MIT AND Apache-2.0 | `graphics/libglvnd` | `libEGL.so.1` and `libGL.so.1` for the OpenGL fallback |
+| `mesa-libs`, `mesa-dri` | MIT | `graphics/mesa-libs`, `graphics/mesa-dri` | EGL implementation and GPU drivers |
+
 ## egui dependency font icons
 
 | Asset | Author | Source | Licence | Use |

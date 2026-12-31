@@ -12,6 +12,11 @@ pub fn copy_to_clipboard(s: &mut Session, cmd: &str, ids: &[NodeId]) -> Result<(
         return Err(EngineError::Disabled(cmd.into(), "pages can't be copied; use page.duplicate".into()));
     }
     let (nodes, images, bounds) = copied(&ds.doc, &layers);
+    if cmd == "edit.copy"
+        && let Some(&first) = layers.first()
+    {
+        store_layer_props(s, first)?;
+    }
     store_clipboard(s, cmd, nodes, images, bounds)
 }
 
@@ -25,6 +30,12 @@ pub(super) fn store_clipboard(
 ) -> Result<()> {
     let ds = s.ds()?;
     let (source, source_path, uid) = (ds.doc.clone(), ds.path.clone(), ds.uid);
+    s.clipboard.moved_components = if cmd == "edit.cut" {
+        nodes.iter().flat_map(|(_, sub)| sub).filter_map(|n| crate::library::cut_origin(&source, n.id)).collect()
+    } else {
+        Vec::new()
+    };
+    s.clipboard.undone_cut = None;
     s.clipboard.source = Some(source);
     s.clipboard.source_path = source_path;
     s.clipboard.source_doc = uid;
@@ -260,6 +271,8 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
         source: Some(doc),
         source_path: None,
         copied_components: BTreeSet::new(),
+        moved_components: Vec::new(),
+        undone_cut: None,
         layers_generation,
     };
     let mut out = paste(s, p)?;
@@ -452,6 +465,9 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
         if clip.source_doc == 0 {
             crate::library::link_waiting_design_instances(doc);
         }
+    }
+    if clip.undone_cut.is_none() {
+        crate::library::record_moved(doc, &clip.moved_components, &all);
     }
     drop_dangling_bindings(doc, all.values().copied());
     crate::library::count_inserted(doc, &out);
@@ -861,10 +877,14 @@ pub(super) fn copy_props_of(doc: &Document, id: NodeId) -> Value {
 
 pub(super) fn copy_props(s: &mut Session, p: &Value) -> Result<Value> {
     let id = targets(s, p).first().copied().ok_or_else(|| bad("edit.copyProperties", "select one layer"))?;
-    let v = copy_props_of(s.doc()?, id);
-    s.clipboard.props = Some(v.clone());
-    s.clipboard.props_source_doc = s.ds()?.uid;
-    Ok(v)
+    store_layer_props(s, id).cloned()
+}
+
+fn store_layer_props(s: &mut Session, id: NodeId) -> Result<&Value> {
+    let ds = s.ds()?;
+    let props = copy_props_of(&ds.doc, id);
+    s.clipboard.props_source_doc = ds.uid;
+    Ok(s.clipboard.props.insert(props))
 }
 
 /// Whether copied property `k` links to a shared style: `fontStyle` and `cornerStyle` are values

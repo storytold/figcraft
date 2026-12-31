@@ -356,15 +356,9 @@ impl Config {
                 max_files_per_ip: self.max_files_per_ip,
                 max_bytes_per_ip: mib(self.max_mb_per_ip),
                 // `check` refused anything else before the store is made.
-                team: self.team().unwrap_or_else(|e| {
-                    log::warn!("ignoring team_files: {e}");
-                    None
-                }),
+                team: self.team().unwrap_or_default(),
                 team_publish: self.team_publish,
-                web: self.web().unwrap_or_else(|e| {
-                    log::warn!("ignoring web_url: {e}");
-                    String::new()
-                }),
+                web: self.web().unwrap_or_default(),
                 abuse: AbuseConfig {
                     open: self.open_publish,
                     connects_per_minute: self.connects_per_minute,
@@ -417,10 +411,8 @@ impl Config {
     pub fn net(&self) -> NetLimits {
         let base = NetLimits {
             max_connections: self.max_connections,
-            trusted_proxy: self.proxy().unwrap_or_else(|e| {
-                log::warn!("ignoring trusted_proxy: {e}");
-                None
-            }),
+            // `check` refused anything else before the server starts.
+            trusted_proxy: self.proxy().unwrap_or_default(),
             ..NetLimits::default()
         };
         if !self.open_publish {

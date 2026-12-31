@@ -114,6 +114,36 @@ fn variable_modes_are_named_with_their_collection_and_count_insertions_alone() {
     assert!(!has_text(&modes, "Past 30 days: 3 inserted · 0 detached"), "a mode is never detached");
 }
 
+#[test]
+fn a_collection_with_only_past_insertions_stays_selected_in_a_shorter_period() {
+    let ctx = egui::Context::default();
+    let id = egui::Id::unique("usage_period_change");
+    ctx.data_mut(|d| {
+        d.insert_temp(id.with("kind"), 2usize);
+        d.insert_temp(id.with(("collection", "variables")), "Brand".to_string());
+    });
+    let recent = json!({"collection": "Product", "name": "Active", "layers": 1, "insertions": 3});
+    let mut report = json!({"days": 90, "assetsKnown": true, "assetActionsKnown": true, "variables": [
+        recent, {"collection": "Brand", "name": "Historical", "layers": 0, "insertions": 1}
+    ]});
+    let frame = |v: &Value| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| usage_answer(ui, 600.0, id, v));
+        out.textures_delta.clear();
+        flat(&out.shapes)
+    };
+    let long = frame(&report);
+    assert!(has_text(&long, "Historical"));
+    assert!(has_text(&long, "Past 90 days: 1 inserted · 0 detached"));
+
+    report["days"] = json!(30);
+    report["variables"] = json!([recent]);
+    let short = frame(&report);
+    for text in ["Brand", "Nothing counted yet", "Past 30 days: 0 inserted · 0 detached"] {
+        assert!(has_text(&short, text), "{text}");
+    }
+    assert!(!has_text(&short, "Active"));
+}
+
 /// Keep one consumer's reports in memory. Its Brand binding predates the selected period.
 struct UsageLink {
     archive: Vec<u8>,

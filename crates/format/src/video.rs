@@ -23,6 +23,10 @@ use craft_video::{TrackDecoder, TrackDecoderOptions, VideoError};
 use crate::audio::{Lost, MIX_RATE, Mixer, Voice};
 use crate::movie::looks_like_webm;
 
+#[cfg(test)]
+#[path = "video_tests.rs"]
+mod video_tests;
+
 /// The codecs a [`Soundtrack`] is encoded as.
 pub use craft_audio::CodecId;
 
@@ -534,6 +538,31 @@ fn encode_silence(enc: &mut craft_audio::PacketEncoder, packets: &mut Vec<craft_
     Ok(())
 }
 
+/// The quality a video is written at when none is chosen, on the scale the writers take: 1 to 100,
+/// a lower one compressing more, for a smaller file of the same size, length and frames. It is
+/// VP9's own default, and gives H.264 its own default rate factor.
+pub const DEFAULT_QUALITY: u8 = 80;
+
+/// Keep the default CRF of 23 at quality 80. Above it, spread the remaining steps
+/// up to the finest rate the encoder's level permits for this picture size and frame rate.
+#[cfg(any(test, feature = "mp4-encode"))]
+fn set_mp4_quality(cfg: &mut craft_video::h264::EncoderConfig, quality: u8) {
+    use craft_video::h264::RateControl;
+    let (q, default) = (f32::from(quality.clamp(1, 100)), f32::from(DEFAULT_QUALITY));
+    let crf = if q > default {
+        let finest = (0..23)
+            .find(|&crf| {
+                cfg.rate = RateControl::Crf(f32::from(crf));
+                cfg.level_idc().is_ok()
+            })
+            .unwrap_or(23u8);
+        23.0 - (23.0 - f32::from(finest)) * (q - default) / (100.0 - default)
+    } else {
+        23.0 + 28.0 * (default - q) / (default - 1.0)
+    };
+    cfg.rate = RateControl::Crf(crf);
+}
+
 /// A WebM being written: VP9 video of frames drawn as RGBA, at a fixed frame rate, with the
 /// timeline's sound as Opus when it has one.
 pub struct WebmWriter {
@@ -560,18 +589,25 @@ pub struct WebmWriter {
 impl WebmWriter {
     /// A video of `width` × `height` frames (at most [`MAX_SIDE`] a side) at `fps` frames a second.
     pub fn new(width: u32, height: u32, fps: u32) -> Result<WebmWriter, String> {
-        Self::with_sound(width, height, fps, None)
+        Self::with_sound(width, height, fps, None, DEFAULT_QUALITY)
     }
 
-    /// [`new`](Self::new), the video carrying `sound` (encoded as Opus) as its second track.
-    pub fn with_sound(width: u32, height: u32, fps: u32, sound: Option<Soundtrack>) -> Result<WebmWriter, String> {
-        Self::for_timeline(width, height, fps, sound, None)
+    /// [`new`](Self::new) at `quality` (1 to 100, see [`DEFAULT_QUALITY`]), the video carrying `sound` (encoded as Opus) as its second track.
+    pub fn with_sound(width: u32, height: u32, fps: u32, sound: Option<Soundtrack>, quality: u8) -> Result<WebmWriter, String> {
+        Self::for_timeline(width, height, fps, sound, None, quality)
     }
 
     /// [`with_sound`](Self::with_sound) for a timeline `millis` long (else as long as the sound,
     /// or whole frames): the last frame ends with it, cut short when it ends between frames, with
     /// or without sound.
-    pub fn for_timeline(width: u32, height: u32, fps: u32, sound: Option<Soundtrack>, millis: Option<u64>) -> Result<WebmWriter, String> {
+    pub fn for_timeline(
+        width: u32,
+        height: u32,
+        fps: u32,
+        sound: Option<Soundtrack>,
+        millis: Option<u64>,
+        quality: u8,
+    ) -> Result<WebmWriter, String> {
         if !fits(width, height) {
             return Err(format!("a {width} × {height} video is too large; videos up to {MAX_SIDE} pixels a side can be written"));
         }
@@ -580,7 +616,8 @@ impl WebmWriter {
         }
         let even = |n: u32| n + n % 2;
         let (w, h) = (even(width), even(height));
-        let config = craft_video::vp9::EncoderConfig { width: w, height: h, frame_rate: f64::from(fps), ..Default::default() };
+        let config =
+            craft_video::vp9::EncoderConfig { width: w, height: h, frame_rate: f64::from(fps), quality: quality.clamp(1, 100), ..Default::default() };
         let encoder = craft_video::vp9::Vp9Encoder::new(config);
         let frame_ns = (1e9 / f64::from(fps)).round() as u64;
         let mut spec = matroska::TrackSpec::new(matroska::TrackKind::Video, "V_VP9");
@@ -719,11 +756,11 @@ pub struct Mp4Encoder {
 impl Mp4Encoder {
     /// An encoder of `width × height` pictures (each side 1 ..= [`MAX_SIDE`]) at `fps` frames a second.
     pub fn new(width: u32, height: u32, fps: u32) -> Result<Mp4Encoder, String> {
-        Self::with_sound(width, height, fps, None)
+        Self::with_sound(width, height, fps, None, DEFAULT_QUALITY)
     }
 
-    /// [`new`](Self::new), the video carrying `sound` (encoded as AAC) as its second track.
-    pub fn with_sound(width: u32, height: u32, fps: u32, sound: Option<Soundtrack>) -> Result<Mp4Encoder, String> {
+    /// [`new`](Self::new) at `quality` (1 to 100, see [`DEFAULT_QUALITY`]), the video carrying `sound` (encoded as AAC) as its second track.
+    pub fn with_sound(width: u32, height: u32, fps: u32, sound: Option<Soundtrack>, quality: u8) -> Result<Mp4Encoder, String> {
         use craft_video::h264::{Encoder, EncoderConfig, PacketFormat};
         if !fits(width, height) {
             return Err(format!("a video is {width} × {height} pixels; it can be up to {MAX_SIDE} pixels a side"));
@@ -738,6 +775,7 @@ impl Mp4Encoder {
         // No reordering: samples are written in presentation order, so the last one written is the
         // last shown, the one `finish` cuts to the video's length.
         cfg.bframes = 0;
+        set_mp4_quality(&mut cfg, quality);
         let enc = Encoder::new(cfg).map_err(|e| e.to_string())?;
         let conv = Ycbcr8::new(Matrix::Bt709, Range::Limited);
         Ok(Mp4Encoder { enc, packets: Vec::new(), size: (width as usize, height as usize), coded, fps, frames: 0, conv, sound })

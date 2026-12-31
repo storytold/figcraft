@@ -208,6 +208,9 @@ impl eframe::App for App {
         // winit gives an undecorated window its caption back when it changes the window's flags
         // (maximize, restore, ...): take it off again before the frame is laid out (#1343).
         self.window_frame.run();
+        // A window that went in or out of full screen drops or regains the drop shadow that
+        // left a line along the top of the screen (#3769).
+        self.window_frame.sync_shadows(ctx, raw_input);
         #[cfg(target_os = "macos")]
         if let Some(menu) = self.native_menu.as_mut() {
             // Key equivalents go back to egui as key presses; clicks wait for `take_clicks` in
