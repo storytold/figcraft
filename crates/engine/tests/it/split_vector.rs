@@ -267,23 +267,24 @@ fn a_ring_with_an_emptied_centre_splits() {
     }
 }
 
-/// A rectangle on another, flattened with it, stays one shape when the fill they share is hidden; a ring whose
-/// centre is emptied still comes apart then.
+/// A rectangle on another, flattened with it, stays one shape when the layer's fill is hidden, whether they share it
+/// or not; a ring whose centre is emptied still comes apart then.
 #[test]
-fn hiding_the_shared_fill_splits_nothing_else() {
-    for layer_shows in [true, false] {
+fn hiding_the_layers_fill_splits_nothing_else() {
+    for (layer_shows, on_top) in [(true, "#FF0000"), (false, "#FF0000"), (true, "#0000FF"), (false, "#0000FF")] {
         let mut s = Session::new();
-        let mut square = |at: i32, size: i32| {
-            id(&run(&mut s, "shape.rectangle", json!({"x": at, "y": at, "width": size, "height": size, "props": {"fill": "#FF0000"}}))["id"])
+        let mut square = |at: i32, size: i32, fill: &str| {
+            id(&run(&mut s, "shape.rectangle", json!({"x": at, "y": at, "width": size, "height": size, "props": {"fill": fill}}))["id"])
         };
-        let ids = [square(0, 100), square(20, 60)];
+        let ids = [square(0, 100, "#FF0000"), square(5, 90, on_top)];
         let v = id(&run(&mut s, "vector.flatten", json!({"ids": ids}))["id"]);
         let n = s.doc_mut().unwrap().node_mut(v).unwrap();
         n.fills[0].visible = layer_shows;
         let NodeKind::Vector { network } = &mut n.kind else { panic!("a vector") };
         assert_eq!(network.regions.len(), 2, "a region each");
+        assert_eq!(network.regions.iter().map(|r| r.fills.is_some()).collect::<Vec<_>>(), [false, on_top != "#FF0000"]);
         let done = s.execute("vector.split", &json!({"ids": [v]}));
-        assert!(matches!(done, Err(EngineError::Disabled(..))), "shown {layer_shows}: {done:?}");
+        assert!(matches!(done, Err(EngineError::Disabled(..))), "shown {layer_shows}, {on_top}: {done:?}");
 
         let n = s.doc_mut().unwrap().node_mut(v).unwrap();
         let NodeKind::Vector { network } = &mut n.kind else { panic!("a vector") };
@@ -292,6 +293,6 @@ fn hiding_the_shared_fill_splits_nothing_else() {
         network.regions[0].winding = figcraft_doc::vector::WindingRule::EvenOdd;
         network.regions[1].fills = Some(vec![]);
         let made = run(&mut s, "vector.split", json!({"ids": [v]}));
-        assert_eq!(made["ids"].as_array().unwrap().len(), 2, "shown {layer_shows}: the emptied centre");
+        assert_eq!(made["ids"].as_array().unwrap().len(), 2, "shown {layer_shows}, {on_top}: the emptied centre");
     }
 }

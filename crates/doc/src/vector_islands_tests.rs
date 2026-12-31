@@ -361,11 +361,12 @@ fn a_ring_without_a_shown_fill_splits() {
 fn a_dot_in_an_emptied_hole_is_a_piece_of_its_own() {
     let hidden = || vec![Paint { visible: false, ..painted()[0].clone() }];
     type Fills = Option<Vec<Paint>>;
-    let cases: [([Fills; 3], &[Paint], &[f64]); 6] = [
+    let cases: [([Fills; 3], &[Paint], &[f64]); 7] = [
         ([Some(painted()), Some(vec![]), Some(painted())], &[], &[100.0, 20.0]),
         ([Some(painted()), Some(hidden()), Some(painted())], &[], &[100.0, 20.0]),
         ([Some(painted()), None, Some(painted())], &hidden(), &[100.0, 20.0]),
-        ([Some(hidden()), Some(hidden()), Some(painted())], &[], &[100.0, 20.0]),
+        ([Some(hidden()), Some(vec![]), Some(painted())], &[], &[100.0, 20.0]),
+        ([Some(hidden()), Some(hidden()), Some(painted())], &[], &[100.0]),
         ([Some(painted()), Some(painted()), Some(painted())], &[], &[100.0]),
         ([None, None, None], &hidden(), &[100.0]),
     ];
@@ -421,45 +422,34 @@ fn hiding_the_fill_does_not_make_a_hole_of_a_nested_outline() {
 /// Every way to nest three outlines over those of another region. Hiding the fill the two share changes nothing, and
 /// a region that draws less than the other has no part in how that one splits.
 #[test]
-fn regions_split_by_what_draws_as_much_as_they_do() {
+fn hiding_a_fill_splits_no_shapes_with_outlines_of_their_own() {
     let square = |inset: i32, turned: bool| {
         let (a, b) = (inset, 200 - inset);
         if turned { format!("M{a} {a}V{b}H{b}V{a}Z ") } else { format!("M{a} {a}H{b}V{b}H{a}Z ") }
-    };
-    let network = |path: &str, winding| {
-        let mut n = VectorNetwork::from_path(&BezPath::from_svg(path).unwrap());
-        n.regions.iter_mut().for_each(|r| r.winding = winding);
-        n
     };
     let nested = |turns: u32, insets: [i32; 3]| (0..3).map(|i| square(insets[i], turns & (1 << i) != 0)).collect::<String>();
     let regions: Vec<_> = [WindingRule::NonZero, WindingRule::EvenOdd].into_iter().flat_map(|w| (0..8).map(move |turns| (w, turns))).collect();
     let pieces = |n: &VectorNetwork, fills: &[Paint]| (n.islands(fills).len(), n.without_holes(fills).len());
     let hidden = vec![Paint { visible: false, ..painted()[0].clone() }];
-    let top = |n: &VectorNetwork| n.regions.iter().any(|r| r.loops.iter().flatten().any(|i| n.vertices[n.segments[*i].a].x % 20.0 == 10.0));
+    let own = [None, Some(painted()), Some(hidden.clone()), Some(vec![])];
     for &(winding, turns) in &regions {
-        let alone = pieces(&network(&nested(turns, [10, 30, 50]), winding), &painted());
         for &(other_winding, other_turns) in &regions {
             let mut both = VectorNetwork::from_path(&BezPath::from_svg(&(nested(other_turns, [0, 20, 40]) + &nested(turns, [10, 30, 50]))).unwrap());
             let mut region = both.regions.pop().unwrap();
             let own_loops = region.loops.split_off(3);
             both.regions = vec![Region { winding: other_winding, ..region.clone() }, Region { loops: own_loops, winding, ..region }];
-            let case = format!("{winding:?}, turns {turns:03b}, over {other_winding:?}, turns {other_turns:03b}");
             let shown = pieces(&both, &painted());
-            assert_eq!([pieces(&both, &hidden), pieces(&both, &[])], [shown; 2], "{case}: hidden, none");
-            // (the layer's fills, the other region's)
-            let less =
-                [(painted(), hidden.clone()), (painted(), vec![]), (hidden.clone(), hidden.clone()), (hidden.clone(), vec![]), (vec![], vec![])];
-            for (layer, other_fills) in less {
-                both.regions[0].fills = Some(other_fills.clone());
-                let of_top = |split: Vec<VectorNetwork>| split.iter().filter(|n| top(n)).count();
-                let counts = (of_top(both.islands(&layer)), of_top(both.without_holes(&layer)));
-                assert_eq!(counts, alone, "{case}: the layer's fills {layer:?}, the other's {other_fills:?}");
+            for layer in [painted(), hidden.clone(), vec![]] {
+                for (fills, other_fills) in own.iter().flat_map(|fills| own.iter().map(move |other| (fills, other))) {
+                    (both.regions[0].fills, both.regions[1].fills) = (other_fills.clone(), fills.clone());
+                    let case = format!("{winding:?}, turns {turns:03b}, {fills:?} over {other_winding:?}, turns {other_turns:03b}, {other_fills:?}");
+                    assert_eq!(pieces(&both, &layer), shown, "{case}, the layer's {layer:?}");
+                }
             }
         }
     }
 }
 
-/// A shape in two rings that draws nothing stays with one of them, however it winds, and never joins the two.
 #[test]
 fn an_unpainted_shape_does_not_join_the_rings_around_it() {
     for turns in 0..8 {
