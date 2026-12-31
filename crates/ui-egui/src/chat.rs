@@ -4974,9 +4974,57 @@ mod tests {
         assert!(out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == part)));
     }
 
+    fn accesskit_button<'a>(tree: &'a egui::accesskit::TreeUpdate, label: &str) -> &'a (egui::accesskit::NodeId, egui::accesskit::Node) {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing {label}"))
+    }
+
+    fn assert_chat_a11y_tree(tree: &egui::accesskit::TreeUpdate, group: &str, toggle: egui::accesskit::NodeId, export: egui::accesskit::NodeId) {
+        use egui::accesskit::{Action as AkAction, Role as AkRole};
+
+        let labels: Vec<_> =
+            tree.nodes.iter().filter(|(_, n)| n.role() == AkRole::Label).flat_map(|(_, n)| [n.label(), n.value()].into_iter().flatten()).collect();
+        for probe in [
+            "Created header frame 1200x64",
+            "Attached image mockup.png",
+            "Layout summary",
+            "Updated Header with 24px padding",
+            ".header { padding: 24px; }",
+            "Changed 1 layer",
+            "Ready to export",
+            "App Icon · PNG 2x",
+            "Nothing is written until you export.",
+        ] {
+            assert!(labels.contains(&probe), "missing {probe:?}");
+        }
+        assert!(!labels.contains(&"mockup.png"));
+        assert!(!labels.iter().any(|s| ["## ", "**", "`"].iter().any(|&marker| s.contains(marker))));
+        let steps = ["✓", "shape.rectangle", "!", "shape.missing", "…", "load.assets"];
+        let states: Vec<_> = tree_order_nodes(tree)
+            .into_iter()
+            .filter(|(_, n)| n.role() == AkRole::Label)
+            .filter_map(|(_, n)| steps.iter().copied().find(|s| n.label() == Some(*s) || n.value() == Some(*s)))
+            .collect();
+        assert_eq!(states, steps, "each expanded step has its own state before its title");
+        for (id, name) in [(toggle, group), (export, "Export")] {
+            let (actual, node) = accesskit_button(tree, name);
+            assert_eq!(*actual, id);
+            assert!(node.supports_action(AkAction::Focus) && node.supports_action(AkAction::Click));
+            assert!(!node.is_disabled());
+            if id == toggle {
+                assert_eq!(node.is_expanded(), Some(true));
+            }
+        }
+        for (name, disabled) in [("Show 1 layer", false), ("Layer Hero Card: select it", false), ("Show", false), ("Undo", true)] {
+            assert_eq!(accesskit_button(tree, name).1.is_disabled(), disabled);
+        }
+    }
+
     #[test]
     fn offscreen_chat_entries_keep_their_controls_step_states_and_focus() {
-        use egui::accesskit::{Action as AkAction, ActionRequest, Node, NodeId, Role as AkRole, TreeId, TreeUpdate};
+        use egui::accesskit::{Action as AkAction, ActionRequest, NodeId, TreeId};
         use figcraft_agent::readonly::OfferedAsset;
 
         let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
@@ -5005,9 +5053,6 @@ mod tests {
         for i in 0..30 {
             app.chat.entries.push(Entry::Assistant(format!("Filler answer {i}.\nSecond line {i}.")));
         }
-        fn button<'a>(tree: &'a TreeUpdate, label: &str) -> &'a (NodeId, Node) {
-            tree.nodes.iter().find(|(_, n)| n.role() == AkRole::Button && n.label() == Some(label)).unwrap_or_else(|| panic!("missing {label}"))
-        }
         let mut frame = |offset, events| chat_frame(&mut app, &ctx, 900.0, offset, events);
         let tree = |out: egui::FullOutput| out.platform_output.accesskit_update.expect("chat tree");
         let request = |id: NodeId, action| {
@@ -5019,9 +5064,9 @@ mod tests {
         let _ = frame(None, vec![]);
         ctx.enable_accesskit();
         let initial = tree(frame(None, vec![]).0);
-        let toggle = button(&initial, group).0;
-        let export = button(&initial, "Export").0;
-        for id in [toggle, button(&initial, "Running load.assets").0] {
+        let toggle = accesskit_button(&initial, group).0;
+        let export = accesskit_button(&initial, "Export").0;
+        for id in [toggle, accesskit_button(&initial, "Running load.assets").0] {
             let _ = frame(None, request(id, AkAction::Click));
         }
         let drawn = frame(None, vec![]).0;
@@ -5032,47 +5077,8 @@ mod tests {
         assert!(visible_text_span(&hidden, group).is_none());
         assert!(visible_text_span(&hidden, "Export").is_none());
         assert!(visible_text_span(&hidden, "Layout summary").is_none());
-        for tree in [tree(drawn), tree(hidden)] {
-            let labels: Vec<_> = tree
-                .nodes
-                .iter()
-                .filter(|(_, n)| n.role() == AkRole::Label)
-                .flat_map(|(_, n)| [n.label(), n.value()].into_iter().flatten())
-                .collect();
-            for probe in [
-                "Created header frame 1200x64",
-                "Attached image mockup.png",
-                "Layout summary",
-                "Updated Header with 24px padding",
-                ".header { padding: 24px; }",
-                "Changed 1 layer",
-                "Ready to export",
-                "App Icon · PNG 2x",
-                "Nothing is written until you export.",
-            ] {
-                assert!(labels.contains(&probe), "missing {probe:?}");
-            }
-            assert!(!labels.contains(&"mockup.png"));
-            assert!(!labels.iter().any(|s| ["## ", "**", "`"].iter().any(|&marker| s.contains(marker))));
-            let steps = ["✓", "shape.rectangle", "!", "shape.missing", "…", "load.assets"];
-            let states: Vec<_> = tree_order_nodes(&tree)
-                .into_iter()
-                .filter(|(_, n)| n.role() == AkRole::Label)
-                .filter_map(|(_, n)| steps.iter().copied().find(|s| n.label() == Some(*s) || n.value() == Some(*s)))
-                .collect();
-            assert_eq!(states, steps, "each expanded step has its own state before its title");
-            for (id, name) in [(toggle, group), (export, "Export")] {
-                let (actual, node) = button(&tree, name);
-                assert_eq!(*actual, id);
-                assert!(node.supports_action(AkAction::Focus) && node.supports_action(AkAction::Click));
-                assert!(!node.is_disabled());
-                if id == toggle {
-                    assert_eq!(node.is_expanded(), Some(true));
-                }
-            }
-            for (name, disabled) in [("Show 1 layer", false), ("Layer Hero Card: select it", false), ("Show", false), ("Undo", true)] {
-                assert_eq!(button(&tree, name).1.is_disabled(), disabled);
-            }
+        for snapshot in [tree(drawn), tree(hidden)] {
+            assert_chat_a11y_tree(&snapshot, group, toggle, export);
         }
         for (id, label) in [(export, "Export"), (toggle, group)] {
             let _ = frame(Some(10_000.0), vec![]);
@@ -5085,14 +5091,14 @@ mod tests {
             assert!(visible_text_span(&revealed, label).is_some(), "focus reveals {label}");
             let revealed = tree(revealed);
             assert_eq!(revealed.focus, id);
-            assert_eq!(button(&revealed, label).0, id);
+            assert_eq!(accesskit_button(&revealed, label).0, id);
         }
         let _ = frame(Some(10_000.0), vec![]);
         assert!(visible_text_span(&frame(None, vec![]).0, group).is_none());
         assert!(matches!(frame(None, request(export, AkAction::Click)).1, Some(Action::ExportAssets(8))));
         let _ = frame(None, request(toggle, AkAction::Click));
         let collapsed = tree(frame(None, vec![]).0);
-        assert_eq!(button(&collapsed, group).1.is_expanded(), Some(false));
+        assert_eq!(accesskit_button(&collapsed, group).1.is_expanded(), Some(false));
     }
 
     #[test]
