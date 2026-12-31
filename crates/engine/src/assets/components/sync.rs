@@ -635,13 +635,27 @@ fn keep_placed_size(doc: &Document, root: &Node, fresh: &mut Node, new_component
     }
     let previous = previous_variant(doc, root, new_component).and_then(|id| doc.node(id));
     let authored = authored_in_component(doc, root);
-    if previous.is_none() && !authored {
-        return;
-    }
-    let laid_out_from = previous.or_else(|| before.and_then(|b| b.node(new_component))).unwrap_or(comp);
-    let placed = |size: f64, main: f64, sizing: Sizing| (root.child_layout.absolute || sizing == Sizing::Fixed) && (size - main).abs() > 1e-6;
-    let width = placed(root.width, laid_out_from.width, root.child_layout.sizing_h);
-    let height = placed(root.height, laid_out_from.height, root.child_layout.sizing_v);
+    let fixed = |sizing: Sizing| root.child_layout.absolute || sizing == Sizing::Fixed;
+    let placed = |size: f64, main: f64, sizing: Sizing| fixed(sizing) && (size - main).abs() > 1e-6;
+    let (width, height) = if previous.is_none() && !authored {
+        // An unrelated swap inside an instance still occupies the slot in the enclosing main.
+        // Compare that slot (not the last swapped-in icon) with the component it originally
+        // placed, so only an authored size is inherited and a plain icon can follow its new main.
+        let Some(slot) = root.source.and_then(|id| doc.node(id)) else { return };
+        let NodeKind::Instance { component: original, .. } = &slot.kind else { return };
+        if *original == new_component {
+            return;
+        }
+        let Some(original) = doc.node(*original) else { return };
+        let sized = slot.overrides.contains("size");
+        (
+            fixed(root.child_layout.sizing_h) && (sized || (slot.width - original.width).abs() > 1e-6),
+            fixed(root.child_layout.sizing_v) && (sized || (slot.height - original.height).abs() > 1e-6),
+        )
+    } else {
+        let laid_out_from = previous.or_else(|| before.and_then(|b| b.node(new_component))).unwrap_or(comp);
+        (placed(root.width, laid_out_from.width, root.child_layout.sizing_h), placed(root.height, laid_out_from.height, root.child_layout.sizing_v))
+    };
     // Fixed on a placed axis, so a main that hugs does not replace the kept size.
     if width {
         fresh.width = root.width;

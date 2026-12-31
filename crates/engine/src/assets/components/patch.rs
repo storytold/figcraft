@@ -472,6 +472,11 @@ fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'s
             if let (NodeKind::Instance { component: a, .. }, NodeKind::Instance { component: b, .. }) = (&pn.kind, &cn.kind)
                 && a != b
             {
+                // A swapped nested instance takes its authored slot's size on rebuild, but not
+                // the other values of the layer it stands in for.
+                if groups.contains(&"size") && !cn.overrides.contains("size") {
+                    return false;
+                }
                 continue;
             }
             // An instance keeps its own visibility, place, export settings and interactions; its

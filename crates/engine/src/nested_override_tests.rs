@@ -215,6 +215,68 @@ fn swap_icon(s: &mut Session, i: NodeId, to: NodeId) {
     healthy(s);
 }
 
+// #4379: replacing the icon must keep the size authored in the Button main, not the new icon's size.
+#[test]
+fn a_swapped_icon_keeps_its_authored_slot_size() {
+    for by_property in [true, false] {
+        let mut s = Session::new();
+        let (original, _, button, slot) = button(&mut s);
+        let replacement = icon(&mut s, 200.0, "Other", "Glyph");
+        let third = icon(&mut s, 300.0, "Third", "Glyph");
+        ex(&mut s, "node.set", json!({"id": replacement, "props": {"width": 32, "height": 36}}));
+        ex(&mut s, "node.set", json!({"id": slot, "props": {"width": 48, "height": 48}}));
+        ex(&mut s, "component.addProperty", json!({"id": button, "name": "Icon", "type": "instanceSwap", "default": original, "layer": slot}));
+        let placed = idv(&ex(&mut s, "instance.create", json!({"component": button, "x": 300, "y": 400})));
+        let untouched = idv(&ex(&mut s, "instance.create", json!({"component": button, "x": 500, "y": 400})));
+        let swap = |s: &mut Session, target| {
+            if by_property {
+                swap_icon(s, placed, target);
+            } else {
+                let nested = copy_of(s, placed, slot);
+                ex(s, "instance.swap", json!({"ids": [nested], "component": target}));
+                healthy(s);
+            }
+        };
+        let check = |s: &Session, target| {
+            let nested = copy_of(s, placed, slot);
+            assert_eq!(main_of(s, nested), target);
+            assert_eq!(node(s, nested).size(), node(s, slot).size());
+            assert_eq!(node(s, copy_of(s, untouched, slot)).size(), node(s, slot).size());
+            assert_eq!(main_of(s, slot), original);
+            assert!(!node(s, nested).overrides.contains("size"), "inherited slot geometry is not a new local override");
+        };
+        assert_ne!(node(&s, slot).size(), node(&s, original).size());
+        swap(&mut s, replacement);
+        check(&s, replacement);
+        // Rebuilding with an edited slot and swapping again must not latch the previous dimensions.
+        ex(&mut s, "node.set", json!({"id": slot, "props": {"width": 56, "height": 54}}));
+        check(&s, replacement);
+        swap(&mut s, third);
+        check(&s, third);
+        // A size explicitly overridden in the placed instance wins over the inherited slot size.
+        let nested = copy_of(&s, placed, slot);
+        ex(&mut s, "node.set", json!({"id": nested, "props": {"width": 42, "height": 40}}));
+        let own_size = node(&s, nested).size();
+        swap(&mut s, replacement);
+        assert_eq!(node(&s, copy_of(&s, placed, slot)).size(), own_size);
+    }
+}
+
+#[test]
+fn a_swapped_icon_in_an_unresized_slot_follows_its_new_main() {
+    let mut s = Session::new();
+    let (original, _, button, slot) = button(&mut s);
+    let replacement = icon(&mut s, 200.0, "Other", "Glyph");
+    ex(&mut s, "node.set", json!({"id": replacement, "props": {"width": 32, "height": 36}}));
+    ex(&mut s, "component.addProperty", json!({"id": button, "name": "Icon", "type": "instanceSwap", "default": original, "layer": slot}));
+    let placed = idv(&ex(&mut s, "instance.create", json!({"component": button, "x": 300, "y": 400})));
+    swap_icon(&mut s, placed, replacement);
+    let nested = copy_of(&s, placed, slot);
+    assert_eq!(main_of(&s, nested), replacement);
+    assert_eq!(node(&s, nested).size(), node(&s, replacement).size());
+    assert_ne!(node(&s, nested).size(), node(&s, slot).size());
+}
+
 #[test]
 fn a_main_override_carries_onto_a_swapped_nested_instance() {
     // Documented: overrides survive a swap when layer names match, and a swapped icon takes the
