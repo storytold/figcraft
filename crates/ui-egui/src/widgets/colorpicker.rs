@@ -1142,6 +1142,7 @@ fn paint_type_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &
         }
         if let Some(i) = clicked {
             commit_pending_solid_edits(app, ui.ctx(), target, paint);
+            commit_pending_stop_edits(app, ui.ctx(), target, paint);
             let base = paint.preview_color();
             let choosing = i == 2;
             let keeping_gradient = i == 1 && matches!(paint.kind, PaintKind::Gradient(_));
@@ -1561,7 +1562,9 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
         ui.with_layout(end, |ui| {
             ui.add_space(16.0);
             if icons::button(ui, Icon::Plus, 24.0, false, tr("Add stop")).clicked() {
-                settle_open_stop(app, ui.ctx(), target, paint, &mut g);
+                if let Some(edited) = settle_open_stop(app, ui.ctx(), target, paint, &mut g) {
+                    sel = edited;
+                }
                 let mut order: Vec<usize> = (0..g.stops.len()).collect();
                 order.sort_by(|&a, &b| g.stops[a].position.total_cmp(&g.stops[b].position).then(a.cmp(&b)));
                 let rank = order.iter().position(|&idx| idx == sel).unwrap_or(0);
@@ -2174,12 +2177,14 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         }
     }
     if closed {
+        commit_pending_solid_edits(app, ctx, &target, &mut paint);
         commit_pending_stop_edits(app, ctx, &target, &mut paint);
         commit_pending_image_edits(app, ctx, &target, &mut paint);
         clear_all_picker_drafts(ctx);
         set_image_pending(ctx, None);
         close(app);
     } else if pop.tab_clicked && crate::style_picker::open_for_paint(app, &target, pop.rect.min.y) {
+        commit_pending_solid_edits(app, ctx, &target, &mut paint);
         commit_pending_stop_edits(app, ctx, &target, &mut paint);
         commit_pending_image_edits(app, ctx, &target, &mut paint);
         clear_all_picker_drafts(ctx);
@@ -2374,29 +2379,32 @@ fn commit_pending_image_edits(app: &mut FigApp, ctx: &egui::Context, target: &Pi
 
 /// Commit any pending draft in the gradient stop rows or secondary stop popover and refresh `g`
 /// so subsequent gradient edits do not overwrite it.
-fn settle_open_stop(app: &mut FigApp, ctx: &egui::Context, target: &PickerTarget, paint: &mut Paint, g: &mut Gradient) {
+fn settle_open_stop(app: &mut FigApp, ctx: &egui::Context, target: &PickerTarget, paint: &mut Paint, g: &mut Gradient) -> Option<usize> {
     paint.kind = PaintKind::Gradient(g.clone());
-    commit_pending_stop_edits(app, ctx, target, paint);
+    let edited = commit_pending_stop_edits(app, ctx, target, paint);
     if let PaintKind::Gradient(updated) = &paint.kind {
         *g = updated.clone();
     }
+    edited
 }
 
 /// Flush any unsubmitted text or numeric draft in a gradient stop's fields before dismissing the
-/// picker, dismissing the secondary stop popover, or switching active stops.
-fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &PickerTarget, paint: &mut Paint) {
+/// picker, dismissing the secondary stop popover, or switching active stops. Returns the stop row
+/// index if a main-row draft committed an edit.
+fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &PickerTarget, paint: &mut Paint) -> Option<usize> {
     let PaintKind::Gradient(g) = &mut paint.kind else {
-        return;
+        return None;
     };
     let doc = app.session.ds().ok().map(|d| d.uid);
     let owner_matches = ctx.data(|d| d.get_temp::<PickerDraftOwner>(draft_owner_id())).is_none_or(|o| o.document == doc && o.target == *target);
     if !owner_matches {
         clear_all_picker_drafts(ctx);
-        return;
+        return None;
     }
     let sel_stop_id = stop_id();
     let sel: usize = ctx.data(|d| d.get_temp(sel_stop_id)).unwrap_or(0).min(g.stops.len().saturating_sub(1));
     let mut changed = false;
+    let mut edited_row = None;
 
     for i in 0..g.stops.len() {
         let Some(stop) = g.stops.get_mut(i) else { continue };
@@ -2407,6 +2415,7 @@ fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &Pic
             if next.to_rgba8() != stop.color.to_rgba8() {
                 stop.color = next;
                 changed = true;
+                edited_row = Some(i);
             }
         }
         let cur_pos = (f64::from(stop.position) * 100.0).round();
@@ -2415,6 +2424,7 @@ fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &Pic
             if (next_pos - stop.position).abs() > 1e-6 {
                 stop.position = next_pos;
                 changed = true;
+                edited_row = Some(i);
             }
         }
         let cur_a = (f64::from(stop.color.a) * 100.0).round();
@@ -2423,6 +2433,7 @@ fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &Pic
             if (next_a - stop.color.a).abs() > 1e-6 {
                 stop.color = stop.color.with_alpha(next_a);
                 changed = true;
+                edited_row = Some(i);
             }
         }
     }
@@ -2437,6 +2448,7 @@ fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &Pic
     if changed {
         write(app, target, paint, false);
     }
+    edited_row
 }
 
 /// Flush any unsubmitted text or numeric draft in a solid paint's model fields before closing or
@@ -5225,6 +5237,127 @@ mod tests {
             (g.stops[0].position - 0.75).abs() < 1e-4,
             "flipping gradient should commit pending stop position 25% and flip it to 75%, got {}",
             g.stops[0].position
+        );
+    }
+
+    #[test]
+    fn outside_dismissal_preserves_pending_solid_hex_draft() {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id = crate::present_tests::id(&r);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let mut paint = Paint::solid(Color::from_hex("#ff0000").unwrap());
+        paint.opacity = 0.75;
+        write(&mut u.app, &target, &paint, false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+
+        let hex = u.ctx.read_response(Id::unique("cp_hex").with("click")).expect("solid Hex field").rect.center();
+        click_at(&mut u, hex);
+        u.frame(vec![]);
+        u.frame(vec![egui::Event::Text("00ff00".into())]);
+
+        // Press blank sidebar space outside the picker popover to dismiss without pressing Enter.
+        let outside = pos2(u.screen.x - 20.0, u.screen.y - 20.0);
+        click_at(&mut u, outside);
+        u.frame(vec![]);
+
+        assert!(u.app.ui.picker.is_none(), "clicking outside should close the picker");
+        let fill = &u.app.session.doc().unwrap().node(id).unwrap().fills[0];
+        let PaintKind::Solid { color } = &fill.kind else {
+            panic!("expected solid fill");
+        };
+        assert_eq!(color.to_rgba8(), [0x00, 0xff, 0x00, 0xff], "outside dismissal should preserve pending solid Hex draft");
+        assert!((fill.opacity - 0.75).abs() < 1e-4, "solid opacity should be preserved, got {}", fill.opacity);
+    }
+
+    #[test]
+    fn switching_gradient_to_solid_commits_pending_stop_hex_draft() {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id = crate::present_tests::id(&r);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let grad = Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                ColorStop { position: 0.0, color: Color::from_hex("#ff0000").unwrap() },
+                ColorStop { position: 1.0, color: Color::from_hex("#0000ff").unwrap() },
+            ],
+            ..Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap())
+        };
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        write(&mut u.app, &target, &Paint::gradient(grad), false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+
+        let hex0 = u.ctx.read_response(Id::unique(("cp_stop_hex", 0usize)).with("click")).expect("stop 0 Hex field").rect.center();
+        click_at(&mut u, hex0);
+        u.frame(vec![]);
+        u.frame(vec![egui::Event::Text("00ff00".into())]);
+
+        let solid_tab = crate::panel_width_tests::control(&mut u, egui::accesskit::Role::Button, "Solid").expect("Solid tab");
+        click_at(&mut u, solid_tab);
+        u.frame(vec![]);
+
+        let PaintKind::Solid { color } = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected solid fill after clicking Solid tab");
+        };
+        assert_eq!(
+            color.to_rgba8(),
+            [0x00, 0xff, 0x00, 0xff],
+            "switching Gradient to Solid should commit pending stop 0 Hex draft before converting"
+        );
+    }
+
+    #[test]
+    fn add_stop_uses_edited_stop_for_midpoint_selection() {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id = crate::present_tests::id(&r);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let grad = Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                ColorStop { position: 0.0, color: Color::from_hex("#ff0000").unwrap() },
+                ColorStop { position: 0.5, color: Color::from_hex("#00ff00").unwrap() },
+                ColorStop { position: 1.0, color: Color::from_hex("#0000ff").unwrap() },
+            ],
+            ..Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap())
+        };
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        write(&mut u.app, &target, &Paint::gradient(grad), false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+
+        // Stop 0 is selected initially. Edit stop 1's Hex and immediately click Add stop.
+        let hex1 = u.ctx.read_response(Id::unique(("cp_stop_hex", 1usize)).with("click")).expect("stop 1 Hex field").rect.center();
+        click_at(&mut u, hex1);
+        u.frame(vec![]);
+        u.frame(vec![egui::Event::Text("ffff00".into())]);
+
+        let add_btn = crate::panel_width_tests::control(&mut u, egui::accesskit::Role::Button, "Add stop").expect("Add stop button");
+        click_at(&mut u, add_btn);
+        u.frame(vec![]);
+
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient fill");
+        };
+        assert_eq!(g.stops.len(), 4, "Add stop should append a fourth stop");
+        assert_eq!(g.stops[1].color.to_rgba8(), [0xff, 0xff, 0x00, 0xff], "edited middle stop Hex should be committed");
+        assert!(
+            (g.stops[3].position - 0.75).abs() < 1e-4,
+            "Add stop should choose midpoint between edited middle stop (50%) and 100% (75%), got {}",
+            g.stops[3].position
         );
     }
 }
