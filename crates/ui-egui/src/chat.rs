@@ -1709,9 +1709,23 @@ impl Chat {
         let width_bits = width.to_bits();
         let ppp_bits = ui.ctx().pixels_per_point().to_bits();
         let font_rev = ui.ctx().fonts_mut(|f| f.cache_revision_and_mark_used());
-        let tools_scope = ui.scope_id().with(self.conv_generation);
+        let tools_scope = ui.scope_id();
         let cache_id = tools_scope.with("chat_entry_heights");
         let md_cache_id = tools_scope.with("chat_markdown_cache");
+        let focus_id = tools_scope.with("chat_focus");
+        let disclosures_id = tools_scope.with("chat_disclosures");
+        let gen_id = tools_scope.with("chat_conv_generation");
+        let switched = ui.data(|d| d.get_temp::<u64>(gen_id)).is_some_and(|g| g != self.conv_generation);
+        ui.data_mut(|d| d.insert_temp(gen_id, self.conv_generation));
+        if switched {
+            ui.data_mut(|d| {
+                d.remove_temp::<ChatHeightCache>(cache_id);
+                d.remove_temp::<ChatMarkdownCache>(md_cache_id);
+                d.remove_temp::<ChatDisclosures>(disclosures_id);
+            });
+            crate::controls::VirtualFocusPass::reset(ui, focus_id);
+        }
+        let mut disclosures = ui.data_mut(|d| d.remove_temp::<ChatDisclosures>(disclosures_id)).unwrap_or_default();
         let mut cache = ui
             .data_mut(|d| d.remove_temp::<ChatHeightCache>(cache_id))
             .filter(|c| c.width_bits == width_bits && c.ppp_bits == ppp_bits && c.font_rev.as_ref() == Some(&font_rev))
@@ -1752,13 +1766,13 @@ impl Chat {
             let next = blocks[fb + 1..].iter().position(|&(_, _, f, _)| f).map(|off| fb + 1 + off);
             (Some(fb), prev, next)
         };
-        let mut focus = crate::controls::VirtualFocusPass::begin(ui, tools_scope.with("chat_focus"));
+        let mut focus = crate::controls::VirtualFocusPass::begin(ui, focus_id);
         let (mut focused_block, mut prev_of_focused, mut next_of_focused) = compute_neighbors(focus.focused_row());
         for (block_idx, &(i, next_i, _, has_user_before)) in blocks.iter().enumerate() {
             let entry_ctx = EntryContext { tools_scope, i, next_i, last_user, last_changes, has_user_before };
             let entry_id = entry_ctx.entry_id();
             let streaming = self.running && matches!(self.entries[i], Entry::Assistant(_)) && next_i == self.entries.len();
-            let fp = (!streaming).then(|| self.entry_fingerprint(ui, entry_ctx));
+            let fp = (!streaming).then(|| self.entry_fingerprint(&disclosures, entry_ctx));
             let keep_for_focus = focus.needs_exact_row(i)
                 || (!accessible
                     && (Some(block_idx) == first_focusable
@@ -1779,7 +1793,8 @@ impl Chat {
                     let start_candidate = focus.begin_row(ui);
                     let (_, rect) = ui.allocate_space(vec2(width, (delta - item_spacing_y).max(0.0)));
                     if accessible {
-                        self.offscreen_entry_a11y(ui, entry_ctx, fp, rect, &mut md_cache, action);
+                        let mut caches = EntryCaches { md: &mut md_cache, disclosures: &mut disclosures };
+                        self.offscreen_entry_a11y(ui, entry_ctx, fp, rect, &mut caches, action);
                         if focus.end_placeholder_row(ui, i, start_candidate, rect) {
                             (focused_block, prev_of_focused, next_of_focused) = compute_neighbors(focus.focused_row());
                         }
@@ -1793,7 +1808,7 @@ impl Chat {
                 .scope_builder(egui::UiBuilder::new().scope_id(entry_id), |ui| match &self.entries[i] {
                     Entry::Tool { .. } => {
                         // Consecutive tool calls read as one line of work, opened on demand.
-                        if let Some(layers) = tool_group(ui, tools_scope, entry_id, t, i, &self.entries[i..next_i]) {
+                        if let Some(layers) = tool_group(ui, &mut disclosures, entry_id, t, i, &self.entries[i..next_i]) {
                             *action = Some(Action::ShowLayers(layers));
                         }
                         8.0
@@ -1867,7 +1882,7 @@ impl Chat {
                         8.0
                     }
                     Entry::Exports { assets, jobs, .. } => {
-                        if exports_card(ui, tools_scope, entry_id, t, &offer_rows(assets, jobs.as_deref()), i) {
+                        if exports_card(ui, &mut disclosures, entry_id, t, &offer_rows(assets, jobs.as_deref()), i) {
                             *action = Some(Action::ExportAssets(i));
                         }
                         6.0
@@ -1907,9 +1922,13 @@ impl Chat {
         focus.finish(ui);
         cache.heights.retain(|&idx, _| idx < self.entries.len());
         md_cache.parsed.retain(|&idx, _| idx < self.entries.len());
+        disclosures.tool_groups.retain(|&idx| idx < self.entries.len());
+        disclosures.tool_raw.retain(|&(start, _)| start < self.entries.len());
+        disclosures.offers.retain(|&idx| idx < self.entries.len());
         ui.data_mut(|d| {
             d.insert_temp(cache_id, cache);
             d.insert_temp(md_cache_id, md_cache);
+            d.insert_temp(disclosures_id, disclosures);
         });
         for (i, a) in self.approvals.iter().enumerate() {
             approval_ui(ui, t, i, a, action);
@@ -1937,19 +1956,11 @@ impl Chat {
         }
     }
 
-    fn offscreen_entry_a11y(
-        &self,
-        ui: &Ui,
-        ctx: EntryContext,
-        fp: u64,
-        rect: egui::Rect,
-        md_cache: &mut ChatMarkdownCache,
-        action: &mut Option<Action>,
-    ) {
+    fn offscreen_entry_a11y(&self, ui: &Ui, ctx: EntryContext, fp: u64, rect: egui::Rect, caches: &mut EntryCaches<'_>, action: &mut Option<Action>) {
         let slot = OffscreenSlot::new(ctx.entry_id(), rect);
         match &self.entries[ctx.i] {
             Entry::Tool { .. } => {
-                offscreen_tool_group_a11y(ui, ctx, &self.entries[ctx.i..ctx.next_i], slot, action);
+                offscreen_tool_group_a11y(ui, ctx, &self.entries[ctx.i..ctx.next_i], slot, caches.disclosures, action);
             }
             Entry::User(text) => {
                 offscreen_label(ui, slot.rect, slot.entry_id.with("user-text"), text);
@@ -1964,7 +1975,7 @@ impl Chat {
                 offscreen_refs_a11y(ui, layers, images, skills, slot, action);
             }
             Entry::Assistant(text) => {
-                let parts = md_cache.get_or_parse(ctx.i, Some(fp), text);
+                let parts = caches.md.get_or_parse(ctx.i, Some(fp), text);
                 offscreen_assistant_a11y(ui, text, &parts, slot, action);
             }
             Entry::Note(text) => offscreen_label(ui, slot.rect, slot.entry_id.with("note"), text),
@@ -1980,7 +1991,7 @@ impl Chat {
                 offscreen_changes_a11y(ui, entry, state, slot, action);
             }
             Entry::Exports { assets, jobs, .. } => {
-                offscreen_exports_a11y(ui, ctx, &offer_rows(assets, jobs.as_deref()), slot, action);
+                offscreen_exports_a11y(ui, ctx, &offer_rows(assets, jobs.as_deref()), slot, caches.disclosures, action);
             }
             Entry::Code { language, code } => {
                 let lang_label = if language.is_empty() { tr("Code") } else { language.as_str() };
@@ -2031,16 +2042,15 @@ impl Chat {
         }
     }
 
-    fn entry_fingerprint(&self, ui: &Ui, ctx: EntryContext) -> u64 {
-        let EntryContext { tools_scope, i, next_i, last_user, last_changes, has_user_before } = ctx;
+    fn entry_fingerprint(&self, disclosures: &ChatDisclosures, ctx: EntryContext) -> u64 {
+        let EntryContext { i, next_i, last_user, last_changes, has_user_before, .. } = ctx;
         use std::hash::{Hash as _, Hasher as _};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         match &self.entries[i] {
             Entry::Tool { .. } => {
                 0u8.hash(&mut h);
                 (next_i - i).hash(&mut h);
-                let id = tools_scope.with(("agent-tools", i));
-                let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+                let open = disclosures.tool_groups.contains(&i);
                 open.hash(&mut h);
                 for (step_idx, e) in self.entries[i..next_i].iter().enumerate() {
                     if let Entry::Tool { title, step_title, label, summary, step_summary, raw, state, layers } = e {
@@ -2056,8 +2066,7 @@ impl Chat {
                             };
                             shown_summary.hash(&mut h);
                             layers.len().hash(&mut h);
-                            let raw_id = tools_scope.with(("agent-tool-raw", i, step_idx));
-                            let show_raw = ui.data(|d| d.get_temp::<bool>(raw_id)).unwrap_or(false);
+                            let show_raw = disclosures.tool_raw.contains(&(i, step_idx));
                             show_raw.hash(&mut h);
                             shown_raw.hash(&mut h);
                         }
@@ -2104,7 +2113,7 @@ impl Chat {
             }
             Entry::Exports { assets, jobs, .. } => {
                 7u8.hash(&mut h);
-                let open = ui.data(|d| d.get_temp::<bool>(tools_scope.with(("agent-offer-open", i)))).unwrap_or(false);
+                let open = disclosures.offers.contains(&i);
                 open.hash(&mut h);
                 match jobs.as_deref() {
                     Some(jobs) => {
@@ -3308,6 +3317,18 @@ struct ChatHeightCache {
 }
 
 #[derive(Clone, Default)]
+struct ChatDisclosures {
+    tool_groups: std::collections::HashSet<usize>,
+    tool_raw: std::collections::HashSet<(usize, usize)>,
+    offers: std::collections::HashSet<usize>,
+}
+
+struct EntryCaches<'a> {
+    md: &'a mut ChatMarkdownCache,
+    disclosures: &'a mut ChatDisclosures,
+}
+
+#[derive(Clone, Default)]
 struct ChatMarkdownCache {
     parsed: std::collections::HashMap<usize, (u64, usize, Arc<Vec<AssistantPart>>)>,
 }
@@ -3362,13 +3383,23 @@ fn offscreen_disclosure(ui: &Ui, rect: egui::Rect, id: egui::Id, label: &str, op
     resp
 }
 
-fn offscreen_tool_group_a11y(ui: &Ui, ctx: EntryContext, tools: &[Entry], slot: OffscreenSlot, action: &mut Option<Action>) {
-    let state_id = ctx.tools_scope.with(("agent-tools", ctx.i));
-    let mut open = ui.data(|d| d.get_temp::<bool>(state_id)).unwrap_or(false);
+fn offscreen_tool_group_a11y(
+    ui: &Ui,
+    ctx: EntryContext,
+    tools: &[Entry],
+    slot: OffscreenSlot,
+    disclosures: &mut ChatDisclosures,
+    action: &mut Option<Action>,
+) {
+    let mut open = disclosures.tool_groups.contains(&ctx.i);
     let summary = tool_group_summary(tools);
     if offscreen_disclosure(ui, slot.rect, slot.entry_id.with("tool-toggle"), &summary, open).clicked() {
         open = !open;
-        ui.data_mut(|d| d.insert_temp(state_id, open));
+        if open {
+            disclosures.tool_groups.insert(ctx.i);
+        } else {
+            disclosures.tool_groups.remove(&ctx.i);
+        }
     }
     if !open {
         return;
@@ -3391,15 +3422,19 @@ fn offscreen_tool_group_a11y(ui: &Ui, ctx: EntryContext, tools: &[Entry], slot: 
             offscreen_label(ui, slot.rect, slot.entry_id.with(("tool-summary", step_idx)), &shown);
         }
         if !shown_raw.is_empty() && shown_raw != shown_summary {
-            let raw_id = ctx.tools_scope.with(("agent-tool-raw", ctx.i, step_idx));
-            let mut show_raw = ui.data(|d| d.get_temp::<bool>(raw_id)).unwrap_or(false);
+            let raw_key = (ctx.i, step_idx);
+            let mut show_raw = disclosures.tool_raw.contains(&raw_key);
             let details = tr("Details");
             let hint = if show_raw { tr("Hide raw tool details") } else { tr("Show raw tool details") };
             let details_btn = offscreen_disclosure(ui, slot.rect, slot.entry_id.with(("tool-details-toggle", step_idx)), details, show_raw);
             a11y::describe(&details_btn, hint);
             if details_btn.clicked() {
                 show_raw = !show_raw;
-                ui.data_mut(|d| d.insert_temp(raw_id, show_raw));
+                if show_raw {
+                    disclosures.tool_raw.insert(raw_key);
+                } else {
+                    disclosures.tool_raw.remove(&raw_key);
+                }
             }
             if show_raw {
                 let raw_resp = ui.interact(slot.rect, slot.entry_id.with(("tool-raw-text", step_idx)), Sense::hover());
@@ -3479,19 +3514,29 @@ fn offscreen_changes_a11y(ui: &Ui, entry: &Entry, state: ChangesRowState, slot: 
     }
 }
 
-fn offscreen_exports_a11y(ui: &Ui, ctx: EntryContext, rows: &[String], slot: OffscreenSlot, action: &mut Option<Action>) {
+fn offscreen_exports_a11y(
+    ui: &Ui,
+    ctx: EntryContext,
+    rows: &[String],
+    slot: OffscreenSlot,
+    disclosures: &mut ChatDisclosures,
+    action: &mut Option<Action>,
+) {
     let title = if rows.is_empty() { tr("Nothing to export") } else { tr("Ready to export") };
     offscreen_label(ui, slot.rect, slot.entry_id.with("export-title"), title);
     for (idx, line) in rows.iter().take(OFFER_ROWS).enumerate() {
         offscreen_label(ui, slot.rect, slot.entry_id.with(("export-row", idx)), line);
     }
     if rows.len() > OFFER_ROWS {
-        let open_id = ctx.tools_scope.with(("agent-offer-open", ctx.i));
-        let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+        let mut open = disclosures.offers.contains(&ctx.i);
         let more = trf("+{count} more", &[("count", &(rows.len() - OFFER_ROWS))]);
         if offscreen_disclosure(ui, slot.rect, slot.entry_id.with("offer-more"), &more, open).clicked() {
             open = !open;
-            ui.data_mut(|d| d.insert_temp(open_id, open));
+            if open {
+                disclosures.offers.insert(ctx.i);
+            } else {
+                disclosures.offers.remove(&ctx.i);
+            }
         }
         if open {
             for (idx, line) in rows[OFFER_ROWS..].iter().enumerate() {
@@ -3531,12 +3576,11 @@ fn tool_group_summary(tools: &[Entry]) -> String {
 }
 
 /// A run of tool calls as one line ("5 steps"), opened to show each.
-fn tool_group(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Tokens, start: usize, tools: &[Entry]) -> Option<Vec<u64>> {
+fn tool_group(ui: &mut Ui, disclosures: &mut ChatDisclosures, entry_id: egui::Id, t: &Tokens, start: usize, tools: &[Entry]) -> Option<Vec<u64>> {
     let mut show = None;
     let running = tools.iter().any(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }));
     let failed = tools.iter().filter(|e| matches!(e, Entry::Tool { state: ToolState::Failed, .. })).count();
-    let id = tools_scope.with(("agent-tools", start));
-    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let mut open = disclosures.tool_groups.contains(&start);
     inset(ui, |ui| {
         let summary = tool_group_summary(tools);
         let (color, mark) = if running {
@@ -3569,7 +3613,11 @@ fn tool_group(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Tokens
         a11y::disclosure(&resp, &summary, open);
         if resp.clicked() {
             open = !open;
-            ui.data_mut(|d| d.insert_temp(id, open));
+            if open {
+                disclosures.tool_groups.insert(start);
+            } else {
+                disclosures.tool_groups.remove(&start);
+            }
         }
         if open {
             for (step_idx, e) in tools.iter().enumerate() {
@@ -3601,8 +3649,8 @@ fn tool_group(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Tokens
                             );
                         }
                         if !shown_raw.is_empty() && shown_raw != shown_summary {
-                            let raw_id = tools_scope.with(("agent-tool-raw", start, step_idx));
-                            let mut show_raw = ui.data(|d| d.get_temp::<bool>(raw_id)).unwrap_or(false);
+                            let raw_key = (start, step_idx);
+                            let mut show_raw = disclosures.tool_raw.contains(&raw_key);
                             let details = tr("Details");
                             let toggle_label = format!("{} {details}", if show_raw { "▾" } else { "▸" });
                             let hint = if show_raw { tr("Hide raw tool details") } else { tr("Show raw tool details") };
@@ -3616,7 +3664,11 @@ fn tool_group(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Tokens
                             a11y::describe(&btn, hint);
                             if btn.on_hover_text(hint).clicked() {
                                 show_raw = !show_raw;
-                                ui.data_mut(|d| d.insert_temp(raw_id, show_raw));
+                                if show_raw {
+                                    disclosures.tool_raw.insert(raw_key);
+                                } else {
+                                    disclosures.tool_raw.remove(&raw_key);
+                                }
                             }
                             if show_raw {
                                 egui::Frame::NONE
@@ -3625,11 +3677,12 @@ fn tool_group(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Tokens
                                     .corner_radius(CornerRadius::same(4))
                                     .inner_margin(Margin::same(6))
                                     .show(ui, |ui| {
-                                        egui::ScrollArea::both()
-                                            .id_salt(("agent-tool-raw-scroll", tools_scope, start, step_idx))
-                                            .max_height(160.0)
-                                            .auto_shrink([false, true])
-                                            .show(ui, |ui| {
+                                        crate::controls::show_nested_scroll_area(
+                                            ui,
+                                            ("agent-tool-raw-scroll", start, step_idx),
+                                            egui::ScrollArea::both().max_height(160.0).auto_shrink([false, true]),
+                                            [true, true],
+                                            |ui| {
                                                 let mut raw_view = shown_raw.as_str();
                                                 let details_resp = ui.add(
                                                     egui::TextEdit::multiline(&mut raw_view)
@@ -3644,7 +3697,8 @@ fn tool_group(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Tokens
                                                     n.set_label(tr("Raw tool details"));
                                                     n.set_read_only();
                                                 });
-                                            });
+                                            },
+                                        );
                                     });
                             }
                         }
@@ -3770,7 +3824,7 @@ pub(crate) fn offer_rows(assets: &[figcraft_agent::readonly::OfferedAsset], jobs
 /// Export button that writes them: the first few at once, the rest under a header that opens to
 /// list every one. `true` when Export was clicked. With no files left, it says so and offers no
 /// Export.
-fn exports_card(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Tokens, rows: &[String], n: usize) -> bool {
+fn exports_card(ui: &mut Ui, disclosures: &mut ChatDisclosures, entry_id: egui::Id, t: &Tokens, rows: &[String], n: usize) -> bool {
     let title = if rows.is_empty() { tr("Nothing to export") } else { tr("Ready to export") };
     let mut clicked = false;
     card_inner(ui, t, title, false, |ui| {
@@ -3781,8 +3835,7 @@ fn exports_card(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Toke
             offered_row(ui, t, entry_id.with(("export-row", idx)), line);
         }
         if rows.len() > OFFER_ROWS {
-            let open_id = tools_scope.with(("agent-offer-open", n));
-            let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+            let mut open = disclosures.offers.contains(&n);
             let more = trf("+{count} more", &[("count", &(rows.len() - OFFER_ROWS))]);
             let label = format!("{} {more}", if open { "▾" } else { "▸" });
             let resp = ui.add(
@@ -3794,7 +3847,11 @@ fn exports_card(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Toke
             a11y::disclosure(&resp, &more, open);
             if resp.clicked() {
                 open = !open;
-                ui.data_mut(|d| d.insert_temp(open_id, open));
+                if open {
+                    disclosures.offers.insert(n);
+                } else {
+                    disclosures.offers.remove(&n);
+                }
             }
             if open {
                 crate::controls::show_nested_scroll_area(
@@ -6854,5 +6911,236 @@ mod tests {
             (anchor_y_collapsed - anchor_y_before).abs() < 1.0,
             "closing Details off-screen must restore height ({anchor_y_collapsed} vs {anchor_y_before})"
         );
+    }
+
+    #[test]
+    fn switching_conversations_bounds_caches_and_collapses_disclosures() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, TreeId};
+
+        let dir = std::env::temp_dir().join(format!("figcraft-chat-switch-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, Tokens::light());
+
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        app.chat.chats_dir = Some(dir.clone());
+        app.chat.doc_key = Some("switch-doc".into());
+
+        let make_entries = |tag: &str, extra_md: usize| {
+            let mut entries = vec![Entry::Tool {
+                title: "get_node".into(),
+                step_title: Some(StepTitle::InspectedLayerById(1)),
+                label: String::new(),
+                summary: format!("{tag} summary"),
+                step_summary: Some(StepSummary::Text(format!("{tag} summary"))),
+                raw: format!("get_node\n{tag} raw line 1\n{tag} raw line 2"),
+                state: ToolState::Ok,
+                layers: Vec::new(),
+            }];
+            for i in 0..extra_md {
+                entries.push(Entry::Assistant(format!("## {tag} heading {i}\n\nBody paragraph {i} with **bold** text.")));
+            }
+            entries
+        };
+
+        app.chat.switch_conversation("conv-a".into());
+        app.chat.entries = make_entries("conv-a", 11);
+        app.chat.save_entries();
+        app.chat.switch_conversation("conv-b".into());
+        app.chat.entries = make_entries("conv-b", 2);
+        app.chat.save_entries();
+        let b_len = app.chat.entries.len();
+
+        let frame = |app: &mut FigApp, events: Vec<egui::Event>| {
+            app.before_input(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 900.0))),
+                time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+                events,
+                ..Default::default()
+            };
+            let mut scope = None;
+            let mut action = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    scope = Some(ui.scope_id());
+                    let t = Tokens::get(ui.ctx());
+                    app.chat.messages(ui, &t, &mut action);
+                });
+            });
+            out.textures_delta.clear();
+            (out, scope.expect("messages scope"))
+        };
+        let click = |id| {
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: AkAction::Click,
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                data: None,
+            })]
+        };
+
+        let mut len_after_2 = 0usize;
+        let mut last_scope = None;
+        for step in 0..8 {
+            let target = if step % 2 == 0 { "conv-a" } else { "conv-b" };
+            app.chat.switch_conversation(target.into());
+            let (out, scope) = frame(&mut app, vec![]);
+            last_scope = Some(scope);
+            let tree = out.platform_output.accesskit_update.expect("switched tree");
+            let group = accesskit_button(&tree, "1 step");
+            assert_eq!(group.1.is_expanded(), Some(false), "step {step} ({target}): tool group must start collapsed");
+            let group_id = group.0;
+
+            let (out, _) = frame(&mut app, click(group_id));
+            let tree = out.platform_output.accesskit_update.expect("after group click");
+            let details = accesskit_button(&tree, "Details");
+            assert_eq!(details.1.is_expanded(), Some(false), "step {step} ({target}): Details must start collapsed");
+            let details_id = details.0;
+
+            let _ = frame(&mut app, click(details_id));
+            let _ = frame(&mut app, vec![]);
+
+            if step == 1 {
+                len_after_2 = ctx.data(|d| d.len());
+            }
+        }
+
+        let len_after_8 = ctx.data(|d| d.len());
+        assert!(len_after_8 <= len_after_2, "ctx.data must stay bounded across conversation switches ({len_after_2} -> {len_after_8})");
+        let scope = last_scope.expect("scope");
+        let (heights_len, md_len) = ctx.data(|d| {
+            let h = d.get_temp::<ChatHeightCache>(scope.with("chat_entry_heights")).map_or(0, |c| c.heights.len());
+            let m = d.get_temp::<ChatMarkdownCache>(scope.with("chat_markdown_cache")).map_or(0, |c| c.parsed.len());
+            (h, m)
+        });
+        assert!(heights_len <= b_len, "height cache holds only active conversation (got {heights_len}, max {b_len})");
+        assert!(md_len <= b_len, "markdown cache holds only active conversation (got {md_len}, max {b_len})");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scroll_into_view_on_deeply_scrolled_raw_details_reveals_drawer_in_tall_tool_group() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, TreeId};
+
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, Tokens::light());
+
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let mut entries = Vec::new();
+        for i in 0..13 {
+            entries.push(Entry::Tool {
+                title: "get_node".into(),
+                step_title: Some(StepTitle::InspectedLayerById(i + 1)),
+                label: String::new(),
+                summary: format!("Earlier step {i} summary text"),
+                step_summary: Some(StepSummary::Text(format!("Earlier step {i} summary text"))),
+                raw: String::new(),
+                state: ToolState::Ok,
+                layers: Vec::new(),
+            });
+        }
+        let payload = (0..60).map(|i| format!("raw-line-{i:02}: detail text")).collect::<Vec<_>>().join("\n");
+        let expected_raw = format!("get_node\n{payload}");
+        let top_line = "raw-line-00: detail text";
+        let bottom_line = "raw-line-59: detail text";
+        entries.push(Entry::Tool {
+            title: "get_node".into(),
+            step_title: Some(StepTitle::InspectedLayerById(99)),
+            label: String::new(),
+            summary: "Final step with long details".into(),
+            step_summary: Some(StepSummary::Text("Final step with long details".into())),
+            raw: expected_raw.clone(),
+            state: ToolState::Ok,
+            layers: Vec::new(),
+        });
+        for i in 0..20 {
+            entries.push(Entry::Assistant(format!("Trailing filler {i}.\nSecond filler line {i}.")));
+        }
+        app.chat.entries = entries;
+
+        let viewport_h = 280.0_f32;
+        let mut frame = |offset, events| chat_frame(&mut app, &ctx, viewport_h, offset, events).0;
+        let action_req =
+            |action, id| vec![egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: TreeId::ROOT, target_node: id, data: None })];
+
+        let _ = frame(Some(0.0), vec![]);
+        let t0 = frame(Some(0.0), vec![]).platform_output.accesskit_update.expect("collapsed tree");
+        let group_id = accesskit_button(&t0, "14 steps").0;
+        let _ = frame(Some(0.0), action_req(AkAction::Click, group_id));
+        let _ = frame(Some(0.0), vec![]);
+        let t1 = frame(Some(0.0), vec![]).platform_output.accesskit_update.expect("expanded group tree");
+        let details_id = accesskit_button(&t1, "Details").0;
+        let _ = frame(Some(0.0), action_req(AkAction::Click, details_id));
+        let _ = frame(Some(0.0), vec![]);
+        let t2 = frame(Some(0.0), vec![]).platform_output.accesskit_update.expect("open details tree");
+        let raw_id = t2
+            .nodes
+            .iter()
+            .find_map(|(id, n)| {
+                (n.role() == egui::accesskit::Role::MultilineTextInput
+                    && n.is_read_only()
+                    && n.label() == Some("Raw tool details")
+                    && n.value() == Some(expected_raw.as_str()))
+                .then_some(*id)
+            })
+            .expect("raw details node");
+
+        // First bring the drawer onscreen and scroll deeply inside the 160-pt nested drawer.
+        let _ = frame(None, action_req(AkAction::ScrollIntoView, details_id));
+        let _ = frame(None, vec![]);
+        let revealed = frame(None, vec![]);
+        let drawer_clip = visible_text_clip_rect(&revealed, top_line).expect("top raw line visible after revealing Details");
+        let hover_pos = drawer_clip.center();
+        let wheel = |dy: f32| {
+            vec![
+                egui::Event::PointerMoved(hover_pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Wheel,
+                    delta: vec2(0.0, dy),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let _ = frame(None, wheel(-1_200.0));
+        let scrolled_inner = frame(None, vec![]);
+        assert!(visible_text_clip_rect(&scrolled_inner, bottom_line).is_some(), "nested drawer must scroll down to bottom line");
+        assert!(visible_text_clip_rect(&scrolled_inner, top_line).is_none(), "top line must be scrolled above the 160pt drawer");
+
+        // Scroll outer chat away to BOTH top (0.0) and bottom (10_000.0), then ScrollIntoView the raw details node.
+        for (label, far_offset) in [("top", 0.0_f32), ("bottom", 10_000.0_f32)] {
+            let _ = frame(Some(far_offset), vec![]);
+            let away = frame(None, vec![]);
+            assert!(visible_text_clip_rect(&away, top_line).is_none(), "{label}: top line offscreen before ScrollIntoView");
+            let _ = frame(None, action_req(AkAction::ScrollIntoView, raw_id));
+            let _ = frame(None, vec![]);
+            let settled = frame(None, vec![]);
+            let clip = visible_text_clip_rect(&settled, top_line)
+                .unwrap_or_else(|| panic!("{label}: ScrollIntoView must reveal top raw line inside viewport"));
+            assert!(clip.height() > 0.0 && clip.height() <= 161.0, "{label}: nested raw details clip must be bounded by 160pt, got {clip:?}");
+            assert!(clip.min.y >= -0.5 && clip.max.y <= viewport_h + 0.5, "{label}: drawer clip must lie within viewport: {clip:?}");
+
+            // Wheel-scrolling away afterwards must not snap back to the drawer.
+            let _ = frame(
+                None,
+                vec![
+                    egui::Event::PointerMoved(pos2(160.0, 20.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        source: egui::MouseWheelSource::Wheel,
+                        delta: vec2(0.0, 1_000.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            let _ = frame(None, vec![]);
+            let after_scroll = frame(None, vec![]);
+            assert!(visible_text_clip_rect(&after_scroll, top_line).is_none(), "{label}: wheel scroll away must not snap back");
+        }
     }
 }

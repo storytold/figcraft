@@ -1096,6 +1096,12 @@ pub(crate) struct VirtualFocusPass {
 }
 
 impl VirtualFocusPass {
+    pub(crate) fn reset(ui: &Ui, id: egui::Id) {
+        ui.data_mut(|d| {
+            d.remove_temp::<VirtualFocus>(id);
+        });
+    }
+
     pub(crate) fn begin(ui: &Ui, id: egui::Id) -> Self {
         let mut state = ui.data_mut(|d| d.remove_temp::<VirtualFocus>(id)).unwrap_or_default();
         let layer_id = ui.layer_id();
