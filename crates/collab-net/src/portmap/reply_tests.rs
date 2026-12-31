@@ -3,7 +3,7 @@
 
 use std::sync::mpsc::Receiver;
 
-use super::tests::{Home, LOCAL, Odd, PUBLIC, close, fault, forward_and_more, router, said};
+use super::tests::{Home, LOCAL, Odd, PUBLIC, SERVICE, close, fault, forward_and_more, router, said};
 use super::*;
 
 const PAGE: &str = "<!DOCTYPE html><html><head><title>Router</title></head><body><p>Sign in</p></body></html>";
@@ -51,6 +51,101 @@ fn an_answer_that_isnt_the_routers_word_opens_nothing() {
             assert!(opened.is_err() && f.address().is_none(), "{acts} {body}");
             assert!(home.lock().unwrap().open.is_empty() && !kept(&more), "{acts} {body}");
         }
+    }
+}
+
+/// A compressed answer counts by what it holds: one that is small as sent and far over the limit once
+/// decompressed is not read, though it says all the right things.
+#[test]
+fn an_answer_has_its_limit_once_decompressed() {
+    let (r, _home) = router(at_home(Home { packs: true, ..Home::default() }));
+    let (_f, opened, _) = forward_and_more(r);
+    opened.unwrap();
+
+    let padded = said("GetExternalIPAddress", &format!("<NewExternalIPAddress>{PUBLIC}</NewExternalIPAddress>{}", " ".repeat(2 * MAX_BODY as usize)));
+    let odd = Some(Odd { action: "GetExternalIPAddress", body: Some(padded), acts: false });
+    let (r, home) = router(at_home(Home { packs: true, odd, ..Home::default() }));
+    let (_f, opened, _) = forward_and_more(r);
+    assert!(opened.is_err());
+    assert_eq!(home.lock().unwrap().asked, 0);
+}
+
+/// An answer in an envelope that isn't SOAP's, or from another service, or a "no such mapping" that
+/// isn't SOAP's either, says nothing about the removal: the mapping is there, and that is told.
+#[test]
+fn an_answer_in_foreign_namespaces_isnt_the_routers_word() {
+    let done = said("DeletePortMapping", "");
+    let soap = "http://schemas.xmlsoap.org/soap/envelope/";
+    assert!(done.contains(soap) && done.contains(SERVICE));
+    for (action, body) in [
+        ("DeletePortMapping", done.replace(soap, "urn:other")),
+        ("DeletePortMapping", done.replace(SERVICE, "urn:schemas-upnp-org:service:Layer3Forwarding:1")),
+        ("GetSpecificPortMappingEntry", fault(NO_ENTRY).replace(soap, "urn:other")),
+    ] {
+        let (r, home) = router(at_home(Home::default()));
+        let lease = Lease::open(r, PUBLIC.parse().unwrap(), LOCAL, &|| false, &|_| ()).unwrap();
+        home.lock().unwrap().odd = Some(Odd { action, body: Some(body.clone()), acts: false });
+        assert!(lease.close().is_err(), "{body}");
+        assert!(!home.lock().unwrap().open.is_empty(), "{body}");
+    }
+}
+
+/// An answer that says two things, or isn't well-formed, says nothing about the removal or about whose
+/// the port is: the mapping is there, it isn't touched on a guess, and that is told.
+#[test]
+fn an_answer_that_says_two_things_isnt_the_routers_word() {
+    let done = said("DeletePortMapping", "");
+    let refused = fault(501);
+    let body = |answer: &str| answer.split_once("<s:Body>").unwrap().1.split_once("</s:Body>").unwrap().0.to_string();
+    let gone = fault(NO_ENTRY);
+    let whose = |more: &str| {
+        let ours = format!("<NewInternalPort>{}</NewInternalPort><NewInternalClient>{}</NewInternalClient>", LOCAL.port(), LOCAL.ip());
+        said("GetSpecificPortMappingEntry", &format!("{ours}{more}"))
+    };
+    let removal = [
+        done.replace("</s:Body>", &format!("</s:Body><s:Body>{}</s:Body>", body(&refused))),
+        done.replace("</s:Body>", &format!("{}</s:Body>", body(&refused))),
+        format!("{done} but it failed"),
+        done.replace("</s:Body>", "</u:Body>"),
+    ];
+    let lookup = [
+        gone.replace("</s:Body>", &format!("</s:Body><s:Body>{}</s:Body>", body(&whose("")))),
+        gone.replace("<errorCode>", "<errorCode xmlns=\"urn:other\">"),
+        gone.replace("</errorCode>", "</errorCode><errorCode>501</errorCode>"),
+        whose("<NewInternalClient>192.168.1.77</NewInternalClient>"),
+        whose("<NewInternalPort>8080</NewInternalPort>"),
+    ];
+    let odd = |action| move |body: String| Odd { action, body: Some(body), acts: false };
+    for odd in removal.map(odd("DeletePortMapping")).into_iter().chain(lookup.map(odd("GetSpecificPortMappingEntry"))) {
+        let (r, home) = router(at_home(Home::default()));
+        let (f, opened, more) = forward_and_more(r);
+        opened.unwrap();
+        home.lock().unwrap().odd = Some(odd.clone());
+        close(f);
+        assert!(kept(&more), "{:?}", odd.body);
+        assert!(!home.lock().unwrap().open.is_empty(), "{:?}", odd.body);
+    }
+}
+
+/// The router started again: it says the mapping is gone, and doesn't make it again (it refuses, or
+/// gives no answer). The address leads nobody here, so the forward gives up at once. While the
+/// mapping is there, a refusal only makes it try again.
+#[test]
+fn a_mapping_that_is_gone_for_good_is_given_up() {
+    for (gone, body) in [(true, Some(fault(606))), (true, None), (false, Some(fault(606)))] {
+        let (r, home) = router(at_home(Home::default()));
+        let mut lease = Lease::open(r, PUBLIC.parse().unwrap(), LOCAL, &|| false, &|_| ()).unwrap();
+        let answers = body.is_some();
+        {
+            let mut home = home.lock().unwrap();
+            home.odd = Some(Odd { action: "AddPortMapping", body, acts: false });
+            if gone {
+                home.open.clear();
+            }
+        }
+        assert!(lease.renew(&|| false).is_err());
+        assert_eq!(lease.lost, gone);
+        assert_eq!(lease.close().is_ok(), answers, "one without an answer may still come");
     }
 }
 

@@ -1,4 +1,4 @@
-//! Explicit source-bound native watchface setup. No filesystem or engine invocation here.
+//! Explicit source-bound native watchface setup. Suggestions never build or save resources.
 use figcraft_doc::{Document, NodeId, NodeKind};
 use figcraft_engine::{
     DocState,
@@ -10,6 +10,16 @@ use figcraft_engine::{
     watchface_preview::NodeKey,
 };
 use std::sync::Arc;
+
+#[path = "watchface_cells.rs"]
+mod cells;
+use cells::Suggestion;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SuggestionScope {
+    pub(super) modal: u64,
+    pub(super) focus: u64,
+}
 
 const SIDE: u32 = 466;
 const ROLES: [SampleRole; 5] = [SampleRole::HourHigh, SampleRole::HourLow, SampleRole::Colon, SampleRole::MinuteHigh, SampleRole::MinuteLow];
@@ -109,6 +119,9 @@ pub(super) struct WatchfaceSetup {
     candidates: [FaceIdentity; 2],
     active: Option<usize>,
     cells: RawCells,
+    suggestion: Option<Box<Suggestion>>,
+    notice: Option<&'static str>,
+    edit_epoch: u64,
 }
 
 pub(super) struct PreparedWatchface {
@@ -152,6 +165,9 @@ impl WatchfaceSetup {
             candidates,
             active: None,
             cells: empty_cells(),
+            suggestion: None,
+            notice: None,
+            edit_epoch: 0,
         })
     }
 
@@ -175,6 +191,8 @@ impl WatchfaceSetup {
     pub(super) fn assign_active(&mut self, id: NodeId) -> Result<(), SetupError> {
         let index = self.candidates.iter().position(|f| f.root.id == id).ok_or(SetupError::Unassigned)?;
         if self.active != Some(index) {
+            self.cancel_suggestion();
+            self.edit_epoch = self.edit_epoch.wrapping_add(1);
             self.active = Some(index);
             self.cells = empty_cells();
         }
@@ -187,14 +205,15 @@ impl WatchfaceSetup {
             return Err(SetupError::Unassigned);
         }
         let i = ROLES.iter().position(|&r| r == role).ok_or(SetupError::Cells)?;
+        self.cancel_suggestion();
         self.cells[mode_index(mode)][i] = [cell.x, cell.y, cell.width, cell.height].map(|n| n.to_string());
         parse_cell(&self.cells[mode_index(mode)][i]).map(|_| ())
     }
 
-    fn slots(&self, mode: SampleMode) -> Result<Vec<TimeSlot>, SetupError> {
+    fn slots(cells: &RawCells, mode: SampleMode) -> Result<Vec<TimeSlot>, SetupError> {
         let mut end = 0;
         let mut result = Vec::with_capacity(5);
-        for (role, raw) in ROLES.into_iter().zip(&self.cells[mode_index(mode)]) {
+        for (role, raw) in ROLES.into_iter().zip(&cells[mode_index(mode)]) {
             let c = parse_cell(raw)?;
             if !cell_ok(c) || c.x < end {
                 return Err(SetupError::Cells);
@@ -214,7 +233,7 @@ impl WatchfaceSetup {
             if live.root != identity.root || live.text != identity.text {
                 return Err(SetupError::Stale);
             }
-            Ok(WatchfaceKitFace { mode, root: identity.root, text: identity.text, slots: self.slots(mode)? })
+            Ok(WatchfaceKitFace { mode, root: identity.root, text: identity.text, slots: Self::slots(&self.cells, mode)? })
         };
         Ok(PreparedWatchface {
             source: self.source.clone(),
@@ -262,17 +281,25 @@ impl SetupError {
     }
 }
 impl WatchfaceSetup {
-    pub(super) fn fields(&mut self, ui: &mut egui::Ui, ds: &DocState) -> Result<PreparedWatchface, SetupError> {
+    pub(super) fn fields(
+        &mut self,
+        ui: &mut egui::Ui,
+        ds: &DocState,
+        scope: Option<SuggestionScope>,
+    ) -> Result<Option<PreparedWatchface>, SetupError> {
         use crate::i18n::tr;
         recheck(ds, &self.source, self.uid, self.page, self.source_revision)?;
         ui.label(tr("HWHD09 · 466 × 466 · native reference resources only; not Huawei HWT."));
-        ui.label(tr("Choose ACTIVE explicitly. The other selected frame is AOD."));
+        ui.label(tr("Choose the ACTIVE frame and text. The other pair is AOD."));
         let suggested = self.suggested_active();
         for i in 0..2 {
             let id = self.candidates[i].root.id;
-            let name = self.source.node(id).ok_or(SetupError::Frame)?.name.clone();
+            let text = self.candidates[i].text.id;
+            let name = &self.source.node(id).ok_or(SetupError::Frame)?.name;
+            let clock = &self.source.node(text).ok_or(SetupError::Text)?.name;
+            let label = format!("{name} ({}) · {clock} ({})", id.0, text.0);
             ui.push_id(("watchface_mode", i), |ui| {
-                if ui.radio(self.active == Some(i), format!("{name} ({})", id.0)).clicked() {
+                if ui.radio(self.active == Some(i), label).clicked() {
                     let _ = self.assign_active(id);
                 }
                 if let Some(active) = self.active {
@@ -286,7 +313,12 @@ impl WatchfaceSetup {
         if self.active.is_none() {
             return Err(SetupError::Unassigned);
         }
-        ui.label(tr("Enter five separate pixel cells per mode: no values are inferred."));
+        self.cell_fields(ui, ds, scope)
+    }
+
+    fn grid(ui: &mut egui::Ui, cells: &mut RawCells, table: egui::Id) -> bool {
+        use crate::i18n::tr;
+        let mut changed = false;
         for (i, label) in ["ACTIVE", "AOD"].into_iter().enumerate() {
             ui.separator();
             ui.label(label);
@@ -297,16 +329,20 @@ impl WatchfaceSetup {
                 ui.end_row();
                 for (j, label) in ["Hour tens", "Hour ones", "Colon", "Minute tens", "Minute ones"].into_iter().enumerate() {
                     ui.label(tr(label));
-                    for (k, raw) in self.cells[i][j].iter_mut().enumerate() {
+                    for (k, raw) in cells[i][j].iter_mut().enumerate() {
                         let column = ["X", "Y", "Width", "Height"][k];
-                        ui.add(egui::TextEdit::singleline(raw).desired_width(54.).min_size(egui::vec2(54., 0.)))
+                        // Cancelling a running suggestion changes the controls above the grid.
+                        // Keep the field being typed in focused through that layout change.
+                        changed |= ui
+                            .add(egui::TextEdit::singleline(raw).id(table.with((i, j, k))).desired_width(54.).min_size(egui::vec2(54., 0.)))
                             .accessible_name(format!("{} {} {}", ["ACTIVE", "AOD"][i], tr(label), tr(column)))
-                            .on_hover_text(tr("Enter an explicit whole pixel number from 0 to 466; width and height must be positive."));
+                            .on_hover_text(tr("Enter an explicit whole pixel number from 0 to 466; width and height must be positive."))
+                            .changed();
                     }
                     ui.end_row();
                 }
             });
         }
-        self.prepare(ds)
+        changed
     }
 }

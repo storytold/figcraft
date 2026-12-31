@@ -64,6 +64,8 @@ pub struct Windows {
     pub current: u64,
     /// The window last in front: control requests without a `window` go to it.
     pub focused: u64,
+    /// A switch away and back still invalidates a modal operation. Drawing a background viewport does not.
+    pub(crate) focus_revision: u64,
     /// Where the main window is.
     pub(crate) main: Geometry,
     /// The main window's file while another window draws.
@@ -82,6 +84,13 @@ pub struct Windows {
 }
 
 impl Windows {
+    pub(crate) fn set_focused(&mut self, id: u64) {
+        if self.focused != id {
+            self.focused = id;
+            self.focus_revision = self.focus_revision.wrapping_add(1);
+        }
+    }
+
     /// The window holding open file `uid` (0: the main window).
     pub fn of(&self, uid: u64) -> u64 {
         self.list.iter().find(|w| w.docs.contains(&uid)).map_or(0, |w| w.id)
@@ -400,7 +409,7 @@ pub fn open(app: &mut FigApp, ctx: &Context, index: Option<usize>, path: Option<
     };
     let id = push(app, ui, geo);
     take_tabs(app, id, &[uid], Some(uid));
-    app.windows.focused = id;
+    app.windows.set_focused(id);
     ctx.request_repaint_of(ViewportId::ROOT);
     Ok(id)
 }
@@ -434,7 +443,7 @@ pub fn focus(app: &mut FigApp, ctx: &Context, id: u64) -> Result<Value, String> 
     if !app.windows.exists(id) {
         return Err(format!("no window {id}"));
     }
-    app.windows.focused = id;
+    app.windows.set_focused(id);
     ctx.send_viewport_cmd_to(viewport(id), ViewportCommand::Focus);
     Ok(json!({"focused": id}))
 }
@@ -865,7 +874,7 @@ pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::OuterPosition(p));
         }
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::InnerSize(w.geo.size));
-        app.windows.focused = 0;
+        app.windows.set_focused(0);
         show_own(app, w.active);
     }
     let open: Vec<u64> = app.session.docs.iter().map(|d| d.uid).collect();
@@ -886,10 +895,10 @@ pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
         }
     }
     if !app.windows.exists(app.windows.focused) {
-        app.windows.focused = 0;
+        app.windows.set_focused(0);
     }
     if ctx.input(|i| i.viewport().focused == Some(true)) {
-        app.windows.focused = 0;
+        app.windows.set_focused(0);
     }
     show_own(app, None);
     // What the main window actually presents this frame: a capture identity for the control channel.
@@ -910,7 +919,7 @@ pub(crate) fn settle(app: &mut FigApp, ctx: &Context, files_before: usize) {
     } else if let Some(w) = app.windows.list.iter_mut().find(|w| w.id == owner) {
         w.active = Some(uid);
     }
-    app.windows.focused = owner;
+    app.windows.set_focused(owner);
     ctx.send_viewport_cmd_to(viewport(owner), ViewportCommand::Focus);
     ctx.request_repaint_of(viewport(owner));
 }
@@ -1036,7 +1045,7 @@ pub(crate) fn draw(app: &mut FigApp, id: u64, ui: &mut egui::Ui) {
     let prefs = app.session.prefs.clone();
     let Some(e) = enter(app, id) else { return };
     if ctx.input(|i| i.viewport().focused == Some(true)) {
-        app.windows.focused = id;
+        app.windows.set_focused(id);
     }
     on_close_request(app, &ctx);
     // The root window's `App::logic` owns app-global background work (control queues, autosave,

@@ -4,11 +4,11 @@
 use super::watchface_resources::{LayerIdentity, PixelCell, ResourceRenderError, SampleMode, SampleRole, render_watchface_frame};
 use crate::watchface_preview::{
     NodeKey,
-    bound_digital::{BoundDigitalError, resolve_centered_bound_digital_snapshot},
+    bound_digital::{BoundDigitalError, ResolvedBoundDigitalSnapshot, resolve_centered_bound_digital_snapshot},
     core::{DigitalFormat, Mode, Role, Time},
 };
 use figcraft_doc::{Document, NodeId};
-use figcraft_geom::Shape;
+use figcraft_geom::{Rect, Shape};
 use image::{ImageEncoder, RgbaImage};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -189,7 +189,15 @@ impl Collector {
     }
 }
 
-fn verify_layout(doc: &Document, text: NodeKey, slots: &[PixelCell; 5], expected: &str, face: &Arc<figcraft_text::Face>) -> Result<()> {
+/// The one source of frame-local ink bounds. Visit in order so a rejected slot still
+/// short-circuits before checking subsequent glyphs, as in the original collector.
+pub(super) fn visit_glyph_bounds(
+    doc: &Document,
+    text: NodeKey,
+    expected: &str,
+    face: &Arc<figcraft_text::Face>,
+    mut visit: impl FnMut(usize, Rect) -> Result<()>,
+) -> Result<()> {
     let prep = doc.for_export();
     let n = prep.node(text.id).filter(|n| n.guid == text.guid).ok_or(VariantError::Inputs)?;
     let td = n.kind.text().filter(|t| t.characters == expected).ok_or(VariantError::Inputs)?;
@@ -207,7 +215,7 @@ fn verify_layout(doc: &Document, text: NodeKey, slots: &[PixelCell; 5], expected
     // Each explicit slot has exactly one actual glyph cluster from the exact requested face,
     // ordered left-to-right. No fallback face, ligatures, hidden glyphs or guessed positions.
     for (i, g) in layout.glyphs.iter().enumerate() {
-        let c = expected.as_bytes()[i] as char;
+        let c = char::from(*expected.as_bytes().get(i).ok_or(VariantError::Inputs)?);
         // First supported kit requires the nominal cmap glyph from the exact face. Reject
         // alternates, variable coordinates, or substitutions rather than guessing provenance.
         if !Arc::ptr_eq(&g.face, face)
@@ -222,20 +230,45 @@ fn verify_layout(doc: &Document, text: NodeKey, slots: &[PixelCell; 5], expected
             return Err(VariantError::Glyph(ROLES[i]));
         }
         let bbox = g.path().bounding_box();
-        let s = slots[i];
         let [x0, y0, x1, y1] = [bbox.x0 + m[4], bbox.y0 + m[5] + dy, bbox.x1 + m[4], bbox.y1 + m[5] + dy];
-        if ![x0, y0, x1, y1].iter().all(|v| v.is_finite())
-            || x0 >= x1
-            || y0 >= y1
-            || x0 < f64::from(s.x)
-            || y0 < f64::from(s.y)
-            || x1 > f64::from(s.x + s.width)
-            || y1 > f64::from(s.y + s.height)
-        {
+        if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) || x0 >= x1 || y0 >= y1 {
             return Err(VariantError::Geometry(ROLES[i]));
         }
+        visit(i, Rect::new(x0, y0, x1, y1))?;
     }
     Ok(())
+}
+
+pub(super) fn verify_layout(doc: &Document, text: NodeKey, slots: &[PixelCell; 5], expected: &str, face: &Arc<figcraft_text::Face>) -> Result<()> {
+    visit_glyph_bounds(doc, text, expected, face, |i, Rect { x0, y0, x1, y1 }| {
+        let s = slots[i];
+        if x0 < f64::from(s.x) || y0 < f64::from(s.y) || x1 > f64::from(s.x + s.width) || y1 > f64::from(s.y + s.height) {
+            return Err(VariantError::Geometry(ROLES[i]));
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn resolve_minute(
+    source: &Arc<Document>,
+    page: NodeId,
+    root: NodeKey,
+    text: NodeKey,
+    mode: SampleMode,
+    minute: u16,
+) -> Result<(ResolvedBoundDigitalSnapshot, String)> {
+    let actual_mode = match mode {
+        SampleMode::Active => Mode::Active,
+        SampleMode::Aod => Mode::Aod,
+    };
+    let hh = minute / 60;
+    let mm = minute % 60;
+    let time = Time::new(i64::from(hh), i64::from(mm), 0, 0).map_err(|_| VariantError::Inputs)?;
+    let resolved = resolve_centered_bound_digital_snapshot(source, page, root, text, time, actual_mode).map_err(VariantError::Resolve)?;
+    if resolved.root != root || resolved.text != text || resolved.mode != actual_mode || resolved.role != Role::Digital(DigitalFormat::HourMinute) {
+        return Err(VariantError::Inputs);
+    }
+    Ok((resolved, format!("{hh:02}:{mm:02}")))
 }
 
 /// Resolve each supplied local minute from a single immutable source using the hardened bound
@@ -276,23 +309,12 @@ pub fn collect_native_hhmm_variants(
         return Err(VariantError::Font);
     }
     let generation = figcraft_text::layout_generation();
-    let actual_mode = match mode {
-        SampleMode::Active => Mode::Active,
-        SampleMode::Aod => Mode::Aod,
-    };
     let frame = LayerIdentity { id: root.id, guid: root.guid };
     let mut collector: Option<Collector> = None;
     let mut background_png = Vec::new();
     for &minute in minutes {
-        let hh = minute / 60;
-        let mm = minute % 60;
-        let time = Time::new(i64::from(hh), i64::from(mm), 0, 0).map_err(|_| VariantError::Inputs)?;
-        let resolved = resolve_centered_bound_digital_snapshot(source, page, root, text, time, actual_mode).map_err(VariantError::Resolve)?;
-        if resolved.root != root || resolved.text != text || resolved.mode != actual_mode || resolved.role != Role::Digital(DigitalFormat::HourMinute)
-        {
-            return Err(VariantError::Inputs);
-        }
-        verify_layout(&resolved.document, text, &cells, &format!("{hh:02}:{mm:02}"), &face)?;
+        let (resolved, expected) = resolve_minute(source, page, root, text, mode, minute)?;
+        verify_layout(&resolved.document, text, &cells, &expected, &face)?;
         let rendered = render_watchface_frame(&resolved.document, page, frame, mode).map_err(VariantError::Render)?;
         let full = decode(&rendered.png)?;
         let mut blank = resolved.document.as_ref().clone();

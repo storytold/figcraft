@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use figcraft_doc::Document;
 use figcraft_engine::live::{Access, Bind, Event, HostOptions, LiveLink, NO_SESSION, WayIn};
 
-use super::tests::{Home, LOCAL, PUBLIC, router};
+use super::tests::{Home, LOCAL, Odd, PUBLIC, fault, router};
 use super::*;
 use crate::{Invite, NetLink};
 
@@ -30,6 +30,11 @@ fn as_seen(at: SocketAddrV4) -> SocketAddrV4 {
 
 /// A link that hosts [`SESSION`] privately, whose port `r` holds open.
 fn open_through(r: Router) -> NetLink {
+    open_renewing(r, LIFETIME / 2)
+}
+
+/// The same, asking `r` again every `renew`.
+fn open_renewing(r: Router, renew: Duration) -> NetLink {
     let mut link = NetLink::new(Arc::new(|| {}));
     let mut doc = Document::new("Shared file");
     doc.repair();
@@ -39,15 +44,11 @@ fn open_through(r: Router) -> NetLink {
     let host = link.host_handle_mut(SESSION).unwrap();
     let (tx, rx) = mpsc::channel();
     let forward = |at, tell: Box<dyn Fn(Report) + Send>| {
-        Forward::with(
-            as_seen(at),
-            Leaving::shared(),
-            move |_| Ok(r),
-            move |r| {
-                let _ = tx.send(matches!(r, Report::Open { .. }));
-                tell(r);
-            },
-        )
+        let tell = move |r| {
+            let _ = tx.send(matches!(r, Report::Open { .. }));
+            tell(r);
+        };
+        Forward::renewing(as_seen(at), Leaving::shared(), move |_| Ok(r), tell, renew)
     };
     host.let_in(Ipv4Addr::LOCALHOST, forward).unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true), "the port opens");
@@ -89,15 +90,55 @@ fn a_port_the_router_keeps_as_the_app_quits_is_told() {
 fn quitting_doesnt_wait_for_ever() {
     let leaving = Leaving::default();
     let (stuck, done) = mpsc::channel::<()>();
-    leaving.add(leaving.enter(), LOCAL.port(), done);
+    leaving.stop(leaving.enter(LOCAL.port(), done));
     assert!(!leaving.settle(Duration::from_millis(20)));
     drop(stuck);
     assert!(leaving.settle(Duration::from_secs(10)));
 
     let (_stuck, done) = mpsc::channel::<()>();
-    leaving.add(leaving.enter(), LOCAL.port(), done);
+    leaving.stop(leaving.enter(LOCAL.port(), done));
     assert!(!leaving.settle(Duration::from_millis(20)));
-    assert!(!leaving.turn(leaving.enter(), LOCAL.port(), Duration::from_millis(20)));
+    let (_next, done) = mpsc::channel::<()>();
+    assert!(!leaving.turn(leaving.enter(LOCAL.port(), done), LOCAL.port(), Duration::from_millis(20)));
+}
+
+/// Two forwards for one port, and nobody stopped the first: the second asks the router for nothing
+/// while the first holds the port there, and has its turn once that one was stopped and is done.
+#[test]
+fn a_second_forward_waits_for_one_that_still_runs() {
+    let (r, home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
+    let leaving = Arc::<Leaving>::default();
+    let start = |r: Router| {
+        let (tx, rx) = mpsc::channel();
+        (Forward::with(LOCAL, leaving.clone(), move |_| Ok(r), move |r| drop(tx.send(r))).unwrap(), rx)
+    };
+    let (first, opened) = start(r.clone());
+    assert!(matches!(opened.recv_timeout(Duration::from_secs(10)), Ok(Report::Open { .. })));
+    let (_second, waits) = start(r);
+    assert!(waits.recv_timeout(Duration::from_millis(300)).is_err());
+    assert_eq!(home.lock().unwrap().asked, 1, "only the first asked");
+    drop(first);
+    let Ok(Report::Open { at, .. }) = waits.recv_timeout(Duration::from_secs(10)) else { panic!("the second forward opens") };
+    assert_eq!(at.port(), LOCAL.port(), "the first has closed it");
+}
+
+/// Two sessions on two addresses of this computer could listen on the same port, and the second's
+/// forward would wait for the first's in vain: a session's door takes a port no forward has.
+#[test]
+fn a_door_takes_no_port_another_forward_has() {
+    let _app = one_app();
+    // The one it would take otherwise: nothing listens there now.
+    let free = |port: &u16| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok();
+    let taken = PORTS.into_iter().find(free).unwrap();
+    let (busy, done) = mpsc::channel::<()>();
+    let place = Leaving::shared().enter(taken, done);
+    let (r, _home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
+    let link = open_through(r);
+    let door = link.host_handle(SESSION).unwrap().door().unwrap();
+    assert!(PORTS.contains(&door) && door != taken);
+    // Finished, or the link would wait for it as it is dropped.
+    drop(busy);
+    Leaving::shared().stop(place);
 }
 
 /// Whatever ends a forward's thread while its port is open, here what hears of it: the port is given
@@ -156,6 +197,41 @@ fn an_invite_keeps_a_way_in_for_people_on_the_same_network() {
 
     link.outside(SESSION, false).unwrap();
     assert!(link.readdress(SESSION, &made.way.link) == Some((near, None)), "closed: only its own address is left");
+}
+
+/// The router lost the mapping and won't make it again, and then takes its time over what is left to
+/// ask it. An invite made meanwhile no longer names the address outside. The door's port is given up
+/// only once the router is done with.
+#[test]
+fn an_invite_names_no_dead_address_while_the_router_is_slow() {
+    let _app = one_app();
+    let (r, home) = router(Home { ip: PUBLIC.into(), ..Home::default() });
+    let mut link = open_renewing(r, Duration::from_millis(50));
+    assert!(link.invite(SESSION, Access::View).unwrap().way.url.contains(PUBLIC));
+    {
+        let mut home = home.lock().unwrap();
+        home.open.clear();
+        home.odd = Some(Odd { action: "AddPortMapping", body: Some(fault(606)), acts: false });
+        home.slow_lookup = Duration::from_millis(1000);
+    }
+    let wait = |link: &mut NetLink, what: fn(&Event) -> bool| {
+        let start = Instant::now();
+        loop {
+            let news: Vec<Event> = link.poll().into_iter().map(|(_, e)| e).collect();
+            if news.iter().any(what) {
+                return news;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no news");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let failed = |e: &Event| matches!(e, Event::Outside { result: Err(_), .. });
+    let news = wait(&mut link, |e| matches!(e, Event::OutsideLost { .. }));
+    let made = link.invite(SESSION, Access::View).unwrap();
+    assert!(!made.way.url.contains(PUBLIC) && made.near.is_none());
+    assert!(!news.iter().any(failed) && link.host_handle(SESSION).unwrap().door().is_some(), "the router is still asked");
+    wait(&mut link, failed);
+    assert_eq!(link.host_handle(SESSION).unwrap().door(), None);
 }
 
 /// A session on `bind`: the port it listens on, or why it got none.

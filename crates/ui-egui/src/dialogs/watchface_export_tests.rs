@@ -254,6 +254,51 @@ fn real_pair_session() -> (Session, NodeId, NodeId) {
     s.docs[s.active] = ds;
     (s, a, b)
 }
+
+fn assert_watchface_resource(mode: &str, name: &str, item: &serde_json::Value) {
+    let kind = item["role"].as_str().unwrap();
+    if kind == "background" {
+        assert_eq!(name, format!("{mode}/background.png"));
+        assert!(item["value"].is_null());
+        assert_eq!(item["samples"], 1440);
+        assert_eq!(item["x"], 0);
+        assert_eq!(item["y"], 0);
+        assert_eq!(item["width"], 466);
+        assert_eq!(item["height"], 466);
+        assert_eq!(item["opaque_cell"], false);
+    } else {
+        let slot = ["hour_high", "hour_low", "colon", "minute_high", "minute_low"].iter().position(|&k| k == kind).unwrap();
+        let value = item["value"].as_u64().unwrap();
+        assert!(value < [3, 10, 1, 6, 10][slot]);
+        let count = match slot {
+            0 => {
+                if value < 2 {
+                    600
+                } else {
+                    240
+                }
+            }
+            1 => {
+                if value < 4 {
+                    180
+                } else {
+                    120
+                }
+            }
+            2 => 1440,
+            3 => 240,
+            _ => 144,
+        };
+        assert_eq!(item["samples"], count);
+        assert_eq!(name, format!("{mode}/{kind}/{value:02}.png"));
+        assert_eq!(item["x"], 172 + slot as u64 * 24);
+        assert_eq!(item["y"], 195);
+        assert_eq!(item["width"], 24);
+        assert_eq!(item["height"], 76);
+        assert_eq!(item["opaque_cell"], true);
+    }
+}
+
 #[test]
 #[ignore = "Exact installed Liberation Mono; actual native 2880-minute background worker to picker ZIP"]
 fn native_ui_worker_rendered_2880_minutes_then_writes_verified_archive() {
@@ -312,47 +357,7 @@ fn native_ui_worker_rendered_2880_minutes_then_writes_verified_archive() {
         for item in items {
             let name = item["path"].as_str().unwrap();
             assert!(expected.insert(name.to_string()));
-            let kind = item["role"].as_str().unwrap();
-            if kind == "background" {
-                assert_eq!(name, format!("{mode}/background.png"));
-                assert!(item["value"].is_null());
-                assert_eq!(item["samples"], 1440);
-                assert_eq!(item["x"], 0);
-                assert_eq!(item["y"], 0);
-                assert_eq!(item["width"], 466);
-                assert_eq!(item["height"], 466);
-                assert_eq!(item["opaque_cell"], false);
-            } else {
-                let slot = ["hour_high", "hour_low", "colon", "minute_high", "minute_low"].iter().position(|&k| k == kind).unwrap();
-                let value = item["value"].as_u64().unwrap();
-                assert!(value < [3, 10, 1, 6, 10][slot]);
-                let count = match slot {
-                    0 => {
-                        if value < 2 {
-                            600
-                        } else {
-                            240
-                        }
-                    }
-                    1 => {
-                        if value < 4 {
-                            180
-                        } else {
-                            120
-                        }
-                    }
-                    2 => 1440,
-                    3 => 240,
-                    _ => 144,
-                };
-                assert_eq!(item["samples"], count);
-                assert_eq!(name, format!("{mode}/{kind}/{value:02}.png"));
-                assert_eq!(item["x"], 172 + slot as u64 * 24);
-                assert_eq!(item["y"], 195);
-                assert_eq!(item["width"], 24);
-                assert_eq!(item["height"], 76);
-                assert_eq!(item["opaque_cell"], true);
-            }
+            assert_watchface_resource(mode, name, item);
             let mut data = Vec::new();
             zip.by_name(name).unwrap().read_to_end(&mut data).unwrap();
             assert_eq!(item["bytes"], data.len());
@@ -640,3 +645,25 @@ fn inactive_origin_explicitly_switched_away_and_back_invalidates_export() {
     poll(&mut app);
     assert!(app.watchface_export.is_none());
 }
+
+#[test]
+fn suggest_cells_requires_explicit_assignment_and_has_an_accessible_action() {
+    let (s, a, _) = session();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    assert!(begin(&mut u.app));
+    u.ctx.enable_accesskit();
+    let has_action = |u: &mut crate::layers_drag_tests::Ui| {
+        (0..4).any(|_| {
+            u.frame_output(vec![]).platform_output.accesskit_update.is_some_and(|update| {
+                update.nodes.into_iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Suggest cells"))
+            })
+        })
+    };
+    assert!(!has_action(&mut u));
+    let Some(Phase::Setup(setup)) = u.app.watchface_export.as_mut().map(|s| &mut s.phase) else { panic!() };
+    setup.assign_active(a).unwrap();
+    assert!(has_action(&mut u), "missing Suggest cells button after explicit assignment");
+}
+
+#[path = "watchface_cells_tests.rs"]
+mod cells;
