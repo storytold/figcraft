@@ -107,12 +107,24 @@ fn snap_lines_are_bounded_across_a_frames_grids() {
 }
 
 #[test]
-fn one_layout_operation_has_a_bounded_number_of_frame_layouts() {
-    // Re-entering without end (what nested wrapping parents do between them) stops, and the next
-    // operation gets its allowance back.
-    let outer = super::Nested::enter().expect("the first layout of an operation runs");
-    let stopped = (0..=super::MAX_FRAME_LAYOUTS).any(|_| super::Nested::enter().is_none());
-    assert!(stopped);
-    drop(outer);
-    assert!(super::Nested::enter().is_some());
+fn an_absolute_child_follows_the_last_admitted_frame_resize() {
+    let (mut d, root, frames) = stretching_frames(2);
+    let (child, absolute) = (frames[0], frames[1]);
+    for id in [root, child] {
+        d.get_mut(id).unwrap().layout = Some(AutoLayout { padding: [0.0; 4], ..Default::default() });
+    }
+    d.get_mut(child).unwrap().child_layout.sizing_h = Sizing::Fill;
+    d.get_mut(absolute).unwrap().child_layout.absolute = true;
+    set_size(&mut d, root, 200.0, 100.0);
+    with_layout_budget(|| {
+        FRAMES_LEFT.set(Some(1));
+        layout_up(&mut d, root, &NoMeasure);
+        assert_eq!(width(&d, child), 200.0);
+        assert_eq!(width(&d, absolute), 200.0);
+        set_size(&mut d, root, 400.0, 100.0);
+        layout_page(&mut d, root, &NoMeasure);
+        assert_eq!(width(&d, child), 200.0);
+    });
+    layout_page(&mut d, root, &NoMeasure);
+    assert_eq!(width(&d, absolute), 400.0);
 }

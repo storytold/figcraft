@@ -202,7 +202,7 @@ fn load_sketch(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loade
         platform_tracking(&mut doc);
         sketch_line_heights(&mut doc);
         link_instances(&mut doc, false);
-        reflow_overridden_text(&mut doc);
+        figcraft_layout::with_layout_budget(|| reflow_overridden_text(&mut doc));
         figcraft_format::Loaded { issues: warnings, ..doc.into() }
     }))
 }

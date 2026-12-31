@@ -34,7 +34,30 @@ const MAX_FRAME_LAYOUTS: usize = 4_000_000;
 
 thread_local! {
     static NESTING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static LAID_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FRAMES_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+struct FrameBudget;
+
+impl FrameBudget {
+    fn start() -> Option<Self> {
+        FRAMES_LEFT.get().is_none().then(|| {
+            FRAMES_LEFT.set(Some(MAX_FRAME_LAYOUTS));
+            Self
+        })
+    }
+}
+
+impl Drop for FrameBudget {
+    fn drop(&mut self) {
+        FRAMES_LEFT.set(None);
+    }
+}
+
+/// Share the frame allowance across the layout calls in one operation.
+pub fn with_layout_budget(f: impl FnOnce()) {
+    let _budget = FrameBudget::start();
+    f();
 }
 
 /// One level of nested layout calls, released when dropped.
@@ -43,16 +66,6 @@ struct Nested;
 impl Nested {
     /// Enter one more level; `None` when [`MAX_NESTING`] are in progress.
     fn enter() -> Option<Self> {
-        // The outermost call starts a new operation, with its own allowance.
-        if NESTING.with(std::cell::Cell::get) == 0 {
-            LAID_OUT.with(|c| c.set(0));
-        }
-        if LAID_OUT.with(|c| {
-            c.set(c.get().saturating_add(1));
-            c.get() > MAX_FRAME_LAYOUTS
-        }) {
-            return None;
-        }
         NESTING.with(|n| (n.get() < MAX_NESTING).then(|| n.set(n.get() + 1)).map(|()| Self))
     }
 }
@@ -185,6 +198,7 @@ pub fn set_size(doc: &mut Document, id: NodeId, w: f64, h: f64) {
 
 /// Lay out every auto layout frame on a page (children before parents).
 pub fn layout_page(doc: &mut Document, page: NodeId, m: &dyn Measure) {
+    let _budget = FrameBudget::start();
     let order = doc.subtree(page);
     for id in order.into_iter().rev() {
         if doc.node(id).is_some_and(|n| n.layout.is_some() && n.kind.is_frame_like()) {
@@ -195,6 +209,7 @@ pub fn layout_page(doc: &mut Document, page: NodeId, m: &dyn Measure) {
 
 /// Lay out the ancestors of `id` that are auto layout frames (innermost first), and `id` itself.
 pub fn layout_up(doc: &mut Document, id: NodeId, m: &dyn Measure) {
+    let _budget = FrameBudget::start();
     let mut chain = vec![id];
     chain.extend(doc.ancestors(id));
     for c in chain {
@@ -710,9 +725,13 @@ fn distribute_flow_lines(items: &mut [Item], lines: &[Vec<usize>], inner_main: f
 
 /// Lay out one auto layout frame's children and size the frame if it hugs.
 pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
+    let _budget = FrameBudget::start();
     let Some(_nested) = Nested::enter() else { return };
     let Some(f) = doc.node(frame) else { return };
-    let Some(al) = f.layout.clone() else { return };
+    let Some(al) = f.layout.as_ref() else { return };
+    let Some(left) = FRAMES_LEFT.get().and_then(|n| n.checked_sub(1)) else { return };
+    FRAMES_LEFT.set(Some(left));
+    let al = al.clone();
     let horizontal = matches!(al.mode, LayoutMode::Horizontal);
     let (hug_w, hug_h) = (f.child_layout.sizing_h == Sizing::Hug, f.child_layout.sizing_v == Sizing::Hug);
     let (ow, oh) = (f.width, f.height);
