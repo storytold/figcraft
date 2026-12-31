@@ -209,6 +209,45 @@ fn line_tolerance_precedes_a_filled_shape_beneath_it() {
 }
 
 #[test]
+fn vector_stroke_tolerance_precedes_a_filled_shape_beneath_it() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    d.create(p, NodeKind::Rectangle, "Background", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let network = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0)], false);
+    let vector = d.create(p, NodeKind::Vector { network: network.into() }, "Vector", 40.0, 40.0, 20.0, 1.0).unwrap();
+    let node = d.get_mut(vector).unwrap();
+    node.fills.clear();
+    node.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+
+    assert_eq!(d.hit_test(p, Point::new(50.0, 44.0), 2.0, None), Some(vector));
+}
+
+#[test]
+fn frame_exact_coverage_beats_tolerant_non_line_children() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    d.create(p, NodeKind::Rectangle, "Background", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let frame = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.create(frame, NodeKind::Rectangle, "Child", 40.0, 40.0, 20.0, 20.0).unwrap();
+
+    assert_eq!(d.hit_test(p, Point::new(61.0, 50.0), 2.0, None), Some(frame));
+}
+
+#[test]
+fn tolerant_line_only_overrides_a_stroked_fill_away_from_its_stroke() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let fill = d.create(p, NodeKind::Rectangle, "Stroked fill", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let fill_node = d.get_mut(fill).unwrap();
+    fill_node.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    fill_node.stroke.weight = 4.0;
+    let line = d.create(p, NodeKind::Line, "Line", 40.0, 5.0, 20.0, 1.0).unwrap();
+
+    assert_eq!(d.hit_test(p, Point::new(50.0, 1.0), 2.0, None), Some(fill));
+    assert_eq!(d.hit_test(p, Point::new(50.0, 10.0), 2.0, None), Some(line));
+}
+
+#[test]
 fn exact_thin_fill_and_stroke_precede_line_tolerance() {
     let mut d = Document::new("x");
     let p = page(&d);
@@ -242,6 +281,45 @@ fn nested_outline_hit_ignores_sibling_mask_coverage() {
     let rect = d.create(frame, NodeKind::Rectangle, "Rect", 10.0, 0.0, 20.0, 20.0).unwrap();
 
     assert_eq!(geometry::hit_outlines(&d, p, Point::new(70.1, 10.0), 0.25, None, Default::default()), Some(rect));
+}
+
+#[test]
+fn stroke_alignment_hit_reach_stays_on_the_painted_side() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let rect = d.create(p, NodeKind::Rectangle, "Rect", 10.0, 10.0, 20.0, 20.0).unwrap();
+    let node = d.get_mut(rect).unwrap();
+    node.fills.clear();
+    node.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    node.stroke.weight = 10.0;
+
+    node.stroke.align = StrokeAlign::Inside;
+    assert_eq!(d.hit_test(p, Point::new(12.0, 20.0), 0.0, None), Some(rect));
+    assert_eq!(d.hit_test(p, Point::new(9.0, 20.0), 0.0, None), None);
+
+    d.get_mut(rect).unwrap().stroke.align = StrokeAlign::Center;
+    assert_eq!(d.hit_test(p, Point::new(7.0, 20.0), 0.0, None), Some(rect));
+    assert_eq!(d.hit_test(p, Point::new(13.0, 20.0), 0.0, None), Some(rect));
+
+    d.get_mut(rect).unwrap().stroke.align = StrokeAlign::Outside;
+    assert_eq!(d.hit_test(p, Point::new(1.0, 20.0), 0.0, None), Some(rect));
+    assert_eq!(d.hit_test(p, Point::new(12.0, 20.0), 0.0, None), None);
+}
+
+#[test]
+fn inside_vector_stroke_hit_reach_stays_inside_its_path() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let network = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(20.0, 20.0), Point::new(0.0, 20.0)], true);
+    let vector = d.create(p, NodeKind::Vector { network: network.into() }, "Vector", 40.0, 10.0, 20.0, 20.0).unwrap();
+    let node = d.get_mut(vector).unwrap();
+    node.fills.clear();
+    node.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    node.stroke.weight = 10.0;
+    node.stroke.align = StrokeAlign::Inside;
+
+    assert_eq!(d.hit_test(p, Point::new(42.0, 20.0), 0.0, None), Some(vector));
+    assert_eq!(d.hit_test(p, Point::new(39.0, 20.0), 0.0, None), None);
 }
 
 #[test]

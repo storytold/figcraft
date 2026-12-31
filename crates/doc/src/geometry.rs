@@ -110,7 +110,7 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
             let path = net.stroke_path();
             let has_fill = net.regions.iter().any(|region| region.fills.as_deref().unwrap_or(&n.fills).iter().any(|paint| paint.visible));
             let stroke_only = n.has_visible_stroke() && !has_fill;
-            let stroke_reach = if n.has_visible_stroke() { stroke_outside_reach(n) } else { 0.0 };
+            let stroke_reach = if n.has_visible_stroke() { stroke_reach(n, net.fill_contains(lp)) } else { 0.0 };
             let reach = stroke_reach.max(if stroke_only { tol_l * STROKE_REACH } else { tol_l });
             path.bounding_box().inflate(reach, reach).contains(lp) && near_path(&path, lp, reach)
         }
@@ -141,7 +141,7 @@ fn hits_path(n: &Node, path: &BezPath, lp: Point, tol: f64, inside: bool, image:
     }
     // Only a stroke with nothing filled gets the wider band: a filled shape's edge keeps the plain one.
     let stroke_only = n.has_visible_stroke() && !filled;
-    let stroke_reach = if n.has_visible_stroke() { stroke_outside_reach(n) } else { 0.0 };
+    let stroke_reach = if n.has_visible_stroke() { stroke_reach(n, inside_stroke_path(n, path, lp)) } else { 0.0 };
     let reach = stroke_reach.max(if stroke_only { tol * STROKE_REACH } else { tol });
     if !path.bounding_box().inflate(reach, reach).contains(lp) {
         return false;
@@ -149,14 +149,24 @@ fn hits_path(n: &Node, path: &BezPath, lp: Point, tol: f64, inside: bool, image:
     near_path(path, lp, reach)
 }
 
-fn stroke_outside_reach(n: &Node) -> f64 {
+fn stroke_reach(n: &Node, inside: bool) -> f64 {
     let align = if is_closed(n) { n.stroke.align } else { StrokeAlign::Center };
-    let outside = match align {
-        StrokeAlign::Inside => 0.0,
-        StrokeAlign::Center => 0.5,
-        StrokeAlign::Outside => 1.0,
+    let portion = match (align, inside) {
+        (StrokeAlign::Inside, true) | (StrokeAlign::Outside, false) => 1.0,
+        (StrokeAlign::Center, _) => 0.5,
+        _ => 0.0,
     };
-    n.stroke.max_weight() * outside
+    n.stroke.max_weight() * portion
+}
+
+fn inside_stroke_path(n: &Node, path: &BezPath, lp: Point) -> bool {
+    if !is_closed(n) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Vector { network } => drawn_network(network, n.corners.smoothing).fill_contains(lp),
+        _ => path.winding(lp) != 0,
+    }
 }
 
 /// Whether `lp` is on one of `n`'s per-side borders, across its whole width. Where corners are
@@ -260,18 +270,56 @@ fn hit_is_exact(doc: &Document, id: NodeId, pt: Point, result: BoolResult, also:
         || also.is_some_and(|a| a.bounds) && on_box_edge(doc, id, n, pt, 0.0)
 }
 
-fn line_over_filled_shape(doc: &Document, line: NodeId, fill: NodeId, pt: Point, image: ImageCoverage) -> bool {
-    let Some(line_node) = doc.node(line).filter(|n| matches!(n.kind, NodeKind::Line) && n.has_visible_stroke()) else { return false };
+fn has_visible_fill(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Vector { network } => {
+            network.regions.iter().any(|region| region.fills.as_deref().unwrap_or(&n.fills).iter().any(|paint| paint.visible && paint.opacity > 0.0))
+        }
+        _ => n.fills.iter().any(|paint| paint.visible && paint.opacity > 0.0),
+    }
+}
+
+fn stroke_only_candidate(n: &Node) -> bool {
+    n.has_visible_stroke() && !has_visible_fill(n)
+}
+
+fn nearest_path_point(path: &BezPath, pt: Point) -> Option<(Point, f64)> {
+    use figcraft_geom::kurbo::{ParamCurve, ParamCurveNearest};
+    path.segments()
+        .map(|segment| {
+            let nearest = segment.nearest(pt, 0.01);
+            (segment.eval(nearest.t), nearest.distance_sq)
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+fn stroke_hits_exactly(doc: &Document, id: NodeId, n: &Node, pt: Point) -> bool {
+    if !n.has_visible_stroke() {
+        return false;
+    }
+    let world = doc.world_transform(id);
+    let local = world.inverse() * pt;
+    let Some(path) = stroke_geometry(n) else { return false };
+    let inside = inside_stroke_path(n, &path, local);
+    let reach = stroke_reach(n, inside);
+    hits_side_strokes(n, &path, local, 0.0)
+        || n.stroke.weight > 0.0 && path.bounding_box().inflate(reach, reach).contains(local) && near_path(&path, local, reach)
+}
+
+fn stroke_over_filled_shape(doc: &Document, stroke: NodeId, fill: NodeId, pt: Point, image: ImageCoverage) -> bool {
+    let Some(stroke_node) = doc.node(stroke).filter(|n| stroke_only_candidate(n)) else { return false };
     let Some(fill_node) = doc.node(fill) else { return false };
-    if fill_node.has_visible_stroke()
+    if !has_visible_fill(fill_node)
         || matches!(fill_node.kind, NodeKind::Rectangle)
             && (fill_node.width <= THIN_RECTANGLE_MAX_DIMENSION || fill_node.height <= THIN_RECTANGLE_MAX_DIMENSION)
-        || !fill_node.fills.iter().any(|paint| paint.visible && paint.opacity > 0.0)
+        || stroke_hits_exactly(doc, fill, fill_node, pt)
     {
         return false;
     }
-    let local = doc.world_transform(line).inverse() * pt;
-    let center = doc.world_transform(line) * Point::new(local.x.clamp(0.0, line_node.width), 0.0);
+    let stroke_xf = doc.world_transform(stroke);
+    let local = stroke_xf.inverse() * pt;
+    let Some((center, _)) = stroke_geometry(stroke_node).as_ref().and_then(|path| nearest_path_point(path, local)) else { return false };
+    let center = stroke_xf * center;
     hits_node_itself(doc, fill, fill_node, center, 0.0, false, image)
 }
 
@@ -289,7 +337,7 @@ fn hit_children(
 ) -> Option<Hit> {
     let p = doc.node(parent)?;
     let mut tolerant = None;
-    let mut tolerant_line = None;
+    let mut tolerant_stroke = None;
     for c in p.paint_order().rev() {
         let Some(hit) =
             hit_rec(doc, c, pt, tol, child_depth, result, also, opts, image).filter(|_| !respect_masks || !masked_out_by(doc, p, c, pt, result))
@@ -300,13 +348,13 @@ fn hit_children(
             return Some(hit);
         }
         if hit.exact {
-            if let Some(line) = tolerant_line.filter(|line: &Hit| line_over_filled_shape(doc, line.id, hit.id, pt, image)) {
-                return Some(line);
+            if let Some(stroke) = tolerant_stroke.filter(|stroke: &Hit| stroke_over_filled_shape(doc, stroke.id, hit.id, pt, image)) {
+                return Some(stroke);
             }
             return Some(hit);
         }
-        if doc.node(hit.id).is_some_and(|n| matches!(n.kind, NodeKind::Line)) {
-            tolerant_line.get_or_insert(hit);
+        if doc.node(hit.id).is_some_and(stroke_only_candidate) {
+            tolerant_stroke.get_or_insert(hit);
         }
         tolerant.get_or_insert(hit);
     }
@@ -547,6 +595,12 @@ fn hit_rec(
         }
     }
     if let Some(hit) = tolerant {
+        if n.kind.is_frame_like() && hit_is_exact(doc, id, pt, result, also, opts, image) {
+            if doc.node(hit.id).is_some_and(stroke_only_candidate) {
+                return Some(Hit { id: hit.id, exact: true });
+            }
+            return Some(Hit { id, exact: true });
+        }
         return Some(hit);
     }
     if in_result == Some(true)
