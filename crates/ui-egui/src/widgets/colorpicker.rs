@@ -183,10 +183,11 @@ pub fn range_fills(doc: &figcraft_doc::Document, id: NodeId, start: usize) -> Op
 }
 
 fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
-    let doc = app.session.doc().ok()?;
+    let ds = app.session.ds().ok()?;
+    // Show the document itself, not a live hover preview over it (e.g. blend menu hover).
+    let doc = ds.text_preview.as_deref().unwrap_or(&ds.doc);
     match target {
         PickerTarget::SelectionColor { targets, selection, document } => {
-            let ds = app.session.ds().ok()?;
             if ds.uid != *document || ds.selection != *selection {
                 return None;
             }
@@ -1941,9 +1942,9 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     } else if let PickerTarget::TextRange { id, start, .. } = &target {
         // An unfilled range needs a starting colour in the picker only.
         app.session
-            .doc()
+            .ds()
             .ok()
-            .and_then(|doc| range_fills(doc, *id, *start))
+            .and_then(|ds| range_fills(ds.text_preview.as_deref().unwrap_or(&ds.doc), *id, *start))
             .map(|fills| fills.into_iter().next().unwrap_or_else(|| Paint::solid(Color::BLACK)))
     } else {
         current_paint(app, &target)
@@ -3760,6 +3761,218 @@ mod tests {
         assert!(
             !u.app.session.doc().unwrap().node(id).unwrap().bound.contains_key("strokes/0/stops/0/color"),
             "detaching stroke stop 1 binding should remove it"
+        );
+    }
+
+    #[test]
+    fn blend_mode_hover_preview_keeps_saved_mode_checked() {
+        use crate::live_tests::{flat, has_text, text_center};
+        use egui::accesskit::{Role, Toggled};
+
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let mut paint = Paint::solid(Color::from_hex("#ff0000").unwrap());
+        paint.blend = BlendMode::Multiply;
+        write(&mut u.app, &target, &paint, false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let picker_rect = u.app.ui.picker_popover.as_ref().expect("picker popover").rect;
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let out = u.frame_output(vec![]);
+        let blend = out
+            .platform_output
+            .accesskit_update
+            .expect("an AccessKit update")
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                if n.role() == Role::Button && n.label() == Some("Blend mode: Multiply") {
+                    let b = n.bounds()?;
+                    let center = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+                    picker_rect.contains(center).then_some(center)
+                } else {
+                    None
+                }
+            })
+            .expect("Blend mode: Multiply button inside picker");
+        u.button(blend, true);
+        u.button(blend, false);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let screen = text_center(&flat(&u.frame_output(vec![]).shapes), "    Screen");
+        u.frame(vec![egui::Event::PointerMoved(screen)]);
+        u.frame(vec![egui::Event::PointerMoved(screen)]);
+        let out = u.frame_output(vec![egui::Event::PointerMoved(screen)]);
+        assert!(u.app.session.ds().unwrap().text_preview.is_some(), "hovering Screen should activate live preview");
+        assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().fills[0].blend, BlendMode::Screen, "live doc should preview Screen");
+        let shapes = flat(&out.shapes);
+        assert!(has_text(&shapes, "✓ Multiply"), "saved Multiply should remain checked during Screen hover preview");
+        assert!(!has_text(&shapes, "✓ Screen"), "hovered Screen preview should not appear checked");
+        let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        assert!(
+            nodes.iter().any(|(_, n)| n.label() == Some("Multiply") && n.toggled() == Some(Toggled::True)),
+            "saved Multiply menu item should stay checked in AccessKit"
+        );
+        assert!(
+            !nodes.iter().any(|(_, n)| n.label() == Some("Screen") && n.toggled() == Some(Toggled::True)),
+            "hovered Screen menu item should not be marked checked in AccessKit"
+        );
+        assert!(
+            nodes.iter().any(|(_, n)| {
+                n.role() == Role::Button
+                    && n.label() == Some("Blend mode: Multiply")
+                    && n.bounds().is_some_and(|b| picker_rect.contains(pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)))
+            }),
+            "blend button label should continue reflecting saved Multiply during hover preview"
+        );
+    }
+
+    #[test]
+    fn gradient_stop_non_zero_row_edits_removal_binding_and_stroke_swap() {
+        use egui::accesskit::Role;
+
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+        let blue = s.execute("variable.create", &json!({"collection": "Tokens", "name": "Blue", "type": "color", "value": "#0000ff"})).unwrap();
+        let green = s.execute("variable.create", &json!({"collection": "Tokens", "name": "Green", "type": "color", "value": "#00ff00"})).unwrap();
+        let blue_id = blue["id"].as_str().unwrap().to_string();
+        let green_id = green["id"].as_str().unwrap().to_string();
+
+        let mut u = Ui::new(s);
+        let fill_target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let grad = Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap());
+        let stop0_before = grad.stops[0];
+        write(&mut u.app, &fill_target, &Paint::gradient(grad), false);
+        u.app.ui.picker = Some(fill_target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+
+        let click = |u: &mut Ui, at| {
+            u.button(at, true);
+            u.button(at, false);
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+        };
+        let press_key = |u: &mut Ui, key: egui::Key| {
+            u.frame(vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            u.frame(vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            for _ in 0..2 {
+                u.frame(vec![]);
+            }
+        };
+
+        // Edit stop 2 (index 1) Position, Hex, and Opacity directly while leaving stop 1 intact.
+        let pos_at = u.ctx.read_response(Id::unique(("cp_stop_pos", 1usize)).with("field")).unwrap().rect.center();
+        click(&mut u, pos_at);
+        u.frame(vec![egui::Event::Text("75".to_string())]);
+        press_key(&mut u, egui::Key::Enter);
+
+        let hex_at = u.ctx.read_response(Id::unique(("cp_stop_hex", 1usize)).with("click")).unwrap().rect.center();
+        click(&mut u, hex_at);
+        u.frame(vec![egui::Event::Text("445566".to_string())]);
+        press_key(&mut u, egui::Key::Enter);
+
+        let alpha_at = u.ctx.read_response(Id::unique(("cp_stop_a", 1usize)).with("field")).unwrap().rect.center();
+        click(&mut u, alpha_at);
+        u.frame(vec![egui::Event::Text("40".to_string())]);
+        press_key(&mut u, egui::Key::Enter);
+
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert_eq!(g.stops[0].position, stop0_before.position, "stop 1 position should remain intact");
+        assert_eq!(g.stops[0].color, stop0_before.color, "stop 1 color should remain intact");
+        assert!((g.stops[1].position - 0.75).abs() < 1e-4, "expected stop 2 position 0.75, got {}", g.stops[1].position);
+        assert_eq!(g.stops[1].color.to_rgba8()[..3], [0x44, 0x55, 0x66], "expected stop 2 RGB #445566");
+        assert!((g.stops[1].color.a - 0.4).abs() < 0.02, "expected stop 2 alpha ~0.4, got {}", g.stops[1].color.a);
+
+        // Surviving fill stop binding shifts down when an earlier stop is removed and stays put when a later stop is removed.
+        let add = crate::panel_width_tests::control(&mut u, Role::Button, "Add stop").expect("Add stop");
+        click(&mut u, add);
+        u.app.session.execute("variable.bind", &json!({"ids": [id], "field": "fills/0/stops/1/color", "variable": blue_id})).unwrap();
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let rm1 = crate::panel_width_tests::control(&mut u, Role::Button, "Remove stop 1").expect("Remove stop 1");
+        click(&mut u, rm1);
+        let node = u.app.session.doc().unwrap().node(id).unwrap();
+        assert_eq!(node.bound.get("fills/0/stops/0/color").map(String::as_str), Some(blue_id.as_str()), "binding should shift to stop 0");
+        assert!(!node.bound.contains_key("fills/0/stops/1/color"), "old stop 1 binding slot should be cleared");
+
+        let add = crate::panel_width_tests::control(&mut u, Role::Button, "Add stop").expect("Add stop");
+        click(&mut u, add);
+        let rm3 = crate::panel_width_tests::control(&mut u, Role::Button, "Remove stop 3").expect("Remove stop 3");
+        click(&mut u, rm3);
+        let node = u.app.session.doc().unwrap().node(id).unwrap();
+        assert_eq!(
+            node.bound.get("fills/0/stops/0/color").map(String::as_str),
+            Some(blue_id.as_str()),
+            "binding on stop 0 should survive removing stop 3"
+        );
+
+        // Stroke gradient stop: bind to Blue, swap to Green via the bound chip, then detach.
+        u.app.session.execute("stroke.add", &json!({"ids": [id]})).unwrap();
+        let stroke_target = PickerTarget::Paint { fills: false, index: 0, ids: vec![id] };
+        let stroke_grad = Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap());
+        write(&mut u.app, &stroke_target, &Paint::gradient(stroke_grad), false);
+        u.app.ui.picker = Some(stroke_target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let sw = crate::panel_width_tests::control(&mut u, Role::Button, "Stop 1 color").expect("Stroke Stop 1 color");
+        click(&mut u, sw);
+        let row_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Stop 1 color");
+        u.frame(vec![egui::Event::PointerMoved(row_pos)]);
+        u.frame(vec![egui::Event::PointerMoved(row_pos)]);
+        let bind_stroke = u
+            .ctx
+            .read_response(Id::unique(("bind_button", "strokes/0/stops/0/color", &[id][..])))
+            .expect("Apply variable button for stroke stop")
+            .rect
+            .center();
+        click(&mut u, bind_stroke);
+        let blue_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Blue");
+        click(&mut u, blue_pos);
+        assert_eq!(
+            u.app.session.doc().unwrap().node(id).unwrap().bound.get("strokes/0/stops/0/color").map(String::as_str),
+            Some(blue_id.as_str()),
+            "stroke stop 1 should bind to Blue"
+        );
+        let blue_chip = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Blue");
+        click(&mut u, blue_chip);
+        let green_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Green");
+        click(&mut u, green_pos);
+        assert_eq!(
+            u.app.session.doc().unwrap().node(id).unwrap().bound.get("strokes/0/stops/0/color").map(String::as_str),
+            Some(green_id.as_str()),
+            "stroke stop 1 should swap from Blue to Green"
+        );
+        let green_chip = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Green");
+        u.frame(vec![egui::Event::PointerMoved(green_chip)]);
+        u.frame(vec![egui::Event::PointerMoved(green_chip)]);
+        let detach_stroke = u
+            .ctx
+            .read_response(Id::unique(("bound_chip", "strokes/0/stops/0/color", &[id][..])).with("detach"))
+            .expect("Detach stroke stop variable button")
+            .rect
+            .center();
+        click(&mut u, detach_stroke);
+        assert!(
+            !u.app.session.doc().unwrap().node(id).unwrap().bound.contains_key("strokes/0/stops/0/color"),
+            "detaching swapped stroke stop 1 binding should remove it"
         );
     }
 }
