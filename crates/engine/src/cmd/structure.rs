@@ -89,7 +89,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "vector.split",
             "Split vector",
-            "{ids?}  each vector made of pieces that share no point becomes one vector layer per piece, in its place and drawn as it was, gradient and image fills included; a hole stays with the shape around it (a shape inside the hole is a piece of its own), and pieces whose fills overlap or cross stay one. In an auto layout frame the pieces are grouped in the vector's place, keeping its sizing, limits and grid cell, so the frame doesn't move them apart (a vector that fills gets a frame without fill or clipping, its pieces scaling with it). Returns the resulting `ids`; refused when no selected vector has more than one piece. Layers inside instances are left alone",
+            "{ids?}  each vector made of pieces that share no point becomes one vector layer per piece, in its place and drawn as it was, gradient and image fills included; a hole stays with the shape around it (a shape inside the hole is a piece of its own), and pieces whose fills overlap or cross stay one. A vector that is one such shape with holes becomes the solid shape with each hole inside it as a filled shape on top. In an auto layout frame the pieces are grouped in the vector's place, keeping its sizing, limits and grid cell, so the frame doesn't move them apart (a vector that fills gets a frame without fill or clipping, its pieces scaling with it). Returns the resulting `ids`; refused when no selected vector has more than one piece or a hole. Layers inside instances are left alone",
             true,
             split_vector
         ),
@@ -719,7 +719,7 @@ fn append_flatten_part(
     );
 }
 
-/// Split each targeted vector into one vector layer per island (see `VectorNetwork::islands`). Every
+/// Split each targeted vector into one vector layer per piece ([`split_pieces`]). Every
 /// piece is a copy of the layer (fills, strokes, effects, name, place in the stack) holding its part
 /// of the network, its box fitted to that part, so nothing moves on screen.
 fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
@@ -731,7 +731,7 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
         let n = doc.get(id)?.clone();
         let pieces = match &n.kind {
             NodeKind::Vector { network } if !crate::assets::components::inside_instance(doc, id) => {
-                in_layer_paint_frame(network, n.width, n.height).islands()
+                split_pieces(&in_layer_paint_frame(network, n.width, n.height), &n.fills)
             }
             _ => Vec::new(),
         };
@@ -785,10 +785,28 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
         split_any = true;
     }
     if !split_any {
-        return Err(EngineError::Disabled("vector.split".into(), "select a vector made of separate pieces".into()));
+        return Err(EngineError::Disabled("vector.split".into(), "select a vector made of separate pieces, or one with a hole inside it".into()));
     }
     s.set_selection(out.clone());
     Ok(json!({"ids": out}))
+}
+
+/// The pieces a vector splits into: its islands or, for a single one, the shape and its holes.
+/// `layer_fills` paint the regions without fills of their own.
+fn split_pieces(network: &VectorNetwork, layer_fills: &[Paint]) -> Vec<VectorNetwork> {
+    let islands = network.islands(layer_fills);
+    if islands.len() > 1 { islands } else { network.without_holes(layer_fills) }
+}
+
+/// Turn the loops of two segments round: a region with a paint frame winds them the other way than one without.
+fn turn_loops_of_two_segments(net: &mut VectorNetwork) {
+    let segments: std::collections::BTreeSet<usize> =
+        net.regions.iter().flat_map(|r| &r.loops).filter(|lp| lp.len() == 2).flatten().copied().collect();
+    for i in segments {
+        if let Some(s) = net.segments.get_mut(i) {
+            *s = Segment { a: s.b, b: s.a, ta: s.tb, tb: s.ta };
+        }
+    }
 }
 
 /// `network` drawn the same, with every region painted in the frame of its layer's box
@@ -797,7 +815,8 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
 /// any asks for it); they become that one region first, as a region with a frame fills on its own.
 fn in_layer_paint_frame(network: &VectorNetwork, width: f64, height: f64) -> VectorNetwork {
     let mut net = network.clone();
-    if !net.regions.is_empty() && net.regions.iter().all(|r| r.fills.is_none() && r.paint_space.is_none()) {
+    if !net.regions.is_empty() && !net.fills_by_region() {
+        turn_loops_of_two_segments(&mut net);
         let winding = if net.regions.iter().any(|r| r.winding == WindingRule::EvenOdd) { WindingRule::EvenOdd } else { WindingRule::NonZero };
         let loops = std::mem::take(&mut net.regions).into_iter().flat_map(|r| r.loops).collect();
         net.regions = vec![Region { loops, winding, ..Default::default() }];
