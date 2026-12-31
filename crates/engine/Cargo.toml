@@ -8,6 +8,10 @@ description = "FigCraft engine: sessions, undo history, the command registry eve
 [lints]
 workspace = true
 
+[features]
+# `fonts::synthetic_font` for other crates' tests.
+test-support = []
+
 [dependencies]
 figcraft-geom = { workspace = true }
 figcraft-color = { workspace = true }
@@ -37,6 +41,8 @@ sha2 = { workspace = true }
 image = { workspace = true }
 regex = { workspace = true }
 deunicode = { workspace = true }
+unicode-script = { workspace = true }
+unicode-properties = { workspace = true }
 same-file = { workspace = true }
 web-time = "1.1.0"
 
@@ -62,6 +68,7 @@ wat = { workspace = true }
 craft-raw = { workspace = true }
 # Parses the Android layout XML the code tests generate (already in the tree through figcraft-vectordrawable).
 roxmltree = "0.21"
-# Read exported glyphs using a font bundled with the workspace.
+# Read exported glyphs using a font bundled with the workspace; the monochrome emoji font is a
+# face that has 😀 (the fallback character report).
 craft-pdf = { workspace = true, features = ["interpret"] }
-epaint_default_fonts = "0.37"
+epaint_default_fonts = { version = "0.37", features = ["monochrome_emoji_fonts"] }

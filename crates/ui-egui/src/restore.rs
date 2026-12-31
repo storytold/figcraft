@@ -625,7 +625,7 @@ fn apply(app: &mut FigApp, ctx: &Context, placed: Vec<Placed>) {
             crate::windows::take_tabs(app, id, &p.docs, p.front);
         }
     }
-    app.windows.focused = 0;
+    app.windows.set_focused(0);
     // A file opened since (`keep_front`) stays in front of the main window when others arrive.
     app.restore.shown = (0..placed.len())
         .map(|k| (k, app.windows.restored(k)))

@@ -78,6 +78,7 @@ const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("pref.showNewMasks", |p| p.show_new_masks),
     ("pref.highlightHover", |p| p.highlight_on_hover),
     ("pref.importAssetsAsGroups", |p| p.import_assets_as_groups),
+    ("pref.importAssetsAtZoom", |p| p.import_assets_at_zoom),
     ("pref.renameDuplicates", |p| p.rename_duplicates),
     ("pref.showDimensions", |p| p.show_dimensions),
     ("pref.numberKeysOpacity", |p| p.number_keys_opacity),
@@ -120,6 +121,17 @@ fn pixel_preview(s: &mut Session, p: &Value) -> Result<Value> {
     }
     v.pixel_preview = boolean(p, "on").unwrap_or(scale.is_some() || !v.pixel_preview);
     Ok(json!({"on": v.pixel_preview, "scale": v.pixel_scale}))
+}
+
+/// Fit the page unless the caller prefers a selection and there is one to fit.
+fn zoom_fit(s: &mut Session, prefer_selection: bool) -> Result<Value> {
+    let ds = s.ds_mut()?;
+    if !(prefer_selection && ds.zoom_to_selection())
+        && let Some(bounds) = ds.doc.page_content_bounds(ds.page)
+    {
+        ds.view.fit(bounds, 256.0);
+    }
+    Ok(json!({"zoom": ds.view.zoom}))
 }
 
 /// Zoom the active document to `z` about the view's centre, keeping that point in place.
@@ -406,13 +418,8 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("view.zoom100", "Zoom to 100%", "{}", false, |s, _| zoom_to(s, 1.0)),
         spec!("view.zoom50", "Zoom to 50%", "{}", false, |s, _| zoom_to(s, 0.5)),
         spec!("view.zoom200", "Zoom to 200%", "{}", false, |s, _| zoom_to(s, 2.0)),
-        spec!("view.zoomFit", "Zoom to fit", "{}", false, |s, _| {
-            let ds = s.ds_mut()?;
-            if let Some(b) = ds.doc.page_content_bounds(ds.page) {
-                ds.view.fit(b, 256.0);
-            }
-            Ok(json!({"zoom": ds.view.zoom}))
-        }),
+        spec!("view.zoomFit", "Zoom to fit", "{}", false, |s, _| zoom_fit(s, false)),
+        spec!("view.zoomSelectionOrFit", "Zoom to selection or fit", "{}", false, |s, _| zoom_fit(s, true)),
         spec!("view.zoomSelection", "Zoom to selection", "{}", false, |s, _| {
             let ds = s.ds_mut()?;
             ds.zoom_to_selection();
@@ -634,6 +641,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("pref.importAssetsAsGroups", "Import SVG assets as groups", "{on?}", false, |s, p| {
             kept_bool_pref(s, p, "pref.importAssetsAsGroups", |x| &mut x.import_assets_as_groups)
         }),
+        spec!(
+            "pref.importAssetsAtZoom",
+            "Scale imported assets to the zoom level",
+            "{on?}  images and SVGs that `file.import` adds, and an `svg` given to `edit.pasteReplace`, take their own size on the screen at the current zoom, so at 50% they are twice as large on the canvas; a given `width`, `drag` or `target` wins; off by default → {on}",
+            false,
+            |s, p| kept_bool_pref(s, p, "pref.importAssetsAtZoom", |x| &mut x.import_assets_at_zoom)
+        ),
         spec!("pref.renameDuplicates", "Rename duplicated layers", "{on?}", false, |s, p| pref(s, p, |x| &mut x.rename_duplicates)),
         spec!("pref.showDimensions", "Show dimensions on objects", "{on?}", false, |s, p| pref(s, p, |x| &mut x.show_dimensions)),
         spec!("pref.numberKeysOpacity", "Use number keys for opacity", "{on?}", false, |s, p| pref(s, p, |x| &mut x.number_keys_opacity)),

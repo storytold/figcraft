@@ -189,6 +189,7 @@ pub(crate) fn handle_input(
     // the save shortcuts.
     // The IME is observed once at the end of the pass; `FigApp::frame` marks this editor idle there.
     if typing || crate::a11y::field_focused(ctx) || app.ui.palette.is_some() || field_save.is_some() {
+        app.ui.pending_select_area = false;
         if app.ui.palette.is_none()
             && let Some(save) = field_save
         {
@@ -200,6 +201,7 @@ pub(crate) fn handle_input(
     // The open variant preview keeps the editor's keys off the file behind it (its own open state:
     // egui's modal layer is last frame's, which would drop an Undo right after Insert).
     if crate::assets_panel::previewing(ctx) {
+        app.ui.pending_select_area = false;
         return;
     }
     let events: Vec<Event> = ctx.input(|i| i.events.clone());
@@ -207,6 +209,7 @@ pub(crate) fn handle_input(
     // platform's IME off, which drops the composition (macOS then types plain letters).
     let editing = app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false);
     if editing {
+        app.ui.pending_select_area = false;
         text_keys(app, ctx, &events, ime_input);
         return;
     }
@@ -214,6 +217,7 @@ pub(crate) fn handle_input(
         return;
     }
     if app.simplify_freezes_points() {
+        app.ui.pending_select_area = false;
         // The dialog owns editing keys, even after a canvas pan. Keep canvas navigation available.
         for event in &events {
             if let Event::Key { key, physical_key, pressed: true, modifiers, repeat } = event
@@ -232,7 +236,15 @@ pub(crate) fn handle_input(
     let board = in_board(app);
     let paste_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command && cmd_binding(board, Key::V, *modifiers) == Some("edit.paste")));
     if paste.image || (paste_key && !paste_event) {
+        app.ui.pending_select_area = false;
         crate::menus::paste(app, None, None);
+    }
+    // Windows and X11 can emit a synthetic Space release (and modifier clear) before
+    // `WindowFocused(false)` in the same batch; cancel any deferred `select.area` before the loop
+    // so switching windows while holding Ctrl+Space never opens the selection box.
+    let lost_focus = events.iter().any(|e| matches!(e, Event::WindowFocused(false)));
+    if lost_focus {
+        app.ui.pending_select_area = false;
     }
     let now = ctx.input(|i| i.time);
     // The modifiers held at each event, and the command the last Cmd/Ctrl+C press ran (a repeat
@@ -243,13 +255,26 @@ pub(crate) fn handle_input(
     let mut last_key = None;
     for ev in &events {
         match ev {
-            Event::ModifiersChanged(m) => held = *m,
-            Event::WindowFocused(false) => held = Modifiers::NONE,
+            Event::ModifiersChanged(m) => {
+                held = *m;
+            }
+            Event::WindowFocused(false) => {
+                held = Modifiers::NONE;
+                app.ui.pending_select_area = false;
+            }
+            Event::PointerButton { pressed: true, .. } | Event::Copy | Event::Cut | Event::Paste(_) | Event::PasteImage(_) => {
+                app.ui.pending_select_area = false;
+            }
             // A key carries the modifiers held at it, with or without a modifier change event.
             Event::Key { key, pressed, repeat, modifiers, .. } => {
                 held = *modifiers;
                 if *pressed {
                     last_key = Some(*key);
+                    if *key != Key::Space {
+                        app.ui.pending_select_area = false;
+                    }
+                } else if *key == Key::Space && !lost_focus && std::mem::take(&mut app.ui.pending_select_area) {
+                    run_binding(app, "select.area");
                 }
                 if *key == Key::C && *pressed && !*repeat && modifiers.command {
                     c_ran = cmd_binding(board, Key::C, *modifiers);
@@ -566,7 +591,7 @@ pub fn run_binding(app: &mut FigApp, id: &str) {
                 return;
             }
             if let Err(e) = app.session.escape() {
-                app.toast(e.to_string());
+                app.toast_engine(&e);
             }
             app.ui.context_menu = None;
         }
@@ -672,7 +697,7 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
         Ok(true) => return true,
         Ok(false) => {}
         Err(e) => {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
             return true;
         }
     }
@@ -683,6 +708,13 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
         }
         if !repeat || matches!(b.id, "edit.undo" | "edit.redo" | "view.zoomIn" | "view.zoomOut") {
             if matches!(b.id, "edit.undo" | "edit.redo") && crate::selection_spacing::cancel(app, ctx) {
+                return true;
+            }
+            // On Windows/Linux, Ctrl+Space is bound to `select.area`, while holding Ctrl+Space and
+            // dragging on the canvas performs scrubby zoom. Defer `select.area` until release so a
+            // tap still opens the selection box and a drag zooms without opening it.
+            if b.id == "select.area" && key == Key::Space && m.command {
+                app.ui.pending_select_area = true;
                 return true;
             }
             run_binding(app, b.id);
@@ -927,7 +959,7 @@ fn enter_text(app: &mut FigApp) -> bool {
         Ok(true) => return true,
         Ok(false) => {}
         Err(e) => {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
             return true;
         }
     }
@@ -1037,7 +1069,7 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
 fn insert_text(app: &mut FigApp, ctx: &Context, t: &str) {
     let before = ime_stamp(app);
     if let Err(e) = figcraft_engine::textedit::insert(&mut app.session, t) {
-        app.toast(e.to_string());
+        app.toast_engine(&e);
     }
     if ime_stamp(app) != before {
         note_ime_application_change(app, ctx);
@@ -1064,7 +1096,7 @@ fn paste_text(app: &mut FigApp, ctx: &Context, t: &str, match_style: bool) {
     };
     let before = ime_stamp(app);
     if let Err(e) = figcraft_engine::textedit::insert_rich(&mut app.session, &copied) {
-        app.toast(e.to_string());
+        app.toast_engine(&e);
     }
     if ime_stamp(app) != before {
         note_ime_application_change(app, ctx);
@@ -1082,14 +1114,14 @@ fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent) {
                 Ok(ImeInsertion::Plain) => ime_receipt(app, ctx, before),
                 Ok(ImeInsertion::Transformed) => note_ime_application_change(app, ctx),
                 Ok(ImeInsertion::Nothing) => {}
-                Err(e) => app.toast(e.to_string()),
+                Err(e) => app.toast_engine(&e),
             }
         }
         // The composition shows inline at the caret; the document gets it on Commit.
         egui::ImeEvent::Preedit { text, active_range_chars } => {
             let cursor = active_range_chars.as_ref().map(|r| r.start);
             if let Err(e) = figcraft_engine::textedit::preedit(&mut app.session, text, cursor) {
-                app.toast(e.to_string());
+                app.toast_engine(&e);
             }
         }
         // An IME replacing text around the caret (0.37's incoming byte-counted deletion)
@@ -1099,7 +1131,7 @@ fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent) {
             match figcraft_engine::textedit::delete_surrounding_bytes(&mut app.session, *before_bytes, *after_bytes) {
                 Ok(true) => ime_receipt(app, ctx, before),
                 Ok(false) => {}
-                Err(e) => app.toast(e.to_string()),
+                Err(e) => app.toast_engine(&e),
             }
         }
         egui::ImeEvent::DeleteSurrounding { before_chars, after_chars } => {
@@ -1107,7 +1139,7 @@ fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent) {
             match figcraft_engine::textedit::delete_surrounding_chars(&mut app.session, *before_chars, *after_chars) {
                 Ok(true) => ime_receipt(app, ctx, before),
                 Ok(false) => {}
-                Err(e) => app.toast(e.to_string()),
+                Err(e) => app.toast_engine(&e),
             }
         }
         // Legacy Enabled/Disabled events were ignored by the original event dispatcher too.
@@ -1167,7 +1199,7 @@ fn text_key_event(app: &mut FigApp, ctx: &Context, key: Key, physical: Option<Ke
     let before = ime_stamp(app);
     let (word, line) = keymap::text_motion(platform(), name, mods(m));
     if let Err(e) = figcraft_engine::textedit::key(&mut app.session, name, m.shift, word, line) {
-        app.toast(e.to_string());
+        app.toast_engine(&e);
     }
     if ime_stamp(app) != before {
         note_ime_application_change(app, ctx);

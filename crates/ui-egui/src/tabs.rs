@@ -2,8 +2,10 @@
 //! the title bar: its empty space drags the window (double-click maximises), and it carries the
 //! window buttons; the window's edges resize it.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Color32, CornerRadius, Key, Modifiers, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use figcraft_doc::NodeId;
+use figcraft_engine::DocState;
 use figcraft_engine::tab_groups::{COLORS, MAX_NAME, TabGroups};
 use serde_json::json;
 
@@ -210,12 +212,12 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
             let lost = live_lost(app, d.uid);
             let dirty = d.is_dirty();
             let logical = tab_rects[slot];
-            let body_r = Rect::from_min_max(logical.min, pos2(logical.max.x - 32.0, logical.max.y));
+            let body_r = Rect::from_min_max(logical.min, pos2(logical.max.x - close_width(d), logical.max.y));
             let close_r = Rect::from_min_max(body_r.right_top(), logical.max);
             // Mirrored, the close button is at the tab's left.
             let (r, body_r, close_r) = (flip(logical), flip(body_r), flip(close_r));
             let resp = ui.interact(body_r, ui.scope_id().with(("tab", d.uid)), Sense::click_and_drag());
-            let cresp = ui.interact(close_r, ui.scope_id().with(("tabclose", d.uid)), Sense::click()).tip(tr("Close tab"));
+            let (close_hovered, closed) = close_button(ui, d, close_r, &resp);
             // Drops are placed among the tabs in their order, read from the strip's start.
             match tab_gesture(ui, &resp, rect, several) {
                 Some(TabGesture::Detach(p)) => detach = Some((i, Some(p))),
@@ -247,7 +249,8 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
                 branch: d.branch_of.is_some(),
                 rects: [r, close_r],
                 width: w,
-                state: [active, resp.hovered(), cresp.hovered(), dirty],
+                state: [active, resp.hovered(), close_hovered, dirty],
+                closable: !d.hosted,
                 live,
                 lost,
                 upload: upload.map(|(_, done)| done),
@@ -257,14 +260,11 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
                 picked,
             };
             paint_tab(ui, &t, &tab);
-            if cresp.clicked() {
+            if closed {
                 close = Some(i);
             }
             if resp.clicked() && close.is_none() && !picked_by_click(app, ui, &mut picks, &pickable, d.uid) {
                 switch = Some(i);
-            }
-            if resp.middle_clicked() {
-                close = Some(i);
             }
             x += w;
             ui.painter().line_segment([pos2(fx(x), rect.min.y + 10.0), pos2(fx(x), rect.max.y - 10.0)], Stroke::new(1.0, t.border));
@@ -503,7 +503,7 @@ fn tab_menu(ui: &mut Ui, resp: &egui::Response, rect: Rect, several: bool, group
             item(ui, tr("Open in new window"), TabMenuChoice::NewWindow);
         }
         item(ui, tr("Copy file ID"), TabMenuChoice::CopyId);
-        ui.separator();
+        ui.rule();
         let tabs = &grouping.targets;
         let new = if tabs.len() > 1 { tr("Add tabs to new group") } else { tr("Add tab to new group") };
         item(ui, new, TabMenuChoice::Group(("tabGroup.create", json!({"tabs": tabs}))));
@@ -712,13 +712,14 @@ fn group_menu(ui: &mut Ui, resp: &egui::Response, rect: Rect, view: &GroupView, 
 fn group_controls(ui: &mut Ui, view: &GroupView, t: &Tokens, draft_id: egui::Id) -> Option<(&'static str, serde_json::Value)> {
     let mut out = None;
     let mut name = ui.data(|d| d.get_temp::<String>(draft_id)).unwrap_or_else(|| view.name.clone());
+    // Keep the popup’s editor in its focus chain so arrow keys still reach the following rows.
     let field = ui.add(egui::TextEdit::singleline(&mut name).hint_text(tr("Group name")).char_limit(MAX_NAME).desired_width(180.0));
     crate::a11y::text(&field, tr("Group name"), &name);
     if field.changed() {
         out = Some(("tabGroup.set", json!({"group": view.id, "name": name})));
     }
     ui.data_mut(|d| d.insert_temp(draft_id, name));
-    ui.separator();
+    ui.rule();
     crate::right::submenu(ui, tr("Colour"), |ui| {
         for c in COLORS {
             let on = view.color == c;
@@ -1113,6 +1114,21 @@ fn tab_label(name: &str, branch_of: Option<&str>, live: Option<bool>) -> String 
     }
 }
 
+/// How wide the close button of `d`'s tab is. A file its page keeps has none.
+fn close_width(d: &DocState) -> f32 {
+    if d.hosted { 0.0 } else { 32.0 }
+}
+
+/// The close button of `d`'s tab in `r`: whether it is hovered, and whether the tab was closed with
+/// it or by a middle click on the tab itself, `body`.
+fn close_button(ui: &Ui, d: &DocState, r: Rect, body: &egui::Response) -> (bool, bool) {
+    if d.hosted {
+        return (false, false);
+    }
+    let button = ui.interact(r, ui.scope_id().with(("tabclose", d.uid)), Sense::click()).tip(tr("Close tab"));
+    (button.hovered(), button.clicked() || body.middle_clicked())
+}
+
 /// What to draw for one document tab.
 struct TabPaint<'a> {
     name: &'a str,
@@ -1123,6 +1139,7 @@ struct TabPaint<'a> {
     width: f32,
     /// [active, body hovered, close hovered, unsaved changes].
     state: [bool; 4],
+    closable: bool,
     /// In a live session: whether others get in.
     live: Option<bool>,
     /// Disconnected from its live session.
@@ -1148,6 +1165,7 @@ fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
         rects: [r, close_r],
         width: w,
         state: [active, hovered, close_hovered, dirty],
+        closable,
         live,
         lost,
         upload,
@@ -1216,7 +1234,7 @@ fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
     }
     let cr = Rect::from_center_size(close_r.center() + vec2(paint_r.min.x - r.min.x, 0.0), Vec2::splat(20.0));
     // The close target never overlaps the draggable body, including on inactive tabs.
-    if hovered || close_hovered || active {
+    if closable && (hovered || close_hovered || active) {
         if close_hovered {
             painter.rect_filled(cr, CornerRadius::same(4), t.pressed.linear_multiply(progress));
         }

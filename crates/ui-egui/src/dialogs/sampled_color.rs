@@ -3,6 +3,7 @@
 //! (`dialog.createFromColor`), which asks which to make, what to call it and (a variable) in which
 //! collection, then runs `style.create` or `variable.create`.
 
+use crate::controls::EditorUi as _;
 use egui::{Context, RichText};
 use figcraft_color::{Color, Paint};
 use serde_json::{Value, json};
@@ -100,7 +101,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
             if let Some(p) = &paint {
                 widgets::swatch(ui, p, 24.0);
             }
-            ui.label(RichText::new(s.color.trim_start_matches('#').to_uppercase()).color(t.text));
+            ui.caption(RichText::new(s.color.trim_start_matches('#').to_uppercase()).color(t.text));
         });
         ui.add_space(8.0);
         if widgets::radio(ui, !s.variable, tr("Style")) {

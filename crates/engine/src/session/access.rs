@@ -19,6 +19,11 @@ impl Session {
         )
     }
 
+    /// The file in front (a branch tab: its main file) is one its page keeps ([`DocState::hosted`]).
+    pub fn front_is_hosted(&self) -> bool {
+        self.docs.get(crate::branches::file_tab(self)).is_some_and(|d| d.hosted)
+    }
+
     /// Lets the UI distinguish explicit file selection from temporary request routing.
     pub fn document_selection_revision(&self) -> u64 {
         self.document_selection_revision
@@ -100,15 +105,27 @@ impl Session {
     pub fn set_selection(&mut self, ids: Vec<NodeId>) {
         let Ok(ds) = self.ds_mut() else { return };
         let moved = ds.selection != ids;
-        ds.selection = ids;
+        let previous = std::mem::replace(&mut ds.selection, ids);
         ds.clean_selection();
+        if ds.selection != previous {
+            ds.note_layer_selection_change();
+        }
         ds.revision += 1;
         // A table cell picked with a click lasts only while the selection stays put.
         if moved {
-            self.tool.table_cell = None;
+            self.tool.table_pick = Default::default();
             // Selecting something else on the canvas (no command runs) ends the way back too.
             self.drop_return_point_on_reselect();
         }
+    }
+
+    /// Select the second of each pair where the first was selected (a layer that was wrapped).
+    pub(crate) fn select_instead(&mut self, pairs: &[(NodeId, NodeId)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        let ids = self.selection().into_iter().map(|id| pairs.iter().find(|(old, _)| *old == id).map_or(id, |(_, new)| *new)).collect();
+        self.set_selection(ids);
     }
 
     pub fn page(&self) -> Result<NodeId> {

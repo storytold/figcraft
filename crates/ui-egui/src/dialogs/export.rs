@@ -2,6 +2,7 @@ use super::{
     Align2, Context, CornerRadius, ExportFormat, ExportSetting, ExportSize, FigApp, Path, RichText, Sense, Stroke, Tokens, Value, export_files,
     export_jobs, export_layers, exportable_layers, json, regular, save_one, suggested_name, tr, tr_noop, trf, trn, vec2, window,
 };
+use crate::controls::EditorUi as _;
 
 /// A `.fig` Save as result is an export; only native saves report that the document was saved
 /// (and when its font record may be incomplete).
@@ -97,6 +98,8 @@ fn csv_exported(app: &mut FigApp, result: &Value) {
 enum ExportChoice {
     /// Every layer with export settings, with those settings.
     Layers,
+    #[cfg(not(target_arch = "wasm32"))]
+    Watchface,
     /// The layers together as one file.
     Once(ExportSetting),
     /// The layers as PNGs in an app project's folders (`file.exportLayers {layout}`, #1689).
@@ -130,6 +133,8 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
         return;
     };
     let (doc, page) = (ds.doc.clone(), ds.page);
+    #[cfg(not(target_arch = "wasm32"))]
+    let watchface_pair = ds.selection.len() == 2 && ds.doc.kind.is_design() && !app.services.downloads();
     let board = figcraft_engine::board::is_board(&doc);
     let animated = !figcraft_doc::anim::motion::animated_nodes(&doc, page).is_empty();
     // The one selected layer, when it is a top-level frame whose animation plays: a video of it alone.
@@ -159,7 +164,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
         super::scrolling_body(ui, |ui| {
             ui.set_width(320.0);
             let caption = |ui: &mut egui::Ui, s: &str| {
-                ui.label(RichText::new(s).font(regular(11.0)).color(t.text_secondary));
+                ui.caption(RichText::new(s).font(regular(11.0)).color(t.text_secondary));
             };
             let divider = |ui: &mut egui::Ui| {
                 ui.add_space(10.0);
@@ -180,11 +185,22 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
                 }
             };
             let row = |ui: &mut egui::Ui, label: &str| row_tip(ui, label, None);
+            #[cfg(not(target_arch = "wasm32"))]
+            if watchface_pair {
+                if row_tip(
+                    ui,
+                    tr("Watchface resource ZIP (HWHD09)"),
+                    Some(tr("Two explicitly assigned 466 × 466 frames; native reference ZIP, not HWT")),
+                ) {
+                    choice = Some(ExportChoice::Watchface);
+                }
+                divider(ui);
+            }
             if !jobs.is_empty() {
                 caption(ui, tr("With the layers' export settings"));
                 const SHOWN: usize = 6;
                 for j in jobs.iter().take(SHOWN) {
-                    ui.label(RichText::new(&j.file).font(regular(12.0)).color(t.text));
+                    ui.caption(RichText::new(&j.file).font(regular(12.0)).color(t.text));
                 }
                 if jobs.len() > SHOWN {
                     caption(ui, &trn("and {n} more", jobs.len() - SHOWN, &[]));
@@ -274,8 +290,15 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
             );
         })
     });
-    let close = choice.is_some() || !open;
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut close = choice.is_some() || !open;
     match choice {
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(ExportChoice::Watchface) => {
+            if !super::watchface_export::begin(app) {
+                close = !open;
+            }
+        }
         Some(ExportChoice::Layers) => export_layers(app, &with_settings, false),
         Some(ExportChoice::Once(s)) if !ids.is_empty() => save_one(app, &ids, &s, &suggested_name(&doc, &ids, &s, "Export")),
         Some(ExportChoice::App(layout)) if !ids.is_empty() => export_files(app, json!({"ids": ids, "layout": layout})),

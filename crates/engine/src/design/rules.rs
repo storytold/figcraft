@@ -113,6 +113,19 @@ pub(crate) const RULES: &[Rule] = &[
         fixable: false,
         description: "A fixed-size auto layout frame clips children that overflow it, so they are invisible",
     },
+    Rule {
+        id: "layout.text-outside",
+        severity: Severity::High,
+        fixable: false,
+        description: "A text layer runs past the edge of the frame it is in, so it is cut off or spills over",
+    },
+    Rule { id: "layout.text-overlap", severity: Severity::High, fixable: false, description: "Two visible text layers overlap, so neither reads" },
+    Rule {
+        id: "layout.broken-word",
+        severity: Severity::Medium,
+        fixable: false,
+        description: "A word is wider than its text box, so a line breaks in the middle of it without a hyphen",
+    },
 ];
 
 pub(crate) fn rule(id: &str) -> Option<&'static Rule> {
@@ -126,7 +139,16 @@ pub(crate) fn enabled(id: &str, preset: DesignPreset) -> bool {
         DesignPreset::Recommended => !matches!(id, "color.accents" | "layout.no-auto-layout"),
         DesignPreset::Strict => true,
         DesignPreset::Accessibility => {
-            matches!(id, "color.contrast" | "color.gradient-text" | "type.too-small" | "layout.text-overflow" | "layout.clipped")
+            matches!(
+                id,
+                "color.contrast"
+                    | "color.gradient-text"
+                    | "type.too-small"
+                    | "layout.text-overflow"
+                    | "layout.clipped"
+                    | "layout.text-outside"
+                    | "layout.text-overlap"
+            )
         }
     }
 }

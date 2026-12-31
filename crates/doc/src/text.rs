@@ -5,6 +5,12 @@ use std::ops::Range;
 use figcraft_color::{Color, Paint};
 use serde::{Deserialize, Serialize};
 
+/// The largest size text is drawn at: the largest one to type in, 5000, imported at 2 % zoom at its size on the screen.
+pub const MAX_DRAWN_SIZE: f64 = 250_000.0;
+
+/// The smallest: far below what the deepest zoom shows.
+pub const MIN_DRAWN_SIZE: f64 = 1e-3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "unit", content = "value", rename_all = "camelCase")]
 #[derive(Default)]
@@ -142,6 +148,8 @@ impl TextCase {
     /// Like [`apply_after`](Self::apply_after), also given the char `before` `prev`: an apostrophe
     /// only continues a word when a letter or digit precedes it.
     pub fn apply_between(self, s: &str, before: Option<char>, prev: Option<char>) -> String {
+        // A soft hyphen is inside its word: the char before it counts.
+        let (before, prev) = if prev == Some(SOFT_HYPHEN) { (None, before) } else { (before, prev) };
         let continues = prev.is_some_and(|c| is_word_char(c) && (c.is_alphanumeric() || before.is_some_and(char::is_alphanumeric)));
         self.apply_impl(s, prev, continues)
     }
@@ -157,6 +165,10 @@ impl TextCase {
                 let mut start = !in_word;
                 let mut last = prev;
                 for ch in s.chars() {
+                    if ch == SOFT_HYPHEN {
+                        out.push(ch);
+                        continue;
+                    }
                     if start && ch.is_alphanumeric() {
                         out.extend(ch.to_uppercase());
                         start = false;
@@ -182,6 +194,9 @@ impl TextCase {
         prev.is_none_or(|c| !is_word_char(c))
     }
 }
+
+/// The soft hyphen, which marks where a word may break and draws nothing inside it.
+const SOFT_HYPHEN: char = '\u{AD}';
 
 /// Letters, digits, combining marks and apostrophes continue a word (so "don't" stays "Don't"
 /// and decomposed accents stay inside their word).
@@ -886,7 +901,7 @@ impl TextData {
 
     /// The largest font size used (capped like layout caps it).
     fn max_size(&self) -> f64 {
-        self.spans().iter().map(|(_, _, s)| s.font_size).filter(|v| v.is_finite()).fold(0.0, f64::max).min(5000.0)
+        self.spans().iter().map(|(_, _, s)| s.font_size).filter(|v| v.is_finite()).fold(0.0, f64::max).min(MAX_DRAWN_SIZE)
     }
 
     pub fn char_count(&self) -> usize {
@@ -1670,6 +1685,8 @@ mod title_case_tests {
         assert_eq!(TextCase::Title.apply_between("hello", None, Some('\'')), "Hello");
         assert_eq!(TextCase::Title.apply_between("t", Some('n'), Some('\'')), "t");
         assert_eq!(TextCase::Title.apply_between("t", Some(' '), Some('\u{2019}')), "T");
+        assert_eq!(TextCase::Title.apply("donau\u{AD}dampf"), "Donau\u{AD}dampf", "a soft hyphen is inside its word");
+        assert_eq!(TextCase::Title.apply_between("dampf", Some('u'), Some('\u{AD}')), "dampf");
     }
 
     #[test]

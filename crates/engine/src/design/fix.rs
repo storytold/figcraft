@@ -11,7 +11,7 @@ use figcraft_color::{Color, PaintKind};
 use figcraft_doc::{DesignPreset, Document, EffectKind, LayoutMode, LetterSpacing, Node, NodeId, NodeKind, TextData, TextStyle};
 use serde_json::{Value, json};
 
-use super::audit::{Report, Settings, backdrop, collect, is_colored_shadow, is_glow, text_color};
+use super::audit::{Report, Settings, backdrop, collect, is_colored_shadow, is_glow, text_color, unchecked};
 
 /// Fix what `roots` made fixable among `filter`'s rules. With `exact_ids`, only findings on those
 /// layers are repaired, not findings on their descendants. The walk stops at `max_nodes` nodes.
@@ -95,6 +95,8 @@ fn tally(report: &Report, settings: &Settings) -> Value {
         "counts": {"high": counts[2], "medium": counts[1], "low": counts[0]},
         "nodes": report.nodes,
         "findings": shown.len(),
+        // Rules a cap left partly unmeasured: the counts and score cover only what was measured.
+        "unchecked": unchecked(report, settings),
     })
 }
 

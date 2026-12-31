@@ -24,14 +24,18 @@ fn tgz(files: &[(&str, &str)]) -> Vec<u8> {
 
 #[test]
 fn archive_paths_map_to_variants_and_names_and_nothing_else_gets_out() {
-    let [phosphor, bootstrap, hugeicons] = &LIBRARIES;
+    let [phosphor, bootstrap, hugeicons, tabler, lucide] = &LIBRARIES;
     assert_eq!((phosphor.place)("package/assets/regular/star.svg").as_deref(), Some("regular/star.svg"));
     assert_eq!((phosphor.place)("package/assets/bold/star-four-bold.svg").as_deref(), Some("bold/star-four.svg"));
     assert_eq!((bootstrap.place)("package/icons/heart.svg").as_deref(), Some("regular/heart.svg"));
     assert_eq!((bootstrap.place)("package/icons/heart-fill.svg").as_deref(), Some("fill/heart.svg"));
     assert_eq!((hugeicons.place)("package/dist/esm/ArrowDownAZIcon.js").as_deref(), Some("regular/arrow-down-az.svg"));
     assert_eq!((hugeicons.place)("package/dist/esm/Grid2x2Icon.js").as_deref(), Some("regular/grid-2x2.svg"));
+    assert_eq!((tabler.place)("package/icons/filled/mail.svg").as_deref(), Some("fill/mail.svg"));
+    assert_eq!((lucide.place)("package/icons/mail.svg").as_deref(), Some("regular/mail.svg"));
     for outside in [
+        "package/icons/filled/sub/mail.svg",
+        "package/icons/outline/../mail.svg",
         "package/assets/bold/../../evil-bold.svg",
         "package/assets/heavy/star-heavy.svg",
         "package/assets/bold/star.svg",
@@ -44,6 +48,32 @@ fn archive_paths_map_to_variants_and_names_and_nothing_else_gets_out() {
         "package/dist/cjs/StarIcon.js",
     ] {
         assert!(LIBRARIES.iter().all(|lib| (lib.place)(outside).is_none()), "{outside}");
+    }
+}
+
+#[test]
+fn svg_packs_keep_style_folders_separate_and_literal_fill_suffixes_intact() {
+    let tabler = super::library("tabler").unwrap();
+    let lucide = super::library("lucide").unwrap();
+    let archive = tgz(&[
+        ("package/LICENSE", "test licence"),
+        ("package/icons/outline/box.svg", SQUARE),
+        ("package/icons/filled/box.svg", SQUARE),
+        ("package/categories/outline/Shapes/box.svg", SQUARE),
+        ("package/icons/unknown/box.svg", SQUARE),
+        ("package/icons/paint-fill.svg", SQUARE),
+        ("package/font/sprite.svg", SQUARE),
+    ]);
+    let folder = dir().unwrap();
+    assert_eq!(unpack(tabler, &archive, &folder), Ok(2));
+    assert_eq!(unpack(lucide, &archive, &folder), Ok(1));
+    let mut s = Session::new();
+    for (library, variant, name) in [("tabler", "regular", "box"), ("tabler", "fill", "box"), ("lucide", "regular", "paint-fill")] {
+        let p = json!({"library": library, "variant": variant});
+        let found = s.execute("icons.search", &p).unwrap();
+        assert_eq!(found["icons"], json!([{"library": library, "variant": variant, "name": name}]));
+        let inserted = s.execute("icons.insert", &found["icons"][0]).unwrap();
+        assert_eq!(json!(s.selection()), json!([inserted["id"]]));
     }
 }
 

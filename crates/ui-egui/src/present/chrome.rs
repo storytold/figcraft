@@ -1,10 +1,10 @@
 use super::layout::{Chrome, FULL, Place};
 use super::player::player;
-use super::scroll::page_settings;
 use super::{
     Align2, Color32, CornerRadius, Document, Easing, FigApp, HashSet, Icon, Id, NodeId, Pos2, PresentScale, Presenter, PrototypeSettings, Rect,
     Sense, Stroke, Tokens, Transition, Ui, icons, json, pos2, regular, tr, vec2, widgets,
 };
+use crate::controls::EditorUi as _;
 use crate::{TitleBar, tabs};
 
 /// What the player's top bar asked for.
@@ -39,6 +39,8 @@ pub struct PresentWindow {
     pub doc_uid: u64,
     /// Its comment mode's open thread and draft, apart from the editor's.
     pub comments: crate::comments::CommentUi,
+    /// The toast it raised and until when it shows, in this window, which may cover the editor.
+    pub toast: Option<(String, f64)>,
 }
 
 /// Where a full presenter plays, and what it may do there.
@@ -110,7 +112,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
                 None => app.ui.present.take(),
             };
             if let (Some(pres), Some(doc_uid)) = (closed, tab_file.or_else(|| app.session.ds().ok().map(|d| d.uid))) {
-                app.ui.present_window = Some(PresentWindow { pres, doc_uid, comments: Default::default() });
+                app.ui.present_window = Some(PresentWindow { pres, doc_uid, comments: Default::default(), toast: None });
             }
         }
         None => {}
@@ -123,7 +125,7 @@ pub fn open_window(app: &mut FigApp, start: NodeId) {
     let Ok(ds) = app.session.ds() else { return };
     let mut pres = Presenter::new(start);
     pres.view = app.ui.present_view;
-    app.ui.present_window = Some(PresentWindow { pres, doc_uid: ds.uid, comments: Default::default() });
+    app.ui.present_window = Some(PresentWindow { pres, doc_uid: ds.uid, comments: Default::default(), toast: None });
 }
 
 /// The presentation's own OS window.
@@ -184,12 +186,25 @@ pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
         }
         // Its comment mode keeps its own thread and draft, so the editor's stay as they are.
         std::mem::swap(&mut app.ui.comments, &mut w.comments);
+        // What it says (a refused device change, a copied link) shows here, not in the editor's
+        // window it may cover; the notifications keep it as they keep every toast.
+        let editor_toast = app.ui.toast.take();
         ended = full(app, ui, &mut w.pres, Host { live, view_only: false, window: true, pop: false, owner: Some(w.doc_uid) });
+        if let Some((msg, _)) = std::mem::replace(&mut app.ui.toast, editor_toast) {
+            w.toast = Some((msg, now + crate::clock::TOAST_SECS));
+        }
         std::mem::swap(&mut app.ui.comments, &mut w.comments);
+        w.toast = w.toast.take().filter(|(_, until)| *until > now);
+        if let Some((msg, _)) = &w.toast {
+            FigApp::draw_toast(ui.ctx(), msg.clone());
+        }
         if ui.input(|i| i.viewport().close_requested()) {
             ended = Some(Ended::Close);
         }
     });
+    if let Some((_, until)) = &w.toast {
+        crate::clock::repaint_in(ctx, until - now);
+    }
     if ended != Some(Ended::Close) {
         app.ui.present_window = Some(w);
     }
@@ -384,18 +399,17 @@ fn choose_device_in(app: &mut FigApp, owner: Option<u64>, p: &mut Presenter, dev
 /// open file `owner` and the page `p` plays, without the editor's tab or page changing on screen.
 /// Whether it was saved; a refusal shows as a toast.
 fn settings_for(app: &mut FigApp, owner: Option<u64>, p: &Presenter, mut params: serde_json::Value) -> bool {
+    // Tabs and windows both edit the page that owns the flow, independently of the editor.
+    let Some(page) = p.settings_page else { return false };
+    params["page"] = json!(page);
     let Some(uid) = owner else { return app.run("proto.settings", params).is_some() };
     let Ok(forward) = app.session.bring_forward(&json!(uid)) else { return false };
-    // The presented page by id: the editor's page, selection and undo stay as they are.
-    if let Some(page) = p.doc.as_ref().and_then(|d| d.page_of(p.current)) {
-        params["page"] = json!(page);
-    }
     let result = app.session.execute("proto.settings", &params);
     app.session.put_back(forward);
     match result {
         Ok(_) => true,
         Err(e) => {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
             false
         }
     }
@@ -410,7 +424,7 @@ fn navigation_bar(p: &mut Presenter, ctx: &egui::Context, now: f64, devices: boo
     let doc = p.doc.as_ref()?;
     let frames = doc.top_frames(doc.page_of(p.current).unwrap_or(p.current));
     let index = frames.iter().position(|id| *id == p.current);
-    let settings = page_settings(doc, p.current);
+    let settings = p.settings(doc);
     let mut navigate = None;
     let mut device_choice = None;
     egui::Area::new(Id::unique("present_navigation")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -18.0)).order(egui::Order::Foreground).show(
@@ -425,8 +439,9 @@ fn navigation_bar(p: &mut Presenter, ctx: &egui::Context, now: f64, devices: boo
                     ui.horizontal(|ui| {
                         let prev = index.and_then(|i| i.checked_sub(1)).and_then(|i| frames.get(i)).copied();
                         let next = index.and_then(|i| frames.get(i + 1)).copied();
-                        let previous =
-                            ui.add_enabled(prev.is_some(), egui::Button::new("").min_size(vec2(26.0, 24.0))).on_hover_text(tr("Previous frame"));
+                        let previous = ui
+                            .add_enabled(prev.is_some(), crate::controls::Action::new("").min_size(vec2(26.0, 24.0)))
+                            .on_hover_text(tr("Previous frame"));
                         icons::paint(
                             ui.painter(),
                             Rect::from_center_size(previous.rect.center(), vec2(21.0, 21.0)),
@@ -436,9 +451,10 @@ fn navigation_bar(p: &mut Presenter, ctx: &egui::Context, now: f64, devices: boo
                         if previous.clicked() {
                             navigate = prev;
                         }
-                        ui.label(egui::RichText::new(format!("{} / {}", index.map_or(0, |i| i + 1), frames.len())).color(t.text));
-                        let following =
-                            ui.add_enabled(next.is_some(), egui::Button::new("").min_size(vec2(26.0, 24.0))).on_hover_text(tr("Next frame"));
+                        ui.caption(egui::RichText::new(format!("{} / {}", index.map_or(0, |i| i + 1), frames.len())).color(t.text));
+                        let following = ui
+                            .add_enabled(next.is_some(), crate::controls::Action::new("").min_size(vec2(26.0, 24.0)))
+                            .on_hover_text(tr("Next frame"));
                         icons::paint(
                             ui.painter(),
                             Rect::from_center_size(following.rect.center(), vec2(21.0, 21.0)),
@@ -448,7 +464,7 @@ fn navigation_bar(p: &mut Presenter, ctx: &egui::Context, now: f64, devices: boo
                         if following.clicked() {
                             navigate = next;
                         }
-                        ui.separator();
+                        ui.rule();
                         if devices {
                             device_choice = device_menu(ui, &settings, t.icon_secondary);
                         }
@@ -484,7 +500,7 @@ fn device_menu(ui: &mut Ui, settings: &PrototypeSettings, chevron: Color32) -> O
                     choice = Some("None".to_owned());
                     ui.close();
                 }
-                ui.separator();
+                ui.rule();
                 for device in PrototypeSettings::DEVICES {
                     let label = format!("{}  {}×{}", device.name, device.width as u32, device.height as u32);
                     if ui.selectable_label(settings.device == device.name, label).clicked() {
@@ -492,7 +508,7 @@ fn device_menu(ui: &mut Ui, settings: &PrototypeSettings, chevron: Color32) -> O
                         ui.close();
                     }
                 }
-                ui.separator();
+                ui.rule();
                 if ui.selectable_label(settings.device == PrototypeSettings::CUSTOM_DEVICE, tr("Custom size")).clicked() {
                     choice = Some(PrototypeSettings::CUSTOM_DEVICE.to_owned());
                     ui.close();
@@ -510,6 +526,7 @@ pub(super) fn paint_menu_chevron(painter: &egui::Painter, button: Rect, color: C
 }
 
 fn navigation_menu(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    // The immediate viewport handles clicks on these rows in the presentation window itself.
     ui.set_min_width(212.0);
     add(ui);
 }
@@ -598,7 +615,7 @@ fn link_notice(app: &mut FigApp, p: &mut Presenter, ctx: &egui::Context, id: Id)
             tr("This link opens your mail app to write a message:")
         };
         widgets::label(ui, what, t.text);
-        ui.add(egui::Label::new(egui::RichText::new(url.as_str()).font(regular(11.0)).color(t.text_secondary)).wrap());
+        ui.add(crate::controls::Caption::new(egui::RichText::new(url.as_str()).font(regular(11.0)).color(t.text_secondary)).wrap());
         ui.add_space(8.0);
         if let Some(skip) = skip.as_mut()
             && widgets::checkbox(ui, *skip, tr("Don't show this again"))

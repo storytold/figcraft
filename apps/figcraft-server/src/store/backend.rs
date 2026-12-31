@@ -251,7 +251,7 @@ impl Backend for Store {
             return failed(BUSY_ADMIN.into());
         }
         match req {
-            Admin::Publish { name, snapshot } => match self.publish(&name, &snapshot) {
+            Admin::Publish { name, snapshot } => match self.publish_snapshot(&name, std::borrow::Cow::Owned(snapshot)) {
                 Ok((file, edit, view)) => AdminReply::Published { file, edit, view }.into(),
                 Err(e) => failed(e),
             },
@@ -334,7 +334,21 @@ impl Backend for Store {
             log::info!("event=refused ip={ip} reason=admin_per_address");
             return PluginReply::Failed { reason: BUSY_ADMIN.into() };
         }
-        self.directory.handle(publisher, req)
+        match self.directory.handle(publisher, req) {
+            // A bundle read back, checked and on its way. It counts as an install once it has gone
+            // out in full (`plugin_sent`); the entry sent with it says what the count is then.
+            PluginReply::Bundle { mut entry, bundle } => {
+                if let Some(n) = self.directory.installs_after(ip, &entry.id, now() / crate::directory::DAY) {
+                    entry.installs = Some(n);
+                }
+                PluginReply::Bundle { entry, bundle }
+            }
+            other => other,
+        }
+    }
+
+    fn plugin_sent(&mut self, ip: IpAddr, id: &str) -> Option<u64> {
+        self.directory.count_install(ip, id, now() / crate::directory::DAY)
     }
 
     fn resolve(&mut self, ip: IpAddr, code: &str) -> Result<(String, String), String> {

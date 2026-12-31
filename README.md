@@ -189,6 +189,7 @@ exposes to agents, and exported at 2x by FigCraft's own renderer. The source fil
     <td width="50%" valign="top">
       <h3>Components that scale</h3>
       Main components, instances with overrides that survive edits, component sets with variants, properties, swap instance, detach, reset overrides and go to main component, and an Assets panel with live thumbnails, search and drag-to-canvas into frames and auto layout. Local styles and variables (colour, number, string, boolean) with modes, aliases and scopes, edited in a Variables table and bound to fills, strokes, effects, layout grids and instance properties. Fills, strokes, effects and layout grids reorder by dragging their rows. To copy a style between files, clear the selection in the source file and choose <strong>Copy style</strong> from the style row's menu in <strong>Local styles</strong>. In the destination file, right-click the canvas and choose <strong>Paste here</strong>. With nothing selected, click the new row at the bottom of <strong>Local styles</strong> to edit the independent copy.
+      A colour variable can also be calculated from other colours in each mode. In the Variables table, point at a colour value (or Tab to it) and click its <strong>Create calculation</strong> button. An editor opens on a mix of the colour with itself. Choose <strong>Alpha</strong> to give another colour variable a new opacity, or <strong>Mix</strong> to blend <strong>From</strong> into <strong>To</strong> by an <strong>Amount</strong>. Each end of a mix is a colour variable or <strong>Colour</strong>, a colour you type as hex. Opacity and Amount are percentages you type, or scrub with Alt-drag. Each change is one undo step, and the swatch follows it. A calculation that would read itself is refused. Click a calculation's formula to edit it again, or choose <strong>Use an alias instead</strong> there.
     </td>
   </tr>
   <tr>
@@ -227,8 +228,9 @@ figcraft-cli export landing.figcraft -o out/ --format svg
 # Run a script of commands without a window
 figcraft-cli run build-card.json --out card.figcraft
 
-# Every command, with its parameters
-figcraft-cli commands --filter autoLayout
+# Every command id at a glance, then one command with its parameters
+figcraft-cli commands
+figcraft-cli commands layout.add
 
 # Let an agent work in the open window over MCP (once agents are on in Preferences › Integrations › AI agents,
 # or in the ArtCraft Launcher's switch with the suite's AI-MCP flag)
@@ -249,7 +251,7 @@ The desktop app also offers a loopback-only control channel (`figcraft --control
 - **Preferences** groups settings under General, Appearance, Canvas and Collaboration. On desktop, Files contains the save and recovery options. Integrations appears when clipboard image settings or AI agent settings are available. Screen readers can navigate by section heading.
 - **Languages:** English, Russian and Turkish (reviewed by native speakers), and Spanish, French, German, Brazilian Portuguese, Japanese, Korean, Simplified Chinese, Czech, Indonesian, Georgian, Vietnamese and Bosnian drafts, picked in Preferences or taken from the system or browser and switched live; adding a language is one catalog file ([`docs/translating.md`](docs/translating.md)).
 - **Plugins:** sandboxed WebAssembly plugins (a metered, pure-Rust interpreter with a memory cap and no file or network access, in the browser too) that act through the same commands, each run one undo step, within the permissions their manifest asks for. A Rust SDK and nine example plugins are in [`plugins/`](plugins) — including Watchface layer names (`theme-names`), which checks layer names against our team's naming convention for a Theme Studio handoff, and Tick ring (`tick-ring`), which draws a dial's minute ticks and hour batons; see [`docs/plugins.md`](docs/plugins.md).
-- **Live sessions (preview):** share the open file from the app (Share ▸ Start sharing: online through a server, or on your local network), give the others the short join code it shows (or the invite link), and edit it together: everyone's changes sync live, with cursors, selections, avatars and follow, and undo takes back only your own changes. Others join from the desktop app (invite links open it) or from the browser build. See [`docs/collab-protocol.md`](docs/collab-protocol.md).
+- **Live sessions (preview):** share the open file from the app (Share ▸ Start sharing: online through a server, on your local network, or privately from your own app to people you let in one by one), give the others the short join code it shows (or the invite link), and edit it together: everyone's changes sync live, with cursors, selections, avatars and follow, and undo takes back only your own changes. Others join from the desktop app (invite links open it) or from the browser build; a private session is joined from the desktop app only. See [`docs/collab-protocol.md`](docs/collab-protocol.md).
 - **A server of your own (preview):** `figcraft-server` keeps a team's files, publishes them from the app (File ▸ Publish to server…, or Share ▸ Online with your server in Preferences) and hands out share links and join codes that let people edit or only view; files survive restarts and apps reconnect where they were. No accounts yet: links are the access. Releases ship it for Linux, and the desktop app joins over `wss://`; [hosting it on a rented Linux server](docs/server.md#deploy-on-a-linux-server) takes a systemd unit and Caddy or nginx (or Docker). See [`docs/server.md`](docs/server.md).
 - **Never crashes:** no `unwrap`, `expect` or `panic` in shipped code, enforced by clippy; commands run behind a guard so a bug fails one action, not your session.
 - **Clean-room:** implemented from public documentation and observed behaviour only. No proprietary code, file formats, icons or images.
@@ -274,6 +276,8 @@ git clone https://github.com/storytold/craft-fonts ../craft-fonts
 If you clone it after a first build, run `cargo clean -p figcraft-text` once so the next build embeds the fonts.
 
 **Start from a template.** The home screen's Templates tab has nine starter files (a mobile app, a landing page, a dashboard, a design system starter, a wireframe kit, social post sizes, presentation slides, an icon set starter with 54 line icons and a watch face starter), also under File ▸ New from template…. They are built in code from original, synthetic content, so scripts and agents can open them too: `file.newFromTemplate {template}` ([`docs/mcp.md`](docs/mcp.md#starter-templates)).
+
+**Organise projects in folders.** The home screen's project library keeps files in folders without moving them on disk. In the grid, a folder's card shows small pictures of the first few files in it. To mark a folder with a colour, right-click it, or focus it with Tab and press Shift+F10 or the Menu key, then choose Color and a colour; Color ▸ None takes it away. The colour is kept with the library and its name is read out with the folder's, so it never stands alone. Scripts and agents use `projects.colorFolder {id, color}`.
 
 **Choose a file's cover.** Select a frame, or on a board a section, and choose Object ▸ Set as thumbnail (`object.setThumbnail {id}`). The next save shows only that layer in the file's thumbnail and on its Home card. To use the first-page overview again, right-click the chosen frame or section on the canvas, choose Restore default thumbnail, and save. The layer stays in the file.
 
@@ -314,11 +318,16 @@ know what sharing does:
   server stores the file unencrypted and whoever runs the server can read it. Don't share
   confidential work through a server you don't trust; run your own
   ([`docs/server.md`](docs/server.md)) or share on the local network instead.
-- **The code or link is the access.** There are no accounts: anyone who has an edit code or link
-  can open and change the file, anyone with a view code or link can open it. Stop sharing revokes
-  them and disconnects everyone else.
+- **Online and on the local network, the code or link is the access.** There are no accounts:
+  anyone who has an edit code or link can open and change the file, anyone with a view code or
+  link can open it. Stop sharing revokes them and disconnects everyone else. A private session is
+  different (below).
 - **Share ▸ Local network involves no server**, but it is not encrypted either: your app hosts
   the session and others connect to it directly, so use it on networks you trust.
+- **Share ▸ Private involves no server and is encrypted.** Your app hosts the session, and each
+  person gets an invite link that works once. A link alone opens nothing: they wait until you let
+  them in, and you can compare a code with them first. "Let people on other networks join" is off
+  until you turn it on; it asks your router to open one port while you share.
 - **No guarantees.** The public server is offered as is, without backups or uptime promises, and
   files on it can be removed. Keep your own saved copy of anything you share.
 

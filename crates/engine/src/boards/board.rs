@@ -34,6 +34,7 @@ mod mention;
 mod mindmap;
 mod pens;
 mod reshape;
+mod sort;
 mod stack;
 mod sticker;
 mod tape;
@@ -423,7 +424,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.linkPreview",
             "Link preview",
-            "{id? (a link card; default the selection)} → {id, title, site, picture}  reads the page (desktop app only; a few seconds at most) and shows its title, site and picture on the card; without the network it fails and the card stays as it was",
+            "{id? (a link card; default the selection)} → {id, title, description, site, picture}  reads the page (desktop app only; a few seconds at most) and shows its title, one-line description, site and picture on the card (run again, it refreshes them); without the network it fails and the card stays as it was",
             true,
             link::preview_cmd
         ),
@@ -434,6 +435,7 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             link::open_cmd
         ),
+        spec!("board.sort", "Sort stickies", "{by: color|author|stamps, ids?} → {id}  group stickies in a new section", true, sort::sort_cmd),
         spec!(
             "board.stack",
             "Stack stickies",
