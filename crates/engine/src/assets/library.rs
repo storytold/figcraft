@@ -380,14 +380,19 @@ pub fn publishable(doc: &Document) -> Selection {
 }
 
 /// What a publish offers when nothing is chosen: the assets offered last time (by `prev`, the
-/// version published last) plus new ones, never assets named with a leading `.` or `_`. The name
-/// decides both ways: adding the prefix takes a published asset out, removing it brings the asset
-/// back.
-pub fn default_selection(doc: &Document, prev: Option<&LibraryManifest>) -> Selection {
+/// version published last) plus brand-new ones, never assets named with a leading `.` or `_` and
+/// never assets that already existed at the last publish and were left unselected. The name prefix
+/// decides both ways: adding it takes a published asset out, removing it brings an asset hidden at
+/// the last publish back.
+pub fn default_selection(doc: &Document, prev: Option<&PublishedLibrary>) -> Selection {
     let all = publishable(doc);
+    let manifest = prev.map(|p| &p.manifest);
+    let excluded = prev.map(|p| &p.doc.libraries.publish_excluded);
     // `last`: whether it was offered last time, and under which name.
-    let pick = |last: Option<(bool, &str)>, name: Option<&str>| {
+    // `unselected`: whether it existed (unhidden) and was left unselected last time.
+    let pick = |last: Option<(bool, &str)>, unselected: bool, name: Option<&str>| {
         name.is_some_and(|n| !hidden_name(n))
+            && !unselected
             && match last {
                 Some((offered, was)) if !hidden_name(was) => offered,
                 _ => true,
@@ -397,19 +402,32 @@ pub fn default_selection(doc: &Document, prev: Option<&LibraryManifest>) -> Sele
         components: all
             .components
             .into_iter()
-            .filter(|c| pick(prev.and_then(|m| m.component(*c)).map(|a| (a.published, a.name.as_str())), doc.node(*c).map(|n| n.name.as_str())))
+            .filter(|c| {
+                pick(
+                    manifest.and_then(|m| m.component(*c)).map(|a| (a.published, a.name.as_str())),
+                    excluded.is_some_and(|e| e.components.contains(c)),
+                    doc.node(*c).map(|n| n.name.as_str()),
+                )
+            })
             .collect(),
         styles: all
             .styles
             .into_iter()
-            .filter(|s| pick(prev.and_then(|m| m.style(s)).map(|x| (x.published, x.name.as_str())), doc.style(s).map(|x| x.name.as_str())))
+            .filter(|s| {
+                pick(
+                    manifest.and_then(|m| m.style(s)).map(|x| (x.published, x.name.as_str())),
+                    excluded.is_some_and(|e| e.styles.contains(s)),
+                    doc.style(s).map(|x| x.name.as_str()),
+                )
+            })
             .collect(),
         collections: all
             .collections
             .into_iter()
             .filter(|c| {
                 pick(
-                    prev.and_then(|m| m.collection(c)).map(|x| (x.published, x.name.as_str())),
+                    manifest.and_then(|m| m.collection(c)).map(|x| (x.published, x.name.as_str())),
+                    excluded.is_some_and(|e| e.collections.contains(c)),
                     doc.variables.collection_by_id(c).map(|x| x.name.as_str()),
                 )
             })
@@ -571,10 +589,30 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         pages: BTreeSet::new(),
         components: components.iter().filter(|c| doc.page_of(**c).is_some_and(|p| marks.pages.contains(&p))).copied().collect(),
     };
+    let all_local = publishable(doc);
+    let offered_styles: BTreeSet<&str> = styles.iter().map(String::as_str).collect();
+    let publish_excluded = figcraft_doc::PublishExcluded {
+        components: all_local
+            .components
+            .into_iter()
+            .filter(|c| !components.contains(c) && doc.node(*c).is_some_and(|n| !hidden_name(&n.name)))
+            .collect(),
+        styles: all_local
+            .styles
+            .into_iter()
+            .filter(|s| !offered_styles.contains(s.as_str()) && doc.style(s).is_some_and(|x| !hidden_name(&x.name)))
+            .collect(),
+        collections: all_local
+            .collections
+            .into_iter()
+            .filter(|c| !offered_colls.contains(c.as_str()) && doc.variables.collection_by_id(c).is_some_and(|x| !hidden_name(&x.name)))
+            .collect(),
+    };
     let libs = snap.libraries_mut();
     (libs.styles, libs.variables, libs.collections) = from;
     libs.stickers = stickers;
     libs.component_folders = components.iter().map(|id| (*id, asset_folder(doc, *id).0)).collect();
+    libs.publish_excluded = publish_excluded;
     for h in used_images(&snap) {
         if let Some(img) = doc.images.get(&h) {
             snap.images.insert(h, img.clone());

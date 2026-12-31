@@ -100,3 +100,28 @@ fn the_form_names_the_guidelines_that_go_along() {
     let hint = texts.iter().map(|(t, _, _)| t).find(|t| t.starts_with("Published with the library")).expect("the documents that go along");
     assert!(hint.contains("Voice") && !hint.contains("_Notes"), "{hint}");
 }
+
+/// #4383: reopening a published file whose v1 offered only A keeps B unchecked in Assets ▸ Libraries,
+/// so publishing changes without touching the checkboxes still offers only A.
+#[test]
+fn republish_form_keeps_previously_unselected_component_unchecked() {
+    let mut s = Session::new();
+    let mut ids = Vec::new();
+    for (name, x) in [("A", 0), ("B", 100)] {
+        let f = s.execute("frame.create", &json!({"x": x, "y": 0, "width": 60, "height": 40, "name": name})).unwrap();
+        ids.push(s.execute("component.create", &json!({"ids": [f["id"]]})).unwrap()["id"].clone());
+    }
+    s.execute("library.publish", &json!({"include": ["A"]})).unwrap();
+    // Simulate editing A and opening the Assets ▸ Libraries form in a fresh UI session.
+    s.execute("node.set", &json!({"id": ids[0], "props": {"opacity": 0.78}})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.app.ui.left_tab = crate::LeftTab::Assets;
+    u.app.ui.libraries = true;
+    u.frame(vec![]);
+    click_text(&mut u, "Publish changes");
+    let doc = u.app.session.doc().unwrap();
+    let m = &doc.published.as_ref().unwrap().manifest;
+    assert_eq!(m.version, 2, "published v2");
+    let offered = |name: &str| m.components.iter().any(|c| c.name == name && c.published);
+    assert!(offered("A") && !offered("B"), "B stayed unchecked on republish: {:?}", m.components);
+}

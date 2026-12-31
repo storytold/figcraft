@@ -1645,10 +1645,11 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     let m = doc.published.as_ref().map(|p| &p.manifest);
     // A file on a server publishes its library there (a live file doesn't keep a local one).
     let server = app.session.server_link();
-    let on_server = server.as_deref().and_then(|l| match app.session.libraries.cached(l) {
-        Some(Ok(lib)) => Some(lib.manifest.version),
+    let on_server_lib = server.as_deref().and_then(|l| match app.session.libraries.cached(l) {
+        Some(Ok(lib)) => Some(lib.clone()),
         _ => None,
     });
+    let on_server = on_server_lib.as_ref().map(|lib| lib.manifest.version);
     let status = match (&server, on_server, m) {
         (Some(_), Some(v), _) => trf("{name} · version {v} on the server", &[("name", &doc.name), ("v", &v)]),
         (Some(_), None, _) => trf("{name} · on a server", &[("name", &doc.name)]),
@@ -1661,7 +1662,7 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         hint(ui, tr("Create components, styles or variables to publish them as a library."));
         return;
     }
-    let def = library::default_selection(doc, m);
+    let def = library::default_selection(doc, on_server_lib.as_deref().or(doc.published.as_deref()));
     let mut include: Vec<Value> = Vec::new();
     // What is unchecked: withdrawn on purpose, which the publish is told, as it refuses to drop
     // an asset the last version offered that `include` merely leaves out. That version is the

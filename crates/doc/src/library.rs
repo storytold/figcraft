@@ -239,6 +239,11 @@ pub struct Libraries {
     /// In a published snapshot, the source folder path of each offered component.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub component_folders: BTreeMap<NodeId, Vec<String>>,
+    /// In a published snapshot, the publishable (non-hidden) local assets of the source file that
+    /// were left unselected when that version was published, so later publishes keep them out of
+    /// the default selection instead of silently adding them back.
+    #[serde(default, skip_serializing_if = "PublishExcluded::is_empty")]
+    pub publish_excluded: PublishExcluded,
     /// Main components cut from a file that published them and pasted into this one: the
     /// library asset each was, so this file's publish review tells them from new components.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -285,6 +290,25 @@ impl StickerMarks {
     /// Whether published component (or set) `id` of a snapshot with these marks is a sticker.
     pub fn offers(&self, id: NodeId) -> bool {
         self.library || self.components.contains(&id)
+    }
+}
+
+/// Non-hidden publishable assets of the source file that were left unselected when a library
+/// version was published. Stored in the snapshot's [`Libraries::publish_excluded`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PublishExcluded {
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub components: BTreeSet<NodeId>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub styles: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub collections: BTreeSet<CollectionId>,
+}
+
+impl PublishExcluded {
+    pub fn is_empty(&self) -> bool {
+        self.components.is_empty() && self.styles.is_empty() && self.collections.is_empty()
     }
 }
 

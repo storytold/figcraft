@@ -305,7 +305,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// What `p` asks `cmd` to publish of `doc` (`include`, else the default after `prev`; less
 /// `exclude`) and its description.
-fn publish_args(cmd: &str, doc: &Document, p: &Value, prev: Option<&LibraryManifest>) -> Result<(Selection, Option<String>)> {
+fn publish_args(cmd: &str, doc: &Document, p: &Value, prev: Option<&PublishedLibrary>) -> Result<(Selection, Option<String>)> {
     let all = publishable(doc);
     let coll_named = |c: &String, t: &str| doc.variables.collections.iter().any(|x| x.id == *c && x.name == t);
     let count = |s: &Selection| s.components.len() + s.styles.len() + s.collections.len();
@@ -343,7 +343,7 @@ fn publish_args(cmd: &str, doc: &Document, p: &Value, prev: Option<&LibraryManif
     if get(p, "include").is_some()
         && let Some(prev) = prev
     {
-        let left_out = withdrawn(doc, prev, &all, &sel, &x);
+        let left_out = withdrawn(doc, &prev.manifest, &all, &sel, &x);
         if !left_out.is_empty() {
             return Err(bad(
                 cmd,
@@ -453,7 +453,7 @@ fn publish_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     main_file_only(s, "library.publish")?;
     let doc = s.doc()?;
     let prev = doc.published.clone();
-    let (sel, description) = publish_args("library.publish", doc, p, prev.as_ref().map(|l| &l.manifest))?;
+    let (sel, description) = publish_args("library.publish", doc, p, prev.as_deref())?;
     let lib = publish(doc, prev.as_deref(), &sel, description, s.ds()?.uid)?;
     let out = published_json(&sel, &lib);
     s.doc_mut()?.published = Some(Arc::new(lib));
@@ -496,7 +496,7 @@ fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
         other => return Err(unexpected(&other)),
     };
     let prev = current.as_ref().or(doc.published.as_deref());
-    let (sel, description) = publish_args(cmd, &doc, p, prev.map(|l| &l.manifest))?;
+    let (sel, description) = publish_args(cmd, &doc, p, prev)?;
     let lib = match (publish(&doc, prev, &sel, description, uid), &doc.published) {
         (Ok(lib), _) => lib,
         // This file's library as last published here, not on the server yet: as it is.
@@ -876,7 +876,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         missing_libraries(doc).map(|(id, assets)| json!({"id": id, "assets": assets.iter().map(ToString::to_string).collect::<Vec<_>>()})).collect();
     let mut res = json!({"libraries": out, "missing": missing, "published": published});
     if with_assets {
-        let (def, all) = (default_selection(doc, doc.published.as_ref().map(|l| &l.manifest)), publishable(doc));
+        let (def, all) = (default_selection(doc, doc.published.as_deref()), publishable(doc));
         let component = |c: &NodeId, name: &str| {
             let mut v = json!({"id": c, "name": name, "selected": def.components.contains(c)});
             if let Some(m) = doc.libraries.moved_from(*c) {
