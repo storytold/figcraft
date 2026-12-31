@@ -476,7 +476,14 @@ fn set_range_opacity(app: &mut FigApp, ctx: &egui::Context, range: (NodeId, usiz
     });
     let began = began.as_deref().map_or_else(Vec::new, |d| range_parts(d, id, start, end));
     let layer = base.node(id).map(|n| n.fills.clone()).unwrap_or_default();
-    for (s, e, own) in own_parts(&base, id, start, end) {
+    // Cut where the parts began, so parts an outside edit merged keep their own start.
+    let parts = own_parts(&base, id, start, end).into_iter().flat_map(|(s, e, own)| {
+        let cuts = began.iter().map(|(a, ..)| *a).filter(|a| s < *a && *a < e);
+        let ends: Vec<usize> = cuts.chain([e]).collect();
+        let starts = std::iter::once(s).chain(ends.clone());
+        starts.zip(ends).map(move |(a, b)| (a, b, own.clone()))
+    });
+    for (s, e, own) in parts {
         let mut list = own.clone().unwrap_or_else(|| layer.clone());
         let at_start = began.iter().find(|(a, b, _)| *a <= s && s < *b).and_then(|(.., f)| f.first()).map(|p| p.opacity);
         let opacity = list.first().and_then(|first| {

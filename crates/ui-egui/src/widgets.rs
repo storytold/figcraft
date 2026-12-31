@@ -1018,9 +1018,9 @@ pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> O
 
 /// Apply the typing in `events` to a one-line field's `text` with its selection `(anchor, caret)`
 /// (in characters; None: the caret at the end): text, paste, cut and copy (their text goes to
-/// `copy`), Backspace, Delete, Left, Right, Home, End and Select all, by character. None: Escape
-/// cancelled the edit.
-// shortcut: word-wise moves and deletes go by character, and Up/Down steps are not replayed; replay those if a field's click-away needs them.
+/// `copy`), Backspace and Delete (by word and to the line's end too), Left, Right, Home, End and
+/// Select all. None: Escape cancelled the edit.
+// shortcut: word-wise moves go by character, and Up/Down steps are not replayed; replay those if a field's click-away needs them.
 pub(crate) fn replay_typing(text: String, cursor: Option<(usize, usize)>, events: &[egui::Event], mut copy: impl FnMut(String)) -> Option<String> {
     let mut chars: Vec<char> = text.chars().collect();
     let (mut anchor, mut caret) = cursor.unwrap_or((chars.len(), chars.len()));
@@ -1047,13 +1047,27 @@ pub(crate) fn replay_typing(text: String, cursor: Option<(usize, usize)>, events
                 let len = chars.len();
                 let to = match key {
                     egui::Key::Escape => return None,
-                    egui::Key::Backspace if lo == hi && lo > 0 => {
-                        chars.remove(lo - 1);
-                        lo - 1
+                    // As the editor deletes: Cmd to the line's start or end, Alt or Ctrl a word.
+                    egui::Key::Backspace if modifiers.mac_cmd => {
+                        chars.drain(..hi);
+                        0
                     }
-                    egui::Key::Delete if lo == hi && lo < len => {
-                        chars.remove(lo);
+                    egui::Key::Delete if modifiers.mac_cmd => {
+                        chars.truncate(lo);
                         lo
+                    }
+                    egui::Key::Backspace | egui::Key::Delete if lo == hi => {
+                        use egui::TextBuffer as _;
+                        let mut s: String = chars.iter().collect();
+                        let at = egui::text::CCursor::new(lo);
+                        let to = match (key, modifiers.alt || modifiers.ctrl) {
+                            (egui::Key::Backspace, true) => s.delete_previous_word(at),
+                            (egui::Key::Backspace, false) => s.delete_previous_char(at),
+                            (_, true) => s.delete_next_word(at),
+                            (_, false) => s.delete_next_char(at),
+                        };
+                        chars = s.chars().collect();
+                        to.index.into()
                     }
                     egui::Key::Backspace | egui::Key::Delete => put(&mut chars, ""),
                     egui::Key::A if modifiers.command => {
