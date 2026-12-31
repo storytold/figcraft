@@ -904,14 +904,14 @@ impl Session {
         // A factor an instance can't follow (its scale factor would leave 0.001 to 1000) is not
         // applied: the drag keeps the last frame that fit.
         let mut refused = false;
-        let all_variants = self.ds()?.view.variant_multi_edit;
+        let variants = crate::cmd::arrange::scaled_variants(self.ds()?);
         let shown = self.preview(|doc, _| {
             if !nodes.iter().all(|(id, ..)| crate::cmd::arrange::scale_fits(doc, *id, k.abs())) {
                 refused = true;
                 return Err(crate::error::bad("transform.scale", "past the scale range"));
             }
             let ids: Vec<NodeId> = nodes.iter().map(|(id, ..)| *id).collect();
-            crate::cmd::arrange::scale_with_patterns(doc, &ids, k.abs(), all_variants, |doc, growth| {
+            crate::cmd::arrange::scale_with_patterns(doc, &ids, k.abs(), variants, |doc, growth| {
                 let bound = crate::cmd::styles::bound_before(doc, &ids);
                 for (id, world, _, _) in &nodes {
                     let c = (inv * *world).as_coeffs();

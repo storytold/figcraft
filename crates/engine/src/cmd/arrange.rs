@@ -491,13 +491,13 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
 pub(crate) type Growth = HashMap<NodeId, f64>;
 
 /// Scale the layers `ids` by `k` with `edit`, which is told how they and the sources of their patterns, wherever those
-/// are, grow. That is read off a first `edit` of a copy, once the other variants (with `all_variants`) and instances
-/// follow it and auto layout has its say.
+/// are, grow. That is read off a first `edit` of a copy, once the other variants (edited together as `variants` says) and
+/// instances follow it and auto layout has its say.
 pub(crate) fn scale_with_patterns(
     doc: &mut Document,
     ids: &[NodeId],
     k: f64,
-    all_variants: bool,
+    variants: Option<crate::components::VariantEdit>,
     edit: impl Fn(&mut Document, &Growth) -> Result<()>,
 ) -> Result<()> {
     let mut growth: Growth = ids.iter().flat_map(|id| doc.subtree(*id)).map(|i| (i, k)).collect();
@@ -509,13 +509,18 @@ pub(crate) fn scale_with_patterns(
     if !sources.is_empty() {
         let mut scaled = doc.clone();
         edit(&mut scaled, &growth)?;
-        if all_variants {
-            crate::components::mirror_variant_edits(&mut scaled, doc, crate::components::VariantEdit::default());
+        if let Some(variants) = variants {
+            crate::components::mirror_variant_edits(&mut scaled, doc, variants);
         }
         crate::derived::normalize(&mut scaled, doc);
         growth.extend(sources.into_iter().filter_map(|i| Some((i, growth_of(doc, &scaled, i, k)?))));
     }
     edit(doc, &growth)
+}
+
+/// How scaling layers reaches the other variants, when they are edited together.
+pub(crate) fn scaled_variants(ds: &crate::DocState) -> Option<crate::components::VariantEdit<'static>> {
+    ds.view.variant_multi_edit.then(|| crate::components::VariantEdit { paths: ds.vector_edit.is_some(), ..Default::default() })
 }
 
 /// How many times its size in `before` the layer `id` has in `after`, by the side that grew the most like the factor `k`:
@@ -524,7 +529,9 @@ fn growth_of(before: &Document, after: &Document, id: NodeId, k: f64) -> Option<
     let (old, new) = (before.node(id)?, after.node(id)?);
     let off = |growth: f64| (growth / k).ln().abs();
     let grown = [new.width / old.width, new.height / old.height].into_iter().filter(|growth| growth.is_finite() && *growth > 0.0);
-    Some(grown.min_by(|a, b| off(*a).total_cmp(&off(*b))).unwrap_or(1.0))
+    let growth = grown.min_by(|a, b| off(*a).total_cmp(&off(*b))).unwrap_or(1.0);
+    // Exactly `k`, so that a pattern its source scales for keeps its value, and the style it comes from.
+    Some(if off(growth) < 1e-9 { k } else { growth })
 }
 
 /// [`scale_node`] for one of several layers scaled together, where pattern sources grow by `growth`: what they don't,
@@ -745,7 +752,7 @@ fn scale_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("transform.scale", "`factor` must be positive"));
     }
     let ids = req_targets("transform.scale", s, p)?;
-    let all_variants = s.ds()?.view.variant_multi_edit;
+    let variants = scaled_variants(s.ds()?);
     let doc = s.doc_mut()?;
     let ids = roots(doc, &ids);
     let b = doc.bounds_of(&ids).unwrap_or_default();
@@ -754,7 +761,7 @@ fn scale_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if !ids.iter().all(|i| scale_fits(doc, *i, k)) {
         return Err(scale_range_error());
     }
-    scale_with_patterns(doc, &ids, k, all_variants, |doc, growth| {
+    scale_with_patterns(doc, &ids, k, variants, |doc, growth| {
         for i in &ids {
             let Some(nb) = doc.world_bounds(*i) else { continue };
             scale_node_among(doc, *i, k, growth)?;

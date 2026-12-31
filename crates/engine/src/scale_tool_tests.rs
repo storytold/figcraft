@@ -509,3 +509,51 @@ fn a_pattern_grows_along_the_side_its_source_can_grow() {
         assert!(near(tile.0, sides.0) && near(tile.1, sides.1), "{limit}: {tile:?}");
     }
 }
+
+/// #4286: a pattern that its source scales for keeps its value to the last digit, or it would let go of the paint style it
+/// comes from; and a source in another variant is measured as the edit leaves it, also while a vector is being edited.
+#[test]
+fn a_pattern_scales_by_what_its_source_leaves() {
+    use figcraft_color::{ImageScaleMode, Paint, PaintKind, PatternPaint};
+    // A flattened shape with a pattern of `source`, and with a tiled image or not.
+    let flattened = |s: &mut Session, source: NodeId, with_image: bool| {
+        let shape = rect(s, 0.0, 0.0, 80.0, 40.0);
+        let image = Paint::image("picture", ImageScaleMode::Tile);
+        let pattern = Paint { kind: PaintKind::Pattern(PatternPaint::new(source.0)), ..image.clone() };
+        s.doc_mut().unwrap().get_mut(shape).unwrap().fills = if with_image { vec![image, pattern] } else { vec![pattern] };
+        id_of(&ex(s, "vector.flatten", json!({"ids": [shape]}))["id"]).unwrap()
+    };
+    let scale_of = |s: &Session, id: NodeId| match &s.doc().unwrap().node(id).unwrap().fills.last().unwrap().kind {
+        PaintKind::Pattern(p) => p.scale,
+        other => panic!("no pattern: {other:?}"),
+    };
+    for (size, factor) in [(13.0, 1.3), (3.0, 0.7), (48.0, 0.7)] {
+        let mut s = Session::new();
+        let source = rect(&mut s, 500.0, 0.0, size, size);
+        let flat = flattened(&mut s, source, false);
+        let before = scale_of(&s, flat);
+        ex(&mut s, "transform.scale", json!({"ids": [flat, source], "factor": factor}));
+        assert_eq!(scale_of(&s, flat).to_bits(), before.to_bits(), "{size} by {factor}");
+    }
+    for editing in [false, true] {
+        let mut s = Session::new();
+        let layers = [500, 600].map(|x| {
+            let path = json!({"path": "M0 0H8V8H0Z", "x": x, "y": 0});
+            let layer = id_of(&ex(&mut s, "vector.create", path)["id"]).unwrap();
+            let frame = id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 60, "height": 60}))["id"]).unwrap();
+            ex(&mut s, "node.reparent", json!({"ids": [layer], "parent": frame}));
+            ex(&mut s, "node.set", json!({"id": layer, "props": {"name": "Tile"}}));
+            (layer, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
+        });
+        ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(_, variant)| variant)}));
+        ex(&mut s, "component.multiEditVariants", json!({}));
+        let [source, other] = layers.map(|(layer, _)| layer);
+        let flat = flattened(&mut s, source, true);
+        if editing {
+            ex(&mut s, "vector.edit.begin", json!({"id": flat}));
+        }
+        ex(&mut s, "transform.scale", json!({"ids": [flat, other], "factor": 2}));
+        let tile = scale_of(&s, flat) * s.doc().unwrap().node(source).unwrap().width;
+        assert!(near(tile, 16.0), "editing {editing}: {tile}");
+    }
+}
