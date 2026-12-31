@@ -1,3 +1,4 @@
+use crate::controls::EditorUi as _;
 use std::sync::Arc;
 
 use figcraft_doc::geom::CornerStyle;
@@ -177,7 +178,7 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
             let resp = widgets::dropdown(ui, label, col * 2.0 + 8.0, Some(Icon::Blend));
             menu_popup(&resp).width(200.0).show(|ui| {
                 let ctx = ui.ctx().clone();
-                if let Some(b) = blend_menu(ui, true, |b| preview_blend(app, &ctx, &ids, b)) {
+                if let Some(b) = blend_menu(ui, true, blend, |b| preview_blend(app, &ctx, &ids, b)) {
                     app.set_props(&ids, json!({"blend": b.label()}));
                 }
             });
@@ -257,7 +258,7 @@ fn mode_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], o
                 if menu_check(ui, own == Some(None), &auto, "") {
                     pick = Some(Value::Null);
                 }
-                ui.separator();
+                ui.rule();
                 for m in &c.modes {
                     if menu_check(ui, own.as_ref().is_some_and(|o| o.as_ref() == Some(&m.id)), &m.name, "") {
                         pick = Some(json!(m.id));
@@ -486,7 +487,14 @@ fn set_range_opacity(app: &mut FigApp, ctx: &egui::Context, range: (NodeId, usiz
     });
     let began = began.as_deref().map_or_else(Vec::new, |d| range_parts(d, id, start, end));
     let layer = base.node(id).map(|n| n.fills.clone()).unwrap_or_default();
-    for (s, e, own) in own_parts(&base, id, start, end) {
+    // Cut where the parts began, so parts an outside edit merged keep their own start.
+    let parts = own_parts(&base, id, start, end).into_iter().flat_map(|(s, e, own)| {
+        let cuts = began.iter().map(|(a, ..)| *a).filter(|a| s < *a && *a < e);
+        let ends: Vec<usize> = cuts.chain([e]).collect();
+        let starts = std::iter::once(s).chain(ends.clone());
+        starts.zip(ends).map(move |(a, b)| (a, b, own.clone()))
+    });
+    for (s, e, own) in parts {
         let mut list = own.clone().unwrap_or_else(|| layer.clone());
         let at_start = began.iter().find(|(a, b, _)| *a <= s && s < *b).and_then(|(.., f)| f.first()).map(|p| p.opacity);
         let opacity = list.first().and_then(|first| {

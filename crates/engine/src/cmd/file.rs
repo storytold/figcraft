@@ -48,8 +48,9 @@ pub use open::MAX_RECENT;
 pub use open::RefreshFailure;
 #[cfg(test)]
 use open::append_pages;
-pub(crate) use open::open;
+pub use open::centred_import;
 use open::{import, open_recent, refresh, remember_closed, reopen_closed, revert};
+pub(crate) use open::{open, scale_import};
 pub(crate) use save::save_ends_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub use save::{CompletedNativeSave, PreparedNativeSave};
@@ -181,7 +182,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.import",
             "Import",
-            "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path), target? (an image: becomes this layer's fill instead of a layer of its own), width? (an image: placed this wide, its height keeping the image's proportions), drag? ([x, y], an image: where a drag from x, y ended; the image takes the box the drag spans at its proportions), files? ([{path | data + name}] in place of one file: placed side by side from x, y in one undo step; returns {ids})}  CSV becomes a board table (warnings when truncated to 50 rows or 20 columns), SVG becomes an editable frame (a group for nonempty artwork with pref.importAssetsAsGroups on; shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
+            "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path), target? (an image: becomes this layer's fill instead of a layer of its own), width? (an image: placed this wide, its height keeping the image's proportions), drag? ([x, y], an image: where a drag from x, y ended; the image takes the box the drag spans at its proportions), files? ([{path | data + name}] in place of one file: placed side by side from x, y in one undo step; returns {ids})}  CSV becomes a board table (warnings when truncated to 50 rows or 20 columns), SVG becomes an editable frame (a group for nonempty artwork with pref.importAssetsAsGroups on; shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers (both at their own size on the screen with pref.importAssetsAtZoom on), .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
             true,
             import
         ),

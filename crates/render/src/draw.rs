@@ -446,6 +446,9 @@ pub(crate) fn fill_to_stroke_middle(n: &Node, path: &BezPath, rule: FillRule) ->
         .rev()
         .find(|p| p.visible && p.opacity > 0.0)
         .is_some_and(|p| p.blend == BlendMode::Normal && p.opacity >= 1.0 && matches!(p.kind, PaintKind::Solid { color } if color.a >= 1.0));
+    if matches!(&n.kind, NodeKind::Vector { network } if network.has_segment_strokes()) {
+        return None;
+    }
     if !(opaque && plain_stroke(n) && props.sides.is_none() && props.align != StrokeAlign::Center && n.has_visible_stroke()) {
         return None;
     }
@@ -536,11 +539,62 @@ fn cached_stroke_outline(n: &Node, path: &BezPath, closed: bool) -> Arc<BezPath>
     out
 }
 
+/// Visible edge outlines and the colour that fills each one. An inherited
+/// colour keeps the layer's complete paint stack, including its style link.
+pub fn segment_areas(n: &Node) -> Option<impl Iterator<Item = (BezPath, Option<figcraft_color::Color>)>> {
+    segment_areas_with_bound_paint(n, false)
+}
+
+/// Keep regions of a bound stroke in an editable outline even if its
+/// current paint is transparent. Ordinary rendering uses [`segment_areas`].
+pub fn segment_areas_with_bound_paint(n: &Node, bound: bool) -> Option<impl Iterator<Item = (BezPath, Option<figcraft_color::Color>)>> {
+    let NodeKind::Vector { network } = &n.kind else { return None };
+    if !network.has_segment_strokes() {
+        return None;
+    }
+    let net = figcraft_doc::geometry::drawn_network(network, n.corners.smoothing);
+    let groups = figcraft_pathops::segment_outlines(&net, &n.stroke, bound || n.has_inherited_stroke_paint());
+    Some(groups.into_iter().filter(|(_, area)| !area.elements().is_empty()).map(|(style, area)| (area, style.and_then(|s| s.color))))
+}
+
+/// The canvas and vector writers use the same areas. No layer stroke is drawn
+/// under an override, so translucent or unpainted edges stay translucent or clear.
+pub fn segment_strokes(n: &Node) -> Option<impl Iterator<Item = (BezPath, std::borrow::Cow<'_, [Paint]>)>> {
+    use std::borrow::Cow;
+    Some(segment_areas(n)?.map(|(area, color)| {
+        let paints = match color {
+            Some(color) => Cow::Owned(vec![Paint::solid(color)]),
+            None => Cow::Borrowed(n.strokes.as_slice()),
+        };
+        (area, paints)
+    }))
+}
+
+/// The same visible edges for shadows, export bounds and stroke-only boolean operands.
+pub(crate) fn segment_ink(n: &Node) -> Option<BezPath> {
+    let mut parts = segment_areas(n)?.map(|(p, _)| p).peekable();
+    let first = parts.next().unwrap_or_default();
+    if parts.peek().is_none() {
+        return Some(first);
+    }
+    // The canvas fills these independently. Normalize each group before
+    // combining so opposite windings cannot cancel a painted overlap.
+    let mut area = BezPath::new();
+    for part in std::iter::once(first).chain(parts) {
+        let part = figcraft_pathops::normalize_with_rule(&part, false).unwrap_or(part);
+        area.extend(part.elements().iter().copied());
+    }
+    Some(area)
+}
+
 /// A node's painted stroke area in local coordinates with the rule to fill it by (`None` without a
 /// visible stroke or geometry). Text strokes follow its glyphs and aren't covered.
 pub fn stroke_fill(doc: &Document, n: &Node) -> Option<(Arc<BezPath>, FillRule)> {
     if !n.has_visible_stroke() {
         return None;
+    }
+    if let Some(area) = segment_ink(n) {
+        return (!area.elements().is_empty()).then(|| (Arc::new(area), FillRule::Winding));
     }
     let closed = figcraft_doc::geometry::is_closed(n) || matches!(n.kind, NodeKind::BooleanOp { .. });
     let geom = match &n.kind {
@@ -677,6 +731,13 @@ fn subtree_outline_at(doc: &Document, n: &Node, depth: usize, stroke_only: bool)
             });
             done?;
             Some((out, FillRule::Winding))
+        }
+        NodeKind::Vector { network } if stroke_only && network.has_segment_strokes() => {
+            if network.has_visible_region(&n.fills) {
+                operand_outline_at(doc, n, depth)?
+            } else {
+                segment_ink(n).map(|p| (p, FillRule::Winding))
+            }
         }
         _ if stroke_only && !n.fills.iter().any(|p| p.visible) && n.has_visible_stroke() => {
             let Some((path, _)) = operand_outline_at(doc, n, depth)? else { return Ok(None) };
@@ -1643,6 +1704,14 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             }
             let stroke = |pix: &mut Pixmap| {
                 if !n.has_visible_stroke() {
+                    return;
+                }
+                if let Some(parts) = segment_strokes(n) {
+                    for (area, paints) in parts {
+                        if let Some(tp) = ts_path(&area) {
+                            fill_with(pix, &tp, &paints, w, h, xf, FillRule::Winding, ctx, isolates_paints(n));
+                        }
+                    }
                     return;
                 }
                 let geom = match &n.kind {

@@ -265,7 +265,16 @@ impl<'d> Exporter<'d> {
                 .segments
                 .iter()
                 .map(|sg| network::Segment {
-                    style: 0,
+                    style: sg.stroke.map_or(0, |stroke| {
+                        let mut fields = Fields::new();
+                        if let Some(color) = stroke.color {
+                            fields.push(("strokePaints", self.paints(&[Paint::solid(color)], false, &Bound::default())));
+                        }
+                        if let Some(weight) = stroke.weight {
+                            fields.push(("strokeWeight", fl(weight)));
+                        }
+                        style_of(fields)
+                    }),
                     a: sg.a,
                     ta: (finite(sg.ta.0), finite(sg.ta.1)),
                     b: sg.b,

@@ -139,6 +139,36 @@ include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 /// Index into [`LANGS`] of the language the UI shows (0: English).
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LANG: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn active() -> usize {
+    #[cfg(test)]
+    if let Some(lang) = TEST_LANG.with(std::cell::Cell::get) {
+        return lang;
+    }
+    CURRENT.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) struct TestLanguageGuard(Option<usize>);
+
+#[cfg(test)]
+impl Drop for TestLanguageGuard {
+    fn drop(&mut self) {
+        TEST_LANG.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Override the UI language on the current test thread only so parallel tests stay on English.
+#[cfg(test)]
+pub(crate) fn scoped_test_language(pref: &str) -> TestLanguageGuard {
+    let prev = TEST_LANG.with(|cell| cell.replace(Some(resolve(pref, None))));
+    TestLanguageGuard(prev)
+}
+
 /// The languages the UI can show, English first.
 pub fn languages() -> &'static [Lang] {
     LANGS
@@ -146,7 +176,7 @@ pub fn languages() -> &'static [Lang] {
 
 /// The language the UI shows.
 pub fn current() -> Option<&'static Lang> {
-    LANGS.get(CURRENT.load(Ordering::Relaxed))
+    LANGS.get(active())
 }
 
 /// Whether the language the UI shows is written right to left, so the window mirrors.
@@ -275,7 +305,7 @@ pub fn tr(key: &str) -> &str {
 /// [`tr`] for text that comes from data and may have no catalog entry (an importer's notes, say):
 /// `None` when the catalog doesn't have it.
 pub fn try_tr(key: &str) -> Option<&str> {
-    try_tr_in(CURRENT.load(Ordering::Relaxed), key)
+    try_tr_in(active(), key)
 }
 
 /// [`try_tr`] in language `lang`.
@@ -298,7 +328,7 @@ pub fn trf(key: &str, args: &[(&str, &dyn Display)]) -> String {
 
 /// The plural form of `key` (its English "other" form) for count `n`, with `{n}` and `args` filled.
 pub fn trn(key: &str, n: usize, args: &[(&str, &dyn Display)]) -> String {
-    let lang = CURRENT.load(Ordering::Relaxed);
+    let lang = active();
     let text = counted(lang, key, n);
     let mut all: Vec<(&str, &dyn Display)> = vec![("n", &n)];
     all.extend_from_slice(args);
@@ -310,7 +340,7 @@ pub fn trn(key: &str, n: usize, args: &[(&str, &dyn Display)]) -> String {
 /// follows CLDR's rule for the number as written: 1.5 takes Czech's `many`, Russian's `other` and
 /// French's `one`; a count written without a fraction takes the integer rule of [`trn`].
 pub fn trn_decimal(key: &str, n: f64, decimals: usize, args: &[(&str, &dyn Display)]) -> String {
-    decimal_in(CURRENT.load(Ordering::Relaxed), key, n, decimals, args)
+    decimal_in(active(), key, n, decimals, args)
 }
 
 /// [`trn_decimal`] in language `lang` (an index into [`LANGS`]).
@@ -369,7 +399,7 @@ fn plural(code: &str, n: u64) -> Plural {
         "bs" => Plural::Other,
         "ja" | "ko" | "th" | "zh-Hans" | "zh-Hant" | "vi" => Plural::Other,
         "fr" | "es" | "es-419" | "pt-BR" if n != 0 && n.is_multiple_of(1_000_000) => Plural::Many,
-        "fr" | "pt-BR" | "hi" if n <= 1 => Plural::One,
+        "fr" | "pt-BR" | "hi" | "fa" if n <= 1 => Plural::One,
         _ if n == 1 => Plural::One,
         _ => Plural::Other,
     }
@@ -413,7 +443,8 @@ impl Decimal {
 /// fraction it is [`plural`]'s integer rule, whole millions taking French, Spanish and Portuguese
 /// `many`. With one: Czech takes `many`; Bosnian picks by the fraction digits (1.1 one, 1.2 few,
 /// 1.5 other); French and Brazilian Portuguese take `one` below 2; Hindi, Bengali and Hebrew take
-/// `one` below 1; everything else, Russian and Polish included, takes `other`.
+/// `one` below 1; Persian takes `one` when its integer part is 0 (CLDR: `i = 0 or n = 1`, which
+/// with a fraction is `i = 0`); everything else, Russian and Polish included, takes `other`.
 fn decimal_plural(code: &str, i: u64, v: usize, f: u64) -> Plural {
     if v == 0 {
         return plural(code, i);
@@ -423,7 +454,7 @@ fn decimal_plural(code: &str, i: u64, v: usize, f: u64) -> Plural {
         "bs" if f % 10 == 1 && f % 100 != 11 => Plural::One,
         "bs" if (2..=4).contains(&(f % 10)) && !(12..=14).contains(&(f % 100)) => Plural::Few,
         "fr" | "pt-BR" if i <= 1 => Plural::One,
-        "hi" | "bn" | "he" if i == 0 => Plural::One,
+        "hi" | "bn" | "he" | "fa" if i == 0 => Plural::One,
         _ => Plural::Other,
     }
 }
@@ -432,7 +463,7 @@ fn decimal_plural(code: &str, i: u64, v: usize, f: u64) -> Plural {
 // (1,000,000, 2,000,000; not 1,000,001), where their catalogs write "{n} de …". Czech supplies separate few forms; Russian and Polish supply few/many forms;
 // Bosnian takes Russian's one and few and reads "other" for the rest (CLDR has no "many" there).
 
-/// Whether count `n` takes the "one" form: 0 and 1 in French, Brazilian Portuguese and Hindi, never in
+/// Whether count `n` takes the "one" form: 0 and 1 in French, Brazilian Portuguese, Hindi and Persian, never in
 /// Japanese, Korean, Thai, Chinese and Vietnamese (no plural forms: always "other"), 1 elsewhere (CLDR's integer rules).
 #[cfg(test)]
 fn plural_one(lang: usize, n: usize) -> bool {
@@ -470,7 +501,7 @@ fn fill(text: &str, args: &[(&str, &dyn Display)]) -> String {
 /// command id and batch step kept; any other error, and a key no catalog translates, reads the
 /// engine's English. What the CLI, MCP and the control channel return stays `e.to_string()`.
 pub fn engine_error(e: &figcraft_engine::EngineError) -> String {
-    engine_error_in(CURRENT.load(Ordering::Relaxed), e)
+    engine_error_in(active(), e)
 }
 
 /// [`engine_error`] in language `lang`.
@@ -489,7 +520,7 @@ fn engine_error_in(lang: usize, e: &figcraft_engine::EngineError) -> String {
 /// A refusal's reason on its own (the engine's English `english`, a read-only file's reason say)
 /// in the current language: by its stable key in [`figcraft_engine::MESSAGES`], else `english`.
 pub fn engine_reason(english: &str) -> &str {
-    engine_reason_in(CURRENT.load(Ordering::Relaxed), english)
+    engine_reason_in(active(), english)
 }
 
 /// [`engine_reason`] in language `lang`.
@@ -524,7 +555,7 @@ pub fn menu_item<'a>(id: &str, english: &'a str) -> Cow<'a, str> {
 /// A command's or menu item's label: the catalog wording from `chain`, keeping a dialog's trailing
 /// ellipsis when the English label has one.
 fn label<'a>(menu: bool, id: &str, english: &'a str) -> Cow<'a, str> {
-    let text = chain(CURRENT.load(Ordering::Relaxed)).find_map(|l| menu.then(|| find(l.menu(), id)).flatten().or_else(|| find(l.commands(), id)));
+    let text = chain(active()).find_map(|l| menu.then(|| find(l.menu(), id)).flatten().or_else(|| find(l.commands(), id)));
     match text {
         Some(Text::Plain(s) | Text::Plural(Forms { other: s, .. })) if english.ends_with('…') && !s.ends_with('…') => Cow::Owned(format!("{s}…")),
         Some(Text::Plain(s) | Text::Plural(Forms { other: s, .. })) => Cow::Borrowed(s),

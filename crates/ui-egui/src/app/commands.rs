@@ -224,6 +224,25 @@ impl FigApp {
         self.ui.focus_markdown = true;
     }
 
+    /// Open the Assets panel, restoring a hidden or minimized interface, and focus its search bar.
+    fn open_assets_panel(&mut self) {
+        if self.session.ds().is_ok_and(|d| d.view.ui_hidden) {
+            self.run("view.toggleUi", json!({"on": false}));
+        }
+        if self.session.ds().is_ok_and(|d| d.view.ui_minimized) {
+            self.run("view.minimize", json!({"on": false}));
+        }
+        self.ui.left_tab = LeftTab::Assets;
+        self.ui.open_left_panel();
+        self.ui.versions = Default::default();
+        self.ui.libraries = false;
+        self.ui.design_map = false;
+        self.ui.assets_search_focus = self.session.ds().is_ok_and(|d| !d.view.ui_hidden && !d.view.ui_minimized);
+        if let Some(ctx) = &self.ui_context {
+            ctx.request_repaint();
+        }
+    }
+
     /// Act on UI requests queued by commands (dialogs, panels).
     pub fn handle_ui_requests(&mut self) {
         let reqs = std::mem::take(&mut self.session.ui_requests);
@@ -286,11 +305,7 @@ impl FigApp {
                 }
                 "focus.region" => self.ui.nav.step(r.data.get("step").and_then(Value::as_i64).unwrap_or(1).clamp(-4, 4) as i32),
                 "panel.layers" => self.ui.left_tab = LeftTab::File,
-                "panel.assets" => {
-                    self.ui.left_tab = LeftTab::Assets;
-                    self.ui.open_left_panel();
-                    self.ui.versions = Default::default();
-                }
+                "panel.assets" => self.open_assets_panel(),
                 "panel.moreShapes" => {
                     self.ui.left_tab = LeftTab::Shapes;
                     self.ui.open_left_panel();

@@ -669,7 +669,17 @@ impl W<'_> {
 
     /// `n`'s strokes, if it has any.
     fn stroke(&mut self, n: &Node, xf: Affine, outline: Option<&(BezPath, figcraft_render::FillRule)>, closed: bool, paint_clip: Option<&str>) {
-        if n.has_visible_stroke()
+        if let Some(parts) = figcraft_render::draw::segment_strokes(n) {
+            for (area, paints) in parts {
+                for paint in paints.iter() {
+                    if let Some(attrs) = self.paint_attr(paint, n.width, n.height) {
+                        self.open_clip(paint_clip);
+                        attrs.apply_fill(self.body.tag("path").attr("transform", matrix(xf)).attr("d", path_d(&area))).empty();
+                        self.close_clip(paint_clip);
+                    }
+                }
+            }
+        } else if n.has_visible_stroke()
             && let Some(simple) = self.opts.simplify_stroke.then(|| self.simple_stroke(n, xf)).flatten()
         {
             self.open_clip(paint_clip);

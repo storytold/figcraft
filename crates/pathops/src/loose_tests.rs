@@ -87,6 +87,276 @@ fn square_and_line(a: (f64, f64), b: (f64, f64)) -> VectorNetwork {
     VectorNetwork { vertices, segments, regions: vec![Region { loops: vec![vec![0, 1, 2, 3]], ..Default::default() }] }
 }
 
+fn two_inks() -> VectorNetwork {
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(50.0, 0.0), Point::new(100.0, 0.0)], false);
+    net.segments[0].stroke = Some(figcraft_doc::SegmentStroke { weight: None, color: Some(figcraft_doc::color::Color::BLACK) });
+    net
+}
+
+#[test]
+fn segment_stroke_keeps_the_width_profile_across_dashes_and_colours() {
+    let mut props = StrokeProps {
+        weight: 10.0,
+        align: StrokeAlign::Center,
+        dashes: vec![10.0, 10.0],
+        width_profile: Some(figcraft_doc::WidthProfile::new([(0.0, 0.0), (1.0, 2.0)])),
+        ..Default::default()
+    };
+    let mut net = two_inks();
+    for dashed in [true, false] {
+        if !dashed {
+            props.dashes.clear();
+            net.segments[1] = Segment::line(2, 1);
+        }
+        let plain = crate::stroke_outline_of(&net.stroke_path(), &props, false, Some(&net));
+        let areas = crate::segment_outlines(&net, &props, true);
+        // Include the dash centres. The ends alone can be outside both outlines.
+        for x in [2.5, 5.0, 20.0, 25.0, 40.0, 45.0, 60.0, 65.0, 80.0, 85.0, 97.5] {
+            for y in [0.2, 1.0, 3.0, 5.5, 7.5, 8.5] {
+                let at = Point::new(x, y);
+                let ink = areas.iter().any(|(_, path)| path.winding(at) != 0);
+                assert_eq!(ink, plain.winding(at) != 0, "profile at {at:?}, dashed={dashed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn segment_stroke_colour_groups_share_the_width_sample_budget() {
+    let mut net = VectorNetwork::default();
+    // At 128 profile steps per run, either paint fits by itself. Together
+    // the runs exceed MAX_WIDTH_SAMPLES and the whole stroke falls back.
+    for i in 0..320 {
+        let y = i as f64 * 24.0;
+        net.vertices.extend([Vertex::new(0.0, y), Vertex::new(100.0, y)]);
+        let mut edge = Segment::line(2 * i, 2 * i + 1);
+        if i % 2 == 0 {
+            edge.stroke = Some(figcraft_doc::SegmentStroke { weight: None, color: Some(figcraft_doc::color::Color::BLACK) });
+        }
+        net.segments.push(edge);
+    }
+    let props = StrokeProps {
+        weight: 10.0,
+        align: StrokeAlign::Center,
+        width_profile: Some(figcraft_doc::WidthProfile::new([(0.0, 0.1), (1.0, 2.0)])),
+        ..Default::default()
+    };
+    let plain = crate::stroke_outline_of(&net.stroke_path(), &props, false, Some(&net));
+    let areas = crate::segment_outlines(&net, &props, true);
+    for y in [4.0, 28.0] {
+        let at = Point::new(5.0, y);
+        assert_ne!(plain.winding(at), 0);
+        assert!(areas.iter().any(|(_, path)| path.winding(at) != 0));
+    }
+}
+
+#[test]
+fn segment_stroke_closed_profile_survives_a_rotated_segment_list() {
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)], true);
+    net.segments.rotate_left(1);
+    // The closed stroke here has no fill.
+    net.regions.clear();
+    for edge in &mut net.segments {
+        edge.stroke = Some(figcraft_doc::SegmentStroke { weight: Some(10.0), color: None });
+    }
+    let props = StrokeProps {
+        weight: 10.0,
+        align: StrokeAlign::Center,
+        width_profile: Some(figcraft_doc::WidthProfile::new([(0.0, 0.2), (0.5, 2.0), (1.0, 0.2)])),
+        ..Default::default()
+    };
+    let plain = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
+    let areas = crate::segment_outlines(&net, &props, true);
+    for d in [1.0, 4.0, 7.0] {
+        for p in [Point::new(50.0, -d), Point::new(100.0 + d, 50.0), Point::new(50.0, 100.0 + d), Point::new(-d, 50.0)] {
+            let ink = areas.iter().any(|(_, path)| path.winding(p) != 0);
+            assert_eq!(ink, plain.winding(p) != 0, "profile at {p:?}");
+        }
+    }
+}
+
+#[test]
+fn segment_stroke_layer_caps_follow_the_original_ends_when_an_edge_is_reversed() {
+    use figcraft_doc::StrokeCap::{None, Square, TriangleArrow};
+    for (i, reversed) in [(1, Segment::line(2, 1)), (0, Segment::line(1, 0))] {
+        let mut net = two_inks();
+        net.segments[i] = Segment { stroke: net.segments[i].stroke, ..reversed };
+        for (cap_start, cap_end) in [(None, TriangleArrow), (TriangleArrow, Square), (Square, None)] {
+            let props = StrokeProps { weight: 10.0, cap_start, cap_end, align: StrokeAlign::Center, ..Default::default() };
+            let whole = crate::stroke_outline_of(&net.stroke_path(), &props, false, Some(&net));
+            let parts = crate::segment_outlines(&net, &props, true);
+            for x in (-5..=105).step_by(2) {
+                for y in [1.0, 6.0, 10.0] {
+                    let p = Point::new(f64::from(x) + 0.5, y);
+                    let painted = parts.iter().any(|(_, path)| path.winding(p) != 0);
+                    assert_eq!(painted, whole.winding(p) != 0, "edge {i}, {cap_start:?} to {cap_end:?} at {p:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn segment_stroke_layer_arrows_keep_their_size_even_at_a_zero_width_tip() {
+    use figcraft_doc::{StrokeCap, WidthProfile};
+    for (start, sample) in [(false, Point::new(85.0, 6.0)), (true, Point::new(15.0, 6.0))] {
+        let caps = if start { [StrokeCap::TriangleArrow, StrokeCap::None] } else { [StrokeCap::None, StrokeCap::TriangleArrow] };
+        let widths = if start { [(0.0, 0.0), (1.0, 1.0)] } else { [(0.0, 1.0), (1.0, 0.0)] };
+        for (dashes, dash_cap) in [(vec![], None), (vec![10.0, 10.0], None), (vec![10.0, 10.0], Some(StrokeCap::Round))] {
+            let props = StrokeProps {
+                weight: 10.0,
+                align: StrokeAlign::Center,
+                cap_start: caps[0],
+                cap_end: caps[1],
+                dashes,
+                dash_cap,
+                width_profile: Some(WidthProfile::new(widths)),
+                ..Default::default()
+            };
+            let mut net = two_inks();
+            let painted = |net: &VectorNetwork| crate::segment_outlines(net, &props, true).iter().any(|(_, path)| path.winding(sample) != 0);
+            assert_ne!(crate::stroke_outline_of(&net.stroke_path(), &props, false, Some(&net)).winding(sample), 0);
+            assert!(painted(&net), "the layer arrow at {sample:?} takes the pen width");
+            net.vertices[if start { 0 } else { 2 }].cap = Some(StrokeCap::TriangleArrow);
+            assert!(!painted(&net), "a point's own arrow takes the local width");
+            net.vertices[if start { 0 } else { 2 }].cap = None;
+            let i = usize::from(!start);
+            net.segments[i] = Segment { stroke: net.segments[i].stroke, ..Segment::line(i + 1, i) };
+            assert!(painted(&net), "reversed storage leaves the layer endpoint unchanged");
+            net.vertices[if start { 0 } else { 2 }].cap = Some(StrokeCap::TriangleArrow);
+            assert!(!painted(&net), "the reversed point still lies at the zero-width tip");
+        }
+    }
+}
+
+#[test]
+fn segment_stroke_reversing_the_last_edge_does_not_move_an_off_centre_point_arrow() {
+    use figcraft_doc::{StrokeCap, WidthPoint, WidthProfile};
+    let mut net = two_inks();
+    net.vertices[2].cap = Some(StrokeCap::TriangleArrow);
+    let profile = WidthProfile { points: vec![WidthPoint::from_sides(0.0, 0.0, 2.0), WidthPoint::from_sides(1.0, 0.0, 2.0)] };
+    let props = StrokeProps { weight: 10.0, width_profile: Some(profile), align: StrokeAlign::Center, ..Default::default() };
+    let whole = crate::stroke_outline_of(&net.stroke_path(), &props, false, Some(&net));
+    net.segments[1] = Segment { stroke: net.segments[1].stroke, ..Segment::line(2, 1) };
+    let parts = crate::segment_outlines(&net, &props, true);
+    for y in [-12.0, 12.0] {
+        let p = Point::new(85.0, y);
+        assert_eq!(parts.iter().any(|(_, path)| path.winding(p) != 0), whole.winding(p) != 0, "{p:?}");
+    }
+}
+
+#[test]
+fn segment_stroke_brush_arrow_covers_the_ribbon_without_cancelling_it() {
+    let mut net = two_inks();
+    net.vertices[2].cap = Some(figcraft_doc::StrokeCap::TriangleArrow);
+    let props = StrokeProps { weight: 10.0, brush: Some(figcraft_doc::Brush::new("ribbon")), align: StrokeAlign::Center, ..Default::default() };
+    let parts = crate::segment_outlines(&net, &props, true);
+    for p in [Point::new(75.0, 1.0), Point::new(95.0, 1.0)] {
+        assert!(parts.iter().any(|(_, path)| path.winding(p) != 0), "missing ink at {p:?}");
+    }
+}
+
+#[test]
+fn segment_stroke_brush_turns_require_two_painted_edges() {
+    use figcraft_doc::{SegmentStroke, StrokeJoin, color::Color};
+    let props = StrokeProps { weight: 10.0, brush: Some(figcraft_doc::Brush::new("taper")), align: StrokeAlign::Center, ..Default::default() };
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(50.0, 0.0), Point::new(50.0, 50.0)], false);
+    net.vertices[1].join = Some(StrokeJoin::Round);
+    let turn = Point::new(51.0, -1.0);
+    for (color, painted) in [(Color::TRANSPARENT, false), (Color::BLACK, true)] {
+        net.segments[1].stroke = Some(SegmentStroke { color: Some(color), weight: None });
+        let parts = crate::segment_outlines(&net, &props, true);
+        assert_eq!(parts.iter().any(|(_, path)| path.winding(turn) != 0), painted, "painted={painted}");
+    }
+    // At a closed seam, the first painted edge must also check its predecessor.
+    let props = StrokeProps { brush: Some(figcraft_doc::Brush::new("ribbon")), ..props };
+    let mut net = VectorNetwork::from_points(&[Point::ZERO, Point::new(50.0, 0.0), Point::new(50.0, 50.0), Point::new(0.0, 50.0)], true);
+    net.vertices[0].join = Some(StrokeJoin::Round);
+    for (color, painted) in [(Color::TRANSPARENT, false), (Color::BLACK, true)] {
+        net.segments[3].stroke = Some(SegmentStroke { color: Some(color), weight: None });
+        let parts = crate::segment_outlines(&net, &props, true);
+        assert_eq!(parts.iter().any(|(_, p)| p.winding(Point::new(-1.0, -1.0)) != 0), painted, "seam painted={painted}");
+    }
+}
+
+#[test]
+fn segment_stroke_keeps_the_brush_and_pressure_along_the_original_run() {
+    let mut net = two_inks();
+    net.segments[1] = Segment::line(2, 1);
+    for preset in ["taper", "ribbon", "dots"] {
+        for reversed in [false, true] {
+            let mut brush = figcraft_doc::Brush::new(preset);
+            brush.reversed = reversed;
+            let props = StrokeProps {
+                weight: 12.0,
+                brush: Some(brush),
+                align: StrokeAlign::Center,
+                width_profile: Some(figcraft_doc::WidthProfile::new([(0.0, 0.1), (1.0, 2.0)])),
+                ..Default::default()
+            };
+            let plain = crate::stroke_outline_of(&net.stroke_path(), &props, false, Some(&net));
+            let areas = crate::segment_outlines(&net, &props, true);
+            for x in [6.5, 23.5, 38.5, 49.5, 50.5, 61.5, 73.5, 92.5] {
+                for y in [0.2, 0.8, 1.8, 3.1, 4.7, 6.8, 8.7] {
+                    let at = Point::new(x, y);
+                    let ink = areas.iter().any(|(_, path)| path.winding(at) != 0);
+                    assert_eq!(ink, plain.winding(at) != 0, "{preset} at {at:?}, reversed={reversed}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn segment_stroke_scatter_shares_the_copy_budget_across_colours() {
+    use figcraft_geom::kurbo::PathEl;
+    let mut net = two_inks();
+    net.scale(10_000.0, 1.0);
+    let props = StrokeProps { weight: 1.0, brush: Some(figcraft_doc::Brush::new("dots")), align: StrokeAlign::Center, ..Default::default() };
+    let copies = |p: &BezPath| p.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
+    let plain = crate::stroke_outline_of(&net.stroke_path(), &props, false, Some(&net));
+    let areas = crate::segment_outlines(&net, &props, true);
+    assert_eq!(areas.iter().map(|(_, p)| copies(p)).sum::<usize>(), copies(&plain));
+    assert!(areas.iter().all(|(_, p)| copies(p) > 0));
+}
+
+#[test]
+fn segment_stroke_keeps_the_brush_continuous_when_dashes_are_set() {
+    let mut props = StrokeProps { weight: 8.0, brush: Some(figcraft_doc::Brush::new("ribbon")), align: StrokeAlign::Center, ..Default::default() };
+    let net = two_inks();
+    let solid = crate::segment_outlines(&net, &props, true);
+    assert!(!solid.is_empty());
+    props.dashes = vec![10.0, 10.0];
+    let dashed = crate::segment_outlines(&net, &props, true);
+    assert!(solid == dashed, "a brush ignores the layer dash settings");
+}
+
+#[test]
+fn segment_stroke_wobbles_the_entire_run_before_dashing() {
+    let props = StrokeProps {
+        weight: 2.0,
+        align: StrokeAlign::Center,
+        dashes: vec![12.0, 6.0],
+        dynamic: Some(Box::new(figcraft_doc::DynamicStroke { frequency: 10.0, wiggle: 5.0, smoothing: 0.5 })),
+        ..Default::default()
+    };
+    let net = two_inks();
+    let plain = crate::stroke_outline_of(&net.stroke_path(), &props, false, Some(&net));
+    let areas = crate::segment_outlines(&net, &props, true);
+    // Compare the centre of each painted band away from the split and from its caps.
+    let mut samples = 0;
+    for x in (2..98).filter(|x| !(48..=52).contains(x)) {
+        for y in -6..=6 {
+            let at = Point::new(f64::from(x), f64::from(y));
+            if [(-0.5, 0.0), (0.5, 0.0), (0.0, -0.5), (0.0, 0.5)].into_iter().all(|d| plain.winding(at + d) != 0) {
+                samples += 1;
+                assert!(areas.iter().any(|(_, path)| path.winding(at) != 0), "the stroke left {at:?}");
+            }
+        }
+    }
+    assert!(samples > 30);
+}
+
 #[test]
 fn a_line_through_the_fill_keeps_its_parts_outside_it() {
     for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
@@ -107,6 +377,21 @@ fn a_line_close_to_the_outline_keeps_its_whole_stroke() {
 }
 
 #[test]
+fn segment_stroke_keeps_round_caps_at_a_junction_of_inherited_edges() {
+    use figcraft_doc::{SegmentStroke, StrokeCap};
+    let mut net = VectorNetwork {
+        vertices: [(0.0, 0.0), (50.0, 1.0), (50.0, 0.0), (50.0, -1.0), (60.0, 5.0), (80.0, 5.0)].map(|(x, y)| Vertex::new(x, y)).into(),
+        segments: vec![Segment::line(0, 1), Segment::line(0, 2), Segment::line(0, 3), Segment::line(4, 5)],
+        regions: vec![],
+    };
+    net.segments[3].stroke = Some(SegmentStroke { color: None, weight: Some(2.0) });
+    let props = StrokeProps { weight: 8.0, cap_start: StrokeCap::Round, cap_end: StrokeCap::Round, ..Default::default() };
+    let covered = |path: &BezPath| path.winding(Point::new(-3.0, 0.0)) != 0;
+    assert!(covered(&crate::stroke_outline_of(&net.stroke_path(), &props, false, Some(&net))));
+    assert!(crate::segment_outlines(&net, &props, true).iter().any(|(_, path)| covered(path)));
+}
+
+#[test]
 fn a_loop_the_fill_rule_does_not_cut_out_is_a_line_in_the_fill() {
     // Two squares that turn the same way, one in the other: the non-zero rule fills both, so the
     // inner one bounds nothing. And a tail, so not every segment is in a loop once.
@@ -124,6 +409,15 @@ fn a_loop_the_fill_rule_does_not_cut_out_is_a_line_in_the_fill() {
             regions: vec![Region { loops: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]], ..Default::default() }],
         };
         assert_ne!(net.fill_path().winding(Point::new(50.0, 50.0)), 0, "the inner square is filled");
+        let mut coloured = net.clone();
+        coloured.segments[0].stroke = Some(figcraft_doc::SegmentStroke { weight: Some(6.0), color: None });
+        for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+            let props = StrokeProps { weight: 4.0, align, ..Default::default() };
+            let parts = crate::segment_outlines(&coloured, &props, true);
+            let ink = |y| parts.iter().any(|(_, area)| area.winding(Point::new(50.0, y)) != 0);
+            assert!(ink(28.6) && ink(31.4), "{align:?}: keep the inner stroke");
+            assert!(!ink(26.8) && !ink(33.2), "{align:?}: keep its weight");
+        }
         for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
             let area = stroke(&net, align);
             // The inner square's top edge, at y = 30.

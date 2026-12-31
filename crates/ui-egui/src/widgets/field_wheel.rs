@@ -17,11 +17,15 @@ pub fn set_on(ctx: &egui::Context, on: bool) {
     ctx.data_mut(|d| d.insert_temp(pref_id(), on));
 }
 
+pub(crate) fn enabled(ui: &Ui) -> bool {
+    ui.data(|d| d.get_temp::<bool>(pref_id())).unwrap_or(false)
+}
+
 /// What the scroll this frame steps the focused field `id` under the pointer by: `small` a notch
 /// (or [`POINTS_PER_STEP`] of trackpad scrolling), `big` with Shift; `None` when it doesn't. While
 /// it does, the scroll is the field's: the panel under it doesn't move.
 pub(super) fn step(ui: &Ui, id: Id, small: f64, big: f64) -> Option<f64> {
-    if !ui.data(|d| d.get_temp::<bool>(pref_id())).unwrap_or(false) {
+    if !enabled(ui) {
         return None;
     }
     let carried_id = id.with("wheel_points");

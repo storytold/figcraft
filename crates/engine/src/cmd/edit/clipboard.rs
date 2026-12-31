@@ -1,3 +1,4 @@
+use super::paste_shows::{any_shows, can_hide, is_masked};
 use super::{
     Affine, BTreeMap, BTreeSet, Document, EngineError, ImageData, Node, NodeId, NodeKind, Result, Session, Value, bad, delete, get, id, json, num,
     ok, req_targets, roots, string, targets, vector_clipboard, z_sorted,
@@ -393,6 +394,8 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     };
     let into_set = as_variants && copy_local && copied_variants_set(doc, &clip.nodes) == Some(parent);
     let mut out = Vec::new();
+    // Instances made of copied mains: pasted into a component set they stay instances.
+    let mut linked = Vec::new();
     let mut all = BTreeMap::new();
     for (root, nodes) in &clip.nodes {
         if clip.source_doc == 0
@@ -423,6 +426,7 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
             doc.get_mut(instance)?.transform = doc.world_transform(parent).inverse() * shift * n.transform;
             keep_a_cropped_images_proportions(doc, instance, parent);
             out.push(instance);
+            linked.push(instance);
             continue;
         }
         let mut map = BTreeMap::new();
@@ -447,6 +451,7 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     if mains_as_instances && copy_local {
         for (copy, instance) in crate::components::mains_to_instances(doc, &all)? {
             out.iter_mut().filter(|c| **c == copy).for_each(|c| *c = instance);
+            linked.push(instance);
         }
         all.retain(|_, c| doc.contains(*c));
     }
@@ -471,6 +476,20 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     }
     drop_dangling_bindings(doc, all.values().copied());
     crate::library::count_inserted(doc, &out);
+    // Layers pasted into a component set become variants of it.
+    if !into_set && doc.node(parent).is_some_and(|p| matches!(p.kind, NodeKind::ComponentSet { .. })) {
+        let layers: Vec<NodeId> = out.iter().copied().filter(|o| !linked.contains(o)).collect();
+        let arriving: Vec<(NodeId, Option<NodeId>)> = layers.iter().map(|l| (*l, None)).collect();
+        for (layer, component) in crate::cmd::component::adopt_into_sets(doc, &arriving)? {
+            out.iter_mut().filter(|o| **o == layer).for_each(|o| *o = component);
+        }
+        // The set grows around the variants that came in; what adoption left alone (a section, say)
+        // changes nothing.
+        let added = |o: &NodeId| doc.node(*o).is_some_and(|n| n.parent == Some(parent) && matches!(n.kind, NodeKind::Component { .. }));
+        if out.iter().any(added) {
+            crate::cmd::component::fit_set(doc, parent);
+        }
+    }
     Ok(out)
 }
 
@@ -625,83 +644,186 @@ fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
         let bottom = doc.node(set)?.children.iter().filter_map(|c| doc.world_bounds(*c)).map(|r| r.y1).reduce(f64::max)?;
         Some((left, bottom + 20.0))
     });
-    let target = id(p, "parent").or(variants_set).or_else(|| sel.first().copied().filter(|i| sel.len() == 1 && pastes_into(s, doc, *i, copy_local)));
+    let explicit = id(p, "parent").or(variants_set);
+    let selected = sel.first().copied().filter(|i| explicit.is_none() && sel.len() == 1 && pastes_into(s, doc, *i, copy_local));
     // One layer selected that isn't a frame target: the copy joins its parent, just above it (#2355).
-    let sibling_of = if target.is_none() && id(p, "parent").is_none() { sibling_anchor(s, &sel, copy_local) } else { None };
-    let target = target.or_else(|| sibling_of.and_then(|i| doc.node(i).and_then(|n| n.parent)));
-    let parent = target.unwrap_or(page);
-    let at = match (num(p, "x"), num(p, "y")) {
-        (Some(x), Some(y)) => Some((x, y)),
-        _ if below_the_variants.is_some() => below_the_variants,
-        _ => {
-            let b = s.clipboard.bounds;
-            let v = &s.ds()?.view;
-            let (ox, oy) = v.origin();
-            let vr = figcraft_geom::Rect::new(ox, oy, ox + v.vw / v.zoom.max(1e-9), oy + v.vh / v.zoom.max(1e-9));
-            match (target, b) {
-                (Some(t), Some(b)) => match doc.world_bounds(t) {
-                    Some(tb) => {
-                        let seen = tb.intersect(vr);
-                        // Kept only where it shows when any of the frame does: a tall frame scrolled
-                        // to its end hides its top (#3035).
-                        // Overlap along one axis; a straight line's zero length counts on the edges.
-                        let meets = |a0: f64, a1: f64, b0: f64, b1: f64| if a1 > a0 { a0 < b1 && b0 < a1 } else { b0 <= a0 && a0 <= b1 };
-                        let fits = |(x, y): (f64, f64)| {
-                            let r = figcraft_geom::Rect::new(x, y, x + b.width(), y + b.height());
-                            tb.contains(r.origin())
-                                && tb.contains(figcraft_geom::Point::new(r.x1, r.y1))
-                                && (seen.is_zero_area() || (meets(r.x0, r.x1, vr.x0, vr.x1) && meets(r.y0, r.y1, vr.y0, vr.y1)))
-                        };
-                        // Copied from inside a frame: the same place in this one, when it fits (#2967).
-                        let same_place =
-                            copied_frame_origin(&s.clipboard).map(|(fx, fy)| (tb.x0 + b.x0 - fx, tb.y0 + b.y0 - fy)).filter(|at| fits(*at));
-                        match same_place {
-                            Some(at) => Some(at),
-                            None if fits((b.x0, b.y0)) => None,
-                            // The middle of the frame's part in view, kept inside the frame: a tall
-                            // frame's centre can be far off screen (#3035). A turned frame's bounds
-                            // reach past its shape, so it keeps its centre.
-                            None => {
-                                let turned = !figcraft_geom::is_axis_aligned(doc.world_transform(t));
-                                let c = if seen.is_zero_area() || turned { tb.center() } else { seen.center() };
-                                // Centred, then moved inside the frame when it fits there, else centred on the frame.
-                                let place = |c: f64, len: f64, lo: f64, hi: f64| {
-                                    let at = c - len / 2.0;
-                                    if len <= hi - lo { at.clamp(lo, hi - len) } else { (lo + hi - len) / 2.0 }
-                                };
-                                Some((place(c.x, b.width(), tb.x0, tb.x1), place(c.y, b.height(), tb.y0, tb.y1)))
-                            }
-                        }
-                    }
-                    None => None,
-                },
-                (None, Some(b)) => {
-                    // Off-screen originals paste at the viewport centre.
-                    if vr.intersect(b).is_zero_area() { Some((v.cx - b.width() / 2.0, v.cy - b.height() / 2.0)) } else { None }
-                }
-                _ => None,
-            }
+    let sibling_of = if explicit.or(selected).is_none() { sibling_anchor(s, &sel, copy_local) } else { None };
+    let target = explicit.or(selected).or_else(|| sibling_of.and_then(|i| doc.node(i).and_then(|n| n.parent)));
+    let pointer = num(p, "x").zip(num(p, "y"));
+    let at = pointer.or(below_the_variants).map_or_else(|| place_in(s, doc, target, copy_local), |at| Ok(Some(at)))?;
+    let mains_as_instances = super::mains_as_instances("edit.paste", p)?;
+    // Where the frames or a mask around it would hide the whole copy, it goes to the page.
+    let can_leave = sibling_of.is_some() || pointer.is_some() && selected.is_some();
+    let clipped_away = |target: &NodeId| can_leave && pointer.is_some_and(|at| clips_away(doc, *target, at));
+    let Some(target) = target.filter(|t| !clipped_away(t)) else { return paste_on_page(s, page, pointer, mains_as_instances) };
+    let paste_at = |s: &mut Session, at: Option<(f64, f64)>| {
+        let ids = paste_layers(s, target, at, variants_set.is_some(), mains_as_instances)?;
+        if let Some(sel) = sibling_of {
+            let above = s.doc()?.index_in_parent(sel).map(|ix| ix + 1);
+            move_above(s, &ids, target, above)?;
         }
+        Ok(ids)
     };
-    let ids = paste_layers(s, parent, at, variants_set.is_some(), super::mains_as_instances("edit.paste", p)?)?;
-    if let Some(sel) = sibling_of {
-        let above = s.doc()?.index_in_parent(sel).map(|ix| ix + 1);
-        move_above(s, &ids, parent, above)?;
+    let before = (can_leave && can_hide(doc, target)).then(|| doc.clone());
+    let Some(before) = before else { return paste_at(s, at) };
+    let as_copied = if pointer.is_none() { place_as_copied(s, doc, target, at)?.map(Some) } else { None };
+    // Under a mask what shows is up to the mask, not to whether the copy fits in the frame.
+    let masked = sibling_of.is_some_and(|sel| is_masked(doc, sel));
+    let places = if masked { [as_copied, Some(at)] } else { [Some(at), as_copied] };
+    let first = places.into_iter().flatten().next().unwrap_or(at);
+    for place in places.into_iter().flatten() {
+        let ids = paste_at(s, place)?;
+        if any_shows(s.doc()?, &before, target, &ids) {
+            return Ok(ids);
+        }
+        *s.doc_mut()? = before.clone();
     }
-    Ok(ids)
+    let on_page = paste_on_page(s, page, pointer, mains_as_instances)?;
+    if any_shows(s.doc()?, &before, page, &on_page) {
+        return Ok(on_page);
+    }
+    // Nothing of it shows there either.
+    *s.doc_mut()? = before;
+    paste_at(s, first)
 }
 
-/// The page-space top-left of the frame the copied layers sat in when copied, when they all sat
-/// directly in the same one.
-fn copied_frame_origin(clip: &crate::Clipboard) -> Option<(f64, f64)> {
+/// The place in `target` the copies had where they were copied, when it is another than `at` and in view, or all
+/// of the frame is out of it.
+fn place_as_copied(s: &Session, doc: &Document, target: NodeId, at: Option<(f64, f64)>) -> Result<Option<(f64, f64)>> {
+    let Some(b) = s.clipboard.bounds else { return Ok(None) };
+    let frame = placing_frame(doc, target).and_then(|frame| Some((frame, doc.world_bounds(frame)?)));
+    let in_frame = frame.and_then(|(frame, box_now)| same_place(&s.clipboard, b, frame, box_now));
+    let as_copied = in_frame.unwrap_or((b.x0, b.y0));
+    let view = shown_area(&s.ds()?.view);
+    let shows = meets(b.with_origin(as_copied), view) || frame.is_some_and(|(_, box_now)| box_now.intersect(view).is_zero_area());
+    Ok((shows && at.unwrap_or((b.x0, b.y0)) != as_copied).then_some(as_copied))
+}
+
+/// Where the copies go in `frame`, now at `box_now`, to lie in it as in the frame they were copied from.
+fn same_place(clip: &crate::Clipboard, b: figcraft_geom::Rect, frame: NodeId, box_now: figcraft_geom::Rect) -> Option<(f64, f64)> {
+    copied_frame_origin(clip, frame).map(|(fx, fy)| (box_now.x0 + b.x0 - fx, box_now.y0 + b.y0 - fy))
+}
+
+/// The part of the page the view shows.
+fn shown_area(v: &crate::view_state::ViewState) -> figcraft_geom::Rect {
+    let (ox, oy) = v.origin();
+    figcraft_geom::Rect::new(ox, oy, ox + v.vw / v.zoom.max(1e-9), oy + v.vh / v.zoom.max(1e-9))
+}
+
+/// Paste at `pointer`, else where a plain paste on the page goes.
+fn paste_on_page(s: &mut Session, page: NodeId, pointer: Option<(f64, f64)>, mains_as_instances: bool) -> Result<Vec<NodeId>> {
+    let copy_local = s.ds()?.uid == s.clipboard.source_doc;
+    let at = pointer.map_or_else(|| place_in(s, s.doc()?, None, copy_local), |at| Ok(Some(at)))?;
+    paste_layers(s, page, at, false, mains_as_instances)
+}
+
+/// Where a plain paste puts the copies in `target`, or on the page: at the same place when it fits and
+/// shows, else in the middle of what shows. `None`: where they were copied.
+fn place_in(s: &Session, doc: &Document, target: Option<NodeId>, copy_local: bool) -> Result<Option<(f64, f64)>> {
+    let b = s.clipboard.bounds;
+    let v = &s.ds()?.view;
+    let vr = shown_area(v);
+    Ok(match (target.and_then(|t| placing_frame(doc, t)), b) {
+        (Some(t), Some(b)) => match doc.world_bounds(t) {
+            Some(tb) => {
+                let seen = tb.intersect(vr);
+                // Kept only where it shows when any of the frame does: a tall frame scrolled
+                // to its end hides its top (#3035).
+                let in_view = |(x, y): (f64, f64)| seen.is_zero_area() || meets(b.with_origin((x, y)), vr);
+                let inside = |(x, y): (f64, f64)| {
+                    let by = figcraft_geom::Point::new(x, y) - b.origin();
+                    tb.inflate(ROUNDING, ROUNDING).contains_rect(b + by) && inside_turned(doc, t, &s.clipboard.nodes, by)
+                };
+                // Copied from inside a frame: the same place in this one, when it shows there (#2967).
+                let past_edge = shows_past_its_edge(doc, t, &s.clipboard, copy_local);
+                let same_place = same_place(&s.clipboard, b, t, tb).filter(|at| in_view(*at) && (past_edge || inside(*at)));
+                match same_place {
+                    Some(at) => Some(at),
+                    None if in_view((b.x0, b.y0)) && inside((b.x0, b.y0)) => None,
+                    // The middle of the frame's part in view, kept inside the frame: a tall
+                    // frame's centre can be far off screen (#3035). A turned frame's bounds
+                    // reach past its shape, so it keeps its centre.
+                    None => {
+                        let turned = !figcraft_geom::is_axis_aligned(doc.world_transform(t));
+                        let c = if seen.is_zero_area() || turned { tb.center() } else { seen.center() };
+                        // Centred, then moved inside the frame when it fits there, else centred on the frame.
+                        let place = |c: f64, len: f64, lo: f64, hi: f64| {
+                            let at = c - len / 2.0;
+                            if len <= hi - lo { at.clamp(lo, hi - len) } else { (lo + hi - len) / 2.0 }
+                        };
+                        Some((place(c.x, b.width(), tb.x0, tb.x1), place(c.y, b.height(), tb.y0, tb.y1)))
+                    }
+                }
+            }
+            None => None,
+        },
+        (None, Some(b)) => {
+            // Off-screen originals paste at the viewport centre.
+            if !meets(b, vr) { Some((v.cx - b.width() / 2.0, v.cy - b.height() / 2.0)) } else { None }
+        }
+        _ => None,
+    })
+}
+
+/// Whether `layer` reaches into `area`. A straight line has no height or no width: it counts on the edges.
+fn meets(layer: figcraft_geom::Rect, area: figcraft_geom::Rect) -> bool {
+    let along = |a0: f64, a1: f64, b0: f64, b1: f64| if a1 > a0 { a0 < b1 && b0 < a1 } else { b0 <= a0 && a0 <= b1 };
+    along(layer.x0, layer.x1, area.x0, area.x1) && along(layer.y0, layer.y1, area.y0, area.y1)
+}
+
+/// The page-space top-left of the frame the copied layers sat in when copied, when they all sat in
+/// the same one, directly or in its groups; a section only when it is the `target` too.
+fn copied_frame_origin(clip: &crate::Clipboard, target: NodeId) -> Option<(f64, f64)> {
     let src = clip.source.as_ref()?;
-    let mut parents = clip.nodes.iter().map(|(root, _)| src.node(*root).and_then(|n| n.parent));
+    let mut parents = clip.nodes.iter().map(|(root, _)| src.node(*root).and_then(|n| placing_frame(src, n.parent?)));
     let first = parents.next()??;
-    let in_frame = src.node(first).is_some_and(|n| !n.is_page() && n.kind.is_frame_like());
+    let in_frame = src.node(first).is_some_and(|n| !n.is_page() && (n.kind.is_frame_like() || first == target));
     if !in_frame || !parents.all(|p| p == Some(first)) {
         return None;
     }
     src.world_bounds(first).map(|b| (b.x0, b.y0))
+}
+
+/// How far past a frame's edge a layer drawn on that edge can come out.
+const ROUNDING: f64 = 1e-3;
+
+/// Whether the copied layers, moved by `by`, lie inside the shape of `frame` itself where it is
+/// turned: its page box reaches past that shape.
+fn inside_turned(doc: &Document, frame: NodeId, copied: &[(NodeId, Vec<Node>)], by: figcraft_geom::Vec2) -> bool {
+    let world = doc.world_transform(frame);
+    let Some(node) = doc.node(frame).filter(|_| !figcraft_geom::is_axis_aligned(world)) else { return true };
+    let shape = node.local_rect().inflate(ROUNDING, ROUNDING);
+    let to_frame = world.inverse() * Affine::translate(by);
+    copied.iter().filter_map(|(_, layers)| layers.first()).all(|root| {
+        let place = figcraft_geom::transform_rect_bbox(to_frame * root.transform, root.local_rect());
+        shape.contains_rect(place)
+    })
+}
+
+/// Whether the copied layers came from `frame`, or from groups in it, and it doesn't clip: what
+/// reaches past its shape shows, so it pastes back in place.
+fn shows_past_its_edge(doc: &Document, frame: NodeId, clip: &crate::Clipboard, copy_local: bool) -> bool {
+    let Some(source) = clip.source.as_ref().filter(|_| copy_local) else { return false };
+    let came_from = |root: NodeId| source.node(root).and_then(|n| placing_frame(source, n.parent?));
+    doc.node(frame).is_some_and(|n| !n.clip) && clip.nodes.iter().all(|(root, _)| came_from(*root) == Some(frame))
+}
+
+/// Whether `parent` or a frame around it clips the page point `at` away.
+fn clips_away(doc: &Document, parent: NodeId, at: (f64, f64)) -> bool {
+    std::iter::once(parent).chain(doc.ancestors(parent)).any(|frame| {
+        let clipping = doc.node(frame).filter(|n| n.clip && n.kind.is_frame_like());
+        clipping.is_some_and(|n| !n.local_rect().contains(doc.world_transform(frame).inverse() * figcraft_geom::Point::from(at)))
+    })
+}
+
+/// The container whose box places a paste into `target`: a group's box follows its layers, so the one
+/// around it counts. `None` for a group on the page, where the copies go as on the page.
+fn placing_frame(doc: &Document, target: NodeId) -> Option<NodeId> {
+    let follows = |i: &NodeId| doc.node(*i).is_some_and(|n| n.kind.bounds_follow_children());
+    if !follows(&target) {
+        return Some(target);
+    }
+    std::iter::successors(Some(target), |i| doc.node(*i)?.parent).find(|i| !follows(i)).filter(|i| doc.node(*i).is_some_and(|n| !n.is_page()))
 }
 
 /// The one selected layer a plain paste goes next to: not a page-level layer, not inside an instance
@@ -713,7 +835,7 @@ fn sibling_anchor(s: &Session, sel: &[NodeId], copy_local: bool) -> Option<NodeI
     let parent = doc.node(*only)?.parent?;
     let pn = doc.node(parent)?;
     let ok = !pn.is_page()
-        && pn.kind.is_frame_like()
+        && (pn.kind.is_frame_like() || pn.kind.bounds_follow_children())
         && !pn.is_board_atom()
         && !crate::components::inside_instance(doc, *only)
         && !matches!(pn.kind, NodeKind::Instance { .. } | NodeKind::ComponentSet { .. })
@@ -802,6 +924,7 @@ pub(super) fn paste_replace(s: &mut Session, p: &Value) -> Result<Value> {
         let imported = figcraft_svg::import_svg_with_notes(&mut scratch, svg.as_bytes(), page, 0.0, 0.0, "Pasted SVG")
             .map_err(|e| bad("edit.pasteReplace", e.to_string()))?;
         let frame = imported.frame;
+        crate::cmd::file::scale_import(&mut scratch, frame, s.import_scale())?;
         if s.prefs.import_assets_as_groups && !scratch.get(frame)?.children.is_empty() {
             crate::cmd::structure::frame_to_group(&mut scratch, frame)?;
         }

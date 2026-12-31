@@ -18,6 +18,7 @@ mod css;
 pub use css::{has_design_css_prefix, looks_like_design_css};
 pub mod design_images;
 pub mod generate_vector;
+mod paste_shows;
 mod props;
 pub mod rename_content;
 pub mod source_renditions;
@@ -198,7 +199,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "edit.paste",
             "Paste",
-            "{parent?, x?, y? (page coordinates of the pasted top-left; give both or neither, one alone is refused), targets? (frame ids: a copy goes into each, placed as a paste into that one frame places it; defaults to the selection when it is two or more such frames and no parent, x or y is given; one copied layer goes into every frame, several are spread over the frames in the copied order, repeating when there are more frames, with the rest in the last frame when there are fewer; one undo step; refused with parent, x or y, or a layer that is not a frame a paste goes into), mains? (\"copies\" default | \"instances\": as edit.duplicate, for layers copied in this file whose mains still exist)}  in vector edit mode (and no parent): the copied vectors' segments and the outlines of shapes, booleans and lines join the edited vector's network (at x/y when given, else in place), their points selected, as one undo step; layers with no outline (text, images, instances, frames, groups) are skipped and named in `skipped` (present only when some were), and when none has an outline the paste is refused (Disabled), as it is past 500,000 segments in one vector. Returns {ids: [] (always empty: no layer is created), edited (the vector's id), vertices (points added), skipped?}, unlike a paste outside edit mode, which returns the new layers' `ids`; a copied main component pastes as an instance of it within its file (cut ones, and pastes into other files, keep the component)",
+            "{parent?, x?, y? (page coordinates of the pasted top-left; give both or neither, one alone is refused), targets? (frame ids: a copy goes into each, placed as a paste into that one frame places it; defaults to the selection when it is two or more such frames and no parent, x or y is given; one copied layer goes into every frame, several are spread over the frames in the copied order, repeating when there are more frames, with the rest in the last frame when there are fewer; one undo step; refused with parent, x or y, or a layer that is not a frame a paste goes into), mains? (\"copies\" default | \"instances\": as edit.duplicate, for layers copied in this file whose mains still exist)}  with one layer selected that takes no layers in, the copy goes just above it in its parent, or on the page where that parent, a frame or a mask around it would hide all of it. In vector edit mode (and no parent): the copied vectors' segments and the outlines of shapes, booleans and lines join the edited vector's network (at x/y when given, else in place), their points selected, as one undo step; layers with no outline (text, images, instances, frames, groups) are skipped and named in `skipped` (present only when some were), and when none has an outline the paste is refused (Disabled), as it is past 500,000 segments in one vector. Returns {ids: [] (always empty: no layer is created), edited (the vector's id), vertices (points added), skipped?}, unlike a paste outside edit mode, which returns the new layers' `ids`; a copied main component pastes as an instance of it within its file (cut ones, and pastes into other files, keep the component)",
             true,
             paste
         ),
@@ -460,7 +461,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "node.reparent",
             "Move layer into",
-            "{ids?, parent, index? (final position among parent's children, bottom first; default top)}",
+            "{ids?, parent, index? (final position among parent's children, bottom first; default top)}; layers moved into a component set become variants, returned as `variants` when wrapped",
             true,
             |s, p| reparent(s, p, "node.reparent", false)
         ),

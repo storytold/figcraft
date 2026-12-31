@@ -333,13 +333,13 @@ pub fn split_segment(net: &mut VectorNetwork, seg: usize, t: f64) -> Option<usiz
         }
     }
     let new_seg = if straight {
-        Segment::line(mid, s.b)
+        Segment { a: mid, ..s }
     } else {
         // A point added on a curve keeps it smooth.
         if let Some(v) = net.vertices.get_mut(mid) {
             v.mirror = Some(HandleMirroring::Angle);
         }
-        Segment { a: mid, b: s.b, ta: (r.p1.x - r.p0.x, r.p1.y - r.p0.y), tb: (r.p2.x - r.p3.x, r.p2.y - r.p3.y) }
+        Segment { a: mid, b: s.b, ta: (r.p1.x - r.p0.x, r.p1.y - r.p0.y), tb: (r.p2.x - r.p3.x, r.p2.y - r.p3.y), stroke: s.stroke }
     };
     net.segments.push(new_seg);
     let ni = net.segments.len() - 1;
@@ -431,7 +431,8 @@ pub fn delete_vertices(net: &mut VectorNetwork, idx: &[usize], heal: bool) {
             if o1.0 != o2.0 {
                 let curved = !(x.is_straight() && y.is_straight());
                 let (ta, tb) = if curved { heal_handles(net, vi, o1, o2).unwrap_or((o1.1, o2.1)) } else { (o1.1, o2.1) };
-                healed = Some(Segment { a: o1.0, b: o2.0, ta, tb });
+                let stroke = if x.stroke == y.stroke { x.stroke } else { None };
+                healed = Some(Segment { a: o1.0, b: o2.0, ta, tb, stroke });
             }
         }
         // Remove touching segments (descending) and fix region loops (the healed segment takes
@@ -742,7 +743,7 @@ pub fn connect(net: &mut VectorNetwork, a: usize, b: usize, ta: (f64, f64), tb: 
     }
     let ends = net.incident(a).len() == 1 && net.incident(b).len() == 1;
     let finite_t = |t: (f64, f64)| if t.0.is_finite() && t.1.is_finite() { t } else { (0.0, 0.0) };
-    net.segments.push(Segment { a, b, ta: finite_t(ta), tb: finite_t(tb) });
+    net.segments.push(Segment { a, b, ta: finite_t(ta), tb: finite_t(tb), stroke: None });
     let si = net.segments.len() - 1;
     if ends && let Some(mut lp) = path_between(net, b, a, si) {
         let filled = net.regions.iter().any(|r| r.loops.iter().flatten().any(|s| lp.contains(s)));
@@ -1104,6 +1105,21 @@ mod tests {
             })
             .collect();
         (0..ends.len()).all(|k| ends[k].1 == ends[(k + 1) % ends.len()].0)
+    }
+
+    #[test]
+    fn splitting_and_healing_keep_the_edge_stroke() {
+        let stroke = Some(figcraft_doc::SegmentStroke { weight: Some(5.0), color: None });
+        for handle in [(0.0, 0.0), (12.0, 9.0)] {
+            let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(50.0, 0.0), Point::new(70.0, 0.0)], false);
+            net.segments[0].stroke = stroke;
+            net.segments[0].ta = handle;
+            let mid = split_segment(&mut net, 0, 0.5).unwrap();
+            assert_eq!(net.segments.iter().filter(|s| s.stroke == stroke).count(), 2);
+            assert!(net.segments[1].stroke.is_none());
+            delete_vertices(&mut net, &[mid], true);
+            assert_eq!(net.segments.iter().filter(|s| s.stroke == stroke).count(), 1);
+        }
     }
 
     #[test]

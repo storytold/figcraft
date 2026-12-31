@@ -88,21 +88,55 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
             n.local_rect().inflate(tol_l, tol_l).contains(lp)
                 && (n.corners.style.is_round() || shape_path(n).is_some_and(|path| path.contains(lp) || (tol_l > 0.0 && near_path(&path, lp, tol_l))))
         }
-        NodeKind::Vector { network } if network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some()) => {
+        NodeKind::Vector { network }
+            if network.has_segment_strokes() || network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some()) =>
+        {
             let drawn = drawn_network(network, n.corners.smoothing);
             let net = drawn.as_ref();
-            if !outline {
+            let has_fill = net.has_visible_region(&n.fills);
+            let stroked = n.has_visible_stroke();
+            let separate = net.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some());
+            let styled_edges = net.has_segment_strokes();
+            let aligned = styled_edges && !outline && n.stroke.align != StrokeAlign::Center && !net.regions.is_empty();
+            let fill = (!outline && (aligned || !separate)).then(|| net.fill_path());
+            let inside = fill.as_ref().is_some_and(|p| net.fill_path_contains(p, lp));
+            if !outline && separate {
                 for (i, region) in net.regions.iter().enumerate().rev() {
                     let paints = region.fills.as_deref().unwrap_or(&n.fills);
                     if paints.iter().any(|p| paint_covers(p, n, lp, image)) && net.region_contains(i, lp) {
                         return true;
                     }
                 }
+            } else if inside && (if has_fill { fills_cover(n, lp, image) } else { !stroked }) {
+                // Inherited fills share a winding rule across regions, even when an edge changes colour.
+                return true;
+            }
+            let stroke_only = stroked && !has_fill;
+            let tolerance = if stroke_only { tol_l * STROKE_REACH } else { tol_l };
+            if styled_edges {
+                use figcraft_geom::kurbo::ParamCurveNearest;
+                let painted = n.has_inherited_stroke_paint();
+                let boundaries = fill
+                    .as_ref()
+                    .filter(|_| aligned)
+                    .map(|p| net.stroke_boundaries(p, &n.stroke, painted, crate::VectorNetwork::MAX_STROKE_CLIP_ELEMENTS));
+                return net.segments.iter().enumerate().any(|(i, segment)| {
+                    let style = segment.stroke.unwrap_or_default();
+                    let visible = style.color.map_or(painted, |c| c.a > 0.0);
+                    let weight = style.weight.unwrap_or(n.stroke.weight);
+                    // Only the fill boundary is stroked at twice the width and clipped to one side.
+                    let boundary = boundaries.as_ref().and_then(|edges| edges.get(i)).copied().unwrap_or(false);
+                    let clipped = boundary && inside != (n.stroke.align == StrokeAlign::Inside);
+                    let reach = if outline || !visible || weight <= 0.0 || clipped {
+                        tolerance
+                    } else {
+                        (n.stroke.max_weight_at(if boundary { weight * 2.0 } else { weight }) / 2.0).max(tolerance)
+                    };
+                    net.cubic(i).is_some_and(|c| c.nearest(lp, 0.01).distance_sq <= reach * reach)
+                });
             }
             let path = net.stroke_path();
-            let has_fill = net.regions.iter().any(|region| region.fills.as_deref().unwrap_or(&n.fills).iter().any(|paint| paint.visible));
-            let stroke_only = n.has_visible_stroke() && !has_fill;
-            let reach = (n.stroke.max_weight() / 2.0).max(if stroke_only { tol_l * STROKE_REACH } else { tol_l });
+            let reach = (n.stroke.max_weight() / 2.0).max(tolerance);
             path.bounding_box().inflate(reach, reach).contains(lp) && near_path(&path, lp, reach)
         }
         // Outline mode shows no border widths, so there only the outline counts.

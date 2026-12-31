@@ -665,5 +665,64 @@ fn suggest_cells_requires_explicit_assignment_and_has_an_accessible_action() {
     assert!(has_action(&mut u), "missing Suggest cells button after explicit assignment");
 }
 
+#[test]
+fn failed_watchface_export_error_is_announced_and_selectable() {
+    use egui::accesskit::{Live, Role};
+    use egui::{Event, OutputCommand, PointerButton};
+
+    let (s, _, _) = session();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.ctx.enable_accesskit();
+    let origin = u.app.windows.current;
+    let (uid, presentation) = u.app.windows.presentation(&u.app.session, origin);
+    let stamp = ExportStamp { token: 1, origin, uid, presentation, selection_revision: u.app.windows.selection_revision(&u.app.session, origin) };
+    u.app.watchface_export = Some(WatchfaceExportState { stamp, phase: Phase::Failed("disk full while writing archive".into()) });
+    u.app.ui.watchface_open = true;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let out = u.frame_output(vec![]);
+    let tree = out.platform_output.accesskit_update.expect("AccessKit tree");
+    let (_, alert) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Alert && n.label().is_some_and(|l| l.contains("disk full while writing archive")))
+        .expect("failed watchface export must expose an Alert node with the failure message");
+    assert_eq!(alert.live(), Some(Live::Assertive));
+
+    // Drag across the failure text and copy to prove users can select and copy the error into a report.
+    let shapes = crate::live_tests::flat(&out.shapes);
+    let shape = shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text().contains("disk full while writing archive") => Some(t),
+            _ => None,
+        })
+        .expect("painted failure notice text");
+    let full = shape.galley.text();
+    let part = "disk full";
+    let start_byte = full.find(part).unwrap();
+    let start = full[..start_byte].chars().count();
+    let end = start + part.chars().count();
+    let at = |i| shape.pos + shape.galley.pos_from_cursor(egui::text::CCursor::new(i)).center().to_vec2();
+    let (from, to) = (at(start), at(end));
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(from)]);
+    u.frame(vec![button(from, true)]);
+    u.frame(vec![Event::PointerMoved(to)]);
+    u.frame(vec![button(to, false)]);
+    let copied: Vec<_> = u
+        .frame_output(vec![Event::Copy])
+        .platform_output
+        .commands
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            OutputCommand::CopyText(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copied, [part], "watchface export failure error must be selectable and copyable");
+}
+
 #[path = "watchface_cells_tests.rs"]
 mod cells;

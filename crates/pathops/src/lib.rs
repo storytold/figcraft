@@ -37,6 +37,9 @@ mod ops_tests;
 #[cfg(test)]
 mod point_width_tests;
 mod points;
+mod segments;
+
+pub use segments::segment_outlines;
 mod round;
 #[cfg(test)]
 mod round_tests;

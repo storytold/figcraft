@@ -1,6 +1,7 @@
 //! Dialogs: About, Preferences, keyboard shortcuts, find & replace, rename layers, variables,
 //! export.
 
+use crate::controls::EditorUi as _;
 use std::path::Path;
 
 use egui::{Align2, Context, CornerRadius, RichText, Sense, Stroke, vec2};
@@ -109,6 +110,16 @@ pub(crate) fn floating<'a>(title: &'a str, ctx: &Context) -> egui::Window<'a> {
 /// A dialog's padding on every side, in points.
 const DIALOG_MARGIN: i8 = 20;
 
+/// What a dialog needs around its body, side to side: its padding on both sides and a gap to the
+/// app window's edges, in points.
+const DIALOG_HORIZONTAL_CHROME: f32 = 2.0 * DIALOG_MARGIN as f32 + 2.0 * 16.0;
+
+/// A dialog body's width in the app window: `desired`, shrunk to fit inside the window with its
+/// padding and a gap to the window's edges.
+pub(crate) fn body_width(ctx: &Context, desired: f32) -> f32 {
+    (ctx.content_rect().width() - DIALOG_HORIZONTAL_CHROME).clamp(0.0, desired)
+}
+
 /// What a dialog needs around its body, top to bottom: its title row, its padding and a gap to the
 /// app window's edges, in points.
 const DIALOG_CHROME: f32 = 2.0 * DIALOG_MARGIN as f32 + 36.0 + 2.0 * 16.0;
@@ -153,7 +164,6 @@ impl AboutTab {
 /// The About window's width, the same on every tab (the Contributors table needs the room).
 pub const ABOUT_WIDTH: f32 = 660.0;
 
-/// The About window's tab row, drawn like the Design / Prototype tabs of the right panel.
 /// A row of tabs (the About window's, the shortcuts panel's): the current one highlighted.
 pub(crate) fn tab_strip<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
@@ -163,23 +173,38 @@ pub(crate) fn tab_strip<T: Copy + PartialEq>(
     current: &mut T,
     font: egui::FontId,
 ) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        for &tab in tabs {
-            let label = label(tab);
-            let active = *current == tab;
-            let galley = ui.painter().layout_no_wrap(label.into(), font.clone(), if active { t.text } else { t.text_secondary });
-            let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + 16.0, 24.0), Sense::click());
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
-            if active || resp.hovered() {
-                ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
-            }
-            ui.painter().galley(egui::pos2(r.min.x + 8.0, r.center().y - galley.size().y / 2.0), galley, t.text);
-            if resp.clicked() {
-                *current = tab;
-            }
+    ui.horizontal(|ui| draw_tabs(ui, t, tabs, label, current, font));
+}
+
+/// Like [`tab_strip`], wrapping tabs onto additional lines when a narrow window or long translation
+/// does not fit them on one row.
+pub(crate) fn tab_strip_wrapped<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    tabs: &[T],
+    label: fn(T) -> &'static str,
+    current: &mut T,
+    font: egui::FontId,
+) {
+    ui.horizontal_wrapped(|ui| draw_tabs(ui, t, tabs, label, current, font));
+}
+
+fn draw_tabs<T: Copy + PartialEq>(ui: &mut egui::Ui, t: &Tokens, tabs: &[T], label: fn(T) -> &'static str, current: &mut T, font: egui::FontId) {
+    ui.spacing_mut().item_spacing.x = 2.0;
+    for &tab in tabs {
+        let label = label(tab);
+        let active = *current == tab;
+        let galley = ui.painter().layout_no_wrap(label.into(), font.clone(), if active { t.text } else { t.text_secondary });
+        let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + 16.0, 24.0), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+        if active || resp.hovered() {
+            ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
         }
-    });
+        ui.painter().galley(egui::pos2(r.min.x + 8.0, r.center().y - galley.size().y / 2.0), galley, t.text);
+        if resp.clicked() {
+            *current = tab;
+        }
+    }
 }
 
 /// About ▸ About: the logo, version, blurb and links.
@@ -191,25 +216,25 @@ fn about_body(ui: &mut egui::Ui, t: &Tokens) {
             let (wordmark, _) = ui.allocate_exact_size(vec2(130.0, 23.0), Sense::hover());
             crate::theme::paint_wordmark(ui.painter(), egui::pos2(wordmark.min.x, wordmark.center().y), 18.0, t);
             let version = crate::channel::version();
-            ui.label(RichText::new(trf("Version {version}", &[("version", &version)])).color(t.text_secondary));
+            ui.caption(RichText::new(trf("Version {version}", &[("version", &version)])).color(t.text_secondary));
             // Which channel this is, and where to report a problem with it: a Nightly is not the
             // stable app, and its reports need the commit it was built from.
             if crate::channel::is_nightly() {
                 let build = crate::channel::describe();
-                ui.label(RichText::new(build).color(t.text_secondary).font(regular(11.0)));
-                ui.hyperlink_to("Report a problem", "https://github.com/storytold/figcraft/issues/new/choose");
+                ui.caption(RichText::new(build).color(t.text_secondary).font(regular(11.0)));
+                ui.web_link("Report a problem", "https://github.com/storytold/figcraft/issues/new/choose");
             }
         });
     });
     ui.add_space(12.0);
-    ui.label(tr(
+    ui.caption(tr(
         "Interface design and prototyping. A free, open-source, clean-room design tool written from scratch in Rust, part of the ArtCraft Crafting Apps.",
     ));
     ui.add_space(8.0);
-    ui.hyperlink_to("getartcraft.com/apps/figcraft", "https://getartcraft.com/apps/figcraft");
-    ui.hyperlink_to(tr("Join us on Discord"), "https://discord.gg/artcraft");
+    ui.web_link("getartcraft.com/apps/figcraft", "https://getartcraft.com/apps/figcraft");
+    ui.web_link(tr("Join us on Discord"), "https://discord.gg/artcraft");
     ui.add_space(8.0);
-    ui.label(
+    ui.caption(
         RichText::new(tr("Dual-licensed MIT OR Apache-2.0. Made by the ArtCraft team and community.")).color(t.text_secondary).font(regular(11.0)),
     );
 }
@@ -218,10 +243,13 @@ fn about_body(ui: &mut egui::Ui, t: &Tokens) {
 /// shortcuts see it (it doesn't deselect), like a system dialog: from one of its fields too. A menu
 /// open over the dialog (Preferences ▸ Interface size) takes the first Escape and closes alone.
 pub fn keys(app: &mut FigApp, ctx: &Context) {
-    if !app.ui.fig_import_retries.is_empty() || egui::Popup::is_any_open(ctx) {
+    if !app.ui.fig_import_retries.is_empty()
+        || egui::Popup::is_any_open(ctx)
+        || craft_ui::runtime::overlay::any_open(ctx, craft_ui::runtime::overlay::OpenFilter::Keys)
+    {
         return;
     }
-    if !open(&app.ui) || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    if !open(&app.ui) || !crate::framework::consume_dialog_escape(ctx) {
         return;
     }
     let u = &mut app.ui;
@@ -285,8 +313,8 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     if app.ui.about {
         let mut open = true;
         window(tr("About FigCraft"), ctx).open(&mut open).show(ctx, |ui| {
-            ui.set_width(ABOUT_WIDTH);
-            tab_strip(ui, &t, &AboutTab::ALL, AboutTab::label, &mut app.ui.about_tab, semibold(11.0));
+            ui.set_width(body_width(ctx, ABOUT_WIDTH));
+            tab_strip_wrapped(ui, &t, &AboutTab::ALL, AboutTab::label, &mut app.ui.about_tab, semibold(11.0));
             ui.add_space(12.0);
             scrolling_body(ui, |ui| match app.ui.about_tab {
                 AboutTab::About => about_body(ui, &t),
@@ -301,8 +329,10 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     if app.ui.preferences {
         let mut open = true;
         window(tr("Preferences"), ctx).open(&mut open).show(ctx, |ui| {
+            let width = body_width(ctx, 440.0);
+            ui.set_width(width);
             scrolling_body(ui, |ui| {
-                ui.set_width(360.0);
+                ui.set_width((width - ui.spacing().scroll.allocated_width()).max(120.0));
                 preferences(app, ui, &t);
                 if let Some(id) = ui.memory(|m| m.focused().filter(|id| !m.had_focus_last_frame(*id)))
                     && let Some(control) = ctx.read_response(id)
@@ -356,6 +386,7 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
             (tr("Keep tool selected after use"), prefs.keep_tool, "pref.keepTool"),
             (tr("New shapes use the selected layer's color"), prefs.shape_color_from_selection, "pref.shapeColorFromSelection"),
             (tr("Import SVG assets as groups"), prefs.import_assets_as_groups, "pref.importAssetsAsGroups"),
+            (tr("Scale imported assets to the zoom level"), prefs.import_assets_at_zoom, "pref.importAssetsAtZoom"),
             (tr("Show new masks by default"), prefs.show_new_masks, "pref.showNewMasks"),
             (tr("Rename duplicated layers"), prefs.rename_duplicates, "pref.renameDuplicates"),
             (tr("Use number keys for opacity"), prefs.number_keys_opacity, "pref.numberKeysOpacity"),
@@ -366,12 +397,11 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
         pref_checks(app, ui, &[(tr("Start on the Home screen"), prefs.start_on_home, "pref.startOnHome")]);
     }
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(tr("Nudge amount"));
+    ui.horizontal_wrapped(|ui| {
+        ui.caption(tr("Nudge amount"));
         let mut small = prefs.nudge_small;
         let mut big = prefs.nudge_big;
-        let a = ui.add(egui::DragValue::new(&mut small).range(0.1..=100.0));
-        let b = ui.add(egui::DragValue::new(&mut big).range(1.0..=1000.0));
+        let (a, b) = crate::controls::nudge_amounts(ui, tr("Nudge amount"), &mut small, &mut big);
         if a.changed() || b.changed() {
             app.run("pref.nudge", json!({"small": small, "big": big}));
         }
@@ -380,10 +410,10 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
     language(app, ui, t);
 
     pref_heading(ui, t, tr("Appearance"), false);
-    ui.horizontal(|ui| {
-        ui.label(tr("Theme"));
+    ui.horizontal_wrapped(|ui| {
+        ui.caption(tr("Theme"));
         for (l, c) in [(tr_noop("Light"), "view.themeLight"), (tr_noop("Dark"), "view.themeDark"), (tr_noop("System"), "view.themeSystem")] {
-            if ui.selectable_label(app.session.prefs.theme.eq_ignore_ascii_case(l), tr(l)).clicked() {
+            if ui.choice(app.session.prefs.theme.eq_ignore_ascii_case(l), tr(l)).clicked() {
                 app.run(c, json!({}));
             }
         }
@@ -414,9 +444,10 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
     crate::board_bar::grid_settings(app, ui);
 
     pref_heading(ui, t, tr("Collaboration"), false);
-    ui.horizontal(|ui| {
-        ui.label(tr("Your name"));
-        crate::live::name_field(app, ui, egui::Id::unique("pref_user_name"), 160.0);
+    let name_w = ui.available_width().min(160.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.caption(tr("Your name"));
+        crate::live::name_field(app, ui, egui::Id::unique("pref_user_name"), name_w);
     });
     ui.add_space(4.0);
     pref_checks(app, ui, &[(tr("Follow when someone spotlights"), prefs.follow_spotlight, "pref.followSpotlight")]);
@@ -428,12 +459,13 @@ fn preferences(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
         crate::widgets::label(ui, tr("figcraft:// links from a browser, chat or email open this app and join the session."), t.text_secondary);
     }
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.label(tr("Server for online sharing"));
+    let server_w = ui.available_width().min(220.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.caption(tr("Server for online sharing"));
         // Where Share ▸ Online keeps files and join codes are asked; no key here
         // (preferences are saved as text).
         let name = tr("Server for online sharing");
-        if let Some(url) = crate::widgets::text_field_named(ui, egui::Id::unique("pref_publish_server"), &prefs.publish_server, 220.0, name) {
+        if let Some(url) = crate::widgets::text_field_named(ui, egui::Id::unique("pref_publish_server"), &prefs.publish_server, server_w, name) {
             app.run("pref.publishServer", json!({"url": url}));
         }
         let usual = prefs.publish_server == figcraft_engine::live::DEFAULT_SERVER;
@@ -493,7 +525,7 @@ fn pref_heading(ui: &mut egui::Ui, t: &Tokens, title: &str, first: bool) {
         crate::widgets::separator(ui);
         ui.add_space(4.0);
     }
-    let resp = ui.label(RichText::new(title).font(semibold(12.0)).color(t.text));
+    let resp = ui.caption(RichText::new(title).font(semibold(12.0)).color(t.text));
     crate::a11y::heading(&resp, title);
     ui.add_space(4.0);
 }
@@ -501,14 +533,15 @@ fn pref_heading(ui: &mut egui::Ui, t: &Tokens, title: &str, first: bool) {
 /// Preferences ▸ Language: each language by its own name; System follows the OS (the browser on
 /// the web). A draft translation says so under it.
 fn language(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
-    ui.horizontal(|ui| {
-        ui.label(tr("Language"));
+    let menu_w = ui.available_width().min(220.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.caption(tr("Language"));
         let langs = || {
             [("system", tr("System"))].into_iter().chain(i18n::languages().iter().filter(|l| crate::cjk::can_show(l.code)).map(|l| (l.code, l.name)))
         };
         let on = |code: &str| app.session.prefs.language.eq_ignore_ascii_case(code);
         let selected = langs().find(|(code, _)| on(code)).map_or(tr("System"), |(_, name)| name);
-        let resp = crate::widgets::dropdown(ui, selected, 220.0, None);
+        let resp = crate::widgets::dropdown(ui, selected, menu_w, None);
         crate::a11y::combo(&resp, tr("Language"), selected, crate::a11y::menu_open(&resp));
         let mut pick = None;
         // Vertical-only fallback: keep the menu anchored to the dropdown's start edge.
@@ -563,7 +596,7 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
     let mut next_servers = None;
     let mut open = true;
     window(tr("AI agents"), ctx).open(&mut open).show(ctx, |ui| {
-        ui.set_width(420.0);
+        ui.set_width(body_width(ctx, 420.0));
         let mut draft = SettingsDraft::default();
         if draft.replace(&json!({ PAGE: &settings })).is_err() {
             return;
@@ -580,7 +613,7 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
         // The collaboration servers agents may join and publish to, as `--automation-allow-server`
         // gives them to `figcraft-cli mcp`; none unless the person adds them.
         ui.add_space(8.0);
-        ui.label(tr("Servers agents can reach"));
+        ui.caption(tr("Servers agents can reach"));
         next_servers = crate::widgets::multiline_field(
             ui,
             egui::Id::unique("agent_servers"),
@@ -622,32 +655,52 @@ fn accent_color(app: &mut FigApp, ui: &mut egui::Ui) {
     let saved = &app.session.prefs.accent;
     let current = if saved.is_empty() { figcraft_engine::DEFAULT_ACCENT.to_string() } else { saved.clone() };
     let mut pick = None;
-    ui.label(tr("Accent color"));
+    ui.caption(tr("Accent color"));
     // The presets wrap onto more lines where their names (in a longer language, at a larger
     // interface size) don't fit the dialog's width; each keeps its dot beside its name.
-    ui.horizontal_wrapped(|ui| {
-        for (name, hex) in figcraft_engine::ACCENT_PRESETS {
+    let max_w = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let pad = 2.0 * ui.spacing().button_padding.x;
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let presets: Vec<_> = figcraft_engine::ACCENT_PRESETS
+        .into_iter()
+        .map(|(name, hex)| {
             let label = match name {
                 "green" => tr("Green"),
                 "blue" => tr("Blue"),
                 "purple" => tr("Purple"),
                 _ => tr("Orange"),
             };
-            ui.horizontal(|ui| {
+            let label_w = ui.painter().layout_no_wrap(label.into(), font.clone(), egui::Color32::PLACEHOLDER).size().x;
+            let chip_w = (10.0 + gap + label_w + pad).ceil();
+            (name, hex, label, chip_w)
+        })
+        .collect();
+    let mut start = 0;
+    while start < presets.len() {
+        let mut used = presets[start].3;
+        let mut end = start + 1;
+        while end < presets.len() && used + gap + presets[end].3 <= max_w {
+            used += gap + presets[end].3;
+            end += 1;
+        }
+        ui.horizontal(|ui| {
+            for &(name, hex, label, _) in &presets[start..end] {
                 let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                 ui.painter().circle_filled(dot.center(), 5.0, crate::theme::accent_color(hex));
-                if ui.selectable_label(current == hex, label).clicked() {
+                if ui.choice(current == hex, label).clicked() {
                     pick = Some(name.to_string());
                 }
-            });
-        }
-    });
+            }
+        });
+        start = end;
+    }
     ui.horizontal_wrapped(|ui| {
         if let Some(hex) = theme_color_picker(ui, tr("Accent color"), crate::theme::accent_color(&current)) {
             pick = Some(hex);
         }
         let name = tr("Accent color (hex)");
-        ui.label(name);
+        ui.caption(name);
         let typed = crate::widgets::text_field_named(ui, egui::Id::unique("pref_accent_color"), &current, 72.0, name);
         // A preset clicked while the field had focus ends the edit in the same frame: the click wins.
         if pick.is_none() {
@@ -661,9 +714,9 @@ fn accent_color(app: &mut FigApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let label = tr("Share and tool color");
     ui.horizontal_wrapped(|ui| {
-        ui.label(label);
+        ui.caption(label);
         let picked = theme_color_picker(ui, label, t.tool_foreground);
-        let automatic = ui.selectable_label(app.session.prefs.tool_foreground.is_empty(), tr("Automatic"));
+        let automatic = ui.choice(app.session.prefs.tool_foreground.is_empty(), tr("Automatic"));
         if let Some(color) = picked.or_else(|| automatic.clicked().then(|| "auto".to_owned())) {
             app.run("pref.toolForeground", json!({"color": color}));
             ui.ctx().request_repaint();
@@ -687,15 +740,16 @@ fn theme_color_picker(ui: &mut egui::Ui, label: &str, color: egui::Color32) -> O
 fn interface_size(app: &mut FigApp, ui: &mut egui::Ui, chosen: f64) {
     let t = Tokens::get(ui.ctx());
     if cfg!(target_arch = "wasm32") {
-        ui.label(tr("Interface size"));
+        ui.caption(tr("Interface size"));
         crate::widgets::label(ui, tr("Use your browser's zoom to change the interface size."), t.text_secondary);
         return;
     }
     let percent = |size: f64| trf("{percent}%", &[("percent", &crate::ui_scale::percent(size as f32))]);
     let shown = percent(chosen);
-    ui.horizontal(|ui| {
-        ui.label(tr("Interface size"));
-        let resp = crate::widgets::dropdown(ui, &shown, 120.0, None);
+    let menu_w = ui.available_width().min(120.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.caption(tr("Interface size"));
+        let resp = crate::widgets::dropdown(ui, &shown, menu_w, None);
         crate::a11y::combo(&resp, tr("Interface size"), &shown, crate::a11y::menu_open(&resp));
         crate::right::menu_popup(&resp).show(|ui| {
             let focused = ui.memory(|memory| memory.focused());

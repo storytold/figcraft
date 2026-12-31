@@ -2,6 +2,7 @@ use super::{
     Arc, CJK_CHANGES, FigApp, LEFT_PANEL, MobilePanel, PANEL_DEFAULT, RIGHT_PANEL, RightTab, TOAST_SECS, ToastClock, Value, a11y, cjk, i18n, icons,
     json, repaint_in, theme,
 };
+use crate::controls::EditorUi as _;
 
 impl FigApp {
     /// Show what `command params` would do on the canvas as a live preview (`text.preview`) while
@@ -101,21 +102,21 @@ impl FigApp {
         if !edits_selection {
             return false;
         }
-        // The picker draws after the canvas, so its card comes from the previous frame.
-        let card = self.ui.picker_popover.as_ref();
+        // The picker draws after the canvas, so its cards come from the previous frame.
+        let cards: [Option<&crate::popover::Popover>; 2] = [self.ui.picker_popover.as_ref(), self.ui.stop_picker_popover.as_ref()];
+        let is_header_drag = |id| cards.iter().flatten().any(|c| c.header_drag_id() == id);
+        let in_any_card = |p| cards.iter().flatten().any(|c| c.rect.contains(p));
+        let rect_in_any_card = |r| cards.iter().flatten().any(|c| c.rect.contains_rect(r));
         // A drag changes the colour live; a press alone does not. Buttons, menus, swatches and the
         // paint-type switches are clicks and must not hide the selection while held (they used to,
         // which flickered it). Dragging the card by its header moves the popover, not the colour.
-        let header_drag = card.map(|c| c.header_drag_id());
-        let dragging = ctx.dragged_id().is_some_and(|id| header_drag != Some(id))
-            && ctx.input(|i| i.pointer.any_down() && i.pointer.press_origin().is_some_and(|p| card.is_some_and(|c| c.rect.contains(p))));
+        let dragging = ctx.dragged_id().is_some_and(|id| !is_header_drag(id))
+            && ctx.input(|i| i.pointer.any_down() && i.pointer.press_origin().is_some_and(in_any_card));
         // A value field keeps the keyboard after its click: hide until focus leaves the picker.
         // Only a text edit counts: every clicked control takes focus in egui, and a focused
         // palette square or swatch must not keep the selection hidden after the drag.
-        let typing = ctx.text_edit_focused()
-            && ctx
-                .memory(|m| m.focused())
-                .is_some_and(|id| ctx.read_response(id).is_some_and(|r| card.is_some_and(|c| c.rect.contains_rect(r.rect))));
+        let typing =
+            ctx.text_edit_focused() && ctx.memory(|m| m.focused()).is_some_and(|id| ctx.read_response(id).is_some_and(|r| rect_in_any_card(r.rect)));
         dragging || typing || self.session.tool.pick_only || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(self, ctx)
     }
 
@@ -427,13 +428,10 @@ impl FigApp {
     /// the `toolbar` covers.
     pub(super) fn docked_rail(&mut self, ui: &mut egui::Ui, side: egui::Panel, toolbar: Option<egui::Rect>) {
         let t = theme::Tokens::get(ui.ctx());
-        side.exact_size(crate::layers::RAIL_WIDTH)
-            .resizable(false)
-            .frame(egui::Frame::NONE.fill(t.panel).stroke(egui::Stroke::new(1.0, t.border)))
-            .show(ui, |ui| {
-                a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
-                self.above_toolbar(ui, toolbar, crate::layers::rail);
-            });
+        side.exact_size(crate::layers::RAIL_WIDTH).resizable(false).frame(egui::Frame::NONE.fill(t.panel)).show(ui, |ui| {
+            a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
+            self.above_toolbar(ui, toolbar, crate::layers::rail);
+        });
     }
 
     /// The navigation bar when it hides itself (`view.autoHideNavBar`): it comes out over the layers
@@ -536,7 +534,7 @@ impl FigApp {
                         // Wrapped at a readable width (the area alone would wrap at a sliver).
                         let width = (screen.width() - 64.0).clamp(120.0, 480.0);
                         let galley = ui.painter().layout(msg.clone(), theme::regular(12.0), egui::Color32::WHITE, width);
-                        crate::a11y::announce(&ui.label(galley), &msg);
+                        crate::a11y::announce(&ui.caption(galley), &msg);
                     });
             });
     }

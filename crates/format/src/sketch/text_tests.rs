@@ -295,6 +295,22 @@ fn runs_that_overlap_a_great_deal_stop_being_applied() {
     assert!(warnings.iter().any(|w| w.contains("overlap a great deal")), "{warnings:?}");
 }
 
+/// Lines lower than the font's own have no extra height to put below the text: it stays where it is
+/// around them. Above it, they still lack it.
+#[test]
+fn a_line_lower_than_the_fonts_puts_nothing_below() {
+    for (behaviour, want) in [(0, 97.6), (1, 100.0), (2, 100.0)] {
+        let mut t = text("T", 0.0, 100.0, 100.0, 30.0, "Hg", &[(0, 2, "Helvetica", 14.0, BLACK)]);
+        t["lineSpacingBehaviour"] = json!(behaviour);
+        let a = &mut t["attributedString"]["attributes"][0]["attributes"]["paragraphStyle"];
+        // 4.8 less than 14 × 1.2.
+        (a["maximumLineHeight"], a["minimumLineHeight"]) = (json!(12), json!(12));
+        let (doc, _) = open(vec![t]);
+        let y = doc.world_transform(doc.nodes().find(|n| n.name == "T").unwrap().id).as_coeffs()[5];
+        assert!((y - want).abs() < 1e-6, "{behaviour}: {y}, not {want}");
+    }
+}
+
 /// A text whose fills are all switched off shows in its text colour.
 #[test]
 fn a_text_with_its_fills_off_keeps_its_colour() {

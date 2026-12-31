@@ -1,6 +1,7 @@
 //! Figma-style compact controls: number fields with scrub labels, text fields, dropdowns,
 //! segmented buttons, colour swatches and section headers.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::a11y::{self, Tip};
@@ -410,6 +411,17 @@ pub(crate) fn fmt_num_local(v: f64) -> String {
     fmt_num_in(v, crate::i18n::current_code())
 }
 
+/// Format `v` with a fixed number of fractional digits in the active UI locale.
+pub(crate) fn fmt_num_fixed_local(v: f64, decimals: usize) -> String {
+    if !v.is_finite() {
+        return String::new();
+    }
+    let scale = 10f64.powi(decimals as i32);
+    let r = (v * scale).round() / scale;
+    let r = if r == 0.0 { 0.0 } else { r };
+    crate::i18n::local_numbers_in(&format!("{r:.decimals$}"), crate::i18n::current_code())
+}
+
 /// What a number field's variable button did.
 pub enum BindEvent {
     /// Open the variable picker below this point.
@@ -422,6 +434,26 @@ pub enum BindEvent {
 /// after the number. Typing supports simple math (`10+5`, `*2`).
 pub fn number_field(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, suffix: &str, width: f32, step: f64) -> Option<FieldEdit> {
     number_field_mixed(ui, id, lead, value, suffix, width, step)?.settled()
+}
+
+/// [`number_field`] with its value right-aligned inside the box (for stacked numeric columns).
+pub fn number_field_right(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, suffix: &str, width: f32, step: f64) -> Option<FieldEdit> {
+    number_field_impl(ui, id, lead, value, suffix, width, step, None, Empty::Text(tr("Mixed")), true, None).0?.settled()
+}
+
+/// [`number_field_right`] preserving `decimals` fractional digits in both idle and editing text.
+#[allow(clippy::too_many_arguments)]
+pub fn number_field_right_fixed(
+    ui: &mut Ui,
+    id: Id,
+    lead: Lead,
+    value: Option<f64>,
+    suffix: &str,
+    width: f32,
+    step: f64,
+    decimals: usize,
+) -> Option<FieldEdit> {
+    number_field_impl(ui, id, lead, value, suffix, width, step, None, Empty::Text(tr("Mixed")), true, Some(decimals)).0?.settled()
 }
 
 /// Ask number field `id` to open for typing on its next frame, its text selected (a tool that
@@ -467,7 +499,7 @@ pub fn number_field_mixed(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, s
 /// [`number_field`] that shows `empty` (dim) for no value instead of "Mixed" (e.g. "Auto"): there
 /// is no value to edit relative to, so `+4` is 4.
 pub fn number_field_or(ui: &mut Ui, id: Id, value: Option<f64>, empty: &str, width: f32, step: f64) -> Option<FieldEdit> {
-    number_field_impl(ui, id, Lead::None, value, "", width, step, None, Empty::Text(empty)).0?.settled()
+    number_field_impl(ui, id, Lead::None, value, "", width, step, None, Empty::Text(empty), false, None).0?.settled()
 }
 
 /// [`number_field`] that can bind a variable: `binding` None = not bindable, `Some(None)` = shows
@@ -485,7 +517,7 @@ pub fn number_field_bindable(
     binding: Option<Option<&str>>,
     empty: Empty<'_>,
 ) -> (Option<Edit>, Option<BindEvent>) {
-    number_field_impl(ui, id, lead, value, suffix, width, step, binding, empty)
+    number_field_impl(ui, id, lead, value, suffix, width, step, binding, empty, false, None)
 }
 
 /// A save admitted for another document cannot make this reused field commit its cached draft.
@@ -530,7 +562,7 @@ pub(crate) fn update_selection_snapshot(ctx: &egui::Context, doc_uid: Option<u64
 }
 
 /// Drop a field draft when the active selection, document, or layer value has changed since the edit began.
-fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<String>, Option<SelectionSnapshot>) {
+fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>, fixed_decimals: Option<usize>) -> (Option<String>, Option<SelectionSnapshot>) {
     let editing_id = id.with("editing");
     let owner_id = id.with("owner_sel");
     let owner_val_id = id.with("owner_val");
@@ -557,12 +589,12 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
     let stepped_from: Option<Option<f64>> = ui.data_mut(|d| d.remove_temp(id.with("adopt")));
     if let Some(before) = stepped_from
         && let Some(Some(nv)) = owner_val
-        && let Some(c) = current_val.filter(|&c| stored_from_step(before, nv, c))
+        && let Some(c) = current_val.filter(|&c| stored_from_step(before, nv, c, fixed_decimals))
         && !selection_changed
         && let Some(text) = editing.as_mut()
         && ui.data(|d| d.get_temp::<String>(kept_id)).as_deref() == Some(text.as_str())
     {
-        let shown = fmt_num_local(c);
+        let shown = fixed_decimals.map_or_else(|| fmt_num_local(c), |d| fmt_num_fixed_local(c, d));
         ui.data_mut(|d| {
             d.insert_temp(owner_val_id, current_val);
             d.remove::<bool>(id.with("edited"));
@@ -595,9 +627,23 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
 }
 
 /// Whether `stored` is what a layer can keep for a step from `before` to `stepped`: a value
-/// between the two (a clamp toward the range), give or take single precision's rounding.
-fn stored_from_step(before: Option<f64>, stepped: f64, stored: f64) -> bool {
-    let (lo, hi) = before.map_or((stepped, stepped), |b| (b.min(stepped), b.max(stepped)));
+/// between the two (a clamp toward the range) or `stepped` rounded to `fixed_decimals`, give or
+/// take single precision's rounding.
+fn stored_from_step(before: Option<f64>, stepped: f64, stored: f64, fixed_decimals: Option<usize>) -> bool {
+    let rounded = fixed_decimals.map(|d| {
+        let scale = 10_f64.powi(d.min(15) as i32);
+        (stepped * scale).round() / scale
+    });
+    let mut lo = stepped;
+    let mut hi = stepped;
+    if let Some(b) = before {
+        lo = lo.min(b);
+        hi = hi.max(b);
+    }
+    if let Some(r) = rounded {
+        lo = lo.min(r);
+        hi = hi.max(r);
+    }
     let slack = f64::from(f32::EPSILON) * lo.abs().max(hi.abs());
     (lo - slack..=hi + slack).contains(&stored)
 }
@@ -658,9 +704,48 @@ fn paint_number_field_lead(ui: &mut Ui, lead: &Lead, lead_rect: Rect, rect: Rect
     }
 }
 
+/// Paint an idle number field's formatted value, left- or right-aligned inside `edit_rect`.
+#[allow(clippy::too_many_arguments)]
+fn paint_number_field_value(
+    ui: &Ui,
+    rect: Rect,
+    edit_rect: Rect,
+    value: Option<f64>,
+    suffix: &str,
+    empty: &str,
+    right_align: bool,
+    fixed_decimals: Option<usize>,
+    t: &Tokens,
+) {
+    let s = match value {
+        Some(v) => {
+            let num = match fixed_decimals {
+                Some(d) => fmt_num_fixed_local(v, d),
+                None => fmt_num_local(v),
+            };
+            format!("{num}{suffix}")
+        }
+        None => empty.to_string(),
+    };
+    let col = if value.is_some() { t.text } else { t.text_secondary };
+    if right_align {
+        let avail = (edit_rect.width() - 6.0).max(0.0);
+        let galley = ui.painter().layout_no_wrap(s.clone(), regular(11.0), col);
+        if galley.size().x <= avail {
+            ui.painter().galley(pos2(rect.max.x - 6.0 - galley.size().x, rect.center().y - galley.size().y / 2.0), galley, col);
+        } else {
+            crate::bidi::paint_name(ui.painter(), pos2(edit_rect.min.x, rect.center().y), &s, regular(11.0), col, avail);
+        }
+    } else {
+        // A value too long for its room ends in "…", so a cut number never reads as another.
+        crate::bidi::paint_name(ui.painter(), pos2(edit_rect.min.x, rect.center().y), &s, regular(11.0), col, edit_rect.width());
+    }
+}
+
 /// Implement the shared number field: label/icon lead, scrubbing, keyboard stepping and
 /// typing, select-all when a click starts editing, bindable values and deferred-save
 /// cancellation; returns an edit and/or bind event.
+#[allow(clippy::too_many_arguments)]
 fn number_field_impl(
     ui: &mut Ui,
     id: Id,
@@ -671,6 +756,8 @@ fn number_field_impl(
     step: f64,
     binding: Option<Option<&str>>,
     empty: Empty<'_>,
+    right_align: bool,
+    fixed_decimals: Option<usize>,
 ) -> (Option<Edit>, Option<BindEvent>) {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
@@ -688,7 +775,7 @@ fn number_field_impl(
     let edit_rect = Rect::from_min_max(pos2(rect.min.x + lead_w, rect.min.y), rect.max);
     let editing_id = id.with("editing");
     let owner_id = id.with("owner_sel");
-    let (mut editing, cur_snap) = sync_field_owner(ui, id, value);
+    let (mut editing, cur_snap) = sync_field_owner(ui, id, value, fixed_decimals);
     // Alt held over the field scrubs it too, as the label always does: "hover the input field
     // itself and hold down the modifier key" (Adjust alignment, rotation, position, and
     // dimensions). The field senses drags only while Alt is held, or while a scrub begun that way
@@ -762,14 +849,18 @@ fn number_field_impl(
     let cmd_held_before = ui.data(|d| d.get_temp::<bool>(cmd_press_id)).unwrap_or(false);
     let (cmd_pressed, any_down) = ui.input(|i| (field_resp.is_pointer_button_down_on() && i.modifiers.command, i.pointer.any_down()));
     ui.data_mut(|d| d.insert_temp(cmd_press_id, cmd_pressed || (cmd_held_before && any_down)));
+    let fmt_val = |v: f64| match fixed_decimals {
+        Some(d) => fmt_num_fixed_local(v, d),
+        None => fmt_num_local(v),
+    };
     if started {
-        editing = Some(if typed_now { String::new() } else { value.map(fmt_num_local).unwrap_or_default() });
+        editing = Some(if typed_now { String::new() } else { value.map(fmt_val).unwrap_or_default() });
         // Whether Cmd/Ctrl was held on the click that began the edit: a padding field then sets
         // every side ([`edit_began_with_command`]). The flag lives as long as the edit.
         let with_command = !typed_now && (cmd_pressed || cmd_held_before || ui.input(|i| i.modifiers.command));
         ui.data_mut(|d| {
             d.insert_temp(editing_id, editing.clone().unwrap_or_default());
-            d.insert_temp(kept_id, value.map(fmt_num_local).unwrap_or_default());
+            d.insert_temp(kept_id, value.map(fmt_val).unwrap_or_default());
             if let Some(ref s) = cur_snap {
                 d.insert_temp(owner_id, s.clone());
             }
@@ -785,15 +876,16 @@ fn number_field_impl(
     }
     match editing {
         Some(mut text) => {
+            let edit_area = if right_align { Rect::from_min_max(edit_rect.min, pos2(edit_rect.max.x - 6.0, edit_rect.max.y)) } else { edit_rect };
             let te = egui::TextEdit::singleline(&mut text)
                 .id(id.with("te"))
                 .frame(egui::Frame::NONE)
                 .font(regular(11.0))
-                .desired_width(edit_rect.width() - 6.0)
-                .align(egui::Align2::LEFT_CENTER);
+                .desired_width((edit_rect.width() - 6.0).max(8.0))
+                .align(if right_align { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER });
             // TextEdit already reserves the theme's 24 pt interaction height. Insetting its
             // top would move its baseline below the centered value painted while idle.
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit_rect));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit_area));
             let r = child.add(te);
             if r.changed() {
                 // Typing (the same value again included) is what lets a Cmd/Ctrl-begun edit commit
@@ -821,7 +913,7 @@ fn number_field_impl(
                 match typed_number(&text, value, suffix, empty) {
                     Some(Edit::All(FieldEdit::Set(v))) => {
                         let nv = stepped(v, 1.0, by);
-                        text = fmt_num_local(nv);
+                        text = fmt_val(nv);
                         // The stepped value stays selected: typing replaces it.
                         ui.data_mut(|d| {
                             d.insert_temp(kept_id, text.clone());
@@ -851,13 +943,7 @@ fn number_field_impl(
             }
         }
         None => {
-            let s = match value {
-                Some(v) => format!("{}{}", fmt_num_local(v), suffix),
-                None => empty.text().to_string(),
-            };
-            let col = if value.is_some() { t.text } else { t.text_secondary };
-            // A value too long for its room ends in "…", so a cut number never reads as another.
-            crate::bidi::paint_name(ui.painter(), pos2(edit_rect.min.x, rect.center().y), &s, regular(11.0), col, edit_rect.width());
+            paint_number_field_value(ui, rect, edit_rect, value, suffix, empty.text(), right_align, fixed_decimals, &t);
         }
     }
     // The variable button shows while the pointer is over a bindable field.
@@ -1016,7 +1102,7 @@ pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> O
         return None;
     }
     let value = value();
-    let text = sync_field_owner(ui, id, value).0?;
+    let text = sync_field_owner(ui, id, value, None).0?;
     let cursor = egui::TextEdit::load_state(ui.ctx(), id.with("te")).and_then(|s| s.cursor.char_range());
     let ctx = ui.ctx().clone();
     let replayed = replay_typing(text, cursor.map(|r| (r.secondary.index.into(), r.primary.index.into())), &before, |t| ctx.copy_text(t));
@@ -1030,9 +1116,9 @@ pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> O
 
 /// Apply the typing in `events` to a one-line field's `text` with its selection `(anchor, caret)`
 /// (in characters; None: the caret at the end): text, paste, cut and copy (their text goes to
-/// `copy`), Backspace, Delete, Left, Right, Home, End and Select all, by character. None: Escape
-/// cancelled the edit.
-// shortcut: word-wise moves and deletes go by character, and Up/Down steps are not replayed; replay those if a field's click-away needs them.
+/// `copy`), Backspace and Delete (by word and to the line's end too), Left, Right, Home, End and
+/// Select all. None: Escape cancelled the edit.
+// shortcut: word-wise moves go by character, and Up/Down steps are not replayed; replay those if a field's click-away needs them.
 pub(crate) fn replay_typing(text: String, cursor: Option<(usize, usize)>, events: &[egui::Event], mut copy: impl FnMut(String)) -> Option<String> {
     let mut chars: Vec<char> = text.chars().collect();
     let (mut anchor, mut caret) = cursor.unwrap_or((chars.len(), chars.len()));
@@ -1059,13 +1145,27 @@ pub(crate) fn replay_typing(text: String, cursor: Option<(usize, usize)>, events
                 let len = chars.len();
                 let to = match key {
                     egui::Key::Escape => return None,
-                    egui::Key::Backspace if lo == hi && lo > 0 => {
-                        chars.remove(lo - 1);
-                        lo - 1
+                    // As the editor deletes: Cmd to the line's start or end, Alt or Ctrl a word.
+                    egui::Key::Backspace if modifiers.mac_cmd => {
+                        chars.drain(..hi);
+                        0
                     }
-                    egui::Key::Delete if lo == hi && lo < len => {
-                        chars.remove(lo);
+                    egui::Key::Delete if modifiers.mac_cmd => {
+                        chars.truncate(lo);
                         lo
+                    }
+                    egui::Key::Backspace | egui::Key::Delete if lo == hi => {
+                        use egui::TextBuffer as _;
+                        let mut s: String = chars.iter().collect();
+                        let at = egui::text::CCursor::new(lo);
+                        let to = match (key, modifiers.alt || modifiers.ctrl) {
+                            (egui::Key::Backspace, true) => s.delete_previous_word(at),
+                            (egui::Key::Backspace, false) => s.delete_previous_char(at),
+                            (_, true) => s.delete_next_word(at),
+                            (_, false) => s.delete_next_char(at),
+                        };
+                        chars = s.chars().collect();
+                        to.index.into()
                     }
                     egui::Key::Backspace | egui::Key::Delete => put(&mut chars, ""),
                     egui::Key::A if modifiers.command => {
@@ -2062,14 +2162,25 @@ pub fn paint_swatch(painter: &egui::Painter, rect: Rect, paint: &figcraft_color:
 
 /// A small checkbox with label.
 pub fn checkbox(ui: &mut Ui, on: bool, label: &str) -> bool {
-    checkbox_tri(ui, Some(on), label)
+    checkbox_tri_in(ui, None, Some(on), label)
+}
+
+/// [`checkbox`] with an explicit widget `id` so virtualized offscreen controls keep the same ID
+/// when they scroll into view.
+pub(crate) fn checkbox_with_id(ui: &mut Ui, id: Id, on: bool, label: &str) -> bool {
+    checkbox_tri_in(ui, Some(id), Some(on), label)
 }
 
 /// A checkbox that can show a mixed state (`None`: a dash, for a setting that differs across a
 /// selection); returns whether it was clicked.
 pub fn checkbox_tri(ui: &mut Ui, state: Option<bool>, label: &str) -> bool {
+    checkbox_tri_in(ui, None, state, label)
+}
+
+fn checkbox_tri_in(ui: &mut Ui, id: Option<Id>, state: Option<bool>, label: &str) -> bool {
     let t = Tokens::get(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(200.0), FIELD_H), Sense::click());
+    let (auto_id, rect) = ui.allocate_space(vec2(ui.available_width().min(200.0), FIELD_H));
+    let resp = ui.interact(rect, id.unwrap_or(auto_id), Sense::click());
     a11y::checkbox_tri(&resp, label, state);
     let rtl = rtl(ui);
     let b = flip_rect(rtl, rect, Rect::from_min_size(pos2(rect.min.x, rect.center().y - 7.0), vec2(14.0, 14.0)));
@@ -2131,7 +2242,13 @@ pub fn button(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Respons
 
 /// Text in a row.
 pub fn label(ui: &mut Ui, text: &str, color: Color32) {
-    ui.label(egui::RichText::new(text).font(regular(11.0)).color(color));
+    ui.caption(egui::RichText::new(text).font(regular(11.0)).color(color));
+}
+
+/// [`label`] with an explicit widget `id` so virtualized offscreen labels keep the same AccessKit
+/// identity when they scroll into view.
+pub(crate) fn label_with_id(ui: &mut Ui, id: Id, text: &str, color: Color32) {
+    ui.add(crate::controls::Caption::new(egui::RichText::new(text).font(regular(11.0)).color(color)).id(id));
 }
 
 /// Text shown in `rect` that turns into an editor on click (or when its editor has focus, e.g.
@@ -2309,7 +2426,7 @@ pub fn setting_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
 /// A short secondary note (an empty list's hint) that wraps inside the panel's side padding.
 pub fn note(ui: &mut Ui, text: &str, color: Color32) {
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(PAD as i8, 6)).show(ui, |ui| {
-        ui.add(egui::Label::new(egui::RichText::new(text).font(regular(11.0)).color(color)).wrap());
+        ui.add(crate::controls::Caption::new(egui::RichText::new(text).font(regular(11.0)).color(color)).wrap());
     });
 }
 
@@ -2337,4 +2454,18 @@ pub fn sublabels(ui: &mut Ui, a: &str, b: Option<&str>) {
 /// Width of one of the two field columns in a panel `w` wide (leaving the icon column).
 pub fn col_width(w: f32) -> f32 {
     ((w - PAD - PAD_RIGHT - GUTTER * 2.0 - 24.0) / 2.0).max(40.0)
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::stored_from_step;
+
+    #[test]
+    fn stored_from_step_accepts_fixed_decimal_rounding() {
+        assert!(stored_from_step(Some(0.0), 4.66, 4.7, Some(1)));
+        assert!(stored_from_step(Some(0.0), -4.66, -4.7, Some(1)));
+        assert!(stored_from_step(None, 4.66, 4.7, Some(1)));
+        assert!(!stored_from_step(Some(0.0), 4.66, 4.8, Some(1)));
+        assert!(!stored_from_step(Some(0.0), 4.66, 4.7, None));
+    }
 }
