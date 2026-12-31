@@ -134,6 +134,8 @@ Ranked; detail and milestones in [`docs/roadmap.md`](docs/roadmap.md).
 
 ## Progress log
 
+- **2026-12-29** · **Split vector** takes a shape with holes apart: the solid shape, with each hole as a filled shape on top (#4289).
+
 - **2026-12-28** · In the Prototype tab, search for destinations across pages and reveal them from the interaction editor. A flow keeps its device and background as it crosses pages.
 
 - **2026-12-22** · Browser documents (M9): a page of the browser build can be for one document that the browser keeps (`data-document-key`), opened on load and saved as it changes.

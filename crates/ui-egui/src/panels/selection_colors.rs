@@ -224,7 +224,10 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, ids: &[NodeId
         if !all {
             crate::right::row(ui, 32.0, |ui| {
                 let label = trn("See all {n} colors", colors.len(), &[]);
-                if ui.add(egui::Button::new(egui::RichText::new(label).font(crate::theme::regular(11.0)).color(t.text)).frame(false)).clicked() {
+                if ui
+                    .add(crate::controls::Action::new(egui::RichText::new(label).font(crate::theme::regular(11.0)).color(t.text)).frame(false))
+                    .clicked()
+                {
                     ui.data_mut(|d| d.insert_temp(all_key, SeeAll { document: uid, ids: ids.to_vec(), frame }));
                 }
             });
@@ -257,7 +260,12 @@ mod tests {
                 ids.push(NodeId(value["id"].as_u64().unwrap()));
             }
             s.execute("select.set", &json!({"ids":ids})).unwrap();
-            let mut p = Self { ctx: egui::Context::default(), app: FigApp::new(s, Box::new(NoServices)), time: 0.0, modifiers: Default::default() };
+            let mut p = Self {
+                ctx: crate::framework::headless_context(),
+                app: FigApp::new(s, Box::new(NoServices)),
+                time: 0.0,
+                modifiers: Default::default(),
+            };
             crate::theme::install_fonts(&p.ctx, false, 0);
             crate::theme::apply(&p.ctx, crate::theme::Tokens::light());
             for _ in 0..3 {
@@ -275,6 +283,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
+            self.app.before_input(&self.ctx);
             let mut output = self.ctx.run_ui(input, |ui| {
                 let ds = self.app.session.ds().unwrap();
                 let doc = ds.doc.clone();

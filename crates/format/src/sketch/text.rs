@@ -128,7 +128,8 @@ pub(crate) fn baseline_shift(l: &Value) -> f64 {
     let extra = (line - size * 1.2).clamp(-1e4, 1e4);
     match l.get("lineSpacingBehaviour").and_then(Value::as_i64) {
         Some(0) => extra / 2.0,
-        Some(1) => -extra / 2.0,
+        // A line lower than the font's has nothing to put below.
+        Some(1) => -extra.max(0.0) / 2.0,
         _ => 0.0,
     }
 }

@@ -2,6 +2,7 @@ use super::{
     Arc, CJK_CHANGES, FigApp, LEFT_PANEL, MobilePanel, PANEL_DEFAULT, RIGHT_PANEL, RightTab, TOAST_SECS, ToastClock, Value, a11y, cjk, i18n, icons,
     json, repaint_in, theme,
 };
+use crate::controls::EditorUi as _;
 
 impl FigApp {
     /// Show what `command params` would do on the canvas as a live preview (`text.preview`) while
@@ -427,13 +428,10 @@ impl FigApp {
     /// the `toolbar` covers.
     pub(super) fn docked_rail(&mut self, ui: &mut egui::Ui, side: egui::Panel, toolbar: Option<egui::Rect>) {
         let t = theme::Tokens::get(ui.ctx());
-        side.exact_size(crate::layers::RAIL_WIDTH)
-            .resizable(false)
-            .frame(egui::Frame::NONE.fill(t.panel))
-            .show(ui, |ui| {
-                a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
-                self.above_toolbar(ui, toolbar, crate::layers::rail);
-            });
+        side.exact_size(crate::layers::RAIL_WIDTH).resizable(false).frame(egui::Frame::NONE.fill(t.panel)).show(ui, |ui| {
+            a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
+            self.above_toolbar(ui, toolbar, crate::layers::rail);
+        });
     }
 
     /// The navigation bar when it hides itself (`view.autoHideNavBar`): it comes out over the layers
@@ -536,7 +534,7 @@ impl FigApp {
                         // Wrapped at a readable width (the area alone would wrap at a sliver).
                         let width = (screen.width() - 64.0).clamp(120.0, 480.0);
                         let galley = ui.painter().layout(msg.clone(), theme::regular(12.0), egui::Color32::WHITE, width);
-                        crate::a11y::announce(&ui.label(galley), &msg);
+                        crate::a11y::announce(&ui.caption(galley), &msg);
                     });
             });
     }

@@ -7,6 +7,7 @@
 //! frame's thread: only the cards in view read their pictures, each cached by path and modification
 //! time, and a frame never waits for a file.
 
+use crate::controls::EditorUi as _;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -886,7 +887,7 @@ pub(crate) fn toolbar(ui: &mut Ui, t: &Tokens, title: &str, view: View, sort: So
                     ui.close();
                 }
             }
-            ui.separator();
+            ui.rule();
             heading(ui, t, tr("Order"));
             let (first, second) = if sort.key == SortKey::Name { (tr("A to Z"), tr("Z to A")) } else { (tr("Oldest first"), tr("Newest first")) };
             for (descending, label) in [(false, first), (true, second)] {
@@ -951,13 +952,13 @@ fn interact(ui: &Ui, resp: &Response, recents: &mut Recents, file: &Shown, menu:
             ui.close();
         }
         if crate::home_projects::available() && figcraft_engine::cmd::projects::is_project_file(Path::new(&file.path)) {
-            ui.separator();
+            ui.rule();
             if let Some(a) = crate::home_projects::file_menu(ui, menu.projects, &file.path, file.stat.is_some_and(|s| !s.exists)) {
                 action = Some(a);
                 ui.close();
             }
         }
-        ui.separator();
+        ui.rule();
         if menu.library {
             if crate::right::menu_item(ui, tr("Remove from projects…"), "") {
                 action = Some(Action::Forget(file.path.clone()));

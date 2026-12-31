@@ -3799,12 +3799,20 @@ turned off 0°.
   `edit.duplicate` steps out the next one as far again. Copies placed by an auto layout set no
   step; explicit `dx`/`dy` always win.
 - **Adding a frame beside a frame**: `frame.addBeside {id?, empty?}` → `{id}` puts a copy of a frame
-  placed on the page (`edit.duplicate`) to its right, at the gap to its nearest neighbour in its row
-  (the one on its right, else on its left, else 100), and selects it; the layers to its right that
-  share its row move right by its width plus that gap, all one undo step. Hidden layers neither set
-  the gap nor move; a locked layer in the way, or a layer that stays (it starts left of the
-  frame's right edge) but reaches into the new frame's place, refuses it (Disabled). `empty: true`
-  makes an empty frame there instead, with the frame's size and turn. In the app, a
+  placed on the page (`edit.duplicate`) to its right and selects it. It goes in the first clear part
+  of its row that holds it, before the next frame, section or layer at least half its width, at the
+  spacing of the frames around (the least gap; at most 100, unless the gaps are even and
+  narrower than the frame) or in the middle with less, and nothing moves. Without such a part it goes where the least moving makes room, and
+  each layer in its way moves right only as far as it must: the gaps further on shrink to that
+  spacing first, and to less only where a locked layer leaves no more. Up to 10 is kept beside a
+  note. Notes before the copy stay, and with only notes on its right it goes past
+  them. With nothing on its right it goes at the gap to its nearest neighbour on the left, else 100.
+  Layers that stick out of a frame that doesn't clip count too, those of the copy included.
+  Neither the copy nor what moves lands on a layer of another row, unless something would have to go
+  further for it than the frame's width and the gap beside it. It is one undo step. Hidden layers
+  neither set the gap nor move; a locked layer that would have to move, or a layer that stays (it
+  starts left of the frame's right edge) but reaches into the new frame's place, refuses it
+  (Disabled). `empty: true` makes an empty frame there instead, with the frame's size and turn. In the app, a
   "+" right of a hovered, visible, unlocked frame on the page does it with a click, and with Alt
   held the empty frame; Dev Mode shows no "+".
 - **Scale tool** (`tool.scale`, K): dragging a selection handle with `pointer` scales everything by

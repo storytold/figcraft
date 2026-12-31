@@ -19,6 +19,7 @@
 //! context again (a nested call deadlocks; debug builds panic after 10 s): read what they need
 //! first, as everything here does (`a11y_tests` runs every path with the tree on).
 
+use crate::controls::EditorUi as _;
 use craft_ui::runtime::overlay::{self, OpenFilter};
 use egui::accesskit::{self, Role, Toggled};
 use egui::{Context, CornerRadius, Event, FocusDirection, Id, Key, LayerId, Modifiers, Order, Pos2, Rect, Response, Stroke, StrokeKind, Ui};
@@ -782,19 +783,33 @@ pub(crate) fn first_in(ctx: &Context, layer: LayerId) -> Option<Id> {
     })
 }
 
-/// A menu opened from the keyboard takes it (its first item); when the keyboard leaves the menu
-/// (Escape, or a pick that closes it), the control that opened it gets it back.
+/// Preferred first item when the popup menu containing `resp` opens from the keyboard.
+pub(crate) fn initial_focus(resp: &Response) {
+    resp.ctx.data_mut(|d| d.insert_temp(resp.layer_id.id.with("a11y_initial_focus"), resp.id));
+}
+
+/// A menu opened from the keyboard takes it (its preferred initial item, else its first item);
+/// when the keyboard leaves the menu (Escape, or a pick that closes it), the control that opened
+/// it gets it back.
 fn popups(app: &mut FigApp, ctx: &Context, focused: Option<Id>, widget: Option<egui::WidgetRect>) {
     let nav = &mut app.ui.nav;
     if let Some((opener, layer)) = nav.opener {
         let in_menu = widget.is_some_and(|w| w.layer_id == layer);
-        if focused.is_none() {
+        let popup_open = egui::Popup::is_id_open(ctx, layer.id);
+        if focused.is_none() || (widget.is_none() && !popup_open) {
+            // While an egui Popup is still open (for example on the first Escape inside a submenu,
+            // before the submenu handler restores focus to its parent row), keep the recorded
+            // opener so the eventual root dismissal still returns focus to the opener button.
+            if popup_open {
+                ctx.request_repaint();
+                return;
+            }
             nav.opener = None;
             if last_widget(ctx, opener).is_some() {
                 ctx.memory_mut(|m| m.request_focus(opener));
                 ctx.request_repaint();
             }
-        } else if !in_menu && first_in(ctx, layer).is_none() {
+        } else if !in_menu && !popup_open && first_in(ctx, layer).is_none() {
             nav.opener = None;
         }
         return;
@@ -814,7 +829,11 @@ fn popups(app: &mut FigApp, ctx: &Context, focused: Option<Id>, widget: Option<e
             LayerId::new(Order::Foreground, id)
         }
     };
-    if let Some(first) = first_in(ctx, layer) {
+    let preferred = ctx
+        .data(|d| d.get_temp::<Id>(layer.id.with("a11y_initial_focus")))
+        .filter(|&id| last_widget(ctx, id).is_some_and(|w| w.layer_id == layer && w.enabled && w.sense.is_focusable()));
+    if let Some(first) = preferred.or_else(|| first_in(ctx, layer)) {
+        ctx.data_mut(|d| d.remove::<Id>(layer.id.with("a11y_initial_focus")));
         ctx.memory_mut(|m| m.request_focus(first));
         nav.opener = Some((f, layer));
         ctx.request_repaint();
@@ -980,6 +999,14 @@ pub fn label(resp: &Response, text: &str) {
 /// A heading over a group of controls (a Preferences section), for a screen reader's list of headings.
 pub fn heading(resp: &Response, text: &str) {
     node(resp, text, |n| n.set_role(Role::Heading));
+}
+
+/// Give an indeterminate progress indicator the name of its visible status message.
+pub fn progress(resp: &Response, label: &str) {
+    node(resp, label, |n| {
+        n.set_role(Role::ProgressIndicator);
+        n.set_busy();
+    });
 }
 
 /// A status shown in place (a badge), with what it means.
@@ -1439,7 +1466,7 @@ impl Tip for Response {
             button(&self, tip.as_ref());
         }
         self.on_hover_ui(move |ui| {
-            ui.label(tip.as_ref());
+            ui.caption(tip.as_ref());
         })
     }
 }
