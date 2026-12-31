@@ -269,9 +269,21 @@ fn caption_cache_key(ui: &Ui, prepared: &PreparedCaption, mode: TextWrapMode, ro
     Some((h.finish(), prepared.as_str().len(), wrap_bits))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static CAPTION_SHAPE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_caption_shape_count() -> usize {
+    CAPTION_SHAPE_COUNT.with(|c| c.replace(0))
+}
+
 /// Lay out a caption job using Craft's whole-point line heights and default baseline alignment so
 /// idle, hovered, selected and clickable captions share one identical vertical layout at all scales.
 fn layout_caption_job(ui: &Ui, mut job: egui::text::LayoutJob) -> std::sync::Arc<egui::Galley> {
+    #[cfg(test)]
+    CAPTION_SHAPE_COUNT.with(|c| c.set(c.get() + 1));
     let default_valign = egui::text::TextFormat::default().valign;
     ui.ctx().fonts_mut(|fonts| {
         for section in &mut job.sections {
@@ -418,11 +430,11 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, sense: Option<egui
         return response;
     }
     let selectable = selectable.unwrap_or_else(|| ui.style().interaction.selectable_labels);
-    let custom_halign = galley.rows.len() > 1 && galley.job.halign != egui::Align::LEFT;
+    let custom_halign = galley.rows.len() > 1 && (galley.job.halign != egui::Align::LEFT || galley.job.justify);
     // Craft's display spans are passive and start-aligned. Joining a selection across multiple
     // captions needs the host's single selection and exact shaped runs. Keep the same text ranges
-    // available for the accessibility client as well, and preserve non-start alignment (centered /
-    // right-aligned wrapped captions) identically at rest and while hovered.
+    // available for the accessibility client as well, and preserve non-start alignment (centered,
+    // right-aligned, or justified wrapped captions) identically at rest and while hovered.
     if selectable {
         use egui::text_selection::LabelSelectionState;
         let sense = if ui.input(|i| i.has_touch_screen()) { egui::Sense::click() } else { egui::Sense::click_and_drag() };
@@ -447,8 +459,9 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, sense: Option<egui
             if galley.elided {
                 selection = selection.on_hover_text(galley.text());
             }
-            let at = galley_anchor(rect, galley.job.halign);
-            ui.painter().galley(at, galley, ui.visuals().text_color());
+            let painted = align_galley_for_rtl(ui, galley, rtl);
+            let at = galley_anchor(rect, painted.job.halign);
+            ui.painter().galley(at, painted, ui.visuals().text_color());
             return selection;
         }
     } else if custom_halign {
@@ -457,8 +470,9 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, sense: Option<egui
         if galley.elided {
             response = response.on_hover_text(galley.text());
         }
-        let at = galley_anchor(rect, galley.job.halign);
-        ui.painter().galley(at, galley, ui.visuals().text_color());
+        let painted = align_galley_for_rtl(ui, galley, rtl);
+        let at = galley_anchor(rect, painted.job.halign);
+        ui.painter().galley(at, painted, ui.visuals().text_color());
         return response;
     }
     let runs: Vec<_> = galley
@@ -518,6 +532,7 @@ fn breaks_hold(ui: &Ui, galley: &egui::Galley, width: f32) -> bool {
 
 pub struct Action {
     label: WidgetText,
+    id: Option<egui::Id>,
     selected: Option<bool>,
     minimum: Vec2,
     small: bool,
@@ -527,10 +542,14 @@ pub struct Action {
 
 impl Action {
     pub fn new(label: impl Into<WidgetText>) -> Self {
-        Self { label: label.into(), selected: None, minimum: Vec2::ZERO, small: false, frame: true, wrap_mode: None }
+        Self { label: label.into(), id: None, selected: None, minimum: Vec2::ZERO, small: false, frame: true, wrap_mode: None }
     }
     pub fn choice(selected: bool, label: impl Into<WidgetText>) -> Self {
         Self { selected: Some(selected), ..Self::new(label) }
+    }
+    pub fn id(mut self, id: egui::Id) -> Self {
+        self.id = Some(id);
+        self
     }
     pub fn frame(mut self, frame: bool) -> Self {
         self.frame = frame;
@@ -582,7 +601,8 @@ impl Widget for Action {
         if wrap == TextWrapMode::Truncate {
             size.x = size.x.min(ui.available_width());
         }
-        let (id, rect) = ui.allocate_space(size.max(self.minimum));
+        let (auto_id, rect) = ui.allocate_space(size.max(self.minimum));
+        let id = self.id.unwrap_or(auto_id);
         if let Some(selected) = self.selected {
             let mut button = Button::new(label.clone()).tight().id(id).selected(selected).variant(craft_theme::Variant::GHOST).painted("");
             if selected {
@@ -761,11 +781,17 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut T, 
         with_env(ui, |env| env.wheel = Some(WheelScope::Scroll), |ui| field.show(ui))
     };
     let mut response = out.edit.response;
+    // Clear any Commit-triggered CHANGED flag from Craft so release at the already-applied drag
+    // value does not re-fire callers; report changed only when the rounded value actually differs.
+    response.flags.set(egui::response::Flags::CHANGED, false);
     if shown.is_finite() && (out.edit.events.landed().is_some() || shown != value.to_f64()) {
         // Round values from either the track or the number field (including AccessKit SetValue).
         let rounded = if T::INTEGRAL { shown.round() } else { (shown * 100.0).round() / 100.0 };
-        *value = T::from_f64(rounded);
-        response.mark_changed();
+        let next = T::from_f64(rounded);
+        if next != *value {
+            *value = next;
+            response.mark_changed();
+        }
     }
     response
 }
@@ -2329,5 +2355,110 @@ mod tests {
             })
             .collect();
         assert!(copied.is_empty(), "dragging across a non-selectable caption must not select or copy text, got {copied:?}");
+    }
+
+    #[test]
+    fn wrapped_note_in_justified_menu_keeps_glyph_positions_on_hover() {
+        let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        crate::theme::apply(&ctx, crate::theme::Tokens::light());
+        let note = "Plays on this computer while the timer runs; others choose their own.";
+        let mut run = |events: Vec<Event>| {
+            app.before_input(&ctx);
+            let mut rect = egui::Rect::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.allocate_ui_with_layout(egui::vec2(260.0, 160.0), egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                    let t = crate::theme::Tokens::get(ui.ctx());
+                    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(crate::widgets::PAD as i8, 6)).show(ui, |ui| {
+                        rect = ui
+                            .add(super::Caption::new(egui::RichText::new(note).font(crate::theme::regular(11.0)).color(t.text_secondary)).wrap())
+                            .rect;
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            (rect, out.shapes)
+        };
+        let _ = run(vec![]);
+        let (rect, idle_shapes) = run(vec![Event::PointerMoved(egui::pos2(390.0, 190.0))]);
+        let (_, hovered_shapes) = run(vec![Event::PointerMoved(rect.center())]);
+
+        let glyph_positions = |shapes: &[egui::epaint::ClippedShape]| -> Vec<(char, f32, f32)> {
+            let shown = painted(shapes, note);
+            let [(_, galley, pos)] = shown.as_slice() else { panic!("expected one painted note, got {}", shown.len()) };
+            assert!(galley.rows.len() >= 2, "note must wrap onto multiple lines inside a 260 pt menu");
+            let mut out = Vec::new();
+            for row in &galley.rows {
+                for g in &row.glyphs {
+                    out.push((g.chr, pos.x + row.pos.x + g.pos.x, pos.y + row.pos.y + g.pos.y));
+                }
+            }
+            out
+        };
+        let idle = glyph_positions(&idle_shapes);
+        let hovered = glyph_positions(&hovered_shapes);
+        assert_eq!(idle.len(), hovered.len());
+        for (idx, ((c1, x1, y1), (c2, x2, y2))) in idle.iter().zip(&hovered).enumerate() {
+            assert_eq!(c1, c2);
+            assert!(
+                (x1 - x2).abs() < 0.01 && (y1 - y2).abs() < 0.01,
+                "glyph {idx} ({c1:?}) shifted in justified menu on hover: rest=({x1}, {y1}), hover=({x2}, {y2})"
+            );
+        }
+    }
+
+    #[test]
+    fn releasing_a_slider_at_the_same_value_does_not_report_changed() {
+        use egui::accesskit::Role;
+
+        let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, crate::theme::Tokens::light());
+        let mut value = 1.0_f64;
+        let mut time = 0.0_f64;
+        let mut run = |events: Vec<Event>| {
+            time += 1.0 / 60.0;
+            app.before_input(&ctx);
+            let mut changed = false;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 120.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.horizontal(|ui| {
+                    changed = super::slider(ui, "Size", &mut value, 0.25..=4.0).changed();
+                });
+            });
+            out.textures_delta.clear();
+            (changed, value, out.platform_output.accesskit_update)
+        };
+        let _ = run(vec![]);
+        let (_, _, tree) = run(vec![]);
+        let tree = tree.expect("AccessKit tree");
+        let (_, node) = tree.nodes.iter().find(|(_, n)| n.role() == Role::Slider && n.label() == Some("Size")).expect("Size slider");
+        let b = node.bounds().unwrap();
+        let track = egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
+        let p0 = egui::pos2(track.min.x + track.width() * 0.3, track.center().y);
+        let p1 = egui::pos2(track.min.x + track.width() * 0.75, track.center().y);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+
+        let _ = run(vec![Event::PointerMoved(p0)]);
+        let _ = run(vec![button(p0, true)]);
+        let (moved_changed, moved_val, _) = run(vec![Event::PointerMoved(p1)]);
+        assert!(moved_changed, "dragging the slider to a new position must report changed()");
+        assert!(moved_val > 1.5, "slider value should advance on drag: {moved_val}");
+
+        // Releasing at the exact same pointer position must not report changed() a second time.
+        let (release_changed, release_val, _) = run(vec![button(p1, false)]);
+        assert_eq!(release_val, moved_val);
+        assert!(!release_changed, "releasing a slider without changing its rounded value must not report changed()");
     }
 }

@@ -1637,10 +1637,12 @@ impl Chat {
         let font_rev = ui.ctx().fonts_mut(|f| f.cache_revision_and_mark_used());
         let tools_scope = ui.scope_id();
         let cache_id = tools_scope.with("chat_entry_heights");
+        let md_cache_id = tools_scope.with("chat_markdown_cache");
         let mut cache = ui
             .data_mut(|d| d.remove_temp::<ChatHeightCache>(cache_id))
             .filter(|c| c.width_bits == width_bits && c.ppp_bits == ppp_bits && c.font_rev.as_ref() == Some(&font_rev))
             .unwrap_or_else(|| ChatHeightCache { width_bits, ppp_bits, font_rev: Some(font_rev), heights: std::collections::HashMap::new() });
+        let mut md_cache = ui.data_mut(|d| d.remove_temp::<ChatMarkdownCache>(md_cache_id)).unwrap_or_default();
         let accessible = crate::a11y::active(ui.ctx());
         let screen_reader = ui.memory(|m| m.options.screen_reader);
         let mut blocks: Vec<(usize, usize, bool, bool)> = Vec::new();
@@ -1658,6 +1660,7 @@ impl Chat {
             }
             if matches!(&self.entries[i], Entry::ReadOnly) || matches!(&self.entries[i], Entry::Assistant(text) if text.trim().is_empty()) {
                 cache.heights.remove(&i);
+                md_cache.parsed.remove(&i);
                 i = next_i;
                 continue;
             }
@@ -1679,15 +1682,16 @@ impl Chat {
         let (mut focused_block, mut prev_of_focused, mut next_of_focused) = compute_neighbors(focus.focused_row());
         for (block_idx, &(i, next_i, _, has_user_before)) in blocks.iter().enumerate() {
             let entry_ctx = EntryContext { tools_scope, i, next_i, last_user, last_changes, has_user_before };
+            let entry_id = entry_ctx.entry_id();
             let streaming = self.running && matches!(self.entries[i], Entry::Assistant(_)) && next_i == self.entries.len();
-            let fp = (!accessible && !streaming).then(|| self.entry_fingerprint(ui, entry_ctx));
-            let keep_for_keyboard = Some(block_idx) == first_focusable
-                || Some(block_idx) == last_focusable
-                || focused_block.is_some_and(|fb| block_idx == fb || block_idx + 1 == fb || fb + 1 == block_idx)
-                || Some(block_idx) == prev_of_focused
-                || Some(block_idx) == next_of_focused;
+            let fp = (!streaming).then(|| self.entry_fingerprint(ui, entry_ctx));
+            let keep_for_keyboard = !accessible
+                && (Some(block_idx) == first_focusable
+                    || Some(block_idx) == last_focusable
+                    || focused_block.is_some_and(|fb| block_idx == fb || block_idx + 1 == fb || fb + 1 == block_idx)
+                    || Some(block_idx) == prev_of_focused
+                    || Some(block_idx) == next_of_focused);
             let y0 = ui.cursor().min.y;
-            // AccessKit needs the real controls so focus keeps its ID when an entry scrolls into view.
             if !keep_for_keyboard
                 && let Some(fp) = fp
                 && let Some(&(cached_fp, delta)) = cache.heights.get(&i)
@@ -1697,17 +1701,24 @@ impl Chat {
                     continue;
                 }
                 if y0 + delta < clip.min.y || y0 > clip.max.y {
-                    let _ = ui.allocate_space(vec2(width, (delta - item_spacing_y).max(0.0)));
+                    let start_candidate = focus.begin_row(ui);
+                    let (_, rect) = ui.allocate_space(vec2(width, (delta - item_spacing_y).max(0.0)));
+                    if accessible {
+                        self.offscreen_entry_a11y(ui, entry_ctx, fp, rect, &mut md_cache, action);
+                        if focus.end_row(ui, i, start_candidate, rect) {
+                            (focused_block, prev_of_focused, next_of_focused) = compute_neighbors(focus.focused_row());
+                        }
+                    }
                     continue;
                 }
             }
             let x0 = ui.cursor().min.x;
             let start_candidate = focus.begin_row(ui);
             let trailing_space = ui
-                .scope_builder(egui::UiBuilder::new().scope_id(tools_scope.with(("chat-entry", i))), |ui| match &self.entries[i] {
+                .scope_builder(egui::UiBuilder::new().scope_id(entry_id), |ui| match &self.entries[i] {
                     Entry::Tool { .. } => {
                         // Consecutive tool calls read as one line of work, opened on demand.
-                        if let Some(layers) = tool_group(ui, tools_scope, t, i, &self.entries[i..next_i]) {
+                        if let Some(layers) = tool_group(ui, tools_scope, entry_id, t, i, &self.entries[i..next_i]) {
                             *action = Some(Action::ShowLayers(layers));
                         }
                         8.0
@@ -1718,7 +1729,8 @@ impl Chat {
                             ui.add_space(10.0);
                             inset(ui, |ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                                    if quiet_button(ui, t, tr("Edit"), tr("Put this request back in the box to change it")) {
+                                    if quiet_button_id(ui, t, entry_id.with("edit"), tr("Edit"), tr("Put this request back in the box to change it"))
+                                    {
                                         *action = Some(Action::EditLast);
                                     }
                                 });
@@ -1729,19 +1741,20 @@ impl Chat {
                         }
                     }
                     Entry::Refs { layers, images, skills } => {
-                        if let Some(id) = refs_row(ui, t, layers, images, skills) {
+                        if let Some(id) = refs_row(ui, t, entry_id, layers, images, skills) {
                             *action = Some(Action::SelectLayer(id));
                         }
                         4.0
                     }
                     Entry::Assistant(text) => {
-                        if let Some(code) = assistant_text(ui, t, text) {
+                        let parts = md_cache.get_or_parse(i, fp, text);
+                        if let Some(code) = assistant_text(ui, t, entry_id, &parts) {
                             *action = Some(Action::CopyText(code));
                         }
                         if !streaming {
                             ui.add_space(10.0);
                             inset(ui, |ui| {
-                                if quiet_button(ui, t, tr("Copy"), tr("Copy this answer")) {
+                                if quiet_button_id(ui, t, entry_id.with("copy"), tr("Copy"), tr("Copy this answer")) {
                                     *action = Some(Action::CopyText(text.clone()));
                                 }
                             });
@@ -1763,26 +1776,33 @@ impl Chat {
                         6.0
                     }
                     entry @ Entry::Changes { .. } => {
-                        if let Some(a) = changes_row(ui, t, entry, self.can_undo_with(i, last_changes), self.can_redo(i), self.read_only, i) {
+                        let state = ChangesRowState {
+                            i,
+                            entry_id,
+                            can_undo: self.can_undo_with(i, last_changes),
+                            can_redo: self.can_redo(i),
+                            read_only: self.read_only,
+                        };
+                        if let Some(a) = changes_row(ui, t, entry, state) {
                             *action = Some(a);
                         }
                         8.0
                     }
                     Entry::Exports { assets, jobs, .. } => {
-                        if exports_card(ui, tools_scope, t, &offer_rows(assets, jobs.as_deref()), i) {
+                        if exports_card(ui, tools_scope, entry_id, t, &offer_rows(assets, jobs.as_deref()), i) {
                             *action = Some(Action::ExportAssets(i));
                         }
                         6.0
                     }
                     Entry::Code { language, code } => {
-                        if let Some(text) = inset(ui, |ui| code_block(ui, t, language, code, i)) {
+                        if let Some(text) = inset(ui, |ui| code_block(ui, t, entry_id.with("code-copy"), language, code, i)) {
                             *action = Some(Action::CopyText(text));
                         }
                         0.0
                     }
                     Entry::ReadOnly => 0.0,
                     Entry::Error(text) => {
-                        match error_card(ui, t, text, !self.running && has_user_before) {
+                        match error_card(ui, t, entry_id, text, !self.running && has_user_before) {
                             Some(true) => *action = Some(Action::Retry(i)),
                             Some(false) => *action = Some(Action::OpenSettings),
                             None => {}
@@ -1806,7 +1826,11 @@ impl Chat {
         }
         focus.finish(ui);
         cache.heights.retain(|&idx, _| idx < self.entries.len());
-        ui.data_mut(|d| d.insert_temp(cache_id, cache));
+        md_cache.parsed.retain(|&idx, _| idx < self.entries.len());
+        ui.data_mut(|d| {
+            d.insert_temp(cache_id, cache);
+            d.insert_temp(md_cache_id, md_cache);
+        });
         for (i, a) in self.approvals.iter().enumerate() {
             approval_ui(ui, t, i, a, action);
         }
@@ -1822,6 +1846,76 @@ impl Chat {
                     a11y::status(&resp, tr("Working…"), tr("The agent is working on the canvas"));
                 });
             });
+        }
+    }
+
+    fn offscreen_entry_a11y(
+        &self,
+        ui: &Ui,
+        ctx: EntryContext,
+        fp: u64,
+        rect: egui::Rect,
+        md_cache: &mut ChatMarkdownCache,
+        action: &mut Option<Action>,
+    ) {
+        let slot = OffscreenSlot::new(ctx.entry_id(), rect);
+        match &self.entries[ctx.i] {
+            Entry::Tool { .. } => {
+                offscreen_tool_group_a11y(ui, ctx, &self.entries[ctx.i..ctx.next_i], slot, action);
+            }
+            Entry::User(text) => {
+                offscreen_label(ui, slot.rect, slot.entry_id.with("user-text"), text);
+                if Some(ctx.i) == ctx.last_user
+                    && !self.running
+                    && offscreen_button(ui, slot.rect, slot.entry_id.with("edit"), tr("Edit"), true).clicked()
+                {
+                    *action = Some(Action::EditLast);
+                }
+            }
+            Entry::Refs { layers, images, skills } => {
+                offscreen_refs_a11y(ui, layers, images, skills, slot, action);
+            }
+            Entry::Assistant(text) => {
+                let parts = md_cache.get_or_parse(ctx.i, Some(fp), text);
+                offscreen_assistant_a11y(ui, text, &parts, slot, action);
+            }
+            Entry::Note(text) => offscreen_label(ui, slot.rect, slot.entry_id.with("note"), text),
+            Entry::Stats { secs, tokens } => offscreen_label(ui, slot.rect, slot.entry_id.with("stats"), &stats_line(*secs, *tokens)),
+            entry @ Entry::Changes { .. } => {
+                let state = ChangesRowState {
+                    i: ctx.i,
+                    entry_id: slot.entry_id,
+                    can_undo: self.can_undo_with(ctx.i, ctx.last_changes),
+                    can_redo: self.can_redo(ctx.i),
+                    read_only: self.read_only,
+                };
+                offscreen_changes_a11y(ui, entry, state, slot, action);
+            }
+            Entry::Exports { assets, jobs, .. } => {
+                offscreen_exports_a11y(ui, ctx, &offer_rows(assets, jobs.as_deref()), slot, action);
+            }
+            Entry::Code { language, code } => {
+                let lang_label = if language.is_empty() { tr("Code") } else { language.as_str() };
+                offscreen_label(ui, slot.rect, slot.entry_id.with("code-lang"), lang_label);
+                if offscreen_button(ui, slot.rect, slot.entry_id.with("code-copy"), tr("Copy"), true).clicked() {
+                    *action = Some(Action::CopyText(code.clone()));
+                }
+                offscreen_selectable_text(ui, slot.rect, slot.entry_id.with("code-body"), tr("Code"), code);
+            }
+            Entry::Error(text) => {
+                offscreen_label(ui, slot.rect, slot.entry_id.with("error-title"), tr("Something went wrong"));
+                offscreen_selectable_text(ui, slot.rect, slot.entry_id.with("error-body"), tr("Something went wrong"), text);
+                if !self.running
+                    && ctx.has_user_before
+                    && offscreen_button(ui, slot.rect, slot.entry_id.with("retry"), tr("Try again"), true).clicked()
+                {
+                    *action = Some(Action::Retry(ctx.i));
+                }
+                if offscreen_button(ui, slot.rect, slot.entry_id.with("settings"), tr("Check the connection"), true).clicked() {
+                    *action = Some(Action::OpenSettings);
+                }
+            }
+            Entry::ReadOnly => {}
         }
     }
 
@@ -2640,12 +2734,26 @@ fn command_hint(ui: &mut Ui, t: &Tokens, text: &str, command: &str) {
 }
 
 fn primary_button(ui: &mut Ui, t: &Tokens, label: &str) -> bool {
-    let resp = ui.add(
-        egui::Button::new(RichText::new(label).font(semibold(10.5)).color(t.accent_on))
-            .fill(t.accent)
-            .stroke(egui::Stroke::new(1.0, t.accent_edge))
-            .corner_radius(CornerRadius::same(6)),
-    );
+    primary_button_with(ui, t, None, label)
+}
+
+fn primary_button_id(ui: &mut Ui, t: &Tokens, id: egui::Id, label: &str) -> bool {
+    primary_button_with(ui, t, Some(id), label)
+}
+
+fn primary_button_with(ui: &mut Ui, t: &Tokens, id: Option<egui::Id>, label: &str) -> bool {
+    let font = semibold(10.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, t.accent_on);
+    let pad = ui.spacing().button_padding;
+    let size = (galley.size() + 2.0 * pad).max(vec2(0.0, ui.spacing().interact_size.y));
+    let (auto_id, rect) = ui.allocate_space(size);
+    let resp = ui.interact(rect, id.unwrap_or(auto_id), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.hovered() { t.accent_hover } else { t.accent };
+        ui.painter().rect(rect, CornerRadius::same(6), fill, Stroke::new(1.0, t.accent_edge), egui::StrokeKind::Inside);
+        let pos = rect.center() - galley.size() * 0.5;
+        ui.painter().galley(pos, galley, t.accent_on);
+    }
     a11y::named_button(&resp, label);
     resp.clicked()
 }
@@ -2719,8 +2827,15 @@ enum AssistantPart {
     Code { lang: String, code: String },
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static MARKDOWN_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Split an answer into text and fenced code blocks.
 fn parse_assistant_markdown(text: &str) -> Vec<AssistantPart> {
+    #[cfg(test)]
+    MARKDOWN_PARSE_COUNT.with(|c| c.set(c.get() + 1));
     let mut parts = Vec::new();
     let mut code: Option<(String, Vec<&str>)> = None;
     for line in text.trim().lines() {
@@ -2758,11 +2873,11 @@ fn parse_assistant_markdown(text: &str) -> Vec<AssistantPart> {
 
 /// The agent's answer, with light Markdown (headings, bullets, bold) made plain and fenced code in
 /// its own box with Copy. Returns the code whose Copy was clicked.
-fn assistant_text(ui: &mut Ui, t: &Tokens, text: &str) -> Option<String> {
+fn assistant_text(ui: &mut Ui, t: &Tokens, entry_id: egui::Id, parts: &[AssistantPart]) -> Option<String> {
     let mut copy = None;
     inset(ui, |ui| {
         let mut blocks = 0;
-        for part in parse_assistant_markdown(text) {
+        for part in parts {
             match part {
                 AssistantPart::Blank => ui.add_space(5.0),
                 AssistantPart::Heading(body) => {
@@ -2779,7 +2894,7 @@ fn assistant_text(ui: &mut Ui, t: &Tokens, text: &str) -> Option<String> {
                     ui.add(crate::controls::Caption::new(RichText::new(body).font(regular(12.0)).color(t.text)).wrap());
                 }
                 AssistantPart::Code { lang, code } => {
-                    if let Some(c) = code_block(ui, t, &lang, &code, blocks) {
+                    if let Some(c) = code_block(ui, t, entry_id.with(("code-copy", blocks)), lang, code, blocks) {
                         copy = Some(c);
                     }
                     blocks += 1;
@@ -2791,7 +2906,7 @@ fn assistant_text(ui: &mut Ui, t: &Tokens, text: &str) -> Option<String> {
 }
 
 /// Fenced code: its language and Copy above, the code in monospace, scrolling both ways.
-fn code_block(ui: &mut Ui, t: &Tokens, lang: &str, code: &str, n: usize) -> Option<String> {
+fn code_block(ui: &mut Ui, t: &Tokens, copy_id: egui::Id, lang: &str, code: &str, n: usize) -> Option<String> {
     let mut copy = None;
     ui.add_space(4.0);
     egui::Frame::NONE.fill(t.field).stroke(Stroke::new(1.0, t.border)).corner_radius(CornerRadius::same(6)).inner_margin(Margin::same(8)).show(
@@ -2802,7 +2917,7 @@ fn code_block(ui: &mut Ui, t: &Tokens, lang: &str, code: &str, n: usize) -> Opti
                 let label = if lang.is_empty() { tr("Code").to_string() } else { lang.to_string() };
                 ui.caption(RichText::new(label).font(regular(9.5)).color(t.text_tertiary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if quiet_button(ui, t, tr("Copy"), tr("Copy this code")) {
+                    if quiet_button_id(ui, t, copy_id, tr("Copy"), tr("Copy this code")) {
                         copy = Some(code.to_string());
                     }
                 });
@@ -2826,12 +2941,205 @@ struct EntryContext {
     has_user_before: bool,
 }
 
+impl EntryContext {
+    fn entry_id(self) -> egui::Id {
+        self.tools_scope.with(("chat-entry", self.i))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OffscreenSlot {
+    entry_id: egui::Id,
+    rect: egui::Rect,
+}
+
+impl OffscreenSlot {
+    fn new(entry_id: egui::Id, rect: egui::Rect) -> Self {
+        Self { entry_id, rect }
+    }
+}
+
 #[derive(Clone, Default)]
 struct ChatHeightCache {
     width_bits: u32,
     ppp_bits: u32,
     font_rev: Option<egui::epaint::text::FontCacheRevision>,
     heights: std::collections::HashMap<usize, (u64, f32)>,
+}
+
+#[derive(Clone, Default)]
+struct ChatMarkdownCache {
+    parsed: std::collections::HashMap<usize, (u64, usize, Arc<Vec<AssistantPart>>)>,
+}
+
+impl ChatMarkdownCache {
+    fn get_or_parse(&mut self, index: usize, fp: Option<u64>, text: &str) -> Arc<Vec<AssistantPart>> {
+        if let Some(fp) = fp {
+            if let Some((cached_fp, cached_len, parts)) = self.parsed.get(&index)
+                && *cached_fp == fp
+                && *cached_len == text.len()
+            {
+                return Arc::clone(parts);
+            }
+            let parts = Arc::new(parse_assistant_markdown(text));
+            self.parsed.insert(index, (fp, text.len(), Arc::clone(&parts)));
+            parts
+        } else {
+            Arc::new(parse_assistant_markdown(text))
+        }
+    }
+}
+
+fn offscreen_label(ui: &Ui, rect: egui::Rect, id: egui::Id, text: &str) {
+    let resp = ui.interact(rect, id, Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
+}
+
+fn offscreen_selectable_text(ui: &Ui, rect: egui::Rect, id: egui::Id, label: &str, value: &str) {
+    let resp = ui.interact(rect, id, Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), label));
+    ui.ctx().accesskit_node_builder(resp.id, |n| {
+        n.set_label(label);
+        n.set_value(value);
+    });
+}
+
+fn offscreen_button(ui: &Ui, rect: egui::Rect, id: egui::Id, label: &str, enabled: bool) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let resp = ui.interact(rect, id, sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    a11y::named_button(&resp, label);
+    if !enabled {
+        a11y::disabled(&resp);
+    }
+    resp
+}
+
+fn offscreen_disclosure(ui: &Ui, rect: egui::Rect, id: egui::Id, label: &str, open: bool) -> egui::Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    a11y::disclosure(&resp, label, open);
+    resp
+}
+
+fn offscreen_tool_group_a11y(ui: &Ui, ctx: EntryContext, tools: &[Entry], slot: OffscreenSlot, action: &mut Option<Action>) {
+    let state_id = ctx.tools_scope.with(("agent-tools", ctx.i));
+    let mut open = ui.data(|d| d.get_temp::<bool>(state_id)).unwrap_or(false);
+    let summary = tool_group_summary(tools);
+    if offscreen_disclosure(ui, slot.rect, slot.entry_id.with("tool-toggle"), &summary, open).clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(state_id, open));
+    }
+    if !open {
+        return;
+    }
+    for (step_idx, e) in tools.iter().enumerate() {
+        let Entry::Tool { title, summary, state, layers } = e else { continue };
+        let mark = match state {
+            ToolState::Running => "…",
+            ToolState::Ok => "✓",
+            ToolState::Failed => "!",
+        };
+        offscreen_label(ui, slot.rect, slot.entry_id.with(("tool-state", step_idx)), mark);
+        offscreen_label(ui, slot.rect, slot.entry_id.with(("tool-title", step_idx)), title);
+        if !summary.is_empty() {
+            let shown: String = summary.chars().take(160).collect();
+            offscreen_label(ui, slot.rect, slot.entry_id.with(("tool-summary", step_idx)), &shown);
+        }
+        if !layers.is_empty()
+            && offscreen_button(ui, slot.rect, slot.entry_id.with(("tool-layers", step_idx)), &layer_count(layers.len()), true).clicked()
+        {
+            *action = Some(Action::ShowLayers(layers.clone()));
+        }
+    }
+}
+
+fn offscreen_refs_a11y(ui: &Ui, layers: &[LayerRef], images: &[String], skills: &[String], slot: OffscreenSlot, action: &mut Option<Action>) {
+    for (idx, s) in skills.iter().enumerate().rev() {
+        let name = format!("/{s}");
+        let _ = offscreen_button(ui, slot.rect, slot.entry_id.with(("skill", idx)), &trf("Layer {name}: select it", &[("name", &name)]), true);
+    }
+    for (idx, img) in images.iter().enumerate().rev() {
+        offscreen_label(ui, slot.rect, slot.entry_id.with(("image", idx)), &trf("Attached image {name}", &[("name", img)]));
+    }
+    for (idx, l) in layers.iter().enumerate().rev() {
+        if offscreen_button(ui, slot.rect, slot.entry_id.with(("layer", idx)), &trf("Layer {name}: select it", &[("name", &l.name)]), true).clicked()
+        {
+            *action = Some(Action::SelectLayer(l.id));
+        }
+    }
+}
+
+fn offscreen_assistant_a11y(ui: &Ui, text: &str, parts: &[AssistantPart], slot: OffscreenSlot, action: &mut Option<Action>) {
+    let mut blocks = 0;
+    for (part_idx, part) in parts.iter().enumerate() {
+        match part {
+            AssistantPart::Blank => {}
+            AssistantPart::Heading(body) | AssistantPart::Paragraph(body) => {
+                offscreen_label(ui, slot.rect, slot.entry_id.with(("part", part_idx)), body);
+            }
+            AssistantPart::Bullet(body) => {
+                offscreen_label(ui, slot.rect, slot.entry_id.with(("part-bullet", part_idx)), "•");
+                offscreen_label(ui, slot.rect, slot.entry_id.with(("part", part_idx)), body);
+            }
+            AssistantPart::Code { lang, code } => {
+                let lang_label = if lang.is_empty() { tr("Code") } else { lang.as_str() };
+                offscreen_label(ui, slot.rect, slot.entry_id.with(("code-lang", blocks)), lang_label);
+                if offscreen_button(ui, slot.rect, slot.entry_id.with(("code-copy", blocks)), tr("Copy"), true).clicked() {
+                    *action = Some(Action::CopyText(code.clone()));
+                }
+                offscreen_selectable_text(ui, slot.rect, slot.entry_id.with(("code-body", blocks)), tr("Code"), code);
+                blocks += 1;
+            }
+        }
+    }
+    if offscreen_button(ui, slot.rect, slot.entry_id.with("copy"), tr("Copy"), true).clicked() {
+        *action = Some(Action::CopyText(text.to_owned()));
+    }
+}
+
+fn offscreen_changes_a11y(ui: &Ui, entry: &Entry, state: ChangesRowState, slot: OffscreenSlot, action: &mut Option<Action>) {
+    let Entry::Changes { layers, steps, undone, .. } = entry else { return };
+    offscreen_label(ui, slot.rect, slot.entry_id.with("changes-status"), &changes_status_text(layers.len(), *undone));
+    if !*undone && !layers.is_empty() && offscreen_button(ui, slot.rect, slot.entry_id.with("show"), tr("Show"), true).clicked() {
+        *action = Some(Action::ShowLayers(layers.to_vec()));
+    }
+    if *undone {
+        if state.can_redo && offscreen_button(ui, slot.rect, slot.entry_id.with("redo"), tr("Redo"), true).clicked() {
+            *action = Some(Action::RedoChanges(state.i));
+        }
+    } else if *steps > 0 && offscreen_button(ui, slot.rect, slot.entry_id.with("undo"), tr("Undo"), state.can_undo).clicked() {
+        *action = Some(Action::UndoChanges(state.i));
+    }
+}
+
+fn offscreen_exports_a11y(ui: &Ui, ctx: EntryContext, rows: &[String], slot: OffscreenSlot, action: &mut Option<Action>) {
+    let title = if rows.is_empty() { tr("Nothing to export") } else { tr("Ready to export") };
+    offscreen_label(ui, slot.rect, slot.entry_id.with("export-title"), title);
+    for (idx, line) in rows.iter().take(OFFER_ROWS).enumerate() {
+        offscreen_label(ui, slot.rect, slot.entry_id.with(("export-row", idx)), line);
+    }
+    if rows.len() > OFFER_ROWS {
+        let open_id = ctx.tools_scope.with(("agent-offer-open", ctx.i));
+        let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+        let more = trf("+{count} more", &[("count", &(rows.len() - OFFER_ROWS))]);
+        if offscreen_disclosure(ui, slot.rect, slot.entry_id.with("offer-more"), &more, open).clicked() {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(open_id, open));
+        }
+        if open {
+            for (idx, line) in rows[OFFER_ROWS..].iter().enumerate() {
+                offscreen_label(ui, slot.rect, slot.entry_id.with(("export-row-more", idx)), line);
+            }
+        }
+    }
+    if rows.is_empty() {
+        return;
+    }
+    if offscreen_button(ui, slot.rect, slot.entry_id.with("export"), tr("Export"), true).clicked() {
+        *action = Some(Action::ExportAssets(ctx.i));
+    }
+    offscreen_label(ui, slot.rect, slot.entry_id.with("export-notice"), tr("Nothing is written until you export."));
 }
 
 fn tool_group_summary(tools: &[Entry]) -> String {
@@ -2855,7 +3163,7 @@ fn tool_group_summary(tools: &[Entry]) -> String {
 }
 
 /// A run of tool calls as one line ("5 steps"), opened to show each.
-fn tool_group(ui: &mut Ui, tools_scope: egui::Id, t: &Tokens, start: usize, tools: &[Entry]) -> Option<Vec<u64>> {
+fn tool_group(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Tokens, start: usize, tools: &[Entry]) -> Option<Vec<u64>> {
     let mut show = None;
     let running = tools.iter().any(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }));
     let failed = tools.iter().filter(|e| matches!(e, Entry::Tool { state: ToolState::Failed, .. })).count();
@@ -2871,7 +3179,8 @@ fn tool_group(ui: &mut Ui, tools_scope: egui::Id, t: &Tokens, start: usize, tool
             (t.success, "✓")
         };
         let w = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+        let (_, rect) = ui.allocate_space(vec2(w, 26.0));
+        let resp = ui.interact(rect, entry_id.with("tool-toggle"), Sense::click());
         if resp.hovered() {
             ui.painter().rect_filled(rect, CornerRadius::same(6), t.hover);
         }
@@ -2895,7 +3204,7 @@ fn tool_group(ui: &mut Ui, tools_scope: egui::Id, t: &Tokens, start: usize, tool
             ui.data_mut(|d| d.insert_temp(id, open));
         }
         if open {
-            for e in tools {
+            for (step_idx, e) in tools.iter().enumerate() {
                 let Entry::Tool { title, summary, state, layers } = e else { continue };
                 let (c, m) = match state {
                     ToolState::Running => (t.text_secondary, "…"),
@@ -2912,7 +3221,13 @@ fn tool_group(ui: &mut Ui, tools_scope: egui::Id, t: &Tokens, start: usize, tool
                             ui.add(crate::controls::Caption::new(RichText::new(shown).font(regular(10.0)).color(t.text_tertiary)).wrap());
                         }
                         if !layers.is_empty()
-                            && quiet_button(ui, t, &layer_count(layers.len()), tr("Select the layers this step changed and zoom to them"))
+                            && quiet_button_id(
+                                ui,
+                                t,
+                                entry_id.with(("tool-layers", step_idx)),
+                                &layer_count(layers.len()),
+                                tr("Select the layers this step changed and zoom to them"),
+                            )
                         {
                             show = Some(layers.clone());
                         }
@@ -2941,8 +3256,17 @@ fn changes_status_text(layer_count: usize, undone: bool) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ChangesRowState {
+    i: usize,
+    entry_id: egui::Id,
+    can_undo: bool,
+    can_redo: bool,
+    read_only: bool,
+}
+
 /// The line after an answer that changed the canvas: what it changed, Show, and Undo or Redo.
-fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo: bool, read_only: bool, i: usize) -> Option<Action> {
+fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, state: ChangesRowState) -> Option<Action> {
     let Entry::Changes { layers, steps, undone, .. } = entry else { return None };
     let (steps, undone) = (*steps, *undone);
     let mut picked = None;
@@ -2953,28 +3277,34 @@ fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo:
                 let what = changes_status_text(layers.len(), undone);
                 let resp = ui.caption(RichText::new(&what).font(regular(10.5)).color(t.text_secondary));
                 a11y::label(&resp, &what);
-                if !undone && !layers.is_empty() && quiet_button(ui, t, tr("Show"), tr("Select the changed layers and zoom to them")) {
+                if !undone
+                    && !layers.is_empty()
+                    && quiet_button_id(ui, t, state.entry_id.with("show"), tr("Show"), tr("Select the changed layers and zoom to them"))
+                {
                     picked = Some(Action::ShowLayers(layers.to_vec()));
                 }
                 if undone {
-                    if can_redo && quiet_button(ui, t, tr("Redo"), tr("Bring this answer's changes back")) {
-                        picked = Some(Action::RedoChanges(i));
+                    if state.can_redo && quiet_button_id(ui, t, state.entry_id.with("redo"), tr("Redo"), tr("Bring this answer's changes back")) {
+                        picked = Some(Action::RedoChanges(state.i));
                     }
                 } else if steps > 0 {
-                    let hint = if can_undo {
+                    let hint = if state.can_undo {
                         tr("Undo every change this answer made")
-                    } else if read_only {
+                    } else if state.read_only {
                         tr("Developer Mode only inspects: switch to Design (Shift+D) to edit")
                     } else {
                         tr("Only the last answer can be undone here, while nothing else changed since. Use Edit > Undo for single steps.")
                     };
                     let resp = ui.add_enabled(
-                        can_undo,
-                        crate::controls::Action::new(RichText::new(tr("Undo")).font(regular(10.0)).color(t.text_tertiary)).small().frame(false),
+                        state.can_undo,
+                        crate::controls::Action::new(RichText::new(tr("Undo")).font(regular(10.0)).color(t.text_tertiary))
+                            .id(state.entry_id.with("undo"))
+                            .small()
+                            .frame(false),
                     );
                     a11y::named_button(&resp, tr("Undo"));
                     if resp.on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
-                        picked = Some(Action::UndoChanges(i));
+                        picked = Some(Action::UndoChanges(state.i));
                     }
                 }
             });
@@ -3009,7 +3339,7 @@ pub(crate) fn offer_rows(assets: &[figcraft_agent::readonly::OfferedAsset], jobs
 /// Export button that writes them: the first few at once, the rest under a header that opens to
 /// list every one. `true` when Export was clicked. With no files left, it says so and offers no
 /// Export.
-fn exports_card(ui: &mut Ui, tools_scope: egui::Id, t: &Tokens, rows: &[String], n: usize) -> bool {
+fn exports_card(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Tokens, rows: &[String], n: usize) -> bool {
     let title = if rows.is_empty() { tr("Nothing to export") } else { tr("Ready to export") };
     let mut clicked = false;
     card_inner(ui, t, title, false, |ui| {
@@ -3021,23 +3351,33 @@ fn exports_card(ui: &mut Ui, tools_scope: egui::Id, t: &Tokens, rows: &[String],
         }
         if rows.len() > OFFER_ROWS {
             let open_id = tools_scope.with(("agent-offer-open", n));
+            let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
             let more = trf("+{count} more", &[("count", &(rows.len() - OFFER_ROWS))]);
-            let collapsing = egui::CollapsingHeader::new(RichText::new(more).font(regular(10.0)).color(t.text_secondary))
-                .id_salt(("agent-offer", n))
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt(("agent-offer-rest", n)).max_height(200.0).show(ui, |ui| {
-                        for line in &rows[OFFER_ROWS..] {
-                            offered_row(ui, t, line);
-                        }
-                    });
+            let label = format!("{} {more}", if open { "▾" } else { "▸" });
+            let resp = ui.add(
+                crate::controls::Action::new(RichText::new(label).font(regular(10.0)).color(t.text_secondary))
+                    .id(entry_id.with("offer-more"))
+                    .small()
+                    .frame(false),
+            );
+            a11y::disclosure(&resp, &more, open);
+            if resp.clicked() {
+                open = !open;
+                ui.data_mut(|d| d.insert_temp(open_id, open));
+            }
+            if open {
+                egui::ScrollArea::vertical().id_salt(("agent-offer-rest", n)).max_height(200.0).show(ui, |ui| {
+                    for line in &rows[OFFER_ROWS..] {
+                        offered_row(ui, t, line);
+                    }
                 });
-            ui.data_mut(|d| d.insert_temp(open_id, collapsing.body_returned.is_some()));
+            }
         }
         if rows.is_empty() {
             return;
         }
         ui.add_space(6.0);
-        clicked = primary_button(ui, t, tr("Export"));
+        clicked = primary_button_id(ui, t, entry_id.with("export"), tr("Export"));
         let notice = tr("Nothing is written until you export.");
         let resp = ui.caption(RichText::new(notice).font(regular(10.0)).color(t.text_secondary));
         a11y::label(&resp, notice);
@@ -3101,7 +3441,7 @@ fn note(ui: &mut Ui, t: &Tokens, text: &str) {
 
 /// A failed turn; `true` when the person asked to check the connection.
 /// A failed turn: `Some(true)` to try it again, `Some(false)` to check the connection.
-fn error_card(ui: &mut Ui, t: &Tokens, text: &str, can_retry: bool) -> Option<bool> {
+fn error_card(ui: &mut Ui, t: &Tokens, entry_id: egui::Id, text: &str, can_retry: bool) -> Option<bool> {
     let mut picked = None;
     inset(ui, |ui| {
         egui::Frame::NONE
@@ -3115,10 +3455,10 @@ fn error_card(ui: &mut Ui, t: &Tokens, text: &str, can_retry: bool) -> Option<bo
                 craft_ui::text::SelectableText::new(tr("Something went wrong"), text).role(craft_ui::style::TypeRole::Caption).multiline().show(ui);
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if can_retry && ui.compact_action(tr("Try again")).clicked() {
+                    if can_retry && ui.add(crate::controls::Action::new(tr("Try again")).id(entry_id.with("retry")).small().frame(false)).clicked() {
                         picked = Some(true);
                     }
-                    if ui.compact_action(tr("Check the connection")).clicked() {
+                    if ui.add(crate::controls::Action::new(tr("Check the connection")).id(entry_id.with("settings")).small().frame(false)).clicked() {
                         picked = Some(false);
                     }
                 });
@@ -3139,9 +3479,10 @@ fn icon_response(ui: &mut Ui, icon: icons::Icon, name: &str) -> egui::Response {
     resp.on_hover_text(name)
 }
 
-/// A small text button in the secondary colour (Copy, Edit).
-fn quiet_button(ui: &mut Ui, t: &Tokens, label: &str, hint: &str) -> bool {
-    let resp = ui.add(crate::controls::Action::new(RichText::new(label).font(regular(10.0)).color(t.text_tertiary)).small().frame(false));
+/// A small text button in the secondary colour (Copy, Edit) with an explicit widget ID so
+/// onscreen and offscreen AccessKit controls keep one stable identity.
+fn quiet_button_id(ui: &mut Ui, t: &Tokens, id: egui::Id, label: &str, hint: &str) -> bool {
+    let resp = ui.add(crate::controls::Action::new(RichText::new(label).font(regular(10.0)).color(t.text_tertiary)).id(id).small().frame(false));
     a11y::named_button(&resp, label);
     resp.on_hover_text(hint).clicked()
 }
@@ -3165,11 +3506,20 @@ enum ChipClick {
 
 /// A layer's chip: its icon and name; the × (when `removable`) takes it off the request.
 fn layer_chip(ui: &mut Ui, t: &Tokens, name: &str, icon: icons::Icon, removable: bool) -> ChipClick {
+    layer_chip_with(ui, t, None, name, icon, removable)
+}
+
+fn layer_chip_id(ui: &mut Ui, t: &Tokens, id: egui::Id, name: &str, icon: icons::Icon) -> ChipClick {
+    layer_chip_with(ui, t, Some(id), name, icon, false)
+}
+
+fn layer_chip_with(ui: &mut Ui, t: &Tokens, id: Option<egui::Id>, name: &str, icon: icons::Icon, removable: bool) -> ChipClick {
     let font = regular(10.5);
     let shown = widgets::elide_font(ui, name, 120.0, font.clone());
     let galley = ui.painter().layout_no_wrap(shown, font, t.text);
     let w = 6.0 + 12.0 + 4.0 + galley.size().x + if removable { 20.0 } else { 8.0 };
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
+    let (auto_id, rect) = ui.allocate_space(vec2(w, 22.0));
+    let resp = ui.interact(rect, id.unwrap_or(auto_id), Sense::click());
     let fill = if resp.hovered() { t.hover } else { t.panel };
     ui.painter().rect(rect, CornerRadius::same(6), fill, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
     icons::paint(ui.painter(), egui::Rect::from_center_size(pos2(rect.min.x + 12.0, rect.center().y), vec2(12.0, 12.0)), icon, t.icon_secondary);
@@ -3226,19 +3576,19 @@ fn image_name_chip(ui: &mut Ui, t: &Tokens, name: &str) {
 }
 
 /// What a request carried, above its bubble; the layer clicked, if any.
-fn refs_row(ui: &mut Ui, t: &Tokens, layers: &[LayerRef], images: &[String], skills: &[String]) -> Option<u64> {
+fn refs_row(ui: &mut Ui, t: &Tokens, entry_id: egui::Id, layers: &[LayerRef], images: &[String], skills: &[String]) -> Option<u64> {
     let mut clicked = None;
     inset(ui, |ui| {
         ui.with_layout(Layout::right_to_left(Align::Min).with_main_wrap(true), |ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-            for s in skills.iter().rev() {
-                let _ = layer_chip(ui, t, &format!("/{s}"), icons::Icon::Library, false);
+            for (idx, s) in skills.iter().enumerate().rev() {
+                let _ = layer_chip_id(ui, t, entry_id.with(("skill", idx)), &format!("/{s}"), icons::Icon::Library);
             }
             for img in images.iter().rev() {
                 image_name_chip(ui, t, img);
             }
-            for l in layers.iter().rev() {
-                if let ChipClick::Body = layer_chip(ui, t, &l.name, icons::Icon::Frame, false) {
+            for (idx, l) in layers.iter().enumerate().rev() {
+                if let ChipClick::Body = layer_chip_id(ui, t, entry_id.with(("layer", idx)), &l.name, icons::Icon::Frame) {
                     clicked = Some(l.id);
                 }
             }
@@ -5181,6 +5531,48 @@ mod tests {
         assert!(
             (after_copy_gap - expected_after_copy).abs() <= 2.5,
             "an assistant Copy button must be followed by 6 pt plus one item spacing ({expected_after_copy} pt), got {after_copy_gap} pt (copy1={copy1:?}, a2={a2:?})"
+        );
+    }
+
+    #[test]
+    fn accessible_long_chat_caches_markdown_and_skips_offscreen_text_shaping() {
+        let measure = |turns: usize| -> (usize, usize) {
+            let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+            let ctx = crate::framework::headless_context();
+            ctx.enable_accesskit();
+            crate::theme::apply(&ctx, Tokens::light());
+            for i in 0..turns {
+                app.chat.entries.push(Entry::User(format!("Prompt {i} requesting a responsive card layout.")));
+                app.chat.entries.push(Entry::Assistant(format!(
+                    "## Summary {i}\n\n- Adjusted **Card {i}** with `16px` padding.\n- Aligned typography cleanly.\n\n```css\n.card-{i} {{ padding: 16px; }}\n```"
+                )));
+                app.chat.entries.push(Entry::Stats { secs: 2, tokens: 120 + i as u64 });
+            }
+            // Warm up layout heights and parsed markdown cache.
+            let _ = chat_frame(&mut app, &ctx, 280.0, None, vec![]);
+            let _ = chat_frame(&mut app, &ctx, 280.0, None, vec![]);
+
+            MARKDOWN_PARSE_COUNT.with(|c| c.set(0));
+            let _ = crate::controls::take_caption_shape_count();
+            let (out, _) = chat_frame(&mut app, &ctx, 280.0, None, vec![]);
+            let parses = MARKDOWN_PARSE_COUNT.with(|c| c.get());
+            let shapes = crate::controls::take_caption_shape_count();
+            let tree = out.platform_output.accesskit_update.expect("AccessKit tree");
+            assert!(
+                tree.nodes.iter().any(|(_, n)| n.value().or(n.label()) == Some("Summary 0")),
+                "first offscreen assistant heading must remain in AccessKit"
+            );
+            (parses, shapes)
+        };
+
+        let (parses_short, shapes_short) = measure(40);
+        let (parses_long, shapes_long) = measure(200);
+        assert_eq!(parses_short, 0, "unchanged assistant answers must not re-parse markdown on subsequent accessible frames");
+        assert_eq!(parses_long, 0, "unchanged assistant answers must not re-parse markdown on subsequent accessible frames");
+        assert!(shapes_short > 0, "visible chat captions must still shape text");
+        assert!(
+            shapes_long <= shapes_short + 8,
+            "offscreen chat entries must skip text shaping on subsequent accessible frames: 40 turns={shapes_short}, 200 turns={shapes_long}"
         );
     }
 }

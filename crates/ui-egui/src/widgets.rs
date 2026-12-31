@@ -2063,14 +2063,25 @@ pub fn paint_swatch(painter: &egui::Painter, rect: Rect, paint: &figcraft_color:
 
 /// A small checkbox with label.
 pub fn checkbox(ui: &mut Ui, on: bool, label: &str) -> bool {
-    checkbox_tri(ui, Some(on), label)
+    checkbox_tri_in(ui, None, Some(on), label)
+}
+
+/// [`checkbox`] with an explicit widget `id` so virtualized offscreen controls keep the same ID
+/// when they scroll into view.
+pub(crate) fn checkbox_with_id(ui: &mut Ui, id: Id, on: bool, label: &str) -> bool {
+    checkbox_tri_in(ui, Some(id), Some(on), label)
 }
 
 /// A checkbox that can show a mixed state (`None`: a dash, for a setting that differs across a
 /// selection); returns whether it was clicked.
 pub fn checkbox_tri(ui: &mut Ui, state: Option<bool>, label: &str) -> bool {
+    checkbox_tri_in(ui, None, state, label)
+}
+
+fn checkbox_tri_in(ui: &mut Ui, id: Option<Id>, state: Option<bool>, label: &str) -> bool {
     let t = Tokens::get(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(200.0), FIELD_H), Sense::click());
+    let (auto_id, rect) = ui.allocate_space(vec2(ui.available_width().min(200.0), FIELD_H));
+    let resp = ui.interact(rect, id.unwrap_or(auto_id), Sense::click());
     a11y::checkbox_tri(&resp, label, state);
     let rtl = rtl(ui);
     let b = flip_rect(rtl, rect, Rect::from_min_size(pos2(rect.min.x, rect.center().y - 7.0), vec2(14.0, 14.0)));

@@ -63,15 +63,26 @@ fn single_line(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FIND_ELIDE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn elide_row_text(ui: &egui::Ui, s: &str, max_w: f32) -> String {
+    #[cfg(test)]
+    FIND_ELIDE_COUNT.with(|c| c.set(c.get() + 1));
+    crate::widgets::elide(ui, s, max_w)
+}
+
 /// `text` elided to `max_w`; when it doesn't fit, the context before the match goes first, so the
 /// match stays in view.
 fn shown_excerpt(ui: &egui::Ui, text: &str, at: usize, max_w: f32) -> String {
     let clean = single_line(text);
-    let whole = crate::widgets::elide(ui, &clean, max_w);
+    let whole = elide_row_text(ui, &clean, max_w);
     if whole == clean || at <= 1 {
         return whole;
     }
-    crate::widgets::elide(ui, &format!("…{}", clean.chars().skip(at).collect::<String>()), max_w)
+    elide_row_text(ui, &format!("…{}", clean.chars().skip(at).collect::<String>()), max_w)
 }
 
 /// The Find and replace window's fields and its results list.
@@ -256,25 +267,67 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
                 let list_id = ui.scope_id();
                 let vis_start = ((viewport.min.y / stride).floor().max(0.0) as usize).min(n);
                 let vis_end = ((viewport.max.y / stride).ceil().max(0.0) as usize + 1).min(n);
+                let mut picked_set = (f.picked.len() > 8).then(|| f.picked.iter().copied().collect::<std::collections::HashSet<_>>());
                 let mut focus = crate::controls::VirtualFocusPass::begin(ui, list_id.with("find_results_focus"));
                 for (k, r) in f.results.iter().enumerate() {
                     let y = content_rect.top() + k as f32 * stride;
                     let row_rect = egui::Rect::from_x_y_ranges(content_rect.x_range(), y..=(y + row_h));
+                    let in_view = (vis_start..vis_end).contains(&k);
                     let focused = focus.focused_row();
                     let live = accessible
-                        || (vis_start..vis_end).contains(&k)
+                        || in_view
                         || k == 0
                         || k + 1 == n
                         || focused.is_some_and(|cur| cur < n && k >= cur.saturating_sub(1) && k <= cur + 1);
                     if !live {
                         continue;
                     }
+                    let row_scope = list_id.with(("find-row", k));
+                    let check_id = row_scope.with("check");
+                    let action_id = row_scope.with("result");
+                    let is_picked = picked_set.as_ref().map_or_else(|| f.picked.contains(&r.id), |s| s.contains(&r.id));
                     let start_candidate = focus.begin_row(ui);
+                    if !in_view {
+                        // Keep offscreen matches live with identical IDs, states and actions
+                        // without measuring or shortening text outside the viewport.
+                        const PAGE_W: f32 = 90.0;
+                        let name_w = (row_rect.width() - PAGE_W).max(0.0);
+                        let top_rect = egui::Rect::from_min_size(row_rect.min, vec2(row_rect.width(), crate::widgets::FIELD_H));
+                        let name_rect = egui::Rect::from_min_size(top_rect.min, vec2(name_w.min(200.0), crate::widgets::FIELD_H));
+                        let page_rect =
+                            egui::Rect::from_min_size(egui::pos2(top_rect.min.x + name_w, top_rect.min.y), vec2(PAGE_W, crate::widgets::FIELD_H));
+                        let bottom_rect =
+                            egui::Rect::from_min_max(egui::pos2(row_rect.min.x, (top_rect.max.y + spacing_y).min(row_rect.max.y)), row_rect.max);
+                        let clean_name = single_line(&r.name);
+                        if r.field != "text" {
+                            let resp = ui.interact(name_rect, row_scope.with("name"), egui::Sense::hover());
+                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), clean_name.as_ref()));
+                        } else {
+                            let resp = ui.interact(name_rect, check_id, egui::Sense::click());
+                            crate::a11y::checkbox_tri(&resp, &clean_name, Some(is_picked));
+                            if resp.clicked() {
+                                toggle(&mut f.picked, r.id);
+                                if let Some(s) = &mut picked_set
+                                    && !s.remove(&r.id)
+                                {
+                                    s.insert(r.id);
+                                }
+                            }
+                        }
+                        let clean_page = single_line(&r.page_name);
+                        let page_resp = ui.interact(page_rect, row_scope.with("page"), egui::Sense::hover());
+                        page_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), clean_page.as_ref()));
+                        let full = r.describe();
+                        let row = ui.interact(bottom_rect, action_id, egui::Sense::click());
+                        crate::a11y::list_item(&row, &full, f.current == Some(k));
+                        if row.clicked() {
+                            go = Some(k);
+                        }
+                        focus.end_row(ui, k, start_candidate, row_rect);
+                        continue;
+                    }
                     ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .scope_id(list_id.with(("find-row", k)))
-                            .max_rect(row_rect)
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                        egui::UiBuilder::new().scope_id(row_scope).max_rect(row_rect).layout(egui::Layout::top_down(egui::Align::Min)),
                         |ui| {
                             ui.set_min_height(row_h);
                             // First line: the box that picks a text result for Replace (a name match has
@@ -283,22 +336,32 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
                                 const PAGE_W: f32 = 90.0;
                                 let name_w = ui.available_width() - PAGE_W;
                                 let clean_name = single_line(&r.name);
-                                let name = crate::widgets::elide(ui, &clean_name, name_w - 30.0);
+                                let name = elide_row_text(ui, &clean_name, name_w - 30.0);
                                 ui.allocate_ui(vec2(name_w, crate::widgets::FIELD_H), |ui| {
                                     if r.field != "text" {
                                         crate::widgets::label(ui, &name, t.text_secondary);
-                                    } else if crate::widgets::checkbox(ui, f.picked.contains(&r.id), &name) {
+                                    } else if crate::widgets::checkbox_with_id(ui, check_id, is_picked, &name) {
                                         toggle(&mut f.picked, r.id);
+                                        if let Some(s) = &mut picked_set
+                                            && !s.remove(&r.id)
+                                        {
+                                            s.insert(r.id);
+                                        }
                                     }
                                 });
                                 let clean_page = single_line(&r.page_name);
-                                crate::widgets::label(ui, &crate::widgets::elide(ui, &clean_page, PAGE_W), t.text_secondary);
+                                crate::widgets::label(ui, &elide_row_text(ui, &clean_page, PAGE_W), t.text_secondary);
                             });
                             // Second line: the matched text, which steps to the result.
                             let full = r.describe();
-                            let shown = shown_excerpt(ui, &r.text, r.at, ui.available_width() - 12.0);
+                            let max_w = (ui.available_width() - 2.0 * ui.spacing().button_padding.x).max(0.0);
+                            let shown = shown_excerpt(ui, &r.text, r.at, max_w);
                             let row = ui
-                                .add(crate::controls::Action::choice(f.current == Some(k), RichText::new(shown).font(regular(11.0))).truncate())
+                                .add(
+                                    crate::controls::Action::choice(f.current == Some(k), RichText::new(shown).font(regular(11.0)))
+                                        .id(action_id)
+                                        .truncate(),
+                                )
                                 .on_hover_text(&full);
                             crate::a11y::list_item(&row, &full, f.current == Some(k));
                             if row.clicked() {
@@ -579,5 +642,122 @@ mod tests {
         }
         backward.reverse();
         assert_eq!(backward, forward, "Shift+Tab must revisit every virtualized Find row in reverse");
+    }
+
+    #[test]
+    fn long_find_result_is_shortened_once_with_a_single_tooltip() {
+        for (at, prefix) in [(0usize, "A very long matched"), (35usize, "…")] {
+            let (mut h, _) = crate::live_tests::Harness::new();
+            let doc_scope = scope(&h.app);
+            let long_text = "A very long matched paragraph inside Find and replace that overflows the dialog row width by plenty of characters and ends with a distinct tail";
+            let result = FindResult {
+                id: NodeId(300),
+                page: None,
+                name: "Headline".into(),
+                page_name: "Page 1".into(),
+                field: "text".into(),
+                text: long_text.into(),
+                at,
+            };
+            let full = result.describe();
+            h.app.ui.find =
+                Some(FindUi { find: "long".into(), searched: "long".into(), scope: doc_scope, results: vec![result], ..FindUi::default() });
+            h.frames(4);
+
+            let idle_shapes = crate::live_tests::flat(&h.frame_output(vec![]).shapes);
+            let row_shape = idle_shapes
+                .iter()
+                .find_map(|s| match s {
+                    egui::Shape::Text(t) if t.galley.text().starts_with(prefix) && t.galley.text().ends_with('…') => Some(t),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("painted Find result excerpt for at={at}"));
+            let shown = row_shape.galley.text().to_owned();
+            assert!(!shown.ends_with("……"), "at={at}: excerpt must only be shortened once: {shown:?}");
+            assert!(!row_shape.galley.elided, "at={at}: Action must not truncate the already-shortened Find excerpt a second time: {shown:?}");
+
+            let row_center = row_shape.pos + row_shape.galley.size() * 0.5;
+            h.frame(vec![egui::Event::PointerMoved(row_center)]);
+            h.skip(1.5);
+            h.frames(2);
+            let hovered_shapes = crate::live_tests::flat(&h.frame_output(vec![]).shapes);
+            let shown_count = hovered_shapes.iter().filter(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == shown)).count();
+            let full_count = hovered_shapes.iter().filter(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == full)).count();
+            assert_eq!(full_count, 1, "at={at}: hovering the long Find result must show the full-text tooltip once");
+            assert_eq!(shown_count, 1, "at={at}: hovering must not show a second tooltip with the shortened text");
+        }
+    }
+
+    #[test]
+    fn accessible_find_results_skip_offscreen_shortening_and_keep_stable_ids() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, Role as AkRole, TreeId};
+
+        let make_results = |count: u64| -> Vec<FindResult> {
+            (0..count)
+                .map(|i| FindResult {
+                    id: NodeId(500 + i),
+                    page: None,
+                    name: format!("Very long layer name number {i} that needs shortening when painted"),
+                    page_name: format!("Design page number {i} with a long title"),
+                    field: "text".into(),
+                    text: format!("Matched body text number {i} with plenty of trailing words so elision would do real work"),
+                    at: 12,
+                })
+                .collect()
+        };
+        let measure_elide_calls = |count: u64| -> (usize, crate::live_tests::Harness, Vec<FindResult>) {
+            let (mut h, _) = crate::live_tests::Harness::new();
+            h.ctx.enable_accesskit();
+            let doc_scope = scope(&h.app);
+            let results = make_results(count);
+            h.app.ui.find =
+                Some(FindUi { find: "Matched".into(), searched: "Matched".into(), scope: doc_scope, results: results.clone(), ..FindUi::default() });
+            h.frames(4);
+            FIND_ELIDE_COUNT.with(|c| c.set(0));
+            let _ = h.frame_output(vec![]);
+            let calls = FIND_ELIDE_COUNT.with(|c| c.get());
+            (calls, h, results)
+        };
+
+        let (small_calls, _, _) = measure_elide_calls(40);
+        let (large_calls, mut h, results) = measure_elide_calls(400);
+        assert!(small_calls > 0, "visible rows must still shorten their text");
+        assert_eq!(
+            large_calls, small_calls,
+            "offscreen Find rows must not repeat text shortening as total results grow: 40 rows={small_calls}, 400 rows={large_calls}"
+        );
+
+        // Offscreen controls keep their exact NodeId when focused and scrolled into view, and stay activatable.
+        let target = &results[320];
+        let target_desc = target.describe();
+        let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let (opt_id, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == AkRole::ListBoxOption && n.label() == Some(target_desc.as_str()))
+            .expect("offscreen option 320");
+        let (check_id, _) =
+            tree.nodes.iter().find(|(_, n)| n.role() == AkRole::CheckBox && n.label() == Some(target.name.as_str())).expect("offscreen checkbox 320");
+
+        h.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: AkAction::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *check_id,
+            data: None,
+        })]);
+        assert!(h.app.ui.find.as_ref().unwrap().picked.contains(&target.id), "offscreen checkbox must remain activatable");
+
+        h.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: AkAction::Focus,
+            target_tree: TreeId::ROOT,
+            target_node: *opt_id,
+            data: None,
+        })]);
+        for _ in 0..20 {
+            h.skip(0.1);
+            h.frames(1);
+        }
+        let revealed = h.frame_output(vec![]).platform_output.accesskit_update.expect("revealed tree");
+        assert_eq!(revealed.focus, *opt_id, "focusing an offscreen Find row must keep the same AccessKit NodeId after scrolling into view");
     }
 }

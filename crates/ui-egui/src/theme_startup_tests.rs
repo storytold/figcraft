@@ -7,7 +7,7 @@ use serde_json::json;
 use crate::{FigApp, NoServices, Services, theme::Tokens};
 
 fn frame(ctx: &Context, app: &mut FigApp, system: Option<Theme>) {
-    app.before_input(ctx);
+    app.before_input_with_system_theme(ctx, system);
     let mut output = ctx.run_ui(RawInput { system_theme: system, ..Default::default() }, |ui| app.ui(ui));
     output.textures_delta.clear();
 }
@@ -69,9 +69,46 @@ fn system_theme_changes_apply_in_the_same_frame() {
     let ctx = crate::framework::headless_context();
     let mut app = FigApp::new(Session::empty(), Box::new(NoServices));
     app.session.execute("view.themeSystem", &json!({})).unwrap();
+    let mut value = 16.0_f64;
     for os in [Theme::Dark, Theme::Light, Theme::Dark] {
-        frame(&ctx, &mut app, Some(os));
-        assert_eq!(Tokens::get(&ctx).dark, os == Theme::Dark);
+        let mut mode = None;
+        let mut field_rect = egui::Rect::NOTHING;
+        app.before_input_with_system_theme(&ctx, Some(os));
+        let input = RawInput {
+            system_theme: Some(os),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            app.ui(ui);
+            mode = Some(craft_ui::runtime::env::Env::of(ui).view().mode());
+            egui::Area::new(egui::Id::unique("system_theme_probe_field"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(20.0, 20.0))
+                .fade_in(false)
+                .show(ui.ctx(), |ui| {
+                    field_rect = crate::controls::number(ui, "Spacing", &mut value, 1.0..=100.0, 1.0).rect;
+                });
+        });
+        output.textures_delta.clear();
+        let dark = os == Theme::Dark;
+        let expected_mode = if dark { craft_theme::Mode::Dark } else { craft_theme::Mode::Light };
+        let expected_field = if dark { Tokens::dark().field } else { Tokens::light().field };
+        let stale_field = if dark { Tokens::light().field } else { Tokens::dark().field };
+        assert_eq!(Tokens::get(&ctx).dark, dark);
+        assert_eq!(mode, Some(expected_mode), "framework mode must match {os:?} on the very same frame");
+        let shapes = crate::live_tests::flat(&output.shapes);
+        let fills: Vec<egui::Color32> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) if r.rect.contains(field_rect.center()) && r.rect.height() <= 32.0 && r.fill != egui::Color32::TRANSPARENT => {
+                    Some(r.fill)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(fills.contains(&expected_field), "shared Craft field must paint {os:?} fill {expected_field:?} on the same frame, got {fills:?}");
+        assert!(!fills.contains(&stale_field), "shared Craft field must not paint stale fill {stale_field:?} on {os:?} frame, got {fills:?}");
         assert_eq!(app.session.prefs.theme, "system");
     }
 }

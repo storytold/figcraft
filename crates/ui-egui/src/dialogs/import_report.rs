@@ -190,16 +190,7 @@ fn notes_fingerprint(report: &Report) -> u64 {
     report.uid.hash(&mut h);
     report.name.hash(&mut h);
     report.note_count.hash(&mut h);
-    report.shown.len().hash(&mut h);
-    if let Some(first) = report.shown.first() {
-        first.hash(&mut h);
-    }
-    if let Some(mid) = report.shown.get(report.shown.len() / 2) {
-        mid.hash(&mut h);
-    }
-    if let Some(last) = report.shown.last() {
-        last.hash(&mut h);
-    }
+    report.shown.hash(&mut h);
     h.finish()
 }
 
@@ -434,5 +425,40 @@ mod tests {
         for warning in &warnings {
             assert!(label_values.contains(&warning.as_str()), "offscreen compatibility warning {warning:?} must be discoverable in AccessKit");
         }
+    }
+
+    #[test]
+    fn import_report_invalidates_cached_heights_when_an_interior_note_changes() {
+        use egui::accesskit::Role as AkRole;
+
+        let mut first: Vec<String> = (0..40).map(|i| format!("Export warning {i}")).collect();
+        let (mut h, _) = crate::live_tests::Harness::new();
+        h.ctx.enable_accesskit();
+        capture_export(&mut h.app, "report.fig", &json!({"warnings": first}));
+        h.frames(4);
+
+        let last_note_y = |h: &mut crate::live_tests::Harness| -> f64 {
+            let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+            tree.nodes
+                .iter()
+                .find(|(_, n)| n.role() == AkRole::Label && n.value().or(n.label()) == Some("Export warning 39"))
+                .expect("last export warning")
+                .1
+                .bounds()
+                .expect("last warning bounds")
+                .y0
+        };
+        let y_before = last_note_y(&mut h);
+
+        // Replace with a second report of the same file, same count, and identical first/middle/last
+        // notes, changing only an offscreen interior note (#25) to wrap onto several lines.
+        first[25] = "Export warning 25 ".repeat(24);
+        capture_export(&mut h.app, "report.fig", &json!({"warnings": first}));
+        h.frames(2);
+        let y_after = last_note_y(&mut h);
+        assert!(
+            y_after > y_before + 20.0,
+            "a longer interior note must invalidate cached row heights immediately instead of reusing the earlier report's heights: before={y_before}, after={y_after}"
+        );
     }
 }

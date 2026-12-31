@@ -149,9 +149,16 @@ fn intern_claims(claims: Vec<Chord>) -> &'static [Chord] {
 impl FigApp {
     /// The framework's part of `App::raw_input_hook`, once per frame before the first pass: takes what the runtime
     /// gathered since the last frame and gives the coming passes the root values (theme mode, interface scale and
-    /// direction).
+    /// direction). Call [`Self::before_input_with_system_theme`] from `raw_input_hook` so `raw_input.system_theme`
+    /// applies in the same frame before egui ingests it.
     pub fn before_input(&mut self, ctx: &egui::Context) {
-        embed::before_input(ctx, |output| self.frame_input(ctx, output));
+        self.before_input_with_system_theme(ctx, None);
+    }
+
+    /// Like [`Self::before_input`], preferring `system_theme` (from `raw_input.system_theme`) so system theme
+    /// changes and dark-mode startup reach shared Craft controls on the very same frame.
+    pub fn before_input_with_system_theme(&mut self, ctx: &egui::Context, system_theme: Option<egui::Theme>) {
+        embed::before_input(ctx, |output| self.frame_input(ctx, system_theme, output));
     }
 
     /// The root values of this frame. FigCraft registers no commands with the runtime and lets it toggle no chrome, so
@@ -159,8 +166,8 @@ impl FigApp {
     /// ([`crate::ui_scale::plan`], recorded by its last pass): the runtime is the one writer of egui's zoom factor. A
     /// Ctrl+wheel stays a wheel event: FigCraft's canvas reads it itself (Preferences ▸ Scroll wheel zoom swaps it with
     /// the plain wheel).
-    fn frame_input(&mut self, ctx: &egui::Context, _output: FrameOutput) -> FrameInput {
-        self.ui.dark = self.resolve_dark(ctx);
+    fn frame_input(&mut self, ctx: &egui::Context, system_theme: Option<egui::Theme>, _output: FrameOutput) -> FrameInput {
+        self.ui.dark = self.resolve_dark_for(ctx, system_theme);
         let direction = if self.ui.mirrored { craft_i18n::Direction::Rtl } else { craft_i18n::Direction::Ltr };
         let root = crate::controls::palette::environment(ctx, self.ui.dark, crate::theme::accent_color(&self.session.prefs.accent))
             .scale(Scale::new(self.ui.ui_scale.zoom))
@@ -168,6 +175,18 @@ impl FigApp {
             .pointer_scoped_field_wheel(true)
             .ctrl_wheel_pinch(false);
         FrameInput::new(root).commands(CommandInput::new().overrides(command_overrides())).host(Arc::clone(&self.framework_host))
+    }
+
+    /// Resolves dark mode before egui applies `raw_input.system_theme`, preferring `system_theme` over the previous
+    /// frame's `ctx.system_theme()` when the theme preference follows the system.
+    fn resolve_dark_for(&self, ctx: &egui::Context, system_theme: Option<egui::Theme>) -> bool {
+        match self.session.prefs.theme.as_str() {
+            "dark" => true,
+            "system" => {
+                system_theme.or_else(|| ctx.system_theme()).map(|t| t == egui::Theme::Dark).or_else(|| self.services.system_dark()).unwrap_or(false)
+            }
+            _ => false,
+        }
     }
 
     /// The framework's part of `App::logic`, last, after FigCraft's own logic: the main window's close path, decided
