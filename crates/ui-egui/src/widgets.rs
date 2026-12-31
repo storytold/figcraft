@@ -1254,7 +1254,6 @@ pub fn forget_field_draft(ctx: &egui::Context, id: Id) {
         d.remove::<Option<f64>>(id.with("adopt"));
         d.remove::<String>(id.with("owner_text"));
         d.remove::<bool>(id.with("selectall"));
-        d.remove::<bool>(id.with("cmdstart"));
         d.remove::<bool>(id.with("edited"));
     });
 }
