@@ -1288,7 +1288,7 @@ fn the_colour_picker_reads_from_the_right_when_mirrored() {
     let (_, ltr) = placed_in(&mut english, crate::colorpicker::window_id());
     let mut arabic = picker_ui(true, false);
     let (rect, rtl) = placed_in(&mut arabic, crate::colorpicker::window_id());
-    for label in ["Solid", "Gradient", "Image", "Pattern", "Blend mode", "Pick color (I)", "Hex"] {
+    for label in ["Solid", "Gradient", "Image", "Pattern", "Blend mode: Normal", "Pick color (I)", "Hex"] {
         span_of(&ltr, label);
     }
     assert_mirrored(&rtl, &ltr);

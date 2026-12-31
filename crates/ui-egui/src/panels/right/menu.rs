@@ -16,11 +16,15 @@ pub(crate) fn menu_style(s: &mut egui::Style) {
 }
 
 /// The blend modes as menu items in groups (pass-through only for layers); the one picked. Each
-/// row `preview`s its mode on the canvas while hovered.
-pub fn blend_menu(ui: &mut Ui, with_pass_through: bool, mut preview: impl FnMut(BlendMode)) -> Option<BlendMode> {
+/// row `preview`s its mode on the canvas while hovered, and `current` (when known) is marked with
+/// a check.
+pub fn blend_menu(ui: &mut Ui, with_pass_through: bool, current: Option<BlendMode>, mut preview: impl FnMut(BlendMode)) -> Option<BlendMode> {
     let mut picked = None;
     for b in BlendMode::ALL.into_iter().filter(|b| with_pass_through || *b != BlendMode::PassThrough) {
-        let resp = menu_row(ui, tr(b.label()), "", 0.0, |_, _, _| {});
+        let on = current.map(|c| c == b);
+        let label = tr(b.label());
+        let resp = menu_row(ui, &format!("{}{label}", if on == Some(true) { "✓ " } else { "    " }), "", 0.0, |_, _, _| {});
+        a11y::menu_item(&resp, label, "", on);
         if resp.hovered() {
             preview(b);
         }

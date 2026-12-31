@@ -129,7 +129,7 @@ fn enter_toggles_contrast_twice_without_moving_focus() {
 fn contrast_toggle_sits_to_the_right_of_blend_mode_and_details_above_sv_square() {
     let mut u = picker_on_grey_text(None, None);
     let all = nodes(&mut u);
-    let blend = all.iter().find(|n| n.label() == Some("Blend mode")).expect("Blend mode button").bounds().unwrap();
+    let blend = all.iter().find(|n| n.label() == Some("Blend mode: Normal")).expect("Blend mode button").bounds().unwrap();
     let contrast = all.iter().find(|n| n.label() == Some("Contrast")).expect("Contrast toggle").bounds().unwrap();
     assert!((contrast.y0 - blend.y0).abs() <= 2.0, "Contrast shares the tab row with Blend mode");
     assert!(contrast.x0 > blend.x0, "Contrast sits to the right of Blend mode");
