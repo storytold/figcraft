@@ -25,10 +25,19 @@ pub fn payload(provider: &Provider, system: &str, messages: &[Message], tools: &
     if let Some(limit) = provider.output_limit {
         body["max_tokens"] = json!(limit.max(1));
     }
-    if let Some(effort) = provider.effective_reasoning(&provider.model).and_then(crate::config::Reasoning::effort) {
+    let tools = crate::neutral::openai_tools(tools);
+    let effort = provider.effective_reasoning(&provider.model).and_then(|r| {
+        r.effort().or_else(|| {
+            // Direct DeepSeek models default to thinking enabled when `reasoning_effort` is
+            // omitted, and return 400 on subsequent tool turns unless streamed `reasoning_content`
+            // is replayed; until the adapter preserves `reasoning_content`, tool-bearing `Auto`
+            // requests disable thinking with `"none"`.
+            (r == crate::config::Reasoning::Auto && !tools.is_empty() && provider.is_direct_deepseek()).then_some("none")
+        })
+    });
+    if let Some(effort) = effort {
         body["reasoning_effort"] = json!(effort);
     }
-    let tools = crate::neutral::openai_tools(tools);
     if !tools.is_empty() {
         body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
@@ -405,6 +414,51 @@ mod tests {
         assert_eq!(payload(&p, "s", &messages, &tools).get("reasoning_effort").and_then(Value::as_str), Some("high"));
         p.reasoning = Reasoning::Off;
         assert!(payload(&p, "s", &messages, &tools).get("reasoning_effort").is_none(), "gpt-5-mini must omit unsupported none");
+    }
+
+    #[test]
+    fn direct_deepseek_tool_requests_never_send_thinking_efforts() {
+        use crate::config::Reasoning;
+        let messages = vec![Message::user_text("hi")];
+        let tools = tool();
+        let mut static_p = Provider::new("DeepSeek", ApiKind::OpenAiCompletions, "https://api.deepseek.com/v1");
+        let mut catalog_p = static_p.clone();
+        for model in ["deepseek-flash", "deepseek-v4-pro", "deepseek-v3.2"] {
+            catalog_p.model_efforts.insert(model.into(), vec![Reasoning::Auto, Reasoning::Off, Reasoning::Low, Reasoning::High]);
+        }
+        for model in ["deepseek-reasoner", "deepseek-r1"] {
+            catalog_p.model_efforts.insert(model.into(), vec![Reasoning::Auto, Reasoning::Low, Reasoning::High]);
+        }
+        for p in [&mut static_p, &mut catalog_p] {
+            for model in ["deepseek-flash", "deepseek-v4-pro", "deepseek-v3.2"] {
+                p.model = model.into();
+                for level in Reasoning::CHOICES {
+                    p.reasoning = *level;
+                    assert_eq!(
+                        payload(p, "s", &messages, &tools).get("reasoning_effort").and_then(Value::as_str),
+                        Some("none"),
+                        "{model} {level:?} with tools must send none"
+                    );
+                }
+            }
+            p.model = "deepseek-flash".into();
+            p.reasoning = Reasoning::Auto;
+            assert!(payload(p, "s", &messages, &[]).get("reasoning_effort").is_none(), "tool-less Auto omits reasoning_effort");
+            p.reasoning = Reasoning::Off;
+            assert_eq!(payload(p, "s", &messages, &[]).get("reasoning_effort").and_then(Value::as_str), Some("none"));
+            for model in ["deepseek-reasoner", "deepseek-r1", "deepseek-chat"] {
+                p.model = model.into();
+                for req_tools in [tools.as_slice(), &[]] {
+                    for level in Reasoning::CHOICES {
+                        p.reasoning = *level;
+                        assert!(
+                            payload(p, "s", &messages, req_tools).get("reasoning_effort").is_none(),
+                            "{model} {level:?} must omit reasoning_effort"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

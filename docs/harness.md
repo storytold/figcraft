@@ -506,7 +506,18 @@ Completions function tools require `"none"`; Responses-API-only and Responses-on
 `o1-pro`, `o3-pro`, and `*-deep-research`) stay direct model items with no effort submenu because
 FigCraft sends turns to `/chat/completions`; and pre-5.4 Chat Completions models (`gpt-5.1`–`5.3`
 with Auto through High; base `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `o1`, `o3`, and `o4-mini` with
-Auto, Low, Medium and High) keep their supported levels. On non-direct OpenAI-compatible gateways,
+Auto, Low, Medium and High) keep their supported levels. On direct DeepSeek (`api.deepseek.com`
+and regional `*.api.deepseek.com`) and for DeepSeek's `effort.supported_levels` catalog entries,
+choices are restricted to Auto and None when the model supports disabling thinking, and direct
+model items with no effort submenu for mandatory-thinking models (`deepseek-reasoner`,
+`deepseek-r1`), because DeepSeek requires replaying streamed `reasoning_content` on subsequent
+assistant tool-call messages while thinking is active and FigCraft's OpenAI Chat Completions
+adapter currently discards it. For those direct DeepSeek models that support disabling thinking,
+tool-bearing `Auto` requests (`api.deepseek.com` / `*.api.deepseek.com`) also send
+`reasoning_effort: "none"` (while tool-less requests omit it) so multi-turn agent tool calls
+succeed without `reasoning_content` replay; `deepseek-reasoner`, `deepseek-r1`, and `deepseek-chat`
+omit `reasoning_effort` at every effort level, including tool-bearing `Auto` requests. On
+non-direct OpenAI-compatible gateways,
 DeepSeek V4 / Flash omit Medium (a compatibility alias for High), offering Auto, None, Low and
 High; Auto, None, Low, Medium and High apply to `gpt-5.1+`, `gpt-6-sol`, `gpt-6-luna`,
 `gpt-6.1-terra`, `deepseek-v3.2`, `qwen3`, `kimi-k3`, `glm-5`, `gemini-2.5` Flash, and

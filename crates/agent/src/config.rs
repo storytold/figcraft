@@ -275,6 +275,11 @@ impl Provider {
     ///   `o3-pro`, and `*-deep-research`); `Reasoning::CHOICES` for `gpt-5.1`–`5.3`; and
     ///   `Reasoning::CHOICES_NO_OFF` for base `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `o1`, `o3`, and
     ///   `o4-mini`.
+    /// - Direct DeepSeek (`api.deepseek.com` / `*.api.deepseek.com`): clamped to
+    ///   `Reasoning::CHOICES_OFF_ONLY` when the model supports disabling thinking (`"none"`), and
+    ///   `&[]` otherwise (including mandatory-thinking `deepseek-reasoner` / `deepseek-r1`),
+    ///   because DeepSeek requires replaying streamed `reasoning_content` across tool-call turns
+    ///   while thinking is active and the OpenAI Chat Completions adapter discards it.
     /// - Non-direct OpenAI-compatible gateways: `Reasoning::CHOICES_NO_MEDIUM` for DeepSeek V4 /
     ///   Flash (where `"medium"` is an alias for `"high"`), `Reasoning::CHOICES` for `gpt-5.1+`,
     ///   `gpt-6-sol`, `gpt-6-luna`, `gpt-6.1-terra`, `deepseek-v3.2`, `qwen3`, `kimi-k3`, `glm-5`,
@@ -297,10 +302,12 @@ impl Provider {
         if trimmed.is_empty() {
             return &[];
         }
+        let direct_deepseek = is_direct_deepseek(&self.base_url);
         if let Some(choices) = self.model_efforts.get(trimmed) {
-            return choices.as_slice();
+            return if direct_deepseek { clamp_off_only(choices) } else { choices.as_slice() };
         }
-        model_thinking_fallback(trimmed, is_direct_openai(&self.base_url))
+        let choices = model_thinking_fallback(trimmed, is_direct_openai(&self.base_url));
+        if direct_deepseek { clamp_off_only(choices) } else { choices }
     }
 
     /// The active reasoning effort for `model_id`, or `None` when `model_id` has no configurable
@@ -312,6 +319,12 @@ impl Provider {
             return None;
         }
         if choices.contains(&self.reasoning) { Some(self.reasoning) } else { Some(Reasoning::Auto) }
+    }
+
+    /// Whether this connection targets DeepSeek's own API host (`api.deepseek.com` or regional
+    /// `*.api.deepseek.com`).
+    pub(crate) fn is_direct_deepseek(&self) -> bool {
+        is_direct_deepseek(&self.base_url)
     }
 
     /// A connection to the preset, with its model filled in later by [`pick_model`].
@@ -384,7 +397,7 @@ fn claude_openai_compat_choices(base: &str) -> &'static [Reasoning] {
     &[]
 }
 
-fn is_direct_openai(base_url: &str) -> bool {
+fn host_matches(base_url: &str, domain: &str) -> bool {
     let trimmed = base_url.trim();
     let after_scheme = trimmed
         .split_once("://")
@@ -393,7 +406,19 @@ fn is_direct_openai(base_url: &str) -> bool {
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or(after_scheme);
     let hostport = authority.rsplit('@').next().unwrap_or(authority);
     let host = hostport.split(':').next().unwrap_or(hostport).trim_end_matches('.').to_ascii_lowercase();
-    host == "api.openai.com" || host.ends_with(".api.openai.com")
+    host == domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn is_direct_openai(base_url: &str) -> bool {
+    host_matches(base_url, "api.openai.com")
+}
+
+fn is_direct_deepseek(base_url: &str) -> bool {
+    host_matches(base_url, "api.deepseek.com")
+}
+
+fn clamp_off_only(choices: &[Reasoning]) -> &'static [Reasoning] {
+    if choices.contains(&Reasoning::Off) { Reasoning::CHOICES_OFF_ONLY } else { &[] }
 }
 
 fn gpt5_model_choices(rest: &str, has_prefix: &dyn Fn(&str) -> bool, direct_openai: bool) -> Option<&'static [Reasoning]> {
@@ -1015,6 +1040,43 @@ mod tests {
             for model in ["gpt-6.2-sol", "gpt-6.3-astra"] {
                 assert_eq!(p.model_thinking_choices(model), Reasoning::CHOICES_NO_OFF, "{base_url} {model}");
             }
+        }
+    }
+
+    #[test]
+    fn direct_deepseek_restricts_efforts_to_tool_safe_none() {
+        let preset = PRESETS.iter().find(|p| p.name == "DeepSeek");
+        assert!(preset.is_some(), "DeepSeek preset missing");
+        let Some(preset) = preset else { return };
+        for base_url in [preset.base_url, "https://cn.api.deepseek.com/v1"] {
+            let mut p = Provider::new("DeepSeek", ApiKind::OpenAiCompletions, base_url);
+            for model in ["deepseek-flash", "deepseek-v4-pro", "deepseek-v3.2"] {
+                assert_eq!(p.model_thinking_choices(model), Reasoning::CHOICES_OFF_ONLY, "{base_url} {model}");
+                p.reasoning = Reasoning::Off;
+                assert_eq!(p.effective_reasoning(model), Some(Reasoning::Off), "{base_url} {model} Off");
+                for level in [Reasoning::Low, Reasoning::Medium, Reasoning::High] {
+                    p.reasoning = level;
+                    assert_eq!(p.effective_reasoning(model), Some(Reasoning::Auto), "{base_url} {model} {level:?}");
+                }
+            }
+            for model in ["deepseek-reasoner", "deepseek-r1", "deepseek-chat"] {
+                assert!(p.model_thinking_choices(model).is_empty(), "{base_url} {model}");
+                assert_eq!(p.effective_reasoning(model), None, "{base_url} {model}");
+            }
+            // Stale persisted catalog entries on direct DeepSeek are clamped too.
+            p.model_efforts.insert("deepseek-flash".into(), vec![Reasoning::Auto, Reasoning::Off, Reasoning::Low, Reasoning::High]);
+            p.model_efforts.insert("deepseek-custom-thinking".into(), vec![Reasoning::Auto, Reasoning::Low, Reasoning::High]);
+            assert_eq!(p.model_thinking_choices("deepseek-flash"), Reasoning::CHOICES_OFF_ONLY, "{base_url} stale flash");
+            assert!(p.model_thinking_choices("deepseek-custom-thinking").is_empty(), "{base_url} stale mandatory");
+        }
+        // Non-direct and lookalike hosts keep gateway heuristics.
+        for base_url in ["https://openrouter.ai/api/v1", "https://fakeapi.deepseek.com/v1", "https://api.deepseek.com.evil.test/v1"] {
+            let p = Provider::new("Gateway", ApiKind::OpenAiCompletions, base_url);
+            for model in ["deepseek-flash", "deepseek-v4-pro"] {
+                assert_eq!(p.model_thinking_choices(model), Reasoning::CHOICES_NO_MEDIUM, "{base_url} {model}");
+            }
+            assert_eq!(p.model_thinking_choices("deepseek-reasoner"), Reasoning::CHOICES_NO_OFF, "{base_url} reasoner");
+            assert_eq!(p.model_thinking_choices("deepseek-v3.2"), Reasoning::CHOICES, "{base_url} v3.2");
         }
     }
 

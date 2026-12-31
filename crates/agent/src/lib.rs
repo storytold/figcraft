@@ -423,22 +423,22 @@ fn deepseek_efforts(entry: &Value) -> Option<Vec<config::Reasoning>> {
     let Some(levels) = effort.get("supported_levels").and_then(Value::as_array) else {
         return Some(Vec::new());
     };
-    let has = |name: &str| levels.iter().any(|v| v.as_str() == Some(name));
-    let mut matched = Vec::new();
-    for (name, level) in [("low", Reasoning::Low), ("medium", Reasoning::Medium), ("high", Reasoning::High)] {
-        if has(name) {
-            matched.push(level);
-        }
-    }
-    if matched.is_empty() && !has("none") {
+    let id = entry.get("id").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    let bare = id.rsplit('/').next().unwrap_or(&id);
+    let base = bare.split(':').next().unwrap_or(bare);
+    let has_prefix = |p: &str| base.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '.', '_']));
+    // Mandatory-thinking models cannot disable thinking for tool calls.
+    if has_prefix("deepseek-reasoner") || has_prefix("deepseek-r1") {
         return Some(Vec::new());
     }
-    // DeepSeek's `supported_levels` lists thinking-enabled levels and omits `"none"` (thinking off).
-    let mut choices = Vec::with_capacity(matched.len() + 2);
-    choices.push(Reasoning::Auto);
-    choices.push(Reasoning::Off);
-    choices.extend(matched);
-    Some(choices)
+    if !levels.iter().any(|v| matches!(v.as_str(), Some("none" | "low" | "medium" | "high" | "max"))) {
+        return Some(Vec::new());
+    }
+    // DeepSeek requires returning streamed `reasoning_content` on subsequent assistant tool-call
+    // messages while thinking mode is active (400 if omitted). FigCraft's OpenAI Chat Completions
+    // adapter currently discards `reasoning_content`, so only `None` (`"none"`, thinking disabled)
+    // works across multi-turn agent tool calls.
+    Some(Reasoning::CHOICES_OFF_ONLY.to_vec())
 }
 
 fn opencode_efforts(entry: &Value) -> Option<Vec<config::Reasoning>> {
@@ -673,26 +673,33 @@ mod model_catalog_tests {
     }
 
     #[test]
-    fn catalog_in_reads_deepseek_supported_levels_and_clamps_medium() {
+    fn catalog_in_restricts_deepseek_efforts_to_tool_safe_none() {
         let list = json!({"data": [
             {"id": "deepseek-flash", "effort": {"supported_levels": ["low", "high", "max"], "default_level": "high"}},
             {"id": "deepseek-v4-pro", "effort": {"supported_levels": ["low", "high", "max"], "default_level": "high"}},
             {"id": "deepseek-high-only", "effort": {"supported_levels": ["high", "max"]}},
+            {"id": "deepseek-reasoner", "effort": {"supported_levels": ["low", "high"]}},
             {"id": "deepseek-none", "effort": {"supported_levels": []}},
         ]});
         let catalog = catalog_in(&list, ApiKind::OpenAiCompletions);
         assert!(catalog.is_ok(), "expected valid deepseek catalog: {catalog:?}");
         let Ok(catalog) = catalog else { return };
-        assert_eq!(catalog.efforts.get("deepseek-flash").map(Vec::as_slice), Some(Reasoning::CHOICES_NO_MEDIUM));
-        assert_eq!(catalog.efforts.get("deepseek-v4-pro").map(Vec::as_slice), Some(Reasoning::CHOICES_NO_MEDIUM));
-        assert_eq!(catalog.efforts.get("deepseek-high-only").map(Vec::as_slice), Some(&[Reasoning::Auto, Reasoning::Off, Reasoning::High][..]));
+        assert_eq!(catalog.efforts.get("deepseek-flash").map(Vec::as_slice), Some(Reasoning::CHOICES_OFF_ONLY));
+        assert_eq!(catalog.efforts.get("deepseek-v4-pro").map(Vec::as_slice), Some(Reasoning::CHOICES_OFF_ONLY));
+        assert_eq!(catalog.efforts.get("deepseek-high-only").map(Vec::as_slice), Some(Reasoning::CHOICES_OFF_ONLY));
+        assert_eq!(catalog.efforts.get("deepseek-reasoner").map(Vec::as_slice), Some(&[][..]));
         assert_eq!(catalog.efforts.get("deepseek-none").map(Vec::as_slice), Some(&[][..]));
 
         let mut p = super::Provider::new("DeepSeek", ApiKind::OpenAiCompletions, "https://api.deepseek.com/v1");
         p.models = catalog.models;
         p.model_efforts = catalog.efforts;
-        p.reasoning = Reasoning::Medium;
-        assert_eq!(p.effective_reasoning("deepseek-flash"), Some(Reasoning::Auto));
+        for level in [Reasoning::High, Reasoning::Low, Reasoning::Medium] {
+            p.reasoning = level;
+            assert_eq!(p.effective_reasoning("deepseek-flash"), Some(Reasoning::Auto), "{level:?}");
+        }
+        p.reasoning = Reasoning::Off;
+        assert_eq!(p.effective_reasoning("deepseek-flash"), Some(Reasoning::Off));
+        assert_eq!(p.effective_reasoning("deepseek-reasoner"), None);
     }
 
     #[test]

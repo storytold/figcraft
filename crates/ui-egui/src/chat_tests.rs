@@ -1831,6 +1831,51 @@ fn direct_openai_responses_only_models_stay_direct_rows_without_submenus() {
 }
 
 #[test]
+fn direct_deepseek_models_only_offer_tool_safe_efforts() {
+    use egui::Key;
+    use egui::accesskit::{HasPopup, Role};
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning};
+
+    let mut deepseek = Provider::new("DeepSeek", ApiKind::OpenAiCompletions, "https://api.deepseek.com/v1");
+    deepseek.models = vec!["deepseek-flash".into(), "deepseek-v4-pro".into(), "deepseek-reasoner".into(), "deepseek-chat".into()];
+    deepseek.model = "deepseek-flash".into();
+    deepseek.reasoning = Reasoning::High;
+    let mut u = model_chip_ui(deepseek);
+
+    let initial_label = model_chip_node(&mut u).and_then(|c| c.label().map(str::to_string)).unwrap_or_default();
+    assert!(initial_label.contains("deepseek-flash") && !initial_label.contains("High"), "chip should drop stale High: {initial_label:?}");
+
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "open direct DeepSeek menu");
+    let open_nodes = model_chip_nodes(&mut u);
+    for model in ["deepseek-reasoner", "deepseek-chat"] {
+        let row = find_menu_item(&open_nodes, model);
+        assert_eq!(row.map(egui::accesskit::Node::role), Some(Role::MenuItemCheckBox), "{model} must be a direct checkable item");
+        assert_ne!(row.and_then(egui::accesskit::Node::has_popup), Some(HasPopup::Menu), "{model} must not expose a submenu");
+    }
+
+    for model in ["deepseek-flash", "deepseek-v4-pro"] {
+        assert!(model_chip_step_to(&mut u, model), "ArrowDown should reach {model}");
+        model_chip_press(&mut u, Key::ArrowRight);
+        let sub = assert_submenu_state(&mut u, model, true, model);
+        assert!(sub.iter().any(|n| n.label() == Some("Auto")) && sub.iter().any(|n| n.label() == Some("None")), "{model} must offer Auto and None");
+        for banned in ["Low", "Medium", "High"] {
+            assert!(!sub.iter().any(|n| n.label() == Some(banned)), "{model} must omit {banned} on direct DeepSeek");
+        }
+        model_chip_press(&mut u, Key::Escape);
+        assert_submenu_state(&mut u, model, false, "Escape from direct DeepSeek submenu");
+    }
+
+    model_chip_press(&mut u, Key::ArrowUp);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "deepseek-flash", "ArrowUp should return to deepseek-flash");
+    model_chip_press(&mut u, Key::ArrowRight);
+    assert!(model_chip_step_to(&mut u, "None"), "ArrowDown should reach None");
+    model_chip_press(&mut u, Key::Enter);
+    let active = u.app.chat.agents.active().map(|p| (p.model.clone(), p.reasoning));
+    assert_eq!(active, Some(("deepseek-flash".to_string(), Reasoning::Off)));
+    assert_chip_label(&mut u, "deepseek-flash", Some("None"), "after selecting None on direct DeepSeek");
+}
+
+#[test]
 fn anthropic_model_chip_omits_effort_and_submenus() {
     use egui::Key;
     use egui::accesskit::{HasPopup, Role, Toggled};
