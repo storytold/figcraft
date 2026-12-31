@@ -306,6 +306,9 @@ fn import_parts(
     }
     cx.doc.current_page = cx.doc.first_page();
     cx.styles_take_bindings();
+    // All source images now have their slots. Apply hue before `finish` copies any instances.
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::sketch::apply_bitmap_hues(&mut cx.doc, &cx.sketch_hues, &mut cx.warnings, crate::IMAGE_BUDGET.images);
     cx.finish();
     let warnings = cx.warnings.finish();
     Ok((cx.doc, warnings))
@@ -446,6 +449,8 @@ pub(crate) struct Ctx<'a> {
     images: ImageResolver<'a>,
     /// `imageRef` → key in `doc.images`.
     image_keys: BTreeMap<String, String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    sketch_hues: Vec<(NodeId, f32)>,
     renditions: Option<&'a SourceRenditions>,
     verified_rendition_sources: BTreeSet<String>,
     missing_images: usize,
@@ -506,6 +511,8 @@ impl<'a> Ctx<'a> {
             doc,
             images,
             image_keys: BTreeMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            sketch_hues: Vec::new(),
             renditions: None,
             verified_rendition_sources: BTreeSet::new(),
             missing_images: 0,
@@ -648,6 +655,13 @@ impl<'a> Ctx<'a> {
             return;
         }
         self.count += 1;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.filter_model.is_native()
+            && let Some(paint) = j.get("fills").and_then(|f| f.get(0))
+            && let Some(degrees) = num(paint, "sketchHue")
+        {
+            self.sketch_hues.push((id, degrees as f32));
+        }
         if let Some(rid) = text(j, "id") {
             let primary = *self.ids.entry(rid.to_string()).or_insert(id) == id;
             if let Some(sources) = &mut self.fig_sources {

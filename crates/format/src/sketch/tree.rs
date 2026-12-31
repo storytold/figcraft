@@ -240,9 +240,7 @@ pub(crate) fn layer(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, root: 
         "bitmap" => match l.get("image").and_then(|i| str_field(i, "_ref")) {
             Some(r) => {
                 let mut paint = json!({"type": "IMAGE", "scaleMode": "STRETCH", "imageRef": r, "imageTransform": [[1, 0, 0], [0, 1, 0]]});
-                if let Some(f) = super::style::color_controls(cx, l.get("style")) {
-                    paint["filters"] = f;
-                }
+                super::style::color_controls(l.get("style"), &mut paint);
                 bitmap = Some(paint);
             }
             None => cx.warn("images stored inside the JSON were skipped"),

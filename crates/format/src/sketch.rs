@@ -15,6 +15,7 @@
 mod fixture;
 #[cfg(test)]
 mod frames_tests;
+mod hue;
 mod path;
 #[cfg(test)]
 mod path_tests;
@@ -47,6 +48,7 @@ use serde_json::Value;
 
 // Container parsing is shared; FigCraft document projection remains in this module.
 pub(crate) use craft_sketch::Archive;
+pub(crate) use hue::apply_bitmap_hues;
 
 use crate::FormatError;
 
