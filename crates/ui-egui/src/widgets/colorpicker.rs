@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use egui::{Align2, Color32, CornerRadius, Id, Mesh, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Color32, CornerRadius, Id, Mesh, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_color::{
     BlendMode, Color, ColorProfile, ColorStop, Gradient, GradientKind, Hsb, ImageFilters, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternAlign,
     PatternPaint, PatternTile,
@@ -772,7 +772,16 @@ const AREA: f32 = 208.0;
 
 /// Draw the saturation/value square, `lines` over it (saturation, brightness, both 0..=1) and its
 /// knob, updating `hsb.s` and `hsb.b` on click or drag; returns `(changed, done)`.
-fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, lines: &[Vec<(f32, f32)>]) -> (bool, bool) {
+struct SvContrastOverlay<'a> {
+    lines: &'a [Vec<(f32, f32)>],
+    probe: Option<&'a figcraft_engine::contrast::FillProbe>,
+    alpha: f32,
+    needed: f32,
+    /// Nearest passing `(s, b, color)` previewed while hovering the failing contrast badge.
+    fix_preview: Option<(f32, f32, Color)>,
+}
+
+fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, overlay: &SvContrastOverlay<'_>) -> (bool, bool) {
     // White → hue horizontally, then transparent → black vertically.
     let mut m = Mesh::default();
     let hc = hue_color(ui.ctx(), hsb.h);
@@ -795,8 +804,28 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, lines: &[Vec<(f32, f32)>]) 
     m2.add_triangle(0, 1, 2);
     m2.add_triangle(0, 2, 3);
     ui.painter().add(m2);
+    // Subtle dot grid across the low-contrast (failing) region of the SV square.
+    if let Some(probe) = overlay.probe {
+        const DOT_STEP: f32 = 6.0;
+        const DOT_RADIUS: f32 = 0.9;
+        let dot_color = Color32::from_white_alpha(90);
+        let mut y = rect.min.y + DOT_STEP * 0.5;
+        while y <= rect.max.y - 1.5 {
+            let b = (1.0 - (y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+            let mut x = rect.min.x + DOT_STEP * 0.5;
+            while x <= rect.max.x - 1.5 {
+                let s = ((x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                let c = Hsb { h: hsb.h, s, b }.to_color().with_alpha(overlay.alpha);
+                if probe.contrast(c).ratio < overlay.needed {
+                    ui.painter().circle_filled(pos2(x, y), DOT_RADIUS, dot_color);
+                }
+                x += DOT_STEP;
+            }
+            y += DOT_STEP;
+        }
+    }
     // A white line with a dark edge, seen on any hue and brightness.
-    for line in lines {
+    for line in overlay.lines {
         let points: Vec<_> = line.iter().map(|&(s, b)| pos2(rect.min.x + s * rect.width(), rect.min.y + (1.0 - b) * rect.height())).collect();
         ui.painter().add(egui::Shape::line(points.clone(), Stroke::new(3.0, Color32::from_black_alpha(80))));
         ui.painter().add(egui::Shape::line(points, Stroke::new(1.5, Color32::WHITE)));
@@ -811,6 +840,25 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, lines: &[Vec<(f32, f32)>]) 
         changed = true;
     }
     let knob = pos2(rect.min.x + hsb.s * rect.width(), rect.min.y + (1.0 - hsb.b) * rect.height());
+    // When hovering the failing contrast badge, animate a preview ring from the knob to the nearest passing color.
+    let anim_id = Id::unique("cp_contrast_fix_hover_t");
+    if let Some((ts, tb, target_color)) = overlay.fix_preview {
+        let now = ui.input(|i| i.time);
+        let start = ui.data_mut(|d| *d.get_temp_mut_or(anim_id, now));
+        let raw_t = ((now - start) as f32 / 0.35).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - raw_t).powi(3);
+        if raw_t < 1.0 {
+            ui.ctx().request_repaint();
+        }
+        let target_pos = pos2(rect.min.x + ts * rect.width(), rect.min.y + (1.0 - tb) * rect.height());
+        let preview_pos = knob.lerp(target_pos, eased);
+        let [r, g, b, _] = target_color.to_rgba8();
+        ui.painter().circle_filled(preview_pos, 4.0, Color32::from_rgb(r, g, b));
+        ui.painter().circle_stroke(preview_pos, 4.5, Stroke::new(1.5, Color32::WHITE));
+        ui.painter().circle_stroke(preview_pos, 5.5, Stroke::new(1.0, Color32::from_black_alpha(90)));
+    } else {
+        ui.data_mut(|d| d.remove_temp::<f64>(anim_id));
+    }
     ui.painter().circle_stroke(knob, 6.0, Stroke::new(2.0, Color32::WHITE));
     ui.painter().circle_stroke(knob, 7.0, Stroke::new(1.0, Color32::from_black_alpha(80)));
     (changed, resp.drag_stopped() || resp.clicked())
@@ -1038,8 +1086,8 @@ fn image_well(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &Pain
 }
 
 /// The row of paint kinds (solid, gradient, image, pattern) with `paint`'s kind selected, and the
-/// paint's own blend mode button at the end of the row.
-fn paint_type_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &mut Paint) {
+/// paint's blend mode and optional contrast toggle buttons at the end of the row.
+fn paint_type_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &mut Paint, has_contrast: bool) {
     let t = Tokens::get(ui.ctx());
     let kinds = [(Icon::Fill, tr("Solid")), (Icon::GradientLinear, tr("Gradient")), (Icon::Image, tr("Image")), (Icon::ViewGrid, tr("Pattern"))];
     let active = match &paint.kind {
@@ -1096,8 +1144,26 @@ fn paint_type_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &
         let end = if rtl { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
         ui.with_layout(end, |ui| {
             ui.add_space(8.0);
-            let resp = icons::button(ui, Icon::Blend, 24.0, paint.blend != BlendMode::Normal, tr("Blend mode"));
-            crate::a11y::menu_button(&resp, tr("Blend mode"), crate::a11y::menu_open(&resp));
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if has_contrast {
+                let open = app.session.prefs.contrast_open;
+                let label = tr("Contrast");
+                let toggle = icons::button(ui, Icon::Contrast, 24.0, open, label);
+                crate::a11y::disclosure(&toggle, label, open);
+                if toggle.clicked() {
+                    app.session.prefs.contrast_open = !open;
+                    app.save_prefs();
+                }
+            }
+            let blend_open_id = Id::unique("cp_blend_open");
+            let blend_was_open = ui.data(|d| d.get_temp::<bool>(blend_open_id).unwrap_or(false));
+            let resp = icons::button(ui, Icon::Blend, 24.0, blend_was_open || paint.blend != BlendMode::Normal, tr("Blend mode"));
+            let blend_now_open = crate::a11y::menu_open(&resp);
+            ui.data_mut(|d| d.insert_temp(blend_open_id, blend_now_open));
+            if blend_now_open != blend_was_open {
+                ui.ctx().request_repaint();
+            }
+            crate::a11y::menu_button(&resp, tr("Blend mode"), blend_now_open);
             crate::right::menu_popup(&resp).width(200.0).show(|ui| {
                 let ctx = ui.ctx().clone();
                 if let Some(b) = crate::right::blend_menu(ui, false, |b| preview_blend(app, &ctx, target, paint, b)) {
@@ -1641,18 +1707,36 @@ fn color_editor_body(
         .filter(|(_, _, _, rgba)| *rgba == color.to_rgba8())
         .map(|(h, s, b, _)| Hsb { h, s, b })
         .unwrap_or_else(|| Hsb::from_color(color));
+    let (fix_clicked, fix_hovered) = if app.session.prefs.contrast_open
+        && let Some((id, at)) = contrast_target
+    {
+        contrast_row(app, ui, id, at, color, t)
+    } else {
+        // Give the top-left SV knob (7.5 pt outer radius) room below the scroll clip edge.
+        ui.add_space(12.0);
+        (false, false)
+    };
     // The colour area, inset from the picker's sides as its other rows are.
     let (area, _) = ui.allocate_exact_size(vec2(240.0, AREA), Sense::hover());
     let sq = Rect::from_center_size(area.center(), vec2(AREA, AREA));
-    // With the contrast section open, lines on the area part the colours of this hue (at
-    // this alpha) that reach the level chosen from those that don't.
-    let lines = match (&paint.kind, app.session.prefs.contrast_open) {
-        (PaintKind::Solid { .. }, true) => {
-            contrast_probe(app, target).map(|p| p.level_lines(hsb.h, color.a, contrast_needed(app, &p.contrast(color)), 48)).unwrap_or_default()
-        }
-        _ => Vec::new(),
+    // With the contrast section open, dots mark low-contrast colours, lines part passing from
+    // failing, and hovering a failing badge animates a preview ring to the nearest passing colour.
+    let probe = match (&paint.kind, app.session.prefs.contrast_open) {
+        (PaintKind::Solid { .. }, true) => contrast_probe(app, target),
+        _ => None,
     };
-    let (c1, d1) = sv_square(ui, sq, &mut hsb, &lines);
+    let needed = probe.as_ref().map(|p| contrast_needed(app, &p.contrast(color))).unwrap_or(0.0);
+    let lines = probe.as_ref().map(|p| p.level_lines(hsb.h, color.a, needed, 48)).unwrap_or_default();
+    let fix_preview = if fix_hovered {
+        probe.as_ref().and_then(|p| p.nearest_passing(hsb, color.a, needed)).map(|c| {
+            let target_hsb = Hsb::from_color(c);
+            (target_hsb.s, target_hsb.b, c)
+        })
+    } else {
+        None
+    };
+    let overlay = SvContrastOverlay { lines: &lines, probe: probe.as_ref(), alpha: color.a, needed, fix_preview };
+    let (c1, d1) = sv_square(ui, sq, &mut hsb, &overlay);
     // The eyedropper at the start of the hue and alpha rows (their right end when
     // mirrored); the sliders themselves keep running from left to right, as values do.
     let rtl = widgets::rtl(ui);
@@ -1709,10 +1793,7 @@ fn color_editor_body(
     if done {
         finish(app);
     }
-    if app.session.prefs.contrast_open
-        && let Some((id, at)) = contrast_target
-        && contrast_row(app, ui, id, at, t)
-    {
+    if fix_clicked {
         // The failing result was clicked: the nearest colour of this hue that passes.
         let fix = contrast_probe(app, target).and_then(|p| p.nearest_passing(hsb, nc.a, contrast_needed(app, &p.contrast(nc))));
         match (fix, &mut paint.kind) {
@@ -1888,7 +1969,9 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
                 | PickerTarget::Ink { .. }
                 | PickerTarget::OverlayBackground { .. }
         ) {
-            paint_type_row(ui, app, &target, &mut paint);
+            let has_contrast =
+                matches!(paint.kind, PaintKind::Solid { .. }) && !image_pending(ui.ctx(), &target) && contrast_layer(app, &target).is_some();
+            paint_type_row(ui, app, &target, &mut paint, has_contrast);
             divider(ui, &t);
         }
         let is_image = matches!(paint.kind, PaintKind::Image(_));
@@ -1928,29 +2011,10 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
             }
         };
         const BOTTOM_PAD: f32 = 12.0;
-        let footer = if contrast_target.is_some() {
-            // Keep the disclosure below the scroll area, including when the picker reopens expanded.
-            widgets::FIELD_H.max(ui.spacing().interact_size.y) + 2.0 * ui.spacing().item_spacing.y + BOTTOM_PAD
-        } else {
-            BOTTOM_PAD
-        };
-        egui::ScrollArea::vertical().id_salt("cp_color_body").max_height((ui.available_height() - footer).max(0.0)).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("cp_color_body").max_height((ui.available_height() - BOTTOM_PAD).max(0.0)).show(ui, |ui| {
             body(ui);
             scroll_focused_into_view(ui);
         });
-        if contrast_target.is_some() {
-            widgets::start_row(ui, 16.0, |ui| {
-                let open = app.session.prefs.contrast_open;
-                let label = tr("Contrast");
-                let toggle =
-                    widgets::button(ui, label, open, true).on_hover_text(tr("Show the level's choice and where colors pass on the color area"));
-                crate::a11y::disclosure(&toggle, label, open);
-                if toggle.clicked() {
-                    app.session.prefs.contrast_open = !open;
-                    app.save_prefs();
-                }
-            });
-        }
         ui.add_space(BOTTOM_PAD);
     });
     if closed {
@@ -2222,16 +2286,33 @@ fn category_name(c: Category) -> &'static str {
     }
 }
 
-/// The open section shows the contrast ratio, category and level. Clicking a failing ratio
+/// Paint a dual-colour preview disc split along the diagonal: foreground on the lower-left,
+/// backdrop on the upper-right, with a 1-point border ring.
+fn paint_contrast_pair(painter: &egui::Painter, rect: Rect, fg: Color32, bg: Color32, border: Color32) {
+    use std::f32::consts::{FRAC_PI_4, PI};
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.5;
+    painter.circle_filled(c, r, bg);
+    let steps = 20;
+    let pts: Vec<egui::Pos2> = (0..=steps)
+        .map(|i| {
+            let a = FRAC_PI_4 + PI * i as f32 / steps as f32;
+            pos2(c.x + r * a.cos(), c.y + r * a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::convex_polygon(pts, fg, Stroke::NONE));
+    painter.circle_stroke(c, r, Stroke::new(1.0, border));
+}
+
+/// The compact contrast bar above the colour area: dual-colour preview and ratio on the start,
+/// pass/fail badge and settings dropdown (Category + Level) on the end. Clicking a failing badge
 /// requests the nearest passing colour.
-fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t: &Tokens) -> bool {
+fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, fg: Color, t: &Tokens) -> (bool, bool) {
     let contrast = app.session.doc().ok().and_then(|d| figcraft_engine::contrast::of_layer(d, id, at));
     let aaa = app.session.prefs.contrast_aaa;
     let level = if aaa { "AAA" } else { "AA" };
     let mut fails = false;
-    // What the header's end shows, its accessible name and description, the pass or fail mark,
-    // and what the level needs.
-    let (shown, name, why, mark, needs) = match contrast {
+    let (ratio_num, name, why, mark) = match contrast {
         Some(c) => {
             let ratio = ratio_text(c.ratio);
             let needed = contrast_needed(app, &c);
@@ -2242,73 +2323,112 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
             let needed = ratio_text(needed);
             let why =
                 trf("{level} needs {needed}:1 against {backdrop}", &[("level", &level), ("needed", &needed), ("backdrop", &c.backdrop.to_css_hex())]);
-            let needs = trf("{level} needs {needed}:1", &[("level", &level), ("needed", &needed)]);
             let mark = if pass { (Icon::Check, t.icon) } else { (Icon::Close, t.danger) };
-            (format!("{ratio}:1"), name, why, Some(mark), Some(needs))
+            (Some((ratio, c.backdrop)), name, why, Some(mark))
         }
         None => {
             let name = tr("Contrast: no solid color behind").to_string();
             let why = tr("The contrast can't be told when a gradient, image or blend mode is in this fill or behind the layer").to_string();
-            (tr("No solid color behind").to_string(), name, why, None, None)
+            (None, name, why, None)
         }
     };
     let rtl = widgets::rtl(ui);
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), widgets::FIELD_H), Sense::hover());
-    let inner = row.shrink2(vec2(16.0, 0.0));
-    let (start, align) = if rtl { (inner.right_center(), Align2::RIGHT_CENTER) } else { (inner.left_center(), Align2::LEFT_CENTER) };
-    ui.painter().text(start, align, tr("Contrast"), regular(11.0), t.text_secondary);
-    let color = if mark.is_some() { t.text } else { t.text_secondary };
-    let ratio = ui.painter().layout_no_wrap(shown, regular(11.0), color);
-    let level_g = mark.map(|_| ui.painter().layout_no_wrap(level.to_string(), regular(11.0), color));
-    let badge_w = level_g.as_ref().map_or(0.0, |g| 6.0 + 14.0 + 2.0 + g.size().x);
-    let status_r =
-        widgets::flip_rect(rtl, row, Rect::from_min_max(pos2(inner.max.x - ratio.size().x - badge_w, row.min.y), pos2(inner.max.x, row.max.y)));
-    let status = ui.interact(status_r, Id::unique("cp_contrast_ratio"), if fails { Sense::click() } else { Sense::hover() });
-    let fix_clicked = status.clicked();
-    if fails {
-        let fix = tr("Click to use the nearest color that passes");
-        crate::a11y::named_button(&status, &name);
-        crate::a11y::describe(&status, &format!("{why}. {fix}"));
-        if status.hovered() {
-            ui.painter().rect_filled(status_r.expand2(vec2(4.0, 0.0)), CornerRadius::same(4), t.hover);
-        }
-        // Named by its ratio, not the tip a clickable's `tip` would name it by.
-        status.on_hover_text(format!("{name}\n{why}\n{fix}"));
-    } else {
-        crate::a11y::status(&status, &name, &why);
-        status.tip(format!("{name}\n{why}"));
-    }
-    // Laid out from the left, then mirrored: the ratio, the mark, the level.
-    let mut x = inner.max.x - ratio.size().x - badge_w;
-    let place = |x: f32, w: f32| widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(x, row.center().y - 7.0), vec2(w, 14.0)));
-    let ratio_r = place(x, ratio.size().x);
-    ui.painter().galley(pos2(ratio_r.min.x, row.center().y - ratio.size().y / 2.0), ratio, color);
-    x += ratio_r.width() + 6.0;
-    if let (Some((icon, tint)), Some(g)) = (mark, level_g) {
-        icons::paint(ui.painter(), place(x, 14.0), icon, tint);
-        x += 16.0;
-        let r = place(x, g.size().x);
-        ui.painter().galley(pos2(r.min.x, row.center().y - g.size().y / 2.0), g, color);
-    }
+    let mut fix_clicked = false;
+    let mut fix_hovered = false;
+    let mut category: Option<Option<Category>> = None;
+    let mut chosen_aaa: Option<bool> = None;
     let picked = app.session.prefs.contrast_category;
-    let automatic = match contrast.map(|c| c.category()) {
-        Some(c) => trf("{category} (automatic)", &[("category", &category_name(c))]),
-        None => tr("Automatic").to_string(),
+    let auto_label = match contrast.map(|c| c.category()) {
+        Some(c) => trf("Auto ({category})", &[("category", &category_name(c))]),
+        None => tr("Auto").to_string(),
     };
-    let mut category = None;
+    let active_cat = picked.or_else(|| contrast.map(|c| c.category())).unwrap_or(Category::NormalText);
+    let aa_needed = ratio_text(active_cat.needed(false));
+    let aaa_needed = ratio_text(active_cat.needed(true));
+    let aa_label = trf("AA · Essential ({needed} : 1)", &[("needed", &aa_needed)]);
+    let aaa_label = trf("AAA · Highest ({needed} : 1)", &[("needed", &aaa_needed)]);
+    let settings_open_id = Id::unique("cp_contrast_settings_open");
+    let settings_was_open = ui.data(|d| d.get_temp::<bool>(settings_open_id)).unwrap_or(false);
     widgets::start_row(ui, 16.0, |ui| {
-        let label = match picked {
-            Some(c) => category_name(c),
-            None => &automatic,
-        };
-        let resp = widgets::start_dropdown(ui, label, 208.0, None);
-        crate::a11y::combo(&resp, tr("Contrast category"), label, crate::a11y::menu_open(&resp));
-        crate::right::menu_popup(&resp).show(|ui| {
-            for (c, l) in std::iter::once((None, automatic.as_str())).chain(Category::ALL.map(|c| (Some(c), category_name(c)))) {
-                if crate::right::menu_check(ui, picked == c, l, "") {
-                    category = Some(c);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if let Some((ratio, backdrop)) = &ratio_num {
+            let (disc, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+            paint_contrast_pair(ui.painter(), disc, doc_c32(ui.ctx(), fg), doc_c32(ui.ctx(), *backdrop), t.border);
+            let num_g = ui.painter().layout_no_wrap(ratio.clone(), regular(12.0), t.text);
+            let suf_g = ui.painter().layout_no_wrap(" : 1".to_string(), regular(12.0), t.text_secondary);
+            let total_w = num_g.size().x + suf_g.size().x;
+            let (r, _) = ui.allocate_exact_size(vec2(total_w, widgets::FIELD_H), Sense::hover());
+            ui.painter().galley(pos2(r.min.x, r.center().y - num_g.size().y * 0.5), num_g, t.text);
+            ui.painter().galley(pos2(r.max.x - suf_g.size().x, r.center().y - suf_g.size().y * 0.5), suf_g, t.text_secondary);
+        } else {
+            let text = ui.painter().layout_no_wrap(tr("No solid color behind").to_string(), regular(11.0), t.text_secondary);
+            let (r, _) = ui.allocate_exact_size(vec2(text.size().x.min(160.0), widgets::FIELD_H), Sense::hover());
+            let status = ui.interact(r, Id::unique("cp_contrast_ratio"), Sense::hover());
+            crate::a11y::status(&status, &name, &why);
+            status.tip(format!("{name}\n{why}"));
+            ui.painter().with_clip_rect(r).galley(pos2(r.min.x, r.center().y - text.size().y * 0.5), text, t.text_secondary);
+        }
+        let end = if rtl { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
+        ui.with_layout(end, |ui| {
+            ui.add_space(16.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let settings = icons::button(ui, Icon::Adjust, 24.0, settings_was_open, tr("Contrast settings"));
+            let now_open = crate::a11y::menu_open(&settings);
+            ui.data_mut(|d| d.insert_temp(settings_open_id, now_open));
+            crate::a11y::menu_button(&settings, tr("Contrast settings"), now_open);
+            crate::right::menu_popup(&settings).width(196.0).show(|ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(tr("Category")).font(regular(11.0)).color(t.text_secondary));
+                });
+                for (c, l) in std::iter::once((None, auto_label.as_str())).chain(Category::ALL.map(|c| (Some(c), category_name(c)))) {
+                    if crate::right::menu_check(ui, picked == c, l, "") {
+                        category = Some(c);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(tr("Level")).font(regular(11.0)).color(t.text_secondary));
+                });
+                if crate::right::menu_check(ui, !aaa, &aa_label, "") {
+                    chosen_aaa = Some(false);
                     ui.close();
                 }
+                if crate::right::menu_check(ui, aaa, &aaa_label, "") {
+                    chosen_aaa = Some(true);
+                    ui.close();
+                }
+            });
+            if let Some((icon, tint)) = mark {
+                let level_g = ui.painter().layout_no_wrap(level.to_string(), regular(11.5), t.text);
+                let badge_w = 14.0 + 3.0 + level_g.size().x + 4.0;
+                let (badge_r, _) = ui.allocate_exact_size(vec2(badge_w, widgets::FIELD_H), Sense::hover());
+                let status = ui.interact(badge_r, Id::unique("cp_contrast_ratio"), if fails { Sense::click() } else { Sense::hover() });
+                fix_clicked = status.clicked();
+                fix_hovered = fails && status.hovered();
+                if fails {
+                    let fix = tr("Click to use the nearest color that passes");
+                    crate::a11y::named_button(&status, &name);
+                    crate::a11y::describe(&status, &format!("{why}. {fix}"));
+                    if status.hovered() {
+                        ui.painter().rect_filled(badge_r, CornerRadius::same(4), t.hover);
+                    }
+                    status.on_hover_text(format!("{name}\n{why}\n{fix}"));
+                } else {
+                    crate::a11y::status(&status, &name, &why);
+                    status.tip(format!("{name}\n{why}"));
+                }
+                let icon_r =
+                    widgets::flip_rect(rtl, badge_r, Rect::from_min_size(pos2(badge_r.min.x + 2.0, badge_r.center().y - 7.0), vec2(14.0, 14.0)));
+                let text_r = widgets::flip_rect(
+                    rtl,
+                    badge_r,
+                    Rect::from_min_size(pos2(badge_r.min.x + 19.0, badge_r.center().y - level_g.size().y * 0.5), level_g.size()),
+                );
+                icons::paint(ui.painter(), icon_r, icon, tint);
+                ui.painter().galley(text_r.min, level_g, t.text);
             }
         });
     });
@@ -2316,26 +2436,11 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
         app.session.prefs.contrast_category = c;
         app.save_prefs();
     }
-    // What the level needs at the start, the level's choice at the end.
-    let mut chosen = None;
-    widgets::start_row(ui, 16.0, |ui| {
-        if let Some(needs) = &needs {
-            widgets::label(ui, needs, t.text_secondary);
-        }
-        let end = if rtl { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
-        ui.with_layout(end, |ui| {
-            ui.add_space(16.0);
-            ui.allocate_ui(vec2(72.0, widgets::FIELD_H), |ui| {
-                // Mirrored, the levels are too (AA at the right).
-                chosen = widgets::start_segmented_text(ui, &["AA", "AAA"], usize::from(aaa)).map(|i| i == 1);
-            });
-        });
-    });
-    if let Some(aaa) = chosen {
+    if let Some(aaa) = chosen_aaa {
         app.session.prefs.contrast_aaa = aaa;
         app.save_prefs();
     }
-    fix_clicked
+    (fix_clicked, fix_hovered)
 }
 
 /// Layers a pattern can tile: the file's components and the current page's top-level layers, but
@@ -2964,9 +3069,26 @@ mod tests {
         }
         let solid = crate::panel_width_tests::control(&mut u, Role::Button, "Solid").expect("Solid tab");
         let pattern = crate::panel_width_tests::control(&mut u, Role::Button, "Pattern").expect("Pattern tab");
-        let blend = crate::panel_width_tests::control(&mut u, Role::Button, "Blend mode").expect("Blend mode button");
+        let picker_rect = u.app.ui.picker_popover.as_ref().expect("picker popover").rect;
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let out = u.frame_output(vec![]);
+        let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        let blend = nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                if n.role() == Role::Button && n.label() == Some("Blend mode") {
+                    let b = n.bounds()?;
+                    let center = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+                    picker_rect.contains(center).then_some(center)
+                } else {
+                    None
+                }
+            })
+            .next()
+            .expect("Blend mode button inside picker");
         assert!((blend.y - solid.y).abs() <= 2.0, "Blend mode sits on the same row as the tabs: blend={blend:?}, solid={solid:?}");
-        assert!(blend.x > pattern.x, "Blend mode is the last-most button on the row: blend={blend:?}, pattern={pattern:?}");
+        assert!(blend.x > pattern.x, "Blend mode sits to the right of the paint tabs: blend={blend:?}, pattern={pattern:?}");
         u.button(blend, true);
         u.button(blend, false);
         for _ in 0..3 {

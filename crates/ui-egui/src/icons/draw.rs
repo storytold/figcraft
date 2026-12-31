@@ -1328,6 +1328,12 @@ fn draw(p: &P, icon: Icon) {
             p.circle(5.9, 9.3, 4.0);
             p.circle(10.1, 6.7, 4.0);
         }
+        Contrast => {
+            p.circle(8.0, 8.0, 5.75);
+            p.line(4.0, 12.0, 12.0, 4.0);
+            p.line(6.2, 13.4, 13.4, 6.2);
+            p.line(9.3, 13.3, 13.3, 9.3);
+        }
         Export => {
             p.path(&[(8.0, 9.85), (8.0, 2.0)], false);
             p.head((8.0, 2.0), -FRAC_PI_2, 4.0);

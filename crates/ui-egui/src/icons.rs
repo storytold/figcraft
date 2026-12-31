@@ -150,6 +150,8 @@ icons! {
     Layers,
     Opacity,
     Blend,
+    /// Contrast checker: a circle with diagonal hatching in the lower-right half.
+    Contrast,
     Export,
     StrokeIcon,
     Fill,
