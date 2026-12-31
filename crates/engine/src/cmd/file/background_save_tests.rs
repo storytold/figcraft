@@ -2,11 +2,21 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use super::*;
+use crate::plugins_tests::TempDir;
 
-fn file(name: &str) -> String {
-    let d = std::env::temp_dir().join(format!("figcraft-engine-background-save-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    d.join("design.figcraft").to_string_lossy().into_owned()
+/// Keep the guard until the sessions using the file have been dropped.
+fn file(name: &str) -> (TempDir, String) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let d = std::env::temp_dir().join(format!("figcraft-background-save-{name}-{}-{stamp}-{n}", std::process::id()));
+    // Only take ownership of a directory this call created.
+    std::fs::create_dir(&d).unwrap();
+    let dir = TempDir(d);
+    let path = dir.0.join("design.figcraft").to_string_lossy().into_owned();
+    (dir, path)
 }
 
 /// `file.save` with `p`, written as the window writes it: prepared, then written while the
@@ -19,7 +29,7 @@ fn save_in_background(s: &mut Session, p: Value, meanwhile: impl FnOnce(&mut Ses
 
 #[test]
 fn a_save_to_a_new_file_reads_as_saved_and_edits_made_while_writing_do_not() {
-    let path = file("edits");
+    let (_dir, path) = file("edits");
     let mut s = Session::new();
     s.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap();
     save_in_background(&mut s, json!({"path": path}), |_| {});
@@ -31,12 +41,11 @@ fn a_save_to_a_new_file_reads_as_saved_and_edits_made_while_writing_do_not() {
         s.execute("shape.rectangle", &json!({"width": 20, "height": 20})).unwrap();
     });
     assert!(s.ds().unwrap().is_dirty(), "the edit made while writing is not in the file");
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn a_background_save_from_a_branch_tab_writes_the_branch_as_edited() {
-    let path = file("branch");
+    let (_dir, path) = file("branch");
     let mut s = Session::new();
     let r = s.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
     s.execute("file.save", &json!({"path": path})).unwrap();
@@ -47,7 +56,6 @@ fn a_background_save_from_a_branch_tab_writes_the_branch_as_edited() {
     let head = &loaded.branches.first().expect("the branch was saved").head;
     assert_eq!(head.node(NodeId(r)).unwrap().name, "Edited on the branch");
     assert!(!s.ds().unwrap().is_dirty(), "the branch tab was saved with its file");
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A session on the tab of a branch of a file saved at `path`, and the id of its rectangle.
@@ -61,7 +69,7 @@ fn on_a_branch(path: &str) -> (Session, u64) {
 
 #[test]
 fn a_branch_tab_edited_while_its_file_is_written_stays_unsaved() {
-    let path = file("branch-edited");
+    let (_dir, path) = file("branch-edited");
     let (mut s, r) = on_a_branch(&path);
     save_in_background(&mut s, json!({}), |s| {
         s.execute("node.set", &json!({"id": r, "props": {"name": "Edited while writing"}})).unwrap();
@@ -73,12 +81,11 @@ fn a_branch_tab_edited_while_its_file_is_written_stays_unsaved() {
     s.execute("file.save", &json!({})).unwrap();
     assert_eq!(head().node(NodeId(r)).unwrap().name, "Edited while writing");
     assert!(!s.ds().unwrap().is_dirty());
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn a_version_saved_on_a_branch_tab_while_its_file_is_written_is_in_the_next_save() {
-    let path = file("branch-version");
+    let (_dir, path) = file("branch-version");
     let (mut s, _) = on_a_branch(&path);
     save_in_background(&mut s, json!({}), |s| {
         s.execute("file.saveVersion", &json!({"name": "While writing"})).unwrap();
@@ -86,12 +93,11 @@ fn a_version_saved_on_a_branch_tab_while_its_file_is_written_is_in_the_next_save
     s.execute("file.save", &json!({})).unwrap();
     let loaded = figcraft_format::load_file_with_versions(std::path::Path::new(&path)).unwrap();
     assert!(loaded.branches[0].versions.iter().any(|v| v.name == "While writing"), "the branch's version was saved");
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn a_file_changed_on_disk_while_it_is_written_is_not_replaced() {
-    let path = file("changed");
+    let (_dir, path) = file("changed");
     let mut s = Session::new();
     s.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap();
     s.execute("file.save", &json!({"path": path})).unwrap();
@@ -102,12 +108,11 @@ fn a_file_changed_on_disk_while_it_is_written_is_not_replaced() {
     assert!(prepared.write().is_err(), "the save is refused");
     assert_eq!(std::fs::read(&path).unwrap(), b"another app's file", "the other app's changes stay");
     assert!(s.ds().unwrap().is_dirty());
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn disk_conflict_overwrite_does_not_replace_a_later_unseen_save() {
-    let path = file("newer-save");
+    let (_dir, path) = file("newer-save");
     let mut app = Session::new();
     app.execute("file.save", &json!({"path": path})).unwrap();
     app.execute("page.rename", &json!({"name": "Local edit"})).unwrap();
@@ -123,7 +128,6 @@ fn disk_conflict_overwrite_does_not_replace_a_later_unseen_save() {
     assert!(pending.write().is_err());
     assert_eq!(std::fs::read(&path).unwrap(), latest);
     assert!(app.ds().unwrap().is_dirty());
-    let _ = std::fs::remove_file(path);
 }
 
 /// An open branch holds back refresh, with or without a no-op rename detaching the saved snapshot.
@@ -158,7 +162,7 @@ fn deferred_external_save(path: &str, repeat_rename: bool) -> (Session, Session)
 #[test]
 fn disk_conflict_overwrite_saves_only_the_branch_history_in_its_snapshot() {
     for background in [false, true] {
-        let path = file("branch-version-overwrite");
+        let (_dir, path) = file("branch-version-overwrite");
         let (mut app, _) = deferred_external_save(&path, false);
         app.execute("doc.switch", &json!({"index": 1})).unwrap();
         let add_version = |s: &mut Session| {
@@ -181,14 +185,13 @@ fn disk_conflict_overwrite_saves_only_the_branch_history_in_its_snapshot() {
         }
         assert!(version_on_disk());
         assert!(app.docs.iter().all(|tab| !tab.is_dirty()));
-        std::fs::remove_file(path).unwrap();
     }
 }
 
 #[test]
 fn disk_conflict_api_overwrite_only_accepts_the_deferred_save_it_observed() {
     for repeat_rename in [true, false] {
-        let path = file("deferred-overwrite");
+        let (_dir, path) = file("deferred-overwrite");
         let (mut app, mut other) = deferred_external_save(&path, repeat_rename);
         other.execute("page.rename", &json!({"name": "Later external save"})).unwrap();
         other.execute("file.save", &json!({})).unwrap();
@@ -202,14 +205,13 @@ fn disk_conflict_api_overwrite_only_accepts_the_deferred_save_it_observed() {
         assert!(!app.ds().unwrap().is_dirty());
         other.execute("file.revert", &json!({})).unwrap();
         assert_eq!(other.doc().unwrap().node(other.page().unwrap()).unwrap().name, "Local page");
-        std::fs::remove_file(path).unwrap();
     }
 }
 
 #[test]
 fn disk_conflict_background_overwrite_from_a_branch_rechecks_the_deferred_save() {
     for repeat_rename in [true, false] {
-        let path = file("deferred-branch-overwrite");
+        let (_dir, path) = file("deferred-branch-overwrite");
         let (mut app, mut other) = deferred_external_save(&path, repeat_rename);
         app.execute("doc.switch", &json!({"index": 1})).unwrap();
         let pending = PreparedNativeSave::prepare(&mut app, &json!({"overwrite": true})).unwrap().unwrap();
@@ -225,14 +227,13 @@ fn disk_conflict_background_overwrite_from_a_branch_rechecks_the_deferred_save()
         assert!(!app.docs[0].is_dirty());
         other.execute("file.revert", &json!({})).unwrap();
         assert_eq!(other.doc().unwrap().node(other.page().unwrap()).unwrap().name, "Local page");
-        std::fs::remove_file(path).unwrap();
     }
 }
 
 #[test]
 fn disk_conflict_overwrite_rechecks_when_a_gesture_or_read_error_kept_the_old_document() {
     for busy in [true, false] {
-        let path = file(if busy { "busy-overwrite" } else { "damaged-overwrite" });
+        let (_dir, path) = file(if busy { "busy-overwrite" } else { "damaged-overwrite" });
         let mut app = Session::new();
         app.execute("file.save", &json!({"path": path})).unwrap();
         let mut other = Session::empty();
@@ -263,13 +264,12 @@ fn disk_conflict_overwrite_rechecks_when_a_gesture_or_read_error_kept_the_old_do
         assert!(app.ds().unwrap().refresh_failure.is_none());
         assert_eq!(app.doc().unwrap().node(app.page().unwrap()).unwrap().name, "Latest external save");
         app.execute("file.save", &json!({"overwrite": true})).unwrap();
-        std::fs::remove_file(path).unwrap();
     }
 }
 
 #[test]
 fn disk_conflict_an_unreadable_path_cannot_authorise_an_overwrite() {
-    let path = file("unreadable-overwrite");
+    let (_dir, path) = file("unreadable-overwrite");
     let mut app = Session::new();
     app.execute("file.save", &json!({"path": path})).unwrap();
     std::fs::remove_file(&path).unwrap();
@@ -287,13 +287,12 @@ fn disk_conflict_an_unreadable_path_cannot_authorise_an_overwrite() {
     app.execute("file.refresh", &json!({})).unwrap();
     assert_eq!(app.doc().unwrap().node(app.page().unwrap()).unwrap().name, "Returned file");
     app.execute("file.save", &json!({"overwrite": true})).unwrap();
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn disk_conflict_a_confirmed_overwrite_cannot_recreate_a_moved_file() {
     for overwrite in [false, true] {
-        let path = file(if overwrite { "overwrite-moved" } else { "save-moved" });
+        let (_dir, path) = file(if overwrite { "overwrite-moved" } else { "save-moved" });
         let mut app = Session::new();
         app.execute("file.save", &json!({"path": path})).unwrap();
         app.execute("page.rename", &json!({"name": "Local edit"})).unwrap();
@@ -330,16 +329,13 @@ fn disk_conflict_a_confirmed_overwrite_cannot_recreate_a_moved_file() {
             std::fs::rename(moved, &path).unwrap();
             app.execute("file.save", &params).unwrap();
             assert!(app.ds().unwrap().refresh_failure.is_none());
-            std::fs::remove_file(path).unwrap();
-        } else {
-            std::fs::remove_file(moved).unwrap();
         }
     }
 }
 
 #[test]
 fn disk_conflict_an_ordinary_save_does_not_conflict_with_its_own_rename() {
-    let path = file("own-rename");
+    let (_dir, path) = file("own-rename");
     let mut app = Session::new();
     for name in ["First save", "Replace the saved file"] {
         app.execute("page.rename", &json!({"name": name})).unwrap();
@@ -350,7 +346,6 @@ fn disk_conflict_an_ordinary_save_does_not_conflict_with_its_own_rename() {
         assert_eq!(app.execute("file.refresh", &json!({})).unwrap()["conflicts"], json!([]));
     }
     app.execute("file.save", &json!({})).unwrap();
-    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -381,7 +376,7 @@ fn disk_conflict_overwrite_rechecks_after_finding_image_stores() {
         }
     }
 
-    let path = file("image-lookup");
+    let (_dir, path) = file("image-lookup");
     let mut app = Session::new();
     app.execute("file.save", &json!({"path": path})).unwrap();
     app.execute("page.rename", &json!({"name": "Local edit"})).unwrap();
@@ -397,13 +392,12 @@ fn disk_conflict_overwrite_rechecks_after_finding_image_stores() {
     assert!(pending.write().is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"saved during image lookup");
     assert!(app.ds().unwrap().is_dirty());
-    let _ = std::fs::remove_file(path);
 }
 
 #[test]
 fn disk_conflict_commit_cannot_claim_another_writers_save() {
     for edit_again in [false, true] {
-        let path = file(if edit_again { "commit-dirty" } else { "commit-clean" });
+        let (_dir, path) = file(if edit_again { "commit-dirty" } else { "commit-clean" });
         let mut app = Session::new();
         app.execute("file.save", &json!({"path": path})).unwrap();
         app.execute("page.rename", &json!({"name": "Local edit"})).unwrap();
@@ -437,29 +431,28 @@ fn disk_conflict_commit_cannot_claim_another_writers_save() {
             assert!(!ds.is_dirty());
         }
         assert_eq!(std::fs::read(&path).unwrap(), latest);
-        let _ = std::fs::remove_file(path);
     }
 }
 
 /// Recovery recorded the original path, but the file wasn't there to get a stamp from.
-fn recovered_without_stamp(name: &str) -> (Session, String) {
+fn recovered_without_stamp(path: &str) -> Session {
     use base64::Engine as _;
 
-    let path = file(name);
     let mut source = Session::new();
     source.execute("page.rename", &json!({"name": "Recovered edit"})).unwrap();
     let data = base64::engine::general_purpose::STANDARD.encode(file_bytes(source.ds().unwrap()).unwrap());
     let mut app = Session::empty();
     app.execute("file.recover", &json!({"data": data, "file": path})).unwrap();
     let ds = app.ds().unwrap();
-    assert_eq!(ds.path.as_deref(), Some(path.as_str()));
+    assert_eq!(ds.path.as_deref(), Some(path));
     assert!(ds.on_disk.is_none() && ds.is_dirty());
-    (app, path)
+    app
 }
 
 #[test]
 fn disk_conflict_a_returning_original_stops_recovery_saves_even_during_encoding() {
-    let (mut app, path) = recovered_without_stamp("recovery-return");
+    let (_dir, path) = file("recovery-return");
+    let mut app = recovered_without_stamp(&path);
     let pending = PreparedNativeSave::prepare(&mut app, &json!({})).unwrap().unwrap();
     let auto = FileSnapshot::of(app.ds().unwrap());
     let mut other = Session::new();
@@ -486,12 +479,12 @@ fn disk_conflict_a_returning_original_stops_recovery_saves_even_during_encoding(
     assert!(!app.ds().unwrap().is_dirty());
     other.execute("file.revert", &json!({})).unwrap();
     assert_eq!(other.doc().unwrap().node(other.page().unwrap()).unwrap().name, "Recovered edit");
-    let _ = std::fs::remove_file(path);
 }
 
 #[test]
 fn disk_conflict_recovery_overwrite_respects_an_absent_or_moved_original_after_refresh() {
-    let (mut app, path) = recovered_without_stamp("recovery-overwrite");
+    let (_dir, path) = file("recovery-overwrite");
+    let mut app = recovered_without_stamp(&path);
     let overwrite = json!({"overwrite": true});
     app.execute("file.refresh", &json!({})).unwrap();
     let pending = PreparedNativeSave::prepare(&mut app, &overwrite).unwrap().unwrap();
@@ -515,12 +508,12 @@ fn disk_conflict_recovery_overwrite_respects_an_absent_or_moved_original_after_r
     app.execute("file.save", &overwrite).unwrap(); // No stale guard after a successful save.
     app.execute("file.revert", &json!({})).unwrap();
     assert_eq!(app.doc().unwrap().node(app.page().unwrap()).unwrap().name, "Recovered edit");
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn disk_conflict_recovery_keeps_the_cli_overwrite_choice_without_a_refresh() {
-    let (mut app, path) = recovered_without_stamp("recovery-cli");
+    let (_dir, path) = file("recovery-cli");
+    let mut app = recovered_without_stamp(&path);
     std::fs::write(&path, b"the returning file").unwrap();
     assert!(app.execute("file.save", &json!({})).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"the returning file");
@@ -529,13 +522,13 @@ fn disk_conflict_recovery_keeps_the_cli_overwrite_choice_without_a_refresh() {
     reopened.execute("file.open", &json!({"path": path})).unwrap();
     let ds = reopened.ds().unwrap();
     assert_eq!(ds.doc.node(ds.page).unwrap().name, "Recovered edit");
-    let _ = std::fs::remove_file(path);
 }
 
 #[test]
 fn disk_conflict_recovery_can_create_a_missing_original_and_save_it_again() {
     for auto in [false, true] {
-        let (mut app, path) = recovered_without_stamp(if auto { "recovery-create-auto" } else { "recovery-create" });
+        let (_dir, path) = file(if auto { "recovery-create-auto" } else { "recovery-create" });
+        let mut app = recovered_without_stamp(&path);
         let refresh = app.execute("file.refresh", &json!({"automatic": true})).unwrap();
         assert_eq!(refresh["conflicts"], json!([]));
         assert_eq!(refresh["errors"], json!([]));
@@ -551,14 +544,13 @@ fn disk_conflict_recovery_can_create_a_missing_original_and_save_it_again() {
         assert_eq!(ds.on_disk.as_ref(), Some(&crate::file_access::stamp(&path).unwrap()));
         app.execute("page.rename", &json!({"name": "Next edit"})).unwrap();
         app.execute("file.save", &json!({})).unwrap();
-        let _ = std::fs::remove_file(path);
     }
 }
 
 /// A save prepared, then `then` (a revert or a discarding close) before it is written: the file
 /// keeps what it held, and the save says why it didn't replace it.
 fn discarded_while_written(name: &str, then: &str, params: Value) {
-    let path = file(name);
+    let (_dir, path) = file(name);
     let mut s = Session::new();
     s.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap();
     s.execute("file.save", &json!({"path": path})).unwrap();
@@ -568,7 +560,6 @@ fn discarded_while_written(name: &str, then: &str, params: Value) {
     s.execute(then, &params).unwrap();
     assert!(prepared.write().is_err(), "the save after {then} is refused");
     assert_eq!(std::fs::read(&path).unwrap(), saved, "the file keeps what {then} went back to");
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
