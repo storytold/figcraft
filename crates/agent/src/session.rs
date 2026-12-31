@@ -1035,6 +1035,7 @@ pub enum StepTitle {
     AddedComment,
     RepliedToComment,
     ResolvedComment,
+    ReopenedComment,
     DeletedComment,
     CheckedFilteredCommands(String),
     CheckedAvailableCommands,
@@ -1068,6 +1069,7 @@ pub enum StepTitle {
     CheckingResult,
     ExportedSelection,
     ExportedAssets,
+    ListedAssets,
     LoadedSkillNamed(String),
     LoadedSkill,
     DesignSystemSkip,
@@ -1086,6 +1088,8 @@ impl StepTitle {
             (Self::AppliedDesignFixes | Self::PreviewedDesignFixes, StepSummary::DesignFixesPreview(_)) => Self::PreviewedDesignFixes,
             (Self::AppliedDesignFixes | Self::PreviewedDesignFixes, StepSummary::DesignFixesApplied(n)) if *n > 0 => Self::AppliedDesignFixes,
             (Self::AppliedDesignFixes | Self::PreviewedDesignFixes, _) => Self::DesignFixes,
+            (Self::ExportedAssets | Self::ListedAssets, StepSummary::AssetsListed(_)) => Self::ListedAssets,
+            (Self::ExportedAssets | Self::ListedAssets, StepSummary::AssetsExported { .. }) => Self::ExportedAssets,
             _ => self,
         }
     }
@@ -1097,6 +1101,7 @@ impl StepTitle {
             Self::AddedComment => "Added comment".into(),
             Self::RepliedToComment => "Replied to comment".into(),
             Self::ResolvedComment => "Resolved comment".into(),
+            Self::ReopenedComment => "Reopened comment".into(),
             Self::DeletedComment => "Deleted comment".into(),
             Self::CheckedFilteredCommands(q) => format!("Checked {q} commands"),
             Self::CheckedAvailableCommands => "Checked available commands".into(),
@@ -1131,6 +1136,7 @@ impl StepTitle {
             Self::CheckingResult => "Checking the result".into(),
             Self::ExportedSelection => "Exported selection".into(),
             Self::ExportedAssets => "Exported assets".into(),
+            Self::ListedAssets => "Listed assets".into(),
             Self::LoadedSkillNamed(n) => format!("Loaded skill \"{n}\""),
             Self::LoadedSkill => "Loaded skill".into(),
             Self::DesignSystemSkip => "Design system: keep whether this file goes without one".into(),
@@ -1151,6 +1157,8 @@ pub enum StepSummary {
     DesignFixesPreview(usize),
     DesignFixesApplied(usize),
     DesignFixesTruncated,
+    AssetsListed(usize),
+    AssetsExported { written: usize, reused: usize },
     Fonts(usize),
     Items(usize),
     Comments(usize),
@@ -1187,6 +1195,15 @@ impl StepSummary {
             Self::DesignFixesApplied(1) => "1 fix applied".into(),
             Self::DesignFixesApplied(n) => format!("{n} fixes applied"),
             Self::DesignFixesTruncated => "Review incomplete (layer limit reached)".into(),
+            Self::AssetsListed(0) => "No assets listed".into(),
+            Self::AssetsListed(1) => "1 asset listed".into(),
+            Self::AssetsListed(n) => format!("{n} assets listed"),
+            Self::AssetsExported { written: 0, reused: 0 } => "No assets exported".into(),
+            Self::AssetsExported { written: 1, reused: 0 } => "1 asset exported".into(),
+            Self::AssetsExported { written, reused: 0 } => format!("{written} assets exported"),
+            Self::AssetsExported { written: 0, reused: 1 } => "1 asset already up to date".into(),
+            Self::AssetsExported { written: 0, reused } => format!("{reused} assets already up to date"),
+            Self::AssetsExported { written, reused } => format!("{written} exported, {reused} up to date"),
             Self::Fonts(n) => plural(*n, "font", "fonts"),
             Self::Items(n) => plural(*n, "item", "items"),
             Self::Comments(n) => plural(*n, "comment", "comments"),
@@ -1364,7 +1381,10 @@ pub fn step_title(tool_or_cmd: &str, args: Option<&Value>) -> StepTitle {
         "comment.list" => StepTitle::ReadComments,
         "comment.add" => StepTitle::AddedComment,
         "comment.reply" => StepTitle::RepliedToComment,
-        "comment.resolve" => StepTitle::ResolvedComment,
+        "comment.resolve" => {
+            let resolved = args.and_then(|a| a.get("resolved").or_else(|| a.pointer("/params/resolved")).and_then(Value::as_bool)).unwrap_or(true);
+            if resolved { StepTitle::ResolvedComment } else { StepTitle::ReopenedComment }
+        }
         "comment.delete" => StepTitle::DeletedComment,
         "list_commands" => match str_arg("filter").or_else(|| str_arg("prefix")).or_else(|| str_arg("query")) {
             Some(q) => StepTitle::CheckedFilteredCommands(q.to_string()),
@@ -1409,7 +1429,11 @@ pub fn step_title(tool_or_cmd: &str, args: Option<&Value>) -> StepTitle {
         "undo" => StepTitle::UndidChange,
         "redo" => StepTitle::RedidChange,
         "export" => StepTitle::ExportedSelection,
-        "export_assets" => StepTitle::ExportedAssets,
+        "export_assets" | "file.exportAssets" => {
+            let dry_run = args.and_then(|a| a.get("dryRun").or_else(|| a.pointer("/params/dryRun")).and_then(Value::as_bool)).unwrap_or(false);
+            let missing_dir = cmd == "file.exportAssets" && args.is_some() && param_str("dir").is_none();
+            if dry_run || missing_dir { StepTitle::ListedAssets } else { StepTitle::ExportedAssets }
+        }
         c if c == crate::skills::TOOL_NAME || c == "load_skill" => match str_arg("name") {
             Some(n) => StepTitle::LoadedSkillNamed(n.to_string()),
             None => StepTitle::LoadedSkill,
@@ -1567,6 +1591,17 @@ pub fn step_summary(tool_or_cmd: &str, raw: &str, ok: bool) -> StepSummary {
                     let dry_run = obj.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
                     return if dry_run { StepSummary::DesignFixesPreview(changed) } else { StepSummary::DesignFixesApplied(changed) };
                 }
+            }
+            if (tool_or_cmd == "export_assets" || tool_or_cmd == "file.exportAssets")
+                && let Some(assets) = obj.get("assets").and_then(Value::as_array)
+            {
+                let written = obj.get("written").and_then(Value::as_u64);
+                if written.is_some() || obj.get("dir").and_then(Value::as_str).is_some() {
+                    let written = usize::try_from(written.unwrap_or(0)).unwrap_or(usize::MAX);
+                    let reused = usize::try_from(obj.get("reused").and_then(Value::as_u64).unwrap_or(0)).unwrap_or(usize::MAX);
+                    return StepSummary::AssetsExported { written, reused };
+                }
+                return StepSummary::AssetsListed(assets.len());
             }
             if let Some(score) = obj.get("score").and_then(Value::as_f64).filter(|s| s.is_finite()) {
                 return StepSummary::Score(score.round() as i64);
@@ -2962,5 +2997,58 @@ mod tests {
         let v: Value = serde_json::from_str(sent.last().map_or("", String::as_str)).unwrap_or(Value::Null);
         let to_model = v["messages"].as_array().and_then(|m| m.iter().rev().find(|x| x["role"] == "tool")).cloned().unwrap_or(Value::Null);
         assert!(to_model["content"].as_str().is_some_and(|t| t.len() < code.len()), "while the model gets a clipped copy");
+    }
+
+    #[test]
+    fn comment_resolve_distinguishes_resolved_and_reopened() {
+        assert_eq!(
+            step_title("run_command", Some(&json!({"command": "comment.resolve", "params": {"id": 1, "resolved": false}}))),
+            StepTitle::ReopenedComment
+        );
+        assert_eq!(StepTitle::ReopenedComment.to_english(), "Reopened comment");
+        assert_eq!(
+            step_title("run_command", Some(&json!({"command": "comment.resolve", "params": {"id": 1, "resolved": true}}))),
+            StepTitle::ResolvedComment
+        );
+        assert_eq!(step_title("comment.resolve", Some(&json!({"id": 1}))), StepTitle::ResolvedComment);
+        assert_eq!(step_title("comment.resolve", Some(&json!({"resolved": false}))), StepTitle::ReopenedComment);
+    }
+
+    #[test]
+    fn export_assets_distinguishes_listings_and_actual_exports() {
+        // `dryRun: true` ignores `dir` (matching `crates/mcp/src/tools.rs`).
+        assert_eq!(step_title("export_assets", Some(&json!({"dryRun": true, "dir": "/tmp/out"}))), StepTitle::ListedAssets);
+        assert_eq!(StepTitle::ListedAssets.to_english(), "Listed assets");
+        assert_eq!(step_title("export_assets", Some(&json!({"dir": "/tmp/out"}))), StepTitle::ExportedAssets);
+        assert_eq!(step_title("run_command", Some(&json!({"command": "file.exportAssets", "params": {"ids": [1]}}))), StepTitle::ListedAssets);
+        assert_eq!(
+            step_title("run_command", Some(&json!({"command": "file.exportAssets", "params": {"ids": [1], "dir": "/tmp/out"}}))),
+            StepTitle::ExportedAssets
+        );
+
+        let listed_0 = step_summary("export_assets", r#"{"assets":[],"skipped":[]}"#, true);
+        assert_eq!(listed_0, StepSummary::AssetsListed(0));
+        assert_eq!(listed_0.to_english(), "No assets listed");
+        let listed_1 = step_summary("file.exportAssets", r#"{"assets":[{"id":1}],"skipped":[]}"#, true);
+        assert_eq!(listed_1, StepSummary::AssetsListed(1));
+        assert_eq!(listed_1.to_english(), "1 asset listed");
+        let listed_3 = step_summary("export_assets", r#"{"assets":[{"id":1},{"id":2},{"id":3}],"skipped":[]}"#, true);
+        assert_eq!(listed_3, StepSummary::AssetsListed(3));
+        assert_eq!(listed_3.to_english(), "3 assets listed");
+        assert_eq!(step_title("export_assets", None).for_outcome(&listed_3), StepTitle::ListedAssets);
+
+        let exp_none = step_summary("export_assets", r#"{"assets":[],"dir":"/out","written":0,"reused":0}"#, true);
+        assert_eq!(exp_none.to_english(), "No assets exported");
+        let exp_one = step_summary("export_assets", r#"{"assets":[{}],"dir":"/out","written":1,"reused":0}"#, true);
+        assert_eq!(exp_one.to_english(), "1 asset exported");
+        let exp_many = step_summary("export_assets", r#"{"assets":[{},{}],"dir":"/out","written":2,"reused":0}"#, true);
+        assert_eq!(exp_many.to_english(), "2 assets exported");
+        let reused_one = step_summary("export_assets", r#"{"assets":[{}],"dir":"/out","written":0,"reused":1}"#, true);
+        assert_eq!(reused_one.to_english(), "1 asset already up to date");
+        let reused_many = step_summary("export_assets", r#"{"assets":[{},{}],"dir":"/out","written":0,"reused":2}"#, true);
+        assert_eq!(reused_many.to_english(), "2 assets already up to date");
+        let mixed = step_summary("export_assets", r#"{"assets":[{},{},{}],"dir":"/out","written":2,"reused":1}"#, true);
+        assert_eq!(mixed.to_english(), "2 exported, 1 up to date");
+        assert_eq!(step_title("export_assets", Some(&json!({"dryRun": true}))).for_outcome(&mixed), StepTitle::ExportedAssets);
     }
 }

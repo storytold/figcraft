@@ -2414,3 +2414,183 @@ fn new_skill_exposes_named_text_inputs_in_the_agent_pane() {
         assert_eq!(field.1.role(), role, "{name}");
     }
 }
+
+#[test]
+fn comment_resolve_renders_reopened_and_resolved_states() {
+    use crate::chat::format_step_title;
+    use figcraft_agent::StepTitle;
+
+    let cases = [
+        (json!({"id": 1, "resolved": false}), true, StepTitle::ReopenedComment, "Reopened comment"),
+        (json!({"id": 1, "resolved": false}), false, StepTitle::ReopenedComment, "Reopen comment"),
+        (json!({"id": 1, "resolved": true}), true, StepTitle::ResolvedComment, "Resolved comment"),
+        (json!({"id": 1}), true, StepTitle::ResolvedComment, "Resolved comment"),
+    ];
+
+    for (idx, (params, ok, want_title, want_text)) in cases.into_iter().enumerate() {
+        let mut chat = Chat::default();
+        let id = format!("cr-{idx}");
+        chat.apply(ChatEvent::ToolStart {
+            id: id.clone(),
+            name: "run_command".into(),
+            args: json!({"command": "comment.resolve", "params": params}),
+        });
+        chat.apply(ChatEvent::ToolEnd { id, name: "run_command".into(), ok, title: "comment.resolve".into(), text: "{}".into(), summary: None });
+        match &chat.entries[0] {
+            Entry::Tool { step_title, state, .. } => {
+                assert_eq!(step_title.as_ref(), Some(&want_title));
+                assert_eq!(format_step_title(&want_title, *state), want_text);
+            }
+            _ => panic!("expected a tool entry"),
+        }
+    }
+
+    // Verify rendered AccessKit label inside an expanded tool group.
+    let ctx = crate::framework::headless_context();
+    ctx.enable_accesskit();
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    app.chat.ensure_loaded(None);
+    let run = |app: &mut crate::FigApp, events: Vec<egui::Event>| {
+        let input =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 600.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| crate::chat::panel(app, ui));
+        out.textures_delta.clear();
+        out.platform_output.accesskit_update.expect("AccessKit update")
+    };
+    let _ = run(&mut app, vec![]);
+    app.chat.apply(ChatEvent::ToolStart {
+        id: "reopen-1".into(),
+        name: "run_command".into(),
+        args: json!({"command": "comment.resolve", "params": {"id": 9, "resolved": false}}),
+    });
+    app.chat.apply(ChatEvent::ToolEnd {
+        id: "reopen-1".into(),
+        name: "run_command".into(),
+        ok: true,
+        title: "comment.resolve".into(),
+        text: "{}".into(),
+        summary: None,
+    });
+    let update = run(&mut app, vec![]);
+    let group_at = update
+        .nodes
+        .iter()
+        .find_map(|(_, n)| {
+            (n.role() == egui::accesskit::Role::Button && n.label() == Some("1 step")).then(|| {
+                let b = n.bounds()?;
+                Some(egui::Pos2::new(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+            })?
+        })
+        .expect("1 step button");
+    for pressed in [true, false] {
+        let _ = run(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(group_at),
+                egui::Event::PointerButton { pos: group_at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+    }
+    let expanded = run(&mut app, vec![]);
+    assert!(expanded.nodes.iter().any(|(_, n)| n.label() == Some("Reopened comment")));
+}
+
+#[test]
+fn export_assets_renders_listings_and_exports_distinctly() {
+    use crate::chat::{format_step_summary, format_step_title};
+    use figcraft_agent::{StepSummary, StepTitle};
+
+    // Dry-run `export_assets` with `dir` still lists assets rather than exporting.
+    let mut chat = Chat::default();
+    chat.apply(ChatEvent::ToolStart { id: "ea-dry".into(), name: "export_assets".into(), args: json!({"dryRun": true, "dir": "/tmp/out"}) });
+    chat.apply(ChatEvent::ToolEnd {
+        id: "ea-dry".into(),
+        name: "export_assets".into(),
+        ok: true,
+        title: "export_assets".into(),
+        text: r#"{"assets":[{"id":1},{"id":2}],"skipped":[]}"#.into(),
+        summary: None,
+    });
+    match &chat.entries[0] {
+        Entry::Tool { step_title, step_summary, state, .. } => {
+            assert_eq!(step_title.as_ref(), Some(&StepTitle::ListedAssets));
+            assert_eq!(format_step_title(&StepTitle::ListedAssets, *state), "Listed assets");
+            assert_eq!(step_summary.as_ref(), Some(&StepSummary::AssetsListed(2)));
+            assert_eq!(format_step_summary(&StepSummary::AssetsListed(2)), "2 assets listed");
+        }
+        _ => panic!("expected a tool entry"),
+    }
+
+    // Actual export with `dir` reports exported/up-to-date counts.
+    let mut chat = Chat::default();
+    chat.apply(ChatEvent::ToolStart { id: "ea-write".into(), name: "export_assets".into(), args: json!({"dir": "/tmp/out"}) });
+    chat.apply(ChatEvent::ToolEnd {
+        id: "ea-write".into(),
+        name: "export_assets".into(),
+        ok: true,
+        title: "export_assets".into(),
+        text: r#"{"assets":[{"id":1},{"id":2},{"id":3}],"skipped":[],"dir":"/tmp/out","written":2,"reused":1}"#.into(),
+        summary: None,
+    });
+    match &chat.entries[0] {
+        Entry::Tool { step_title, step_summary, state, .. } => {
+            assert_eq!(step_title.as_ref(), Some(&StepTitle::ExportedAssets));
+            assert_eq!(format_step_title(&StepTitle::ExportedAssets, *state), "Exported assets");
+            assert_eq!(step_summary.as_ref(), Some(&StepSummary::AssetsExported { written: 2, reused: 1 }));
+            assert_eq!(format_step_summary(&StepSummary::AssetsExported { written: 2, reused: 1 }), "2 exported, 1 up to date");
+        }
+        _ => panic!("expected a tool entry"),
+    }
+
+    // `run_command("file.exportAssets")` without `dir` lists; with `dir` exports.
+    for (params, payload, want_title, want_summary) in [
+        (json!({"ids": [1]}), r#"{"assets":[{"id":1}],"skipped":[]}"#, StepTitle::ListedAssets, StepSummary::AssetsListed(1)),
+        (
+            json!({"ids": [1], "dir": "/tmp/out"}),
+            r#"{"assets":[{"id":1}],"skipped":[],"dir":"/tmp/out","written":0,"reused":1}"#,
+            StepTitle::ExportedAssets,
+            StepSummary::AssetsExported { written: 0, reused: 1 },
+        ),
+    ] {
+        let mut chat = Chat::default();
+        chat.apply(ChatEvent::ToolStart {
+            id: "fea".into(),
+            name: "run_command".into(),
+            args: json!({"command": "file.exportAssets", "params": params}),
+        });
+        chat.apply(ChatEvent::ToolEnd {
+            id: "fea".into(),
+            name: "run_command".into(),
+            ok: true,
+            title: "file.exportAssets".into(),
+            text: payload.into(),
+            summary: None,
+        });
+        match &chat.entries[0] {
+            Entry::Tool { step_title, step_summary, .. } => {
+                assert_eq!(step_title.as_ref(), Some(&want_title));
+                assert_eq!(step_summary.as_ref(), Some(&want_summary));
+            }
+            _ => panic!("expected a tool entry"),
+        }
+    }
+
+    // Orphaned `ToolEnd` (no `ToolStart` args) corrects title to `ListedAssets` from payload.
+    let mut chat = Chat::default();
+    chat.apply(ChatEvent::ToolEnd {
+        id: "orphan-ea".into(),
+        name: "export_assets".into(),
+        ok: true,
+        title: "export_assets".into(),
+        text: r#"{"assets":[],"skipped":[]}"#.into(),
+        summary: None,
+    });
+    match &chat.entries[0] {
+        Entry::Tool { step_title, step_summary, .. } => {
+            assert_eq!(step_title.as_ref(), Some(&StepTitle::ListedAssets));
+            assert_eq!(step_summary.as_ref(), Some(&StepSummary::AssetsListed(0)));
+        }
+        _ => panic!("expected a tool entry"),
+    }
+    assert_eq!(format_step_title(&StepTitle::ListedAssets, ToolState::Failed), "List assets");
+}

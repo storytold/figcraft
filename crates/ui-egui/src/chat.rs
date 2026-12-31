@@ -3069,6 +3069,7 @@ pub(crate) fn format_step_title(title: &StepTitle, state: ToolState) -> String {
         StepTitle::AddedComment => if completed { tr("Added comment") } else { tr("Add comment") }.to_string(),
         StepTitle::RepliedToComment => if completed { tr("Replied to comment") } else { tr("Reply to comment") }.to_string(),
         StepTitle::ResolvedComment => if completed { tr("Resolved comment") } else { tr("Resolve comment") }.to_string(),
+        StepTitle::ReopenedComment => if completed { tr("Reopened comment") } else { tr("Reopen comment") }.to_string(),
         StepTitle::DeletedComment => if completed { tr("Deleted comment") } else { tr("Delete comment") }.to_string(),
         StepTitle::CheckedFilteredCommands(query) => {
             if completed {
@@ -3129,6 +3130,7 @@ pub(crate) fn format_step_title(title: &StepTitle, state: ToolState) -> String {
         StepTitle::CheckingResult => tr("Checking the result").to_string(),
         StepTitle::ExportedSelection => if completed { tr("Exported selection") } else { tr("Export selection") }.to_string(),
         StepTitle::ExportedAssets => if completed { tr("Exported assets") } else { tr("Export assets") }.to_string(),
+        StepTitle::ListedAssets => if completed { tr("Listed assets") } else { tr("List assets") }.to_string(),
         StepTitle::LoadedSkillNamed(name) => {
             if completed {
                 trf("Loaded skill \"{name}\"", &[("name", name)])
@@ -3166,6 +3168,17 @@ pub(crate) fn format_step_summary(summary: &StepSummary) -> String {
         StepSummary::DesignFixesApplied(1) => tr("1 fix applied").to_string(),
         StepSummary::DesignFixesApplied(n) => trf("{count} fixes applied", &[("count", n)]),
         StepSummary::DesignFixesTruncated => tr("Review incomplete (layer limit reached)").to_string(),
+        StepSummary::AssetsListed(0) => tr("No assets listed").to_string(),
+        StepSummary::AssetsListed(1) => tr("1 asset listed").to_string(),
+        StepSummary::AssetsListed(n) => trf("{count} assets listed", &[("count", n)]),
+        StepSummary::AssetsExported { written: 0, reused: 0 } => tr("No assets exported").to_string(),
+        StepSummary::AssetsExported { written: 1, reused: 0 } => tr("1 asset exported").to_string(),
+        StepSummary::AssetsExported { written, reused: 0 } => trf("{count} assets exported", &[("count", written)]),
+        StepSummary::AssetsExported { written: 0, reused: 1 } => tr("1 asset already up to date").to_string(),
+        StepSummary::AssetsExported { written: 0, reused } => trf("{count} assets already up to date", &[("count", reused)]),
+        StepSummary::AssetsExported { written, reused } => {
+            trf("{written} exported, {reused} up to date", &[("written", written), ("reused", reused)])
+        }
         StepSummary::Fonts(0) => tr("No fonts").to_string(),
         StepSummary::Fonts(1) => tr("1 font").to_string(),
         StepSummary::Fonts(n) => trf("{count} fonts", &[("count", n)]),
@@ -6727,5 +6740,83 @@ mod tests {
         let _ = chat_frame(&mut full_app, &full_ctx, full_h, None, vec![]);
         let full_settled = chat_frame(&mut full_app, &full_ctx, full_h, None, vec![]).0;
         assert_nested_export_row_visible(&full_settled, full_h, full_last, full_more, full_export_btn, last_more_label, "full 200pt list -> row 27");
+    }
+
+    #[test]
+    fn virtualized_tool_details_toggle_preserves_node_ids_and_invalidates_height() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, TreeId};
+
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, Tokens::light());
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let payload = (0..12).map(|i| format!("line-{i}: payload value")).collect::<Vec<_>>().join("\n");
+        app.chat.entries = vec![
+            Entry::Tool {
+                title: "get_node".into(),
+                step_title: Some(StepTitle::InspectedLayerById(7)),
+                label: String::new(),
+                summary: "\"Hero\" (100×50)".into(),
+                step_summary: Some(StepSummary::Layer { name: "Hero".into(), dims: Some((100, 50)), children: 0 }),
+                raw: format!("get_node\n{payload}"),
+                state: ToolState::Ok,
+                layers: Vec::new(),
+            },
+            Entry::Assistant("Following reply anchor.".into()),
+        ];
+        for i in 0..30 {
+            app.chat.entries.push(Entry::Assistant(format!("Filler reply {i}.\nSecond filler line {i}.")));
+        }
+
+        let mut frame = |height, offset, events| chat_frame(&mut app, &ctx, height, offset, events).0;
+        let click = |id| {
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: AkAction::Click,
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                data: None,
+            })]
+        };
+
+        let _ = frame(600.0, Some(0.0), vec![]);
+        let t0 = frame(600.0, Some(0.0), vec![]).platform_output.accesskit_update.expect("collapsed tree");
+        let group_id = accesskit_button(&t0, "1 step").0;
+        let _ = frame(600.0, Some(0.0), click(group_id));
+        let _ = frame(600.0, Some(0.0), vec![]);
+        let closed_out = frame(600.0, Some(0.0), vec![]);
+        let closed_tree = closed_out.platform_output.accesskit_update.expect("expanded group tree");
+        let details_id = accesskit_button(&closed_tree, "Details").0;
+        let anchor_id = accesskit_label_id(&closed_tree, "Following reply anchor.");
+        let anchor_y_before = accesskit_node_rect(&closed_tree, anchor_id).min.y;
+
+        // Opening Details on-screen must invalidate the cached virtualized height and push the next entry down.
+        let _ = frame(600.0, Some(0.0), click(details_id));
+        let _ = frame(600.0, Some(0.0), vec![]);
+        let open_onscreen = frame(600.0, Some(0.0), vec![]);
+        let open_tree = open_onscreen.platform_output.accesskit_update.expect("open details onscreen tree");
+        let raw_text_id = accesskit_selectable_id(&open_tree, "Raw tool details", &format!("get_node\n{payload}"));
+        let anchor_y_after = accesskit_node_rect(&open_tree, anchor_id).min.y;
+        assert!(anchor_y_after > anchor_y_before, "opening Details must grow cached height ({anchor_y_before} -> {anchor_y_after})");
+
+        // Scrolling off-screen keeps exact NodeIds for Details disclosure and Raw tool details.
+        let _ = frame(260.0, Some(10_000.0), vec![]);
+        let offscreen = frame(260.0, None, vec![]);
+        assert!(visible_text_span(&offscreen, "Details").is_none());
+        let off_tree = offscreen.platform_output.accesskit_update.expect("offscreen tree");
+        assert_eq!(accesskit_button(&off_tree, "Details").0, details_id);
+        assert_eq!(accesskit_selectable_id(&off_tree, "Raw tool details", &format!("get_node\n{payload}")), raw_text_id);
+
+        // Clicking Details off-screen toggles it closed, and scrolling back reflects the collapsed height.
+        let _ = frame(260.0, None, click(details_id));
+        let off_closed = frame(260.0, None, vec![]).platform_output.accesskit_update.expect("offscreen closed tree");
+        assert_eq!(accesskit_button(&off_closed, "Details").1.is_expanded(), Some(false));
+        let _ = frame(600.0, Some(0.0), vec![]);
+        let back_tree = frame(600.0, Some(0.0), vec![]).platform_output.accesskit_update.expect("back onscreen tree");
+        assert_eq!(accesskit_button(&back_tree, "Details").0, details_id);
+        let anchor_y_collapsed = accesskit_node_rect(&back_tree, anchor_id).min.y;
+        assert!(
+            (anchor_y_collapsed - anchor_y_before).abs() < 1.0,
+            "closing Details off-screen must restore height ({anchor_y_collapsed} vs {anchor_y_before})"
+        );
     }
 }
