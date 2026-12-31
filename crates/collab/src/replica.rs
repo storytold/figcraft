@@ -217,12 +217,18 @@ impl Replica {
     /// Apply `changes` in order. Node changes come first in a batch made by [`diff`](crate::diff);
     /// any order is accepted. Pages are re-listed by their keys at the end.
     pub fn apply(&mut self, changes: &[Change], mode: Mode) -> Result<Applied, Error> {
+        self.apply_observed(changes, mode, |_| {})
+    }
+
+    /// Report only the operations that took effect. In a lenient batch a
+    /// skipped creation must not supply the identity of an earlier layer.
+    pub(crate) fn apply_observed(&mut self, changes: &[Change], mode: Mode, mut accepted: impl FnMut(usize)) -> Result<Applied, Error> {
         self.doc.take_dirty();
         let mut out = Applied::default();
         let mut edges_left = crate::server::MAX_DELETED;
         let (mut relist, mut relist_all) = (BTreeSet::new(), false);
         let mut index = docprops::Index::default();
-        for c in changes {
+        for (i, c) in changes.iter().enumerate() {
             // While a snapshot is applied, on the web the heap grows in large steps instead of
             // page by page ([`crate::heap`]); a live batch doesn't reserve anything.
             crate::heap::keep_ahead();
@@ -233,8 +239,12 @@ impl Replica {
                 }
                 Ok(Relist::All) => relist_all = true,
                 Err(e) if mode == Mode::Strict => return Err(e),
-                Err(_) => out.skipped += 1,
+                Err(_) => {
+                    out.skipped += 1;
+                    continue;
+                }
             }
+            accepted(i);
         }
         if relist_all || !relist.is_empty() {
             self.relist_pages(relist, relist_all);

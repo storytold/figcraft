@@ -122,6 +122,12 @@ impl DeletedStrokes {
         let incompatible = || Error::Invalid("Update FigCraft to restore this vector with per-segment strokes.".into());
         let mut restored = BTreeSet::new();
         for change in changes {
+            // A new generation can follow a local undo in the same batch.
+            // A duplicate Create alone may be skipped, so wait for deletion.
+            if let Change::Delete { id } = change {
+                restored.remove(id);
+                continue;
+            }
             if let Change::Set { id, prop: Prop::Kind, .. } = change
                 && restored.contains(id)
             {

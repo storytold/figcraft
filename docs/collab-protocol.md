@@ -176,6 +176,10 @@ Every synced thing is an **object** with an id, a type and a set of **properties
   of that vector on main. A deletion can restore an older weight or ink the
   source explicitly cleared. A different known generation of the same id
   is independent. A creation with no known token is checked by id alone.
+  The server uses the last successful creation on each side. A skipped
+  duplicate or a later kind change cannot supply a missing token. A token
+  restored from a local deletion keeps replicas in sync but does not
+  identify the source generation of a transfer.
   Other properties remain editable.
 
   An older editor can mark a branch `Merged` only once main has its edge
@@ -209,7 +213,9 @@ Every synced thing is an **object** with an id, a type and a set of **properties
   A branch edit or save names no source version. When the incoming path
   matches a saved path of this generation and shape, an older editor must
   preserve its edge settings, including a cleared override. This can block
-  an indistinguishable local edit or undo.
+  an indistinguishable local edit or undo. Without a conflicting version,
+  a tokenless undo on a branch uses its own deletion record. An explicit
+  token for a different layer cannot claim that exception.
   An editor announcing `segment-strokes` can deliberately keep main's
   settings or clear the strokes. Older servers lack this guard.
 
