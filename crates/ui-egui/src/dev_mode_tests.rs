@@ -279,6 +279,31 @@ fn a_typed_rule_stays_when_the_field_loses_focus() {
     assert_eq!(draft.as_deref(), Some("Cards stack"));
 }
 
+/// The Status section's Focus view button.
+fn focus_button(u: &mut crate::layers_drag_tests::Ui) -> Node {
+    tree(u).into_iter().find(|n| n.role() == Role::Button && n.label() == Some("Focus view")).expect("the Focus view button")
+}
+
+#[test]
+fn focus_view_in_a_version_preview_is_disabled_and_says_why() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400, "name": "Login"})).unwrap());
+    s.execute("node.set", &json!({"id": f, "props": {"devStatus": "readyForDev"}})).unwrap();
+    s.execute("file.saveVersion", &json!({"name": "Ready"})).unwrap();
+    s.execute("select.set", &json!({"ids": [f]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    u.ctx.enable_accesskit();
+    assert!(!focus_button(&mut u).is_disabled(), "usable on the current version");
+    u.app.run("version.preview", json!({"index": 0}));
+    u.app.run("select.set", json!({"ids": [f]}));
+    let button = focus_button(&mut u);
+    assert!(button.is_disabled(), "screen readers hear it is unavailable");
+    let shown = crate::field_ellipsis_tests::hover(&mut u, centre(&button));
+    assert!(shown.iter().any(|t| t == "Go back to the current version to use focus view"), "the tooltip says why: {shown:?}");
+    assert!(!shown.iter().any(|t| t == "Show only this on the canvas"), "not the usual tooltip");
+}
+
 /// The text the field whose editor is `te` shows, as assistive technology reads it.
 fn shown(u: &mut crate::layers_drag_tests::Ui, te: egui::Id) -> String {
     let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;

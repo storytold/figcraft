@@ -54,11 +54,12 @@ pub trait Services {
         false
     }
     /// Hand a document's own file over (Save and Save As where the platform saves by downloads),
-    /// as [`download`](Self::download) does. `file` is the document as handed over, for a platform
+    /// as [`download`](Self::download) does. `save_as` asks the host for a new file even if the name matches.
+    /// `file` is the document as handed over, for a platform
     /// whose host says only later whether it stored the file ([`Delivery::Pending`]); it then
     /// calls [`FigApp::document_stored`](crate::FigApp::document_stored) with it, or
     /// [`FigApp::document_not_stored`](crate::FigApp::document_not_stored).
-    fn deliver_document(&mut self, name: &str, bytes: &[u8], _file: FileSnapshot) -> Delivery {
+    fn deliver_document(&mut self, name: &str, bytes: &[u8], _file: FileSnapshot, _save_as: bool) -> Delivery {
         if self.download(name, bytes) { Delivery::Saved } else { Delivery::Refused }
     }
     /// The document file a host page opened as the tab `doc` (a document uid), where the app runs

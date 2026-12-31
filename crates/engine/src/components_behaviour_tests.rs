@@ -866,6 +866,52 @@ fn variant_combinations_order_default_and_conflicts() {
     healthy(&s);
 }
 
+#[test]
+fn a_variant_name_without_a_value_is_reported_until_renamed() {
+    let mut s = Session::new();
+    let v: Vec<NodeId> = ["State=Idle", "State=Busy"]
+        .iter()
+        .enumerate()
+        .map(|(k, name)| {
+            let f = idv(&ex(&mut s, "frame.create", json!({"x": k as f64 * 100.0, "y": 0, "width": 80, "height": 40, "name": name})));
+            idv(&ex(&mut s, "component.create", json!({"ids": [f]})))
+        })
+        .collect();
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": v.clone()})));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 300})));
+    let props = |s: &mut Session| ex(s, "component.properties", json!({"id": set}));
+    assert_eq!(props(&mut s)["malformed"], json!([]));
+    // "Busy" alone names no property: the set reports it and Busy is no longer offered.
+    ex(&mut s, "node.set", json!({"ids": [v[1]], "props": {"name": "Busy"}}));
+    let p = props(&mut s);
+    assert_eq!(p["malformed"], json!([v[1].0]), "{p}");
+    assert_eq!(p["conflicts"], json!([]), "a lone malformed name is not a conflict");
+    assert_eq!(p["properties"][0]["options"], json!(["Idle"]), "{p}");
+    ex(&mut s, "node.set", json!({"ids": [v[0]], "props": {"name": "Idle"}}));
+    assert_eq!(props(&mut s)["malformed"], json!([v[0].0, v[1].0]));
+    ex(&mut s, "node.set", json!({"ids": [v[0]], "props": {"name": "State=Idle"}}));
+    assert_eq!(props(&mut s)["malformed"], json!([v[1].0]));
+    // Restoring Busy clears the remaining diagnostic and makes it selectable again.
+    ex(&mut s, "node.set", json!({"ids": [v[1]], "props": {"name": "State=Busy"}}));
+    let p = props(&mut s);
+    assert_eq!(p["malformed"], json!([]), "{p}");
+    assert_eq!(p["properties"][0]["options"], json!(["Idle", "Busy"]), "{p}");
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"State": "Busy"}}));
+    assert_eq!(component_of(&s, i), v[1]);
+    // Naming a property twice keeps only the last value, so Busy can't be reached either.
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"State": "Idle"}}));
+    ex(&mut s, "node.set", json!({"ids": [v[1]], "props": {"name": "State=Busy, State=Hover"}}));
+    assert_eq!(props(&mut s)["malformed"], json!([v[1].0]), "a repeated property is reported");
+    ex(&mut s, "node.set", json!({"ids": [v[1]], "props": {"name": "State=Busy"}}));
+    assert_eq!(props(&mut s)["malformed"], json!([]));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"State": "Busy"}}));
+    assert_eq!(component_of(&s, i), v[1]);
+    // Deleting the last variant property names every variant "Default": nothing to rename.
+    ex(&mut s, "component.deleteProperty", json!({"id": set, "name": "State"}));
+    assert_eq!(props(&mut s)["malformed"], json!([]), "a set without variant properties reports none");
+    healthy(&s);
+}
+
 /// Components "From" and "To" with layers named alike ("Bg" rectangle, "Title" text) and one only
 /// "From" has ("Mark"); an instance of From with overrides on all three. Returns (from, to, inst).
 fn swap_kit(s: &mut Session) -> (NodeId, NodeId, NodeId) {

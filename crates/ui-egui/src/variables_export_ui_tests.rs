@@ -3,10 +3,13 @@
 
 use std::sync::{Arc, Mutex};
 
+use egui::{Key, Modifiers};
 use figcraft_engine::Session;
 use serde_json::{Value, json};
 
-use crate::variables_panel::{export_dialog, export_mode_dialog};
+use crate::layers_drag_tests::Ui;
+use crate::shortcut_keys_tests::press;
+use crate::variables_panel::export_dialog;
 use crate::{FigApp, NoServices, Services};
 
 pub(crate) type Downloads = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
@@ -89,21 +92,53 @@ fn an_export_that_leaves_something_out_says_what() {
 }
 
 #[test]
-fn a_mode_exports_alone_from_its_header() {
-    let (mut app, got) = browser(true);
-    let doc = app.session.doc().unwrap();
-    let coll = doc.variables.collection("Theme").unwrap().clone();
-    let dark = coll.modes.iter().find(|m| m.name == "Dark").unwrap().clone();
-    export_mode_dialog(&mut app, &coll, &dark);
+fn keyboard_export_from_an_extended_mode_header_downloads_its_override() {
+    let mut u = Ui::new(session());
+    let got = Downloads::default();
+    u.app.services = Box::new(Browser { got: got.clone(), deliver: true });
+    let brand = u.app.session.execute("variable.extendCollection", &json!({"collection": "Theme", "name": "Brand"})).unwrap();
+    let vars = &u.app.session.doc().unwrap().variables;
+    let primary = vars.variables.iter().find(|v| Some(v.collection.as_str()) == brand["id"].as_str() && v.name == "color/primary").unwrap();
+    let set = json!({"variable": primary.id, "mode": "Dark", "value": "#ff0000"});
+    u.app.session.execute("variable.set", &set).unwrap();
+    u.app.ui.variables = Some(Default::default());
+    for _ in 0..10 {
+        u.frame(vec![]);
+    }
+    for row in ["Brand", "Dark"] {
+        for _ in 0..200 {
+            press(&mut u, Key::Tab, Modifiers::NONE);
+            u.frame(vec![]);
+            if crate::a11y::focused_name(&u.ctx) == row {
+                break;
+            }
+        }
+        assert_eq!(crate::a11y::focused_name(&u.ctx), row);
+        if row == "Brand" {
+            press(&mut u, Key::Enter, Modifiers::NONE);
+            u.frame(vec![]);
+        }
+    }
+    press(&mut u, Key::F10, Modifiers::SHIFT);
+    // The menu opens, then its first item takes the keyboard.
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Import into this mode…");
+    press(&mut u, Key::ArrowDown, Modifiers::NONE);
+    u.frame(vec![]);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Export mode as design tokens…");
+    press(&mut u, Key::Enter, Modifiers::NONE);
+    u.frame(vec![]);
+
     let got = got.lock().unwrap();
     let [(name, bytes)] = got.as_slice() else { panic!("one download, got {}", got.len()) };
-    assert!(name.contains("Dark") && name.ends_with(".tokens.json"), "{name}");
+    assert_eq!(name, "Brand Dark.tokens.json");
     let tokens: Value = serde_json::from_slice(bytes).unwrap();
-    let whole = app.session.execute("variable.export", &json!({"format": "dtcg"})).unwrap()["text"].as_str().unwrap().to_string();
-    let whole: Value = serde_json::from_str(&whole).unwrap();
-    let primary = &whole["Theme"]["color"]["primary"]["$extensions"]["ai.storyteller.figcraft"]["modes"];
-    assert_eq!(tokens["Theme"]["color"]["primary"]["$value"], primary["Dark"], "{tokens}");
+    assert_eq!(tokens["Brand"]["color"]["primary"]["$value"]["components"], json!([1.0, 0.0, 0.0]));
+    assert_eq!(tokens["Brand"]["$extensions"][figcraft_format::dtcg::EXTENSION]["modes"], json!(["Dark"]));
     assert!(!tokens.to_string().contains("Light"), "{tokens}");
+    assert!(tokens.get("Theme").is_none());
 }
 
 #[test]

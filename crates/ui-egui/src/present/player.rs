@@ -365,6 +365,7 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
             (BarAction::Close, tr_noop("Close preview"), Icon::Close),
             (BarAction::Present, tr_noop("Present"), Icon::Play),
             (BarAction::Restart, tr_noop("Restart"), Icon::Reset),
+            (BarAction::Follow, tr_noop("Follow on the canvas"), Icon::Frame),
         ]
     } else if chrome.view_only {
         // Nothing to close to, and nothing that changes the file.
@@ -402,7 +403,13 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
         if icons_only {
             resp = resp.tip(shown);
         }
-        let on = (act == BarAction::Comments && p.view.comments) || (act == BarAction::Inspect && p.view.inspect);
+        let on = (act == BarAction::Comments && p.view.comments)
+            || (act == BarAction::Inspect && p.view.inspect)
+            || (act == BarAction::Follow && chrome.follow);
+        if act == BarAction::Follow {
+            resp = resp.tip(tr("Select and show each screen the prototype reaches on the canvas"));
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, shown));
+        }
         if on {
             crate::theme::accent_box(ui.painter(), &t, br, CornerRadius::same(5), t.accent);
         } else if resp.hovered() {

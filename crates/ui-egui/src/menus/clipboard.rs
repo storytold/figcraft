@@ -373,24 +373,37 @@ fn paste_on_board(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bo
 
 /// The clipboard's encoded image and its pixel dimensions.
 fn clipboard_pixels(app: &mut FigApp) -> Option<(Vec<u8>, (u32, u32))> {
-    app.services
-        .clipboard_get_png()
-        .filter(|png| png.len() <= crate::MAX_CLIPBOARD_PNG_BYTES)
-        .and_then(with_pixel_size)
-        .or_else(|| with_pixel_size(encoded_clipboard_image(app)?))
+    app.services.clipboard_get_png().and_then(with_pixel_size).or_else(|| with_pixel_size(encoded_clipboard_image(app)?))
 }
 
 const MAX_PASTED_IMAGE_PIXELS: u64 = 100_000_000;
 
-fn with_pixel_size(png: Vec<u8>) -> Option<(Vec<u8>, (u32, u32))> {
-    use image::ImageDecoder as _;
-    let decoder = image::ImageReader::new(std::io::Cursor::new(&png)).with_guessed_format().ok()?.into_decoder().ok()?;
-    let (w, h) = decoder.dimensions();
+fn check_pasted_dimensions((w, h): (u32, u32)) -> image::ImageResult<()> {
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PASTED_IMAGE_PIXELS {
-        return None;
+        return Err(image::ImageError::Limits(image::error::LimitErrorKind::DimensionError.into()));
     }
-    image::DynamicImage::from_decoder(decoder).ok()?;
-    Some((png, (w, h)))
+    Ok(())
+}
+
+fn with_pixel_size(png: Vec<u8>) -> Option<(Vec<u8>, (u32, u32))> {
+    use image::GenericImageView as _;
+    let dimensions = decode_pasted_image(&png).ok()?.dimensions();
+    Some((png, dimensions))
+}
+
+pub(crate) fn decode_pasted_image(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    use image::ImageDecoder as _;
+    use image::error::LimitErrorKind;
+    if bytes.len() > crate::MAX_CLIPBOARD_PNG_BYTES {
+        return Err(image::ImageError::Limits(LimitErrorKind::InsufficientMemory.into()));
+    }
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.into_decoder()?;
+    check_pasted_dimensions(decoder.dimensions())?;
+    // Account for the output buffer just as ImageReader::decode does.
+    let mut limits = image::Limits::default();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    image::DynamicImage::from_decoder(decoder)
 }
 
 fn encoded_clipboard_image(app: &mut FigApp) -> Option<Vec<u8>> {
@@ -406,4 +419,17 @@ fn encoded_clipboard_image(app: &mut FigApp) -> Option<Vec<u8>> {
 pub(super) fn text_layers_text(doc: &figcraft_doc::Document, ids: &[figcraft_doc::NodeId]) -> Option<String> {
     let texts: Option<Vec<&str>> = ids.iter().map(|i| doc.node(*i).and_then(|n| n.kind.text()).map(|t| t.characters.as_str())).collect();
     texts.map(|t| t.join("\n")).filter(|t| !t.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachment_limits_use_the_full_declared_pixel_count() {
+        assert!(check_pasted_dimensions((10_000, 10_000)).is_ok());
+        assert!(check_pasted_dimensions((10_000, 10_001)).is_err());
+        assert!(check_pasted_dimensions((65_536, 65_536)).is_err());
+        assert!(check_pasted_dimensions((0, 10)).is_err());
+    }
 }

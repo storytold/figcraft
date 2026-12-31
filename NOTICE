@@ -21,6 +21,16 @@ Rust crate dependencies keep their own licenses (MIT, Apache-2.0, BSD, ISC, Zlib
 default fonts, CDLA-Permissive-2.0 for the root certificate list webpki-roots compiles in, and
 similar permissive licenses); see each crate's metadata.
 
+FreeBSD package dependencies
+----------------------------
+The FreeBSD .pkg declares these system packages as dependencies
+(packaging/freebsd/runtime-deps). They are installed by pkg from the FreeBSD
+package repository and keep their own licences; none of their code or files is
+bundled in this repository or in the package. Licences as the FreeBSD ports
+declare them: fontconfig, libX11, libXcursor, libXi, libxkbcommon, mesa-dri,
+mesa-libs and wayland: MIT; vulkan-loader: Apache-2.0; libglvnd: MIT and
+Apache-2.0.
+
 Linux Wayland window decorations
 -------------------------------
 sctk-adwaita 0.10.1 (https://github.com/PolyMeilex/sctk-adwaita,
@@ -86,6 +96,35 @@ https://github.com/open-pencil/open-pencil/pull/2241
 MIT License
 
 Copyright (c) 2026 Danila Poyarkov and OpenPencil contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+Hugeicons Free (optional desktop download)
+-------------------------------------------
+@hugeicons/core-free-icons 4.5.0 (https://github.com/hugeicons/hugeicons)
+provides the Stroke Rounded icon data that FigCraft converts to SVG on request.
+The download carries the following licence.
+
+MIT License
+
+Copyright (c) 2025 Hugeicons
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

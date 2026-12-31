@@ -44,8 +44,7 @@ pub fn export(
     let mut root = Map::new();
     let mut warnings = Vec::new();
     for c in colls {
-        let named = |m: &str| c.modes.iter().find(|x| x.id == m).or_else(|| c.modes.iter().find(|x| x.name == m));
-        let Some(shown) = mode.and_then(named).or(c.modes.first()) else { continue };
+        let Some(shown) = mode.and_then(|key| c.find_mode(key)).or(c.modes.first()) else { continue };
         let modes: Vec<&Mode> = if only { vec![shown] } else { c.modes.iter().collect() };
         let key = segment(&c.name);
         if root.contains_key(&key) {
