@@ -1915,7 +1915,6 @@ impl Chat {
             approval_ui(ui, t, i, a, action);
         }
         if self.running {
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
             let base = tr("Working…");
             let secs = self.turn_started.map_or(0, |t0| t0.elapsed().as_secs());
             let elapsed = if secs < 60 { trf("{n} s", &[("n", &secs)]) } else { trf("{m} min {s} s", &[("m", &(secs / 60)), ("s", &(secs % 60))]) };
@@ -1928,6 +1927,9 @@ impl Chat {
                         Spinner::new().extent(SpinnerSize::Control).id(id).show_at(ui, rect);
                     }
                     let resp = ui.caption(RichText::new(&label).font(regular(11.0)).color(t.text_secondary));
+                    if ui.is_rect_visible(resp.rect) {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                    }
                     a11y::announce(&resp, &label);
                     a11y::describe(&resp, tr("The agent is working on the canvas"));
                 });
