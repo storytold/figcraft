@@ -18,7 +18,9 @@ fn app() -> FigApp {
 #[test]
 fn layers_and_assets_icon_buttons_paint_16pt() {
     let mut a = app();
-    let rail = painted_rects(None, |ui| crate::layers::left_panel(&mut a, ui));
+    let rail = painted_rects(None, |ui| {
+        crate::layers::left_panel(&mut a, ui);
+    });
     for icon in [Icon::Panels, Icon::Search, Icon::Plus] {
         assert!(paints_icon_at_button_size(&rail, icon), "Layers panel: {icon:?} is not 16 pt");
     }

@@ -115,7 +115,10 @@ fn drop_position(places: &[(usize, usize, Rect)], from: usize, pointer_x: f32) -
 
 /// Draw the top tab bar: Home, document and presenter tabs, new-tab and window controls,
 /// open/close/reorder animation and tab closing, pausing the presenter when going Home.
-pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
+/// When an editor field needs to finish, return the clicked file's uid for the caller to switch
+/// to after drawing the panels.
+pub fn tab_bar(app: &mut FigApp, ui: &mut Ui, finish_field: bool) -> Option<u64> {
+    let mut after_field = None;
     let t = Tokens::get(ui.ctx());
     egui::Panel::top("tab_bar").exact_size(HEIGHT).frame(egui::Frame::NONE.fill(t.tab_bar)).show(ui, |ui| {
         let rect = ui.max_rect();
@@ -317,11 +320,16 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
             x += OVERFLOW_WIDTH;
         }
         strip_end(app, ui, &t, rect, x, end_w);
-        if let Some(i) = switch {
-            pause_present(app);
-            app.run("doc.switch", json!({"index": i}));
-            app.ui.home = false;
-        }
+        after_field = switch.and_then(|i| {
+            if finish_field && !app.ui.home && app.ui.present.is_none() {
+                app.session.docs.get(i).map(|d| d.uid)
+            } else {
+                pause_present(app);
+                app.run("doc.switch", json!({"index": i}));
+                app.ui.home = false;
+                None
+            }
+        });
         if let Some(id) = close_present_tab {
             close_present(app, id);
         } else if let Some(id) = to_present {
@@ -352,6 +360,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
             ui.ctx().request_repaint();
         }
     });
+    after_field
 }
 
 /// The new-tab button at `x` after the last tab, the bell and the theme toggle at the strip's end

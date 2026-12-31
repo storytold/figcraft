@@ -411,19 +411,26 @@ pub fn safe_file_name(name: &str) -> String {
     name.chars().take(200).map(|c| if c.is_control() || FORBIDDEN_FILE_NAME_CHARS.contains(c) { '_' } else { c }).collect()
 }
 
-/// Layers on `page` that have export settings (document order).
+/// `page` when it has export settings of its own, then the layers on it that have some (document
+/// order).
 pub fn exportable_layers(doc: &Document, page: NodeId) -> Vec<NodeId> {
-    doc.subtree(page).into_iter().skip(1).filter(|i| doc.node(*i).is_some_and(|n| !n.exports.is_empty())).collect()
+    doc.subtree(page).into_iter().filter(|i| doc.node(*i).is_some_and(|n| !n.exports.is_empty())).collect()
+}
+
+/// What exporting `ids` draws: a page stands for all of its top-level layers (a page's own export
+/// settings export the whole page).
+fn drawn_ids(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    ids.iter().flat_map(|i| doc.node(*i).filter(|n| n.is_page()).map_or_else(|| vec![*i], |p| p.children.clone())).collect()
 }
 
 /// Named layers (`ids` / `id`), checked like other commands; empty when none are named, so the
 /// caller can fall back to its default instead of silently dropping a bad id.
-/// The layers an export of `p` draws: its `ids`, else the selection, else the page's top-level
-/// layers (`file.export`, and the window's `ui.render`).
+/// The layers an export of `p` draws: its `ids` (a page's top-level layers for a page), else the
+/// selection, else the page's top-level layers (`file.export`, and the window's `ui.render`).
 pub fn export_ids(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let ids = export_targets("file.export", s, p)?;
     if !ids.is_empty() {
-        return Ok(ids);
+        return Ok(drawn_ids(s.doc()?, &ids));
     }
     Ok(s.doc()?.get(s.page()?)?.children.clone())
 }
@@ -460,11 +467,16 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.exportLayers";
     let doc = s.doc()?;
     let assets = boolean(p, "assets").unwrap_or(false);
+    let layout = super::app_layout::layout_param(cmd, p)?;
     let mut ids = export_targets(cmd, s, p)?;
     if ids.is_empty() {
-        ids = if assets { vec![s.page()?] } else { exportable_layers(doc, s.page()?) };
+        let page = s.page()?;
+        ids = if assets { vec![page] } else { exportable_layers(doc, page) };
+        // An app layout writes layer assets: the page's own settings don't make it one.
+        if layout.is_some() {
+            ids.retain(|i| *i != page);
+        }
     }
-    let layout = super::app_layout::layout_param(cmd, p)?;
     if assets && layout.is_some() {
         return Err(bad(cmd, "assets and layout don't go together: pick the layers to export with ids"));
     }
@@ -487,6 +499,8 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     // And a color profile for every PNG, JPG and WebP.
     let profile = color_profile_param(cmd, p)?;
     let mut files = Vec::with_capacity(jobs.len());
+    let includes_page = layout.is_none() && jobs.iter().any(|job| doc.node(job.id).is_some_and(|n| n.is_page()));
+    let (mut failed, mut first_error) = (Vec::new(), None);
     for job in &jobs {
         let setting = ExportSetting {
             print: print.unwrap_or(job.setting.print),
@@ -494,14 +508,28 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
             color_profile: profile.unwrap_or(job.setting.color_profile),
             ..job.setting.clone()
         };
-        let scale = export_scale(doc, &[job.id], &setting);
-        let (bytes, warnings) = export_file(doc, &[job.id], &setting, scale)?;
+        let drawn = drawn_ids(doc, &[job.id]);
+        let scale = export_scale(doc, &drawn, &setting);
+        let (bytes, warnings) = match export_file(doc, &drawn, &setting, scale) {
+            Ok(out) => out,
+            Err(e) if !includes_page => return Err(e),
+            Err(e) => {
+                failed.push(json!({"name": job.file, "id": job.id, "error": e.to_string()}));
+                first_error.get_or_insert(e);
+                continue;
+            }
+        };
         let mut f = json!({"name": job.file, "id": job.id, "bytes": bytes.len()});
         if setting.format == ExportFormat::VectorDrawable {
             f["warnings"] = json!(warnings);
         }
         deliver(dir.as_deref(), zip, &mut members, &job.file, bytes, &mut f)?;
         files.push(f);
+    }
+    if files.is_empty()
+        && let Some(e) = first_error
+    {
+        return Err(e);
     }
     // Files a layout adds beside the images (an iOS image set's Contents.json).
     for (name, bytes) in &extra {
@@ -511,6 +539,9 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let with_settings: std::collections::BTreeSet<NodeId> = jobs.iter().map(|j| j.id).collect();
     let mut r = json!({"files": files, "skipped": ids.len().saturating_sub(with_settings.len())});
+    if !failed.is_empty() {
+        r["failed"] = json!(failed);
+    }
     if zip {
         let archive = figcraft_format::zip_files(members.iter().map(|(n, b)| (*n, b.as_slice()))).map_err(|e| EngineError::Other(e.to_string()))?;
         r["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&archive));

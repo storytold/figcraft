@@ -716,3 +716,104 @@ fn inspect_reports_a_fill_hidden_from_exports_and_it_writes_back() {
     set(&mut s, &[b], json!({"fills": reported}));
     assert!(!s.doc().unwrap().node(b).unwrap().fills[0].show_in_export, "written back, it stays out of exports");
 }
+
+/// A page's own export settings (set with nothing selected) export the whole page: `file.export`
+/// and `file.exportLayers` draw a page as all of its top-level layers, and with nothing named or
+/// selected `file.exportLayers` writes the page's settings too (File > Export), each over every
+/// layer, with an Android Vector Drawable's warnings.
+#[test]
+fn a_pages_own_export_settings_export_all_of_its_layers() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#FF0000", None);
+    // A faded frame of overlapping shapes 100 px away: a drawable warns about its opacity.
+    let f = frame(&mut s, 100.0, 0.0, 20.0, 10.0, false);
+    for _ in 0..2 {
+        rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#0000FF", Some(f));
+    }
+    set(&mut s, &[f], json!({"opacity": 0.5}));
+    ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "2x", "format": "png"}}));
+    ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "1x", "suffix": "-android", "format": "xml"}}));
+    s.set_selection(Vec::new());
+    let r = ex(&mut s, "file.exportLayers", json!({}));
+    let files = r["files"].as_array().unwrap();
+    let names: Vec<&str> = files.iter().filter_map(|f| f["name"].as_str()).collect();
+    assert_eq!(names, ["Page 1@2x.png", "Page 1-android.xml"]);
+    let png = base64::engine::general_purpose::STANDARD.decode(files[0]["data"].as_str().unwrap()).unwrap();
+    assert!(png_size(&png).0 >= 2 * 120, "the 2x PNG spans every layer on the page");
+    assert!(files[1]["warnings"].as_array().is_some_and(|w| !w.is_empty()), "the drawable says what it changed: {r}");
+    // A one-off export of the page draws the same area.
+    let png = export(&mut s, json!({"ids": [page], "scale": 2}));
+    assert!(png_size(&png).0 >= 2 * 120);
+}
+
+/// An app layout exports layer assets: with nothing named or selected, a page's own SVG setting
+/// leaves an iOS layout export as it was, while the flat export writes the page's SVG too.
+#[test]
+fn a_pages_own_settings_stay_out_of_app_layout_exports() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let icon = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#FF0000", None);
+    name(&mut s, icon, "Icon");
+    ex(&mut s, "export.add", json!({"ids": [icon]}));
+    s.set_selection(Vec::new());
+    let names = |s: &mut Session, p: Value| -> Vec<String> {
+        ex(s, "file.exportLayers", p)["files"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str().map(str::to_string)).collect()
+    };
+    let ios = names(&mut s, json!({"layout": "ios"}));
+    ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "1x", "format": "svg"}}));
+    assert_eq!(names(&mut s, json!({"layout": "ios"})), ios, "the page makes no image set");
+    assert!(names(&mut s, json!({})).iter().any(|n| n == "Page 1.svg"), "the flat export writes the page's SVG");
+}
+
+/// One file too large to draw doesn't stop the rest: a page 9,010 units wide has no 2x PNG (past
+/// the 16,384-pixel side), but its SVG and a layer's own PNG still export, and the result names
+/// the PNG in `failed` with its reason. When every file fails, it is an error.
+#[test]
+fn a_file_too_large_to_draw_leaves_the_others_to_export() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let icon = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#FF0000", None);
+    name(&mut s, icon, "Icon");
+    rect(&mut s, 9000.0, 0.0, 10.0, 10.0, "#0000FF", None);
+    ex(&mut s, "export.add", json!({"ids": [icon], "setting": {"size": "1x", "format": "png"}}));
+    ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "2x", "format": "png"}}));
+    ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "1x", "format": "svg"}}));
+    s.set_selection(Vec::new());
+    let r = ex(&mut s, "file.exportLayers", json!({}));
+    let names: Vec<&str> = r["files"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+    assert_eq!(names, ["Page 1.svg", "Icon.png"]);
+    let failed = r["failed"].as_array().expect("the oversized PNG is listed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["name"], "Page 1@2x.png");
+    assert!(failed[0]["error"].as_str().is_some_and(|e| !e.is_empty()));
+    ex(&mut s, "export.remove", json!({"ids": [page], "index": 1}));
+    assert!(s.execute("file.exportLayers", &json!({"ids": [page]})).is_err(), "only the failing file: an error");
+}
+
+#[test]
+fn a_layer_batch_reports_a_draw_error_even_with_a_valid_output() {
+    let mut s = Session::new();
+    let wide = rect(&mut s, 0.0, 0.0, 9000.0, 10.0, "#FF0000", None);
+    let icon = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#0000FF", None);
+    ex(&mut s, "export.add", json!({"ids": [wide, icon], "setting": {"size": "2x", "format": "png"}}));
+    for assets in [false, true] {
+        assert!(s.execute("file.exportLayers", &json!({"ids": [wide, icon], "assets": assets})).is_err());
+    }
+}
+
+/// An app layout's files belong together: when one density can't be drawn (a 6,000-unit layer's
+/// iOS 3x passes the 16,384-pixel side), the export is an error and writes no Contents.json naming
+/// the missing image.
+#[test]
+fn an_app_layout_density_too_large_to_draw_fails_the_export() {
+    let mut s = Session::new();
+    let wide = rect(&mut s, 0.0, 0.0, 6000.0, 10.0, "#FF0000", None);
+    name(&mut s, wide, "Banner");
+    let dir = std::env::temp_dir().join(format!("figcraft-layout-too-large-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let r = s.execute("file.exportLayers", &json!({"ids": [wide], "layout": "ios", "dir": dir.to_string_lossy()}));
+    assert!(r.is_err(), "{r:?}");
+    assert!(!dir.join("banner.imageset").join("Contents.json").exists(), "no image set names a missing image");
+    let _ = std::fs::remove_dir_all(&dir);
+}

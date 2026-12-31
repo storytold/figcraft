@@ -1,6 +1,6 @@
 //! Exporting: the Design panel's Export section (a row per export setting with size, suffix,
 //! format and its advanced options, PDF print settings, a preview, and "Export N layers"), the
-//! page's Export button, and the export actions and print options the Export dialog shares. Every
+//! page's own export settings and Export button, and the export actions and print options the Export dialog shares. Every
 //! change runs an `export.*` or `file.export*` command.
 
 use std::collections::BTreeSet;
@@ -75,7 +75,7 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
     let preview_idx_id = Id::unique("export_preview_index");
     let mut preview_idx: usize = ui.data(|d| d.get_temp(preview_idx_id)).unwrap_or(0);
     for (i, e) in list.iter().enumerate() {
-        if setting_row(app, ui, &ids, i, e, text, doc.color_profile) {
+        if setting_row(app, ui, &ids, Row { i, page: None }, e, text, doc.color_profile) {
             preview_idx = i;
         }
     }
@@ -94,11 +94,28 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
     }
 }
 
+/// Which export setting a row edits: its index, and the page whose own settings it shows (none:
+/// the selection's). Its fields' ids carry the page, so a draft typed on one page never commits to
+/// another page's setting at the same index.
+#[derive(Clone, Copy)]
+struct Row {
+    i: usize,
+    page: Option<NodeId>,
+}
+
+impl Row {
+    fn id(self, name: &str) -> Id {
+        let id = Id::unique((name, self.i));
+        self.page.map_or(id, |p| id.with(p))
+    }
+}
+
 /// One export setting: size (typed or picked; images only, SVG and PDF are vector), suffix,
 /// format, advanced options and remove; a PDF's print settings or a JPG's quality under it. `text`: every layer in
 /// `ids` is a text layer; `file`: the document's color profile. Returns whether the user
 /// interacted with this row (to focus its preview).
-fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &ExportSetting, text: bool, file: ColorProfile) -> bool {
+fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], at: Row, e: &ExportSetting, text: bool, file: ColorProfile) -> bool {
+    let i = at.i;
     let mut active = false;
     row(ui, 32.0, |ui| {
         // Tighter spacing so the advanced options and remove buttons fit beside the fields.
@@ -109,43 +126,46 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
         if let Some(size_w) = size_w {
             let presets: Vec<String> =
                 ExportSize::SCALES.iter().map(|value| ExportSize::Scale { value: *value }.label()).chain(["512w".into(), "512h".into()]).collect();
-            if let Some(s) = widgets::combo_field(ui, Id::unique(("export_size", i)), &e.size.label(), size_w, &presets)
+            if let Some(s) = widgets::combo_field(ui, at.id("export_size"), &e.size.label(), size_w, &presets)
                 && ExportSize::parse(&s) != Some(e.size)
             {
                 app.run("export.update", json!({"ids": ids, "index": i, "size": s}));
                 active = true;
             }
         }
-        if let Some(sfx) = widgets::text_field(ui, Id::unique(("export_suffix", i)), &e.suffix, suffix_w, tr("Suffix"))
+        if let Some(sfx) = widgets::text_field(ui, at.id("export_suffix"), &e.suffix, suffix_w, tr("Suffix"))
             && sfx != e.suffix
         {
             app.run("export.update", json!({"ids": ids, "index": i, "suffix": sfx}));
             active = true;
         }
-        let mut resp = widgets::dropdown(ui, e.format.label(), format_w, None);
-        if let Some(tip) = format_tip(e.format) {
-            resp = resp.on_hover_text(tip);
-        }
-        menu_popup(&resp).show(|ui| {
-            for f in ExportFormat::ALL {
-                let item = menu_row(ui, f.label(), "", 0.0, |_, _, _| {});
-                let item = match format_tip(f) {
-                    Some(tip) => item.on_hover_text(tip),
-                    None => item,
-                };
-                if item.clicked() {
-                    app.run("export.update", json!({"ids": ids, "index": i, "format": f.ext()}));
-                    active = true;
-                    ui.close();
-                }
+        // Scoped like the fields: a menu opened on one page doesn't stay open for another's row.
+        ui.push_id(at.id("export_format"), |ui| {
+            let mut resp = widgets::dropdown(ui, e.format.label(), format_w, None);
+            if let Some(tip) = format_tip(e.format) {
+                resp = resp.on_hover_text(tip);
             }
+            menu_popup(&resp).show(|ui| {
+                for f in ExportFormat::ALL {
+                    let item = menu_row(ui, f.label(), "", 0.0, |_, _, _| {});
+                    let item = match format_tip(f) {
+                        Some(tip) => item.on_hover_text(tip),
+                        None => item,
+                    };
+                    if item.clicked() {
+                        app.run("export.update", json!({"ids": ids, "index": i, "format": f.ext()}));
+                        active = true;
+                        ui.close();
+                    }
+                }
+            });
         });
         let more = icons::button(ui, Icon::Dots, button, false, tr("Export settings"));
         if more.clicked() {
             active = true;
         }
         egui::Popup::from_toggle_button_response(&more)
-            .id(Id::unique(("export_more", i)))
+            .id(at.id("export_more"))
             .width(216.0)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
@@ -161,9 +181,9 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
         }
     });
     if e.format == ExportFormat::Pdf {
-        print_row(app, ui, ids, i, &e.print);
+        print_row(app, ui, ids, at, &e.print);
     }
-    if e.format == ExportFormat::Jpg && quality_row(app, ui, ids, i, e.quality()) {
+    if e.format == ExportFormat::Jpg && quality_row(app, ui, ids, at, e.quality()) {
         active = true;
     }
     active
@@ -171,14 +191,15 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
 
 /// A JPG setting's quality: a field from 1 to 100 (`quality`, the setting's own made safe). A typed
 /// value or a finished scrub sets it, rounded and clamped, as one step. Returns whether it changed.
-fn quality_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, quality: u8) -> bool {
+fn quality_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], at: Row, quality: u8) -> bool {
+    let i = at.i;
     let t = Tokens::get(ui.ctx());
     let mut changed = false;
     row(ui, 26.0, |ui| {
         widgets::label(ui, tr("Quality"), t.text_secondary);
         let w = (ui.available_width() - 4.0).max(48.0);
         if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
-            widgets::number_field(ui, Id::unique(("export_quality", i)), Lead::Named(tr("Quality")), Some(f64::from(quality)), "", w, 1.0)
+            widgets::number_field(ui, at.id("export_quality"), Lead::Named(tr("Quality")), Some(f64::from(quality)), "", w, 1.0)
             && let Some(q) = clamp_quality(v)
             && q != quality
         {
@@ -278,10 +299,11 @@ fn color_profile_label(p: ExportColorProfile, file: ColorProfile) -> String {
 }
 
 /// A PDF setting's print settings: a summary row that opens them.
-fn print_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, p: &PrintSettings) {
+fn print_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], at: Row, p: &PrintSettings) {
+    let i = at.i;
     let t = Tokens::get(ui.ctx());
     row(ui, 26.0, |ui| {
-        let open_id = Id::unique(("export_print", i));
+        let open_id = at.id("export_print");
         let open = egui::Popup::is_id_open(ui.ctx(), open_id);
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_H), Sense::click());
         if resp.hovered() || open {
@@ -295,7 +317,7 @@ fn print_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, p: &PrintS
             .width(216.0)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                if let Some(next) = print_options(ui, Id::unique(("export_print_fields", i)), p) {
+                if let Some(next) = print_options(ui, at.id("export_print_fields"), p) {
                     let mut params = print_params(&next);
                     params["ids"] = json!(ids);
                     params["index"] = json!(i);
@@ -502,6 +524,7 @@ pub(crate) fn wide_button(ui: &mut Ui, label: &str) -> bool {
     row(ui, 40.0, |ui| {
         let w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(vec2(w, FIELD_H), Sense::click());
+        crate::a11y::named_button(&resp, label);
         if resp.hovered() {
             ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
         }
@@ -574,7 +597,14 @@ fn exported_toast(app: &mut FigApp, r: &Value, layout: bool) {
     let files = r["files"].as_array().map_or(&[][..], Vec::as_slice);
     let left_out = if layout { r["skipped"].as_u64().unwrap_or(0) as usize } else { 0 };
     let changed = files.iter().any(|f| f["warnings"].as_array().is_some_and(|w| !w.is_empty()));
-    app.toast(if left_out > 0 {
+    // Files that couldn't be drawn (too large, say), by name, with the first one's reason.
+    let failed = r["failed"].as_array().map_or(&[][..], Vec::as_slice);
+    let names: Vec<&str> = failed.iter().filter_map(|f| f["name"].as_str()).collect();
+    app.toast(if !names.is_empty() {
+        let error = failed[0]["error"].as_str().unwrap_or_default();
+        let exported = trn("Exported {n} files", files.len(), &[]);
+        trf("{exported}; {names} couldn't be exported: {error}", &[("exported", &exported), ("names", &names.join(", ")), ("error", &error)])
+    } else if left_out > 0 {
         trn("{n} layers were left out: too many files for one export", left_out, &[])
     } else if changed {
         trn("Exported {n} files; some content was changed or left out", files.len(), &[])
@@ -601,7 +631,7 @@ pub(crate) fn save_one_if(app: &mut FigApp, ids: &[NodeId], setting: &ExportSett
         if let Some(r) = app.run("file.export", params)
             && app.download(file, &r)
         {
-            app.toast(trf("Exported {name}", &[("name", &file)]));
+            saved_toast(app, file, &r);
         }
         return;
     }
@@ -612,12 +642,17 @@ pub(crate) fn save_one_if(app: &mut FigApp, ids: &[NodeId], setting: &ExportSett
         params["path"] = json!(p.to_string_lossy());
         if let Some(r) = app.run("file.export", params) {
             let name = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-            // Android Vector Drawables say what they changed or left out.
-            app.toast(match r["warnings"].as_array().map_or(0, Vec::len) {
-                0 => trf("Exported {name}", &[("name", &name)]),
-                n => trn("Exported {name}; {n} kinds of content were changed or left out", n, &[("name", &name)]),
-            });
+            saved_toast(app, &name, &r);
         }
+    });
+}
+
+/// What a `file.export` result `r` wrote as `name`: Android Vector Drawables say what they changed
+/// or left out.
+fn saved_toast(app: &mut FigApp, name: &str, r: &Value) {
+    app.toast(match r["warnings"].as_array().map_or(0, Vec::len) {
+        0 => trf("Exported {name}", &[("name", &name)]),
+        n => trn("Exported {name}; {n} kinds of content were changed or left out", n, &[("name", &name)]),
     });
 }
 
@@ -628,14 +663,311 @@ pub(crate) fn suggested_name(doc: &Document, ids: &[NodeId], setting: &ExportSet
     format!("{name}{}.{}", setting.file_suffix(), setting.format.ext())
 }
 
-/// The page's Export section: the whole page as one PNG.
+/// The page's Export section (nothing selected): the page's own export settings, saved with the
+/// page and edited like a layer's (`export.*` on the page's id, so undo restores them), and a
+/// button that exports the whole page with them. With none, the whole page as one PNG.
 pub fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
-    widgets::section_header(ui, tr("Export"), &[], false);
-    if wide_button(ui, tr("Export page as PNG")) {
-        let all: Vec<NodeId> = doc.node(page).map(|p| p.children.clone()).unwrap_or_default();
-        let setting = ExportSetting::default();
-        let page_name = doc.node(page).map_or(tr("Page"), |p| p.name.as_str());
-        let file = format!("{page_name}.{}", setting.format.ext());
-        save_one(app, &all, &setting, &file);
+    let Some(p) = doc.node(page) else { return };
+    let ids = [page];
+    if widgets::section_header(ui, tr("Export"), &[(Icon::Plus, tr("Add export setting"))], p.exports.is_empty()).is_some() {
+        app.run("export.add", json!({"ids": ids}));
+    }
+    for (i, e) in p.exports.iter().enumerate() {
+        setting_row(app, ui, &ids, Row { i, page: Some(page) }, e, false, doc.color_profile);
+    }
+    if p.exports.is_empty() {
+        if wide_button(ui, tr("Export page as PNG")) {
+            let setting = ExportSetting::default();
+            save_one(app, &p.children, &setting, &format!("{}.{}", p.name, setting.format.ext()));
+        }
+    } else if wide_button(ui, &trf("Export {name}", &[("name", &p.name)])) {
+        // The engine draws a page as all of its top-level layers.
+        export_layers(app, &ids, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use base64::Engine as _;
+    use figcraft_doc::NodeId;
+    use figcraft_engine::Session;
+    use serde_json::{Value, json};
+
+    use super::export_layers;
+    use crate::export_preview_tests::{click, labelled};
+    use crate::variables_export_ui_tests::{Browser, Downloads};
+    use crate::{DialogFuture, FigApp, Services};
+
+    /// The folder picker answers `self.0`.
+    struct Folder(PathBuf);
+
+    impl Services for Folder {
+        fn pick_folder(&mut self, _title: &str) -> DialogFuture {
+            Box::pin(std::future::ready(Some(self.0.clone())))
+        }
+    }
+
+    fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
+        s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
+    }
+
+    fn suffixes(s: &Session, page: NodeId) -> Vec<String> {
+        s.doc().unwrap().node(page).unwrap().exports.iter().map(|e| e.file_suffix()).collect()
+    }
+
+    /// A file saved with page A's two settings (a 2× PNG and an SVG with a suffix) over two
+    /// rectangles 100 px apart, and page B's own JPG, then opened again on page A.
+    fn reopened() -> (Session, NodeId, NodeId) {
+        let mut s = Session::new();
+        let a = s.page().unwrap();
+        for x in [0, 100] {
+            ex(&mut s, "shape.rectangle", json!({"x": x, "y": 0, "width": 10, "height": 10}));
+        }
+        ex(&mut s, "export.add", json!({"ids": [a], "setting": {"size": "2x", "format": "png"}}));
+        ex(&mut s, "export.add", json!({"ids": [a], "setting": {"size": "1x", "suffix": "-vector", "format": "svg"}}));
+        ex(&mut s, "page.add", json!({"name": "B"}));
+        let b = s.page().unwrap();
+        ex(&mut s, "export.add", json!({"ids": [b], "setting": {"format": "jpg"}}));
+        let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+        let mut s = Session::new();
+        ex(&mut s, "file.open", json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes), "name": "Pages.figcraft"}));
+        let pages = s.doc().unwrap().pages.clone();
+        ex(&mut s, "page.select", json!({"id": pages[0]}));
+        (s, pages[0], pages[1])
+    }
+
+    #[test]
+    fn a_page_keeps_its_own_export_settings_through_save_and_undo() {
+        let (s, a, b) = reopened();
+        assert_eq!(suffixes(&s, a), ["@2x", "-vector"]);
+        assert_eq!(suffixes(&s, b), [""], "page B keeps its own JPG");
+        let mut app = FigApp::new(s, Box::new(Folder(PathBuf::new())));
+        app.run("export.update", json!({"ids": [a], "index": 1, "suffix": "-outline"}));
+        assert_eq!(suffixes(&app.session, a), ["@2x", "-outline"]);
+        app.run("edit.undo", json!({}));
+        assert_eq!(suffixes(&app.session, a), ["@2x", "-vector"], "undo restores the previous value");
+    }
+
+    /// File > Export with nothing selected lists the current page's own files and exports them with
+    /// "Export N layers", each over all of the page's artwork; on page B it lists B's instead.
+    #[test]
+    fn file_export_with_nothing_selected_exports_the_pages_saved_settings() {
+        let dir = std::env::temp_dir().join(format!("figcraft-page-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (s, _, b) = reopened();
+        assert!(s.selection().is_empty());
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.services = Box::new(Folder(dir.clone()));
+        u.frame(vec![]);
+        crate::menus::invoke(&mut u.app, "file.export");
+        let shown = labelled(&mut u);
+        for file in ["Page 1@2x.png", "Page 1-vector.svg"] {
+            assert!(shown.iter().any(|(l, _)| l == file), "the dialog lists {file}: {shown:?}");
+        }
+        let (_, at) = shown.iter().find(|(l, _)| l.starts_with("Export 1 ")).expect("the dialog's Export N layers button");
+        click(&mut u, *at);
+        assert!(!u.app.ui.export_preview, "the click chose the saved settings, which closes the dialog");
+        u.app.poll_dialog(&u.ctx.clone());
+        let png = std::fs::read(dir.join("Page 1@2x.png")).unwrap();
+        let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+        assert!(width >= 2 * 110, "the 2× PNG spans both rectangles: {width} px");
+        let svg = std::fs::read_to_string(dir.join("Page 1-vector.svg")).unwrap();
+        assert!(svg.contains("width=\"110\""), "the SVG spans both rectangles");
+        let _ = std::fs::remove_dir_all(dir);
+        u.app.run("page.select", json!({"id": b}));
+        crate::menus::invoke(&mut u.app, "file.export");
+        let shown = labelled(&mut u);
+        assert!(shown.iter().any(|(l, _)| l == "B.jpg"), "page B's own setting: {shown:?}");
+        assert!(!shown.iter().any(|(l, _)| l == "Page 1@2x.png"), "page A's stay with page A");
+    }
+
+    fn quick_click(u: &mut crate::layers_drag_tests::Ui, pos: egui::Pos2) {
+        // The shell normally holds events after a press for the next frame. Deliver this click
+        // directly to egui so both events reach the panels in the same pass.
+        struct Click(Option<egui::Pos2>);
+        impl egui::Plugin for Click {
+            fn debug_name(&self) -> &'static str {
+                "quick click"
+            }
+
+            fn input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+                if let Some(pos) = self.0.take() {
+                    for pressed in [true, false] {
+                        input.events.push(egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        });
+                    }
+                }
+            }
+        }
+        u.frame(vec![egui::Event::PointerMoved(pos)]);
+        u.ctx.add_plugin(Click(Some(pos)));
+        u.frame(vec![]);
+    }
+
+    #[test]
+    fn a_suffix_draft_stays_in_its_file_when_switching_tabs() {
+        use egui::accesskit::Role;
+
+        let mut s = Session::new();
+        let page = s.page().unwrap();
+        ex(&mut s, "export.add", json!({"ids": [page], "setting": {"suffix": "-a"}}));
+        ex(&mut s, "file.new", json!({"name": "Second"}));
+        assert_eq!(s.page().unwrap(), page);
+        ex(&mut s, "export.add", json!({"ids": [page], "setting": {"suffix": "-b"}}));
+        ex(&mut s, "doc.switch", json!({"index": 0}));
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        let first = crate::panel_width_tests::control(&mut u, Role::Tab, "Untitled").unwrap();
+        let second = crate::panel_width_tests::control(&mut u, Role::Tab, "Second").unwrap();
+        let suffix = labelled(&mut u).into_iter().find(|(l, _)| l == "-a").unwrap().1;
+        click(&mut u, suffix);
+        u.frame(vec![egui::Event::Text("-draft".into())]);
+        assert_eq!(suffixes(&u.app.session, page), ["-a"]);
+        quick_click(&mut u, second);
+        assert_eq!(u.app.session.active, 1);
+        assert_eq!(suffixes(&u.app.session, page), ["-b"]);
+        click(&mut u, first);
+        assert_eq!(u.app.session.active, 0);
+        assert_eq!(suffixes(&u.app.session, page), ["-draft"]);
+        u.app.run("edit.undo", json!({}));
+        assert_eq!(suffixes(&u.app.session, page), ["-a"]);
+    }
+
+    #[test]
+    fn a_suffix_draft_stays_on_the_page_it_was_typed_on() {
+        use egui::accesskit::Role;
+
+        for (role, target) in [(Role::ListBoxOption, "B"), (Role::Button, "Add new page")] {
+            let mut s = Session::new();
+            let a = s.page().unwrap();
+            ex(&mut s, "export.add", json!({"ids": [a], "setting": {"suffix": "-v"}}));
+            ex(&mut s, "page.add", json!({"name": "B"}));
+            let b = s.page().unwrap();
+            ex(&mut s, "export.add", json!({"ids": [b], "setting": {"suffix": "-v"}}));
+            ex(&mut s, "page.select", json!({"id": a}));
+            let mut u = crate::layers_drag_tests::Ui::new(s);
+            let shown = labelled(&mut u);
+            let (_, at) = shown.iter().find(|(l, _)| l == "-v").expect("page A's suffix field");
+            click(&mut u, *at);
+            u.frame(vec![egui::Event::Text("-draft".into())]);
+            let page_row = |name: &str| shown.iter().find(|(label, _)| label == name).unwrap().1;
+            let pos = crate::panel_width_tests::control(&mut u, role, target).unwrap();
+            quick_click(&mut u, pos);
+            let opened = u.app.session.page().unwrap();
+            if target == "B" {
+                assert_eq!(opened, b);
+            } else {
+                assert!(![a, b].contains(&opened));
+                assert!(suffixes(&u.app.session, opened).is_empty());
+            }
+            click(&mut u, page_row("Page 1"));
+            assert_eq!(u.app.session.page().unwrap(), a);
+            assert_eq!(suffixes(&u.app.session, a), ["-draft"]);
+            assert_eq!(suffixes(&u.app.session, b), ["-v"]);
+            u.app.run("edit.undo", json!({}));
+            assert_eq!(suffixes(&u.app.session, a), ["-v"]);
+        }
+    }
+
+    /// A format menu opened on page A closes when page B shows instead: no choice in it can
+    /// change B's setting at the same index.
+    #[test]
+    fn a_format_menu_stays_on_the_page_it_was_opened_on() {
+        let mut s = Session::new();
+        let a = s.page().unwrap();
+        ex(&mut s, "export.add", json!({"ids": [a], "setting": {"format": "png"}}));
+        ex(&mut s, "page.add", json!({"name": "B"}));
+        let b = s.page().unwrap();
+        ex(&mut s, "export.add", json!({"ids": [b], "setting": {"format": "png"}}));
+        ex(&mut s, "page.select", json!({"id": a}));
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        let shown = labelled(&mut u);
+        let (_, at) = shown.iter().find(|(l, _)| l == "PNG").expect("page A's format dropdown");
+        click(&mut u, *at);
+        assert!(labelled(&mut u).iter().any(|(l, _)| l == "XML"), "the menu opened on page A");
+        u.app.run("page.select", json!({"id": b}));
+        let shown = labelled(&mut u);
+        if let Some((_, xml)) = shown.iter().find(|(l, _)| l == "XML") {
+            click(&mut u, *xml);
+        }
+        let doc = u.app.session.doc().unwrap();
+        assert_eq!(doc.node(b).unwrap().exports[0].format, figcraft_doc::ExportFormat::Png, "page B's format is unchanged");
+        assert!(!shown.iter().any(|(l, _)| l == "XML"), "page A's menu closed");
+    }
+
+    /// A file too large to draw is named in the toast, and the others still arrive.
+    #[test]
+    fn a_page_export_names_a_file_it_could_not_draw() {
+        let mut s = Session::new();
+        let page = s.page().unwrap();
+        for x in [0, 9000] {
+            ex(&mut s, "shape.rectangle", json!({"x": x, "y": 0, "width": 10, "height": 10}));
+        }
+        ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "2x", "format": "png"}}));
+        ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "1x", "format": "svg"}}));
+        let got = Downloads::default();
+        let mut app = FigApp::new(s, Box::new(Browser { got: got.clone(), deliver: true }));
+        export_layers(&mut app, &[page], false);
+        let got = got.lock().unwrap();
+        let [(_, bytes)] = got.as_slice() else { panic!("one zip, got {}", got.len()) };
+        assert!(bytes.windows(10).any(|w| w == b"Page 1.svg"), "the SVG still arrives");
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.starts_with("Exported 1 file; Page 1@2x.png couldn't be exported"), "{toast}");
+    }
+
+    /// The page's Export button is a button to screen readers, named with its visible label.
+    #[test]
+    fn the_page_export_button_is_named_for_screen_readers() {
+        let (s, _, _) = reopened();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let out = u.frame_output(vec![]);
+        let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        assert!(
+            nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Export Page 1")),
+            "no button named Export Page 1"
+        );
+    }
+
+    /// In the browser, one Android Vector Drawable setting on a page downloads one file, and the
+    /// toast says what the drawable changed, as a save dialog's does.
+    #[test]
+    fn a_single_download_says_what_a_drawable_changed() {
+        let mut s = Session::new();
+        let page = s.page().unwrap();
+        let f = crate::present_tests::id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 48, "height": 24})));
+        for x in [0, 12] {
+            ex(&mut s, "shape.rectangle", json!({"x": x, "y": 0, "width": 24, "height": 24, "parent": f}));
+        }
+        ex(&mut s, "node.set", json!({"ids": [f], "props": {"opacity": 0.5}}));
+        ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "1x", "format": "xml"}}));
+        let got = Downloads::default();
+        let mut app = FigApp::new(s, Box::new(Browser { got: got.clone(), deliver: true }));
+        export_layers(&mut app, &[page], false);
+        assert_eq!(got.lock().unwrap().len(), 1);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("changed or left out"), "{toast}");
+    }
+
+    #[test]
+    fn a_page_with_several_settings_downloads_as_one_zip() {
+        let (s, a, _) = reopened();
+        let got = Downloads::default();
+        let mut app = FigApp::new(s, Box::new(Browser { got: got.clone(), deliver: true }));
+        // What the page section's Export button runs.
+        export_layers(&mut app, &[a], false);
+        let got = got.lock().unwrap();
+        let [(name, bytes)] = got.as_slice() else { panic!("one download, got {}", got.len()) };
+        assert!(name.ends_with(".zip"), "{name}");
+        for file in ["Page 1@2x.png", "Page 1-vector.svg"] {
+            assert!(bytes.windows(file.len()).any(|w| w == file.as_bytes()), "{file} is in the zip");
+        }
     }
 }
