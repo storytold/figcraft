@@ -2,7 +2,7 @@ use super::handles::SNAP_PX;
 use super::pen::take_enclosed;
 use super::{
     Affine, BTreeMap, Cursor, Gesture, Node, NodeId, NodeKind, Point, PointerEvent, Rect, Result, Session, Sizing, StrokeCap, Targets, ToolId, Vec2,
-    frame_at, pencil_add, textedit,
+    frame_at, pencil_add, textedit, within_slop,
 };
 
 impl Session {
@@ -188,6 +188,14 @@ impl Session {
         Ok(())
     }
 
+    fn finish_transform(&mut self, ev: &PointerEvent, gesture: &Gesture) -> Result<()> {
+        // The release may be the first event back near the press, after a live preview.
+        let radius_click =
+            matches!(gesture, Gesture::Shape { handle: crate::shape_handles::ShapeHandle::Radius { .. }, start, .. } if within_slop(ev, *start));
+        // Layers inside an instance keep their main's size and rotation.
+        if radius_click || self.refused(&self.selection(), false) { self.cancel_interaction() } else { self.commit_interaction() }
+    }
+
     pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
         // Alt or Space went down or up since the last move, or the pointer moved on before letting
         // go: the drop is a copy or a move, into the frame under the pointer or not, and lands
@@ -321,13 +329,8 @@ impl Session {
                     }
                 }
             }
-            Gesture::Resize { .. } | Gesture::Rotate { .. } | Gesture::Arc { .. } | Gesture::Shape { .. } => {
-                // Layers inside an instance keep their main's size and rotation.
-                if self.refused(&self.selection(), false) {
-                    self.cancel_interaction()?;
-                } else {
-                    self.commit_interaction()?;
-                }
+            g @ (Gesture::Resize { .. } | Gesture::Rotate { .. } | Gesture::Arc { .. } | Gesture::Shape { .. }) => {
+                self.finish_transform(ev, &g)?;
             }
             Gesture::Draw { start, id, parent, .. } => {
                 let tiny = (ev.p() - start).hypot() * ev.zoom < 3.0;
