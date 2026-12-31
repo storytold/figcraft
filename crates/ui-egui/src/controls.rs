@@ -827,13 +827,19 @@ pub fn polite_error_notice(ui: &mut Ui, message: &str) -> Response {
     error_notice_with(ui, message, craft_ui::contract::Politeness::Polite)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RevealKind {
+    Approximate,
+    Exact,
+}
+
 /// Tracks keyboard focus across frames inside a virtualized list so the focused row and its
 /// focusable neighbors stay laid out (preserving Tab and Shift+Tab traversal) and controls focused
 /// by keyboard or accessibility actions scroll into view automatically without moving content under
 /// a pointer press.
 #[derive(Clone, Default)]
 pub(crate) struct VirtualFocus {
-    scrolled_id: Option<egui::Id>,
+    revealed: Option<(egui::Id, RevealKind)>,
     last_pointer_press: Option<(u64, Option<egui::Pos2>)>,
     last_pass_widgets: Vec<(egui::Id, usize)>,
 }
@@ -843,6 +849,7 @@ pub(crate) struct VirtualFocusPass {
     state: VirtualFocus,
     frame: u64,
     pointer_down: bool,
+    focused: Option<egui::Id>,
     focused_row: Option<usize>,
     this_pass_widgets: Vec<(egui::Id, usize)>,
     saw_focused: bool,
@@ -852,32 +859,36 @@ impl VirtualFocusPass {
     pub(crate) fn begin(ui: &Ui, id: egui::Id) -> Self {
         let mut state = ui.data_mut(|d| d.remove_temp::<VirtualFocus>(id)).unwrap_or_default();
         let frame = ui.ctx().cumulative_frame_nr();
-        let (pointer_pressed, pointer_pos, pointer_down, explicit_nav) = ui.input(|i| {
+        let (pointer_pressed, pointer_pos, pointer_down, explicit_nav, focus_request) = ui.input(|i| {
             let mut pressed = i.pointer.any_pressed();
             let mut pos = i.pointer.press_origin().or_else(|| i.pointer.interact_pos());
             let mut nav = false;
+            let mut focus_target = None;
             for event in &i.raw.events {
                 match event {
                     egui::Event::PointerButton { pos: p, pressed: true, .. } => {
                         pressed = true;
                         pos = Some(*p);
                         nav = false;
+                        focus_target = None;
                     }
                     egui::Event::Touch { pos: p, phase: egui::TouchPhase::Start, .. } => {
                         pressed = true;
                         pos = Some(*p);
                         nav = false;
+                        focus_target = None;
                     }
                     egui::Event::Key { pressed: true, .. } => {
                         nav = true;
                     }
                     egui::Event::AccessKitActionRequest(req) if matches!(req.action, egui::accesskit::Action::Focus) => {
                         nav = true;
+                        focus_target = Some(req.target_node);
                     }
                     _ => {}
                 }
             }
-            (pressed, pos, i.pointer.any_down(), nav)
+            (pressed, pos, i.pointer.any_down(), nav, focus_target)
         });
         if explicit_nav {
             state.last_pointer_press = None;
@@ -885,21 +896,44 @@ impl VirtualFocusPass {
             state.last_pointer_press = Some((frame, pointer_pos));
         }
         let focused = ui.memory(|m| m.focused());
+        if let Some(target) = focus_request
+            && focused.is_some_and(|fid| fid.accesskit_id() == target)
+        {
+            state.revealed = None;
+        }
         let focused_row = focused.and_then(|fid| state.last_pass_widgets.iter().find_map(|&(wid, row)| (wid == fid).then_some(row)));
-        Self { id, state, frame, pointer_down, focused_row, this_pass_widgets: Vec::new(), saw_focused: false }
+        Self { id, state, frame, pointer_down, focused, focused_row, this_pass_widgets: Vec::new(), saw_focused: false }
     }
 
     pub(crate) fn focused_row(&self) -> Option<usize> {
         self.focused_row
     }
 
+    /// Whether `row` owns the currently focused control and still needs its real laid-out geometry
+    /// to scroll that control into view (before its first exact reveal or after an approximate
+    /// offscreen placeholder pass).
+    pub(crate) fn needs_exact_row(&self, row: usize) -> bool {
+        self.focused_row == Some(row) && self.focused.is_some_and(|fid| self.state.revealed != Some((fid, RevealKind::Exact)))
+    }
+
     pub(crate) fn begin_row(&self, ui: &Ui) -> usize {
         ui.memory(|m| m.focus_candidates().len())
     }
 
-    /// Records the row's focusable widgets and scrolls newly keyboard/AccessKit-focused controls
-    /// into view. Returns `true` when the focused row changed.
+    /// Records a laid-out row's focusable widgets and scrolls newly keyboard/AccessKit-focused
+    /// controls to their exact laid-out rectangle. Returns `true` when the focused row changed.
     pub(crate) fn end_row(&mut self, ui: &mut Ui, row: usize, start_candidate: usize, fallback_rect: egui::Rect) -> bool {
+        self.finish_row(ui, row, start_candidate, fallback_rect, true)
+    }
+
+    /// Records an offscreen placeholder row's focusable widgets. Scrolls toward the placeholder
+    /// rectangle without marking the focused control as finally revealed, so the real laid-out
+    /// control still scrolls cleanly into view once measured (critical for tall rows).
+    pub(crate) fn end_placeholder_row(&mut self, ui: &mut Ui, row: usize, start_candidate: usize, fallback_rect: egui::Rect) -> bool {
+        self.finish_row(ui, row, start_candidate, fallback_rect, false)
+    }
+
+    fn finish_row(&mut self, ui: &mut Ui, row: usize, start_candidate: usize, fallback_rect: egui::Rect, exact: bool) -> bool {
         let focused = ui.memory(|m| m.focused());
         let mut row_has_focus = None;
         ui.memory(|m| {
@@ -912,17 +946,26 @@ impl VirtualFocusPass {
         });
         if let Some(fid) = row_has_focus {
             let changed = self.focused_row != Some(row);
+            self.focused = Some(fid);
             self.focused_row = Some(row);
             self.saw_focused = true;
-            if self.state.scrolled_id != Some(fid) {
+            let already_revealed = match self.state.revealed {
+                Some((id, RevealKind::Exact)) if id == fid => true,
+                Some((id, RevealKind::Approximate)) if id == fid => !exact,
+                _ => false,
+            };
+            if !already_revealed {
                 let target = ui.ctx().read_response(fid).map_or(fallback_rect, |r| r.rect);
                 let from_pointer = self.state.last_pointer_press.is_some_and(|(pf, pos)| {
                     (self.pointer_down || self.frame <= pf.saturating_add(1)) && pos.is_none_or(|p| target.contains(p) || fallback_rect.contains(p))
                 });
                 if !from_pointer {
                     ui.scroll_to_rect(target, None);
+                    if !exact {
+                        ui.ctx().request_repaint();
+                    }
                 }
-                self.state.scrolled_id = Some(fid);
+                self.state.revealed = Some((fid, if exact || from_pointer { RevealKind::Exact } else { RevealKind::Approximate }));
             }
             return changed;
         }
@@ -931,7 +974,7 @@ impl VirtualFocusPass {
 
     pub(crate) fn finish(mut self, ui: &Ui) {
         if !self.saw_focused {
-            self.state.scrolled_id = None;
+            self.state.revealed = None;
         }
         self.state.last_pass_widgets = self.this_pass_widgets;
         ui.data_mut(|d| d.insert_temp(self.id, self.state));

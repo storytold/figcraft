@@ -1685,14 +1685,15 @@ impl Chat {
             let entry_id = entry_ctx.entry_id();
             let streaming = self.running && matches!(self.entries[i], Entry::Assistant(_)) && next_i == self.entries.len();
             let fp = (!streaming).then(|| self.entry_fingerprint(ui, entry_ctx));
-            let keep_for_keyboard = !accessible
-                && (Some(block_idx) == first_focusable
-                    || Some(block_idx) == last_focusable
-                    || focused_block.is_some_and(|fb| block_idx == fb || block_idx + 1 == fb || fb + 1 == block_idx)
-                    || Some(block_idx) == prev_of_focused
-                    || Some(block_idx) == next_of_focused);
+            let keep_for_focus = focus.needs_exact_row(i)
+                || (!accessible
+                    && (Some(block_idx) == first_focusable
+                        || Some(block_idx) == last_focusable
+                        || focused_block.is_some_and(|fb| block_idx == fb || block_idx + 1 == fb || fb + 1 == block_idx)
+                        || Some(block_idx) == prev_of_focused
+                        || Some(block_idx) == next_of_focused));
             let y0 = ui.cursor().min.y;
-            if !keep_for_keyboard
+            if !keep_for_focus
                 && let Some(fp) = fp
                 && let Some(&(cached_fp, delta)) = cache.heights.get(&i)
                 && cached_fp == fp
@@ -1705,7 +1706,7 @@ impl Chat {
                     let (_, rect) = ui.allocate_space(vec2(width, (delta - item_spacing_y).max(0.0)));
                     if accessible {
                         self.offscreen_entry_a11y(ui, entry_ctx, fp, rect, &mut md_cache, action);
-                        if focus.end_row(ui, i, start_candidate, rect) {
+                        if focus.end_placeholder_row(ui, i, start_candidate, rect) {
                             (focused_block, prev_of_focused, next_of_focused) = compute_neighbors(focus.focused_row());
                         }
                     }
@@ -5574,5 +5575,181 @@ mod tests {
             shapes_long <= shapes_short + 8,
             "offscreen chat entries must skip text shaping on subsequent accessible frames: 40 turns={shapes_short}, 200 turns={shapes_long}"
         );
+    }
+
+    #[test]
+    fn focusing_controls_in_tall_offscreen_chat_entry_reveals_actual_button_without_fighting_scroll() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, NodeId, Role as AkRole, TreeId};
+
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, Tokens::light());
+
+        let viewport_h = 280.0_f32;
+        let filler = (0..18).map(|n| format!("Spacer note line {n} pushing the tall answers below the viewport.")).collect::<Vec<_>>().join("\n");
+        let tall_paragraphs = |tag: &str| {
+            (0..28)
+                .map(|n| {
+                    format!(
+                        "{tag} paragraph {n}: detailed layout explanation wrapping across the chat column so this single entry exceeds the viewport."
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        let tall_plain = tall_paragraphs("Plain tall reply");
+        let tall_with_code = format!("```css\n.hero {{ gap: 16px; }}\n```\n\n{}", tall_paragraphs("Code tall reply"));
+        app.chat.entries = vec![
+            Entry::User("Top prompt".into()),
+            Entry::Assistant("Top short reply.".into()),
+            Entry::Note(filler.clone()),
+            Entry::Assistant(tall_plain),
+            Entry::Assistant(tall_with_code),
+            Entry::Note(filler),
+            Entry::Assistant("Trailing reply one.\nSecond trailing line.".into()),
+            Entry::Assistant("Trailing reply two.\nSecond trailing line.".into()),
+        ];
+
+        let mut frame = |offset, events| chat_frame(&mut app, &ctx, viewport_h, offset, events).0;
+        let request = |id: NodeId, action| {
+            vec![egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: TreeId::ROOT, target_node: id, data: None })]
+        };
+        let node_bounds = |tree: &egui::accesskit::TreeUpdate, id: NodeId| {
+            let b = tree.nodes.iter().find(|(nid, _)| *nid == id).expect("node in AccessKit tree").1.bounds().expect("node bounds");
+            egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
+        };
+        let has_drawn_copy_inside = |out: &egui::FullOutput, rect: egui::Rect| {
+            fn find(shape: &egui::Shape, clip: egui::Rect, rect: egui::Rect) -> bool {
+                match shape {
+                    egui::Shape::Vec(shapes) => shapes.iter().any(|s| find(s, clip, rect)),
+                    egui::Shape::Text(t) if t.galley.text() == "Copy" => {
+                        let center = t.pos + t.galley.size() * 0.5;
+                        clip.contains(center) && rect.expand(1.0).contains(center)
+                    }
+                    _ => false,
+                }
+            }
+            out.shapes.iter().any(|s| find(&s.shape, s.clip_rect, rect))
+        };
+
+        // Populate height cache at the top of the conversation.
+        let _ = frame(Some(0.0), vec![]);
+        let _ = frame(Some(0.0), vec![]);
+        let initial = frame(None, vec![]);
+        let initial_tree = initial.platform_output.accesskit_update.expect("initial AccessKit tree");
+        let copy_ids: Vec<NodeId> = tree_order_nodes(&initial_tree)
+            .into_iter()
+            .filter_map(|(id, n)| (n.role() == AkRole::Button && n.label() == Some("Copy")).then_some(id))
+            .collect();
+        // Order: [0] Top short reply Copy, [1] tall_plain bottom Copy, [2] tall_with_code top code-copy,
+        //        [3] tall_with_code bottom Copy, [4..=5] trailing replies Copy.
+        assert_eq!(copy_ids.len(), 6, "expected Copy buttons for every reply and fenced code block");
+        let top_copy_id = copy_ids[0];
+        let tall_plain_copy_id = copy_ids[1];
+        let tall_code_copy_id = copy_ids[2];
+        let tall_bottom_copy_id = copy_ids[3];
+
+        // Confirm the tall entries truly exceed the viewport and sit below it initially.
+        let tall_plain_placeholder = node_bounds(&initial_tree, tall_plain_copy_id);
+        let tall_code_placeholder = node_bounds(&initial_tree, tall_bottom_copy_id);
+        assert!(tall_plain_placeholder.height() > viewport_h, "plain tall reply must exceed viewport height");
+        assert!(tall_code_placeholder.height() > viewport_h, "code tall reply must exceed viewport height");
+        assert!(tall_plain_placeholder.min.y > viewport_h, "tall replies must begin below the viewport");
+
+        // 1. AccessKit Action::Focus from above on the tall reply's bottom Copy button reveals the actual button.
+        let _ = frame(None, request(tall_bottom_copy_id, AkAction::Focus));
+        for _ in 0..45 {
+            let _ = frame(None, vec![]);
+        }
+        let settled = frame(None, vec![]);
+        let settled_tree = settled.platform_output.accesskit_update.as_ref().expect("settled tree");
+        assert_eq!(settled_tree.focus, tall_bottom_copy_id, "focus must remain on the bottom Copy button with the same NodeId");
+        let focused_egui_id = ctx.memory(|m| m.focused()).expect("focused egui Id");
+        let bottom_rect = ctx.read_response(focused_egui_id).expect("focused Copy response").rect;
+        assert!(bottom_rect.height() < viewport_h, "focused control must report its own button rect, not the tall entry rect: {bottom_rect:?}");
+        assert!(
+            bottom_rect.min.y >= 0.0 && bottom_rect.max.y <= viewport_h,
+            "bottom Copy button must be inside the visible viewport [0, {viewport_h}], got {bottom_rect:?}"
+        );
+        assert!(has_drawn_copy_inside(&settled, bottom_rect), "bottom Copy button must be painted inside its revealed bounds");
+
+        // 2. Subsequent user mouse-wheel scrolling away (both partially and completely offscreen) must not snap back.
+        let mid = pos2(140.0, viewport_h * 0.5);
+        let _ = frame(None, vec![egui::Event::PointerMoved(mid)]);
+        let wheel_up = |dy| {
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Wheel,
+                delta: vec2(0.0, dy),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let _ = frame(None, wheel_up(viewport_h * 2.0));
+        for _ in 0..30 {
+            let _ = frame(None, vec![]);
+        }
+        let after_partial_wheel = frame(None, vec![]);
+        let after_partial_tree = after_partial_wheel.platform_output.accesskit_update.as_ref().expect("after-partial-wheel tree");
+        assert_eq!(after_partial_tree.focus, tall_bottom_copy_id, "mouse-wheel scrolling keeps focus on the button");
+        let partial_away_rect = ctx.read_response(focused_egui_id).expect("scrolled-away Copy response").rect;
+        assert!(partial_away_rect.min.y > viewport_h, "user mouse-wheel scroll must not snap back to the focused Copy button: {partial_away_rect:?}");
+        assert!(!has_drawn_copy_inside(&after_partial_wheel, bottom_rect), "Copy button must remain scrolled out of view");
+
+        for _ in 0..6 {
+            let _ = frame(None, wheel_up(viewport_h * 4.0));
+        }
+        for _ in 0..30 {
+            let _ = frame(None, vec![]);
+        }
+        let after_full_wheel = frame(None, vec![]);
+        let after_full_tree = after_full_wheel.platform_output.accesskit_update.as_ref().expect("after-full-wheel tree");
+        assert_eq!(after_full_tree.focus, tall_bottom_copy_id, "scrolling the focused entry completely offscreen keeps focus");
+        let full_away_rect = ctx.read_response(focused_egui_id).expect("offscreen Copy response").rect;
+        assert!(full_away_rect.min.y > viewport_h, "scrolling the focused tall entry completely offscreen must not snap back: {full_away_rect:?}");
+
+        // 3. Keyboard Tab from the visible reply above into the tall offscreen plain reply reveals its bottom Copy button.
+        let _ = frame(Some(0.0), vec![]);
+        let _ = frame(None, request(top_copy_id, AkAction::Focus));
+        for _ in 0..10 {
+            let _ = frame(None, vec![]);
+        }
+        let tab = |pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let _ = frame(None, vec![tab(true), tab(false)]);
+        for _ in 0..45 {
+            let _ = frame(None, vec![]);
+        }
+        let tabbed = frame(None, vec![]);
+        let tabbed_tree = tabbed.platform_output.accesskit_update.as_ref().expect("tabbed tree");
+        assert_eq!(tabbed_tree.focus, tall_plain_copy_id, "Tab from above must focus the tall offscreen reply's Copy button");
+        let tabbed_egui_id = ctx.memory(|m| m.focused()).expect("tabbed egui Id");
+        let tabbed_rect = ctx.read_response(tabbed_egui_id).expect("tabbed Copy response").rect;
+        assert!(tabbed_rect.height() < viewport_h, "tabbed Copy button must use its own rect: {tabbed_rect:?}");
+        assert!(
+            tabbed_rect.min.y >= 0.0 && tabbed_rect.max.y <= viewport_h,
+            "Tab into a tall offscreen reply must scroll its bottom Copy button into view [0, {viewport_h}], got {tabbed_rect:?}"
+        );
+        assert!(has_drawn_copy_inside(&tabbed, tabbed_rect), "tabbed Copy button must be painted inside its revealed bounds");
+
+        // 4. Focusing a control near the top of the tall reply from below reveals that top button too.
+        let _ = frame(Some(10_000.0), vec![]);
+        let below_tree = frame(None, vec![]).platform_output.accesskit_update.expect("below tree");
+        assert!(node_bounds(&below_tree, tall_code_copy_id).max.y < 0.0, "tall reply must lie above the viewport when scrolled to the bottom");
+        let _ = frame(None, request(tall_code_copy_id, AkAction::Focus));
+        for _ in 0..45 {
+            let _ = frame(None, vec![]);
+        }
+        let top_revealed = frame(None, vec![]);
+        let top_revealed_tree = top_revealed.platform_output.accesskit_update.as_ref().expect("top revealed tree");
+        assert_eq!(top_revealed_tree.focus, tall_code_copy_id);
+        let code_copy_egui_id = ctx.memory(|m| m.focused()).expect("code-copy egui Id");
+        let code_copy_rect = ctx.read_response(code_copy_egui_id).expect("code-copy response").rect;
+        assert!(code_copy_rect.height() < viewport_h);
+        assert!(
+            code_copy_rect.min.y >= 0.0 && code_copy_rect.max.y <= viewport_h,
+            "top code-block Copy button must be revealed when focused from below [0, {viewport_h}], got {code_copy_rect:?}"
+        );
+        assert!(has_drawn_copy_inside(&top_revealed, code_copy_rect), "top code-block Copy button must be painted inside its revealed bounds");
     }
 }

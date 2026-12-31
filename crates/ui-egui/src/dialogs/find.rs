@@ -287,7 +287,7 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
                     let action_id = row_scope.with("result");
                     let is_picked = picked_set.as_ref().map_or_else(|| f.picked.contains(&r.id), |s| s.contains(&r.id));
                     let start_candidate = focus.begin_row(ui);
-                    if !in_view {
+                    if !in_view && !focus.needs_exact_row(k) {
                         // Keep offscreen matches live with identical IDs, states and actions
                         // without measuring or shortening text outside the viewport.
                         const PAGE_W: f32 = 90.0;
@@ -323,7 +323,7 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
                         if row.clicked() {
                             go = Some(k);
                         }
-                        focus.end_row(ui, k, start_candidate, row_rect);
+                        focus.end_placeholder_row(ui, k, start_candidate, row_rect);
                         continue;
                     }
                     ui.scope_builder(
