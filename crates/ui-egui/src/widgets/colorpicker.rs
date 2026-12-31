@@ -1584,12 +1584,17 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
                 None => None,
             };
             if let Some((v, end)) = pos_edit {
-                if let Some(st) = g.stops.get_mut(i) {
-                    st.position = (v / 100.0).clamp(0.0, 1.0) as f32;
+                let next = (v / 100.0).clamp(0.0, 1.0) as f32;
+                if let Some(st) = g.stops.get_mut(i)
+                    && (st.position - next).abs() > 1e-6
+                {
+                    st.position = next;
+                    sel = i;
+                    changed = true;
+                    done |= end;
+                } else if end {
+                    done = true;
                 }
-                sel = i;
-                changed = true;
-                done |= end;
             }
             // Swatch button (20pt) — opens/toggles the secondary colour-picker popover for this stop.
             let (sw_box, _) = ui.allocate_exact_size(vec2(20.0, widgets::FIELD_H), Sense::hover());
@@ -1627,12 +1632,14 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
                 && let Some(parsed) = Color::from_hex_or_name(&h)
             {
                 let next = parsed.with_alpha(if parsed.a < 1.0 { parsed.a } else { stop.color.a });
-                if let Some(st) = g.stops.get_mut(i) {
-                    st.color = next;
+                if next.to_rgba8() != stop.color.to_rgba8() {
+                    if let Some(st) = g.stops.get_mut(i) {
+                        st.color = next;
+                    }
+                    sel = i;
+                    changed = true;
+                    done = true;
                 }
-                sel = i;
-                changed = true;
-                done = true;
             }
             // Opacity % field (42pt).
             let alpha_name = trf("Opacity, stop {n}", &[("n", &stop_n)]);
@@ -1650,12 +1657,17 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
                 None => None,
             };
             if let Some((v, end)) = alpha_edit {
-                if let Some(st) = g.stops.get_mut(i) {
-                    st.color = st.color.with_alpha((v / 100.0).clamp(0.0, 1.0) as f32);
+                let next_a = (v / 100.0).clamp(0.0, 1.0) as f32;
+                if let Some(st) = g.stops.get_mut(i)
+                    && (st.color.a - next_a).abs() > 1e-6
+                {
+                    st.color = st.color.with_alpha(next_a);
+                    sel = i;
+                    changed = true;
+                    done |= end;
+                } else if end {
+                    done = true;
                 }
-                sel = i;
-                changed = true;
-                done |= end;
             }
             // Remove stop button (24pt).
             ui.add_enabled_ui(can_remove, |ui| {
@@ -3348,6 +3360,235 @@ mod tests {
             before_binding,
             "appending a stop must preserve existing stop variable bindings"
         );
+    }
+
+    #[test]
+    fn unchanged_stop_edits_preserve_linked_paint_style() {
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let grad = Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap());
+        write(&mut u.app, &target, &Paint::gradient(grad), false);
+        let style = u.app.session.execute("style.create", &json!({"type": "paint", "name": "Grad", "from": id})).unwrap();
+        let style_id = style["id"].as_str().unwrap().to_string();
+        assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(), Some(style_id.as_str()));
+
+        u.app.ui.picker = Some(target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let click = |u: &mut Ui, at| {
+            u.button(at, true);
+            u.button(at, false);
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+        };
+        let enter = |u: &mut Ui| {
+            u.frame(vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            u.frame(vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+        };
+
+        let depth = u.app.session.undo_depth();
+        // Enter on unchanged Hex, Position, and Opacity fields must keep the linked paint style.
+        for field_id in [
+            Id::unique(("cp_stop_hex", 0usize)).with("click"),
+            Id::unique(("cp_stop_pos", 0usize)).with("field"),
+            Id::unique(("cp_stop_a", 0usize)).with("field"),
+        ] {
+            let at = u.ctx.read_response(field_id).expect("stop field").rect.center();
+            click(&mut u, at);
+            enter(&mut u);
+            assert_eq!(
+                u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(),
+                Some(style_id.as_str()),
+                "unchanged Enter must preserve linked paint style"
+            );
+            assert_eq!(u.app.session.undo_depth(), depth, "unchanged Enter must not record an undo entry");
+        }
+        // Focus loss on an unchanged Hex field must also preserve the linked paint style.
+        let hex_at = u.ctx.read_response(Id::unique(("cp_stop_hex", 0usize)).with("click")).unwrap().rect.center();
+        let pos_at = u.ctx.read_response(Id::unique(("cp_stop_pos", 0usize)).with("field")).unwrap().rect.center();
+        click(&mut u, hex_at);
+        click(&mut u, pos_at);
+        assert_eq!(
+            u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(),
+            Some(style_id.as_str()),
+            "focus loss on unchanged stop Hex must preserve linked paint style"
+        );
+        assert_eq!(u.app.session.undo_depth(), depth);
+
+        // An actual Hex edit updates the stop color and detaches the paint style as usual.
+        click(&mut u, hex_at);
+        u.frame(vec![egui::Event::Text("00FF00".to_string())]);
+        enter(&mut u);
+        let node = u.app.session.doc().unwrap().node(id).unwrap();
+        let PaintKind::Gradient(g) = &node.fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert_eq!(g.stops[0].color.to_rgba8(), [0x00, 0xff, 0x00, 0xff]);
+    }
+
+    #[test]
+    fn gradient_stop_rows_a11y_edits_bindings_and_three_level_escape() {
+        use egui::accesskit::Role;
+
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+        let blue = s.execute("variable.create", &json!({"collection": "Tokens", "name": "Blue", "type": "color", "value": "#0000ff"})).unwrap();
+        let green = s.execute("variable.create", &json!({"collection": "Tokens", "name": "Green", "type": "color", "value": "#00ff00"})).unwrap();
+        let blue_id = blue["id"].as_str().unwrap().to_string();
+        let green_id = green["id"].as_str().unwrap().to_string();
+
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let grad = Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap());
+        write(&mut u.app, &target, &Paint::gradient(grad), false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+
+        let click = |u: &mut Ui, at| {
+            u.button(at, true);
+            u.button(at, false);
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+        };
+        let press_key = |u: &mut Ui, key: egui::Key| {
+            u.frame(vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            u.frame(vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            for _ in 0..2 {
+                u.frame(vec![]);
+            }
+        };
+
+        // Distinct numbered accessible names across stop 1 and stop 2 controls.
+        for stop_n in [1usize, 2] {
+            assert!(
+                crate::panel_width_tests::control(&mut u, Role::SpinButton, &format!("Position, stop {stop_n}")).is_some(),
+                "expected Position, stop {stop_n}"
+            );
+            assert!(
+                crate::panel_width_tests::control(&mut u, Role::Button, &format!("Stop {stop_n} color")).is_some(),
+                "expected Stop {stop_n} color button"
+            );
+            assert!(
+                crate::panel_width_tests::control(&mut u, Role::TextInput, &format!("Hex, stop {stop_n}")).is_some(),
+                "expected Hex, stop {stop_n}"
+            );
+            assert!(
+                crate::panel_width_tests::control(&mut u, Role::SpinButton, &format!("Opacity, stop {stop_n}")).is_some(),
+                "expected Opacity, stop {stop_n}"
+            );
+            assert!(
+                crate::panel_width_tests::control(&mut u, Role::Button, &format!("Remove stop {stop_n}")).is_some(),
+                "expected Remove stop {stop_n} button"
+            );
+        }
+
+        // Edit stop 1's Position, Hex, and Opacity row fields directly.
+        let pos_at = u.ctx.read_response(Id::unique(("cp_stop_pos", 0usize)).with("field")).unwrap().rect.center();
+        click(&mut u, pos_at);
+        u.frame(vec![egui::Event::Text("25".to_string())]);
+        press_key(&mut u, egui::Key::Enter);
+
+        let hex_at = u.ctx.read_response(Id::unique(("cp_stop_hex", 0usize)).with("click")).unwrap().rect.center();
+        click(&mut u, hex_at);
+        u.frame(vec![egui::Event::Text("112233".to_string())]);
+        press_key(&mut u, egui::Key::Enter);
+
+        let alpha_at = u.ctx.read_response(Id::unique(("cp_stop_a", 0usize)).with("field")).unwrap().rect.center();
+        click(&mut u, alpha_at);
+        u.frame(vec![egui::Event::Text("50".to_string())]);
+        press_key(&mut u, egui::Key::Enter);
+
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert!((g.stops[0].position - 0.25).abs() < 1e-4, "expected stop 1 position 0.25, got {}", g.stops[0].position);
+        assert_eq!(g.stops[0].color.to_rgba8()[..3], [0x11, 0x22, 0x33], "expected stop 1 RGB #112233");
+        assert!((g.stops[0].color.a - 0.5).abs() < 0.02, "expected stop 1 alpha ~0.5, got {}", g.stops[0].color.a);
+
+        // Open the secondary stop popover and bind stop 1's color to Blue via its variable picker.
+        let sw = crate::panel_width_tests::control(&mut u, Role::Button, "Stop 1 color").expect("Stop 1 color");
+        click(&mut u, sw);
+        assert!(u.app.ui.stop_picker_popover.is_some());
+
+        let row_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Stop 1 color");
+        u.frame(vec![egui::Event::PointerMoved(row_pos)]);
+        u.frame(vec![egui::Event::PointerMoved(row_pos)]);
+        let bind_btn = u
+            .ctx
+            .read_response(Id::unique(("bind_button", "fills/0/stops/0/color", &[id][..])))
+            .expect("Apply variable button in stop popover")
+            .rect
+            .center();
+        click(&mut u, bind_btn);
+        assert!(crate::variable_ui::picker_open(&u.ctx), "variable picker should open from stop popover");
+
+        let blue_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Blue");
+        click(&mut u, blue_pos);
+        assert!(!crate::variable_ui::picker_open(&u.ctx), "picking a variable closes the variable picker");
+        assert_eq!(
+            u.app.session.doc().unwrap().node(id).unwrap().bound.get("fills/0/stops/0/color").map(String::as_str),
+            Some(blue_id.as_str()),
+            "stop 1 color should bind to Blue"
+        );
+
+        // Change the binding from Blue to Green via the bound chip in the stop popover.
+        let chip_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Blue");
+        click(&mut u, chip_pos);
+        assert!(crate::variable_ui::picker_open(&u.ctx), "clicking bound chip reopens the variable picker");
+        let green_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Green");
+        click(&mut u, green_pos);
+        assert_eq!(
+            u.app.session.doc().unwrap().node(id).unwrap().bound.get("fills/0/stops/0/color").map(String::as_str),
+            Some(green_id.as_str()),
+            "stop 1 color binding should update to Green"
+        );
+
+        // Three-level Escape dismissal: variable picker -> secondary stop popover -> main fill picker.
+        let green_chip = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Green");
+        click(&mut u, green_chip);
+        assert!(crate::variable_ui::picker_open(&u.ctx));
+        assert!(u.app.ui.stop_picker_popover.is_some());
+        assert!(u.app.ui.picker.is_some());
+
+        press_key(&mut u, egui::Key::Escape);
+        assert!(!crate::variable_ui::picker_open(&u.ctx), "1st Escape closes only the variable picker");
+        assert!(u.app.ui.stop_picker_popover.is_some(), "secondary stop popover stays open after 1st Escape");
+        assert!(u.app.ui.picker.is_some(), "main fill picker stays open after 1st Escape");
+
+        press_key(&mut u, egui::Key::Escape);
+        assert!(u.app.ui.stop_picker_popover.is_none(), "2nd Escape closes the secondary stop popover");
+        assert!(u.app.ui.picker.is_some(), "main fill picker stays open after 2nd Escape");
+
+        press_key(&mut u, egui::Key::Escape);
+        assert!(u.app.ui.picker.is_none(), "3rd Escape closes the main fill picker");
+        assert_eq!(u.app.session.selection(), &[id], "closing the picker keeps the layer selected");
     }
 }
 
