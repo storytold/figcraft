@@ -281,6 +281,22 @@ fn scale_node_scales_vector_point_corner_radius() {
     }
 }
 
+#[test]
+fn scale_node_scales_explicit_segment_stroke_weights_and_preserves_inheritance() {
+    let mut s = Session::new();
+    let v = id_of(&ex(&mut s, "vector.create", json!({"points": [[0, 0], [100, 0], [100, 100]]}))["id"]).unwrap();
+    let n = s.doc_mut().unwrap().get_mut(v).unwrap();
+    n.stroke.weight = 2.0;
+    let NodeKind::Vector { network } = &mut n.kind else { panic!("not a vector") };
+    network.segments[0].stroke = Some(figcraft_doc::SegmentStroke { weight: Some(6.0), color: None });
+    ex(&mut s, "transform.scale", json!({"ids": [v], "factor": 2}));
+    let n = s.doc().unwrap().node(v).unwrap();
+    let NodeKind::Vector { network } = &n.kind else { panic!("not a vector") };
+    assert_eq!(n.stroke.weight, 4.0);
+    assert_eq!(network.segments[0].stroke.unwrap().weight, Some(12.0));
+    assert!(network.segments[1].stroke.is_none());
+}
+
 /// #4286: a flattened shape's tiles grow with it exactly once: tiled images, and patterns whether their source grows too
 /// or not, in fills of the region's own or the layer's.
 #[test]

@@ -33,6 +33,9 @@ pub const ASSET_ACTIONS: &str = "asset-actions.json";
 const SNAP_MAGIC: &[u8; 4] = b"FCSN";
 const LOG_MAGIC: &[u8; 4] = b"FCLG";
 const FORMAT: u8 = 1;
+// Older servers must recognize an incompatible snapshot in their directory
+// scan, before listing a file they cannot open. Log records keep format 1.
+const STROKE_SNAPSHOT: u8 = 2;
 const SNAP_HEADER: usize = 4 + 1 + 8 + 4;
 pub const LOG_HEADER: usize = 4 + 1 + 8;
 const RECORD_HEADER: usize = 8;
@@ -208,6 +211,15 @@ struct SessionStateV2 {
     branches: Vec<figcraft_collab::SharedBranch>,
 }
 
+/// Before the edge stroke records. Postcard encodes struct fields in order,
+/// so the unchanged prefix can use the previous reader.
+#[derive(serde::Deserialize)]
+struct SessionStateV7 {
+    previous: SessionStateV6,
+    deleted_repeats: figcraft_collab::server::DeletedRepeats,
+    branch_deleted_repeats: std::collections::BTreeMap<String, figcraft_collab::server::DeletedRepeats>,
+}
+
 /// Snapshot state before deleted groups' repeats were tracked (the layout before
 /// `deleted_repeats` joined `SessionState`): decodes with no repeat tombstones.
 #[derive(serde::Deserialize)]
@@ -279,14 +291,38 @@ struct SessionStateV3 {
     branch_versions: Vec<figcraft_collab::BranchHistory>,
 }
 
+/// The positional layout an earlier server can read, without copying its
+/// document or history. Postcard encodes these fields in declaration order.
+fn previous_snapshot(s: &SessionState) -> impl serde::Serialize + '_ {
+    (
+        s.session,
+        &s.snapshot,
+        s.seq,
+        s.next_client,
+        &s.issued,
+        &s.deleted,
+        &s.removed,
+        &s.log,
+        &s.branches,
+        &s.branch_versions,
+        &s.deleted_guids,
+        &s.branch_deleted_guids,
+        &s.branch_base_deleted_guids,
+        &s.deleted_repeats,
+        &s.branch_deleted_repeats,
+    )
+}
+
 /// A snapshot file's bytes.
 pub fn encode_snapshot(generation: u64, state: &SessionState) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(SNAP_HEADER);
     out.extend_from_slice(SNAP_MAGIC);
-    out.push(FORMAT);
+    let recover_edges = !state.deleted_strokes.is_empty() || !state.branch_deleted_strokes.is_empty();
+    out.push(if recover_edges { STROKE_SNAPSHOT } else { FORMAT });
     out.extend_from_slice(&generation.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    let mut out = message::encode_into(state, out).map_err(|e| e.to_string())?;
+    let mut out = if recover_edges { message::encode_into(state, out) } else { message::encode_into(&previous_snapshot(state), out) }
+        .map_err(|e| e.to_string())?;
     let sum = crc(&out[SNAP_HEADER..]);
     out[SNAP_HEADER - 4..SNAP_HEADER].copy_from_slice(&sum.to_le_bytes());
     Ok(out)
@@ -297,7 +333,7 @@ fn snapshot_body(bytes: &[u8]) -> Result<(u64, &[u8]), String> {
     if bytes.get(..4) != Some(SNAP_MAGIC.as_slice()) {
         return Err("the snapshot isn't one (wrong header)".into());
     }
-    if bytes.get(4) != Some(&FORMAT) {
+    if !matches!(bytes.get(4).copied(), Some(FORMAT | STROKE_SNAPSHOT)) {
         return Err("the snapshot is in a format this version doesn't read".into());
     }
     let (Some(generation), Some(sum), Some(body)) = (u64_at(bytes, 5), u32_at(bytes, 13), bytes.get(SNAP_HEADER..)) else {
@@ -317,26 +353,33 @@ pub fn check_snapshot(bytes: &[u8]) -> Result<u64, String> {
 /// A snapshot's generation and session state.
 pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
     let (generation, body) = snapshot_body(bytes)?;
-    let state = match message::decode::<SessionState>(body, body.len()) {
-        Ok(state) => state,
+    if bytes.get(4) == Some(&STROKE_SNAPSHOT) {
+        let state = message::decode::<SessionState>(body, body.len()).map_err(|e| format!("the snapshot can't be read: {e}"))?;
+        return Ok((generation, state));
+    }
+    let upgrade = |v6: SessionStateV6| SessionState {
+        session: v6.session,
+        snapshot: v6.snapshot,
+        seq: v6.seq,
+        next_client: v6.next_client,
+        issued: v6.issued,
+        deleted: v6.deleted,
+        removed: v6.removed,
+        log: v6.log,
+        branches: v6.branches,
+        branch_versions: v6.branch_versions,
+        deleted_guids: v6.deleted_guids,
+        branch_deleted_guids: v6.branch_deleted_guids,
+        branch_base_deleted_guids: v6.branch_base_deleted_guids,
+        deleted_repeats: std::collections::BTreeMap::new(),
+        branch_deleted_repeats: std::collections::BTreeMap::new(),
+        deleted_strokes: Default::default(),
+        branch_deleted_strokes: Default::default(),
+    };
+    let state = match message::decode::<SessionStateV7>(body, body.len()) {
+        Ok(v) => SessionState { deleted_repeats: v.deleted_repeats, branch_deleted_repeats: v.branch_deleted_repeats, ..upgrade(v.previous) },
         Err(err) => {
-            let v6 = message::decode::<SessionStateV6>(body, body.len()).map(|v6| SessionState {
-                session: v6.session,
-                snapshot: v6.snapshot,
-                seq: v6.seq,
-                next_client: v6.next_client,
-                issued: v6.issued,
-                deleted: v6.deleted,
-                removed: v6.removed,
-                log: v6.log,
-                branches: v6.branches,
-                branch_versions: v6.branch_versions,
-                deleted_guids: v6.deleted_guids,
-                branch_deleted_guids: v6.branch_deleted_guids,
-                branch_base_deleted_guids: v6.branch_base_deleted_guids,
-                deleted_repeats: std::collections::BTreeMap::new(),
-                branch_deleted_repeats: std::collections::BTreeMap::new(),
-            });
+            let v6 = message::decode::<SessionStateV6>(body, body.len()).map(upgrade);
             let v5 = message::decode::<SessionStateV5>(body, body.len()).map(|v5| SessionState {
                 session: v5.session,
                 snapshot: v5.snapshot,
@@ -353,6 +396,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                deleted_strokes: Default::default(),
+                branch_deleted_strokes: Default::default(),
             });
             let v4 = message::decode::<SessionStateV4>(body, body.len()).map(|v4| SessionState {
                 session: v4.session,
@@ -370,6 +415,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                deleted_strokes: Default::default(),
+                branch_deleted_strokes: Default::default(),
             });
             let v3 = message::decode::<SessionStateV3>(body, body.len()).map(|v3| SessionState {
                 session: v3.session,
@@ -387,6 +434,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                deleted_strokes: Default::default(),
+                branch_deleted_strokes: Default::default(),
             });
             let v2 = message::decode::<SessionStateV2>(body, body.len()).map(|v2| SessionState {
                 session: v2.session,
@@ -404,6 +453,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                deleted_strokes: Default::default(),
+                branch_deleted_strokes: Default::default(),
             });
             let v1 = message::decode::<SessionStateV1>(body, body.len()).map(|v1| SessionState {
                 session: v1.session,
@@ -421,6 +472,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 deleted_repeats: std::collections::BTreeMap::new(),
                 branch_deleted_repeats: std::collections::BTreeMap::new(),
+                deleted_strokes: Default::default(),
+                branch_deleted_strokes: Default::default(),
             });
             v6.or(v5).or(v4).or(v3).or(v2).or(v1).map_err(|_| format!("the snapshot can't be read: {err}"))?
         }
@@ -808,6 +861,18 @@ mod tests {
         let (_, state) = decode_snapshot(&legacy_snapshot(&v6)).unwrap();
         assert_eq!(state.branch_base_deleted_guids, base, "the base tombstones are kept");
         assert!(state.deleted_repeats.is_empty(), "repeat tombstones start empty");
+
+        // The next format kept both sets of repeats, still without edge strokes.
+        let repeat = figcraft_doc::Repeat { kind: figcraft_doc::RepeatKind::Radial, count: 8, offset: 30.0 };
+        let saved = BTreeMap::from([(figcraft_collab::NodeId(10), Box::new(repeat))]);
+        let branches = BTreeMap::from([(String::from("b1"), saved.clone())]);
+        let legacy = legacy_snapshot(&(v6, &saved, &branches));
+        let (_, v7) = decode_snapshot(&legacy).unwrap();
+        assert_eq!(encode_snapshot(9, &v7).unwrap(), legacy, "an older server can still open this exact file");
+        assert_eq!(v7.deleted_repeats, saved);
+        assert_eq!(v7.branch_deleted_repeats, branches);
+        assert_eq!(v7.branch_base_deleted_guids, base);
+        assert!(v7.branch_deleted_strokes.is_empty());
     }
 
     /// Journal entries written before tombstone deltas joined the branch variants decode

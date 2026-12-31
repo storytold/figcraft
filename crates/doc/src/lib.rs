@@ -43,6 +43,7 @@ pub mod vector;
 pub mod vector_faces;
 pub mod vector_islands;
 pub mod vector_regions;
+mod vector_sides;
 
 pub use board::*;
 pub use board_code::*;
@@ -75,6 +76,7 @@ pub use styles::*;
 pub use text::*;
 pub use vector::*;
 pub use vector_faces::Face;
+pub use vector_sides::FillRows;
 
 use figcraft_color::{Color, ColorProfile};
 use figcraft_geom::{Affine, Point, Rect};
