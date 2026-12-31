@@ -19,6 +19,7 @@
 //! context again (a nested call deadlocks; debug builds panic after 10 s): read what they need
 //! first, as everything here does (`a11y_tests` runs every path with the tree on).
 
+use crate::controls::EditorUi as _;
 use craft_ui::runtime::overlay::{self, OpenFilter};
 use egui::accesskit::{self, Role, Toggled};
 use egui::{Context, CornerRadius, Event, FocusDirection, Id, Key, LayerId, Modifiers, Order, Pos2, Rect, Response, Stroke, StrokeKind, Ui};
@@ -968,14 +969,26 @@ pub fn toggle(resp: &Response, tip: &str, on: bool) {
     });
 }
 
-/// A static, non-editable text label.
+/// Give text a name. An input keeps its editing role when named by its caption.
 pub fn label(resp: &Response, text: &str) {
-    node(resp, text, |n| n.set_role(Role::Label));
+    node(resp, text, |n| {
+        if !matches!(n.role(), Role::TextInput | Role::MultilineTextInput) {
+            n.set_role(Role::Label);
+        }
+    });
 }
 
 /// A heading over a group of controls (a Preferences section), for a screen reader's list of headings.
 pub fn heading(resp: &Response, text: &str) {
     node(resp, text, |n| n.set_role(Role::Heading));
+}
+
+/// Give an indeterminate progress indicator the name of its visible status message.
+pub fn progress(resp: &Response, label: &str) {
+    node(resp, label, |n| {
+        n.set_role(Role::ProgressIndicator);
+        n.set_busy();
+    });
 }
 
 /// A status shown in place (a badge), with what it means.
@@ -1435,7 +1448,7 @@ impl Tip for Response {
             button(&self, tip.as_ref());
         }
         self.on_hover_ui(move |ui| {
-            ui.label(tip.as_ref());
+            ui.caption(tip.as_ref());
         })
     }
 }

@@ -149,8 +149,8 @@ fn load_any(
             // Measuring the text needs the installed fonts known first.
             figcraft_text::fontdb::scan_system_fonts();
             match_font_families(&mut doc);
-            xd_point_text(&mut doc);
-            Ok((figcraft_format::Loaded { issues: notes, ..doc.into() }, true, false))
+            xd_auto_size_text(&mut doc);
+            Ok((figcraft_format::Loaded { issues: notes, uncoloured_pages: true, ..doc.into() }, true, false))
         }
         e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif")
             || figcraft_format::raw::is_extension(e) =>
@@ -203,7 +203,7 @@ fn load_sketch(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loade
         sketch_line_heights(&mut doc);
         link_instances(&mut doc, false);
         reflow_overridden_text(&mut doc);
-        figcraft_format::Loaded { issues: warnings, ..doc.into() }
+        figcraft_format::Loaded { issues: warnings, uncoloured_pages: true, ..doc.into() }
     }))
 }
 
@@ -267,17 +267,17 @@ fn aligned_edge_shift(n: &figcraft_doc::Node, w: f64) -> f64 {
 
 /// XD anchors point text at its first baseline and aligned edge, and the import guessed the
 /// width and ascent: each auto-width text takes its measured size, growing from its aligned edge,
-/// and moves so its first baseline sits where XD put it.
-fn xd_point_text(doc: &mut Document) {
-    let ids: Vec<NodeId> = doc
-        .nodes()
-        .filter(|n| matches!(&n.kind, NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight))
-        .map(|n| n.id)
-        .collect();
+/// and moves so its first baseline sits where XD put it. Auto-height text keeps its width and takes
+/// the height of its wrapped lines.
+fn xd_auto_size_text(doc: &mut Document) {
+    use figcraft_doc::TextAutoResize::{Height, WidthAndHeight};
+    let ids: Vec<NodeId> =
+        doc.nodes().filter(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.auto_resize, WidthAndHeight | Height))).map(|n| n.id).collect();
     for id in ids {
         let Some(n) = doc.node(id) else { continue };
         let (Some((w, h)), NodeKind::Text(t)) = (figcraft_text::auto_size(n), &n.kind) else { continue };
-        let baseline = figcraft_text::layout_cached(t, None, None).lines.first().map(|l| l.baseline);
+        let wrap = (t.auto_resize == Height).then_some(n.width);
+        let baseline = figcraft_text::layout_cached(t, wrap, None).lines.first().map(|l| l.baseline);
         let down = baseline.map_or(0.0, |b| figcraft_format::xd::POINT_ASCENT * t.style.font_size - b);
         let shift = aligned_edge_shift(n, w);
         figcraft_layout::set_size(doc, id, w, h);
@@ -816,18 +816,50 @@ fn link_instances(doc: &mut Document, fig: bool) {
     crate::cmd::styles::unfold_imported_bound_alpha(doc);
     crate::style_vars::after_load(doc);
     crate::cmd::styles::apply_paint_bindings_on_load(doc);
-    let mut insts: Vec<(usize, NodeId)> =
-        doc.nodes().filter(|n| matches!(n.kind, NodeKind::Instance { .. })).map(|n| (doc.ancestors(n.id).len(), n.id)).collect();
-    insts.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let insts = instances_after_mains(doc);
     // Rebasing leaves the mains alone, so each main's layer paths are worked out once.
     let mut mains = crate::components::MainPaths::new();
-    for &(_, i) in &insts {
+    for &i in &insts {
         crate::components::rebase_instance_with(doc, i, &mut mains);
     }
     if fig {
-        keep_unbound_edits(doc, insts.iter().map(|(_, i)| *i));
+        keep_unbound_edits(doc, insts.iter().copied());
     }
     crate::cmd::styles::apply_prop_bindings_on_load(doc);
+}
+
+/// Every instance of `doc`, each after the instances inside it and the ones inside its main: a
+/// layer two instances deep finds its main layer through the main's own link to it, which must be
+/// there by then.
+fn instances_after_mains(doc: &Document) -> Vec<NodeId> {
+    let main = |id: NodeId| match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Instance { component, .. }) => Some(*component),
+        _ => None,
+    };
+    let mut starts: Vec<(usize, NodeId)> = doc.nodes().filter(|n| main(n.id).is_some()).map(|n| (doc.ancestors(n.id).len(), n.id)).collect();
+    starts.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut out = Vec::with_capacity(starts.len());
+    // Instances and mains looked into (mains can hold each other's instances in a damaged file).
+    let mut seen = BTreeSet::new();
+    for (_, start) in starts {
+        // Layers to look into, and instances to add once what they wait for is in.
+        let mut work = vec![(start, false)];
+        while let Some((id, ready)) = work.pop() {
+            if ready {
+                out.push(id);
+                continue;
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(component) = main(id) {
+                work.push((id, true));
+                work.push((component, false));
+            }
+            work.extend(doc.subtree(id).into_iter().skip(1).filter(|i| main(*i).is_some()).map(|i| (i, false)));
+        }
+    }
+    out
 }
 
 /// A `.fig` instance's layer the file doesn't bind to the property its main layer's text or

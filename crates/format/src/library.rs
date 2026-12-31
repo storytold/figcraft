@@ -103,14 +103,15 @@ fn from_native_manifest(m: native::Manifest) -> LibraryManifest {
     }
 }
 
-/// The published library in an archive (`None` when the file was never published). `own` are
-/// the images already read from `images/`; what it unpacks comes out of `unpacked` (beyond the
+/// The published library in an archive (`None` when the file was never published), and how many of
+/// the images kept with it are left out: they couldn't be read. `own` are the images already read
+/// from `images/`; what it unpacks comes out of `unpacked` (beyond the
 /// per-part caps).
 pub(crate) fn read(
     z: &mut impl craft_figcraft_format::NativeArchive,
     own: &BTreeMap<String, ImageData>,
     unpacked: &mut Unpacked,
-) -> Result<Option<PublishedLibrary>, FormatError> {
+) -> Result<Option<(PublishedLibrary, usize)>, FormatError> {
     if !z.contains(native::MANIFEST) {
         return Ok(None);
     }
@@ -131,6 +132,10 @@ pub(crate) fn read(
         }
         doc.images.insert(hash, image_data(data));
     }
+    let left_out = used_images(&doc)
+        .iter()
+        .filter(|hash| !available.contains(*hash) && !doc.images.contains_key(*hash) && z.contains(&format!("{}{hash}", native::IMAGES_PREFIX)))
+        .count();
     crate::restore_image_dimensions(&text, &mut doc.images)?;
     // Keep what the snapshot really holds; clip what people see.
     manifest.components.retain(|a| doc.node(a.id).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. })));
@@ -143,7 +148,7 @@ pub(crate) fn read(
     manifest.variables.retain(|v| variables.contains(&(v.id.as_str(), v.collection.as_str())));
     manifest.name = native::clip_display(&manifest.name, native::MAX_NAME_CHARS);
     manifest.description = native::clip_display(&manifest.description, native::MAX_DESCRIPTION_CHARS);
-    Ok(Some(PublishedLibrary { manifest, doc: Arc::new(doc) }))
+    Ok(Some((PublishedLibrary { manifest, doc: Arc::new(doc) }, left_out)))
 }
 
 /// Read the published library of a `.figcraft` file (only its library entries are read): `None`
@@ -157,7 +162,7 @@ pub fn read_library<R: Read + Seek>(r: R) -> Result<Option<PublishedLibrary>, Fo
 /// people the reader doesn't trust (a server).
 pub fn read_library_within<R: Read + Seek>(r: R, max_bytes: u64) -> Result<Option<PublishedLibrary>, FormatError> {
     let mut z = craft_figcraft_format::SeekArchive::open(r, u64::MAX).map_err(corrupt)?;
-    read(&mut z, &BTreeMap::new(), &mut Unpacked::new(max_bytes))
+    Ok(read(&mut z, &BTreeMap::new(), &mut Unpacked::new(max_bytes))?.map(|(library, _)| library))
 }
 
 #[cfg(test)]

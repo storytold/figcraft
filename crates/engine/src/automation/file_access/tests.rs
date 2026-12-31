@@ -824,3 +824,239 @@ fn stamps_detect_same_size_atomic_replacements_with_identical_timestamps() {
         assert!(super::stamp(f.p("outside/secret.txt")).unwrap_err().to_string().contains("automation path rejected"));
     });
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod watchface_new {
+    use super::*;
+    fn kit(label: &str) -> Vec<u8> {
+        figcraft_format::zip_files([("manifest.json", label.as_bytes())]).unwrap()
+    }
+    fn no_stage(dir: &Path) {
+        assert!(std::fs::read_dir(dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".figcraft-watchface-stage-")));
+    }
+    #[test]
+    fn new_zip_succeeds_without_stage_and_existing_zip_never_replaced() {
+        let f = Fixture::new("watchface-new");
+        let p = f.0.join("root/kit.zip");
+        let old = kit("old");
+        let new = kit("new");
+        assert!(!super::super::write_watchface_zip_new(&p, &old, None).unwrap().cleanup_warning);
+        assert_eq!(std::fs::read(&p).unwrap(), old);
+        assert!(super::super::write_watchface_zip_new(&p, &new, None).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), old);
+        no_stage(p.parent().unwrap());
+    }
+    #[test]
+    fn path_constraints_and_missing_parent_never_create_target() {
+        let f = Fixture::new("watchface-path");
+        let data = kit("new");
+        for rel in ["root/kit.hwt", "root/NUL.zip", "root/COM¹.zip", "root/file:stream.zip", "root/kit.zip. ", "root/missing/kit.zip"] {
+            let p = f.0.join(rel);
+            assert!(super::super::write_watchface_zip_new(&p, &data, None).is_err(), "{rel}");
+        }
+        let names: Vec<_> = std::fs::read_dir(f.0.join("root")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 2, "no invalid path created: {names:?}");
+        no_stage(&f.0.join("root"));
+    }
+    #[test]
+    fn captured_and_current_scopes_both_restrict_and_automation_is_refused() {
+        let f = Fixture::new("watchface-scopes");
+        let a = Arc::new(f.rw());
+        let b = Arc::new(Roots::new(&[], &[f.p("outside")]).unwrap());
+        let read_only = Arc::new(Roots::new(&[f.p("root")], &[]).unwrap());
+        let p = f.0.join("root/kit.zip");
+        let out = f.0.join("outside/kit.zip");
+        let data = kit("new");
+        assert!(super::super::write_watchface_zip_new(&out, &data, Some(&a)).is_err());
+        assert!(confined(Some(&b), || super::super::by_person(|| super::super::write_watchface_zip_new(&out, &data, Some(&a)))).is_err());
+        assert!(confined(Some(&b), || super::super::by_person(|| super::super::write_watchface_zip_new(&p, &data, Some(&a)))).is_err());
+        assert!(super::super::write_watchface_zip_new(&p, &data, Some(&read_only)).is_err());
+        assert!(super::super::from_automation(|| super::super::write_watchface_zip_new(&p, &data, None)).is_err());
+        assert!(!p.exists() && !out.exists());
+        assert!(confined(Some(&a), || super::super::by_person(|| super::super::write_watchface_zip_new(&p, &data, Some(&a)))).is_ok());
+        no_stage(&f.0.join("root"));
+    }
+    #[test]
+    fn directory_and_symlink_target_never_replaced_or_followed() {
+        let f = Fixture::new("watchface-links");
+        let data = kit("new");
+        let old = kit("old");
+        let p = f.0.join("root/directory.zip");
+        std::fs::create_dir(&p).unwrap();
+        assert!(super::super::write_watchface_zip_new(&p, &data, None).is_err());
+        assert!(p.is_dir());
+        let p = f.0.join("root/link.zip");
+        let dest = f.0.join("root/original.zip");
+        std::fs::write(&dest, &old).unwrap();
+        if symlink_file(&dest, &p) {
+            assert!(super::super::write_watchface_zip_new(&p, &data, None).is_err());
+            assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read(&dest).unwrap(), old);
+        }
+        let dangling = f.0.join("root/dangling.zip");
+        let absent = f.0.join("root/never.zip");
+        if symlink_file(&absent, &dangling) {
+            assert!(super::super::write_watchface_zip_new(&dangling, &data, None).is_err());
+            assert!(std::fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
+            assert!(!absent.exists());
+        }
+        no_stage(&f.0.join("root"));
+    }
+    #[test]
+    fn concurrent_writers_one_wins_without_partial_destination() {
+        let f = Fixture::new("watchface-race");
+        let p = f.0.join("root/kit.zip");
+        let first = kit("first");
+        let second = kit("second");
+        let barrier = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                barrier.wait();
+                super::super::write_watchface_zip_new(&p, &first, None)
+            });
+            let b = s.spawn(|| {
+                barrier.wait();
+                super::super::write_watchface_zip_new(&p, &second, None)
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert_eq!(std::fs::read(&p).unwrap(), if a.is_ok() { first } else { second });
+        no_stage(p.parent().unwrap());
+    }
+
+    #[test]
+    fn target_appearing_after_staging_is_preserved_and_stage_removed() {
+        let f = Fixture::new("watchface-late-target");
+        let p = f.0.join("root/kit.zip");
+        let old = kit("other");
+        let new = kit("new");
+        let r = super::super::watchface_publish_with(&p, &new, None, |_, target| std::fs::write(target, &old), |s, t| std::fs::hard_link(s, t));
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), old);
+        no_stage(p.parent().unwrap());
+    }
+    #[test]
+    fn unsupported_link_and_staging_failure_have_no_fallback() {
+        let f = Fixture::new("watchface-link-failure");
+        let p = f.0.join("root/kit.zip");
+        let data = kit("new");
+        let err = || std::io::Error::new(std::io::ErrorKind::Unsupported, "injected");
+        assert!(super::super::watchface_publish_with(&p, &data, None, |_, _| Ok(()), |_, _| Err(err())).is_err());
+        assert!(!p.exists());
+        no_stage(p.parent().unwrap());
+        assert!(super::super::watchface_publish_with(&p, &data, None, |_, _| Err(err()), |_, _| panic!("must not publish")).is_err());
+        assert!(!p.exists());
+        no_stage(p.parent().unwrap());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn replaced_stage_is_neither_published_nor_removed() {
+        let f = Fixture::new("watchface-replaced-stage");
+        let p = f.0.join("root/kit.zip");
+        let data = kit("new");
+        let other = kit("unrelated");
+        let mut replaced = None;
+        let r = super::super::watchface_publish_with(
+            &p,
+            &data,
+            None,
+            |stage, _| {
+                std::fs::remove_file(stage)?;
+                std::fs::write(stage, &other)?;
+                replaced = Some(stage.to_path_buf());
+                Ok(())
+            },
+            |_, _| panic!("must not publish replacement"),
+        );
+        assert!(r.is_err());
+        assert!(!p.exists());
+        assert_eq!(std::fs::read(replaced.unwrap()).unwrap(), other);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_zip_inherits_private_staging_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new("watchface-private-mode");
+        let p = f.0.join("root/kit.zip");
+        let data = kit("new");
+        super::super::write_watchface_zip_new(&p, &data, None).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn hard_link_race_after_final_check_does_not_replace_target() {
+        let f = Fixture::new("watchface-after-final-check");
+        let p = f.0.join("root/kit.zip");
+        let data = kit("new");
+        let other = kit("other");
+        let result = super::super::watchface_publish_with(
+            &p,
+            &data,
+            None,
+            |_, _| Ok(()),
+            |stage, target| {
+                std::fs::write(target, &other)?;
+                std::fs::hard_link(stage, target)
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), other);
+        no_stage(p.parent().unwrap());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn successful_publish_with_replaced_staging_reports_cleanup_warning() {
+        let f = Fixture::new("watchface-cleanup-warning");
+        let p = f.0.join("root/kit.zip");
+        let data = kit("new");
+        let other = kit("other");
+        let mut replaced = None;
+        let result = super::super::watchface_publish_with(
+            &p,
+            &data,
+            None,
+            |_, _| Ok(()),
+            |stage, target| {
+                std::fs::hard_link(stage, target)?;
+                std::fs::remove_file(stage)?;
+                std::fs::write(stage, &other)?;
+                replaced = Some(stage.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(result.cleanup_warning);
+        assert_eq!(std::fs::read(&p).unwrap(), data);
+        assert_eq!(std::fs::read(replaced.unwrap()).unwrap(), other);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn parent_swap_before_link_fails_without_removing_unrelated_stage() {
+        let f = Fixture::new("watchface-parent-swap");
+        let p = f.0.join("root/sub/kit.zip");
+        let moved = f.0.join("root/sub-moved");
+        let data = kit("new");
+        let other = kit("other");
+        let mut replacement = None;
+        let result = super::super::watchface_publish_with(
+            &p,
+            &data,
+            None,
+            |stage, _| {
+                let parent = stage.parent().unwrap();
+                std::fs::rename(parent, &moved)?;
+                std::fs::create_dir(parent)?;
+                std::fs::write(stage, &other)?;
+                replacement = Some(stage.to_path_buf());
+                Ok(())
+            },
+            |_, _| panic!("never publish after parent swap"),
+        );
+        let e = result.err().expect("must refuse changed parent").to_string();
+        assert!(e.contains("staging cleanup unconfirmed"));
+        assert!(!p.exists());
+        assert_eq!(std::fs::read(replacement.unwrap()).unwrap(), other);
+    }
+}

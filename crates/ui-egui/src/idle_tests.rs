@@ -54,6 +54,8 @@ impl Harness {
         for _ in 0..2000 {
             let delay = self.frame(vec![]);
             let rendering = wait_for_render(&self.app);
+            // The window icon renders on the Craft UI queue and wakes the window when ready.
+            assert!(craft_ui::runtime::pending::finish_jobs(&self.ctx, Duration::from_secs(120)), "pending UI jobs never finished");
             quiet = if delay >= IDLE && !rendering { quiet + 1 } else { 0 };
             if quiet >= 3 {
                 return delay;

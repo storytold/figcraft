@@ -1,6 +1,7 @@
 //! Figma-style compact controls: number fields with scrub labels, text fields, dropdowns,
 //! segmented buttons, colour swatches and section headers.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::a11y::{self, Tip};
@@ -2062,14 +2063,25 @@ pub fn paint_swatch(painter: &egui::Painter, rect: Rect, paint: &figcraft_color:
 
 /// A small checkbox with label.
 pub fn checkbox(ui: &mut Ui, on: bool, label: &str) -> bool {
-    checkbox_tri(ui, Some(on), label)
+    checkbox_tri_in(ui, None, Some(on), label)
+}
+
+/// [`checkbox`] with an explicit widget `id` so virtualized offscreen controls keep the same ID
+/// when they scroll into view.
+pub(crate) fn checkbox_with_id(ui: &mut Ui, id: Id, on: bool, label: &str) -> bool {
+    checkbox_tri_in(ui, Some(id), Some(on), label)
 }
 
 /// A checkbox that can show a mixed state (`None`: a dash, for a setting that differs across a
 /// selection); returns whether it was clicked.
 pub fn checkbox_tri(ui: &mut Ui, state: Option<bool>, label: &str) -> bool {
+    checkbox_tri_in(ui, None, state, label)
+}
+
+fn checkbox_tri_in(ui: &mut Ui, id: Option<Id>, state: Option<bool>, label: &str) -> bool {
     let t = Tokens::get(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(200.0), FIELD_H), Sense::click());
+    let (auto_id, rect) = ui.allocate_space(vec2(ui.available_width().min(200.0), FIELD_H));
+    let resp = ui.interact(rect, id.unwrap_or(auto_id), Sense::click());
     a11y::checkbox_tri(&resp, label, state);
     let rtl = rtl(ui);
     let b = flip_rect(rtl, rect, Rect::from_min_size(pos2(rect.min.x, rect.center().y - 7.0), vec2(14.0, 14.0)));
@@ -2131,7 +2143,13 @@ pub fn button(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Respons
 
 /// Text in a row.
 pub fn label(ui: &mut Ui, text: &str, color: Color32) {
-    ui.label(egui::RichText::new(text).font(regular(11.0)).color(color));
+    ui.caption(egui::RichText::new(text).font(regular(11.0)).color(color));
+}
+
+/// [`label`] with an explicit widget `id` so virtualized offscreen labels keep the same AccessKit
+/// identity when they scroll into view.
+pub(crate) fn label_with_id(ui: &mut Ui, id: Id, text: &str, color: Color32) {
+    ui.add(crate::controls::Caption::new(egui::RichText::new(text).font(regular(11.0)).color(color)).id(id));
 }
 
 /// Text shown in `rect` that turns into an editor on click (or when its editor has focus, e.g.
@@ -2309,7 +2327,7 @@ pub fn setting_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
 /// A short secondary note (an empty list's hint) that wraps inside the panel's side padding.
 pub fn note(ui: &mut Ui, text: &str, color: Color32) {
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(PAD as i8, 6)).show(ui, |ui| {
-        ui.add(egui::Label::new(egui::RichText::new(text).font(regular(11.0)).color(color)).wrap());
+        ui.add(crate::controls::Caption::new(egui::RichText::new(text).font(regular(11.0)).color(color)).wrap());
     });
 }
 

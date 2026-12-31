@@ -81,6 +81,9 @@ pub struct Prefs {
     /// Placed and pasted SVG artwork comes in as a group fitted to its layers instead of a frame
     /// (`pref.importAssetsAsGroups`, off by default).
     pub import_assets_as_groups: bool,
+    /// Imported images and SVGs come in at their own size on the screen, whatever the zoom, instead
+    /// of on the canvas (`pref.importAssetsAtZoom`, off by default).
+    pub import_assets_at_zoom: bool,
     pub show_new_masks: bool,
     pub rename_duplicates: bool,
     pub highlight_on_hover: bool,
@@ -197,6 +200,10 @@ pub struct Prefs {
     /// [`online`]), most recently opened first, at most [`online::MAX_ONLINE_FILES`].
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "online::read")]
     pub online_files: Vec<online::OnlineFile>,
+    /// Ports a router kept open when the app last quit, with nobody left to tell: the next start
+    /// says so and forgets them ([`Session::live_kept_ports`](crate::Session::live_kept_ports)).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kept_ports: Vec<crate::live::Kept>,
     /// The Getting started tips on the home screen were closed (Help ▸ Getting started shows them
     /// again).
     pub getting_started_dismissed: bool,
@@ -336,6 +343,7 @@ impl Default for Prefs {
             keep_tool: false,
             shape_color_from_selection: false,
             import_assets_as_groups: false,
+            import_assets_at_zoom: false,
             show_new_masks: false,
             rename_duplicates: false,
             highlight_on_hover: true,
@@ -373,6 +381,7 @@ impl Default for Prefs {
             session: Default::default(),
             file_views: Vec::new(),
             online_files: Vec::new(),
+            kept_ports: Vec::new(),
             getting_started_dismissed: false,
             link_notice_skipped: false,
             home_views: BTreeMap::new(),

@@ -2,6 +2,7 @@
 //! in a dialog window after the file opens, so the notes don't vanish with a toast. An export that
 //! left something out (`.fig`, `.jam`, a page file) is reported in the same window.
 
+use crate::controls::EditorUi as _;
 use egui::RichText;
 use serde_json::{Value, json};
 
@@ -174,6 +175,25 @@ fn keep(app: &mut FigApp, mut report: Report) {
     app.ui.import_report = Some(report);
 }
 
+#[derive(Clone, Default)]
+struct NoteHeightCache {
+    list_fp: u64,
+    width_bits: u32,
+    ppp_bits: u32,
+    font_rev: Option<egui::epaint::text::FontCacheRevision>,
+    heights: Vec<Option<f32>>,
+}
+
+fn notes_fingerprint(report: &Report) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    report.uid.hash(&mut h);
+    report.name.hash(&mut h);
+    report.note_count.hash(&mut h);
+    report.shown.hash(&mut h);
+    h.finish()
+}
+
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     // The report goes with its document.
     if app.ui.import_report.as_ref().is_some_and(|r| !app.session.docs.iter().any(|d| d.uid == r.uid)) {
@@ -185,9 +205,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let mut close_clicked = false;
     let title = if report.exported { tr("Export report") } else { tr("Import report") };
     crate::dialogs::window(title, ctx).open(&mut open).show(ctx, |ui| {
-        ui.set_width(420.0);
-        ui.label(RichText::new(&report.name).strong());
-        ui.label(if report.exported {
+        ui.set_width(crate::dialogs::body_width(ctx, 420.0));
+        ui.caption(RichText::new(&report.name).strong());
+        ui.caption(if report.exported {
             tr("Exported as a copy; this document is unchanged")
         } else if report.appended {
             tr("Pages added to the document")
@@ -201,13 +221,13 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             .filter_map(|(label, count)| count.map(|n| format!("{label}: {n}")))
             .collect();
         if !counts.is_empty() {
-            ui.label(counts.join(" · "));
+            ui.caption(counts.join(" · "));
         }
         ui.add_space(8.0);
         if report.notes.is_empty() {
-            ui.label(tr("No compatibility warnings reported"));
+            ui.caption(tr("No compatibility warnings reported"));
         } else {
-            ui.label(RichText::new(tr("Compatibility notes")).strong());
+            ui.caption(RichText::new(tr("Compatibility notes")).strong());
             let intro = if report.exported {
                 tr("The exported file can't hold everything in this document yet. The notes list what was left out or changed in it; this document is unchanged.")
             } else {
@@ -215,22 +235,60 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                     "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged.",
                 )
             };
-            ui.label(
+            ui.caption(
                 RichText::new(intro)
                 .color(t.text_secondary)
                 .font(regular(11.0)),
             );
             ui.add_space(4.0);
             egui::ScrollArea::vertical().id_salt("import_report_notes").max_height(260.0).show(ui, |ui| {
-                for note in &report.shown {
-                    ui.label(note);
+                let clip = ui.clip_rect();
+                let width = ui.available_width();
+                let gap = ui.spacing().item_spacing.y;
+                let width_bits = width.to_bits();
+                let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+                let font_rev = ui.ctx().fonts_mut(|f| f.cache_revision_and_mark_used());
+                let list_fp = notes_fingerprint(report);
+                let cache_id = egui::Id::unique("import_report_note_heights");
+                let mut cache = ui
+                    .data_mut(|d| d.remove_temp::<NoteHeightCache>(cache_id))
+                    .filter(|c| {
+                        c.list_fp == list_fp
+                            && c.width_bits == width_bits
+                            && c.ppp_bits == ppp_bits
+                            && c.font_rev.as_ref() == Some(&font_rev)
+                            && c.heights.len() == report.shown.len()
+                    })
+                    .unwrap_or_else(|| NoteHeightCache {
+                        list_fp,
+                        width_bits,
+                        ppp_bits,
+                        font_rev: Some(font_rev),
+                        heights: vec![None; report.shown.len()],
+                    });
+                let list_id = ui.scope_id();
+                for (idx, note) in report.shown.iter().enumerate() {
+                    let y0 = ui.cursor().min.y;
+                    if let Some(h) = cache.heights[idx]
+                        && (y0 + h < clip.min.y || y0 > clip.max.y)
+                    {
+                        let (_, rect) = ui.allocate_space(egui::vec2(width, (h - gap).max(0.0)));
+                        let resp = ui.interact(rect, list_id.with(("import-note-offscreen", idx)), egui::Sense::hover());
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), note.as_str()));
+                        continue;
+                    }
+                    ui.scope_builder(egui::UiBuilder::new().scope_id(list_id.with(("import-note", idx))), |ui| {
+                        ui.add(crate::controls::Caption::new(note).wrap());
+                    });
                     ui.add_space(4.0);
+                    cache.heights[idx] = Some((ui.cursor().min.y - y0).max(0.0));
                 }
+                ui.data_mut(|d| d.insert_temp(cache_id, cache));
             });
         }
         let omitted = report.note_count.saturating_sub(report.notes.len());
         if omitted > 0 {
-            ui.label(trn("{n} more notes omitted from this report", omitted, &[]));
+            ui.caption(trn("{n} more notes omitted from this report", omitted, &[]));
         }
         ui.add_space(12.0);
         close_clicked = crate::widgets::button(ui, tr("Close"), true, true).clicked();
@@ -277,14 +335,14 @@ pub(crate) fn show_retry(app: &mut FigApp, ctx: &egui::Context) {
     let previous_focus = ctx.memory(|m| m.focused());
     let response = egui::Modal::new(egui::Id::unique("fig_import_retry")).show(ctx, |ui| {
         ui.set_width((ui.ctx().content_rect().width() - 32.0).clamp(0.0, 420.0));
-        ui.heading(tr("Retry with higher import limits?"));
-        ui.label(&retry.pending.label);
-        ui.label(if retry.partial {
+        ui.caption(egui::RichText::new(tr("Retry with higher import limits?")).heading());
+        ui.caption(&retry.pending.label);
+        ui.caption(if retry.partial {
             tr("Some layers were left out. Retrying opens a new tab and keeps the partial copy.")
         } else {
             tr("This file reached the import limit before it could open.")
         });
-        ui.label(tr("Retrying may use significantly more memory and take longer. Save any open work first."));
+        ui.caption(tr("Retrying may use significantly more memory and take longer. Save any open work first."));
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             let keep_or_cancel = if retry.partial { tr("Keep partial import") } else { tr("Cancel") };
@@ -322,5 +380,85 @@ pub(crate) fn show_retry(app: &mut FigApp, ctx: &egui::Context) {
             app.ui.pending_open_frames = 0;
             ctx.request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_report_notes_keep_exact_spacing_and_expose_offscreen_warnings_to_accesskit() {
+        use egui::accesskit::Role as AkRole;
+
+        let warnings: Vec<String> = (0..40).map(|i| format!("Compatibility warning number {i}")).collect();
+        let (mut h, _) = crate::live_tests::Harness::new();
+        h.ctx.enable_accesskit();
+        capture(&mut h.app, "file.import", &json!({"path": "report.fig"}), &json!({"warnings": warnings}));
+        // Run several frames so note heights are cached and offscreen notes take the virtualized skip path.
+        h.frames(5);
+        let out = h.frame_output(vec![]);
+        let shapes = crate::live_tests::flat(&out.shapes);
+        let tree = out.platform_output.accesskit_update.expect("AccessKit tree");
+
+        // 1. Consecutive import notes are separated by one item spacing plus the 4 pt note gap.
+        let note_rect = |text: &str| {
+            crate::live_tests::texts(&shapes)
+                .into_iter()
+                .find(|(t, _, _)| t == text)
+                .map(|(_, pos, size)| egui::Rect::from_min_size(pos, size))
+                .unwrap_or_else(|| panic!("expected visible import warning {text:?}"))
+        };
+        let n0 = note_rect("Compatibility warning number 0");
+        let n1 = note_rect("Compatibility warning number 1");
+        let item_spacing_y = h.ctx.global_style().spacing.item_spacing.y;
+        let expected_gap = item_spacing_y + 4.0;
+        let actual_gap = n1.top() - n0.bottom();
+        assert!(
+            (actual_gap - expected_gap).abs() <= 1.5,
+            "consecutive import notes must be separated by one item spacing plus 4 pt ({expected_gap} pt), got {actual_gap} pt (n0={n0:?}, n1={n1:?})"
+        );
+
+        // 2. Every warning (including offscreen warnings well past the 260 pt viewport) must exist in AccessKit.
+        let label_values: Vec<&str> =
+            tree.nodes.iter().filter(|(_, n)| n.role() == AkRole::Label).filter_map(|(_, n)| n.value().or(n.label())).collect();
+        for warning in &warnings {
+            assert!(label_values.contains(&warning.as_str()), "offscreen compatibility warning {warning:?} must be discoverable in AccessKit");
+        }
+    }
+
+    #[test]
+    fn import_report_invalidates_cached_heights_when_an_interior_note_changes() {
+        use egui::accesskit::Role as AkRole;
+
+        let mut first: Vec<String> = (0..40).map(|i| format!("Export warning {i}")).collect();
+        let (mut h, _) = crate::live_tests::Harness::new();
+        h.ctx.enable_accesskit();
+        capture_export(&mut h.app, "report.fig", &json!({"warnings": first}));
+        h.frames(4);
+
+        let last_note_y = |h: &mut crate::live_tests::Harness| -> f64 {
+            let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+            tree.nodes
+                .iter()
+                .find(|(_, n)| n.role() == AkRole::Label && n.value().or(n.label()) == Some("Export warning 39"))
+                .expect("last export warning")
+                .1
+                .bounds()
+                .expect("last warning bounds")
+                .y0
+        };
+        let y_before = last_note_y(&mut h);
+
+        // Replace with a second report of the same file, same count, and identical first/middle/last
+        // notes, changing only an offscreen interior note (#25) to wrap onto several lines.
+        first[25] = "Export warning 25 ".repeat(24);
+        capture_export(&mut h.app, "report.fig", &json!({"warnings": first}));
+        h.frames(2);
+        let y_after = last_note_y(&mut h);
+        assert!(
+            y_after > y_before + 20.0,
+            "a longer interior note must invalidate cached row heights immediately instead of reusing the earlier report's heights: before={y_before}, after={y_after}"
+        );
     }
 }

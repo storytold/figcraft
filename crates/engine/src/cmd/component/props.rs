@@ -4,9 +4,9 @@ use super::instance::preferred_arg;
 use super::variants::{fit_set, wrap_in_set};
 use super::{
     BTreeMap, Document, NodeId, NodeKind, PROP_BINDING, PropDef, Result, SLOT, Session, Value, VariableType, VariableValue, bad, boolean,
-    default_variant, find_variant_keeping, get, id, id_of, inside_instance, instances_of, json, main_of, malformed_variants, ok, owning_component,
-    prop_default_value, req_string, req_targets, set_boolean_default, set_value_default, slot_edited, slots_of, string, takes_value, targets,
-    variant_conflicts, variant_name, variant_options, variant_props, variant_set,
+    default_variant, find_variant_bound, find_variant_keeping, get, id, id_of, inside_instance, instances_of, json, main_of, malformed_variants, ok,
+    owning_component, prop_default_value, req_string, req_targets, set_boolean_default, set_value_default, slot_edited, slots_of, string,
+    takes_value, targets, variant_conflicts, variant_name, variant_options, variant_props, variant_set,
 };
 use crate::components::{instance_prop_list, prop_list};
 use crate::params::opt_id;
@@ -42,8 +42,7 @@ pub(crate) fn apply_prop_bindings(doc: &mut Document, id: NodeId, sets: &[(Strin
     let component = *component;
     if let Some(set) = variant_set(doc, component) {
         let options = variant_options(doc, set);
-        let current = doc.node(component).map(|c| variant_props(&c.name)).unwrap_or_default();
-        let mut given = BTreeMap::new();
+        let mut bound = BTreeMap::new();
         for (name, val) in sets {
             let t = match val {
                 VariableValue::String(t) => t.clone(),
@@ -54,17 +53,16 @@ pub(crate) fn apply_prop_bindings(doc: &mut Document, id: NodeId, sets: &[(Strin
             };
             let Some((_, values)) = options.iter().find(|(axis, _)| axis == name) else { continue };
             if values.contains(&t) {
-                given.insert(name.clone(), t);
+                bound.insert(name.clone(), t);
             } else if matches!(val, VariableValue::Boolean(_))
                 && let Some(value) = values.iter().find(|value| value.eq_ignore_ascii_case(&t))
             {
-                given.insert(name.clone(), value.clone());
+                bound.insert(name.clone(), value.clone());
             }
         }
-        let mut wanted = current.clone();
-        wanted.extend(given.clone());
-        if wanted != current
-            && let Some(target) = find_variant_keeping(doc, set, &given, &wanted)
+        if !bound.is_empty()
+            && let Some(target) = find_variant_bound(doc, set, &bound, component)
+            && target != component
             && let Ok(n) = doc.get_mut(id)
             && let NodeKind::Instance { component: c, .. } = &mut n.kind
         {

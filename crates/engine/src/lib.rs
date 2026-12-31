@@ -32,6 +32,7 @@ pub mod restore;
 mod selection;
 mod sharing;
 pub mod tab_groups;
+pub mod watchface_preview;
 pub use assets::components;
 pub use assets::library;
 pub use assets::library_builtin;
@@ -132,7 +133,9 @@ mod session;
 mod view_state;
 
 pub use derived::{changed_nodes, normalize};
-pub use doc_state::{DocState, Footprint, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
+pub use doc_state::{
+    DocState, Footprint, HOSTED_CLOSE, HOSTED_NAME, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview,
+};
 pub use error::{EngineError, MESSAGES, Refusal, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{
@@ -573,6 +576,8 @@ mod image_vectorize_tests;
 #[cfg(test)]
 mod images_left_in_file_tests;
 #[cfg(test)]
+mod import_at_zoom_tests;
+#[cfg(test)]
 mod import_export_tests;
 #[cfg(test)]
 mod import_ids_tests;
@@ -954,6 +959,8 @@ mod variables_editor_tests;
 mod variables_import_shapes_tests;
 #[cfg(test)]
 mod variables_io_tests;
+#[cfg(test)]
+mod variant_adoption_tests;
 #[cfg(test)]
 mod variant_binding_import_tests;
 #[cfg(test)]

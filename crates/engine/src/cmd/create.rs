@@ -690,6 +690,11 @@ pub fn image_to_place(bytes: Vec<u8>) -> std::result::Result<figcraft_doc::Image
 
 /// Place an image as a rectangle with an image fill (Figma's image layer).
 pub fn place_image(s: &mut Session, p: &Value) -> Result<Value> {
+    place_image_scaled(s, p, 1.0)
+}
+
+/// [`place_image`], `scale` times the image's own size where `p` gives no size.
+pub(crate) fn place_image_scaled(s: &mut Session, p: &Value, scale: f64) -> Result<Value> {
     let cmd = "image.place";
     let target = opt_id(cmd, p, "target")?;
     if let Some(id) = target {
@@ -722,6 +727,7 @@ pub fn place_image(s: &mut Session, p: &Value) -> Result<Value> {
     let (hash, iw, ih) = add_readable_image(doc, bytes).map_err(crate::EngineError::Other)?;
     let profile = figcraft_render::images::profile_name(&hash, doc.images.get(&hash));
     let (placed_w, placed_h) = figcraft_format::placed_size(iw, ih, density, PLACED_IMAGE_MAX_SIDE);
+    let (placed_w, placed_h) = (placed_w * scale, placed_h * scale);
     let mut at = Point::new(num_or(p, "x", 0.0), num_or(p, "y", 0.0));
     let (w, h) = match drag {
         Some(to) => {

@@ -280,3 +280,53 @@ fn scale_node_scales_vector_point_corner_radius() {
         assert_eq!(vx.radius, 20.0, "corner radius scaled with the layer");
     }
 }
+
+/// #4286: a flattened shape's tiles grow with it exactly once: tiled images, and patterns whether their source grows too
+/// or not, in fills of the region's own or the layer's.
+#[test]
+fn scaling_a_flattened_shape_scales_its_tiles_once() {
+    use figcraft_color::{ImageScaleMode, Paint, PaintKind, PatternPaint};
+    use figcraft_geom::Affine;
+    // How the last region's tiles lie in the layer: (from tile to layer, the space between two there).
+    let tiles_of = |s: &Session, id: NodeId| {
+        let doc = s.doc().unwrap();
+        let n = doc.node(id).unwrap();
+        let NodeKind::Vector { network } = &n.kind else { panic!("not a vector") };
+        let region = network.regions.last().unwrap();
+        let (tile, spacing) = match &region.fills.as_ref().unwrap_or(&n.fills)[0].kind {
+            PaintKind::Image(img) => (Affine::new(img.tile_transform) * Affine::scale(img.scale), 0.0),
+            PaintKind::Pattern(p) => (Affine::scale(p.scale * doc.node(NodeId(p.source)).unwrap().width), p.spacing.0),
+            other => panic!("no tiles: {other:?}"),
+        };
+        let space = region.paint_frame(n.width, n.height).2;
+        let mut lie = (space * tile).as_coeffs().to_vec();
+        lie.push(space.as_coeffs()[0] * spacing);
+        lie
+    };
+    // Beside a solid, the regions keep fills of their own.
+    let cases = ["image", "pattern", "pattern and its source"].into_iter().flat_map(|tiles| [(tiles, true), (tiles, false)]);
+    for (tiles, beside_a_solid) in cases {
+        let mut s = Session::new();
+        let source = rect(&mut s, 500.0, 0.0, 8.0, 8.0);
+        let mut ids = if beside_a_solid { vec![rect(&mut s, 0.0, 0.0, 50.0, 50.0)] } else { vec![] };
+        let tiled = rect(&mut s, 60.0, 10.0, 80.0, 40.0);
+        let mut paint = Paint::image("picture", ImageScaleMode::Tile);
+        if let PaintKind::Image(img) = &mut paint.kind {
+            (img.scale, img.tile_transform[4]) = (0.5, 3.0);
+        }
+        if tiles != "image" {
+            paint.kind = PaintKind::Pattern(PatternPaint { spacing: (3.0, 0.0), ..PatternPaint::new(source.0) });
+        }
+        s.doc_mut().unwrap().get_mut(tiled).unwrap().fills = vec![paint];
+        ids.push(tiled);
+        let flat = id_of(&ex(&mut s, "vector.flatten", json!({"ids": ids}))["id"]).unwrap();
+        let mut scaled = flat;
+        if tiles == "pattern and its source" {
+            scaled = id_of(&ex(&mut s, "object.group", json!({"ids": [flat, source]}))["id"]).unwrap();
+        }
+        let before = tiles_of(&s, flat);
+        ex(&mut s, "transform.scale", json!({"ids": [scaled], "factor": 2}));
+        let after = tiles_of(&s, flat);
+        assert!(after.iter().zip(&before).all(|(a, b)| near(*a, 2.0 * b)), "{tiles}, beside a solid {beside_a_solid}: {before:?} to {after:?}");
+    }
+}

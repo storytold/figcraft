@@ -38,6 +38,7 @@ mod cursor_theme;
 mod file_watch;
 mod gamepad;
 mod graphics;
+mod kept_ports;
 mod launch_profile;
 mod nightly_session;
 mod process_identity;
@@ -220,7 +221,7 @@ impl eframe::App for App {
         // Pointer and key events sent over the control channel (`ui.input`), for the window
         // about to draw.
         if let Some(events) = with_app(|fig| {
-            fig.before_input(ctx);
+            fig.before_input_with_system_theme(ctx, raw_input.system_theme);
             figcraft_ui_egui::windows::take_input(fig, raw_input.viewport_id)
         }) {
             raw_input.events.extend(events);
@@ -480,6 +481,7 @@ fn main() -> eframe::Result {
     svc.follow_system_dark(wake(&ctx_slot));
     if let Some(prefs) = svc.prefs.clone() {
         session.prefs = prefs;
+        kept_ports::tell(&mut session);
     }
     session.template_store = svc.template_store();
     // The project library, or on a first run with it the recent design files to start from. It is

@@ -35,7 +35,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 | 19 | AI features (with the agent and one-click tools found 2026-12-10) | AI | 36–70 | [target-app-parity](target-app-parity.md) |
 | 20 | Mobile apps (view, mirror, comment, and board editing by touch) | Platforms | 24–48 | [hardware-parity](hardware-parity.md) |
 | 21 | Menu items without a command: none left (landed 2026-10-11) | Feature | — | [parity-checklist](parity-checklist.md) |
-| 22 | Screen readers never run with a person; the browser has no accessibility tree (every desktop window publishes one since 2026-12-10, #3455) | UI/UX | 3–6 | [ui-parity](ui-parity.md) |
+| 22 | Screen readers never run with a person; the browser has no accessibility tree (a page's own document says failed saves through a status element; every desktop window publishes one since 2026-12-10, #3455) | UI/UX | 3–6 | [ui-parity](ui-parity.md) |
 | 23 | CMYK output intent for print PDFs: landed 2026-12-06 with FigCraft's own profile of its conversion; a print shop's press profile stays theirs to apply | File format | — | [file-format-parity](file-format-parity.md) |
 | 24 | Boards: the whiteboard tail (templates, tables, `.jam`, sorting, CSV and PDF in, mentions…) | Feature | 32–64 | [boards-parity](boards-parity.md) |
 | 25 | Checking designs against the design system: none left (`variable.suggest` and the Check designs window landed 2026-12-10, #3459, #3466) | Feature | — | [components-parity](components-parity.md) |
@@ -273,7 +273,9 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   differs from Spanish. Russian (reviewed and approved by VanTan, one/few/many integer plurals)
   covers 98.8%; Indonesian and Czech drafts, a Turkish catalog whose header says a native speaker
   reviewed it, and a Swedish catalog (with its command labels since 2026-10-17) cover 98.7–99.6% ([localization-parity](localization-parity.md#languages)).
-  Hindi and Vietnamese drafts exist (100%); catalogs for Italian, Dutch, Polish, Finnish, Hebrew,
+  Hindi and Vietnamese drafts exist (100%); Persian (`fa`) is a complete machine draft
+  (3,248 UI strings, 835 command labels, 35 menu wordings, added 2026-12-28, native review pending);
+  catalogs for Italian, Dutch, Polish, Finnish, Hebrew,
   Georgian, Tamil, Bengali, Thai and Bosnian are in `crates/ui-egui/locales/` too, and the
   localization table doesn't list all of them yet. The reference tool ships English, Japanese,
   Korean, French, German, Spanish (Spain and Latin America) and Brazilian Portuguese: FigCraft has

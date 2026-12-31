@@ -124,6 +124,8 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
             use base64::Engine as _;
             let density = figcraft_format::pixel_density(&bytes);
             let (w, h) = figcraft_format::placed_size(w, h, density, figcraft_engine::cmd::create::PLACED_IMAGE_MAX_SIDE);
+            let scale = app.session.import_scale();
+            let (w, h) = (w * scale, h * scale);
             let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
             // A mind map node selected or being typed in shows the image above its text.
             if at.is_none()
@@ -141,7 +143,7 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
                 return;
             }
             // Centred in the view; Paste here puts its top-left at the point, as it does layers.
-            let (x, y) = if at.is_some() { (cx, cy) } else { ((cx - w / 2.0).round(), (cy - h / 2.0).round()) };
+            let (x, y) = if at.is_some() { (cx, cy) } else { figcraft_engine::cmd::file::centred_import((cx, cy), (w, h), scale) };
             app.run("file.import", json!({"data": b64, "name": "Pasted image.png", "x": x, "y": y}));
             return;
         }
