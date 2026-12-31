@@ -36,7 +36,7 @@ fn every_row_of_the_blend_menu_previews_its_own_mode_under_the_pointer() {
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, |ui| {
-            let _ = crate::right::blend_menu(ui, true, |b| seen.push(b));
+            let _ = crate::right::blend_menu(ui, true, Some(BlendMode::PassThrough), |b| seen.push(b));
         });
         out.textures_delta.clear();
     }

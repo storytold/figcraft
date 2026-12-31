@@ -4,7 +4,7 @@
 use crate::controls::EditorUi as _;
 use std::sync::Arc;
 
-use egui::{Align2, Color32, CornerRadius, Id, Mesh, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Color32, CornerRadius, Id, Mesh, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_color::{
     BlendMode, Color, ColorProfile, ColorStop, Gradient, GradientKind, Hsb, ImageFilters, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternAlign,
     PatternPaint, PatternTile,
@@ -18,7 +18,7 @@ use crate::a11y::Tip;
 use crate::i18n::{tr, tr_noop, trf};
 use crate::icons::{self, Icon};
 use crate::popover::{Hold, Open, Popover};
-use crate::theme::{Tokens, doc_c32, regular};
+use crate::theme::{Tokens, doc_c32, regular, semibold};
 use crate::widgets;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -183,10 +183,11 @@ pub fn range_fills(doc: &figcraft_doc::Document, id: NodeId, start: usize) -> Op
 }
 
 fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
-    let doc = app.session.doc().ok()?;
+    let ds = app.session.ds().ok()?;
+    // Show the document itself, not a live hover preview over it (e.g. blend menu hover).
+    let doc = ds.text_preview.as_deref().unwrap_or(&ds.doc);
     match target {
         PickerTarget::SelectionColor { targets, selection, document } => {
-            let ds = app.session.ds().ok()?;
             if ds.uid != *document || ds.selection != *selection {
                 return None;
             }
@@ -199,7 +200,7 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
         PickerTarget::Paint { fills, index, ids } => {
             let n = doc.node(*ids.first()?)?;
             // Regions selected in vector edit mode: the picker edits their own fills (#1875).
-            if *fills && let Some(Some(list)) = figcraft_engine::vectoredit::selected_regions_fills(&app.session, ids) {
+            if *fills && let Some(Some(list)) = figcraft_engine::vectoredit::selected_regions_fills_in(&app.session, doc, ids) {
                 return list.get(*index).cloned();
             }
             // A text's fills are its characters' (none to pick while they differ, #1856).
@@ -429,6 +430,8 @@ fn clear_picker_ui(app: &mut FigApp) {
     app.ui.picker = None;
     app.ui.picker_context = None;
     app.ui.picker_popover = None;
+    app.ui.stop_picker_popover = None;
+    app.ui.stop_picker_anchor = None;
     app.ui.picker_button = None;
     app.ui.picker_button_id = None;
 }
@@ -524,6 +527,9 @@ fn sync_picker_target(app: &mut FigApp) -> bool {
         return true;
     }
     finish_with(app, false);
+    if let Some(pop) = app.ui.picker_popover.as_mut() {
+        pop.clear_anchor();
+    }
     app.ui.picker_context = Some((next.clone(), uid, page, true));
     app.ui.picker = Some(next);
     true
@@ -771,7 +777,17 @@ const AREA: f32 = 208.0;
 
 /// Draw the saturation/value square, `lines` over it (saturation, brightness, both 0..=1) and its
 /// knob, updating `hsb.s` and `hsb.b` on click or drag; returns `(changed, done)`.
-fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, lines: &[Vec<(f32, f32)>]) -> (bool, bool) {
+struct SvContrastOverlay<'a> {
+    lines: &'a [Vec<(f32, f32)>],
+    probe: Option<&'a figcraft_engine::contrast::FillProbe>,
+    alpha: f32,
+    needed: f32,
+    /// Nearest passing `(s, b, color)` previewed while hovering the failing contrast badge.
+    fix_preview: Option<(f32, f32, Color)>,
+    reduce_motion: bool,
+}
+
+fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, overlay: &SvContrastOverlay<'_>) -> (bool, bool) {
     // White → hue horizontally, then transparent → black vertically.
     let mut m = Mesh::default();
     let hc = hue_color(ui.ctx(), hsb.h);
@@ -794,8 +810,28 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, lines: &[Vec<(f32, f32)>]) 
     m2.add_triangle(0, 1, 2);
     m2.add_triangle(0, 2, 3);
     ui.painter().add(m2);
+    // Subtle dot grid across the low-contrast (failing) region of the SV square.
+    if let Some(probe) = overlay.probe {
+        const DOT_STEP: f32 = 6.0;
+        const DOT_RADIUS: f32 = 0.9;
+        let dot_color = Color32::from_white_alpha(90);
+        let mut y = rect.min.y + DOT_STEP * 0.5;
+        while y <= rect.max.y - 1.5 {
+            let b = (1.0 - (y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+            let mut x = rect.min.x + DOT_STEP * 0.5;
+            while x <= rect.max.x - 1.5 {
+                let s = ((x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                let c = Hsb { h: hsb.h, s, b }.to_color().with_alpha(overlay.alpha);
+                if probe.contrast(c).ratio < overlay.needed {
+                    ui.painter().circle_filled(pos2(x, y), DOT_RADIUS, dot_color);
+                }
+                x += DOT_STEP;
+            }
+            y += DOT_STEP;
+        }
+    }
     // A white line with a dark edge, seen on any hue and brightness.
-    for line in lines {
+    for line in overlay.lines {
         let points: Vec<_> = line.iter().map(|&(s, b)| pos2(rect.min.x + s * rect.width(), rect.min.y + (1.0 - b) * rect.height())).collect();
         ui.painter().add(egui::Shape::line(points.clone(), Stroke::new(3.0, Color32::from_black_alpha(80))));
         ui.painter().add(egui::Shape::line(points, Stroke::new(1.5, Color32::WHITE)));
@@ -810,6 +846,30 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, lines: &[Vec<(f32, f32)>]) 
         changed = true;
     }
     let knob = pos2(rect.min.x + hsb.s * rect.width(), rect.min.y + (1.0 - hsb.b) * rect.height());
+    // When hovering the failing contrast badge, animate a preview ring from the knob to the nearest passing color.
+    let anim_id = Id::unique("cp_contrast_fix_hover_t");
+    if let Some((ts, tb, target_color)) = overlay.fix_preview {
+        let reduce_motion = overlay.reduce_motion || ui.style().animation_time == 0.0;
+        let eased = if reduce_motion {
+            1.0
+        } else {
+            let now = ui.input(|i| i.time);
+            let start = ui.data_mut(|d| *d.get_temp_mut_or(anim_id, now));
+            let raw_t = ((now - start) as f32 / 0.35).clamp(0.0, 1.0);
+            if raw_t < 1.0 {
+                ui.ctx().request_repaint();
+            }
+            1.0 - (1.0 - raw_t).powi(3)
+        };
+        let target_pos = pos2(rect.min.x + ts * rect.width(), rect.min.y + (1.0 - tb) * rect.height());
+        let preview_pos = knob.lerp(target_pos, eased);
+        let [r, g, b, _] = target_color.to_rgba8();
+        ui.painter().circle_filled(preview_pos, 4.0, Color32::from_rgb(r, g, b));
+        ui.painter().circle_stroke(preview_pos, 4.5, Stroke::new(1.5, Color32::WHITE));
+        ui.painter().circle_stroke(preview_pos, 5.5, Stroke::new(1.0, Color32::from_black_alpha(90)));
+    } else {
+        ui.data_mut(|d| d.remove_temp::<f64>(anim_id));
+    }
     ui.painter().circle_stroke(knob, 6.0, Stroke::new(2.0, Color32::WHITE));
     ui.painter().circle_stroke(knob, 7.0, Stroke::new(1.0, Color32::from_black_alpha(80)));
     (changed, resp.drag_stopped() || resp.clicked())
@@ -1036,81 +1096,105 @@ fn image_well(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &Pain
     });
 }
 
-/// The row of paint kinds (solid, gradients, image, pattern) with `paint`'s kind selected.
-fn paint_type_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &mut Paint) {
-    let kinds = [
-        (Icon::Fill, tr("Solid")),
-        (Icon::GradientLinear, tr("Linear")),
-        (Icon::GradientRadial, tr("Radial")),
-        (Icon::GradientAngular, tr("Angular")),
-        (Icon::GradientDiamond, tr("Diamond")),
-        (Icon::Image, tr("Image")),
-        (Icon::ViewGrid, tr("Pattern")),
-    ];
+/// The row of paint kinds (solid, gradient, image, pattern) with `paint`'s kind selected, and the
+/// paint's blend mode and optional contrast toggle buttons at the end of the row.
+fn paint_type_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &mut Paint, has_contrast: bool) {
+    let t = Tokens::get(ui.ctx());
+    let kinds = [(Icon::Fill, tr("Solid")), (Icon::GradientLinear, tr("Gradient")), (Icon::Image, tr("Image")), (Icon::ViewGrid, tr("Pattern"))];
     let active = match &paint.kind {
-        _ if image_pending(ui.ctx(), target) => 5,
+        _ if image_pending(ui.ctx(), target) => 2,
         PaintKind::Solid { .. } => 0,
-        PaintKind::Gradient(g) => match g.kind {
-            GradientKind::Linear => 1,
-            GradientKind::Radial => 2,
-            GradientKind::Angular => 3,
-            GradientKind::Diamond => 4,
-        },
-        PaintKind::Image(_) => 5,
-        PaintKind::Pattern(_) => 6,
+        PaintKind::Gradient(_) => 1,
+        PaintKind::Image(_) => 2,
+        PaintKind::Pattern(_) => 3,
     };
-    // Mirrored, the tabs read from the right: Solid at the right end, Pattern at the left.
+    // Mirrored, the tabs read from the right: Solid at the right end, Blend mode at the left.
     widgets::start_row(ui, 12.0, |ui| {
-        if let Some(i) = widgets::start_segmented(ui, &kinds, Some(active), 30.0) {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let mut clicked = None;
+        for (i, &(icon, tip)) in kinds.iter().enumerate() {
+            let on = i == active;
+            let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+            let resp = resp.on_hover_text(tip);
+            crate::a11y::toggle(&resp, tip, on);
+            if on || resp.hovered() {
+                ui.painter().rect_filled(rect, CornerRadius::same(6), t.hover);
+            }
+            let glyph = Rect::from_center_size(rect.center(), vec2(14.0, 14.0));
+            icons::paint(ui.painter(), glyph, icon, if on || resp.hovered() { t.icon } else { t.icon_secondary });
+            if resp.clicked() {
+                clicked = Some(i);
+            }
+        }
+        if let Some(i) = clicked {
             let base = paint.preview_color();
-            let choosing = i == 5;
+            let choosing = i == 2;
+            let keeping_gradient = i == 1 && matches!(paint.kind, PaintKind::Gradient(_));
             set_image_pending(ui.ctx(), choosing.then_some(target).filter(|_| !matches!(paint.kind, PaintKind::Image(_))));
             paint.kind = match i {
                 0 => PaintKind::Solid { color: base.with_alpha(1.0) },
+                1 => match &paint.kind {
+                    PaintKind::Gradient(_) => paint.kind.clone(),
+                    _ => PaintKind::Gradient(Gradient::default_for(GradientKind::Linear, base)),
+                },
                 // Nothing changes until there is a file: the tab shows the placeholder.
-                5 => paint.kind.clone(),
-                6 => match pattern_sources(app, target).first() {
+                2 => paint.kind.clone(),
+                _ => match pattern_sources(app, target).first() {
                     Some((id, _)) => Paint::pattern(id.0).kind,
                     None => {
                         app.toast(tr("Add a layer or component to tile first").to_string());
                         paint.kind.clone()
                     }
                 },
-                k => {
-                    let kind = [GradientKind::Linear, GradientKind::Radial, GradientKind::Angular, GradientKind::Diamond][k - 1];
-                    match &paint.kind {
-                        PaintKind::Gradient(g) => {
-                            PaintKind::Gradient(Gradient { kind, ..Gradient::default_for(kind, base).with_stops(g.stops.clone()) })
-                        }
-                        _ => PaintKind::Gradient(Gradient::default_for(kind, base)),
-                    }
-                }
             };
-            if !choosing {
+            if !choosing && !keeping_gradient {
                 write(app, target, paint, false);
             }
         }
-    });
-}
-
-/// The paint's own blend mode dropdown.
-fn blend_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &mut Paint) {
-    widgets::start_row(ui, 16.0, |ui| {
-        let resp = widgets::start_dropdown(ui, tr(paint.blend.label()), 208.0, Some(Icon::Blend)).on_hover_text(tr("Blend mode"));
-        crate::right::menu_popup(&resp).width(200.0).show(|ui| {
-            let ctx = ui.ctx().clone();
-            if let Some(b) = crate::right::blend_menu(ui, false, |b| preview_blend(app, &ctx, target, paint, b)) {
-                paint.blend = b;
-                write(app, target, paint, false);
+        let rtl = widgets::rtl(ui);
+        let end = if rtl { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
+        ui.with_layout(end, |ui| {
+            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if has_contrast {
+                let open = app.session.prefs.contrast_open;
+                let label = tr("Contrast");
+                let toggle = icons::button(ui, Icon::Contrast, 24.0, open, label);
+                crate::a11y::disclosure(&toggle, label, open);
+                if toggle.clicked() {
+                    app.session.prefs.contrast_open = !open;
+                    app.save_prefs();
+                }
             }
+            let blend_open_id = Id::unique("cp_blend_open");
+            let blend_was_open = ui.data(|d| d.get_temp::<bool>(blend_open_id).unwrap_or(false));
+            let blend_label = format!("{}: {}", tr("Blend mode"), tr(paint.blend.label()));
+            let resp = icons::button(ui, Icon::Blend, 24.0, blend_was_open || paint.blend != BlendMode::Normal, &blend_label);
+            let blend_now_open = crate::a11y::menu_open(&resp);
+            ui.data_mut(|d| d.insert_temp(blend_open_id, blend_now_open));
+            if blend_now_open != blend_was_open {
+                ui.ctx().request_repaint();
+            }
+            crate::a11y::menu_button(&resp, &blend_label, blend_now_open);
+            crate::right::menu_popup(&resp).width(200.0).show(|ui| {
+                let ctx = ui.ctx().clone();
+                if let Some(b) = crate::right::blend_menu(ui, false, Some(paint.blend), |b| preview_blend(app, &ctx, target, paint, b)) {
+                    paint.blend = b;
+                    write(app, target, paint, false);
+                }
+            });
         });
     });
 }
 
-/// A video's play, scrub and time controls, then the image paint's scale mode, rotation, colour
-/// profile, presets and filter sliders.
-fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &mut Paint, mut img: ImagePaint, t: &Tokens) {
-    super::video_fill::controls(app, ui, target, &img, t);
+/// A full-width 1-point horizontal hairline separating sections inside the popover.
+fn divider(ui: &mut Ui, t: &Tokens) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(r, CornerRadius::ZERO, t.border);
+}
+
+/// The image paint's scale mode dropdown at the start and Rotate 90° button pinned to the end.
+fn image_scale_row(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &mut Paint, img: &mut ImagePaint) {
     widgets::start_row(ui, 16.0, |ui| {
         let resp = widgets::start_dropdown(ui, tr(&format!("{:?}", img.scale_mode)), 100.0, None);
         crate::right::menu_popup(&resp).show(|ui| {
@@ -1128,15 +1212,96 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
                 }
             }
         });
-        if icons::button(ui, Icon::Rotate, 24.0, false, tr("Rotate 90°")).clicked() {
-            img.rotation = (img.rotation + 1) % 4;
-            if img.scale_mode == ImageScaleMode::Crop {
-                img.crop = None;
+        let rtl = widgets::rtl(ui);
+        let end = if rtl { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
+        ui.with_layout(end, |ui| {
+            ui.add_space(16.0);
+            if icons::button(ui, Icon::Rotate90, 24.0, false, tr("Rotate 90°")).clicked() {
+                img.rotation = (img.rotation + 1) % 4;
+                if img.scale_mode == ImageScaleMode::Crop {
+                    img.crop = None;
+                }
+                paint.kind = PaintKind::Image(img.clone());
+                write(app, target, paint, false);
             }
-            paint.kind = PaintKind::Image(img.clone());
-            write(app, target, paint, false);
+        });
+    });
+}
+
+/// A bipolar center-zero adjustment slider over `-1.0..=1.0`: a 4 pt rounded track, square-ended
+/// accent fill from the center zero to the thumb, a 1.5×6 center zero tick painted above the fill,
+/// and a 12×12 white thumb on top. Updates `v` on press or drag and returns the widget response.
+fn bipolar_slider_key(ui: &Ui, v: &mut f32) {
+    let mut arrows = 0;
+    let delta = ui.input_mut(|i| {
+        let mods = i.modifiers;
+        let step = if mods.shift { 0.1 } else { 0.01 };
+        let left = i.count_and_consume_key(mods, egui::Key::ArrowLeft) + i.count_and_consume_key(mods, egui::Key::ArrowDown);
+        let right = i.count_and_consume_key(mods, egui::Key::ArrowRight) + i.count_and_consume_key(mods, egui::Key::ArrowUp);
+        arrows = left + right;
+        if arrows > 0 {
+            let dir = right as f32 - left as f32;
+            Some((*v + dir * step).clamp(-1.0, 1.0))
+        } else if i.consume_key(mods, egui::Key::Home) {
+            Some(-1.0)
+        } else if i.consume_key(mods, egui::Key::End) {
+            Some(1.0)
+        } else {
+            None
         }
     });
+    if arrows > 0 {
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    if let Some(next) = delta {
+        *v = (next * 100.0).round() / 100.0;
+    }
+}
+
+fn bipolar_slider(ui: &mut Ui, id: Id, v: &mut f32, width: f32, name: &str, t: &Tokens) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, widgets::FIELD_H), Sense::hover());
+    let resp = ui.interact(rect, id, Sense::drag() | Sense::focusable_noninteractive());
+    crate::a11y::slider(&resp, name, Some(f64::from(*v)), -1.0, 1.0);
+    let track = Rect::from_center_size(rect.center(), vec2((width - 12.0).max(8.0), 4.0));
+    let pointer =
+        if resp.drag_stopped() { ui.input(|i| i.pointer.latest_pos()).or_else(|| resp.interact_pointer_pos()) } else { resp.interact_pointer_pos() };
+    if (resp.is_pointer_button_down_on() || resp.dragged() || resp.drag_started() || resp.drag_stopped() || resp.clicked())
+        && let Some(pos) = pointer
+    {
+        let f = ((pos.x - track.min.x) / track.width().max(1.0)).clamp(0.0, 1.0);
+        *v = (f * 2.0 - 1.0).clamp(-1.0, 1.0);
+    }
+    if resp.has_focus() {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() });
+        });
+        bipolar_slider_key(ui, v);
+    }
+    let p = ui.painter();
+    p.rect_filled(track, CornerRadius::same(2), t.border);
+    let mid_x = track.center().x;
+    let thumb_x = track.min.x + ((*v + 1.0) * 0.5).clamp(0.0, 1.0) * track.width();
+    if (thumb_x - mid_x).abs() > 0.25 {
+        let fill = Rect::from_min_max(pos2(mid_x.min(thumb_x), track.min.y), pos2(mid_x.max(thumb_x), track.max.y));
+        // Unrounded active fill so the center zero tick completely covers the center edge.
+        p.rect_filled(fill, CornerRadius::ZERO, t.accent);
+    }
+    let tick = Rect::from_center_size(pos2(mid_x, track.center().y), vec2(1.5, 6.0));
+    p.rect_filled(tick, CornerRadius::same(1), if t.dark { Color32::WHITE } else { t.text });
+    let knob = pos2(thumb_x, track.center().y);
+    p.circle_filled(knob, 6.0, Color32::WHITE);
+    let ring = if resp.hovered() || resp.dragged() { crate::theme::accent_over(t, t.panel) } else { t.border_strong };
+    p.circle_stroke(knob, 6.0, Stroke::new(1.0, ring));
+    if resp.has_focus() {
+        p.rect_stroke(rect, CornerRadius::same(5), Stroke::new(2.0, t.focus), StrokeKind::Inside);
+    }
+    resp
+}
+
+/// A video's play, scrub and time controls, then the image paint's colour profile, presets and
+/// filter sliders.
+fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &mut Paint, mut img: ImagePaint, t: &Tokens) {
+    super::video_fill::controls(app, ui, target, &img, t);
     // The image's own colour profile (decoding converts it into the file's).
     let source = app.session.doc().ok().and_then(|d| figcraft_render::images::profile_name(&img.image, d.images.get(&img.image)));
     let source = match source.as_deref() {
@@ -1151,6 +1316,15 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
     image_presets(app, ui, target, paint, img.filters);
     let adjustments = [tr("Exposure"), tr("Contrast"), tr("Saturation"), tr("Temperature"), tr("Tint"), tr("Highlights"), tr("Shadows")];
     let column = adjustment_label_width(ui, &adjustments);
+    let apply_adjustment = |filters: &mut ImageFilters, label: &str, v: f32| match label {
+        "Exposure" => filters.exposure = v,
+        "Contrast" => filters.contrast = filters.model.from_panel_contrast(v),
+        "Saturation" => filters.saturation = v,
+        "Temperature" => filters.temperature = v,
+        "Tint" => filters.tint = v,
+        "Highlights" => filters.highlights = v,
+        _ => filters.shadows = v,
+    };
     for (label, val) in [
         (tr_noop("Exposure"), img.filters.exposure),
         (tr_noop("Contrast"), img.filters.panel_contrast()),
@@ -1162,17 +1336,18 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
     ] {
         widgets::start_row(ui, 16.0, |ui| {
             // Labels share a column so the sliders line up.
-            let (lr, _) = ui.allocate_exact_size(vec2(column, 18.0), Sense::hover());
+            let (lr, _) = ui.allocate_exact_size(vec2(column, widgets::FIELD_H), Sense::hover());
             let rtl = widgets::rtl(ui);
             let at = if rtl { lr.right_center() } else { lr.left_center() };
             ui.painter().text(at, widgets::start_align(rtl), tr(label), regular(11.0), t.text);
             let mut v = val;
-            let r = ui.add(egui::Slider::new(&mut v, -1.0..=1.0).show_value(false));
+            let track_w = (ui.available_width() - 16.0 - 40.0 - ui.spacing().item_spacing.x).max(48.0);
+            let r = bipolar_slider(ui, Id::unique(("cp_img_slider", label)), &mut v, track_w, tr(label), t);
             let primary = egui::PointerButton::Primary;
             // Keep the slider's drag capture from the press, even when the first move and release share a frame.
             // A release and another press in one frame can also leave the same drag active.
-            let click =
-                ui.input(|i| i.pointer.button_clicked(primary)) && (r.drag_stopped() || (!r.drag_started() && ui.ctx().dragged_id() == Some(r.id)));
+            let click = ui.input(|i| i.pointer.button_clicked(primary))
+                && (r.clicked() || r.drag_stopped() || (!r.drag_started() && ui.ctx().dragged_id() == Some(r.id)));
             // egui counts clicks across buttons. Only a primary click on this slider can
             // continue its pending interaction, including when the first click hit the thumb.
             let owned = |app: &FigApp| {
@@ -1209,16 +1384,7 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
             }
             if reset || v != val {
                 let before = img.filters;
-                let f = &mut img.filters;
-                match label {
-                    "Exposure" => f.exposure = v,
-                    "Contrast" => f.contrast = f.model.from_panel_contrast(v),
-                    "Saturation" => f.saturation = v,
-                    "Temperature" => f.temperature = v,
-                    "Tint" => f.tint = v,
-                    "Highlights" => f.highlights = v,
-                    _ => f.shadows = v,
-                }
+                apply_adjustment(&mut img.filters, label, v);
                 if img.filters != before {
                     paint.kind = PaintKind::Image(img.clone());
                     write(app, target, paint, live);
@@ -1237,21 +1403,90 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
                 let _ = figcraft_engine::textedit::resume(&mut app.session);
             }
             r.on_hover_text(tr("Double-click to reset this adjustment"));
+            // Numeric value field (-10.0..+10.0 with 1 decimal place, mapped to internal -1.0..=1.0).
+            let shown = (f64::from(v) * 100.0).round() / 10.0;
+            let shown = if shown == 0.0 { 0.0 } else { shown };
+            let num_edit = match widgets::number_field_right_fixed(
+                ui,
+                Id::unique(("cp_img_num", label)),
+                widgets::Lead::Named(tr(label)),
+                Some(shown),
+                "",
+                40.0,
+                0.1,
+                1,
+            ) {
+                Some(widgets::FieldEdit::Set(x)) => Some((x, true)),
+                Some(widgets::FieldEdit::Scrub(x, end)) => Some((x, end)),
+                None => None,
+            };
+            if let Some((x, done)) = num_edit {
+                let quantized = (x * 10.0).round() / 10.0;
+                let next = (quantized / 10.0).clamp(-1.0, 1.0) as f32;
+                let before = img.filters;
+                apply_adjustment(&mut img.filters, label, next);
+                if img.filters != before {
+                    paint.kind = PaintKind::Image(img.clone());
+                    write(app, target, paint, !done);
+                }
+                if done {
+                    finish(app);
+                }
+            }
         });
     }
 }
 
-/// The gradient bar with its stops, the stop actions and the selected stop's colour variable.
-/// The selected stop's colour (what the colour fields then edit).
-fn gradient_controls(
-    app: &mut FigApp,
-    ui: &mut Ui,
-    target: &PickerTarget,
-    paint: &mut Paint,
-    mut g: Gradient,
-    t: &Tokens,
-    sel_stop_id: Id,
-) -> Option<Color> {
+/// The secondary colour-picker popover's area id when editing a gradient stop's colour.
+pub fn stop_window_id() -> Id {
+    Id::unique("color_picker_stop")
+}
+
+/// The gradient type dropdown with Flip/Rotate 90° actions, interactive gradient ramp bar, and the
+/// editable stops list. Clicking a stop's swatch opens the secondary colour-picker popover.
+fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &mut Paint, mut g: Gradient, t: &Tokens, sel_stop_id: Id) {
+    let gradient_kinds = [
+        (GradientKind::Linear, tr("Linear")),
+        (GradientKind::Radial, tr("Radial")),
+        (GradientKind::Angular, tr("Angular")),
+        (GradientKind::Diamond, tr("Diamond")),
+    ];
+    let kind_label = gradient_kinds.iter().copied().find(|(k, _)| *k == g.kind).map_or(tr("Linear"), |(_, l)| l);
+    let rtl = widgets::rtl(ui);
+    let end = if rtl { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
+    widgets::start_row(ui, 16.0, |ui| {
+        let resp = widgets::start_dropdown(ui, kind_label, 100.0, None);
+        crate::a11y::combo(&resp, tr("Gradient type"), kind_label, crate::a11y::menu_open(&resp));
+        crate::right::menu_popup(&resp).show(|ui| {
+            for (kind, label) in gradient_kinds {
+                if crate::right::menu_check(ui, kind == g.kind, label, "") {
+                    if kind != g.kind {
+                        let base = paint.preview_color();
+                        g = Gradient { kind, ..Gradient::default_for(kind, base).with_stops(g.stops.clone()) };
+                        paint.kind = PaintKind::Gradient(g.clone());
+                        write(app, target, paint, false);
+                    }
+                    ui.close();
+                }
+            }
+        });
+        ui.with_layout(end, |ui| {
+            ui.add_space(16.0);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if icons::button(ui, Icon::Rotate90, 24.0, false, tr("Rotate 90°")).clicked() {
+                g.rotate_90();
+                paint.kind = PaintKind::Gradient(g.clone());
+                write(app, target, paint, false);
+            }
+            if icons::button(ui, Icon::Swap, 24.0, false, tr("Flip gradient")).clicked() {
+                for s in &mut g.stops {
+                    s.position = 1.0 - s.position;
+                }
+                paint.kind = PaintKind::Gradient(g.clone());
+                write(app, target, paint, false);
+            }
+        });
+    });
     let mut sel: usize = ui.data(|d| d.get_temp(sel_stop_id)).unwrap_or(0).min(g.stops.len().saturating_sub(1));
     let (bar, _) = ui.allocate_exact_size(vec2(240.0, 28.0), Sense::hover());
     let bar = bar.shrink2(vec2(16.0, 6.0));
@@ -1302,72 +1537,170 @@ fn gradient_controls(
         changed = true;
         done = true;
     }
+    // Stops header row with "+" button to add a stop.
+    widgets::start_row(ui, 16.0, |ui| {
+        ui.label(egui::RichText::new(tr("Stops")).font(semibold(11.0)).color(t.text));
+        ui.with_layout(end, |ui| {
+            ui.add_space(16.0);
+            if icons::button(ui, Icon::Plus, 24.0, false, tr("Add stop")).clicked() {
+                let mut order: Vec<usize> = (0..g.stops.len()).collect();
+                order.sort_by(|&a, &b| g.stops[a].position.total_cmp(&g.stops[b].position).then(a.cmp(&b)));
+                let rank = order.iter().position(|&idx| idx == sel).unwrap_or(0);
+                let pos = if rank + 1 < order.len() {
+                    (g.stops[order[rank]].position + g.stops[order[rank + 1]].position) * 0.5
+                } else if rank > 0 {
+                    (g.stops[order[rank - 1]].position + g.stops[order[rank]].position) * 0.5
+                } else {
+                    0.5
+                };
+                // Append rather than shifting existing indices so bound stop variables stay attached.
+                g.stops.push(ColorStop { position: pos, color: g.sample(pos) });
+                sel = g.stops.len() - 1;
+                changed = true;
+                done = true;
+            }
+        });
+    });
+    // Per-stop rows: position %, clickable swatch, hex field, opacity %, and remove button.
+    let can_remove = g.stops.len() > 2;
+    let mut remove_idx: Option<usize> = None;
+    let stop_count = g.stops.len();
+    for i in 0..stop_count {
+        let stop = g.stops[i];
+        let stop_n = i + 1;
+        widgets::start_row(ui, 16.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            // Position % (46pt).
+            let pos_name = trf("Position, stop {n}", &[("n", &stop_n)]);
+            let pos_edit = match widgets::number_field(
+                ui,
+                Id::unique(("cp_stop_pos", i)),
+                widgets::Lead::Named(&pos_name),
+                Some((f64::from(stop.position) * 100.0).round()),
+                "%",
+                46.0,
+                1.0,
+            ) {
+                Some(widgets::FieldEdit::Set(v)) => Some((v, true)),
+                Some(widgets::FieldEdit::Scrub(v, end)) => Some((v, end)),
+                None => None,
+            };
+            if let Some((v, end)) = pos_edit {
+                let next = (v / 100.0).clamp(0.0, 1.0) as f32;
+                if let Some(st) = g.stops.get_mut(i)
+                    && (st.position - next).abs() > 1e-6
+                {
+                    st.position = next;
+                    sel = i;
+                    changed = true;
+                    done |= end;
+                } else if end {
+                    done = true;
+                }
+            }
+            // Swatch button (20pt) — opens/toggles the secondary colour-picker popover for this stop.
+            let (sw_box, _) = ui.allocate_exact_size(vec2(20.0, widgets::FIELD_H), Sense::hover());
+            let sw_id = Id::unique(("cp_stop_swatch", i));
+            let sw_resp = ui.interact(sw_box, sw_id, Sense::click()).tip(tr("Edit stop color"));
+            crate::a11y::named_button(&sw_resp, &trf("Stop {n} color", &[("n", &stop_n)]));
+            let active_stop = i == sel && app.ui.stop_picker_popover.is_some();
+            if active_stop || sw_resp.hovered() {
+                ui.painter().rect_filled(sw_box, CornerRadius::same(4), if active_stop { t.selected_row } else { t.hover });
+            }
+            let sw = Rect::from_center_size(sw_box.center(), vec2(14.0, 14.0));
+            widgets::paint_swatch(ui.painter(), sw, &Paint::solid(stop.color));
+            if active_stop {
+                ui.painter().rect_stroke(sw, CornerRadius::same(2), Stroke::new(1.5, crate::theme::accent_over(t, t.panel)), StrokeKind::Outside);
+            }
+            if active_stop {
+                app.ui.stop_picker_anchor = Some(sw_resp.rect);
+            }
+            if sw_resp.clicked() {
+                if active_stop {
+                    finish(app);
+                    app.ui.stop_picker_popover = None;
+                    app.ui.stop_picker_anchor = None;
+                } else {
+                    sel = i;
+                    app.ui.stop_picker_anchor = Some(sw_resp.rect);
+                    if app.ui.stop_picker_popover.is_none() {
+                        app.ui.stop_picker_popover = Some(Popover::with_id(stop_window_id(), tr("Stop color")).pad(0.0));
+                    }
+                }
+            }
+            // Hex field (60pt).
+            let hex_name = trf("Hex, stop {n}", &[("n", &stop_n)]);
+            if let Some(h) = widgets::text_field(ui, Id::unique(("cp_stop_hex", i)), &stop.color.to_hex(), 60.0, &hex_name)
+                && let Some(parsed) = Color::from_hex_or_name(&h)
+            {
+                let next = parsed.with_alpha(if parsed.a < 1.0 { parsed.a } else { stop.color.a });
+                if next.to_rgba8() != stop.color.to_rgba8() {
+                    if let Some(st) = g.stops.get_mut(i) {
+                        st.color = next;
+                    }
+                    sel = i;
+                    changed = true;
+                    done = true;
+                }
+            }
+            // Opacity % field (42pt).
+            let alpha_name = trf("Opacity, stop {n}", &[("n", &stop_n)]);
+            let alpha_edit = match widgets::number_field(
+                ui,
+                Id::unique(("cp_stop_a", i)),
+                widgets::Lead::Named(&alpha_name),
+                Some((f64::from(stop.color.a) * 100.0).round()),
+                "%",
+                42.0,
+                1.0,
+            ) {
+                Some(widgets::FieldEdit::Set(v)) => Some((v, true)),
+                Some(widgets::FieldEdit::Scrub(v, end)) => Some((v, end)),
+                None => None,
+            };
+            if let Some((v, end)) = alpha_edit {
+                let next_a = (v / 100.0).clamp(0.0, 1.0) as f32;
+                if let Some(st) = g.stops.get_mut(i)
+                    && (st.color.a - next_a).abs() > 1e-6
+                {
+                    st.color = st.color.with_alpha(next_a);
+                    sel = i;
+                    changed = true;
+                    done |= end;
+                } else if end {
+                    done = true;
+                }
+            }
+            // Remove stop button (24pt).
+            ui.add_enabled_ui(can_remove, |ui| {
+                let rm = icons::button(ui, Icon::Minus, 24.0, false, tr("Remove stop"));
+                crate::a11y::named_button(&rm, &trf("Remove stop {n}", &[("n", &stop_n)]));
+                if rm.clicked() && can_remove {
+                    remove_idx = Some(i);
+                }
+            });
+        });
+    }
+    if let Some(idx) = remove_idx
+        && g.stops.len() > 2
+    {
+        g.stops.remove(idx);
+        if sel >= g.stops.len() {
+            sel = g.stops.len().saturating_sub(1);
+        } else if idx < sel {
+            sel = sel.saturating_sub(1);
+        }
+        changed = true;
+        done = true;
+    }
     ui.data_mut(|d| d.insert_temp(sel_stop_id, sel));
     if changed {
-        paint.kind = PaintKind::Gradient(g.clone());
+        paint.kind = PaintKind::Gradient(g);
         write(app, target, paint, !done);
     }
     if done {
         finish(app);
     }
-    let edit_color = g.stops.get(sel).map(|s| s.color);
-    let labels = [tr("Remove stop"), tr("Flip"), tr("Rotate 90°")];
-    let one_row = buttons_fit(ui, ui.available_width() - 16.0, &labels);
-    let actions = |ui: &mut Ui| {
-        if ui.compact_action(tr("Remove stop")).clicked() && g.stops.len() > 2 {
-            g.stops.remove(sel);
-            ui.data_mut(|d| d.insert_temp(sel_stop_id, 0usize));
-            paint.kind = PaintKind::Gradient(g.clone());
-            write(app, target, paint, false);
-        }
-        if ui.compact_action(tr("Flip")).clicked() {
-            for s in &mut g.stops {
-                s.position = 1.0 - s.position;
-            }
-            paint.kind = PaintKind::Gradient(g.clone());
-            write(app, target, paint, false);
-        }
-        if ui.compact_action(tr("Rotate 90°")).clicked() {
-            g.rotate_90();
-            paint.kind = PaintKind::Gradient(g.clone());
-            write(app, target, paint, false);
-        }
-    };
-    // A translation too long for one row wraps, from the start edge.
-    if one_row {
-        widgets::start_row(ui, 16.0, actions);
-    } else {
-        inset(ui, actions);
-    }
-    // The selected stop's colour can come from a colour variable.
-    if let PickerTarget::Paint { fills, index, ids } = target {
-        let field = format!("{}/{index}/stops/{sel}/color", if *fills { "fills" } else { "strokes" });
-        let stop = g.stops.get(sel).map(|s| s.color);
-        widgets::start_row(ui, 16.0, |ui| {
-            // A field: mirrored it starts the row from the right, its inside laid out as in the
-            // Design panel's paint fields (`bindable` places its variable button from its cursor).
-            let field_ui = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
-                if widgets::rtl(ui) {
-                    ui.allocate_ui_with_layout(vec2(208.0, widgets::FIELD_H), egui::Layout::left_to_right(egui::Align::Center), |ui| add(ui));
-                } else {
-                    add(ui);
-                }
-            };
-            field_ui(ui, &mut |ui| {
-                crate::variable_ui::bindable(app, ui, ids, &field, figcraft_doc::VariableType::Color, 208.0, |_, ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(208.0, widgets::FIELD_H), Sense::hover());
-                    ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
-                    let sw = Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(14.0, 14.0));
-                    if let Some(c) = stop {
-                        widgets::paint_swatch(ui.painter(), sw, &Paint::solid(c));
-                        let text = trf("Stop {n}  {hex}", &[("n", &(sel + 1)), ("hex", &c.to_hex())]);
-                        ui.painter().text(pos2(sw.max.x + 8.0, r.center().y), Align2::LEFT_CENTER, text, regular(11.0), t.text);
-                    }
-                })
-            });
-        });
-    }
-    edit_color
 }
 
 /// The colour picker window's area id. A fixed id (not `Window::new`'s, which egui keys by
@@ -1385,6 +1718,174 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     super::video_fill::begin(app);
     show_picker(app, ctx);
     super::video_fill::end_unseen(app, ctx);
+}
+
+/// Keep a newly focused widget inside a scrollable popover body scrolled into view.
+fn scroll_focused_into_view(ui: &mut Ui) {
+    let focused = ui.memory(|m| m.focused());
+    let last = ui.scope_id().with("last_focus");
+    let previous = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<Option<Id>>(last), focused));
+    if let Some(id) = focused.filter(|_| focused != previous) {
+        // Only widgets drawn since the body began on this layer belong to the scroll area.
+        let rect = ui.ctx().viewport(|v| {
+            let widgets = &v.this_pass.widgets;
+            let (layer, order) = widgets.order(id)?;
+            let (_, start) = widgets.order(ui.unique_id())?;
+            widgets.get(id).filter(|_| layer == ui.layer_id() && order > start).map(|w| w.rect)
+        });
+        if let Some(rect) = rect.filter(|r| !ui.clip_rect().contains_rect(*r)) {
+            ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
+        }
+    }
+}
+
+/// The shared colour editor body: SV square, eyedropper + hue & alpha sliders, model fields,
+/// optional gamut warning, optional contrast section, hairline divider, and swatch palette.
+#[allow(clippy::too_many_arguments)]
+fn color_editor_body(
+    app: &mut FigApp,
+    ui: &mut Ui,
+    target: &PickerTarget,
+    paint: &mut Paint,
+    color: Color,
+    contrast_target: Option<(NodeId, Option<usize>)>,
+    sel_stop_id: Id,
+    t: &Tokens,
+) {
+    let mut hsb = ui
+        .data(|d| d.get_temp::<(f32, f32, f32, [u8; 4])>(Id::unique("cp_hsb")))
+        .filter(|(_, _, _, rgba)| *rgba == color.to_rgba8())
+        .map(|(h, s, b, _)| Hsb { h, s, b })
+        .unwrap_or_else(|| Hsb::from_color(color));
+    let (fix_clicked, fix_hovered) = if app.session.prefs.contrast_open
+        && let Some((id, at)) = contrast_target
+    {
+        contrast_row(app, ui, id, at, color, t)
+    } else {
+        // Give the top-left SV knob (7.5 pt outer radius) room below the scroll clip edge.
+        ui.add_space(12.0);
+        (false, false)
+    };
+    // The colour area, inset from the picker's sides as its other rows are.
+    let (area, _) = ui.allocate_exact_size(vec2(240.0, AREA), Sense::hover());
+    let sq = Rect::from_center_size(area.center(), vec2(AREA, AREA));
+    // With the contrast section open, dots mark low-contrast colours, lines part passing from
+    // failing, and hovering a failing badge animates a preview ring to the nearest passing colour.
+    let probe = match (&paint.kind, app.session.prefs.contrast_open) {
+        (PaintKind::Solid { .. }, true) => contrast_probe(app, target),
+        _ => None,
+    };
+    let needed = probe.as_ref().map(|p| contrast_needed(app, &p.contrast(color))).unwrap_or(0.0);
+    let lines = probe.as_ref().map(|p| p.level_lines(hsb.h, color.a, needed, 48)).unwrap_or_default();
+    let fix_preview = if fix_hovered {
+        probe.as_ref().and_then(|p| p.nearest_passing(hsb, color.a, needed)).map(|c| {
+            let target_hsb = Hsb::from_color(c);
+            (target_hsb.s, target_hsb.b, c)
+        })
+    } else {
+        None
+    };
+    let overlay = SvContrastOverlay { lines: &lines, probe: probe.as_ref(), alpha: color.a, needed, fix_preview, reduce_motion: app.reduce_motion() };
+    let (c1, d1) = sv_square(ui, sq, &mut hsb, &overlay);
+    // The eyedropper at the start of the hue and alpha rows (their right end when
+    // mirrored); the sliders themselves keep running from left to right, as values do.
+    let rtl = widgets::rtl(ui);
+    let (row, _) = ui.allocate_exact_size(vec2(240.0, 28.0), Sense::hover());
+    let hr = widgets::flip_rect(rtl, row, Rect::from_min_max(pos2(row.min.x + 48.0, row.min.y + 8.0), pos2(row.max.x - 16.0, row.max.y - 8.0)));
+    let dropper = widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(row.min.x + 12.0, row.center().y - 12.0), vec2(24.0, 24.0)));
+    if icons::button(&mut ui.new_child(egui::UiBuilder::new().max_rect(dropper)), Icon::Eyedropper, 24.0, false, tr("Pick color (I)")).clicked() {
+        app.run("edit.pickColor", json!({"apply": false}));
+        return;
+    }
+    let (c2, d2) = hue_slider(ui, hr, &mut hsb);
+    let (row, _) = ui.allocate_exact_size(vec2(240.0, 20.0), Sense::hover());
+    let ar = widgets::flip_rect(rtl, row, Rect::from_min_max(pos2(row.min.x + 48.0, row.min.y + 2.0), pos2(row.max.x - 16.0, row.max.y - 6.0)));
+    let mut new_alpha = None;
+    if let Some((a, d)) = alpha_slider(ui, ar, color) {
+        new_alpha = Some((a, d));
+    }
+    let mut nc = hsb.to_color().with_alpha(color.a);
+    let mut done = d1 || d2;
+    let mut changed = c1 || c2;
+    if let Some((a, d)) = new_alpha {
+        nc = nc.with_alpha(a);
+        changed = true;
+        done |= d;
+    }
+    // Colour model fields (Hex, RGB, HSL, HSB, LCH, OKLCH or CSS) + alpha.
+    if let Some((c, d)) = model_fields(ui, nc) {
+        if c.to_rgba8() != nc.to_rgba8() {
+            nc = c;
+            hsb = Hsb::from_color(nc);
+            changed = true;
+        }
+        done |= d;
+    }
+    ui.data_mut(|d| d.insert_temp(Id::unique("cp_hsb"), (hsb.h, hsb.s, hsb.b, nc.to_rgba8())));
+    // A Display P3 colour sRGB can't show: the canvas (sRGB) shows the nearest one.
+    if app.session.doc().is_ok_and(|d| d.color_profile.conversion_to(figcraft_color::ColorProfile::Srgb).clips(nc)) {
+        gamut_warning(ui, t);
+    }
+    if changed {
+        match &mut paint.kind {
+            PaintKind::Solid { color } => {
+                *color = nc.with_alpha(1.0);
+                paint.opacity = nc.a;
+            }
+            PaintKind::Gradient(g) => {
+                let sel: usize = ui.data(|d| d.get_temp(sel_stop_id)).unwrap_or(0);
+                if let Some(s) = g.stops.get_mut(sel) {
+                    s.color = nc;
+                }
+            }
+            PaintKind::Image(_) | PaintKind::Pattern(_) => {}
+        }
+        write(app, target, paint, !done);
+    }
+    if done {
+        finish(app);
+    }
+    if fix_clicked {
+        // The failing result was clicked: the nearest colour of this hue that passes.
+        let fix = contrast_probe(app, target).and_then(|p| p.nearest_passing(hsb, nc.a, contrast_needed(app, &p.contrast(nc))));
+        match (fix, &mut paint.kind) {
+            (Some(c), PaintKind::Solid { color }) => {
+                // Opaque colour, the alpha it was searched at as the paint's opacity, as
+                // an edit in the picker writes it.
+                *color = c;
+                paint.opacity = nc.a;
+                let fixed = Hsb::from_color(c);
+                ui.data_mut(|d| d.insert_temp(Id::unique("cp_hsb"), (hsb.h, fixed.s, fixed.b, c.with_alpha(nc.a).to_rgba8())));
+                write(app, target, paint, false);
+                finish(app);
+            }
+            _ => app.toast(tr("No color of this hue and opacity reaches the contrast needed").to_string()),
+        }
+    }
+    // The colours used on this page, the recent ones or an enabled library's, as the dropdown
+    // over them chooses.
+    let sources = palettes(app, ui);
+    if !sources.is_empty() {
+        divider(ui, t);
+    }
+    if let Some(source) = swatch_source(ui, &sources) {
+        egui::ScrollArea::vertical().id_salt(source.key).min_scrolled_height(100.0).max_height(100.0).show(ui, |ui| {
+            // Inset on both sides: `add_space` would only indent the first row of a wrap.
+            inset(ui, |ui| {
+                for &color in source.colors.iter() {
+                    let response = widgets::swatch(ui, &Paint::solid(color), 14.0).on_hover_text(color.to_hex());
+                    // Focus or Enter reveals a clipped swatch at once; the keyboard applies it only once seen.
+                    let visible = ui.clip_rect().contains_rect(response.rect);
+                    if !visible && (response.gained_focus() || response.clicked()) {
+                        ui.scroll_to_rect_animation(response.rect, None, egui::style::ScrollAnimation::none());
+                    }
+                    if response.clicked_by(egui::PointerButton::Primary) || (response.clicked() && visible) {
+                        set_color(app, target, paint, color, sel_stop_id, ui);
+                    }
+                }
+            });
+        });
+    }
 }
 
 fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
@@ -1441,9 +1942,9 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     } else if let PickerTarget::TextRange { id, start, .. } = &target {
         // An unfilled range needs a starting colour in the picker only.
         app.session
-            .doc()
+            .ds()
             .ok()
-            .and_then(|doc| range_fills(doc, *id, *start))
+            .and_then(|ds| range_fills(ds.text_preview.as_deref().unwrap_or(&ds.doc), *id, *start))
             .map(|fills| fills.into_iter().next().unwrap_or_else(|| Paint::solid(Color::BLACK)))
     } else {
         current_paint(app, &target)
@@ -1493,14 +1994,18 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     // selected another image and moved the image popup onto it (#618).
     let own = picking || retargeted || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(app, ctx);
     pop = pop.close_on_outside(!own);
-    // Only the opening control is held out: any other sidebar or canvas press dismisses it.
+    // Only the opening control, any open variable picker, and the secondary gradient-stop colour
+    // popover are held out: any other sidebar or canvas press dismisses the picker.
     let mut held: Vec<Rect> = app.ui.picker_button.into_iter().collect();
     held.extend(crate::variable_ui::picker_rect(ctx));
-    // A dropdown open as the picker draws takes this Escape: it closes itself in the body, which
-    // would otherwise leave the popover seeing none open and closing as well.
-    let escape = egui::Popup::is_any_open(ctx);
+    if let Some(stop_rect) = app.ui.stop_picker_popover.as_ref().map(|p| p.rect).filter(|r| r.is_positive()) {
+        held.push(stop_rect);
+    }
+    // A dropdown, variable picker, or secondary stop popover open as the picker draws takes this Escape first.
+    let escape = egui::Popup::is_any_open(ctx) || crate::variable_ui::picker_open(ctx) || app.ui.stop_picker_popover.is_some();
     let closed = pop.show(ctx, open, Hold { rects: &held, escape }, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        ui.add_space(8.0);
         // The eyedropper's colour goes to this picker's paint (a stroke, an effect, a gradient stop...).
         if let Some(c) = app.session.tool.picked.take() {
             set_color(app, &target, &mut paint, c, stop_id(), ui);
@@ -1516,218 +2021,137 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
                 | PickerTarget::Ink { .. }
                 | PickerTarget::OverlayBackground { .. }
         ) {
-            paint_type_row(ui, app, &target, &mut paint);
+            let has_contrast =
+                matches!(paint.kind, PaintKind::Solid { .. }) && !image_pending(ui.ctx(), &target) && contrast_layer(app, &target).is_some();
+            paint_type_row(ui, app, &target, &mut paint, has_contrast);
+            divider(ui, &t);
         }
-        // The paint's own blend mode, with the paints and layers under it.
-        if !matches!(
-            target,
-            PickerTarget::Effect { .. }
-                | PickerTarget::Grid { .. }
-                | PickerTarget::PageBackground
-                | PickerTarget::Variable { .. }
-                | PickerTarget::PluginField { .. }
-                | PickerTarget::Ink { .. }
-                | PickerTarget::OverlayBackground { .. }
-        ) {
-            blend_row(ui, app, &target, &mut paint);
-        }
-        // Gradient stops.
         let is_image = matches!(paint.kind, PaintKind::Image(_));
         if is_image {
             set_image_pending(ui.ctx(), None);
         }
         // Until a file is chosen the Image tab shows its placeholder, not the paint it will replace.
         let placeholder = image_pending(ui.ctx(), &target);
-        let (mut edit_color, contrast_target) = match &paint.kind {
+        if !matches!(paint.kind, PaintKind::Gradient(_)) || placeholder {
+            if app.ui.stop_picker_popover.is_some() {
+                finish(app);
+            }
+            app.ui.stop_picker_popover = None;
+            app.ui.stop_picker_anchor = None;
+        }
+        let (edit_color, contrast_target) = match &paint.kind {
             PaintKind::Solid { color } if !placeholder => (Some(color.with_alpha(color.a * paint.opacity)), contrast_layer(app, &target)),
             _ => (None, None),
         };
         let mut body = |ui: &mut Ui| {
             let sel_stop_id = stop_id();
             if let (PaintKind::Gradient(g), false) = (paint.kind.clone(), placeholder) {
-                edit_color = gradient_controls(app, ui, &target, &mut paint, g, &t, sel_stop_id);
+                gradient_controls(app, ui, &target, &mut paint, g, &t, sel_stop_id);
             }
-            if is_image || placeholder {
+            if let PaintKind::Image(mut img) = paint.kind.clone() {
+                image_scale_row(app, ui, &target, &mut paint, &mut img);
+                image_well(app, ui, &target, &paint, &t);
+                image_controls(app, ui, &target, &mut paint, img, &t);
+            } else if placeholder {
                 image_well(app, ui, &target, &paint, &t);
             }
-            if let PaintKind::Image(img) = paint.kind.clone() {
-                image_controls(app, ui, &target, &mut paint, img, &t);
-            }
-            if let PaintKind::Pattern(pt) = paint.kind.clone() {
+            if let (PaintKind::Pattern(pt), false) = (paint.kind.clone(), placeholder) {
                 pattern_controls(app, ui, &target, &mut paint, pt);
             }
             if let Some(color) = edit_color {
-                let mut hsb = ui
-                    .data(|d| d.get_temp::<(f32, f32, f32, [u8; 4])>(Id::unique("cp_hsb")))
-                    .filter(|(_, _, _, rgba)| *rgba == color.to_rgba8())
-                    .map(|(h, s, b, _)| Hsb { h, s, b })
-                    .unwrap_or_else(|| Hsb::from_color(color));
-                // The colour area, inset from the picker's sides as its other rows are.
-                let (area, _) = ui.allocate_exact_size(vec2(240.0, AREA), Sense::hover());
-                let sq = Rect::from_center_size(area.center(), vec2(AREA, AREA));
-                // With the contrast section open, lines on the area part the colours of this hue (at
-                // this alpha) that reach the level chosen from those that don't.
-                let lines = match (&paint.kind, app.session.prefs.contrast_open) {
-                    (PaintKind::Solid { .. }, true) => contrast_probe(app, &target)
-                        .map(|p| p.level_lines(hsb.h, color.a, contrast_needed(app, &p.contrast(color)), 48))
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
-                };
-                let (c1, d1) = sv_square(ui, sq, &mut hsb, &lines);
-                // The eyedropper at the start of the hue and alpha rows (their right end when
-                // mirrored); the sliders themselves keep running from left to right, as values do.
-                let rtl = widgets::rtl(ui);
-                let (row, _) = ui.allocate_exact_size(vec2(240.0, 28.0), Sense::hover());
-                let hr = widgets::flip_rect(
-                    rtl,
-                    row,
-                    Rect::from_min_max(pos2(row.min.x + 48.0, row.min.y + 8.0), pos2(row.max.x - 16.0, row.max.y - 8.0)),
-                );
-                let dropper = widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(row.min.x + 12.0, row.center().y - 12.0), vec2(24.0, 24.0)));
-                if icons::button(&mut ui.new_child(egui::UiBuilder::new().max_rect(dropper)), Icon::Eyedropper, 24.0, false, tr("Pick color (I)"))
-                    .clicked()
-                {
-                    app.run("edit.pickColor", json!({"apply": false}));
-                    return;
-                }
-                let (c2, d2) = hue_slider(ui, hr, &mut hsb);
-                let (row, _) = ui.allocate_exact_size(vec2(240.0, 20.0), Sense::hover());
-                let ar = widgets::flip_rect(
-                    rtl,
-                    row,
-                    Rect::from_min_max(pos2(row.min.x + 48.0, row.min.y + 2.0), pos2(row.max.x - 16.0, row.max.y - 6.0)),
-                );
-                let mut new_alpha = None;
-                if let Some((a, d)) = alpha_slider(ui, ar, color) {
-                    new_alpha = Some((a, d));
-                }
-                let mut nc = hsb.to_color().with_alpha(color.a);
-                let mut done = d1 || d2;
-                let mut changed = c1 || c2;
-                if let Some((a, d)) = new_alpha {
-                    nc = nc.with_alpha(a);
-                    changed = true;
-                    done |= d;
-                }
-                // Colour model fields (Hex, RGB, HSL, HSB, LCH, OKLCH or CSS) + alpha.
-                if let Some((c, d)) = model_fields(ui, nc) {
-                    nc = c;
-                    hsb = Hsb::from_color(nc);
-                    changed = true;
-                    done |= d;
-                }
-                ui.data_mut(|d| d.insert_temp(Id::unique("cp_hsb"), (hsb.h, hsb.s, hsb.b, nc.to_rgba8())));
-                // A Display P3 colour sRGB can't show: the canvas (sRGB) shows the nearest one.
-                if app.session.doc().is_ok_and(|d| d.color_profile.conversion_to(figcraft_color::ColorProfile::Srgb).clips(nc)) {
-                    gamut_warning(ui, &t);
-                }
-                if changed {
-                    match &mut paint.kind {
-                        PaintKind::Solid { color } => {
-                            *color = nc.with_alpha(1.0);
-                            paint.opacity = nc.a;
-                        }
-                        PaintKind::Gradient(g) => {
-                            let sel: usize = ui.data(|d| d.get_temp(sel_stop_id)).unwrap_or(0);
-                            if let Some(s) = g.stops.get_mut(sel) {
-                                s.color = nc;
-                            }
-                        }
-                        PaintKind::Image(_) | PaintKind::Pattern(_) => {}
-                    }
-                    write(app, &target, &paint, !done);
-                }
-                if done {
-                    finish(app);
-                }
-                if app.session.prefs.contrast_open
-                    && let Some((id, at)) = contrast_target
-                    && contrast_row(app, ui, id, at, &t)
-                {
-                    // The failing result was clicked: the nearest colour of this hue that passes.
-                    let fix = contrast_probe(app, &target).and_then(|p| p.nearest_passing(hsb, nc.a, contrast_needed(app, &p.contrast(nc))));
-                    match (fix, &mut paint.kind) {
-                        (Some(c), PaintKind::Solid { color }) => {
-                            // Opaque colour, the alpha it was searched at as the paint's opacity, as
-                            // an edit in the picker writes it.
-                            *color = c;
-                            paint.opacity = nc.a;
-                            let fixed = Hsb::from_color(c);
-                            ui.data_mut(|d| d.insert_temp(Id::unique("cp_hsb"), (hsb.h, fixed.s, fixed.b, c.with_alpha(nc.a).to_rgba8())));
-                            write(app, &target, &paint, false);
-                            finish(app);
-                        }
-                        _ => app.toast(tr("No color of this hue and opacity reaches the contrast needed").to_string()),
-                    }
-                }
-            }
-            // The colours used on this page, the recent ones or an enabled library's, as the dropdown
-            // over them chooses.
-            let sources = palettes(app, ui);
-            if let Some(source) = swatch_source(ui, &sources) {
-                egui::ScrollArea::vertical().id_salt(source.key).min_scrolled_height(100.0).max_height(100.0).show(ui, |ui| {
-                    // Inset on both sides: `add_space` would only indent the first row of a wrap.
-                    inset(ui, |ui| {
-                        for &color in source.colors.iter() {
-                            let response = widgets::swatch(ui, &Paint::solid(color), 14.0).on_hover_text(color.to_hex());
-                            // Focus or Enter reveals a clipped swatch at once; the keyboard applies it only once seen.
-                            let visible = ui.clip_rect().contains_rect(response.rect);
-                            if !visible && (response.gained_focus() || response.clicked()) {
-                                ui.scroll_to_rect_animation(response.rect, None, egui::style::ScrollAnimation::none());
-                            }
-                            if response.clicked_by(egui::PointerButton::Primary) || (response.clicked() && visible) {
-                                set_color(app, &target, &mut paint, color, sel_stop_id, ui);
-                            }
-                        }
-                    });
-                });
+                color_editor_body(app, ui, &target, &mut paint, color, contrast_target, sel_stop_id, &t);
             }
         };
         const BOTTOM_PAD: f32 = 12.0;
-        let footer = if contrast_target.is_some() {
-            // Keep the disclosure below the scroll area, including when the picker reopens expanded.
-            widgets::FIELD_H.max(ui.spacing().interact_size.y) + 2.0 * ui.spacing().item_spacing.y + BOTTOM_PAD
-        } else {
-            BOTTOM_PAD
-        };
-        egui::ScrollArea::vertical().id_salt("cp_color_body").max_height((ui.available_height() - footer).max(0.0)).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("cp_color_body").max_height((ui.available_height() - BOTTOM_PAD).max(0.0)).show(ui, |ui| {
             body(ui);
-            let focused = ui.memory(|m| m.focused());
-            let last = ui.scope_id().with("last_focus");
-            let previous = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<Option<Id>>(last), focused));
-            if let Some(id) = focused.filter(|_| focused != previous) {
-                // Only widgets drawn since the body began on this layer belong to the scroll area.
-                let rect = ui.ctx().viewport(|v| {
-                    let widgets = &v.this_pass.widgets;
-                    let (layer, order) = widgets.order(id)?;
-                    let (_, start) = widgets.order(ui.unique_id())?;
-                    widgets.get(id).filter(|_| layer == ui.layer_id() && order > start).map(|w| w.rect)
-                });
-                if let Some(rect) = rect.filter(|r| !ui.clip_rect().contains_rect(*r)) {
-                    ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
-                }
-            }
+            scroll_focused_into_view(ui);
         });
-        if contrast_target.is_some() {
-            widgets::start_row(ui, 16.0, |ui| {
-                let open = app.session.prefs.contrast_open;
-                let label = tr("Contrast");
-                let toggle =
-                    widgets::button(ui, label, open, true).on_hover_text(tr("Show the level's choice and where colors pass on the color area"));
-                crate::a11y::disclosure(&toggle, label, open);
-                if toggle.clicked() {
-                    app.session.prefs.contrast_open = !open;
-                    app.save_prefs();
-                }
-            });
-        }
         ui.add_space(BOTTOM_PAD);
     });
+    // Draw the secondary stop-colour popover before closing the main picker so a typed hex draft
+    // inside it still sees focus loss and commits when clicking outside both popovers.
+    let main_rect = pop.rect;
+    if app.ui.picker.is_some()
+        && let Some(mut stop_pop) = app.ui.stop_picker_popover.take()
+    {
+        let sel_stop_id = stop_id();
+        let stop_info = match &paint.kind {
+            PaintKind::Gradient(g) if !image_pending(ctx, &target) => {
+                let sel: usize = ctx.data(|d| d.get_temp(sel_stop_id)).unwrap_or(0).min(g.stops.len().saturating_sub(1));
+                g.stops.get(sel).map(|s| (sel, s.color))
+            }
+            _ => None,
+        };
+        if let Some((sel, stop_color)) = stop_info {
+            let anchor_y = app.ui.stop_picker_anchor.map_or(main_rect.min.y, |r| r.min.y);
+            let stop_open = if app.ui.mirrored {
+                Open::AnchorMirrored(pos2(main_rect.max.x + 8.0, anchor_y))
+            } else {
+                Open::Anchor(pos2(main_rect.min.x - 8.0, anchor_y))
+            };
+            stop_pop = stop_pop.close_on_outside(!own);
+            let mut stop_held: Vec<Rect> = vec![main_rect];
+            stop_held.extend(crate::variable_ui::picker_rect(ctx));
+            let stop_escape = egui::Popup::is_any_open(ctx) || crate::variable_ui::picker_open(ctx);
+            let stop_closed = stop_pop.show(ctx, stop_open, Hold { rects: &stop_held, escape: stop_escape }, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                ui.add_space(8.0);
+                const BOTTOM_PAD: f32 = 12.0;
+                egui::ScrollArea::vertical().id_salt("cp_stop_color_body").max_height((ui.available_height() - BOTTOM_PAD).max(0.0)).show(ui, |ui| {
+                    // Variable binding control for the selected gradient stop.
+                    if let PickerTarget::Paint { fills, index, ids } = &target {
+                        let field = format!("{}/{index}/stops/{sel}/color", if *fills { "fills" } else { "strokes" });
+                        widgets::start_row(ui, 16.0, |ui| {
+                            let field_ui = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
+                                if widgets::rtl(ui) {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(208.0, widgets::FIELD_H),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| add(ui),
+                                    );
+                                } else {
+                                    add(ui);
+                                }
+                            };
+                            field_ui(ui, &mut |ui| {
+                                crate::variable_ui::bindable(app, ui, ids, &field, figcraft_doc::VariableType::Color, 208.0, |_, ui| {
+                                    let (r, _) = ui.allocate_exact_size(vec2(208.0, widgets::FIELD_H), Sense::hover());
+                                    ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
+                                    let sw = Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(14.0, 14.0));
+                                    widgets::paint_swatch(ui.painter(), sw, &Paint::solid(stop_color));
+                                    let text = trf("Stop {n} color", &[("n", &(sel + 1))]);
+                                    ui.painter().text(pos2(sw.max.x + 8.0, r.center().y), egui::Align2::LEFT_CENTER, text, regular(11.0), t.text);
+                                })
+                            });
+                        });
+                    }
+                    color_editor_body(app, ui, &target, &mut paint, stop_color, None, sel_stop_id, &t);
+                    scroll_focused_into_view(ui);
+                });
+                ui.add_space(BOTTOM_PAD);
+            });
+            if stop_closed || closed {
+                finish(app);
+                app.ui.stop_picker_anchor = None;
+            } else if app.ui.picker.is_some() {
+                app.ui.stop_picker_popover = Some(stop_pop);
+            }
+        } else {
+            finish(app);
+            app.ui.stop_picker_anchor = None;
+        }
+    }
     if closed {
         set_image_pending(ctx, None);
         close(app);
     } else if pop.tab_clicked && crate::style_picker::open_for_paint(app, &target, pop.rect.min.y) {
         set_image_pending(ctx, None);
+        if app.ui.stop_picker_popover.is_some() {
+            finish(app);
+        }
+        app.ui.stop_picker_popover = None;
+        app.ui.stop_picker_anchor = None;
     } else if app.ui.picker.is_some() {
         // Kept only while the picker is open: a body that closed it (the eyedropper) doesn't leave
         // a stale place for the next picker to inherit.
@@ -1754,6 +2178,12 @@ pub(crate) fn beside_design_panel(app: &FigApp, screen: Rect, top: f32) -> Open 
 /// Escape with the picker open closes it (the selection stays); false when it was not open, so the
 /// key goes on to the binding that deselects.
 pub fn close_if_open(app: &mut FigApp) -> bool {
+    if app.ui.stop_picker_popover.is_some() {
+        finish(app);
+        app.ui.stop_picker_popover = None;
+        app.ui.stop_picker_anchor = None;
+        return true;
+    }
     if app.ui.picker.is_none() {
         return false;
     }
@@ -1935,16 +2365,33 @@ fn category_name(c: Category) -> &'static str {
     }
 }
 
-/// The open section shows the contrast ratio, category and level. Clicking a failing ratio
+/// Paint a dual-colour preview disc split along the diagonal: foreground on the lower-left,
+/// backdrop on the upper-right, with a 1-point border ring.
+fn paint_contrast_pair(painter: &egui::Painter, rect: Rect, fg: Color32, bg: Color32, border: Color32) {
+    use std::f32::consts::{FRAC_PI_4, PI};
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.5;
+    painter.circle_filled(c, r, bg);
+    let steps = 20;
+    let pts: Vec<egui::Pos2> = (0..=steps)
+        .map(|i| {
+            let a = FRAC_PI_4 + PI * i as f32 / steps as f32;
+            pos2(c.x + r * a.cos(), c.y + r * a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::convex_polygon(pts, fg, Stroke::NONE));
+    painter.circle_stroke(c, r, Stroke::new(1.0, border));
+}
+
+/// The compact contrast bar above the colour area: dual-colour preview and ratio on the start,
+/// pass/fail badge and settings dropdown (Category + Level) on the end. Clicking a failing badge
 /// requests the nearest passing colour.
-fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t: &Tokens) -> bool {
+fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, fg: Color, t: &Tokens) -> (bool, bool) {
     let contrast = app.session.doc().ok().and_then(|d| figcraft_engine::contrast::of_layer(d, id, at));
     let aaa = app.session.prefs.contrast_aaa;
     let level = if aaa { "AAA" } else { "AA" };
     let mut fails = false;
-    // What the header's end shows, its accessible name and description, the pass or fail mark,
-    // and what the level needs.
-    let (shown, name, why, mark, needs) = match contrast {
+    let (ratio_num, name, why, mark) = match contrast {
         Some(c) => {
             let ratio = ratio_text(c.ratio);
             let needed = contrast_needed(app, &c);
@@ -1955,73 +2402,112 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
             let needed = ratio_text(needed);
             let why =
                 trf("{level} needs {needed}:1 against {backdrop}", &[("level", &level), ("needed", &needed), ("backdrop", &c.backdrop.to_css_hex())]);
-            let needs = trf("{level} needs {needed}:1", &[("level", &level), ("needed", &needed)]);
             let mark = if pass { (Icon::Check, t.icon) } else { (Icon::Close, t.danger) };
-            (format!("{ratio}:1"), name, why, Some(mark), Some(needs))
+            (Some((ratio, c.backdrop)), name, why, Some(mark))
         }
         None => {
             let name = tr("Contrast: no solid color behind").to_string();
             let why = tr("The contrast can't be told when a gradient, image or blend mode is in this fill or behind the layer").to_string();
-            (tr("No solid color behind").to_string(), name, why, None, None)
+            (None, name, why, None)
         }
     };
     let rtl = widgets::rtl(ui);
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), widgets::FIELD_H), Sense::hover());
-    let inner = row.shrink2(vec2(16.0, 0.0));
-    let (start, align) = if rtl { (inner.right_center(), Align2::RIGHT_CENTER) } else { (inner.left_center(), Align2::LEFT_CENTER) };
-    ui.painter().text(start, align, tr("Contrast"), regular(11.0), t.text_secondary);
-    let color = if mark.is_some() { t.text } else { t.text_secondary };
-    let ratio = ui.painter().layout_no_wrap(shown, regular(11.0), color);
-    let level_g = mark.map(|_| ui.painter().layout_no_wrap(level.to_string(), regular(11.0), color));
-    let badge_w = level_g.as_ref().map_or(0.0, |g| 6.0 + 14.0 + 2.0 + g.size().x);
-    let status_r =
-        widgets::flip_rect(rtl, row, Rect::from_min_max(pos2(inner.max.x - ratio.size().x - badge_w, row.min.y), pos2(inner.max.x, row.max.y)));
-    let status = ui.interact(status_r, Id::unique("cp_contrast_ratio"), if fails { Sense::click() } else { Sense::hover() });
-    let fix_clicked = status.clicked();
-    if fails {
-        let fix = tr("Click to use the nearest color that passes");
-        crate::a11y::named_button(&status, &name);
-        crate::a11y::describe(&status, &format!("{why}. {fix}"));
-        if status.hovered() {
-            ui.painter().rect_filled(status_r.expand2(vec2(4.0, 0.0)), CornerRadius::same(4), t.hover);
-        }
-        // Named by its ratio, not the tip a clickable's `tip` would name it by.
-        status.on_hover_text(format!("{name}\n{why}\n{fix}"));
-    } else {
-        crate::a11y::status(&status, &name, &why);
-        status.tip(format!("{name}\n{why}"));
-    }
-    // Laid out from the left, then mirrored: the ratio, the mark, the level.
-    let mut x = inner.max.x - ratio.size().x - badge_w;
-    let place = |x: f32, w: f32| widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(x, row.center().y - 7.0), vec2(w, 14.0)));
-    let ratio_r = place(x, ratio.size().x);
-    ui.painter().galley(pos2(ratio_r.min.x, row.center().y - ratio.size().y / 2.0), ratio, color);
-    x += ratio_r.width() + 6.0;
-    if let (Some((icon, tint)), Some(g)) = (mark, level_g) {
-        icons::paint(ui.painter(), place(x, 14.0), icon, tint);
-        x += 16.0;
-        let r = place(x, g.size().x);
-        ui.painter().galley(pos2(r.min.x, row.center().y - g.size().y / 2.0), g, color);
-    }
+    let mut fix_clicked = false;
+    let mut fix_hovered = false;
+    let mut category: Option<Option<Category>> = None;
+    let mut chosen_aaa: Option<bool> = None;
     let picked = app.session.prefs.contrast_category;
-    let automatic = match contrast.map(|c| c.category()) {
-        Some(c) => trf("{category} (automatic)", &[("category", &category_name(c))]),
-        None => tr("Automatic").to_string(),
+    let auto_label = match contrast.map(|c| c.category()) {
+        Some(c) => trf("Auto ({category})", &[("category", &category_name(c))]),
+        None => tr("Auto").to_string(),
     };
-    let mut category = None;
+    let active_cat = picked.or_else(|| contrast.map(|c| c.category())).unwrap_or(Category::NormalText);
+    let aa_needed = ratio_text(active_cat.needed(false));
+    let aaa_needed = ratio_text(active_cat.needed(true));
+    let aa_label = trf("AA · Essential ({needed} : 1)", &[("needed", &aa_needed)]);
+    let aaa_label = trf("AAA · Highest ({needed} : 1)", &[("needed", &aaa_needed)]);
+    let settings_open_id = Id::unique("cp_contrast_settings_open");
+    let settings_was_open = ui.data(|d| d.get_temp::<bool>(settings_open_id)).unwrap_or(false);
     widgets::start_row(ui, 16.0, |ui| {
-        let label = match picked {
-            Some(c) => category_name(c),
-            None => &automatic,
-        };
-        let resp = widgets::start_dropdown(ui, label, 208.0, None);
-        crate::a11y::combo(&resp, tr("Contrast category"), label, crate::a11y::menu_open(&resp));
-        crate::right::menu_popup(&resp).show(|ui| {
-            for (c, l) in std::iter::once((None, automatic.as_str())).chain(Category::ALL.map(|c| (Some(c), category_name(c)))) {
-                if crate::right::menu_check(ui, picked == c, l, "") {
-                    category = Some(c);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if let Some((ratio, backdrop)) = &ratio_num {
+            let (disc, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+            paint_contrast_pair(ui.painter(), disc, doc_c32(ui.ctx(), fg), doc_c32(ui.ctx(), *backdrop), t.border);
+            let num_g = ui.painter().layout_no_wrap(ratio.clone(), regular(12.0), t.text);
+            let suf_g = ui.painter().layout_no_wrap(" : 1".to_string(), regular(12.0), t.text_secondary);
+            let total_w = num_g.size().x + suf_g.size().x;
+            let (r, _) = ui.allocate_exact_size(vec2(total_w, widgets::FIELD_H), Sense::hover());
+            ui.painter().galley(pos2(r.min.x, r.center().y - num_g.size().y * 0.5), num_g, t.text);
+            ui.painter().galley(pos2(r.max.x - suf_g.size().x, r.center().y - suf_g.size().y * 0.5), suf_g, t.text_secondary);
+        } else {
+            let text = ui.painter().layout_no_wrap(tr("No solid color behind").to_string(), regular(11.0), t.text_secondary);
+            let (r, _) = ui.allocate_exact_size(vec2(text.size().x.min(160.0), widgets::FIELD_H), Sense::hover());
+            let status = ui.interact(r, Id::unique("cp_contrast_ratio"), Sense::hover());
+            crate::a11y::status(&status, &name, &why);
+            status.tip(format!("{name}\n{why}"));
+            ui.painter().with_clip_rect(r).galley(pos2(r.min.x, r.center().y - text.size().y * 0.5), text, t.text_secondary);
+        }
+        let end = if rtl { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
+        ui.with_layout(end, |ui| {
+            ui.add_space(16.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let settings = icons::button(ui, Icon::Adjust, 24.0, settings_was_open, tr("Contrast settings"));
+            let now_open = crate::a11y::menu_open(&settings);
+            ui.data_mut(|d| d.insert_temp(settings_open_id, now_open));
+            crate::a11y::menu_button(&settings, tr("Contrast settings"), now_open);
+            crate::right::menu_popup(&settings).width(196.0).show(|ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(tr("Category")).font(regular(11.0)).color(t.text_secondary));
+                });
+                for (c, l) in std::iter::once((None, auto_label.as_str())).chain(Category::ALL.map(|c| (Some(c), category_name(c)))) {
+                    if crate::right::menu_check(ui, picked == c, l, "") {
+                        category = Some(c);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(tr("Level")).font(regular(11.0)).color(t.text_secondary));
+                });
+                if crate::right::menu_check(ui, !aaa, &aa_label, "") {
+                    chosen_aaa = Some(false);
                     ui.close();
                 }
+                if crate::right::menu_check(ui, aaa, &aaa_label, "") {
+                    chosen_aaa = Some(true);
+                    ui.close();
+                }
+            });
+            if let Some((icon, tint)) = mark {
+                let level_g = ui.painter().layout_no_wrap(level.to_string(), regular(11.5), t.text);
+                let badge_w = 14.0 + 3.0 + level_g.size().x + 4.0;
+                let (badge_r, _) = ui.allocate_exact_size(vec2(badge_w, widgets::FIELD_H), Sense::hover());
+                let status = ui.interact(badge_r, Id::unique("cp_contrast_ratio"), if fails { Sense::click() } else { Sense::hover() });
+                fix_clicked = status.clicked();
+                fix_hovered = fails && status.hovered();
+                if fails {
+                    let fix = tr("Click to use the nearest color that passes");
+                    crate::a11y::named_button(&status, &name);
+                    crate::a11y::describe(&status, &format!("{why}. {fix}"));
+                    if status.hovered() {
+                        ui.painter().rect_filled(badge_r, CornerRadius::same(4), t.hover);
+                    }
+                    status.on_hover_text(format!("{name}\n{why}\n{fix}"));
+                } else {
+                    crate::a11y::status(&status, &name, &why);
+                    status.tip(format!("{name}\n{why}"));
+                }
+                let icon_r =
+                    widgets::flip_rect(rtl, badge_r, Rect::from_min_size(pos2(badge_r.min.x + 2.0, badge_r.center().y - 7.0), vec2(14.0, 14.0)));
+                let text_r = widgets::flip_rect(
+                    rtl,
+                    badge_r,
+                    Rect::from_min_size(pos2(badge_r.min.x + 19.0, badge_r.center().y - level_g.size().y * 0.5), level_g.size()),
+                );
+                icons::paint(ui.painter(), icon_r, icon, tint);
+                ui.painter().galley(text_r.min, level_g, t.text);
             }
         });
     });
@@ -2029,26 +2515,11 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
         app.session.prefs.contrast_category = c;
         app.save_prefs();
     }
-    // What the level needs at the start, the level's choice at the end.
-    let mut chosen = None;
-    widgets::start_row(ui, 16.0, |ui| {
-        if let Some(needs) = &needs {
-            widgets::label(ui, needs, t.text_secondary);
-        }
-        let end = if rtl { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
-        ui.with_layout(end, |ui| {
-            ui.add_space(16.0);
-            ui.allocate_ui(vec2(72.0, widgets::FIELD_H), |ui| {
-                // Mirrored, the levels are too (AA at the right).
-                chosen = widgets::start_segmented_text(ui, &["AA", "AAA"], usize::from(aaa)).map(|i| i == 1);
-            });
-        });
-    });
-    if let Some(aaa) = chosen {
+    if let Some(aaa) = chosen_aaa {
         app.session.prefs.contrast_aaa = aaa;
         app.save_prefs();
     }
-    fix_clicked
+    (fix_clicked, fix_hovered)
 }
 
 /// Layers a pattern can tile: the file's components and the current page's top-level layers, but
@@ -2174,6 +2645,7 @@ pub(crate) fn adjustment_label_width(ui: &Ui, labels: &[&str]) -> f32 {
 
 /// Whether small buttons labelled `labels` fit one picker row `avail` wide, within its 8-point end
 /// margin (a long translation of the gradient stop's buttons wraps them onto a second row).
+#[cfg(test)]
 pub(crate) fn buttons_fit(ui: &Ui, avail: f32, labels: &[&str]) -> bool {
     let pad = 2.0 * ui.spacing().button_padding.x;
     let gaps = ui.spacing().item_spacing.x * labels.len().saturating_sub(1) as f32;
@@ -2548,9 +3020,14 @@ mod tests {
                 u.frame(vec![]);
             }
         };
-        let stop = u.ctx.read_response(Id::unique(("cp_stopk", 1usize))).unwrap().rect.center();
-        click(&mut u, stop);
-        scroll(&mut u, stop, -1000.0);
+        // Click stop 1's swatch in the Stops list to open the secondary stop-color popover.
+        let stop_swatch = u.ctx.read_response(Id::unique(("cp_stop_swatch", 1usize))).unwrap().rect.center();
+        click(&mut u, stop_swatch);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let stop_pop_center = u.app.ui.stop_picker_popover.as_ref().expect("secondary stop color popover opened").rect.center();
+        scroll(&mut u, stop_pop_center, -1000.0);
         choose(&mut u, "On this page", "    Ink (A)");
         assert!(swatch(&mut u, first).is_some());
         choose(&mut u, "Ink (A)", "    Ink (B)");
@@ -2593,6 +3070,993 @@ mod tests {
         check(&u, first);
         crate::component_swap_search_tests::key(&mut u, egui::Key::Enter);
         check(&u, updated);
+    }
+
+    #[test]
+    fn gradient_tab_switches_types_from_its_dropdown_and_keeps_stops() {
+        use crate::live_tests::{flat, text_center};
+        use egui::accesskit::Role;
+
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        u.app.ui.picker = Some(target.clone());
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let click = |u: &mut Ui, at| {
+            u.button(at, true);
+            u.button(at, false);
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+        };
+        // Only one Gradient tab (no separate Linear/Radial/Angular/Diamond tabs).
+        assert!(crate::panel_width_tests::control(&mut u, Role::Button, "Linear").is_none());
+        let gradient_tab = crate::panel_width_tests::control(&mut u, Role::Button, "Gradient").expect("the Gradient tab");
+        click(&mut u, gradient_tab);
+        // Custom stops that switching gradient type must preserve.
+        let custom_stops = vec![
+            ColorStop { position: 0.0, color: Color::from_hex("#112233").unwrap() },
+            ColorStop { position: 0.5, color: Color::from_hex("#445566").unwrap() },
+            ColorStop { position: 1.0, color: Color::from_hex("#778899").unwrap() },
+        ];
+        write(
+            &mut u.app,
+            &target,
+            &Paint::gradient(Gradient::default_for(GradientKind::Linear, Color::BLACK).with_stops(custom_stops.clone())),
+            false,
+        );
+        u.frame(vec![]);
+        for (next_label, expected_kind) in [
+            ("Radial", GradientKind::Radial),
+            ("Angular", GradientKind::Angular),
+            ("Diamond", GradientKind::Diamond),
+            ("Linear", GradientKind::Linear),
+        ] {
+            let dropdown = crate::panel_width_tests::control(&mut u, Role::ComboBox, "Gradient type").expect("Gradient type dropdown");
+            click(&mut u, dropdown);
+            let item = text_center(&flat(&u.frame_output(vec![]).shapes), &format!("    {next_label}"));
+            click(&mut u, item);
+            let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+                panic!("expected gradient");
+            };
+            assert_eq!(g.kind, expected_kind);
+            assert_eq!(g.stops.len(), custom_stops.len(), "stops preserved when switching to {next_label}");
+            for (got, want) in g.stops.iter().zip(&custom_stops) {
+                assert_eq!(got.color.to_rgba8(), want.color.to_rgba8());
+            }
+        }
+    }
+
+    #[test]
+    fn blend_mode_button_sits_on_the_tab_row_and_applies_a_blend_mode() {
+        use crate::live_tests::{flat, has_text, text_center};
+        use egui::accesskit::{Role, Toggled};
+
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let mut u = Ui::new(s);
+        u.app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 0, ids: vec![id] });
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let solid = crate::panel_width_tests::control(&mut u, Role::Button, "Solid").expect("Solid tab");
+        let pattern = crate::panel_width_tests::control(&mut u, Role::Button, "Pattern").expect("Pattern tab");
+        let picker_rect = u.app.ui.picker_popover.as_ref().expect("picker popover").rect;
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let find_blend = |u: &mut Ui, label: &str| {
+            let out = u.frame_output(vec![]);
+            let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+            nodes.iter().find_map(|(_, n)| {
+                if n.role() == Role::Button && n.label() == Some(label) {
+                    let b = n.bounds()?;
+                    let center = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+                    picker_rect.contains(center).then_some(center)
+                } else {
+                    None
+                }
+            })
+        };
+        let blend = find_blend(&mut u, "Blend mode: Normal").expect("Blend mode: Normal button inside picker");
+        assert!((blend.y - solid.y).abs() <= 2.0, "Blend mode sits on the same row as the tabs: blend={blend:?}, solid={solid:?}");
+        assert!(blend.x > pattern.x, "Blend mode sits to the right of the paint tabs: blend={blend:?}, pattern={pattern:?}");
+        u.button(blend, true);
+        u.button(blend, false);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let multiply = text_center(&flat(&u.frame_output(vec![]).shapes), "    Multiply");
+        u.button(multiply, true);
+        u.button(multiply, false);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().fills[0].blend, BlendMode::Multiply);
+        let blend = find_blend(&mut u, "Blend mode: Multiply").expect("Blend mode button label should include active mode");
+        u.button(blend, true);
+        u.button(blend, false);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let out = u.frame_output(vec![]);
+        assert!(has_text(&flat(&out.shapes), "✓ Multiply"), "reopening the blend menu should check Multiply");
+        let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        assert!(
+            nodes.iter().any(|(_, n)| n.label() == Some("Multiply") && n.toggled() == Some(Toggled::True)),
+            "Multiply menu item should be marked checked in AccessKit"
+        );
+    }
+
+    #[test]
+    fn color_palette_is_hidden_on_image_and_pattern_tabs() {
+        use crate::live_tests::{flat, has_text};
+        use egui::accesskit::Role;
+
+        let mut s = Session::new();
+        let tile = NodeId(
+            s.execute("shape.rectangle", &json!({"x": 100, "width": 20, "height": 20, "props": {"fill": "#00ff00"}})).unwrap()["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.recent_colors.push(Color::from_hex("#0000ff").unwrap());
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        u.app.ui.picker = Some(target.clone());
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let click = |u: &mut Ui, at| {
+            u.button(at, true);
+            u.button(at, false);
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+        };
+        let shows_palette = |u: &mut Ui| {
+            let shapes = flat(&u.frame_output(vec![]).shapes);
+            has_text(&shapes, "On this page") || has_text(&shapes, "Recent colors")
+        };
+        // Solid: palette is shown.
+        assert!(shows_palette(&mut u), "palette shows on Solid");
+        // Gradient: compact stops list without inline palette; palette lives in the stop-color popover.
+        let grad = crate::panel_width_tests::control(&mut u, Role::Button, "Gradient").expect("Gradient tab");
+        click(&mut u, grad);
+        assert!(!shows_palette(&mut u), "palette is hidden inline on Gradient");
+        // Clicking a stop swatch opens the secondary stop-color popover with the palette.
+        let stop_swatch = u.ctx.read_response(Id::unique(("cp_stop_swatch", 0usize))).unwrap().rect.center();
+        click(&mut u, stop_swatch);
+        assert!(shows_palette(&mut u), "palette shows inside the secondary stop-color popover");
+        // Image placeholder: palette is hidden and secondary popover closes.
+        let img_tab = crate::panel_width_tests::control(&mut u, Role::Button, "Image").expect("Image tab");
+        click(&mut u, img_tab);
+        assert!(!shows_palette(&mut u), "palette is hidden on Image placeholder");
+        assert!(u.app.ui.stop_picker_popover.is_none(), "secondary stop popover closes on tab switch");
+        // Pattern: palette is hidden.
+        write(&mut u.app, &target, &Paint::pattern(tile.0), false);
+        set_image_pending(&u.ctx, None);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        assert!(!shows_palette(&mut u), "palette is hidden on Pattern");
+        // Loaded image: palette is hidden.
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let hash = add_picked_image(&mut u.app, bytes.into_inner()).expect("add image");
+        fill_with_image(&mut u.app, &target, hash);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        assert!(!shows_palette(&mut u), "palette is hidden on loaded Image");
+    }
+
+    #[test]
+    fn gradient_stops_toolbar_and_secondary_popover_edit_stops() {
+        use egui::accesskit::Role;
+
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let grad = Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap());
+        write(&mut u.app, &target, &Paint::gradient(grad.clone()), false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let click = |u: &mut Ui, at| {
+            u.button(at, true);
+            u.button(at, false);
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+        };
+        // Add stop via "+" button.
+        let add = crate::panel_width_tests::control(&mut u, Role::Button, "Add stop").expect("Add stop button");
+        click(&mut u, add);
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert_eq!(g.stops.len(), 3);
+        // Flip gradient swaps stop positions.
+        let before_pos: Vec<f32> = g.stops.iter().map(|st| st.position).collect();
+        let flip = crate::panel_width_tests::control(&mut u, Role::Button, "Flip gradient").expect("Flip gradient button");
+        click(&mut u, flip);
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient");
+        };
+        for (after, before) in g.stops.iter().map(|st| st.position).zip(before_pos) {
+            assert!((after - (1.0 - before)).abs() < 1e-4);
+        }
+        // Rotate 90° rotates the gradient handles.
+        let before_handles = (g.from, g.to);
+        let rot = crate::panel_width_tests::control(&mut u, Role::Button, "Rotate 90°").expect("Rotate 90° button");
+        click(&mut u, rot);
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert_ne!((g.from, g.to), before_handles);
+        // Clicking a stop swatch opens the secondary popover; a frame-level Escape closes only it.
+        let sw = u.ctx.read_response(Id::unique(("cp_stop_swatch", 0usize))).unwrap().rect.center();
+        click(&mut u, sw);
+        assert!(u.app.ui.stop_picker_popover.is_some());
+        u.frame(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        u.frame(vec![]);
+        assert!(u.app.ui.stop_picker_popover.is_none(), "Escape closes the secondary stop popover");
+        assert!(u.app.ui.picker.is_some(), "main fill popover remains open after closing secondary stop popover");
+    }
+
+    #[test]
+    fn add_stop_uses_position_midpoint_and_preserves_bindings() {
+        use egui::accesskit::Role;
+        use figcraft_color::ColorStop;
+
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+        let var = s.execute("variable.create", &json!({"collection": "Tokens", "name": "Blue", "type": "color", "value": "#0000ff"})).unwrap();
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let mut grad = Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap());
+        grad.stops = vec![
+            ColorStop { position: 0.0, color: Color::from_hex("#ff0000").unwrap() },
+            ColorStop { position: 0.9, color: Color::from_hex("#0000ff").unwrap() },
+            ColorStop { position: 0.3, color: Color::from_hex("#00ff00").unwrap() },
+        ];
+        write(&mut u.app, &target, &Paint::gradient(grad), false);
+        u.app.session.execute("variable.bind", &json!({"ids": [id], "field": "fills/0/stops/1/color", "variable": var["id"]})).unwrap();
+        let before_binding = u.app.session.doc().unwrap().node(id).unwrap().bound.get("fills/0/stops/1/color").cloned();
+        assert!(before_binding.is_some(), "expected stop 1 color variable binding before adding stop");
+
+        u.app.ui.picker = Some(target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let click = |u: &mut Ui, at| {
+            u.button(at, true);
+            u.button(at, false);
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+        };
+        let add = crate::panel_width_tests::control(&mut u, Role::Button, "Add stop").expect("Add stop button");
+        click(&mut u, add);
+        let doc = u.app.session.doc().unwrap();
+        let node = doc.node(id).unwrap();
+        let PaintKind::Gradient(g) = &node.fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert_eq!(g.stops.len(), 4, "new stop should be appended");
+        assert!(
+            (g.stops[3].position - 0.15).abs() < 1e-4,
+            "midpoint between pos 0.0 and next-by-position 0.3 should be 0.15, got {}",
+            g.stops[3].position
+        );
+        assert_eq!(
+            node.bound.get("fills/0/stops/1/color").cloned(),
+            before_binding,
+            "appending a stop must preserve existing stop variable bindings"
+        );
+    }
+
+    #[test]
+    fn unchanged_stop_edits_preserve_linked_paint_style() {
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let grad = Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap());
+        write(&mut u.app, &target, &Paint::gradient(grad), false);
+        let style = u.app.session.execute("style.create", &json!({"type": "paint", "name": "Grad", "from": id})).unwrap();
+        let style_id = style["id"].as_str().unwrap().to_string();
+        assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(), Some(style_id.as_str()));
+
+        u.app.ui.picker = Some(target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let click = |u: &mut Ui, at| {
+            u.button(at, true);
+            u.button(at, false);
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+        };
+        let enter = |u: &mut Ui| {
+            u.frame(vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            u.frame(vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+        };
+
+        let depth = u.app.session.undo_depth();
+        // Enter on unchanged Hex, Position, and Opacity fields must keep the linked paint style.
+        for field_id in [
+            Id::unique(("cp_stop_hex", 0usize)).with("click"),
+            Id::unique(("cp_stop_pos", 0usize)).with("field"),
+            Id::unique(("cp_stop_a", 0usize)).with("field"),
+        ] {
+            let at = u.ctx.read_response(field_id).expect("stop field").rect.center();
+            click(&mut u, at);
+            enter(&mut u);
+            assert_eq!(
+                u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(),
+                Some(style_id.as_str()),
+                "unchanged Enter must preserve linked paint style"
+            );
+            assert_eq!(u.app.session.undo_depth(), depth, "unchanged Enter must not record an undo entry");
+        }
+        // Focus loss on an unchanged Hex field must also preserve the linked paint style.
+        let hex_at = u.ctx.read_response(Id::unique(("cp_stop_hex", 0usize)).with("click")).unwrap().rect.center();
+        let pos_at = u.ctx.read_response(Id::unique(("cp_stop_pos", 0usize)).with("field")).unwrap().rect.center();
+        click(&mut u, hex_at);
+        click(&mut u, pos_at);
+        assert_eq!(
+            u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(),
+            Some(style_id.as_str()),
+            "focus loss on unchanged stop Hex must preserve linked paint style"
+        );
+        assert_eq!(u.app.session.undo_depth(), depth);
+
+        // Open the secondary stop popover and verify unchanged Hex and CSS editors (on both Enter
+        // and focus loss) also preserve the linked paint style.
+        let sw = u.ctx.read_response(Id::unique(("cp_stop_swatch", 0usize))).unwrap().rect.center();
+        click(&mut u, sw);
+        assert!(u.app.ui.stop_picker_popover.is_some());
+        let sec_hex = u.ctx.read_response(Id::unique("cp_hex").with("click")).expect("secondary Hex").rect.center();
+        let sec_alpha = u.ctx.read_response(Id::unique("cp_a").with("field")).expect("secondary Alpha").rect.center();
+        click(&mut u, sec_hex);
+        enter(&mut u);
+        assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(), Some(style_id.as_str()));
+        assert_eq!(u.app.session.undo_depth(), depth);
+        click(&mut u, sec_hex);
+        click(&mut u, sec_alpha);
+        assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(), Some(style_id.as_str()));
+        assert_eq!(u.app.session.undo_depth(), depth);
+        let model_dd = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Hex");
+        click(&mut u, model_dd);
+        let css_opt = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "CSS");
+        click(&mut u, css_opt);
+        let sec_css = u.ctx.read_response(Id::unique("cp_css").with("click")).expect("secondary CSS").rect.center();
+        click(&mut u, sec_css);
+        enter(&mut u);
+        assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(), Some(style_id.as_str()));
+        assert_eq!(u.app.session.undo_depth(), depth);
+        click(&mut u, sec_css);
+        click(&mut u, pos_at);
+        assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(), Some(style_id.as_str()));
+        assert_eq!(u.app.session.undo_depth(), depth);
+        // Close the secondary popover before testing an actual Hex edit on the stop row.
+        click(&mut u, sw);
+        assert!(u.app.ui.stop_picker_popover.is_none());
+
+        // An actual Hex edit updates the stop color and detaches the paint style as usual.
+        click(&mut u, hex_at);
+        u.frame(vec![egui::Event::Text("00FF00".to_string())]);
+        enter(&mut u);
+        let node = u.app.session.doc().unwrap().node(id).unwrap();
+        let PaintKind::Gradient(g) = &node.fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert_eq!(g.stops[0].color.to_rgba8(), [0x00, 0xff, 0x00, 0xff]);
+    }
+
+    #[test]
+    fn gradient_stop_rows_a11y_edits_bindings_and_three_level_escape() {
+        use egui::accesskit::Role;
+
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+        let blue = s.execute("variable.create", &json!({"collection": "Tokens", "name": "Blue", "type": "color", "value": "#0000ff"})).unwrap();
+        let green = s.execute("variable.create", &json!({"collection": "Tokens", "name": "Green", "type": "color", "value": "#00ff00"})).unwrap();
+        let blue_id = blue["id"].as_str().unwrap().to_string();
+        let green_id = green["id"].as_str().unwrap().to_string();
+
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let grad = Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap());
+        write(&mut u.app, &target, &Paint::gradient(grad), false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+
+        let click = |u: &mut Ui, at| {
+            u.button(at, true);
+            u.button(at, false);
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+        };
+        let press_key = |u: &mut Ui, key: egui::Key| {
+            u.frame(vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            u.frame(vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            for _ in 0..2 {
+                u.frame(vec![]);
+            }
+        };
+
+        // Distinct numbered accessible names across stop 1 and stop 2 controls.
+        for stop_n in [1usize, 2] {
+            assert!(
+                crate::panel_width_tests::control(&mut u, Role::SpinButton, &format!("Position, stop {stop_n}")).is_some(),
+                "expected Position, stop {stop_n}"
+            );
+            assert!(
+                crate::panel_width_tests::control(&mut u, Role::Button, &format!("Stop {stop_n} color")).is_some(),
+                "expected Stop {stop_n} color button"
+            );
+            assert!(
+                crate::panel_width_tests::control(&mut u, Role::TextInput, &format!("Hex, stop {stop_n}")).is_some(),
+                "expected Hex, stop {stop_n}"
+            );
+            assert!(
+                crate::panel_width_tests::control(&mut u, Role::SpinButton, &format!("Opacity, stop {stop_n}")).is_some(),
+                "expected Opacity, stop {stop_n}"
+            );
+            assert!(
+                crate::panel_width_tests::control(&mut u, Role::Button, &format!("Remove stop {stop_n}")).is_some(),
+                "expected Remove stop {stop_n} button"
+            );
+        }
+
+        // Edit stop 1's Position, Hex, and Opacity row fields directly.
+        let pos_at = u.ctx.read_response(Id::unique(("cp_stop_pos", 0usize)).with("field")).unwrap().rect.center();
+        click(&mut u, pos_at);
+        u.frame(vec![egui::Event::Text("25".to_string())]);
+        press_key(&mut u, egui::Key::Enter);
+
+        let hex_at = u.ctx.read_response(Id::unique(("cp_stop_hex", 0usize)).with("click")).unwrap().rect.center();
+        click(&mut u, hex_at);
+        u.frame(vec![egui::Event::Text("112233".to_string())]);
+        press_key(&mut u, egui::Key::Enter);
+
+        let alpha_at = u.ctx.read_response(Id::unique(("cp_stop_a", 0usize)).with("field")).unwrap().rect.center();
+        click(&mut u, alpha_at);
+        u.frame(vec![egui::Event::Text("50".to_string())]);
+        press_key(&mut u, egui::Key::Enter);
+
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert!((g.stops[0].position - 0.25).abs() < 1e-4, "expected stop 1 position 0.25, got {}", g.stops[0].position);
+        assert_eq!(g.stops[0].color.to_rgba8()[..3], [0x11, 0x22, 0x33], "expected stop 1 RGB #112233");
+        assert!((g.stops[0].color.a - 0.5).abs() < 0.02, "expected stop 1 alpha ~0.5, got {}", g.stops[0].color.a);
+
+        // Open the secondary stop popover and bind stop 1's color to Blue via its variable picker.
+        let sw = crate::panel_width_tests::control(&mut u, Role::Button, "Stop 1 color").expect("Stop 1 color");
+        click(&mut u, sw);
+        assert!(u.app.ui.stop_picker_popover.is_some());
+
+        let row_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Stop 1 color");
+        u.frame(vec![egui::Event::PointerMoved(row_pos)]);
+        u.frame(vec![egui::Event::PointerMoved(row_pos)]);
+        let bind_btn = u
+            .ctx
+            .read_response(Id::unique(("bind_button", "fills/0/stops/0/color", &[id][..])))
+            .expect("Apply variable button in stop popover")
+            .rect
+            .center();
+        click(&mut u, bind_btn);
+        assert!(crate::variable_ui::picker_open(&u.ctx), "variable picker should open from stop popover");
+
+        let blue_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Blue");
+        click(&mut u, blue_pos);
+        assert!(!crate::variable_ui::picker_open(&u.ctx), "picking a variable closes the variable picker");
+        assert_eq!(
+            u.app.session.doc().unwrap().node(id).unwrap().bound.get("fills/0/stops/0/color").map(String::as_str),
+            Some(blue_id.as_str()),
+            "stop 1 color should bind to Blue"
+        );
+
+        // Change the binding from Blue to Green via the bound chip in the stop popover.
+        let chip_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Blue");
+        click(&mut u, chip_pos);
+        assert!(crate::variable_ui::picker_open(&u.ctx), "clicking bound chip reopens the variable picker");
+        let green_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Green");
+        click(&mut u, green_pos);
+        assert_eq!(
+            u.app.session.doc().unwrap().node(id).unwrap().bound.get("fills/0/stops/0/color").map(String::as_str),
+            Some(green_id.as_str()),
+            "stop 1 color binding should update to Green"
+        );
+
+        // Three-level Escape dismissal: variable picker -> secondary stop popover -> main fill picker.
+        let green_chip = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Green");
+        click(&mut u, green_chip);
+        assert!(crate::variable_ui::picker_open(&u.ctx));
+        assert!(u.app.ui.stop_picker_popover.is_some());
+        assert!(u.app.ui.picker.is_some());
+
+        press_key(&mut u, egui::Key::Escape);
+        assert!(!crate::variable_ui::picker_open(&u.ctx), "1st Escape closes only the variable picker");
+        assert!(u.app.ui.stop_picker_popover.is_some(), "secondary stop popover stays open after 1st Escape");
+        assert!(u.app.ui.picker.is_some(), "main fill picker stays open after 1st Escape");
+
+        press_key(&mut u, egui::Key::Escape);
+        assert!(u.app.ui.stop_picker_popover.is_none(), "2nd Escape closes the secondary stop popover");
+        assert!(u.app.ui.picker.is_some(), "main fill picker stays open after 2nd Escape");
+
+        press_key(&mut u, egui::Key::Escape);
+        assert!(u.app.ui.picker.is_none(), "3rd Escape closes the main fill picker");
+        assert_eq!(u.app.session.selection(), &[id], "closing the picker keeps the layer selected");
+    }
+
+    #[test]
+    fn gradient_stop_rows_detach_remove_and_stroke_bindings() {
+        use egui::accesskit::Role;
+
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+        let blue = s.execute("variable.create", &json!({"collection": "Tokens", "name": "Blue", "type": "color", "value": "#0000ff"})).unwrap();
+        let blue_id = blue["id"].as_str().unwrap().to_string();
+
+        let mut u = Ui::new(s);
+        let fill_target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let grad = Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap());
+        write(&mut u.app, &fill_target, &Paint::gradient(grad), false);
+        u.app.session.execute("variable.bind", &json!({"ids": [id], "field": "fills/0/stops/0/color", "variable": blue_id})).unwrap();
+        u.app.ui.picker = Some(fill_target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+
+        let click = |u: &mut Ui, at| {
+            u.button(at, true);
+            u.button(at, false);
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+        };
+        let press_key = |u: &mut Ui, key: egui::Key| {
+            u.frame(vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            u.frame(vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            for _ in 0..2 {
+                u.frame(vec![]);
+            }
+        };
+
+        // Detach a bound fill stop variable from the secondary stop popover.
+        let sw = crate::panel_width_tests::control(&mut u, Role::Button, "Stop 1 color").expect("Stop 1 color");
+        click(&mut u, sw);
+        let blue_chip = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Blue");
+        u.frame(vec![egui::Event::PointerMoved(blue_chip)]);
+        u.frame(vec![egui::Event::PointerMoved(blue_chip)]);
+        let detach_fill = u
+            .ctx
+            .read_response(Id::unique(("bound_chip", "fills/0/stops/0/color", &[id][..])).with("detach"))
+            .expect("Detach fill stop variable button")
+            .rect
+            .center();
+        click(&mut u, detach_fill);
+        assert!(
+            !u.app.session.doc().unwrap().node(id).unwrap().bound.contains_key("fills/0/stops/0/color"),
+            "detaching fill stop 1 binding should remove it"
+        );
+        press_key(&mut u, egui::Key::Escape);
+        assert!(u.app.ui.stop_picker_popover.is_none());
+
+        // Remove stop buttons: cover both `idx < sel` and `sel >= g.stops.len()` selection clamping.
+        let add = crate::panel_width_tests::control(&mut u, Role::Button, "Add stop").expect("Add stop");
+        click(&mut u, add);
+        assert_eq!(u.ctx.data(|d| d.get_temp::<usize>(stop_id())), Some(2));
+        let rm1 = crate::panel_width_tests::control(&mut u, Role::Button, "Remove stop 1").expect("Remove stop 1");
+        click(&mut u, rm1);
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert_eq!(g.stops.len(), 2, "removing stop 1 should leave 2 stops");
+        assert_eq!(u.ctx.data(|d| d.get_temp::<usize>(stop_id())), Some(1), "removing idx < sel shifts selection down");
+
+        let add = crate::panel_width_tests::control(&mut u, Role::Button, "Add stop").expect("Add stop");
+        click(&mut u, add);
+        assert_eq!(u.ctx.data(|d| d.get_temp::<usize>(stop_id())), Some(2));
+        let rm3 = crate::panel_width_tests::control(&mut u, Role::Button, "Remove stop 3").expect("Remove stop 3");
+        click(&mut u, rm3);
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert_eq!(g.stops.len(), 2, "removing stop 3 should leave 2 stops");
+        assert_eq!(u.ctx.data(|d| d.get_temp::<usize>(stop_id())), Some(1), "removing selected last stop clamps selection");
+
+        // Exercise the stroke gradient stop binding and detach path.
+        u.app.session.execute("stroke.add", &json!({"ids": [id]})).unwrap();
+        let stroke_target = PickerTarget::Paint { fills: false, index: 0, ids: vec![id] };
+        let stroke_grad = Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap());
+        write(&mut u.app, &stroke_target, &Paint::gradient(stroke_grad), false);
+        u.app.ui.picker = Some(stroke_target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let sw = crate::panel_width_tests::control(&mut u, Role::Button, "Stop 1 color").expect("Stroke Stop 1 color");
+        click(&mut u, sw);
+        assert!(u.app.ui.stop_picker_popover.is_some());
+        let row_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Stop 1 color");
+        u.frame(vec![egui::Event::PointerMoved(row_pos)]);
+        u.frame(vec![egui::Event::PointerMoved(row_pos)]);
+        let bind_stroke = u
+            .ctx
+            .read_response(Id::unique(("bind_button", "strokes/0/stops/0/color", &[id][..])))
+            .expect("Apply variable button for stroke stop")
+            .rect
+            .center();
+        click(&mut u, bind_stroke);
+        let blue_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Blue");
+        click(&mut u, blue_pos);
+        assert_eq!(
+            u.app.session.doc().unwrap().node(id).unwrap().bound.get("strokes/0/stops/0/color").map(String::as_str),
+            Some(blue_id.as_str()),
+            "stroke stop 1 color should bind to Blue"
+        );
+        let blue_chip = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Blue");
+        u.frame(vec![egui::Event::PointerMoved(blue_chip)]);
+        u.frame(vec![egui::Event::PointerMoved(blue_chip)]);
+        let detach_stroke = u
+            .ctx
+            .read_response(Id::unique(("bound_chip", "strokes/0/stops/0/color", &[id][..])).with("detach"))
+            .expect("Detach stroke stop variable button")
+            .rect
+            .center();
+        click(&mut u, detach_stroke);
+        assert!(
+            !u.app.session.doc().unwrap().node(id).unwrap().bound.contains_key("strokes/0/stops/0/color"),
+            "detaching stroke stop 1 binding should remove it"
+        );
+    }
+
+    #[test]
+    fn blend_mode_hover_preview_keeps_saved_mode_checked() {
+        use crate::live_tests::{flat, has_text, text_center};
+        use egui::accesskit::{Role, Toggled};
+
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let mut paint = Paint::solid(Color::from_hex("#ff0000").unwrap());
+        paint.blend = BlendMode::Multiply;
+        write(&mut u.app, &target, &paint, false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let picker_rect = u.app.ui.picker_popover.as_ref().expect("picker popover").rect;
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let out = u.frame_output(vec![]);
+        let blend = out
+            .platform_output
+            .accesskit_update
+            .expect("an AccessKit update")
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                if n.role() == Role::Button && n.label() == Some("Blend mode: Multiply") {
+                    let b = n.bounds()?;
+                    let center = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+                    picker_rect.contains(center).then_some(center)
+                } else {
+                    None
+                }
+            })
+            .expect("Blend mode: Multiply button inside picker");
+        u.button(blend, true);
+        u.button(blend, false);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let screen = text_center(&flat(&u.frame_output(vec![]).shapes), "    Screen");
+        u.frame(vec![egui::Event::PointerMoved(screen)]);
+        u.frame(vec![egui::Event::PointerMoved(screen)]);
+        let out = u.frame_output(vec![egui::Event::PointerMoved(screen)]);
+        assert!(u.app.session.ds().unwrap().text_preview.is_some(), "hovering Screen should activate live preview");
+        assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().fills[0].blend, BlendMode::Screen, "live doc should preview Screen");
+        let shapes = flat(&out.shapes);
+        assert!(has_text(&shapes, "✓ Multiply"), "saved Multiply should remain checked during Screen hover preview");
+        assert!(!has_text(&shapes, "✓ Screen"), "hovered Screen preview should not appear checked");
+        let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        assert!(
+            nodes.iter().any(|(_, n)| n.label() == Some("Multiply") && n.toggled() == Some(Toggled::True)),
+            "saved Multiply menu item should stay checked in AccessKit"
+        );
+        assert!(
+            !nodes.iter().any(|(_, n)| n.label() == Some("Screen") && n.toggled() == Some(Toggled::True)),
+            "hovered Screen menu item should not be marked checked in AccessKit"
+        );
+        assert!(
+            nodes.iter().any(|(_, n)| {
+                n.role() == Role::Button
+                    && n.label() == Some("Blend mode: Multiply")
+                    && n.bounds().is_some_and(|b| picker_rect.contains(pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)))
+            }),
+            "blend button label should continue reflecting saved Multiply during hover preview"
+        );
+    }
+
+    #[test]
+    fn blend_mode_hover_preview_keeps_saved_mode_checked_for_vector_region() {
+        use crate::live_tests::{flat, has_text, text_center};
+        use egui::accesskit::{Role, Toggled};
+
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("vector.edit.begin", &json!({"ids": [id]})).unwrap();
+        s.execute("vector.edit.select", &json!({"regions": [0]})).unwrap();
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let mut paint = Paint::solid(Color::from_hex("#ff0000").unwrap());
+        paint.blend = BlendMode::Multiply;
+        write(&mut u.app, &target, &paint, false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let picker_rect = u.app.ui.picker_popover.as_ref().expect("picker popover").rect;
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let out = u.frame_output(vec![]);
+        let blend = out
+            .platform_output
+            .accesskit_update
+            .expect("an AccessKit update")
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                if n.role() == Role::Button && n.label() == Some("Blend mode: Multiply") {
+                    let b = n.bounds()?;
+                    let center = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+                    picker_rect.contains(center).then_some(center)
+                } else {
+                    None
+                }
+            })
+            .expect("Blend mode: Multiply button inside picker");
+        u.button(blend, true);
+        u.button(blend, false);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let screen = text_center(&flat(&u.frame_output(vec![]).shapes), "    Screen");
+        u.frame(vec![egui::Event::PointerMoved(screen)]);
+        u.frame(vec![egui::Event::PointerMoved(screen)]);
+        let out = u.frame_output(vec![egui::Event::PointerMoved(screen)]);
+        assert!(u.app.session.ds().unwrap().text_preview.is_some(), "hovering Screen should activate live preview");
+        let preview_fills = figcraft_engine::vectoredit::selected_regions_fills(&u.app.session, &[id]).flatten().expect("region fills");
+        assert_eq!(preview_fills[0].blend, BlendMode::Screen, "live region fill should preview Screen");
+        let shapes = flat(&out.shapes);
+        assert!(has_text(&shapes, "✓ Multiply"), "saved Multiply should remain checked during vector-region hover preview");
+        assert!(!has_text(&shapes, "✓ Screen"), "hovered Screen preview should not appear checked for vector region");
+        let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        assert!(
+            nodes.iter().any(|(_, n)| n.label() == Some("Multiply") && n.toggled() == Some(Toggled::True)),
+            "saved Multiply menu item should stay checked in AccessKit for vector region"
+        );
+        assert!(
+            !nodes.iter().any(|(_, n)| n.label() == Some("Screen") && n.toggled() == Some(Toggled::True)),
+            "hovered Screen menu item should not be marked checked in AccessKit for vector region"
+        );
+        assert!(
+            nodes.iter().any(|(_, n)| {
+                n.role() == Role::Button
+                    && n.label() == Some("Blend mode: Multiply")
+                    && n.bounds().is_some_and(|b| picker_rect.contains(pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)))
+            }),
+            "blend button label should continue reflecting saved Multiply during vector-region hover preview"
+        );
+    }
+
+    #[test]
+    fn gradient_stop_non_zero_row_edits_removal_binding_and_stroke_swap() {
+        use egui::accesskit::Role;
+
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+        let blue = s.execute("variable.create", &json!({"collection": "Tokens", "name": "Blue", "type": "color", "value": "#0000ff"})).unwrap();
+        let green = s.execute("variable.create", &json!({"collection": "Tokens", "name": "Green", "type": "color", "value": "#00ff00"})).unwrap();
+        let blue_id = blue["id"].as_str().unwrap().to_string();
+        let green_id = green["id"].as_str().unwrap().to_string();
+
+        let mut u = Ui::new(s);
+        let fill_target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let grad = Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap());
+        let stop0_before = grad.stops[0];
+        write(&mut u.app, &fill_target, &Paint::gradient(grad), false);
+        u.app.ui.picker = Some(fill_target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+
+        let click = |u: &mut Ui, at| {
+            u.button(at, true);
+            u.button(at, false);
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+        };
+        let press_key = |u: &mut Ui, key: egui::Key| {
+            u.frame(vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            u.frame(vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            for _ in 0..2 {
+                u.frame(vec![]);
+            }
+        };
+
+        // Edit stop 2 (index 1) Position, Hex, and Opacity directly while leaving stop 1 intact.
+        let pos_at = u.ctx.read_response(Id::unique(("cp_stop_pos", 1usize)).with("field")).unwrap().rect.center();
+        click(&mut u, pos_at);
+        u.frame(vec![egui::Event::Text("75".to_string())]);
+        press_key(&mut u, egui::Key::Enter);
+
+        let hex_at = u.ctx.read_response(Id::unique(("cp_stop_hex", 1usize)).with("click")).unwrap().rect.center();
+        click(&mut u, hex_at);
+        u.frame(vec![egui::Event::Text("445566".to_string())]);
+        press_key(&mut u, egui::Key::Enter);
+
+        let alpha_at = u.ctx.read_response(Id::unique(("cp_stop_a", 1usize)).with("field")).unwrap().rect.center();
+        click(&mut u, alpha_at);
+        u.frame(vec![egui::Event::Text("40".to_string())]);
+        press_key(&mut u, egui::Key::Enter);
+
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert_eq!(g.stops[0].position, stop0_before.position, "stop 1 position should remain intact");
+        assert_eq!(g.stops[0].color, stop0_before.color, "stop 1 color should remain intact");
+        assert!((g.stops[1].position - 0.75).abs() < 1e-4, "expected stop 2 position 0.75, got {}", g.stops[1].position);
+        assert_eq!(g.stops[1].color.to_rgba8()[..3], [0x44, 0x55, 0x66], "expected stop 2 RGB #445566");
+        assert!((g.stops[1].color.a - 0.4).abs() < 0.02, "expected stop 2 alpha ~0.4, got {}", g.stops[1].color.a);
+
+        // Surviving fill stop binding shifts down when an earlier stop is removed, and selecting
+        // middle stop 2 (index 1) in a 3-stop gradient exercises the `idx < sel` decrement branch.
+        let add = crate::panel_width_tests::control(&mut u, Role::Button, "Add stop").expect("Add stop");
+        click(&mut u, add);
+        u.app.session.execute("variable.bind", &json!({"ids": [id], "field": "fills/0/stops/1/color", "variable": blue_id})).unwrap();
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let stop2_knob = u.ctx.read_response(Id::unique(("cp_stopk", 1usize))).expect("stop 2 ramp knob").rect.center();
+        click(&mut u, stop2_knob);
+        assert_eq!(u.ctx.data(|d| d.get_temp::<usize>(stop_id())), Some(1), "stop 2 (index 1) should be selected before removing stop 1");
+        let rm1 = crate::panel_width_tests::control(&mut u, Role::Button, "Remove stop 1").expect("Remove stop 1");
+        click(&mut u, rm1);
+        assert_eq!(
+            u.ctx.data(|d| d.get_temp::<usize>(stop_id())),
+            Some(0),
+            "removing stop 1 while middle stop 2 is selected should decrement selection from 1 to 0"
+        );
+        let node = u.app.session.doc().unwrap().node(id).unwrap();
+        assert_eq!(node.bound.get("fills/0/stops/0/color").map(String::as_str), Some(blue_id.as_str()), "binding should shift to stop 0");
+        assert!(!node.bound.contains_key("fills/0/stops/1/color"), "old stop 1 binding slot should be cleared");
+
+        let add = crate::panel_width_tests::control(&mut u, Role::Button, "Add stop").expect("Add stop");
+        click(&mut u, add);
+        let rm3 = crate::panel_width_tests::control(&mut u, Role::Button, "Remove stop 3").expect("Remove stop 3");
+        click(&mut u, rm3);
+        let node = u.app.session.doc().unwrap().node(id).unwrap();
+        assert_eq!(
+            node.bound.get("fills/0/stops/0/color").map(String::as_str),
+            Some(blue_id.as_str()),
+            "binding on stop 0 should survive removing stop 3"
+        );
+
+        // Stroke gradient stop: bind to Blue, swap to Green via the bound chip, then detach.
+        u.app.session.execute("stroke.add", &json!({"ids": [id]})).unwrap();
+        let stroke_target = PickerTarget::Paint { fills: false, index: 0, ids: vec![id] };
+        let stroke_grad = Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap());
+        write(&mut u.app, &stroke_target, &Paint::gradient(stroke_grad), false);
+        u.app.ui.picker = Some(stroke_target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let sw = crate::panel_width_tests::control(&mut u, Role::Button, "Stop 1 color").expect("Stroke Stop 1 color");
+        click(&mut u, sw);
+        let row_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Stop 1 color");
+        u.frame(vec![egui::Event::PointerMoved(row_pos)]);
+        u.frame(vec![egui::Event::PointerMoved(row_pos)]);
+        let bind_stroke = u
+            .ctx
+            .read_response(Id::unique(("bind_button", "strokes/0/stops/0/color", &[id][..])))
+            .expect("Apply variable button for stroke stop")
+            .rect
+            .center();
+        click(&mut u, bind_stroke);
+        let blue_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Blue");
+        click(&mut u, blue_pos);
+        assert_eq!(
+            u.app.session.doc().unwrap().node(id).unwrap().bound.get("strokes/0/stops/0/color").map(String::as_str),
+            Some(blue_id.as_str()),
+            "stroke stop 1 should bind to Blue"
+        );
+        let blue_chip = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Blue");
+        click(&mut u, blue_chip);
+        let green_pos = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Green");
+        click(&mut u, green_pos);
+        assert_eq!(
+            u.app.session.doc().unwrap().node(id).unwrap().bound.get("strokes/0/stops/0/color").map(String::as_str),
+            Some(green_id.as_str()),
+            "stroke stop 1 should swap from Blue to Green"
+        );
+        let green_chip = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Green");
+        u.frame(vec![egui::Event::PointerMoved(green_chip)]);
+        u.frame(vec![egui::Event::PointerMoved(green_chip)]);
+        let detach_stroke = u
+            .ctx
+            .read_response(Id::unique(("bound_chip", "strokes/0/stops/0/color", &[id][..])).with("detach"))
+            .expect("Detach stroke stop variable button")
+            .rect
+            .center();
+        click(&mut u, detach_stroke);
+        assert!(
+            !u.app.session.doc().unwrap().node(id).unwrap().bound.contains_key("strokes/0/stops/0/color"),
+            "detaching swapped stroke stop 1 binding should remove it"
+        );
     }
 }
 
