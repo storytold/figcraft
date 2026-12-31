@@ -445,7 +445,7 @@ pub(crate) fn within_app_folder(path: &Path, folder: &Path) -> bool {
     matches!((std::fs::canonicalize(path), std::fs::canonicalize(folder)), (Ok(p), Ok(f)) if p.starts_with(&f))
 }
 
-/// Whether `a` and `b` are the same file. Comparing opens both, so while roots confine this thread a
+/// Whether `a` and `b` are the same file. Comparing opens both on Windows, so while roots confine this thread a
 /// path that resolving would not be allowed to open (on another computer, or a device: see
 /// [`refused_unresolved`]) is never opened. Whether it is the same file can't then be told, and the
 /// callers guard against overwriting a file through another name for it, so it counts as the same:
@@ -462,7 +462,17 @@ pub fn same_file(a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
             return true;
         }
     }
-    same_file::is_same_file(a, b).unwrap_or(false)
+    // Asked without opening either file: opening a named pipe waits for its other end.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        id(a).is_some_and(|a| id(b) == Some(a))
+    }
+    #[cfg(not(unix))]
+    {
+        same_file::is_same_file(a, b).unwrap_or(false)
+    }
 }
 
 /// `p` without Windows' `\\?\` prefix, for messages.

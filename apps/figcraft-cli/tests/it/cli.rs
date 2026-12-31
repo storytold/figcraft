@@ -118,6 +118,18 @@ fn xd_import_notes_reach_convert_export_render_and_run() {
         assert!(err.contains("is the input, which it would replace"), "{command}: {err}");
         assert!(std::fs::read(&input).unwrap() == source, "{command}: the source is unchanged");
     }
+    // So is a folder export whose file for "Home" is a hard link of the source; another folder still works.
+    let (shared, apart) = (d.join("shared"), d.join("apart"));
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::hard_link(&input, shared.join("Home.png")).unwrap();
+    let out = bin().arg("export").arg(&input).arg("-o").arg(&shared).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("parts of this input weren't imported"), "{err}");
+    assert!(std::fs::read(&input).unwrap() == source, "the source is unchanged");
+    let out = bin().arg("export").arg(&input).arg("-o").arg(&apart).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(std::fs::read(apart.join("Home.png")).unwrap().starts_with(b"\x89PNG"));
     // An output that is a link to the source would replace the only copy of "About".
     #[cfg(unix)]
     {
@@ -136,6 +148,24 @@ fn xd_import_notes_reach_convert_export_render_and_run() {
             assert!(std::fs::read(&input).unwrap() == source, "the source is unchanged");
         }
     }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Checking whether the output is the input doesn't open it: a named pipe with a waiting reader gets the image.
+#[cfg(unix)]
+#[test]
+fn render_to_a_named_pipe_reaches_its_reader() {
+    let d = tmp("render-pipe");
+    let (input, pipe) = (d.join("in.svg"), d.join("out.png"));
+    std::fs::write(&input, r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let reader = std::thread::spawn({
+        let pipe = pipe.clone();
+        move || std::fs::read(pipe).unwrap()
+    });
+    let out = bin().arg("render").arg(&input).arg("-o").arg(&pipe).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(reader.join().unwrap().starts_with(b"\x89PNG"));
     let _ = std::fs::remove_dir_all(d);
 }
 

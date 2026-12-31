@@ -16,13 +16,19 @@ pub(crate) fn plain(text: &str) -> String {
 }
 
 pub fn load(path: &str, io: &mut Io) -> CliResult<Document> {
+    load_noting_parts(path, io).map(|(doc, _)| doc)
+}
+
+/// [`load`], with whether the import could only read a part of the file.
+fn load_noting_parts(path: &str, io: &mut Io) -> CliResult<(Document, bool)> {
     let (doc, notes) = load_noted(path)?;
+    let partial = over_budget(notes.iter().map(String::as_str));
     if matches!(ext(path).as_str(), "penpot" | "xd") {
         for note in notes {
             errln!(io, "note: {}", plain(&note));
         }
     }
-    Ok(doc)
+    Ok((doc, partial))
 }
 
 /// The document with the loader's notes (repairs of a damaged file, or import warnings).
@@ -56,6 +62,8 @@ fn write(path: &str, bytes: &[u8]) -> CliResult<()> {
     if figcraft_engine::file_access::current().is_some() {
         return figcraft_engine::file_access::write(path, bytes).map_err(|e| CliError::Failed(e.to_string()));
     }
+    // Refuses a path that names the input being kept (`file_access::keeping`); unconfined, nothing else.
+    figcraft_engine::file_access::allow(path, figcraft_engine::file_access::Access::Write).map_err(|e| CliError::Failed(e.to_string()))?;
     std::fs::write(path, bytes).map_err(|e| CliError::Failed(format!("{path}: {e}")))
 }
 
@@ -343,7 +351,13 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
     {
         return Err(CliError::Usage(format!("--layout {layout} writes a folder: give --out a folder, not {out}")));
     }
-    let doc = load(file, io)?;
+    let (doc, partial) = load_noting_parts(file, io)?;
+    // A folder's file can be another name for the input, which must keep what the import left out.
+    figcraft_engine::file_access::keeping(partial.then_some(file), || export_doc(doc, out, t, (layout, video), io))
+}
+
+/// Writes `doc` for [`export`], with the folder layout and the video format asked for.
+fn export_doc(doc: Document, out: &str, t: &Target, (layout, video): (Option<&str>, Option<&str>), io: &mut Io) -> CliResult<i32> {
     // `.fig`: the whole file.
     if t.format.as_deref().map_or(ext(out) == "fig", |f| f.eq_ignore_ascii_case("fig")) {
         write(out, &fig_bytes(&doc, out, t.strict, io)?)?;
