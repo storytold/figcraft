@@ -302,8 +302,25 @@ fn the_gap_just_above_a_row_drops_above_it_so_layers_can_leave_a_group() {
     let page = s.page().unwrap();
     let mut u = Ui::new(s);
     let kids = |u: &Ui| u.app.session.doc().unwrap().node(page).unwrap().children.clone();
-    // Just above a row's box, in the gap: the list shows c, b, a, and `a` goes between c and b.
-    let above = |u: &mut Ui, id| u.row_at(id) - vec2(0.0, crate::panels::layers::ROW / 2.0 + 1.5);
+    // Just above a row's actual box (read from AccessKit so egui's 5 pt interact_radius above the
+    // first row and row_at's step_by(2) sampling don't shift the probe outside the 3 pt drop slot):
+    // the list shows c, b, a, and `a` goes between c and b.
+    let above = |u: &mut Ui, id| {
+        let target = u.row_at(id);
+        u.ctx.enable_accesskit();
+        let out = u.frame_output(vec![]);
+        let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        let row = nodes
+            .iter()
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::TreeItem)
+            .filter_map(|(_, n)| n.bounds())
+            .map(|b| Rect::from_min_max(Pos2::new(b.x0 as f32, b.y0 as f32), Pos2::new(b.x1 as f32, b.y1 as f32)))
+            .min_by(|a, b| (a.center().y - target.y).abs().total_cmp(&(b.center().y - target.y).abs()))
+            .expect("layer row in AccessKit tree");
+        let p = Pos2::new(target.x, row.min.y - 1.5);
+        assert!(p.y < row.min.y, "drop point must lie strictly above the row box");
+        p
+    };
     let (from, to) = (u.row_at(a), above(&mut u, b));
     u.drag_to(from, to);
     u.button(to, false);

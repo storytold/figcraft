@@ -558,6 +558,31 @@ fn a_retina_screenshot_on_the_clipboard_pastes_at_its_point_size_centred() {
 }
 
 #[test]
+fn a_paste_scaled_to_the_zoom_level_stays_centred() {
+    let image = || Clip { image: Some((20, 10, vec![255; 800])), ..Clip::default() };
+    let svg = || Clip {
+        text: Some(r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#.into()),
+        ..Clip::default()
+    };
+    for (name, clip) in [("Pasted image", image()), ("Pasted SVG", svg())] {
+        for zoom in [0.5, 128.0] {
+            let mut w = Win::new();
+            w.app.session.execute("pref.importAssetsAtZoom", &json!({"on": true})).unwrap();
+            let view = &mut w.app.session.ds_mut().unwrap().view;
+            (view.zoom, view.cx, view.cy) = (zoom, 0.5, 0.5);
+            *w.clip.borrow_mut() = Clip { image: clip.image.clone(), text: clip.text.clone(), ..Clip::default() };
+            w.cmd_v();
+            let doc = w.app.session.doc().unwrap();
+            let pasted = doc.nodes().find(|n| n.name == name).expect("pasted");
+            let at = doc.world_bounds(pasted.id).unwrap();
+            assert_eq!((at.width() * zoom, at.height() * zoom), (20.0, 10.0), "{name}: its size on the screen at {zoom}");
+            let off = (at.center() - figcraft_geom::Point::new(0.5, 0.5)) * zoom;
+            assert!(off.hypot() < 1.0, "{name} at {zoom}: off by {off:?} on the screen");
+        }
+    }
+}
+
+#[test]
 fn an_unreadable_png_on_the_clipboard_falls_back_to_the_decoded_image() {
     let mut w = Win::new();
     *w.clip.borrow_mut() = Clip { png: Some(b"\x89PNG\r\n\x1a\nnot an image".to_vec()), image: Some((2, 2, vec![255; 16])), ..Clip::default() };

@@ -1078,6 +1078,37 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn cross_page_script_links_survive_native_save_and_reopen() {
+        let dir = temp_dir("run-cross-page");
+        let script = dir.join("script.json");
+        let file = dir.join("warehouse.figcraft");
+        let steps = json!([
+            {"command":"frame.create","as":"source","params":{"name":"List"}},
+            {"command":"page.add","params":{"name":"Locations"}},
+            {"command":"frame.create","as":"dest","params":{"name":"List"}},
+            {"command":"proto.interaction.add","params":{"id":{"$ref":"source"},"dest":{"$ref":"dest"}}},
+            {"command":"node.get","params":{"id":{"$ref":"source"}}}
+        ]);
+        std::fs::write(&script, steps.to_string()).unwrap();
+        let mut stdout = Vec::new();
+        let io = &mut Io { out: &mut stdout, err: &mut Vec::new() };
+        assert_eq!(run_script(script.to_str().unwrap(), None, file.to_str(), false, io).unwrap(), 0);
+        let lines: Vec<Value> = std::str::from_utf8(&stdout).unwrap().lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        let source = &lines[0]["result"]["id"];
+        let dest = &lines[2]["result"]["id"];
+        let actions = &lines[4]["result"]["interactions"][0]["actions"];
+        assert_eq!(&actions[0]["dest"], dest);
+
+        let mut s = Session::empty();
+        s.execute("file.open", &json!({"path":file})).unwrap();
+        let from = s.execute("node.get", &json!({"id":source})).unwrap();
+        let page = |id: &Value| s.doc().unwrap().page_of(figcraft_engine::params::id_of(id).unwrap()).unwrap();
+        assert_ne!(page(source), page(dest));
+        assert_eq!(&from["interactions"][0]["actions"], actions);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A script resolves `{"$step": n}` like the same commands through `command.batch`. Each step
     /// used to run on its own, so the reference reached `parent` unresolved, `node.create` read it
     /// as "no parent" and the layer landed on the page — with every step reporting success.

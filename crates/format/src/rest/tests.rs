@@ -841,3 +841,12 @@ fn a_start_on_every_line_counts_only_where_the_list_starts() {
     let offsets: Vec<u32> = (0..t.paragraph_count()).map(|p| t.para_list(p).start_offset).collect();
     assert_eq!(offsets, [4, 0, 0]);
 }
+
+/// Text scaled to a deep zoom, or far out, keeps its size: it is drawn at it.
+#[test]
+fn text_far_smaller_or_larger_than_a_size_to_type_in_keeps_it() {
+    for size in [0.094, 0.3, 12.0, 100_000.0] {
+        let (doc, _) = one(json!([{"id": "1:1", "name": "T", "type": "TEXT", "characters": "T", "style": {"fontSize": size}}]));
+        assert_eq!(named(&doc, "T").kind.text().map(|t| t.style.font_size), Some(size));
+    }
+}

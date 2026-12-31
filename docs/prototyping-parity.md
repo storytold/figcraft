@@ -82,6 +82,7 @@ tool; opt-in), **silent** (the documentation doesn't say; the case pins the curr
 | Feature | Status | Notes |
 |---|---|---|
 | Connections drawn and dragged on the canvas; interaction editor | done | dragging a connection out of a layer and holding the pointer within about 15 px of the canvas edge, or past it, pans the view toward it at `40 x (15 - d)` screen px/s (600 at the edge), so a link can reach a frame off screen (measured in Figma at 100%; #2015; `proto_canvas::tests`) |
+| Navigate to another page | done | Search for a page or frame in Destination. The current page comes first. Expand a page or use the arrow keys and Enter to choose a frame or section. Use Show destination on canvas beside the selected `Page / Frame` to reveal it. The player keeps the starting page's device, responsive sizing and background, including on Back. Standalone HTML export is still limited to one page. |
 | Several actions per interaction; drag to reorder; conditional blocks with else-if/else | done | one undo step per edit |
 | Expressions (`count + 1`, `mode(Theme) == "Dark"`, `accent[Dark]`) | done | checked when entered; `proto.evaluate` computes one where a layer's interaction would run (MCP and agents) |
 | Flows, starting points, descriptions | done | In the Prototype tab, drag the named tag above the starting frame’s label onto another visible top-level frame on the same page that has no flow start. You can also use the move button in the flow row and choose a frame with the keyboard. The flow keeps its name, description and place in the list. Undo once to return it to its original frame. |
@@ -114,6 +115,7 @@ tool; opt-in), **silent** (the documentation doesn't say; the case pins the curr
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-28 | minor | Navigate to can pick and reveal frames on other pages. Playback keeps the same settings across page boundaries. |
 | 2026-12-10 | patch | The timeline row lists every track it keys (text size, line height and letter spacing, fill, gradient, stroke, shadow and blur included) and what is left: export (Lottie and its preview included), text by character, word or line, audio (gap 33). New row: saved animation styles with previews (gap 34). |
 | 2026-12-08 | patch | REST import reads media triggers (`ON_MEDIA_END`, `ON_MEDIA_HIT` with `mediaHitTime`) and `UPDATE_MEDIA_RUNTIME` actions (`PLAY`, `PAUSE`, `TOGGLE_PLAY_PAUSE`, `MUTE`, `UNMUTE`, `TOGGLE_MUTE_UNMUTE`, `SKIP_FORWARD`, `SKIP_BACKWARD`, `SKIP_TO`, targeting `destinationId` or the trigger's layer when omitted), including inside conditionals (`crates/format/src/rest/proto.rs`, `crates/format/src/rest/proto_variable_tests.rs`). Numbers unchanged. |
 | 2026-12-08 | patch | #3108: a design field (padding, width) lost the keyboard when a presentation tab was clicked, so after a look at the presentation the arrow keys no longer stepped it. The field a pointer press on a presentation tab (or a pick in their overflow menu) found with the keyboard opens again when the design comes back with the same file and selection, once; a click elsewhere still ends the edit. Tests: `present_tab_tests` (4). Numbers unchanged. |

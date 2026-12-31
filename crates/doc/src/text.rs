@@ -5,6 +5,12 @@ use std::ops::Range;
 use figcraft_color::{Color, Paint};
 use serde::{Deserialize, Serialize};
 
+/// The largest size text is drawn at: the largest one to type in, 5000, imported at 2 % zoom at its size on the screen.
+pub const MAX_DRAWN_SIZE: f64 = 250_000.0;
+
+/// The smallest: far below what the deepest zoom shows.
+pub const MIN_DRAWN_SIZE: f64 = 1e-3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "unit", content = "value", rename_all = "camelCase")]
 #[derive(Default)]
@@ -895,7 +901,7 @@ impl TextData {
 
     /// The largest font size used (capped like layout caps it).
     fn max_size(&self) -> f64 {
-        self.spans().iter().map(|(_, _, s)| s.font_size).filter(|v| v.is_finite()).fold(0.0, f64::max).min(5000.0)
+        self.spans().iter().map(|(_, _, s)| s.font_size).filter(|v| v.is_finite()).fold(0.0, f64::max).min(MAX_DRAWN_SIZE)
     }
 
     pub fn char_count(&self) -> usize {
