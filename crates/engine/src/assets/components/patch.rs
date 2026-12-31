@@ -472,9 +472,22 @@ fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'s
             if let (NodeKind::Instance { component: a, .. }, NodeKind::Instance { component: b, .. }) = (&pn.kind, &cn.kind)
                 && a != b
             {
-                // A swapped nested instance takes its authored slot's size on rebuild, but not
-                // the other values of the layer it stands in for.
-                if groups.contains(&"size") && !cn.overrides.contains("size") {
+                // Only a genuinely placed size belongs to the slot. A native component resize
+                // flowing through a plain slot must not trigger a rebuild after that slot has
+                // already been patched; the rebuild would mistake its new width for an override.
+                // Check both states so resetting an authored slot also updates the swapped copy.
+                let placed = |d: &Document, slot: &Node| {
+                    let Some(main) = d.node(*a) else { return false };
+                    let sized = slot.overrides.contains("size");
+                    let axis = |size: f64, native: f64, sizing: Sizing| {
+                        (slot.child_layout.absolute || sizing == Sizing::Fixed) && (sized || (size - native).abs() > 1e-6)
+                    };
+                    axis(slot.width, main.width, slot.child_layout.sizing_h) || axis(slot.height, main.height, slot.child_layout.sizing_v)
+                };
+                if groups.contains(&"size")
+                    && !cn.overrides.contains("size")
+                    && (placed(doc, &pn) || before.node(p).is_some_and(|old| placed(before, old)))
+                {
                     return false;
                 }
                 continue;
