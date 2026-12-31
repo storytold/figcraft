@@ -118,7 +118,19 @@ fn drop_position(places: &[(usize, usize, Rect)], from: usize, pointer_x: f32) -
 /// open/close/reorder animation and tab closing, pausing the presenter when going Home.
 pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
-    egui::Panel::top("tab_bar").exact_size(HEIGHT).frame(egui::Frame::NONE.fill(t.tab_bar)).show(ui, |ui| {
+    let vibrancy = ui.ctx().data(|data| {
+        data.get_temp::<bool>(egui::Id::unique("macos_vibrancy"))
+            .unwrap_or(false)
+    });
+    let background = if vibrancy && ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+        Color32::TRANSPARENT
+    } else {
+        t.tab_bar
+    };
+    egui::Panel::top("tab_bar")
+      .exact_size(HEIGHT)
+      .frame(egui::Frame::NONE.fill(background))
+      .show(ui, |ui| {
         let rect = ui.max_rect();
         let (left_w, buttons_w) = if app.ui.title_bar == TitleBar::Custom { window_buttons(app, ui, rect) } else { (0.0, 0.0) };
         // The strip is laid out from its start, its left, and mirrored across the bar in a
