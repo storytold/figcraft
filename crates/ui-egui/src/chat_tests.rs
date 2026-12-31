@@ -1405,6 +1405,693 @@ fn inspect_code_is_kept_whole_in_the_conversation() {
     assert!(matches!(chat.entries.last(), Some(Entry::Code { code: c, .. }) if *c == code), "the block holds the code as Inspect made it");
 }
 
+fn model_chip_press(u: &mut crate::layers_drag_tests::Ui, key: egui::Key) {
+    for pressed in [true, false] {
+        u.frame_with(
+            vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }],
+            egui::Modifiers::NONE,
+        );
+    }
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+}
+
+fn model_chip_nodes(u: &mut crate::layers_drag_tests::Ui) -> Vec<egui::accesskit::Node> {
+    u.frame_output(vec![]).platform_output.accesskit_update.map(|up| up.nodes.into_iter().map(|(_, n)| n).collect()).unwrap_or_default()
+}
+
+fn model_chip_node(u: &mut crate::layers_drag_tests::Ui) -> Option<egui::accesskit::Node> {
+    use egui::accesskit::{HasPopup, Role};
+    model_chip_nodes(u)
+        .into_iter()
+        .find(|n| n.role() == Role::Button && n.has_popup() == Some(HasPopup::Menu) && n.label().is_some_and(|l| l.starts_with("Model:")))
+}
+
+fn model_chip_step_to(u: &mut crate::layers_drag_tests::Ui, target: &str) -> bool {
+    for _ in 0..10 {
+        if crate::a11y::focused_name(&u.ctx) == target {
+            return true;
+        }
+        model_chip_press(u, egui::Key::ArrowDown);
+    }
+    false
+}
+
+fn model_chip_widget_id(u: &crate::layers_drag_tests::Ui, c: &egui::accesskit::Node) -> Option<egui::Id> {
+    let chip_pos = crate::plugins_browse_tests::centre(c);
+    u.ctx.viewport(|v| {
+        v.prev_pass.widgets.get_layer(egui::LayerId::background()).find(|w| w.rect.contains(chip_pos) && w.sense.is_focusable()).map(|w| w.id)
+    })
+}
+
+fn open_model_chip_menu(u: &mut crate::layers_drag_tests::Ui) -> Result<(), &'static str> {
+    let chip = model_chip_node(u).ok_or("model chip button missing")?;
+    let chip_id = model_chip_widget_id(u, &chip).ok_or("model chip widget id missing")?;
+    u.app.ui.nav.keyboard = true;
+    u.ctx.memory_mut(|m| m.request_focus(chip_id));
+    u.frame(vec![]);
+    model_chip_press(u, egui::Key::Enter);
+    if egui::Popup::is_any_open(&u.ctx) { Ok(()) } else { Err("model chip popup did not open") }
+}
+
+fn find_menu_item<'a>(nodes: &'a [egui::accesskit::Node], name: &str) -> Option<&'a egui::accesskit::Node> {
+    nodes.iter().find(|n| n.label() == Some(name))
+}
+
+fn model_chip_ui(provider: figcraft_agent::config::Provider) -> crate::layers_drag_tests::Ui {
+    let mut u = crate::layers_drag_tests::Ui::new(figcraft_engine::Session::new());
+    u.app.chat.ensure_loaded(None);
+    u.app.chat.agents.providers = vec![provider];
+    u.app.chat.agents.active = 0;
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    u.app.ui.open_left_panel();
+    u.app.chat.settings_open = false;
+    u.ctx.enable_accesskit();
+    for _ in 0..5 {
+        u.frame(vec![]);
+    }
+    u
+}
+
+fn assert_chip_expanded(u: &mut crate::layers_drag_tests::Ui, expected: bool, ctx: &str) {
+    assert_eq!(model_chip_node(u).and_then(|n| n.is_expanded()), Some(expected), "{ctx}");
+}
+
+fn assert_chip_closed_and_focused(u: &mut crate::layers_drag_tests::Ui, chip_id: egui::Id, ctx: &str) {
+    assert!(!egui::Popup::is_any_open(&u.ctx), "{ctx}: popup should be closed");
+    assert_chip_expanded(u, false, ctx);
+    let chip_focus = crate::a11y::focused_name(&u.ctx);
+    assert!(chip_focus.starts_with("Model:"), "{ctx}: focus should return to model chip (got {chip_focus:?})");
+    assert_eq!(u.ctx.memory(|m| m.focused()), Some(chip_id), "{ctx}: egui focus should return to chip widget");
+}
+
+fn assert_row_expanded(nodes: &[egui::accesskit::Node], name: &str, expected: Option<bool>, ctx: &str) {
+    assert_eq!(find_menu_item(nodes, name).and_then(|n| n.is_expanded()), expected, "{ctx}: {name}");
+}
+
+fn assert_submenu_state(u: &mut crate::layers_drag_tests::Ui, parent: &str, open: bool, ctx: &str) -> Vec<egui::accesskit::Node> {
+    let nodes = model_chip_nodes(u);
+    assert_eq!(nodes.iter().any(|n| n.label() == Some("Thinking effort")), open, "{ctx}: submenu header");
+    assert_row_expanded(&nodes, parent, Some(open), ctx);
+    nodes
+}
+
+fn assert_chip_label(u: &mut crate::layers_drag_tests::Ui, model: &str, effort: Option<&str>, ctx: &str) {
+    let label = model_chip_node(u).and_then(|c| c.label().map(str::to_string)).unwrap_or_default();
+    let effort_ok = match effort {
+        Some(e) => label.contains(e),
+        None => !label.contains("Auto"),
+    };
+    assert!(!label.is_empty() && label.contains(model) && effort_ok, "{ctx}: {label:?}");
+}
+
+fn move_pointer_to(u: &mut crate::layers_drag_tests::Ui, pos: egui::Pos2) {
+    u.frame(vec![egui::Event::PointerMoved(pos)]);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+}
+
+#[test]
+fn model_chip_exposes_per_model_thinking_effort_submenus() {
+    use egui::Key;
+    use egui::accesskit::{HasPopup, Role, Toggled};
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning};
+
+    let mut openai = Provider::new("OpenAI", ApiKind::OpenAiCompletions, "https://example.test/v1");
+    openai.models = vec!["gpt-4.1".into(), "gpt-5.5".into(), "gpt-6.1-sol".into(), "gpt-5-mini".into()];
+    openai.model = "gpt-5.5".into();
+    openai.reasoning = Reasoning::Medium;
+    let mut u = model_chip_ui(openai);
+
+    let c = model_chip_node(&mut u).expect("model chip button");
+    assert_eq!(c.is_expanded(), Some(false), "closed model chip should report collapsed");
+    let chip_id = model_chip_widget_id(&u, &c).expect("chip id");
+    assert_chip_label(&mut u, "gpt-5.5", Some("Medium"), "initial chip");
+
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "initial open");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-5.5", "opening the model menu must focus the active model even when it is not the first row");
+    assert_chip_expanded(&mut u, true, "open model chip");
+    let open_nodes = model_chip_nodes(&mut u);
+    let direct_row = find_menu_item(&open_nodes, "gpt-4.1").expect("gpt-4.1 row");
+    assert_eq!((direct_row.role(), direct_row.toggled(), direct_row.is_expanded()), (Role::MenuItemCheckBox, Some(Toggled::False), None));
+    assert_ne!(direct_row.has_popup(), Some(HasPopup::Menu), "gpt-4.1 must stay a direct choice without a submenu");
+    for name in ["gpt-5.5", "gpt-6.1-sol", "gpt-5-mini"] {
+        let row = find_menu_item(&open_nodes, name).expect("submenu row");
+        assert_eq!((row.role(), row.has_popup(), row.is_expanded()), (Role::MenuItem, Some(HasPopup::Menu), Some(false)), "{name}");
+    }
+    let current_desc = find_menu_item(&open_nodes, "gpt-5.5").and_then(|n| n.description()).unwrap_or_default();
+    assert!(
+        current_desc.contains("Medium") && current_desc.contains("In use"),
+        "active row description should name effort and state: {current_desc:?}"
+    );
+
+    // Open gpt-6.1-sol's submenu and verify unsupported "None" is omitted, then Escape back to
+    // the parent row and second Escape back to the model chip.
+    assert!(model_chip_step_to(&mut u, "gpt-6.1-sol"), "ArrowDown should reach gpt-6.1-sol");
+    model_chip_press(&mut u, Key::ArrowRight);
+    let sol_sub = assert_submenu_state(&mut u, "gpt-6.1-sol", true, "open gpt-6.1-sol submenu");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Auto", "ArrowRight should move focus into gpt-6.1-sol submenu immediately");
+    assert_row_expanded(&sol_sub, "gpt-5.5", Some(false), "closed sibling submenu");
+    assert_chip_expanded(&mut u, true, "chip while submenu open");
+    assert!(sol_sub.iter().any(|n| n.label() == Some("High")), "gpt-6.1-sol submenu should offer High");
+    assert!(!sol_sub.iter().any(|n| n.label() == Some("None")), "gpt-6.1-sol submenu must omit unsupported None");
+    model_chip_press(&mut u, Key::Escape);
+    assert!(egui::Popup::is_any_open(&u.ctx), "first Escape should close only the submenu");
+    assert_submenu_state(&mut u, "gpt-6.1-sol", false, "after first Escape");
+    assert_chip_expanded(&mut u, true, "chip while parent menu open");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-6.1-sol", "Escape should return focus to the parent model row");
+    model_chip_press(&mut u, Key::Escape);
+    assert_chip_closed_and_focused(&mut u, chip_id, "after second Escape");
+
+    // Re-open with bare Enter to prove the chip held focus, open gpt-5-mini's submenu, select High,
+    // and verify atomic update + popup close + focus return.
+    model_chip_press(&mut u, Key::Enter);
+    assert!(egui::Popup::is_any_open(&u.ctx), "bare Enter should reopen menu because chip held focus");
+    assert!(model_chip_step_to(&mut u, "gpt-5-mini"), "ArrowDown should reach gpt-5-mini (at {:?})", crate::a11y::focused_name(&u.ctx));
+    model_chip_press(&mut u, Key::ArrowRight);
+    assert_submenu_state(&mut u, "gpt-5-mini", true, "after ArrowRight on gpt-5-mini");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Auto", "ArrowRight should move focus into gpt-5-mini submenu immediately");
+    assert!(model_chip_step_to(&mut u, "High"), "ArrowDown should reach High (at {:?})", crate::a11y::focused_name(&u.ctx));
+    model_chip_press(&mut u, Key::Enter);
+    assert_chip_closed_and_focused(&mut u, chip_id, "after selecting High");
+    let active = u.app.chat.agents.active().expect("active provider");
+    assert_eq!((active.model.as_str(), active.reasoning), ("gpt-5-mini", Reasoning::High));
+    assert_chip_label(&mut u, "gpt-5-mini", Some("High"), "after selecting High");
+
+    // Re-open with bare Enter, verify initial focus is gpt-5-mini and High is checked inside its
+    // submenu, then select Auto to drop effort suffix and verify focus returns to the chip.
+    model_chip_press(&mut u, Key::Enter);
+    assert!(egui::Popup::is_any_open(&u.ctx), "bare Enter should reopen menu after selecting High");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-5-mini", "reopening menu should focus active model gpt-5-mini");
+    assert_chip_expanded(&mut u, true, "after reopen");
+    model_chip_press(&mut u, Key::ArrowRight);
+    let sub_nodes = assert_submenu_state(&mut u, "gpt-5-mini", true, "reopened gpt-5-mini submenu");
+    let high_item = find_menu_item(&sub_nodes, "High").expect("High choice");
+    assert_eq!((high_item.role(), high_item.toggled()), (Role::MenuItemCheckBox, Some(Toggled::True)));
+    assert!(model_chip_step_to(&mut u, "Auto"), "should reach Auto");
+    model_chip_press(&mut u, Key::Enter);
+    assert_chip_closed_and_focused(&mut u, chip_id, "after selecting Auto");
+    assert_eq!(u.app.chat.agents.active().expect("active provider").reasoning, Reasoning::Auto);
+    assert_chip_label(&mut u, "gpt-5-mini", None, "after selecting Auto");
+}
+
+#[test]
+fn model_chip_opens_with_space_and_enters_submenu_with_enter() {
+    use egui::Key;
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning};
+
+    let mut openai = Provider::new("OpenAI", ApiKind::OpenAiCompletions, "https://example.test/v1");
+    openai.models = vec!["gpt-4.1".into(), "gpt-5.5".into(), "gpt-5-mini".into()];
+    openai.model = "gpt-5.5".into();
+    openai.reasoning = Reasoning::Medium;
+    let mut u = model_chip_ui(openai);
+
+    let chip_id = model_chip_node(&mut u).and_then(|c| model_chip_widget_id(&u, &c));
+    let Some(chip_id) = chip_id else {
+        panic!("model chip widget id missing");
+    };
+    u.app.ui.nav.keyboard = true;
+    u.ctx.memory_mut(|m| m.request_focus(chip_id));
+    u.frame(vec![]);
+
+    model_chip_press(&mut u, Key::Space);
+    assert!(egui::Popup::is_any_open(&u.ctx), "Space should open the model chip menu");
+    assert_chip_expanded(&mut u, true, "after Space");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-5.5", "Space should immediately focus active model");
+
+    model_chip_press(&mut u, Key::ArrowRight);
+    assert_submenu_state(&mut u, "gpt-5.5", true, "after ArrowRight");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Auto", "ArrowRight should immediately focus first effort item");
+    model_chip_press(&mut u, Key::Escape);
+    assert_submenu_state(&mut u, "gpt-5.5", false, "after Escape from ArrowRight submenu");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-5.5", "Escape should return focus to parent row");
+
+    model_chip_press(&mut u, Key::Enter);
+    assert_submenu_state(&mut u, "gpt-5.5", true, "after Enter on submenu row");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Auto", "Enter should immediately focus first effort item");
+    model_chip_press(&mut u, Key::Escape);
+    assert_submenu_state(&mut u, "gpt-5.5", false, "after Escape from Enter submenu");
+    model_chip_press(&mut u, Key::Escape);
+    assert_chip_closed_and_focused(&mut u, chip_id, "after closing menu opened with Space");
+}
+
+#[test]
+fn model_chip_navigates_up_and_down_in_model_menu_and_effort_submenu() {
+    use egui::Key;
+    use egui::accesskit::{HasPopup, Role};
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning};
+
+    let mut openrouter = Provider::new("OpenRouter", ApiKind::OpenAiCompletions, "https://openrouter.ai/api/v1");
+    openrouter.models = vec!["qwen/qwen3-coder".into(), "anthropic/claude-sonnet-5.6".into(), "openai/gpt-5.5".into()];
+    openrouter.model = "openai/gpt-5.5".into();
+    openrouter.reasoning = Reasoning::High;
+    let mut u = model_chip_ui(openrouter);
+
+    let chip_id = model_chip_node(&mut u).and_then(|c| model_chip_widget_id(&u, &c));
+    assert!(chip_id.is_some(), "model chip widget id missing");
+    let Some(chip_id) = chip_id else { return };
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "open model menu");
+    let open_nodes = model_chip_nodes(&mut u);
+    let coder = find_menu_item(&open_nodes, "qwen/qwen3-coder");
+    assert_eq!(coder.map(egui::accesskit::Node::role), Some(Role::MenuItemCheckBox));
+    assert_ne!(coder.and_then(egui::accesskit::Node::has_popup), Some(HasPopup::Menu));
+    for name in ["anthropic/claude-sonnet-5.6", "openai/gpt-5.5"] {
+        assert_eq!(find_menu_item(&open_nodes, name).and_then(egui::accesskit::Node::has_popup), Some(HasPopup::Menu), "{name}");
+    }
+
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "openai/gpt-5.5", "initial focus should land on active last row");
+    for (key, expected) in
+        [(Key::ArrowUp, "anthropic/claude-sonnet-5.6"), (Key::ArrowUp, "qwen/qwen3-coder"), (Key::ArrowDown, "anthropic/claude-sonnet-5.6")]
+    {
+        model_chip_press(&mut u, key);
+        assert_eq!(crate::a11y::focused_name(&u.ctx), expected, "{key:?} in model menu");
+    }
+
+    model_chip_press(&mut u, Key::ArrowRight);
+    let sub = assert_submenu_state(&mut u, "anthropic/claude-sonnet-5.6", true, "open sonnet submenu");
+    assert!(!sub.iter().any(|n| n.label() == Some("None")), "sonnet 5.6 submenu must omit None");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Auto", "ArrowRight should immediately focus Auto");
+    for (key, expected) in
+        [(Key::ArrowDown, "Low"), (Key::ArrowDown, "Medium"), (Key::ArrowDown, "High"), (Key::ArrowUp, "Medium"), (Key::ArrowUp, "Low")]
+    {
+        model_chip_press(&mut u, key);
+        assert_eq!(crate::a11y::focused_name(&u.ctx), expected, "{key:?} in effort submenu");
+    }
+
+    model_chip_press(&mut u, Key::Enter);
+    assert_chip_closed_and_focused(&mut u, chip_id, "after selecting Low");
+    let active = u.app.chat.agents.active().map(|p| (p.model.clone(), p.reasoning));
+    assert_eq!(active, Some(("anthropic/claude-sonnet-5.6".to_string(), Reasoning::Low)));
+    assert_chip_label(&mut u, "anthropic/claude-sonnet-5.6", Some("Low"), "after selecting Low");
+}
+
+fn wait_until(u: &mut crate::layers_drag_tests::Ui, mut done: impl FnMut(&crate::FigApp) -> bool, label: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !done(&u.app) {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for {label}");
+        std::thread::sleep(Duration::from_millis(10));
+        u.frame(vec![]);
+    }
+}
+
+#[test]
+fn refreshed_catalog_updates_active_worker_effort_capabilities() {
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning};
+    use serde_json::Value;
+
+    let models = json!({"data": [{
+        "id": "openai/gpt-5.5",
+        "supported_parameters": ["reasoning", "reasoning_effort"],
+        "reasoning": {"mandatory": false, "supported_efforts": ["max", "high", "low", "none"]}
+    }]});
+    let server = stand_in(models);
+    assert!(server.is_some(), "stand-in endpoint failed to bind");
+    let Some((base, received)) = server else { return };
+
+    let mut provider = Provider::new("OpenRouter", ApiKind::OpenAiCompletions, &base);
+    provider.model = "openai/gpt-5.5".into();
+    provider.models = vec!["openai/gpt-5.5".into()];
+    provider.api_key = "k".into();
+    provider.reasoning = Reasoning::Medium;
+    let mut u = model_chip_ui(provider);
+
+    crate::chat::send_in_place(&mut u.app, &u.ctx, "First turn".into());
+    let first_raw = received.recv_timeout(Duration::from_secs(10));
+    let Ok(first_raw) = first_raw else {
+        assert_eq!(first_raw, Ok(String::new()), "turn 1 request body");
+        return;
+    };
+    let first_body: Value = serde_json::from_str(&first_raw).unwrap_or(Value::Null);
+    assert_eq!(first_body.get("reasoning_effort").and_then(Value::as_str), Some("medium"));
+    wait_until(&mut u, |app| !app.chat.running, "turn 1 completion");
+
+    u.app.chat.fetch_models(&u.ctx);
+    wait_until(&mut u, |app| app.chat.agents.active().is_some_and(|p| p.model_efforts.contains_key("openai/gpt-5.5")), "catalog refresh");
+    let label = model_chip_node(&mut u).and_then(|c| c.label().map(str::to_string)).unwrap_or_default();
+    assert!(label.contains("openai/gpt-5.5") && !label.contains("Medium"), "chip should drop unsupported Medium: {label:?}");
+
+    crate::chat::send_in_place(&mut u.app, &u.ctx, "Second turn".into());
+    let second_raw = received.recv_timeout(Duration::from_secs(10));
+    let Ok(second_raw) = second_raw else {
+        assert_eq!(second_raw, Ok(String::new()), "turn 2 request body");
+        return;
+    };
+    let second_body: Value = serde_json::from_str(&second_raw).unwrap_or(Value::Null);
+    assert!(second_body.get("reasoning_effort").is_none(), "refreshed catalog must omit unsupported medium: {second_body}");
+    wait_until(&mut u, |app| !app.chat.running, "turn 2 completion");
+}
+
+#[test]
+fn direct_openai_gpt6_sol_and_luna_only_offer_tool_usable_efforts() {
+    use egui::Key;
+    use figcraft_agent::config::{PRESETS, Provider, Reasoning};
+    use figcraft_agent::neutral::Message;
+
+    let preset = PRESETS.iter().find(|p| p.name == "OpenAI");
+    assert!(preset.is_some(), "OpenAI preset missing");
+    let Some(preset) = preset else { return };
+    let mut openai = Provider::from_preset(preset);
+    openai.models = vec!["gpt-5.2".into(), "gpt-5.4".into(), "gpt-5.5".into(), "gpt-6-sol".into(), "gpt-6-luna".into()];
+    openai.model = "gpt-5.4".into();
+    openai.reasoning = Reasoning::High;
+    let mut u = model_chip_ui(openai);
+
+    let label = model_chip_node(&mut u).and_then(|c| c.label().map(str::to_string)).unwrap_or_default();
+    assert!(label.contains("gpt-5.4") && !label.contains("High"), "direct OpenAI chip should drop stale High: {label:?}");
+
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "open direct OpenAI menu");
+    model_chip_press(&mut u, Key::ArrowUp);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-5.2");
+    model_chip_press(&mut u, Key::ArrowRight);
+    let full_sub = assert_submenu_state(&mut u, "gpt-5.2", true, "gpt-5.2 full submenu");
+    for allowed in ["Auto", "None", "Low", "Medium", "High"] {
+        assert!(full_sub.iter().any(|n| n.label() == Some(allowed)), "gpt-5.2 must offer {allowed}");
+    }
+    model_chip_press(&mut u, Key::Escape);
+    assert_submenu_state(&mut u, "gpt-5.2", false, "Escape from gpt-5.2 submenu");
+
+    for model in ["gpt-5.4", "gpt-5.5", "gpt-6-sol", "gpt-6-luna"] {
+        assert!(model_chip_step_to(&mut u, model), "ArrowDown should reach {model}");
+        model_chip_press(&mut u, Key::ArrowRight);
+        let sub = assert_submenu_state(&mut u, model, true, model);
+        assert!(sub.iter().any(|n| n.label() == Some("Auto")) && sub.iter().any(|n| n.label() == Some("None")), "{model} must offer Auto and None");
+        for banned in ["Low", "Medium", "High"] {
+            assert!(!sub.iter().any(|n| n.label() == Some(banned)), "{model} must omit {banned} on direct OpenAI");
+        }
+        if model != "gpt-6-luna" {
+            model_chip_press(&mut u, Key::Escape);
+            assert_submenu_state(&mut u, model, false, "Escape from none-only submenu");
+        }
+    }
+
+    assert!(model_chip_step_to(&mut u, "None"), "ArrowDown should reach None");
+    model_chip_press(&mut u, Key::Enter);
+    let active = u.app.chat.agents.active().cloned();
+    assert_eq!(active.as_ref().map(|p| (p.model.as_str(), p.reasoning)), Some(("gpt-6-luna", Reasoning::Off)));
+    let Some(active) = active else { return };
+    let tool = json!({"name": "run_command", "description": "d", "inputSchema": {"type": "object"}});
+    let body = figcraft_agent::openai::payload(&active, "s", &[Message::user_text("hi")], &[tool]);
+    assert_eq!(body.get("reasoning_effort").and_then(serde_json::Value::as_str), Some("none"));
+}
+
+#[test]
+fn direct_openai_responses_only_models_stay_direct_rows_without_submenus() {
+    use egui::Key;
+    use egui::accesskit::{HasPopup, Role};
+    use figcraft_agent::config::{PRESETS, Provider, Reasoning};
+    use figcraft_agent::neutral::Message;
+
+    let preset = PRESETS.iter().find(|p| p.name == "OpenAI");
+    assert!(preset.is_some(), "OpenAI preset missing");
+    let Some(preset) = preset else { return };
+    let models = ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-5.4-pro", "gpt-5.3-codex", "o3-pro"];
+    let mut openai = Provider::from_preset(preset);
+    openai.models = models.iter().map(|s| (*s).to_string()).collect();
+    openai.model = "gpt-6.1-terra".into();
+    openai.reasoning = Reasoning::High;
+    let mut u = model_chip_ui(openai);
+
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "open direct OpenAI Responses-only menu");
+    let nodes = model_chip_nodes(&mut u);
+    for model in models {
+        let row = find_menu_item(&nodes, model);
+        assert_eq!(row.map(egui::accesskit::Node::role), Some(Role::MenuItemCheckBox), "{model} must be a direct checkable item");
+        assert_ne!(row.and_then(egui::accesskit::Node::has_popup), Some(HasPopup::Menu), "{model} must not expose a submenu");
+    }
+    assert!(model_chip_step_to(&mut u, "gpt-6.2-sol"), "ArrowDown should reach gpt-6.2-sol");
+    model_chip_press(&mut u, Key::Enter);
+    let active = u.app.chat.agents.active().cloned();
+    assert_eq!(active.as_ref().map(|p| p.model.as_str()), Some("gpt-6.2-sol"));
+    let Some(active) = active else { return };
+    let tool = json!({"name": "run_command", "description": "d", "inputSchema": {"type": "object"}});
+    let body = figcraft_agent::openai::payload(&active, "s", &[Message::user_text("hi")], &[tool]);
+    assert!(body.get("reasoning_effort").is_none(), "Responses-only model must omit reasoning_effort: {body}");
+}
+
+#[test]
+fn direct_deepseek_models_only_offer_tool_safe_efforts() {
+    use egui::Key;
+    use egui::accesskit::{HasPopup, Role};
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning};
+
+    let mut deepseek = Provider::new("DeepSeek", ApiKind::OpenAiCompletions, "https://api.deepseek.com/v1");
+    deepseek.models = vec!["deepseek-flash".into(), "deepseek-v4-pro".into(), "deepseek-reasoner".into(), "deepseek-chat".into()];
+    deepseek.model = "deepseek-flash".into();
+    deepseek.reasoning = Reasoning::High;
+    let mut u = model_chip_ui(deepseek);
+
+    let initial_label = model_chip_node(&mut u).and_then(|c| c.label().map(str::to_string)).unwrap_or_default();
+    assert!(initial_label.contains("deepseek-flash") && !initial_label.contains("High"), "chip should drop stale High: {initial_label:?}");
+
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "open direct DeepSeek menu");
+    let open_nodes = model_chip_nodes(&mut u);
+    for model in ["deepseek-reasoner", "deepseek-chat"] {
+        let row = find_menu_item(&open_nodes, model);
+        assert_eq!(row.map(egui::accesskit::Node::role), Some(Role::MenuItemCheckBox), "{model} must be a direct checkable item");
+        assert_ne!(row.and_then(egui::accesskit::Node::has_popup), Some(HasPopup::Menu), "{model} must not expose a submenu");
+    }
+
+    for model in ["deepseek-flash", "deepseek-v4-pro"] {
+        assert!(model_chip_step_to(&mut u, model), "ArrowDown should reach {model}");
+        model_chip_press(&mut u, Key::ArrowRight);
+        let sub = assert_submenu_state(&mut u, model, true, model);
+        assert!(sub.iter().any(|n| n.label() == Some("Auto")) && sub.iter().any(|n| n.label() == Some("None")), "{model} must offer Auto and None");
+        for banned in ["Low", "Medium", "High"] {
+            assert!(!sub.iter().any(|n| n.label() == Some(banned)), "{model} must omit {banned} on direct DeepSeek");
+        }
+        model_chip_press(&mut u, Key::Escape);
+        assert_submenu_state(&mut u, model, false, "Escape from direct DeepSeek submenu");
+    }
+
+    model_chip_press(&mut u, Key::ArrowUp);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "deepseek-flash", "ArrowUp should return to deepseek-flash");
+    model_chip_press(&mut u, Key::ArrowRight);
+    assert!(model_chip_step_to(&mut u, "None"), "ArrowDown should reach None");
+    model_chip_press(&mut u, Key::Enter);
+    let active = u.app.chat.agents.active().map(|p| (p.model.clone(), p.reasoning));
+    assert_eq!(active, Some(("deepseek-flash".to_string(), Reasoning::Off)));
+    assert_chip_label(&mut u, "deepseek-flash", Some("None"), "after selecting None on direct DeepSeek");
+}
+
+#[test]
+fn anthropic_model_chip_omits_effort_and_submenus() {
+    use egui::Key;
+    use egui::accesskit::{HasPopup, Role, Toggled};
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning};
+
+    let mut anthropic = Provider::new("Anthropic", ApiKind::AnthropicMessages, "https://example.test/v1");
+    anthropic.models = vec!["claude-sonnet-4-5".into(), "claude-haiku-4-5".into()];
+    anthropic.model = "claude-sonnet-4-5".into();
+    anthropic.reasoning = Reasoning::High;
+    let mut u = model_chip_ui(anthropic);
+
+    let c = model_chip_node(&mut u).expect("Anthropic model chip button");
+    assert_eq!(c.is_expanded(), Some(false), "closed Anthropic model chip should report collapsed");
+    let chip_id = model_chip_widget_id(&u, &c).expect("Anthropic chip id");
+    let label = c.label().unwrap_or_default().to_string();
+    assert!(label.contains("claude-sonnet-4-5") && !label.contains("High"), "Anthropic chip should omit effort suffix: {label:?}");
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "open for Anthropic");
+    assert_eq!(model_chip_node(&mut u).and_then(|n| n.is_expanded()), Some(true), "open Anthropic model chip should report expanded");
+    let nodes = model_chip_nodes(&mut u);
+    let active_row = find_menu_item(&nodes, "claude-sonnet-4-5").expect("active model row");
+    assert_eq!((active_row.role(), active_row.toggled()), (Role::MenuItemCheckBox, Some(Toggled::True)));
+    assert_eq!(active_row.is_expanded(), None, "direct active Anthropic row must not report expanded state");
+    assert_ne!(active_row.has_popup(), Some(HasPopup::Menu), "active Anthropic model should not open a submenu");
+    let other_row = find_menu_item(&nodes, "claude-haiku-4-5").expect("inactive model row");
+    assert_eq!((other_row.role(), other_row.toggled()), (Role::MenuItemCheckBox, Some(Toggled::False)));
+    assert_eq!(other_row.is_expanded(), None, "direct inactive Anthropic row must not report expanded state");
+    assert_ne!(other_row.has_popup(), Some(HasPopup::Menu), "inactive Anthropic model should not open a submenu");
+
+    assert!(model_chip_step_to(&mut u, "claude-haiku-4-5"), "ArrowDown should reach claude-haiku-4-5");
+    model_chip_press(&mut u, Key::Enter);
+    assert!(!egui::Popup::is_any_open(&u.ctx), "selecting an Anthropic model directly should close the menu");
+    assert_eq!(model_chip_node(&mut u).and_then(|n| n.is_expanded()), Some(false), "chip should report collapsed after selecting Anthropic model");
+    let chip_focus = crate::a11y::focused_name(&u.ctx);
+    assert!(chip_focus.starts_with("Model:"), "selecting an Anthropic model must return focus to the model chip (got {chip_focus:?})");
+    assert_eq!(u.ctx.memory(|m| m.focused()), Some(chip_id), "selecting an Anthropic model must return egui focus to the chip widget");
+    assert_eq!(u.app.chat.agents.active().expect("active provider").model, "claude-haiku-4-5");
+}
+
+fn collect_visible_text_in(shape: &egui::Shape, visible: egui::Rect, out: &mut String) {
+    if !visible.is_positive() {
+        return;
+    }
+    match shape {
+        egui::Shape::Text(t) if t.visual_bounding_rect().intersects(visible) => {
+            for placed in &t.galley.rows {
+                let row_origin = t.pos + placed.pos.to_vec2();
+                let row_rect = placed.rect().translate(t.pos.to_vec2());
+                for g in &placed.row.glyphs {
+                    let gx0 = row_origin.x + g.pos.x;
+                    let gx1 = gx0 + g.advance_width;
+                    let glyph_rect = egui::Rect::from_min_max(egui::pos2(gx0, row_rect.min.y), egui::pos2(gx1, row_rect.max.y));
+                    if visible.contains_rect(glyph_rect) {
+                        out.push(g.chr);
+                    }
+                }
+            }
+        }
+        egui::Shape::Vec(v) => {
+            for s in v {
+                collect_visible_text_in(s, visible, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn visible_model_chip_text(u: &mut crate::layers_drag_tests::Ui) -> Result<String, &'static str> {
+    let chip = model_chip_node(u).ok_or("model chip button missing")?;
+    let b = chip.bounds().ok_or("model chip bounds missing")?;
+    let rect = egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
+    let out = u.frame_output(vec![]);
+    let mut text = String::new();
+    for clipped in &out.shapes {
+        collect_visible_text_in(&clipped.shape, rect.intersect(clipped.clip_rect), &mut text);
+    }
+    Ok(text)
+}
+
+#[test]
+fn long_model_name_keeps_effort_suffix_visible_on_chip() {
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning};
+
+    let long_id = "very-long-provider-namespace/gpt-5.5-extremely-long-reasoning-model-identifier-2026-preview";
+    let mut openai = Provider::new("OpenAI", ApiKind::OpenAiCompletions, "https://example.test/v1");
+    openai.models = vec![long_id.into()];
+    openai.model = long_id.into();
+    openai.reasoning = Reasoning::Auto;
+    let mut u = model_chip_ui(openai);
+
+    let auto_visible = visible_model_chip_text(&mut u).expect("Auto chip visible text");
+    assert!(auto_visible.contains('…') && auto_visible.ends_with(" ▾"), "long Auto chip should elide model name: {auto_visible:?}");
+    assert!(!auto_visible.contains("High"), "Auto chip should not show High: {auto_visible:?}");
+
+    u.app.chat.agents.active_mut().expect("active provider").reasoning = Reasoning::High;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let high_visible = visible_model_chip_text(&mut u).expect("High chip visible text");
+    assert!(high_visible.contains('…'), "long High chip should still elide the model name: {high_visible:?}");
+    assert!(
+        high_visible.contains(" · High") && high_visible.ends_with(" ▾"),
+        "long High chip must keep the effort suffix and chevron visible: {high_visible:?}"
+    );
+    assert_ne!(auto_visible, high_visible, "Auto and High chips must look distinct when elided");
+}
+
+#[test]
+fn active_model_missing_from_list_still_exposes_row_and_effort_submenu() {
+    use egui::Key;
+    use egui::accesskit::{HasPopup, Role};
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning, SUBSCRIPTIONS};
+
+    let mut openai = Provider::new("OpenAI", ApiKind::OpenAiCompletions, "https://example.test/v1");
+    openai.models = vec![String::new(), "gpt-5.5".into()];
+    openai.model = "o3-custom".into();
+    openai.reasoning = Reasoning::Low;
+    let mut u = model_chip_ui(openai);
+
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "open menu for custom active model");
+    let nodes = model_chip_nodes(&mut u);
+    let custom_row = find_menu_item(&nodes, "o3-custom").expect("active model absent from list should have a menu row");
+    assert_eq!((custom_row.role(), custom_row.has_popup()), (Role::MenuItem, Some(HasPopup::Menu)));
+    let desc = custom_row.description().unwrap_or_default();
+    assert!(desc.contains("Low") && desc.contains("In use"), "custom row should show effort and active state: {desc:?}");
+    assert!(
+        !nodes.iter().any(|n| matches!(n.role(), Role::MenuItem | Role::MenuItemCheckBox) && n.label().unwrap_or_default().trim().is_empty()),
+        "blank model ids must not render empty menu rows"
+    );
+
+    assert!(model_chip_step_to(&mut u, "o3-custom"), "ArrowDown should reach custom active model");
+    model_chip_press(&mut u, Key::ArrowRight);
+    assert!(model_chip_step_to(&mut u, "High"), "submenu for custom model should offer High");
+    model_chip_press(&mut u, Key::Enter);
+    let active = u.app.chat.agents.active().expect("active provider");
+    assert_eq!((active.model.as_str(), active.reasoning), ("o3-custom", Reasoning::High));
+
+    // CLI provider with empty active model keeps a single Default model row and no blank row.
+    let codex = Provider::from_cli(&SUBSCRIPTIONS[1]);
+    let mut cli_ui = model_chip_ui(codex);
+    assert_eq!(open_model_chip_menu(&mut cli_ui), Ok(()), "open menu for CLI default model");
+    let cli_nodes = model_chip_nodes(&mut cli_ui);
+    let default_rows = cli_nodes
+        .iter()
+        .filter(|n| matches!(n.role(), Role::MenuItem | Role::MenuItemCheckBox) && n.label().is_some_and(|l| l.contains("Default model")))
+        .count();
+    assert_eq!(default_rows, 1, "CLI menu should show Default model exactly once");
+    assert!(
+        !cli_nodes.iter().any(|n| matches!(n.role(), Role::MenuItem | Role::MenuItemCheckBox) && n.label().unwrap_or_default().trim().is_empty()),
+        "CLI empty model must not add a blank menu row"
+    );
+}
+
+#[test]
+fn escape_on_hovered_effort_submenu_stays_closed_until_explicit_open_or_leave() {
+    use egui::Key;
+    use figcraft_agent::config::{ApiKind, Provider, Reasoning};
+
+    let mut openai = Provider::new("OpenAI", ApiKind::OpenAiCompletions, "https://example.test/v1");
+    openai.models = vec!["gpt-5.5".into(), "gpt-5-mini".into()];
+    openai.model = "gpt-5.5".into();
+    openai.reasoning = Reasoning::Medium;
+    let mut u = model_chip_ui(openai);
+
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "open model menu");
+    let open_nodes = model_chip_nodes(&mut u);
+    let mini_row = find_menu_item(&open_nodes, "gpt-5-mini").expect("gpt-5-mini row");
+    let mini_pos = crate::plugins_browse_tests::centre(mini_row);
+
+    // Hover the parent model row so its submenu opens via pointer hover.
+    move_pointer_to(&mut u, mini_pos);
+    assert_submenu_state(&mut u, "gpt-5-mini", true, "hovering model row");
+
+    // Press Escape while the pointer remains stationary over the parent model row.
+    model_chip_press(&mut u, Key::Escape);
+    for _ in 0..5 {
+        u.frame(vec![]);
+    }
+    assert!(egui::Popup::is_any_open(&u.ctx), "first Escape should keep the parent model menu open");
+    assert_submenu_state(&mut u, "gpt-5-mini", false, "after Escape with pointer hovering");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-5-mini", "Escape should return focus to the hovered parent row");
+
+    // Explicit keyboard activation still reopens the submenu even while pointer stays on the row.
+    model_chip_press(&mut u, Key::ArrowRight);
+    assert_submenu_state(&mut u, "gpt-5-mini", true, "after ArrowRight with pointer hovering");
+
+    // ArrowLeft also closes the submenu and suppresses hover reopening while the pointer stays on the row.
+    model_chip_press(&mut u, Key::ArrowLeft);
+    for _ in 0..5 {
+        u.frame(vec![]);
+    }
+    assert!(egui::Popup::is_any_open(&u.ctx), "ArrowLeft should keep the parent model menu open");
+    assert_submenu_state(&mut u, "gpt-5-mini", false, "after ArrowLeft with pointer hovering");
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-5-mini", "ArrowLeft should return focus to the hovered parent row");
+
+    // Reopen again, Escape closes only the submenu, and a second Escape closes the parent menu and restores chip focus.
+    model_chip_press(&mut u, Key::ArrowRight);
+    assert_submenu_state(&mut u, "gpt-5-mini", true, "reopened via ArrowRight");
+    model_chip_press(&mut u, Key::Escape);
+    assert!(egui::Popup::is_any_open(&u.ctx), "Escape should close only the reopened submenu");
+    assert_submenu_state(&mut u, "gpt-5-mini", false, "after Escape on reopened submenu");
+    model_chip_press(&mut u, Key::Escape);
+    assert!(!egui::Popup::is_any_open(&u.ctx), "second Escape must close the parent menu even with pointer over the row");
+    assert!(crate::a11y::focused_name(&u.ctx).starts_with("Model:"), "second Escape must restore focus to the model chip");
+
+    // Reopen menu, close via Escape on hover, then leave and re-enter the row to verify hover resumes.
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "reopen model menu");
+    move_pointer_to(&mut u, mini_pos);
+    assert_submenu_state(&mut u, "gpt-5-mini", true, "hover in fresh menu");
+    model_chip_press(&mut u, Key::Escape);
+    assert_submenu_state(&mut u, "gpt-5-mini", false, "Escape in fresh menu");
+    u.frame(vec![egui::Event::PointerMoved(egui::pos2(0.0, 0.0))]);
+    u.frame(vec![]);
+    move_pointer_to(&mut u, mini_pos);
+    assert_submenu_state(&mut u, "gpt-5-mini", true, "leaving and re-entering row");
+}
+
 #[test]
 fn new_skill_exposes_named_text_inputs_in_the_agent_pane() {
     use crate::plugins_browse_tests::{centre, click, named};

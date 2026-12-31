@@ -199,6 +199,8 @@ pub enum Action {
     Use(usize),
     /// Choose this model on the active provider.
     UseModel(String),
+    /// Choose this model and thinking / reasoning level on the active provider.
+    UseModelReasoning(String, Reasoning),
     Remove(usize),
     /// Select this layer on the canvas (a chip was clicked).
     SelectLayer(u64),
@@ -254,7 +256,7 @@ type ReplyForward = (Receiver<ControlReply>, Sender<Result<Value, String>>, Opti
 /// A model list being fetched: the provider it belongs to and the thread's answer.
 /// A model list being fetched: the connection's row, what identified it then (a row removed
 /// meanwhile moves the others up), and the answer on its way.
-type ModelFetch = (usize, String, Receiver<Result<Vec<String>, String>>);
+type ModelFetch = (usize, String, Receiver<Result<figcraft_agent::ModelCatalog, String>>);
 
 /// What identifies a connection for a model list: its kind, address and name.
 fn fetch_identity(p: &Provider) -> String {
@@ -1408,9 +1410,10 @@ impl Chat {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = figcraft_agent::list_models(&provider).map(|models| {
-                provider.model = figcraft_agent::pick_model(prefer, &models).unwrap_or_default();
-                provider.models = models;
+            let result = figcraft_agent::list_model_catalog(&provider).map(|catalog| {
+                provider.model = figcraft_agent::pick_model(prefer, &catalog.models).unwrap_or_default();
+                provider.models = catalog.models;
+                provider.model_efforts = catalog.efforts;
                 provider
             });
             let _ = tx.send(result);
@@ -1459,13 +1462,20 @@ impl Chat {
         let Some((index, identity, rx)) = &self.fetching else { return };
         let index = *index;
         match rx.try_recv() {
-            Ok(Ok(models)) => {
+            Ok(Ok(catalog)) => {
                 // Only to the connection that asked: a row removed meanwhile moved the others.
+                let mut updated = false;
                 if let Some(p) = self.agents.providers.get_mut(index).filter(|p| fetch_identity(p) == *identity) {
-                    p.models = models;
+                    p.models = catalog.models;
+                    p.model_efforts = catalog.efforts;
+                    updated = true;
                 }
                 self.fetching = None;
-                self.save();
+                if updated && index == self.agents.active {
+                    self.push_provider();
+                } else {
+                    self.save();
+                }
             }
             Ok(Err(e)) => {
                 self.error = Some(e);
@@ -1476,14 +1486,14 @@ impl Chat {
         }
     }
 
-    fn fetch_models(&mut self, ctx: &egui::Context) {
+    pub(crate) fn fetch_models(&mut self, ctx: &egui::Context) {
         let Some(p) = self.agents.active().cloned() else { return };
         let index = self.agents.active;
         let identity = fetch_identity(&p);
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(figcraft_agent::list_models(&p));
+            let _ = tx.send(figcraft_agent::list_model_catalog(&p));
             ctx.request_repaint();
         });
         self.fetching = Some((index, identity, rx));
@@ -2051,6 +2061,9 @@ impl Chat {
     }
 
     fn composer(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
+        // Stable id taken before conditional banners (error, queued requests, chips) so picking a
+        // model keeps the chip's identity for popup dismissal and keyboard focus restoration.
+        let model_chip_id = ui.scope_id().with("agent-model-chip");
         ui.add_space(6.0);
         if self.read_only {
             inset(ui, |ui| {
@@ -2284,7 +2297,7 @@ impl Chat {
                                 ui.close();
                             }
                         });
-                        self.model_chip(ui, t, action);
+                        self.model_chip(ui, t, model_chip_id, action);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             // While the agent works, Enter queues the request; the button stops it.
                             let can_send = self.running || (!self.draft.trim().is_empty() && self.ready());
@@ -2325,7 +2338,7 @@ impl Chat {
     }
 
     /// The connection and model in use; its menu switches either.
-    fn model_chip(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
+    fn model_chip(&mut self, ui: &mut Ui, t: &Tokens, chip_id: egui::Id, action: &mut Option<Action>) {
         let Some(p) = self.agents.active().filter(|p| p.ready()) else {
             let resp = pill(ui, t, tr("Connect a model"), false);
             a11y::named_button(&resp, tr("Connect a model"));
@@ -2334,17 +2347,37 @@ impl Chat {
             }
             return;
         };
-        // The chip names the model; a subscription on its default model names the program.
-        let text = if p.model.is_empty() { p.name.clone() } else { p.model.clone() };
-        let full = if p.model.is_empty() { format!("{} · {}", p.name, tr(p.model_label())) } else { format!("{} · {}", p.name, p.model) };
-        let max = (ui.available_width() - 100.0).max(60.0);
-        let shown = widgets::elide_font(ui, &text, max - 18.0, regular(10.5));
-        let resp = pill(ui, t, &format!("{shown} ▾"), false);
+        // The chip names the model (and active thinking effort when non-Auto); a subscription on
+        // its default model names the program.
+        let base_text = if p.model.is_empty() { p.name.clone() } else { p.model.clone() };
+        let active_eff = p.effective_reasoning(&p.model).filter(|r| *r != Reasoning::Auto);
+        let text = if let Some(r) = active_eff { format!("{base_text} · {}", reasoning_label(r)) } else { base_text.clone() };
+        let full = if p.model.is_empty() { format!("{} · {}", p.name, tr(p.model_label())) } else { format!("{} · {text}", p.name) };
+        let max = (ui.available_width() - 108.0).max(74.0);
+        let font = regular(10.5);
+        // Reserve width for the pill padding (14 px), effort suffix, and chevron before eliding
+        // the model name so a long model id never hides the active effort level or overlaps Ask.
+        let tail = match active_eff {
+            Some(r) => format!(" · {} ▾", reasoning_label(r)),
+            None => " ▾".to_string(),
+        };
+        let tail_w = ui.painter().layout_no_wrap(tail.clone(), font.clone(), egui::Color32::PLACEHOLDER).size().x;
+        let shown_base = widgets::elide_font(ui, &base_text, (max - 14.0 - tail_w).max(0.0), font);
+        let resp = pill_with_id(ui, Some(chip_id), t, &format!("{shown_base}{tail}"), false);
         a11y::menu_button(&resp, &trf("Model: {model}", &[("model", &full)]), a11y::menu_open(&resp));
         let resp = resp.on_hover_text(&full);
-        let models = p.models.clone();
         let current = p.model.clone();
         let cli = p.kind.is_cli();
+        let mut models: Vec<(String, Vec<Reasoning>, Option<Reasoning>)> = p
+            .models
+            .iter()
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| (m.clone(), p.model_thinking_choices(m).to_vec(), p.effective_reasoning(m)))
+            .collect();
+        if !current.trim().is_empty() && !models.iter().any(|(id, _, _)| id == &current) {
+            models.insert(0, (current.clone(), p.model_thinking_choices(&current).to_vec(), p.effective_reasoning(&current)));
+        }
+        let has_submenus = models.iter().any(|(_, choices, _)| !choices.is_empty());
         let others: Vec<(usize, String)> = self
             .agents
             .providers
@@ -2353,33 +2386,73 @@ impl Chat {
             .filter(|(i, _)| *i != self.agents.active)
             .map(|(i, p)| (i, format!("{} · {}", p.name, if p.model.is_empty() { tr(p.model_label()) } else { p.model.as_str() })))
             .collect();
-        crate::right::menu_popup(&resp).show(|ui| {
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                if cli && crate::right::menu_item(ui, &check_mark(current.is_empty(), tr("Default model")), "") {
+        let effort_submenu = |ui: &mut Ui, id: &str, is_current: bool, choices: &[Reasoning], eff: Option<Reasoning>, action: &mut Option<Action>| {
+            egui::Frame::NONE.inner_margin(Margin::symmetric(8, 2)).show(ui, |ui| {
+                let heading = ui.label(RichText::new(tr("Thinking effort")).font(regular(10.0)).color(t.text_secondary));
+                a11y::label(&heading, tr("Thinking effort"));
+            });
+            for &r in choices {
+                if crate::right::menu_check(ui, is_current && eff == Some(r), reasoning_label(r), "") {
+                    *action = Some(Action::UseModelReasoning(id.to_string(), r));
+                    ui.close();
+                }
+            }
+        };
+        let mut rows = |ui: &mut Ui| {
+            if cli {
+                let is_current = current.is_empty();
+                let row = crate::right::menu_check_row(ui, is_current, tr("Default model"), "");
+                if is_current {
+                    a11y::initial_focus(&row);
+                }
+                if row.clicked() {
                     *action = Some(Action::UseModel(String::new()));
                     ui.close();
                 }
-                for m in &models {
-                    if crate::right::menu_item(ui, &check_mark(*m == current, m), "") {
-                        *action = Some(Action::UseModel(m.clone()));
+            }
+            for (id, choices, eff) in &models {
+                let is_current = *id == current;
+                if choices.is_empty() {
+                    let row = crate::right::menu_check_row(ui, is_current, id, "");
+                    if is_current {
+                        a11y::initial_focus(&row);
+                    }
+                    if row.clicked() {
+                        *action = Some(Action::UseModel(id.clone()));
+                        ui.close();
+                    }
+                } else {
+                    let trail = if is_current { eff.filter(|r| *r != Reasoning::Auto).map(reasoning_label).unwrap_or("") } else { "" };
+                    let row = crate::right::submenu_check(ui, is_current, id, trail, |ui| {
+                        effort_submenu(ui, id, is_current, choices, *eff, action);
+                    });
+                    if is_current {
+                        a11y::initial_focus(&row);
+                    }
+                }
+            }
+            if !others.is_empty() {
+                ui.rule();
+                for (i, label) in &others {
+                    if crate::right::menu_item(ui, label, "") {
+                        *action = Some(Action::Use(*i));
                         ui.close();
                     }
                 }
-                if !others.is_empty() {
-                    ui.rule();
-                    for (i, label) in &others {
-                        if crate::right::menu_item(ui, label, "") {
-                            *action = Some(Action::Use(*i));
-                            ui.close();
-                        }
-                    }
-                }
-                ui.rule();
-                if crate::right::menu_item(ui, tr("Manage connections…"), "") {
-                    *action = Some(Action::OpenSettings);
-                    ui.close();
-                }
-            });
+            }
+            ui.rule();
+            if crate::right::menu_item(ui, tr("Manage connections…"), "") {
+                *action = Some(Action::OpenSettings);
+                ui.close();
+            }
+        };
+        crate::right::menu_popup(&resp).show(|ui| {
+            // `menu_popup` already scrolls when tall; an inner ScrollArea interferes with `SubMenu`.
+            if has_submenus {
+                rows(ui);
+            } else {
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, rows);
+            }
         });
     }
 
@@ -2588,7 +2661,11 @@ impl Chat {
             field_label(ui, tr("Endpoint"));
             inset(ui, |ui| {
                 if let Some(v) = widgets::text_field(ui, ui.scope_id().with("agent-url"), &p.base_url, width, "https://…") {
-                    p.base_url = v.trim().trim_end_matches('/').to_string();
+                    let next = v.trim().trim_end_matches('/').to_string();
+                    if next != p.base_url {
+                        p.base_url = next;
+                        p.model_efforts.clear();
+                    }
                     save = true;
                 }
             });
@@ -2614,15 +2691,18 @@ impl Chat {
             }
         });
         if !p.kind.is_cli() {
-            field_label(ui, tr("Reasoning"));
-            inset(ui, |ui| {
-                let current = tr(p.reasoning.label()).to_string();
-                let choices: Vec<String> = Reasoning::CHOICES.iter().map(|r| tr(r.label()).to_string()).collect();
-                if let Some(v) = widgets::combo_field(ui, ui.scope_id().with("agent-reasoning"), &current, width, &choices) {
-                    p.reasoning = Reasoning::CHOICES.iter().copied().find(|r| tr(r.label()) == v).unwrap_or_default();
-                    save = true;
-                }
-            });
+            let supported = p.model_thinking_choices(&p.model).to_vec();
+            if !supported.is_empty() {
+                field_label(ui, tr("Reasoning"));
+                inset(ui, |ui| {
+                    let current = tr(p.effective_reasoning(&p.model).unwrap_or_default().label()).to_string();
+                    let choices: Vec<String> = supported.iter().map(|r| tr(r.label()).to_string()).collect();
+                    if let Some(v) = widgets::combo_field(ui, ui.scope_id().with("agent-reasoning"), &current, width, &choices) {
+                        p.reasoning = supported.iter().copied().find(|r| tr(r.label()) == v).unwrap_or_default();
+                        save = true;
+                    }
+                });
+            }
             inset(ui, |ui| {
                 if ui.check(&mut p.vision, tr("The model reads images")).changed() {
                     save = true;
@@ -2655,6 +2735,17 @@ impl Chat {
 }
 
 // ---- Pieces --------------------------------------------------------------------------------
+
+/// Translated label for a thinking / reasoning effort level.
+fn reasoning_label(r: Reasoning) -> &'static str {
+    match r {
+        Reasoning::Auto => tr("Auto"),
+        Reasoning::Off => tr("None"),
+        Reasoning::Low => tr("Low"),
+        Reasoning::Medium => tr("Medium"),
+        Reasoning::High => tr("High"),
+    }
+}
 
 /// Lay `add` out between the panel's side margins.
 fn inset<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -2766,9 +2857,20 @@ fn primary_button_with(ui: &mut Ui, t: &Tokens, id: Option<egui::Id>, label: &st
 
 /// A small rounded button in the composer's footer; `on` draws it highlighted.
 fn pill(ui: &mut Ui, t: &Tokens, label: &str, on: bool) -> egui::Response {
+    pill_with_id(ui, None, t, label, on)
+}
+
+fn pill_with_id(ui: &mut Ui, id: Option<egui::Id>, t: &Tokens, label: &str, on: bool) -> egui::Response {
     let font = regular(10.5);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, if on { t.accent_text } else { t.text_secondary });
-    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 14.0, 22.0), Sense::click());
+    let size = vec2(galley.size().x + 14.0, 22.0);
+    let (rect, resp) = match id {
+        Some(id) => {
+            let (_, rect) = ui.allocate_space(size);
+            (rect, ui.interact(rect, id, Sense::click()))
+        }
+        None => ui.allocate_exact_size(size, Sense::click()),
+    };
     let fill = if on {
         t.selected_row
     } else if resp.hovered() {
@@ -4017,6 +4119,13 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
         Some(Action::UseModel(m)) => {
             if let Some(p) = app.chat.agents.active_mut() {
                 p.model = m;
+            }
+            app.chat.push_provider();
+        }
+        Some(Action::UseModelReasoning(m, r)) => {
+            if let Some(p) = app.chat.agents.active_mut() {
+                p.model = m;
+                p.reasoning = r;
             }
             app.chat.push_provider();
         }
