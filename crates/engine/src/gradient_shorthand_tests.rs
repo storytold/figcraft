@@ -105,3 +105,47 @@ fn junk_is_still_refused() {
     }
     assert!(paint_of(&deep).is_none());
 }
+
+#[test]
+fn spanning_a_gradient_aligns_all_three_handles_in_page_space_and_undoes_once() {
+    use figcraft_color::PaintKind;
+    use figcraft_geom::Point;
+    let mut s = Session::new();
+    let a = rect(&mut s);
+    let b = rect(&mut s);
+    s.execute("node.set", &json!({"id": b, "x": 300, "width": 70, "rotation": 30})).unwrap();
+    let ids = [a, b];
+    s.execute("fill.set", &json!({"ids":ids, "paint":short()})).unwrap();
+    assert_eq!(fills(&s, a), fills(&s, b), "ordinary fills repeat on each layer");
+    let before = fills(&s, a);
+    let bounds = s.doc().unwrap().bounds_of(&ids).unwrap();
+    s.execute("fill.set", &json!({"ids":ids, "paint":short(), "spanGradient":true})).unwrap();
+    let doc = s.doc().unwrap();
+    for id in ids {
+        let n = doc.node(id).unwrap();
+        let PaintKind::Gradient(g) = &n.fills[0].kind else { panic!("gradient") };
+        let page = |(x, y)| doc.world_transform(id) * Point::new(x * n.width, y * n.height);
+        assert!(page(g.from).distance(Point::new(bounds.x0, bounds.center().y)) < 1e-6);
+        assert!(page(g.to).distance(Point::new(bounds.x1, bounds.center().y)) < 1e-6);
+        assert!(page(g.width).distance(Point::new(bounds.x0, bounds.center().y + bounds.height())) < 1e-6);
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    for id in ids {
+        assert_eq!(fills(&s, id), before);
+    }
+}
+
+#[test]
+fn invalid_gradient_spans_leave_all_layers_unchanged() {
+    let mut s = Session::new();
+    let a = rect(&mut s);
+    let b = rect(&mut s);
+    s.execute("fill.add", &json!({"id":a})).unwrap();
+    let before = fills(&s, a);
+    let second = fills(&s, b);
+    for (index, paint, span) in [(0, json!("#ff0000"), json!(true)), (1, short(), json!(true)), (0, short(), json!("across"))] {
+        assert!(s.execute("fill.set", &json!({"ids": [a, b], "index": index, "paint": paint, "spanGradient": span})).is_err());
+        assert_eq!(fills(&s, a), before);
+        assert_eq!(fills(&s, b), second);
+    }
+}
