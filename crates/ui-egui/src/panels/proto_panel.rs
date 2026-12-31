@@ -664,6 +664,9 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
     // Flow starting point (top-level frames).
     if doc.top_level_frame(first) == Some(first) {
         flow_section(app, ui, &doc, page, first);
+        if sel.len() == 1 {
+            speaker_notes(app, ui, &node);
+        }
         widgets::separator(ui);
     }
     let mixed = sel.iter().any(|i| doc.node(*i).map(|n| &n.interactions) != Some(&node.interactions));
@@ -736,6 +739,29 @@ fn icon_button(ui: &mut Ui, id: Id, rect: Rect, icon: Icon, tip: &str) -> egui::
     }
     icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(rect), icon, t.icon);
     resp
+}
+
+/// Keep the notes in the editor. With Follow on, the preview selects the current
+/// screen here even when the audience sees the preview in a separate window.
+fn speaker_notes(app: &mut FigApp, ui: &mut Ui, node: &Node) {
+    const KEY: &str = "figcraft.speakerNotes";
+    let label = tr("Speaker notes");
+    let shared = tr("Shared with the file");
+    let Ok(ds) = app.session.ds() else { return };
+    let id = Id::unique(("speaker_notes", ds.uid, node.id));
+    let editable = ds.preview.is_none() && app.session.active_read_only().is_none();
+    let mut text = node.plugin_data.get(KEY).cloned().unwrap_or_default();
+    widgets::section_header(ui, label, &[], false);
+    let response = ui.add_enabled_ui(editable, |ui| widgets::multiline_editor(ui, id, &mut text, tr("Add speaker notes"), 3, regular(11.0))).inner;
+    if editable && response.changed() {
+        let next = (!text.is_empty()).then_some(text);
+        app.set_props(&[node.id], json!({"pluginData": {(KEY): next}}));
+    }
+    ui.ctx().accesskit_node_builder(response.id, |n| {
+        n.set_label(label);
+        n.set_description(shared);
+    });
+    widgets::sublabels(ui, shared, None);
 }
 
 /// One flow row: play, editable name, move, preview, remove.
