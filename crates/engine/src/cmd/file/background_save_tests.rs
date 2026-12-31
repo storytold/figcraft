@@ -126,6 +126,65 @@ fn disk_conflict_overwrite_does_not_replace_a_later_unseen_save() {
     let _ = std::fs::remove_file(path);
 }
 
+/// An open branch holds back refresh after a no-op rename detached the saved snapshot.
+fn deferred_external_save(path: &str) -> (Session, Session) {
+    let (mut app, _) = on_a_branch(path);
+    app.execute("doc.switch", &json!({"index": 0})).unwrap();
+    app.execute("page.rename", &json!({"name": "Local page"})).unwrap();
+    app.execute("file.save", &json!({})).unwrap();
+    app.execute("page.rename", &json!({"name": "Local page"})).unwrap();
+
+    let mut other = Session::empty();
+    other.execute("file.open", &json!({"path": path})).unwrap();
+    other.execute("page.rename", &json!({"name": "External save"})).unwrap();
+    other.execute("file.save", &json!({})).unwrap();
+    app.execute("file.refresh", &json!({})).unwrap();
+    let ds = app.ds().unwrap();
+    assert!(ds.disk_conflict(&app).is_none());
+    assert_eq!(ds.reload_stamp(&app), Some(&crate::file_access::stamp(path).unwrap()));
+    (app, other)
+}
+
+#[test]
+fn disk_conflict_api_overwrite_only_accepts_the_deferred_save_it_observed() {
+    let path = file("deferred-overwrite");
+    let (mut app, mut other) = deferred_external_save(&path);
+    other.execute("page.rename", &json!({"name": "Later external save"})).unwrap();
+    other.execute("file.save", &json!({})).unwrap();
+    let latest = std::fs::read(&path).unwrap();
+    assert!(app.execute("file.save", &json!({"overwrite": true})).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), latest);
+    assert!(app.ds().unwrap().is_dirty());
+
+    app.execute("file.refresh", &json!({})).unwrap();
+    app.execute("file.save", &json!({"overwrite": true})).unwrap();
+    assert!(!app.ds().unwrap().is_dirty());
+    other.execute("file.revert", &json!({})).unwrap();
+    assert_eq!(other.doc().unwrap().node(other.page().unwrap()).unwrap().name, "Local page");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn disk_conflict_background_overwrite_from_a_branch_rechecks_the_deferred_save() {
+    let path = file("deferred-branch-overwrite");
+    let (mut app, mut other) = deferred_external_save(&path);
+    app.execute("doc.switch", &json!({"index": 1})).unwrap();
+    let pending = PreparedNativeSave::prepare(&mut app, &json!({"overwrite": true})).unwrap().unwrap();
+    other.execute("page.rename", &json!({"name": "Later external save"})).unwrap();
+    other.execute("file.save", &json!({})).unwrap();
+    let latest = std::fs::read(&path).unwrap();
+    assert!(pending.write().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), latest);
+    assert!(app.docs[0].is_dirty());
+
+    app.execute("file.refresh", &json!({})).unwrap();
+    save_in_background(&mut app, json!({"overwrite": true}), |_| {});
+    assert!(!app.docs[0].is_dirty());
+    other.execute("file.revert", &json!({})).unwrap();
+    assert_eq!(other.doc().unwrap().node(other.page().unwrap()).unwrap().name, "Local page");
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn disk_conflict_a_confirmed_overwrite_cannot_recreate_a_moved_file() {
     for overwrite in [false, true] {

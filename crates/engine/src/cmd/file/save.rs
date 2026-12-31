@@ -4,6 +4,7 @@ use super::load::write;
 use super::load::{ext, file_stem};
 use super::open::remember;
 use super::*;
+use crate::doc_state::DiskChange;
 
 /// Whether `id` can be the file's cover: a frame, or a section on a board.
 pub fn can_be_cover(doc: &Document, id: NodeId) -> bool {
@@ -521,10 +522,11 @@ fn check_destination(s: &Session, i: usize, path: &str, overwrite: bool) -> Resu
     let check = if !own_file {
         SaveCheck::Unchecked
     } else if overwrite {
-        // An explicit overwrite without a preceding refresh remains available to the CLI.
+        // An open branch can defer a reload without a conflict. Either way, refresh
+        // saw a specific external save. The CLI can also overwrite without a refresh.
         match &ds.disk_change {
-            Some(crate::doc_state::DiskChange::Conflict(stamp)) => SaveCheck::Overwrite(stamp.clone()),
-            _ => SaveCheck::Unchecked,
+            Some(DiskChange::Conflict(stamp) | DiskChange::Deferred(stamp)) => SaveCheck::Overwrite(stamp.clone()),
+            None => SaveCheck::Unchecked,
         }
     } else {
         SaveCheck::own_file(ds)
