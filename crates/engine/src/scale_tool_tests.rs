@@ -303,11 +303,14 @@ fn tiles_of(s: &Session, id: NodeId) -> Vec<f64> {
     use figcraft_geom::Affine;
     let doc = s.doc().unwrap();
     let n = doc.node(id).unwrap();
-    let NodeKind::Vector { network } = &n.kind else { panic!("not a vector") };
-    let region = network.regions.last().unwrap();
-    let space = region.paint_frame(n.width, n.height).2;
-    let paints = region.fills.as_ref().unwrap_or(&n.fills).iter();
-    let lies = paints.flat_map(|paint| {
+    let (space, paints) = match &n.kind {
+        NodeKind::Vector { network } => {
+            let region = network.regions.last().unwrap();
+            (region.paint_frame(n.width, n.height).2, region.fills.as_ref().unwrap_or(&n.fills))
+        }
+        _ => (Affine::IDENTITY, &n.fills),
+    };
+    let lies = paints.iter().flat_map(|paint| {
         let (tile, spacing) = match &paint.kind {
             PaintKind::Image(img) => (Affine::new(img.tile_transform) * Affine::scale(img.scale), 0.0),
             PaintKind::Pattern(p) => {
@@ -742,15 +745,85 @@ fn the_tiles_of_a_match_grow_as_much_as_it_does() {
     }
 }
 
-/// #4286: a matching text's tiles grow with its characters, whose box is only laid out after the edit.
+/// #4286: a layer that fills its frame gets its size from that, scaled itself or with it, so its tiles only grow as much as
+/// the frame lets it, evenly; its match in another variant the same.
+#[test]
+fn the_tiles_of_a_filling_shape_grow_as_much_as_it_does() {
+    use figcraft_color::{ImageScaleMode, Paint};
+    let fills = [("both sides", json!({"sizingH": "fill", "sizingV": "fill"})), ("one side", json!({"sizingH": "fill"}))];
+    let shapes = ["plain", "flattened", "flattened beside a solid", "flattened beside a turned one"];
+    let cases = fills.iter().flat_map(|fill| shapes.map(|shape| (fill, shape)));
+    let cases = cases.flat_map(|case| [(true, 2.0), (true, 0.5), (false, 2.0), (false, 0.5)].map(|way| (case, way)));
+    for (((sides, sizing), drawn), (scales_itself, factor)) in cases {
+        let mut s = Session::new();
+        let layers = [(0, 200), (1000, 300)].map(|(x, width)| {
+            let mut parts = if drawn.contains("beside") { vec![rect(&mut s, f64::from(x), 50.0, 80.0, 30.0)] } else { vec![] };
+            let shape = rect(&mut s, f64::from(x), 0.0, 80.0, 40.0);
+            s.doc_mut().unwrap().get_mut(shape).unwrap().fills = vec![Paint::image("picture", ImageScaleMode::Tile)];
+            if drawn.ends_with("turned one") {
+                ex(&mut s, "node.set", json!({"id": shape, "props": {"rotation": 30}}));
+            }
+            parts.push(shape);
+            let art = if drawn == "plain" { shape } else { id_of(&ex(&mut s, "vector.flatten", json!({"ids": parts}))["id"]).unwrap() };
+            ex(&mut s, "node.set", json!({"id": art, "props": {"name": "Art"}}));
+            let [holder, frame] = [width, 500].map(|size| {
+                let frame = json!({"x": x, "y": 0, "width": size, "height": size});
+                id_of(&ex(&mut s, "frame.create", frame)["id"]).unwrap()
+            });
+            ex(&mut s, "node.set", json!({"id": holder, "props": {"name": "Holder"}}));
+            ex(&mut s, "node.reparent", json!({"ids": [art], "parent": holder}));
+            ex(&mut s, "node.reparent", json!({"ids": [holder], "parent": frame}));
+            ex(&mut s, "node.set", json!({"id": holder, "props": {"layout": "horizontal"}}));
+            ex(&mut s, "node.set", json!({"id": art, "props": sizing}));
+            (art, holder, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
+        });
+        ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(.., variant)| variant)}));
+        ex(&mut s, "component.multiEditVariants", json!({}));
+        let look = |s: &Session| {
+            layers.map(|(art, ..)| {
+                let n = s.doc().unwrap().node(art).unwrap();
+                ((n.width, n.height), tiles_of(s, art))
+            })
+        };
+        let before = look(&s);
+        let scaled = if scales_itself { layers[0].0 } else { layers[0].1 };
+        ex(&mut s, "transform.scale", json!({"ids": [scaled], "factor": factor}));
+        let after = look(&s);
+        let stays = scales_itself && *sides == "both sides";
+        assert_eq!(after[0].0 == before[0].0, stays, "{sides}, itself {scales_itself}");
+        for (variant, (after, before)) in after.into_iter().zip(before).enumerate() {
+            let sides_grew = [after.0.0 / before.0.0, after.0.1 / before.0.1];
+            let growth = f64::clamp(factor, sides_grew[0].min(sides_grew[1]), sides_grew[0].max(sides_grew[1]));
+            // The layout moves the grid's start with a side that it stretches.
+            let axes = |tiles: &[f64]| tiles[..4].to_vec();
+            let grew = axes(&after.1).iter().zip(axes(&before.1)).all(|(a, b)| near(*a, growth * b));
+            let case = format!("{drawn} filling {sides}, by {factor}, itself {scales_itself}, variant {variant}");
+            assert!(grew, "{case}: {sides_grew:?}, {:?} to {:?}", before.1, after.1);
+        }
+    }
+}
+
+/// #4286: a matching text's tiles, and those its characters have of their own, grow with its characters, whose box is only
+/// laid out after the edit.
 #[test]
 fn the_tiles_of_a_matching_text_grow_with_it() {
     use figcraft_color::{ImageScaleMode, Paint, PaintKind};
     let mut s = Session::new();
-    let layers = [0, 1000].map(|x| {
+    let tiled = |scale: f64| {
+        let mut image = Paint::image("picture", ImageScaleMode::Tile);
+        if let PaintKind::Image(img) = &mut image.kind {
+            img.scale = scale;
+        }
+        vec![image]
+    };
+    let layers = [(0, 0.5), (1000, 0.25)].map(|(x, own)| {
         let frame = id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 200, "height": 200}))["id"]).unwrap();
         let text = id_of(&ex(&mut s, "text.create", json!({"text": "Tiles", "x": x, "y": 0}))["id"]).unwrap();
-        s.doc_mut().unwrap().get_mut(text).unwrap().fills = vec![Paint::image("picture", ImageScaleMode::Tile)];
+        s.doc_mut().unwrap().get_mut(text).unwrap().fills = tiled(1.0);
+        ex(&mut s, "text.style", json!({"id": text, "start": 0, "end": 3, "textFills": ["#0000FF"]}));
+        if let NodeKind::Text(t) = &mut s.doc_mut().unwrap().get_mut(text).unwrap().kind {
+            t.runs[0].style.fills = Some(tiled(own));
+        }
         ex(&mut s, "node.reparent", json!({"ids": [text], "parent": frame}));
         (text, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
     });
@@ -759,9 +832,14 @@ fn the_tiles_of_a_matching_text_grow_with_it() {
     ex(&mut s, "transform.scale", json!({"ids": [layers[0].0], "factor": 2}));
     let look = |id: NodeId| {
         let n = s.doc().unwrap().node(id).unwrap();
-        let PaintKind::Image(img) = &n.fills[0].kind else { panic!("no image") };
-        (n.width, img.scale)
+        let own = n.kind.text().unwrap().runs[0].style.fills.as_ref().unwrap();
+        let scales = [&n.fills, own].map(|paints| match &paints[0].kind {
+            PaintKind::Image(img) => img.scale,
+            other => panic!("no image: {other:?}"),
+        });
+        (n.width, scales)
     };
-    assert!(near(look(layers[0].0).1, 2.0));
-    assert_eq!(look(layers[1].0), look(layers[0].0));
+    let [scaled, matching] = layers.map(|(text, _)| look(text));
+    assert_eq!(matching.0, scaled.0);
+    assert_eq!((scaled.1, matching.1), ([2.0, 1.0], [2.0, 0.5]));
 }

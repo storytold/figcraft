@@ -163,7 +163,7 @@ pub struct VariantEdit<'a> {
     /// paragraphs), even all of them: what lies over them ([`TEXT_RANGES`]) stays its own.
     pub ranged: bool,
     /// The Scale tool scaled the layers so: the tiles of each counterpart grow as it does.
-    pub scaled: Option<Scaling<'a>>,
+    pub scaled: Option<&'a Scaling>,
 }
 
 /// Link layer `id` to style `sid` for `field` (`None`: unlink it) as the command did; `applied`
