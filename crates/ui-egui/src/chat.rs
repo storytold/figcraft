@@ -19,12 +19,12 @@ use craft_agent::Status as CliStatus;
 use egui::{Align, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_agent::bridge::{self, Bridge};
 use figcraft_agent::config::Reasoning;
-use figcraft_agent::{AGENT_NAME, AgentsFile, ApiKind, ChatEvent, PRESETS, Provider, SUBSCRIPTIONS, Usage, Worker};
+use figcraft_agent::{AGENT_NAME, AgentsFile, ApiKind, ChatEvent, PRESETS, Provider, SUBSCRIPTIONS, StepSummary, StepTitle, Usage, Worker};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::control::{ControlReply, ControlRequest, RequestGate, RequestState};
-use crate::i18n::{tr, trf};
+use crate::i18n::{tr, trf, trn};
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{self, PAD};
 use crate::{FigApp, a11y, icons};
@@ -39,7 +39,21 @@ pub enum Entry {
     Assistant(String),
     Tool {
         title: String,
+        /// Structured step title captured with tool arguments so rendering translates it on demand.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_title: Option<StepTitle>,
+        /// Legacy human-readable label fallback from older saved chats.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        label: String,
+        /// Plain-text summary fallback for older saved chats and older builds.
+        #[serde(default)]
         summary: String,
+        /// Structured tool-result summary so rendering translates it on demand.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_summary: Option<StepSummary>,
+        /// Raw command and output kept for the expandable Details view.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        raw: String,
         state: ToolState,
         /// The layers this step added or changed (its own changes, not the layers around them).
         #[serde(default)]
@@ -336,7 +350,7 @@ pub struct Chat {
     /// can come back to the same number after the person undid a step and made one of their own.
     answer_doc: Option<(usize, Arc<figcraft_doc::Document>)>,
     /// When the turn started and the tokens used before it, for the line under the answer.
-    turn_started: Option<std::time::Instant>,
+    pub(crate) turn_started: Option<std::time::Instant>,
     usage_before: Usage,
     /// Layers named with @ in the composer, going with the next request beside the selection.
     pub(crate) mentioned: Vec<(LayerRef, icons::Icon)>,
@@ -446,6 +460,9 @@ pub struct Chat {
     mixed: bool,
     /// The conversation on screen, when it is not the document's first one (`<slug>-<time>`).
     conv_key: Option<String>,
+    /// Incremented whenever the active conversation is replaced or cleared, so per-row UI state
+    /// (collapsed tool groups and raw Details disclosures) cannot bleed across conversations.
+    conv_generation: u64,
     /// The document's conversations, listed when the history menu opens.
     pub(crate) past: Vec<PastChat>,
     /// The window drawing the panel is in Developer Mode: the agent reads the design and never
@@ -544,28 +561,82 @@ impl Chat {
                 let title = if name == "run_command" || name == figcraft_agent::readonly::READ_TOOL {
                     args.get("command").and_then(Value::as_str).unwrap_or(name.as_str()).to_string()
                 } else {
-                    name
+                    name.clone()
                 };
+                let step_title = Some(figcraft_agent::step_title(&name, Some(&args)));
                 // An empty answer placeholder before the first tool is not a message.
                 if matches!(self.entries.last(), Some(Entry::Assistant(t)) if t.trim().is_empty()) {
                     self.entries.pop();
                 }
-                self.entries.push(Entry::Tool { title, summary: String::new(), state: ToolState::Running, layers: Vec::new() });
+                self.entries.push(Entry::Tool {
+                    title,
+                    step_title,
+                    label: String::new(),
+                    summary: String::new(),
+                    step_summary: None,
+                    raw: String::new(),
+                    state: ToolState::Running,
+                    layers: Vec::new(),
+                });
             }
-            ChatEvent::ToolEnd { ok, title, text, .. } => {
+            ChatEvent::ToolEnd { ok, name, title, text, summary, .. } => {
+                let is_canonical_id = |s: &str| !s.is_empty() && !s.chars().any(char::is_whitespace);
                 let state = if ok { ToolState::Ok } else { ToolState::Failed };
                 let running = self.entries.iter().rposition(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }));
+                let canonical = match running.and_then(|i| self.entries.get(i)) {
+                    Some(Entry::Tool { title: existing, .. })
+                        if is_canonical_id(existing) && *existing != "run_command" && *existing != figcraft_agent::readonly::READ_TOOL =>
+                    {
+                        existing.clone()
+                    }
+                    _ if is_canonical_id(&title) => title.clone(),
+                    _ if is_canonical_id(&name) => name.clone(),
+                    _ => title.clone(),
+                };
+                let parsed = summary.unwrap_or_else(|| figcraft_agent::step_summary(&canonical, &text, ok));
+                let summary_fallback = parsed.to_english();
+                let raw_text = figcraft_agent::format_raw_details(&canonical, &text, figcraft_agent::RAW_DETAILS_MAX_BYTES);
                 if let Some(i) = running
-                    && let Some(Entry::Tool { state: s, summary, title: t, .. }) = self.entries.get_mut(i)
+                    && let Some(Entry::Tool { state: s, summary, step_summary, raw, title: t, step_title, label, .. }) = self.entries.get_mut(i)
                 {
                     *s = state;
-                    *summary = text;
+                    *summary = summary_fallback;
+                    *step_summary = Some(parsed.clone());
+                    *raw = raw_text;
+                    *t = canonical;
                     if !title.is_empty() {
-                        *t = title;
+                        let end_title = figcraft_agent::step_title(&title, None);
+                        let should_update = match (step_title.as_ref(), &end_title) {
+                            (None, _) => true,
+                            (Some(StepTitle::Raw(_)), _) => !matches!(end_title, StepTitle::Raw(_)),
+                            (Some(StepTitle::LoadedSkill), StepTitle::LoadedSkillNamed(_)) => true,
+                            (Some(StepTitle::DesignSystemRead), StepTitle::DesignSystemCreate | StepTitle::DesignSystemSkip) => true,
+                            (Some(StepTitle::TookScreenshot), StepTitle::CheckingResult) => true,
+                            _ => false,
+                        };
+                        if should_update {
+                            *step_title = Some(end_title);
+                            label.clear();
+                        }
+                    }
+                    if ok && let Some(st) = step_title.take() {
+                        *step_title = Some(st.for_outcome(&parsed));
                     }
                     self.last_ended = Some(i);
                 } else {
-                    self.entries.push(Entry::Tool { title, summary: text, state, layers: Vec::new() });
+                    let title_source = if title.is_empty() { canonical.as_str() } else { title.as_str() };
+                    let base_title = figcraft_agent::step_title(title_source, None);
+                    let step_title = Some(if ok { base_title.for_outcome(&parsed) } else { base_title });
+                    self.entries.push(Entry::Tool {
+                        title: canonical,
+                        step_title,
+                        label: String::new(),
+                        summary: summary_fallback,
+                        step_summary: Some(parsed),
+                        raw: raw_text,
+                        state,
+                        layers: Vec::new(),
+                    });
                     self.last_ended = Some(self.entries.len() - 1);
                 }
             }
@@ -652,6 +723,7 @@ impl Chat {
     }
 
     fn clear_conversation(&mut self) {
+        self.conv_generation = self.conv_generation.wrapping_add(1);
         self.entries.clear();
         self.approvals.clear();
         self.reset_turn();
@@ -816,6 +888,7 @@ impl Chat {
     pub(crate) fn switch_conversation(&mut self, key: String) {
         self.save_entries();
         self.park_queue();
+        self.conv_generation = self.conv_generation.wrapping_add(1);
         self.conv_key = (Some(&key) != self.doc_key.as_ref()).then_some(key.clone());
         if let Some(path) = self.current_path() {
             let _ = figcraft_agent::config::write_private(&path, key.as_bytes());
@@ -904,6 +977,7 @@ impl Chat {
         }
         self.save_entries();
         self.park_queue();
+        self.conv_generation = self.conv_generation.wrapping_add(1);
         self.doc_key = key;
         // The document may have moved on to a newer conversation.
         self.conv_key = self
@@ -1648,6 +1722,20 @@ impl Chat {
         let tools_scope = ui.scope_id();
         let cache_id = tools_scope.with("chat_entry_heights");
         let md_cache_id = tools_scope.with("chat_markdown_cache");
+        let focus_id = tools_scope.with("chat_focus");
+        let disclosures_id = tools_scope.with("chat_disclosures");
+        let gen_id = tools_scope.with("chat_conv_generation");
+        let switched = ui.data(|d| d.get_temp::<u64>(gen_id)).is_some_and(|g| g != self.conv_generation);
+        ui.data_mut(|d| d.insert_temp(gen_id, self.conv_generation));
+        if switched {
+            ui.data_mut(|d| {
+                d.remove_temp::<ChatHeightCache>(cache_id);
+                d.remove_temp::<ChatMarkdownCache>(md_cache_id);
+                d.remove_temp::<ChatDisclosures>(disclosures_id);
+            });
+            crate::controls::VirtualFocusPass::reset(ui, focus_id);
+        }
+        let mut disclosures = ui.data_mut(|d| d.remove_temp::<ChatDisclosures>(disclosures_id)).unwrap_or_default();
         let mut cache = ui
             .data_mut(|d| d.remove_temp::<ChatHeightCache>(cache_id))
             .filter(|c| c.width_bits == width_bits && c.ppp_bits == ppp_bits && c.font_rev.as_ref() == Some(&font_rev))
@@ -1688,13 +1776,13 @@ impl Chat {
             let next = blocks[fb + 1..].iter().position(|&(_, _, f, _)| f).map(|off| fb + 1 + off);
             (Some(fb), prev, next)
         };
-        let mut focus = crate::controls::VirtualFocusPass::begin(ui, tools_scope.with("chat_focus"));
+        let mut focus = crate::controls::VirtualFocusPass::begin(ui, focus_id);
         let (mut focused_block, mut prev_of_focused, mut next_of_focused) = compute_neighbors(focus.focused_row());
         for (block_idx, &(i, next_i, _, has_user_before)) in blocks.iter().enumerate() {
             let entry_ctx = EntryContext { tools_scope, i, next_i, last_user, last_changes, has_user_before };
             let entry_id = entry_ctx.entry_id();
             let streaming = self.running && matches!(self.entries[i], Entry::Assistant(_)) && next_i == self.entries.len();
-            let fp = (!streaming).then(|| self.entry_fingerprint(ui, entry_ctx));
+            let fp = (!streaming).then(|| self.entry_fingerprint(&disclosures, entry_ctx));
             let keep_for_focus = focus.needs_exact_row(i)
                 || (!accessible
                     && (Some(block_idx) == first_focusable
@@ -1715,7 +1803,8 @@ impl Chat {
                     let start_candidate = focus.begin_row(ui);
                     let (_, rect) = ui.allocate_space(vec2(width, (delta - item_spacing_y).max(0.0)));
                     if accessible {
-                        self.offscreen_entry_a11y(ui, entry_ctx, fp, rect, &mut md_cache, action);
+                        let mut caches = EntryCaches { md: &mut md_cache, disclosures: &mut disclosures };
+                        self.offscreen_entry_a11y(ui, entry_ctx, fp, rect, &mut caches, action);
                         if focus.end_placeholder_row(ui, i, start_candidate, rect) {
                             (focused_block, prev_of_focused, next_of_focused) = compute_neighbors(focus.focused_row());
                         }
@@ -1729,7 +1818,7 @@ impl Chat {
                 .scope_builder(egui::UiBuilder::new().scope_id(entry_id), |ui| match &self.entries[i] {
                     Entry::Tool { .. } => {
                         // Consecutive tool calls read as one line of work, opened on demand.
-                        if let Some(layers) = tool_group(ui, tools_scope, entry_id, t, i, &self.entries[i..next_i]) {
+                        if let Some(layers) = tool_group(ui, &mut disclosures, entry_id, t, i, &self.entries[i..next_i]) {
                             *action = Some(Action::ShowLayers(layers));
                         }
                         8.0
@@ -1803,7 +1892,7 @@ impl Chat {
                         8.0
                     }
                     Entry::Exports { assets, jobs, .. } => {
-                        if exports_card(ui, tools_scope, entry_id, t, &offer_rows(assets, jobs.as_deref()), i) {
+                        if exports_card(ui, &mut disclosures, entry_id, t, &offer_rows(assets, jobs.as_deref()), i) {
                             *action = Some(Action::ExportAssets(i));
                         }
                         6.0
@@ -1843,14 +1932,22 @@ impl Chat {
         focus.finish(ui);
         cache.heights.retain(|&idx, _| idx < self.entries.len());
         md_cache.parsed.retain(|&idx, _| idx < self.entries.len());
+        disclosures.tool_groups.retain(|&idx| idx < self.entries.len());
+        disclosures.tool_raw.retain(|&(start, _)| start < self.entries.len());
+        disclosures.offers.retain(|&idx| idx < self.entries.len());
         ui.data_mut(|d| {
             d.insert_temp(cache_id, cache);
             d.insert_temp(md_cache_id, md_cache);
+            d.insert_temp(disclosures_id, disclosures);
         });
         for (i, a) in self.approvals.iter().enumerate() {
             approval_ui(ui, t, i, a, action);
         }
         if self.running {
+            let base = tr("Working…");
+            let secs = self.turn_started.map_or(0, |t0| t0.elapsed().as_secs());
+            let elapsed = if secs < 60 { trf("{n} s", &[("n", &secs)]) } else { trf("{m} min {s} s", &[("m", &(secs / 60)), ("s", &(secs % 60))]) };
+            let label = if secs >= 2 { format!("{base} · {elapsed}") } else { base.to_string() };
             inset(ui, |ui| {
                 ui.horizontal(|ui| {
                     let side = craft_ui::runtime::env::Env::of(ui).tokens.size.control.md;
@@ -1858,26 +1955,22 @@ impl Chat {
                     if ui.is_rect_visible(rect) {
                         Spinner::new().extent(SpinnerSize::Control).id(id).show_at(ui, rect);
                     }
-                    let resp = ui.caption(RichText::new(tr("Working…")).font(regular(11.0)).color(t.text_secondary));
-                    a11y::status(&resp, tr("Working…"), tr("The agent is working on the canvas"));
+                    let resp = ui.caption(RichText::new(&label).font(regular(11.0)).color(t.text_secondary));
+                    if ui.is_rect_visible(resp.rect) {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                    }
+                    a11y::announce(&resp, &label);
+                    a11y::describe(&resp, tr("The agent is working on the canvas"));
                 });
             });
         }
     }
 
-    fn offscreen_entry_a11y(
-        &self,
-        ui: &Ui,
-        ctx: EntryContext,
-        fp: u64,
-        rect: egui::Rect,
-        md_cache: &mut ChatMarkdownCache,
-        action: &mut Option<Action>,
-    ) {
+    fn offscreen_entry_a11y(&self, ui: &Ui, ctx: EntryContext, fp: u64, rect: egui::Rect, caches: &mut EntryCaches<'_>, action: &mut Option<Action>) {
         let slot = OffscreenSlot::new(ctx.entry_id(), rect);
         match &self.entries[ctx.i] {
             Entry::Tool { .. } => {
-                offscreen_tool_group_a11y(ui, ctx, &self.entries[ctx.i..ctx.next_i], slot, action);
+                offscreen_tool_group_a11y(ui, ctx, &self.entries[ctx.i..ctx.next_i], slot, caches.disclosures, action);
             }
             Entry::User(text) => {
                 offscreen_label(ui, slot.rect, slot.entry_id.with("user-text"), text);
@@ -1892,7 +1985,7 @@ impl Chat {
                 offscreen_refs_a11y(ui, layers, images, skills, slot, action);
             }
             Entry::Assistant(text) => {
-                let parts = md_cache.get_or_parse(ctx.i, Some(fp), text);
+                let parts = caches.md.get_or_parse(ctx.i, Some(fp), text);
                 offscreen_assistant_a11y(ui, text, &parts, slot, action);
             }
             Entry::Note(text) => offscreen_label(ui, slot.rect, slot.entry_id.with("note"), text),
@@ -1908,7 +2001,7 @@ impl Chat {
                 offscreen_changes_a11y(ui, entry, state, slot, action);
             }
             Entry::Exports { assets, jobs, .. } => {
-                offscreen_exports_a11y(ui, ctx, &offer_rows(assets, jobs.as_deref()), slot, action);
+                offscreen_exports_a11y(ui, ctx, &offer_rows(assets, jobs.as_deref()), slot, caches.disclosures, action);
             }
             Entry::Code { language, code } => {
                 let lang_label = if language.is_empty() { tr("Code") } else { language.as_str() };
@@ -1959,24 +2052,33 @@ impl Chat {
         }
     }
 
-    fn entry_fingerprint(&self, ui: &Ui, ctx: EntryContext) -> u64 {
-        let EntryContext { tools_scope, i, next_i, last_user, last_changes, has_user_before } = ctx;
+    fn entry_fingerprint(&self, disclosures: &ChatDisclosures, ctx: EntryContext) -> u64 {
+        let EntryContext { i, next_i, last_user, last_changes, has_user_before, .. } = ctx;
         use std::hash::{Hash as _, Hasher as _};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         match &self.entries[i] {
             Entry::Tool { .. } => {
                 0u8.hash(&mut h);
                 (next_i - i).hash(&mut h);
-                let id = tools_scope.with(("agent-tools", i));
-                let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+                let open = disclosures.tool_groups.contains(&i);
                 open.hash(&mut h);
-                for e in &self.entries[i..next_i] {
-                    if let Entry::Tool { title, summary, state, layers } = e {
+                for (step_idx, e) in self.entries[i..next_i].iter().enumerate() {
+                    if let Entry::Tool { title, step_title, label, summary, step_summary, raw, state, layers } = e {
                         std::mem::discriminant(state).hash(&mut h);
+                        let shown_title = render_step_title(title, step_title.as_ref(), label, step_summary.as_ref(), summary, *state);
+                        shown_title.hash(&mut h);
                         if open {
-                            title.hash(&mut h);
-                            summary.hash(&mut h);
+                            let shown_summary = render_step_summary(title, step_summary.as_ref(), summary, raw, *state);
+                            let shown_raw = if raw.is_empty() && step_summary.is_none() && shown_summary != *summary {
+                                format!("{title}\n{summary}")
+                            } else {
+                                raw.clone()
+                            };
+                            shown_summary.hash(&mut h);
                             layers.len().hash(&mut h);
+                            let show_raw = disclosures.tool_raw.contains(&(i, step_idx));
+                            show_raw.hash(&mut h);
+                            shown_raw.hash(&mut h);
                         }
                     }
                 }
@@ -2021,7 +2123,7 @@ impl Chat {
             }
             Entry::Exports { assets, jobs, .. } => {
                 7u8.hash(&mut h);
-                let open = ui.data(|d| d.get_temp::<bool>(tools_scope.with(("agent-offer-open", i)))).unwrap_or(false);
+                let open = disclosures.offers.contains(&i);
                 open.hash(&mut h);
                 match jobs.as_deref() {
                     Some(jobs) => {
@@ -3070,6 +3172,216 @@ fn code_block(ui: &mut Ui, t: &Tokens, ids: CodeBlockIds, lang: &str, code: &str
     copy
 }
 
+/// Translate a structured tool-step title through the UI string catalog, using neutral
+/// non-completed phrasing while running or when the step failed so rejected operations never
+/// report completed changes.
+pub(crate) fn format_step_title(title: &StepTitle, state: ToolState) -> String {
+    let completed = state == ToolState::Ok;
+    if let Some(s) = format_step_title_item(title, completed) {
+        return s;
+    }
+    format_step_title_action(title, completed)
+}
+
+fn format_step_title_item(title: &StepTitle, completed: bool) -> Option<String> {
+    Some(match title {
+        StepTitle::ReadComments => tr("Read comments").to_string(),
+        StepTitle::AddedComment => if completed { tr("Added comment") } else { tr("Add comment") }.to_string(),
+        StepTitle::RepliedToComment => if completed { tr("Replied to comment") } else { tr("Reply to comment") }.to_string(),
+        StepTitle::ResolvedComment => if completed { tr("Resolved comment") } else { tr("Resolve comment") }.to_string(),
+        StepTitle::ReopenedComment => if completed { tr("Reopened comment") } else { tr("Reopen comment") }.to_string(),
+        StepTitle::DeletedComment => if completed { tr("Deleted comment") } else { tr("Delete comment") }.to_string(),
+        StepTitle::CheckedFilteredCommands(query) => {
+            if completed {
+                trf("Checked {query} commands", &[("query", query)])
+            } else {
+                trf("Check {query} commands", &[("query", query)])
+            }
+        }
+        StepTitle::CheckedAvailableCommands => if completed { tr("Checked available commands") } else { tr("Check available commands") }.to_string(),
+        StepTitle::InspectedLayerById(id) => {
+            if completed {
+                trf("Inspected layer #{id}", &[("id", id)])
+            } else {
+                trf("Inspect layer #{id}", &[("id", id)])
+            }
+        }
+        StepTitle::InspectedLayer => if completed { tr("Inspected layer") } else { tr("Inspect layer") }.to_string(),
+        StepTitle::InspectedDocument => if completed { tr("Inspected document") } else { tr("Inspect document") }.to_string(),
+        StepTitle::ReadDesignContext => tr("Read design context").to_string(),
+        StepTitle::ReadDesignDocuments => tr("Read design documents").to_string(),
+        StepTitle::TookScreenshot => if completed { tr("Took screenshot") } else { tr("Take screenshot") }.to_string(),
+        StepTitle::CreatedLayerNamed { kind, name } => {
+            if completed {
+                trf("Created {kind} \"{name}\"", &[("kind", kind), ("name", name)])
+            } else {
+                trf("Create {kind} \"{name}\"", &[("kind", kind), ("name", name)])
+            }
+        }
+        StepTitle::CreatedLayer { kind } => {
+            if completed {
+                trf("Created {kind}", &[("kind", kind)])
+            } else {
+                trf("Create {kind}", &[("kind", kind)])
+            }
+        }
+        StepTitle::UpdatedLayerProperties => if completed { tr("Updated layer properties") } else { tr("Update layer properties") }.to_string(),
+        StepTitle::DeletedLayer => if completed { tr("Deleted layer") } else { tr("Delete layer") }.to_string(),
+        StepTitle::MovedLayer => if completed { tr("Moved layer") } else { tr("Move layer") }.to_string(),
+        _ => return None,
+    })
+}
+
+fn format_step_title_action(title: &StepTitle, completed: bool) -> String {
+    match title {
+        StepTitle::BatchCommands(1) => tr("Batch (1 command)").to_string(),
+        StepTitle::BatchCommands(n) => trf("Batch ({count} commands)", &[("count", n)]),
+        StepTitle::Batch => tr("Batch commands").to_string(),
+        StepTitle::ListedAvailableFonts => if completed { tr("Listed available fonts") } else { tr("List available fonts") }.to_string(),
+        StepTitle::ReadStyles => tr("Read styles").to_string(),
+        StepTitle::ReadVariables => tr("Read variables").to_string(),
+        StepTitle::SwitchedPage => if completed { tr("Switched page") } else { tr("Switch page") }.to_string(),
+        StepTitle::AddedPage => if completed { tr("Added page") } else { tr("Add page") }.to_string(),
+        StepTitle::RanDesignAudit => if completed { tr("Ran design audit") } else { tr("Run design audit") }.to_string(),
+        StepTitle::AppliedDesignFixes => if completed { tr("Applied design fixes") } else { tr("Apply design fixes") }.to_string(),
+        StepTitle::PreviewedDesignFixes => if completed { tr("Previewed design fixes") } else { tr("Preview design fixes") }.to_string(),
+        StepTitle::DesignFixes => tr("Design fixes").to_string(),
+        StepTitle::UpdatedDesignReviewSettings => {
+            if completed { tr("Updated design review settings") } else { tr("Update design review settings") }.to_string()
+        }
+        StepTitle::UndidChange => if completed { tr("Undid change") } else { tr("Undo") }.to_string(),
+        StepTitle::RedidChange => if completed { tr("Redid change") } else { tr("Redo") }.to_string(),
+        StepTitle::Undo => tr("Undo").to_string(),
+        StepTitle::Redo => tr("Redo").to_string(),
+        StepTitle::CheckingResult => tr("Checking the result").to_string(),
+        StepTitle::ExportedSelection => if completed { tr("Exported selection") } else { tr("Export selection") }.to_string(),
+        StepTitle::ExportedAssets => if completed { tr("Exported assets") } else { tr("Export assets") }.to_string(),
+        StepTitle::ListedAssets => if completed { tr("Listed assets") } else { tr("List assets") }.to_string(),
+        StepTitle::LoadedSkillNamed(name) => {
+            if completed {
+                trf("Loaded skill \"{name}\"", &[("name", name)])
+            } else {
+                trf("Load skill \"{name}\"", &[("name", name)])
+            }
+        }
+        StepTitle::LoadedSkill => if completed { tr("Loaded skill") } else { tr("Load skill") }.to_string(),
+        StepTitle::DesignSystemSkip => tr("Design system: keep whether this file goes without one").to_string(),
+        StepTitle::DesignSystemCreate => tr("Design system: make the 00 · Design System page").to_string(),
+        StepTitle::DesignSystemRead => tr("Design system: read the 00 · Design System page").to_string(),
+        StepTitle::Raw(s) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+/// Translate a structured tool-result summary through the UI string catalog.
+pub(crate) fn format_step_summary(summary: &StepSummary) -> String {
+    match summary {
+        StepSummary::Empty => String::new(),
+        StepSummary::BatchOutcomes { succeeded: 0, failed: 0 } => tr("No commands").to_string(),
+        StepSummary::BatchOutcomes { succeeded: 1, failed: 0 } => tr("1 command succeeded").to_string(),
+        StepSummary::BatchOutcomes { succeeded, failed: 0 } => trf("{count} commands succeeded", &[("count", succeeded)]),
+        StepSummary::BatchOutcomes { succeeded: 0, failed: 1 } => tr("1 command failed").to_string(),
+        StepSummary::BatchOutcomes { succeeded: 0, failed } => trf("{count} commands failed", &[("count", failed)]),
+        StepSummary::BatchOutcomes { succeeded, failed } => {
+            trf("{succeeded} succeeded, {failed} failed", &[("succeeded", succeeded), ("failed", failed)])
+        }
+        StepSummary::Commands(0) => tr("No commands").to_string(),
+        StepSummary::Commands(1) => tr("1 command").to_string(),
+        StepSummary::Commands(n) => trf("{count} commands", &[("count", n)]),
+        StepSummary::DesignFixesPreview(0) => tr("No fixes to apply").to_string(),
+        StepSummary::DesignFixesPreview(1) => tr("1 fix previewed").to_string(),
+        StepSummary::DesignFixesPreview(n) => trf("{count} fixes previewed", &[("count", n)]),
+        StepSummary::DesignFixesApplied(0) => tr("No fixes applied").to_string(),
+        StepSummary::DesignFixesApplied(1) => tr("1 fix applied").to_string(),
+        StepSummary::DesignFixesApplied(n) => trf("{count} fixes applied", &[("count", n)]),
+        StepSummary::DesignFixesTruncated => tr("Review incomplete (layer limit reached)").to_string(),
+        StepSummary::AssetsListed(0) => tr("No assets listed").to_string(),
+        StepSummary::AssetsListed(1) => tr("1 asset listed").to_string(),
+        StepSummary::AssetsListed(n) => trf("{count} assets listed", &[("count", n)]),
+        StepSummary::AssetsExported { written: 0, reused: 0 } => tr("No assets exported").to_string(),
+        StepSummary::AssetsExported { written: 1, reused: 0 } => tr("1 asset exported").to_string(),
+        StepSummary::AssetsExported { written, reused: 0 } => trf("{count} assets exported", &[("count", written)]),
+        StepSummary::AssetsExported { written: 0, reused: 1 } => tr("1 asset already up to date").to_string(),
+        StepSummary::AssetsExported { written: 0, reused } => trf("{count} assets already up to date", &[("count", reused)]),
+        StepSummary::AssetsExported { written, reused } => {
+            trf("{written} exported, {reused} up to date", &[("written", written), ("reused", reused)])
+        }
+        StepSummary::Fonts(0) => tr("No fonts").to_string(),
+        StepSummary::Fonts(1) => tr("1 font").to_string(),
+        StepSummary::Fonts(n) => trf("{count} fonts", &[("count", n)]),
+        StepSummary::Items(0) => tr("No items").to_string(),
+        StepSummary::Items(1) => tr("1 item").to_string(),
+        StepSummary::Items(n) => trf("{count} items", &[("count", n)]),
+        StepSummary::Comments(0) => tr("No comments").to_string(),
+        StepSummary::Comments(1) => tr("1 comment").to_string(),
+        StepSummary::Comments(n) => trf("{count} comments", &[("count", n)]),
+        StepSummary::Screenshot { width, height } => trf("{width}×{height} screenshot", &[("width", width), ("height", height)]),
+        StepSummary::Layer { name, dims, children } => match (dims, *children) {
+            (Some((width, height)), 1) => trf("\"{name}\" ({width}×{height}, 1 child)", &[("name", name), ("width", width), ("height", height)]),
+            (Some((width, height)), c) if c > 1 => {
+                trf("\"{name}\" ({width}×{height}, {count} children)", &[("name", name), ("width", width), ("height", height), ("count", &c)])
+            }
+            (Some((width, height)), _) => trf("\"{name}\" ({width}×{height})", &[("name", name), ("width", width), ("height", height)]),
+            (None, 1) => trf("\"{name}\" (1 child)", &[("name", name)]),
+            (None, c) if c > 1 => trf("\"{name}\" ({count} children)", &[("name", name), ("count", &c)]),
+            _ => format!("\"{name}\""),
+        },
+        StepSummary::StepsCompleted(0) => tr("No steps completed").to_string(),
+        StepSummary::StepsCompleted(1) => tr("1 step completed").to_string(),
+        StepSummary::StepsCompleted(n) => trf("{count} steps completed", &[("count", n)]),
+        StepSummary::Styles(0) => tr("No styles").to_string(),
+        StepSummary::Styles(n) => trn("{n} styles", *n, &[]),
+        StepSummary::Variables(0) => tr("No variables").to_string(),
+        StepSummary::Variables(n) => trn("{n} variables", *n, &[]),
+        StepSummary::Score(score) => trf("Score {score}", &[("score", score)]),
+        StepSummary::LayerId(id) => trf("Layer #{id}", &[("id", id)]),
+        StepSummary::NothingToUndo => tr("Nothing to undo").to_string(),
+        StepSummary::NothingToRedo => tr("Nothing to redo").to_string(),
+        StepSummary::LoadedComments => tr("Loaded comments").to_string(),
+        StepSummary::LoadedLayerDetails => tr("Loaded layer details").to_string(),
+        StepSummary::LoadedFontList => tr("Loaded font list").to_string(),
+        StepSummary::Completed => tr("Completed").to_string(),
+        StepSummary::Text(t) => t.clone(),
+    }
+}
+
+/// Resolve a tool step's display title in the current UI language, falling back to legacy stored
+/// strings for older saved chats.
+pub(crate) fn render_step_title(
+    title: &str,
+    step_title: Option<&StepTitle>,
+    label: &str,
+    step_summary: Option<&StepSummary>,
+    summary: &str,
+    state: ToolState,
+) -> String {
+    if let Some(step_title) = step_title {
+        format_step_title(step_title, state)
+    } else if !label.is_empty() {
+        label.to_string()
+    } else {
+        let base = figcraft_agent::step_title(title, None);
+        let adjusted = if state == ToolState::Ok {
+            if let Some(s) = step_summary { base.for_outcome(s) } else { base.for_outcome(&figcraft_agent::step_summary(title, summary, true)) }
+        } else {
+            base
+        };
+        format_step_title(&adjusted, state)
+    }
+}
+
+/// Resolve a tool step's display summary in the current UI language, falling back to legacy stored
+/// strings for older saved chats.
+fn render_step_summary(title: &str, step_summary: Option<&StepSummary>, summary: &str, raw: &str, state: ToolState) -> String {
+    if let Some(step_summary) = step_summary {
+        format_step_summary(step_summary)
+    } else if raw.is_empty() && (summary.trim_start().starts_with('{') || summary.trim_start().starts_with('[')) {
+        format_step_summary(&figcraft_agent::step_summary(title, summary, state != ToolState::Failed))
+    } else {
+        summary.to_string()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct EntryContext {
     tools_scope: egui::Id,
@@ -3104,6 +3416,18 @@ struct ChatHeightCache {
     ppp_bits: u32,
     font_rev: Option<egui::epaint::text::FontCacheRevision>,
     heights: std::collections::HashMap<usize, (u64, f32)>,
+}
+
+#[derive(Clone, Default)]
+struct ChatDisclosures {
+    tool_groups: std::collections::HashSet<usize>,
+    tool_raw: std::collections::HashSet<(usize, usize)>,
+    offers: std::collections::HashSet<usize>,
+}
+
+struct EntryCaches<'a> {
+    md: &'a mut ChatMarkdownCache,
+    disclosures: &'a mut ChatDisclosures,
 }
 
 #[derive(Clone, Default)]
@@ -3161,29 +3485,69 @@ fn offscreen_disclosure(ui: &Ui, rect: egui::Rect, id: egui::Id, label: &str, op
     resp
 }
 
-fn offscreen_tool_group_a11y(ui: &Ui, ctx: EntryContext, tools: &[Entry], slot: OffscreenSlot, action: &mut Option<Action>) {
-    let state_id = ctx.tools_scope.with(("agent-tools", ctx.i));
-    let mut open = ui.data(|d| d.get_temp::<bool>(state_id)).unwrap_or(false);
+fn offscreen_tool_group_a11y(
+    ui: &Ui,
+    ctx: EntryContext,
+    tools: &[Entry],
+    slot: OffscreenSlot,
+    disclosures: &mut ChatDisclosures,
+    action: &mut Option<Action>,
+) {
+    let mut open = disclosures.tool_groups.contains(&ctx.i);
     let summary = tool_group_summary(tools);
     if offscreen_disclosure(ui, slot.rect, slot.entry_id.with("tool-toggle"), &summary, open).clicked() {
         open = !open;
-        ui.data_mut(|d| d.insert_temp(state_id, open));
+        if open {
+            disclosures.tool_groups.insert(ctx.i);
+        } else {
+            disclosures.tool_groups.remove(&ctx.i);
+        }
     }
     if !open {
         return;
     }
     for (step_idx, e) in tools.iter().enumerate() {
-        let Entry::Tool { title, summary, state, layers } = e else { continue };
+        let Entry::Tool { title, step_title, label, summary, step_summary, raw, state, layers } = e else { continue };
+        let shown_title = render_step_title(title, step_title.as_ref(), label, step_summary.as_ref(), summary, *state);
+        let shown_summary = render_step_summary(title, step_summary.as_ref(), summary, raw, *state);
+        let shown_raw =
+            if raw.is_empty() && step_summary.is_none() && shown_summary != *summary { format!("{title}\n{summary}") } else { raw.clone() };
         let mark = match state {
             ToolState::Running => "…",
             ToolState::Ok => "✓",
             ToolState::Failed => "!",
         };
         offscreen_label(ui, slot.rect, slot.entry_id.with(("tool-state", step_idx)), mark);
-        offscreen_label(ui, slot.rect, slot.entry_id.with(("tool-title", step_idx)), title);
-        if !summary.is_empty() {
-            let shown: String = summary.chars().take(160).collect();
+        offscreen_label(ui, slot.rect, slot.entry_id.with(("tool-title", step_idx)), &shown_title);
+        if !shown_summary.is_empty() {
+            let shown: String = shown_summary.chars().take(160).collect();
             offscreen_label(ui, slot.rect, slot.entry_id.with(("tool-summary", step_idx)), &shown);
+        }
+        if !shown_raw.is_empty() && shown_raw != shown_summary {
+            let raw_key = (ctx.i, step_idx);
+            let mut show_raw = disclosures.tool_raw.contains(&raw_key);
+            let details = tr("Details");
+            let hint = if show_raw { tr("Hide raw tool details") } else { tr("Show raw tool details") };
+            let details_btn = offscreen_disclosure(ui, slot.rect, slot.entry_id.with(("tool-details-toggle", step_idx)), details, show_raw);
+            a11y::describe(&details_btn, hint);
+            if details_btn.clicked() {
+                show_raw = !show_raw;
+                if show_raw {
+                    disclosures.tool_raw.insert(raw_key);
+                } else {
+                    disclosures.tool_raw.remove(&raw_key);
+                }
+            }
+            if show_raw {
+                let raw_resp = ui.interact(slot.rect, slot.entry_id.with(("tool-raw-text", step_idx)), Sense::hover());
+                raw_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MultilineTextInput, ui.is_enabled(), tr("Raw tool details")));
+                ui.ctx().accesskit_node_builder(raw_resp.id, |n| {
+                    n.set_role(egui::accesskit::Role::MultilineTextInput);
+                    n.set_label(tr("Raw tool details"));
+                    n.set_value(shown_raw.as_str());
+                    n.set_read_only();
+                });
+            }
         }
         if !layers.is_empty()
             && offscreen_button(ui, slot.rect, slot.entry_id.with(("tool-layers", step_idx)), &layer_count(layers.len()), true).clicked()
@@ -3252,19 +3616,29 @@ fn offscreen_changes_a11y(ui: &Ui, entry: &Entry, state: ChangesRowState, slot: 
     }
 }
 
-fn offscreen_exports_a11y(ui: &Ui, ctx: EntryContext, rows: &[String], slot: OffscreenSlot, action: &mut Option<Action>) {
+fn offscreen_exports_a11y(
+    ui: &Ui,
+    ctx: EntryContext,
+    rows: &[String],
+    slot: OffscreenSlot,
+    disclosures: &mut ChatDisclosures,
+    action: &mut Option<Action>,
+) {
     let title = if rows.is_empty() { tr("Nothing to export") } else { tr("Ready to export") };
     offscreen_label(ui, slot.rect, slot.entry_id.with("export-title"), title);
     for (idx, line) in rows.iter().take(OFFER_ROWS).enumerate() {
         offscreen_label(ui, slot.rect, slot.entry_id.with(("export-row", idx)), line);
     }
     if rows.len() > OFFER_ROWS {
-        let open_id = ctx.tools_scope.with(("agent-offer-open", ctx.i));
-        let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+        let mut open = disclosures.offers.contains(&ctx.i);
         let more = trf("+{count} more", &[("count", &(rows.len() - OFFER_ROWS))]);
         if offscreen_disclosure(ui, slot.rect, slot.entry_id.with("offer-more"), &more, open).clicked() {
             open = !open;
-            ui.data_mut(|d| d.insert_temp(open_id, open));
+            if open {
+                disclosures.offers.insert(ctx.i);
+            } else {
+                disclosures.offers.remove(&ctx.i);
+            }
         }
         if open {
             for (idx, line) in rows[OFFER_ROWS..].iter().enumerate() {
@@ -3286,7 +3660,9 @@ fn tool_group_summary(tools: &[Entry]) -> String {
     let failed = tools.iter().filter(|e| matches!(e, Entry::Tool { state: ToolState::Failed, .. })).count();
     if running {
         match tools.iter().rev().find_map(|e| match e {
-            Entry::Tool { title, state: ToolState::Running, .. } => Some(title.as_str()),
+            Entry::Tool { title, step_title, label, summary, step_summary, state: ToolState::Running, .. } => {
+                Some(render_step_title(title, step_title.as_ref(), label, step_summary.as_ref(), summary, ToolState::Running))
+            }
             _ => None,
         }) {
             Some(title) => trf("Running {tool}", &[("tool", &title)]),
@@ -3302,12 +3678,11 @@ fn tool_group_summary(tools: &[Entry]) -> String {
 }
 
 /// A run of tool calls as one line ("5 steps"), opened to show each.
-fn tool_group(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Tokens, start: usize, tools: &[Entry]) -> Option<Vec<u64>> {
+fn tool_group(ui: &mut Ui, disclosures: &mut ChatDisclosures, entry_id: egui::Id, t: &Tokens, start: usize, tools: &[Entry]) -> Option<Vec<u64>> {
     let mut show = None;
     let running = tools.iter().any(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }));
     let failed = tools.iter().filter(|e| matches!(e, Entry::Tool { state: ToolState::Failed, .. })).count();
-    let id = tools_scope.with(("agent-tools", start));
-    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let mut open = disclosures.tool_groups.contains(&start);
     inset(ui, |ui| {
         let summary = tool_group_summary(tools);
         let (color, mark) = if running {
@@ -3340,11 +3715,19 @@ fn tool_group(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Tokens
         a11y::disclosure(&resp, &summary, open);
         if resp.clicked() {
             open = !open;
-            ui.data_mut(|d| d.insert_temp(id, open));
+            if open {
+                disclosures.tool_groups.insert(start);
+            } else {
+                disclosures.tool_groups.remove(&start);
+            }
         }
         if open {
             for (step_idx, e) in tools.iter().enumerate() {
-                let Entry::Tool { title, summary, state, layers } = e else { continue };
+                let Entry::Tool { title, step_title, label, summary, step_summary, raw, state, layers } = e else { continue };
+                let shown_title = render_step_title(title, step_title.as_ref(), label, step_summary.as_ref(), summary, *state);
+                let shown_summary = render_step_summary(title, step_summary.as_ref(), summary, raw, *state);
+                let shown_raw =
+                    if raw.is_empty() && step_summary.is_none() && shown_summary != *summary { format!("{title}\n{summary}") } else { raw.clone() };
                 let (c, m) = match state {
                     ToolState::Running => (t.text_secondary, "…"),
                     ToolState::Ok => (t.success, "✓"),
@@ -3355,16 +3738,71 @@ fn tool_group(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Tokens
                     ui.add(crate::controls::Caption::new(RichText::new(m).font(semibold(10.0)).color(c)).id(entry_id.with(("tool-state", step_idx))));
                     ui.vertical(|ui| {
                         ui.add(
-                            crate::controls::Caption::new(RichText::new(title.as_str()).font(egui::FontId::monospace(10.0)).color(t.text))
+                            crate::controls::Caption::new(RichText::new(&shown_title).font(semibold(10.5)).color(t.text))
                                 .id(entry_id.with(("tool-title", step_idx))),
                         );
-                        if !summary.is_empty() {
-                            let shown: String = summary.chars().take(160).collect();
+                        if !shown_summary.is_empty() {
+                            let shown: String = shown_summary.chars().take(160).collect();
+                            let sum_color = if *state == ToolState::Failed { t.text } else { t.text_secondary };
                             ui.add(
-                                crate::controls::Caption::new(RichText::new(shown).font(regular(10.0)).color(t.text_tertiary))
+                                crate::controls::Caption::new(RichText::new(shown).font(regular(10.0)).color(sum_color))
                                     .id(entry_id.with(("tool-summary", step_idx)))
                                     .wrap(),
                             );
+                        }
+                        if !shown_raw.is_empty() && shown_raw != shown_summary {
+                            let raw_key = (start, step_idx);
+                            let mut show_raw = disclosures.tool_raw.contains(&raw_key);
+                            let details = tr("Details");
+                            let toggle_label = format!("{} {details}", if show_raw { "▾" } else { "▸" });
+                            let hint = if show_raw { tr("Hide raw tool details") } else { tr("Show raw tool details") };
+                            let btn = ui.add(
+                                crate::controls::Action::new(RichText::new(toggle_label).font(regular(9.5)).color(t.text_secondary))
+                                    .id(entry_id.with(("tool-details-toggle", step_idx)))
+                                    .small()
+                                    .frame(false),
+                            );
+                            a11y::disclosure(&btn, details, show_raw);
+                            a11y::describe(&btn, hint);
+                            if btn.on_hover_text(hint).clicked() {
+                                show_raw = !show_raw;
+                                if show_raw {
+                                    disclosures.tool_raw.insert(raw_key);
+                                } else {
+                                    disclosures.tool_raw.remove(&raw_key);
+                                }
+                            }
+                            if show_raw {
+                                egui::Frame::NONE
+                                    .fill(t.field)
+                                    .stroke(Stroke::new(1.0, t.border))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::same(6))
+                                    .show(ui, |ui| {
+                                        crate::controls::show_nested_scroll_area(
+                                            ui,
+                                            ("agent-tool-raw-scroll", start, step_idx),
+                                            egui::ScrollArea::both().max_height(160.0).auto_shrink([false, true]),
+                                            [true, true],
+                                            |ui| {
+                                                let mut raw_view = shown_raw.as_str();
+                                                let details_resp = ui.add(
+                                                    egui::TextEdit::multiline(&mut raw_view)
+                                                        .id(entry_id.with(("tool-raw-text", step_idx)))
+                                                        .font(egui::FontId::monospace(9.5))
+                                                        .text_color(t.text)
+                                                        .frame(egui::Frame::NONE)
+                                                        .desired_width(ui.available_width())
+                                                        .desired_rows(1),
+                                                );
+                                                ui.ctx().accesskit_node_builder(details_resp.id, |n| {
+                                                    n.set_label(tr("Raw tool details"));
+                                                    n.set_read_only();
+                                                });
+                                            },
+                                        );
+                                    });
+                            }
                         }
                         if !layers.is_empty()
                             && quiet_button_id(
@@ -3488,7 +3926,7 @@ pub(crate) fn offer_rows(assets: &[figcraft_agent::readonly::OfferedAsset], jobs
 /// Export button that writes them: the first few at once, the rest under a header that opens to
 /// list every one. `true` when Export was clicked. With no files left, it says so and offers no
 /// Export.
-fn exports_card(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Tokens, rows: &[String], n: usize) -> bool {
+fn exports_card(ui: &mut Ui, disclosures: &mut ChatDisclosures, entry_id: egui::Id, t: &Tokens, rows: &[String], n: usize) -> bool {
     let title = if rows.is_empty() { tr("Nothing to export") } else { tr("Ready to export") };
     let mut clicked = false;
     card_inner(ui, t, title, false, |ui| {
@@ -3499,8 +3937,7 @@ fn exports_card(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Toke
             offered_row(ui, t, entry_id.with(("export-row", idx)), line);
         }
         if rows.len() > OFFER_ROWS {
-            let open_id = tools_scope.with(("agent-offer-open", n));
-            let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+            let mut open = disclosures.offers.contains(&n);
             let more = trf("+{count} more", &[("count", &(rows.len() - OFFER_ROWS))]);
             let label = format!("{} {more}", if open { "▾" } else { "▸" });
             let resp = ui.add(
@@ -3512,7 +3949,11 @@ fn exports_card(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Toke
             a11y::disclosure(&resp, &more, open);
             if resp.clicked() {
                 open = !open;
-                ui.data_mut(|d| d.insert_temp(open_id, open));
+                if open {
+                    disclosures.offers.insert(n);
+                } else {
+                    disclosures.offers.remove(&n);
+                }
             }
             if open {
                 crate::controls::show_nested_scroll_area(
@@ -5522,7 +5963,7 @@ mod tests {
         }
         assert!(!labels.contains(&"mockup.png"));
         assert!(!labels.iter().any(|s| ["## ", "**", "`"].iter().any(|&marker| s.contains(marker))));
-        let steps = ["✓", "shape.rectangle", "!", "shape.missing", "…", "load.assets"];
+        let steps = ["✓", "Shape rectangle", "!", "Shape missing", "…", "Load assets"];
         let states: Vec<_> = tree_order_nodes(tree)
             .into_iter()
             .filter(|(_, n)| n.role() == AkRole::Label)
@@ -5554,14 +5995,41 @@ mod tests {
         app.chat.entries = vec![
             Entry::User("First prompt".into()),
             Entry::Assistant("First reply".into()),
-            Entry::Tool { title: "shape.rectangle".into(), summary: "Created header frame 1200x64".into(), state: ToolState::Ok, layers: vec![42] },
-            Entry::Tool { title: "shape.missing".into(), summary: "Layer not found".into(), state: ToolState::Failed, layers: vec![] },
+            Entry::Tool {
+                title: "shape.rectangle".into(),
+                step_title: None,
+                label: String::new(),
+                summary: "Created header frame 1200x64".into(),
+                step_summary: None,
+                raw: String::new(),
+                state: ToolState::Ok,
+                layers: vec![42],
+            },
+            Entry::Tool {
+                title: "shape.missing".into(),
+                step_title: None,
+                label: String::new(),
+                summary: "Layer not found".into(),
+                step_summary: None,
+                raw: String::new(),
+                state: ToolState::Failed,
+                layers: vec![],
+            },
             Entry::Refs {
                 layers: vec![LayerRef { id: 7, name: "Hero Card".into() }],
                 images: vec!["mockup.png".into()],
                 skills: vec!["audit".into()],
             },
-            Entry::Tool { title: "load.assets".into(), summary: String::new(), state: ToolState::Running, layers: vec![] },
+            Entry::Tool {
+                title: "load.assets".into(),
+                step_title: None,
+                label: String::new(),
+                summary: String::new(),
+                step_summary: None,
+                raw: String::new(),
+                state: ToolState::Running,
+                layers: vec![],
+            },
             Entry::Assistant("## Layout summary\n\n- Updated **Header** with `24px` padding\n\n```css\n.header { padding: 24px; }\n```".into()),
             Entry::Changes { layers: vec![99], steps: 1, depth: 1, undone: false, live: false },
             Entry::Exports {
@@ -5587,7 +6055,7 @@ mod tests {
         let initial = tree(frame(None, vec![]).0);
         let toggle = accesskit_button(&initial, group).0;
         let export = accesskit_button(&initial, "Export").0;
-        for id in [toggle, accesskit_button(&initial, "Running load.assets").0] {
+        for id in [toggle, accesskit_button(&initial, "Running Load assets").0] {
             let _ = frame(None, request(id, AkAction::Click));
         }
         let drawn = frame(None, vec![]).0;
@@ -5967,8 +6435,26 @@ mod tests {
                 skills: vec!["spacing".into()],
             },
             Entry::User("First user request text".into()),
-            Entry::Tool { title: "shape.rectangle".into(), summary: "Created hero banner".into(), state: ToolState::Ok, layers: vec![42] },
-            Entry::Tool { title: "shape.missing".into(), summary: "Missing target layer".into(), state: ToolState::Failed, layers: vec![] },
+            Entry::Tool {
+                title: "shape.rectangle".into(),
+                step_title: None,
+                label: String::new(),
+                summary: "Created hero banner".into(),
+                step_summary: None,
+                raw: String::new(),
+                state: ToolState::Ok,
+                layers: vec![42],
+            },
+            Entry::Tool {
+                title: "shape.missing".into(),
+                step_title: None,
+                label: String::new(),
+                summary: "Missing target layer".into(),
+                step_summary: None,
+                raw: String::new(),
+                state: ToolState::Failed,
+                layers: vec![],
+            },
             Entry::Assistant(format!(
                 "## Section Heading\n\nFirst assistant paragraph text.\n\n- Bullet item detail\n\nSecond assistant paragraph text.\n\n```css\n{assistant_code}\n```"
             )),
@@ -6015,11 +6501,11 @@ mod tests {
                 ("user-text-0", accesskit_label_id(tree, "First user request text")),
                 ("tool-toggle", accesskit_button(tree, "2 steps, 1 failed").0),
                 ("tool-state-ok", accesskit_label_id(tree, "✓")),
-                ("tool-title-0", accesskit_label_id(tree, "shape.rectangle")),
+                ("tool-title-0", accesskit_label_id(tree, "Shape rectangle")),
                 ("tool-summary-0", accesskit_label_id(tree, "Created hero banner")),
                 ("tool-layers-0", accesskit_button(tree, "Show 1 layer").0),
                 ("tool-state-fail", accesskit_label_id(tree, "!")),
-                ("tool-title-1", accesskit_label_id(tree, "shape.missing")),
+                ("tool-title-1", accesskit_label_id(tree, "Shape missing")),
                 ("tool-summary-1", accesskit_label_id(tree, "Missing target layer")),
                 ("assistant-heading", accesskit_label_id(tree, "Section Heading")),
                 ("assistant-para-1", accesskit_label_id(tree, "First assistant paragraph text.")),
@@ -6443,5 +6929,327 @@ mod tests {
         let _ = chat_frame(&mut full_app, &full_ctx, full_h, None, vec![]);
         let full_settled = chat_frame(&mut full_app, &full_ctx, full_h, None, vec![]).0;
         assert_nested_export_row_visible(&full_settled, full_h, full_last, full_more, full_export_btn, last_more_label, "full 200pt list -> row 27");
+    }
+
+    #[test]
+    fn virtualized_tool_details_toggle_preserves_node_ids_and_invalidates_height() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, TreeId};
+
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, Tokens::light());
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let payload = (0..12).map(|i| format!("line-{i}: payload value")).collect::<Vec<_>>().join("\n");
+        app.chat.entries = vec![
+            Entry::Tool {
+                title: "get_node".into(),
+                step_title: Some(StepTitle::InspectedLayerById(7)),
+                label: String::new(),
+                summary: "\"Hero\" (100×50)".into(),
+                step_summary: Some(StepSummary::Layer { name: "Hero".into(), dims: Some((100, 50)), children: 0 }),
+                raw: format!("get_node\n{payload}"),
+                state: ToolState::Ok,
+                layers: Vec::new(),
+            },
+            Entry::Assistant("Following reply anchor.".into()),
+        ];
+        for i in 0..30 {
+            app.chat.entries.push(Entry::Assistant(format!("Filler reply {i}.\nSecond filler line {i}.")));
+        }
+
+        let mut frame = |height, offset, events| chat_frame(&mut app, &ctx, height, offset, events).0;
+        let click = |id| {
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: AkAction::Click,
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                data: None,
+            })]
+        };
+
+        let _ = frame(600.0, Some(0.0), vec![]);
+        let t0 = frame(600.0, Some(0.0), vec![]).platform_output.accesskit_update.expect("collapsed tree");
+        let group_id = accesskit_button(&t0, "1 step").0;
+        let _ = frame(600.0, Some(0.0), click(group_id));
+        let _ = frame(600.0, Some(0.0), vec![]);
+        let closed_out = frame(600.0, Some(0.0), vec![]);
+        let closed_tree = closed_out.platform_output.accesskit_update.expect("expanded group tree");
+        let details_id = accesskit_button(&closed_tree, "Details").0;
+        let anchor_id = accesskit_label_id(&closed_tree, "Following reply anchor.");
+        let anchor_y_before = accesskit_node_rect(&closed_tree, anchor_id).min.y;
+
+        // Opening Details on-screen must invalidate the cached virtualized height and push the next entry down.
+        let _ = frame(600.0, Some(0.0), click(details_id));
+        let _ = frame(600.0, Some(0.0), vec![]);
+        let open_onscreen = frame(600.0, Some(0.0), vec![]);
+        let open_tree = open_onscreen.platform_output.accesskit_update.expect("open details onscreen tree");
+        let raw_node_id = |tree: &egui::accesskit::TreeUpdate, expected: &str| {
+            tree.nodes
+                .iter()
+                .find_map(|(id, n)| {
+                    (n.role() == egui::accesskit::Role::MultilineTextInput
+                        && n.is_read_only()
+                        && n.label() == Some("Raw tool details")
+                        && n.value() == Some(expected))
+                    .then_some(*id)
+                })
+                .unwrap_or_else(|| panic!("missing read-only Raw tool details node"))
+        };
+        let expected_raw = format!("get_node\n{payload}");
+        let raw_text_id = raw_node_id(&open_tree, &expected_raw);
+        let anchor_y_after = accesskit_node_rect(&open_tree, anchor_id).min.y;
+        assert!(anchor_y_after > anchor_y_before, "opening Details must grow cached height ({anchor_y_before} -> {anchor_y_after})");
+
+        // Scrolling off-screen keeps exact NodeIds for Details disclosure and Raw tool details.
+        let _ = frame(260.0, Some(10_000.0), vec![]);
+        let offscreen = frame(260.0, None, vec![]);
+        assert!(visible_text_span(&offscreen, "Details").is_none());
+        let off_tree = offscreen.platform_output.accesskit_update.expect("offscreen tree");
+        assert_eq!(accesskit_button(&off_tree, "Details").0, details_id);
+        assert_eq!(raw_node_id(&off_tree, &expected_raw), raw_text_id);
+
+        // Clicking Details off-screen toggles it closed, and scrolling back reflects the collapsed height.
+        let _ = frame(260.0, None, click(details_id));
+        let off_closed = frame(260.0, None, vec![]).platform_output.accesskit_update.expect("offscreen closed tree");
+        assert_eq!(accesskit_button(&off_closed, "Details").1.is_expanded(), Some(false));
+        let _ = frame(600.0, Some(0.0), vec![]);
+        let back_tree = frame(600.0, Some(0.0), vec![]).platform_output.accesskit_update.expect("back onscreen tree");
+        assert_eq!(accesskit_button(&back_tree, "Details").0, details_id);
+        let anchor_y_collapsed = accesskit_node_rect(&back_tree, anchor_id).min.y;
+        assert!(
+            (anchor_y_collapsed - anchor_y_before).abs() < 1.0,
+            "closing Details off-screen must restore height ({anchor_y_collapsed} vs {anchor_y_before})"
+        );
+    }
+
+    #[test]
+    fn switching_conversations_bounds_caches_and_collapses_disclosures() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, TreeId};
+
+        let dir = std::env::temp_dir().join(format!("figcraft-chat-switch-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, Tokens::light());
+
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        app.chat.chats_dir = Some(dir.clone());
+        app.chat.doc_key = Some("switch-doc".into());
+
+        let make_entries = |tag: &str, extra_md: usize| {
+            let mut entries = vec![Entry::Tool {
+                title: "get_node".into(),
+                step_title: Some(StepTitle::InspectedLayerById(1)),
+                label: String::new(),
+                summary: format!("{tag} summary"),
+                step_summary: Some(StepSummary::Text(format!("{tag} summary"))),
+                raw: format!("get_node\n{tag} raw line 1\n{tag} raw line 2"),
+                state: ToolState::Ok,
+                layers: Vec::new(),
+            }];
+            for i in 0..extra_md {
+                entries.push(Entry::Assistant(format!("## {tag} heading {i}\n\nBody paragraph {i} with **bold** text.")));
+            }
+            entries
+        };
+
+        app.chat.switch_conversation("conv-a".into());
+        app.chat.entries = make_entries("conv-a", 11);
+        app.chat.save_entries();
+        app.chat.switch_conversation("conv-b".into());
+        app.chat.entries = make_entries("conv-b", 2);
+        app.chat.save_entries();
+        let b_len = app.chat.entries.len();
+
+        let frame = |app: &mut FigApp, events: Vec<egui::Event>| {
+            app.before_input(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 900.0))),
+                time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+                events,
+                ..Default::default()
+            };
+            let mut scope = None;
+            let mut action = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    scope = Some(ui.scope_id());
+                    let t = Tokens::get(ui.ctx());
+                    app.chat.messages(ui, &t, &mut action);
+                });
+            });
+            out.textures_delta.clear();
+            (out, scope.expect("messages scope"))
+        };
+        let click = |id| {
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: AkAction::Click,
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                data: None,
+            })]
+        };
+
+        let mut len_after_2 = 0usize;
+        let mut last_scope = None;
+        for step in 0..8 {
+            let target = if step % 2 == 0 { "conv-a" } else { "conv-b" };
+            app.chat.switch_conversation(target.into());
+            let (out, scope) = frame(&mut app, vec![]);
+            last_scope = Some(scope);
+            let tree = out.platform_output.accesskit_update.expect("switched tree");
+            let group = accesskit_button(&tree, "1 step");
+            assert_eq!(group.1.is_expanded(), Some(false), "step {step} ({target}): tool group must start collapsed");
+            let group_id = group.0;
+
+            let (out, _) = frame(&mut app, click(group_id));
+            let tree = out.platform_output.accesskit_update.expect("after group click");
+            let details = accesskit_button(&tree, "Details");
+            assert_eq!(details.1.is_expanded(), Some(false), "step {step} ({target}): Details must start collapsed");
+            let details_id = details.0;
+
+            let _ = frame(&mut app, click(details_id));
+            let _ = frame(&mut app, vec![]);
+
+            if step == 1 {
+                len_after_2 = ctx.data(|d| d.len());
+            }
+        }
+
+        let len_after_8 = ctx.data(|d| d.len());
+        assert!(len_after_8 <= len_after_2, "ctx.data must stay bounded across conversation switches ({len_after_2} -> {len_after_8})");
+        let scope = last_scope.expect("scope");
+        let (heights_len, md_len) = ctx.data(|d| {
+            let h = d.get_temp::<ChatHeightCache>(scope.with("chat_entry_heights")).map_or(0, |c| c.heights.len());
+            let m = d.get_temp::<ChatMarkdownCache>(scope.with("chat_markdown_cache")).map_or(0, |c| c.parsed.len());
+            (h, m)
+        });
+        assert!(heights_len <= b_len, "height cache holds only active conversation (got {heights_len}, max {b_len})");
+        assert!(md_len <= b_len, "markdown cache holds only active conversation (got {md_len}, max {b_len})");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scroll_into_view_on_deeply_scrolled_raw_details_reveals_drawer_in_tall_tool_group() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, TreeId};
+
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, Tokens::light());
+
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let mut entries = Vec::new();
+        for i in 0..13 {
+            entries.push(Entry::Tool {
+                title: "get_node".into(),
+                step_title: Some(StepTitle::InspectedLayerById(i + 1)),
+                label: String::new(),
+                summary: format!("Earlier step {i} summary text"),
+                step_summary: Some(StepSummary::Text(format!("Earlier step {i} summary text"))),
+                raw: String::new(),
+                state: ToolState::Ok,
+                layers: Vec::new(),
+            });
+        }
+        let payload = (0..60).map(|i| format!("raw-line-{i:02}: detail text")).collect::<Vec<_>>().join("\n");
+        let expected_raw = format!("get_node\n{payload}");
+        let top_line = "raw-line-00: detail text";
+        let bottom_line = "raw-line-59: detail text";
+        entries.push(Entry::Tool {
+            title: "get_node".into(),
+            step_title: Some(StepTitle::InspectedLayerById(99)),
+            label: String::new(),
+            summary: "Final step with long details".into(),
+            step_summary: Some(StepSummary::Text("Final step with long details".into())),
+            raw: expected_raw.clone(),
+            state: ToolState::Ok,
+            layers: Vec::new(),
+        });
+        for i in 0..20 {
+            entries.push(Entry::Assistant(format!("Trailing filler {i}.\nSecond filler line {i}.")));
+        }
+        app.chat.entries = entries;
+
+        let viewport_h = 280.0_f32;
+        let mut frame = |offset, events| chat_frame(&mut app, &ctx, viewport_h, offset, events).0;
+        let action_req =
+            |action, id| vec![egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: TreeId::ROOT, target_node: id, data: None })];
+
+        let _ = frame(Some(0.0), vec![]);
+        let t0 = frame(Some(0.0), vec![]).platform_output.accesskit_update.expect("collapsed tree");
+        let group_id = accesskit_button(&t0, "14 steps").0;
+        let _ = frame(Some(0.0), action_req(AkAction::Click, group_id));
+        let _ = frame(Some(0.0), vec![]);
+        let t1 = frame(Some(0.0), vec![]).platform_output.accesskit_update.expect("expanded group tree");
+        let details_id = accesskit_button(&t1, "Details").0;
+        let _ = frame(Some(0.0), action_req(AkAction::Click, details_id));
+        let _ = frame(Some(0.0), vec![]);
+        let t2 = frame(Some(0.0), vec![]).platform_output.accesskit_update.expect("open details tree");
+        let raw_id = t2
+            .nodes
+            .iter()
+            .find_map(|(id, n)| {
+                (n.role() == egui::accesskit::Role::MultilineTextInput
+                    && n.is_read_only()
+                    && n.label() == Some("Raw tool details")
+                    && n.value() == Some(expected_raw.as_str()))
+                .then_some(*id)
+            })
+            .expect("raw details node");
+
+        // First bring the drawer onscreen and scroll deeply inside the 160-pt nested drawer.
+        let _ = frame(None, action_req(AkAction::ScrollIntoView, details_id));
+        let _ = frame(None, vec![]);
+        let revealed = frame(None, vec![]);
+        let drawer_clip = visible_text_clip_rect(&revealed, top_line).expect("top raw line visible after revealing Details");
+        let hover_pos = drawer_clip.center();
+        let wheel = |dy: f32| {
+            vec![
+                egui::Event::PointerMoved(hover_pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Wheel,
+                    delta: vec2(0.0, dy),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let _ = frame(None, wheel(-1_200.0));
+        let scrolled_inner = frame(None, vec![]);
+        assert!(visible_text_clip_rect(&scrolled_inner, bottom_line).is_some(), "nested drawer must scroll down to bottom line");
+        assert!(visible_text_clip_rect(&scrolled_inner, top_line).is_none(), "top line must be scrolled above the 160pt drawer");
+
+        // Scroll outer chat away to BOTH top (0.0) and bottom (10_000.0), then ScrollIntoView the raw details node.
+        for (label, far_offset) in [("top", 0.0_f32), ("bottom", 10_000.0_f32)] {
+            let _ = frame(Some(far_offset), vec![]);
+            let away = frame(None, vec![]);
+            assert!(visible_text_clip_rect(&away, top_line).is_none(), "{label}: top line offscreen before ScrollIntoView");
+            let _ = frame(None, action_req(AkAction::ScrollIntoView, raw_id));
+            let _ = frame(None, vec![]);
+            let settled = frame(None, vec![]);
+            let clip = visible_text_clip_rect(&settled, top_line)
+                .unwrap_or_else(|| panic!("{label}: ScrollIntoView must reveal top raw line inside viewport"));
+            assert!(clip.height() > 0.0 && clip.height() <= 161.0, "{label}: nested raw details clip must be bounded by 160pt, got {clip:?}");
+            assert!(clip.min.y >= -0.5 && clip.max.y <= viewport_h + 0.5, "{label}: drawer clip must lie within viewport: {clip:?}");
+
+            // Wheel-scrolling away afterwards must not snap back to the drawer.
+            let _ = frame(
+                None,
+                vec![
+                    egui::Event::PointerMoved(pos2(160.0, 20.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        source: egui::MouseWheelSource::Wheel,
+                        delta: vec2(0.0, 1_000.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            let _ = frame(None, vec![]);
+            let after_scroll = frame(None, vec![]);
+            assert!(visible_text_clip_rect(&after_scroll, top_line).is_none(), "{label}: wheel scroll away must not snap back");
+        }
     }
 }
