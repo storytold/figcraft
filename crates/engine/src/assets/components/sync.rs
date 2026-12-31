@@ -1,5 +1,5 @@
 use super::cycles::expansion_layers;
-use super::diff::diff_groups;
+use super::diff::{diff_groups, rebound_groups};
 use super::instances::{Carry, apply_prop, carry_overrides, carry_prop_bindings, copy_group, field_group, follow_variant_resizing, path_map};
 use super::{
     Affine, BTreeMap, BTreeSet, DocError, Document, MAX_DEPTH, Node, NodeGuid, NodeId, NodeKind, SLOT, Sizing, Value, default_instance_name,
@@ -514,7 +514,7 @@ fn fresh_root(
     fresh.name = if renamed { root.name.clone() } else { default_instance_name(doc, component) };
     // Switched to another variant: its own overrides stay where both variants agreed.
     if let Some(prev) = root.source.and_then(|p| doc.node(p)).filter(|p| sibling_variants(doc, p.id, component)) {
-        let differs = diff_groups(prev, comp);
+        let differs = variant_diff_groups(prev, comp);
         root.overrides.retain(|g| g == "name" || !differs.contains(&g.as_str()));
         follow_variant_resizing(&mut fresh.child_layout, &prev.child_layout, &comp.child_layout);
     }
@@ -531,7 +531,10 @@ fn fresh_root(
 /// chain it had before this rebuild (`before`), through layers inside instances in the mains that
 /// place `n`. Matched by name, they carry onto the new main's layers as the instance's own, so a
 /// swap takes what the outer main set once: later rebuilds find layers mirroring the new main.
-/// Geometry and slot content follow the new main; groups the layer overrides itself keep its value.
+/// When an enclosing instance switched between sibling variants, layers inside `n` drop non-text
+/// overrides in groups where the two variants differ (as [`variant_kept`] does) and take placing
+/// overrides from the new variant instead. Geometry and slot content follow the new main; groups
+/// the layer overrides itself keep its value.
 fn take_placing_overrides(
     doc: &mut Document,
     n: NodeId,
@@ -539,10 +542,56 @@ fn take_placing_overrides(
     below: &mut BTreeMap<NodeId, std::sync::Arc<Node>>,
 ) {
     let placing = placing_mains(doc, n);
-    for id in doc.subtree(n).into_iter().filter(|i| *i != n) {
-        let held = before.get(&id).map(|b| held_along(doc, b, &placing)).unwrap_or_default();
-        if let Some(layer) = doc.node_mut(id) {
-            take(layer, &held);
+    let old_outer = before.get(&n).and_then(|o| o.source);
+    let cur_nest = doc.node(n).and_then(|x| x.source);
+    let switched = old_outer.zip(cur_nest).and_then(|(old_src, new_src)| switched_variant_pair(doc, old_src, new_src));
+    if let (Some((old_nest, new_nest)), Some(cur_nest)) = (switched, cur_nest) {
+        let old_by_path: BTreeMap<String, NodeId> = path_map(doc, old_nest, false).into_iter().map(|(id, p)| (p, id)).collect();
+        let old_outer_by_path: Option<BTreeMap<String, NodeId>> =
+            old_outer.filter(|&o| o != old_nest).map(|o| path_map(doc, o, false).into_iter().map(|(id, p)| (p, id)).collect());
+        let cur_paths = path_map(doc, cur_nest, false);
+        let new_by_path: Option<BTreeMap<String, NodeId>> =
+            (new_nest != cur_nest).then(|| path_map(doc, new_nest, false).into_iter().map(|(id, p)| (p, id)).collect());
+        for id in doc.subtree(n).into_iter().filter(|i| *i != n) {
+            let cur_src = doc.node(id).and_then(|l| l.source);
+            let path = cur_src.and_then(|s| cur_paths.get(&s));
+            let old_src = path.and_then(|p| old_by_path.get(p)).copied();
+            let new_src = match &new_by_path {
+                Some(by_path) => path.and_then(|p| by_path.get(p)).copied(),
+                None => cur_src,
+            };
+            if let (Some(from_id), Some(to_id)) = (old_src, new_src)
+                && let (Some(from), Some(to), Some(layer_ref)) = (doc.node(from_id), doc.node(to_id), doc.node(id))
+            {
+                let differs = variant_diff_groups(from, to);
+                let enclosing = old_outer_by_path
+                    .as_ref()
+                    .and_then(|by_path| path.and_then(|p| by_path.get(p)).copied())
+                    .map(|outer_src| overrides_above(doc, outer_src, from_id))
+                    .unwrap_or_default();
+                let drop_groups: Vec<&'static str> = if matches!(layer_ref.kind, NodeKind::Text(_)) {
+                    let own_diff = variant_diff_groups(layer_ref, from);
+                    differs.into_iter().filter(|g| *g != "characters" && !enclosing.contains(*g) && !own_diff.contains(g)).collect()
+                } else {
+                    differs.into_iter().filter(|g| !enclosing.contains(*g)).collect()
+                };
+                if !drop_groups.is_empty()
+                    && let Some(layer) = doc.node_mut(id)
+                {
+                    layer.overrides.retain(|g| !drop_groups.contains(&g.as_str()));
+                }
+            }
+            let held = doc.node(id).map(|l| held_along(doc, l, &placing)).unwrap_or_default();
+            if let Some(layer) = doc.node_mut(id) {
+                take(layer, &held);
+            }
+        }
+    } else {
+        for id in doc.subtree(n).into_iter().filter(|i| *i != n) {
+            let held = before.get(&id).map(|b| held_along(doc, b, &placing)).unwrap_or_default();
+            if let Some(layer) = doc.node_mut(id) {
+                take(layer, &held);
+            }
         }
     }
     for layer in below.values_mut() {
@@ -551,6 +600,56 @@ fn take_placing_overrides(
             take(std::sync::Arc::make_mut(layer), &held);
         }
     }
+}
+
+/// Non-geometry/non-slot override groups authored by enclosing mains strictly above `stop` along
+/// `start`'s `source` chain.
+fn overrides_above(doc: &Document, start: NodeId, stop: NodeId) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut cur = Some(start);
+    for _ in 0..=MAX_DEPTH {
+        let Some(id) = cur.filter(|&id| id != stop) else { break };
+        let Some(s) = doc.node(id) else { break };
+        if !inside_instance(doc, s.id) {
+            break;
+        }
+        for g in s.overrides.iter().filter(|g| !matches!(g.as_str(), "size" | "position" | SLOT)) {
+            out.insert(g.clone());
+        }
+        cur = s.source;
+    }
+    out
+}
+
+/// When nested instance source `old_src` and `new_src` belong to two sibling variants (directly or
+/// along their non-component `source` chains), return that `(old_variant_layer, new_variant_layer)`
+/// pair.
+fn switched_variant_pair(doc: &Document, old_src: NodeId, new_src: NodeId) -> Option<(NodeId, NodeId)> {
+    if old_src == new_src {
+        return None;
+    }
+    let chain = |start: NodeId| {
+        let mut out = Vec::new();
+        let mut cur = Some(start);
+        for _ in 0..=MAX_DEPTH {
+            let Some(s) = cur.and_then(|id| doc.node(id)).filter(|s| !matches!(s.kind, NodeKind::Component { .. })) else { break };
+            if let Some(owner) = owning_component(doc, s.id) {
+                out.push((s.id, owner));
+            }
+            cur = s.source;
+        }
+        out
+    };
+    let old_chain = chain(old_src);
+    let new_chain = chain(new_src);
+    for &(a, oa) in &old_chain {
+        for &(b, ob) in &new_chain {
+            if sibling_variants(doc, oa, ob) {
+                return Some((a, b));
+            }
+        }
+    }
+    None
 }
 
 /// The mains placing nested instance `n`: those of the layers it mirrors, outward.
@@ -661,6 +760,27 @@ fn sibling_variants(doc: &Document, a: NodeId, b: NodeId) -> bool {
     a != b && variant_set(doc, a).is_some_and(|s| variant_set(doc, b) == Some(s))
 }
 
+/// Property groups in which two sibling variants' counterpart layers differ, by value, style
+/// reference, or variable binding.
+fn variant_diff_groups(from: &Node, to: &Node) -> Vec<&'static str> {
+    let mut differs = diff_groups(from, to);
+    for (changed, g) in [
+        (from.styles.fill != to.styles.fill, "fills"),
+        (from.styles.stroke != to.styles.stroke, "strokes"),
+        (from.styles.effect != to.styles.effect, "effects"),
+    ] {
+        if changed && !differs.contains(&g) {
+            differs.push(g);
+        }
+    }
+    for g in rebound_groups(from, to) {
+        if !differs.contains(&g) {
+            differs.push(g);
+        }
+    }
+    differs
+}
+
 /// Old copy `o` matched by name to main layer `s` of another variant (the instance switched
 /// variants): `o` without the overrides of properties the two variants' layers differ in (`None`
 /// when it keeps them all). Text layers keep every override.
@@ -672,7 +792,7 @@ fn variant_kept(doc: &Document, o: &Node, s: NodeId) -> Option<Node> {
     if !sibling_variants(doc, owning_component(doc, from.id)?, owning_component(doc, s)?) {
         return None;
     }
-    let differs = diff_groups(from, doc.node(s)?);
+    let differs = variant_diff_groups(from, doc.node(s)?);
     let mut m = o.clone();
     m.overrides.retain(|g| !differs.contains(&g.as_str()));
     (m.overrides.len() != o.overrides.len()).then_some(m)

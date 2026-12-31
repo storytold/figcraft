@@ -374,3 +374,297 @@ fn a_slot_the_main_filled_shows_the_swapped_in_mains_content() {
     assert_eq!(names, ["B default"]);
     assert!(!node(&s, content).overrides.contains(SLOT));
 }
+
+fn stroke(s: &Session, id: NodeId) -> String {
+    node(s, id).strokes.first().and_then(|p| p.solid_color()).map(|c| c.to_hex()).unwrap_or_default()
+}
+
+/// Icon component with one rectangle `"Vector"` having `fill` and `stroke`.
+fn colored_icon(s: &mut Session, x: f64, name: &str, fill: &str, stroke: &str) -> NodeId {
+    let f = idv(&ex(s, "frame.create", json!({"x": x, "y": 300, "width": 24, "height": 24, "name": name})));
+    ex(
+        s,
+        "shape.rectangle",
+        json!({"x": 2, "y": 2, "width": 20, "height": 20, "parent": f, "props": {"name": "Vector", "fill": fill, "stroke": stroke, "strokeWeight": 1}}),
+    );
+    idv(&ex(s, "component.create", json!({"ids": [f]})))
+}
+
+/// Navigation component set (`Interaction=Default`, `Interaction=Hover`) with a nested `Icon/home`
+/// instance and a `"Home"` text layer. In `Default` both are gray (`#666666`, inheriting from the
+/// icon unless `override_default_icon` overrides it on the default variant); in `Hover` both are
+/// blue (`#0066FF`) for fill and stroke. Returns `(set, default, hover, folder, def_icon, hov_icon)`.
+fn nav_variant_set(s: &mut Session, override_default_icon: bool) -> (NodeId, NodeId, NodeId, NodeId, NodeId, NodeId) {
+    let base_color = if override_default_icon { "#111111" } else { "#666666" };
+    let home = colored_icon(s, 0.0, "Icon/home", base_color, base_color);
+    let folder = colored_icon(s, 60.0, "Icon/folder", base_color, base_color);
+    let mut variants = Vec::new();
+    let mut icons = Vec::new();
+    for (k, (state, color, set_icon)) in [("Default", "#666666", override_default_icon), ("Hover", "#0066FF", true)].into_iter().enumerate() {
+        let f =
+            idv(&ex(s, "frame.create", json!({"x": k as f64 * 200.0, "y": 0, "width": 120, "height": 40, "name": format!("Interaction={state}")})));
+        let ic = idv(&ex(s, "instance.create", json!({"component": home, "x": 8, "y": 8, "parent": f})));
+        if set_icon {
+            let v = kids(s, ic)[0];
+            ex(s, "node.set", json!({"id": v, "props": {"fill": color, "stroke": color}}));
+        }
+        ex(s, "text.create", json!({"text": "Home", "x": 40, "y": 10, "parent": f, "props": {"name": "Home", "fill": color}}));
+        variants.push(idv(&ex(s, "component.create", json!({"ids": [f]}))));
+        icons.push(ic);
+    }
+    let set = idv(&ex(s, "component.combineVariants", json!({"ids": variants.clone()})));
+    ex(s, "component.addProperty", json!({"id": set, "name": "Icon", "type": "instanceSwap", "default": home, "layer": icons[0]}));
+    ex(s, "component.bindProperty", json!({"layer": icons[1], "property": "Icon"}));
+    (set, variants[0], variants[1], folder, icons[0], icons[1])
+}
+
+#[test]
+fn switching_variants_updates_swapped_nested_icon_colors_consistently() {
+    // #4349: swapping a nested icon to Icon/folder and toggling between Default (gray) and
+    // Interaction=Hover (blue) must keep the swapped icon's fill/stroke in sync with the text
+    // layer in both directions, whether swapped directly or through an instanceSwap property,
+    // and whether Default overrides the icon color or inherits the base icon's gray.
+    for override_default in [false, true] {
+        for by_property in [false, true] {
+            for start_hover in [false, true] {
+                let mut s = Session::new();
+                let (_set, default, hover, folder, def_icon, hov_icon) = nav_variant_set(&mut s, override_default);
+                let start = if start_hover { hover } else { default };
+                let i = idv(&ex(&mut s, "instance.create", json!({"component": start, "x": 0, "y": 500})));
+                let start_icon = if start_hover { hov_icon } else { def_icon };
+                if by_property {
+                    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Icon": folder}}));
+                } else {
+                    let inested = copy_of(&s, i, start_icon);
+                    ex(&mut s, "instance.swap", json!({"ids": [inested], "component": folder}));
+                }
+                healthy(&s);
+
+                // An unrelated override where both variants agree (opacity) must survive toggling.
+                let inested = kids(&s, i)[0];
+                let ivector = kids(&s, inested)[0];
+                ex(&mut s, "node.set", json!({"id": ivector, "props": {"opacity": 0.5}}));
+
+                let check = |s: &Session, want: &str, step: &str| {
+                    let inested = kids(s, i)[0];
+                    let ivector = kids(s, inested)[0];
+                    let itext = kids(s, i)[1];
+                    assert_eq!(
+                        main_of(s, inested),
+                        folder,
+                        "override_default={override_default} by_property={by_property} start_hover={start_hover} {step}: swap stays"
+                    );
+                    assert_eq!(
+                        fill(s, itext),
+                        want,
+                        "override_default={override_default} by_property={by_property} start_hover={start_hover} {step}: text fill"
+                    );
+                    assert_eq!(
+                        fill(s, ivector),
+                        want,
+                        "override_default={override_default} by_property={by_property} start_hover={start_hover} {step}: icon fill"
+                    );
+                    assert_eq!(
+                        stroke(s, ivector),
+                        want,
+                        "override_default={override_default} by_property={by_property} start_hover={start_hover} {step}: icon stroke"
+                    );
+                    assert_eq!(
+                        node(s, ivector).opacity,
+                        0.5,
+                        "override_default={override_default} by_property={by_property} start_hover={start_hover} {step}: agreeing override stays"
+                    );
+                };
+
+                check(&s, if start_hover { "0066FF" } else { "666666" }, "initial");
+                let (first_state, first_color) = if start_hover { ("Default", "666666") } else { ("Hover", "0066FF") };
+                let (second_state, second_color) = if start_hover { ("Hover", "0066FF") } else { ("Default", "666666") };
+
+                ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Interaction": first_state}}));
+                healthy(&s);
+                check(&s, first_color, "after first toggle");
+
+                ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Interaction": second_state}}));
+                healthy(&s);
+                check(&s, second_color, "after second toggle");
+
+                ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Interaction": first_state}}));
+                healthy(&s);
+                check(&s, first_color, "after third toggle");
+
+                // Undo and redo preserve consistency.
+                s.undo().unwrap();
+                healthy(&s);
+                check(&s, second_color, "after undo");
+                s.redo().unwrap();
+                healthy(&s);
+                check(&s, first_color, "after redo");
+            }
+        }
+    }
+}
+
+#[test]
+fn switching_variants_updates_swapped_nested_icon_variable_binding() {
+    // Variant switches also drop and replace fills/strokes bound to different variables on a
+    // swapped nested icon even when both variables resolve to the same colour.
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Colors", "modes": ["Default"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Colors", "name": "Muted", "type": "color", "values": {"Default": "#666666"}}));
+    ex(&mut s, "variable.create", json!({"collection": "Colors", "name": "Accent", "type": "color", "values": {"Default": "#666666"}}));
+    let home = colored_icon(&mut s, 0.0, "Icon/home", "#111111", "#111111");
+    let folder = colored_icon(&mut s, 60.0, "Icon/folder", "#111111", "#111111");
+    let mut variants = Vec::new();
+    let mut icons = Vec::new();
+    for (k, (state, var)) in [("Default", "Muted"), ("Hover", "Accent")].into_iter().enumerate() {
+        let f =
+            idv(&ex(&mut s, "frame.create", json!({"x": k as f64 * 200.0, "y": 0, "width": 120, "height": 40, "name": format!("State={state}")})));
+        let ic = idv(&ex(&mut s, "instance.create", json!({"component": home, "x": 8, "y": 8, "parent": f})));
+        let v = kids(&s, ic)[0];
+        ex(&mut s, "variable.bind", json!({"ids": [v], "field": "fill", "variable": var}));
+        variants.push(idv(&ex(&mut s, "component.create", json!({"ids": [f]}))));
+        icons.push(ic);
+    }
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": variants.clone()})));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 500})));
+    let inested = copy_of(&s, i, icons[0]);
+    ex(&mut s, "instance.swap", json!({"ids": [inested], "component": folder}));
+    healthy(&s);
+
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"State": "Hover"}}));
+    healthy(&s);
+    // Change Accent to blue: the swapped icon on Hover must follow Accent, not Muted.
+    ex(&mut s, "variable.set", json!({"variable": "Accent", "mode": "Default", "value": "#0066FF"}));
+    healthy(&s);
+    let ivector = kids(&s, kids(&s, i)[0])[0];
+    assert_eq!(fill(&s, ivector), "0066FF", "swapped icon bound to Hover's variable");
+}
+
+#[test]
+fn switching_nested_variant_inside_outer_component_updates_swapped_icon() {
+    // Same scenario when the variant instance sits inside an enclosing component (Toolbar -> Nav
+    // -> swapped Icon) and the user toggles Nav between Default and Hover and back.
+    let mut s = Session::new();
+    let (set, _default, _hover, folder, def_icon, _hov_icon) = nav_variant_set(&mut s, true);
+    let bar = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 600, "width": 200, "height": 60, "name": "Toolbar"})));
+    let nav_in_bar = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 10, "y": 10, "parent": bar})));
+    let toolbar = idv(&ex(&mut s, "component.create", json!({"ids": [bar]})));
+    let t = idv(&ex(&mut s, "instance.create", json!({"component": toolbar, "x": 0, "y": 800})));
+    let nav = copy_of(&s, t, nav_in_bar);
+    let icon_in_nav = copy_of(&s, nav, copy_of(&s, nav_in_bar, def_icon));
+    ex(&mut s, "instance.swap", json!({"ids": [icon_in_nav], "component": folder}));
+    healthy(&s);
+
+    ex(&mut s, "instance.setProperties", json!({"ids": [nav], "properties": {"Interaction": "Hover"}}));
+    healthy(&s);
+    let nav = copy_of(&s, t, nav_in_bar);
+    let ivector = kids(&s, kids(&s, nav)[0])[0];
+    assert_eq!(main_of(&s, kids(&s, nav)[0]), folder);
+    assert_eq!(fill(&s, ivector), "0066FF", "Hover updates swapped icon inside outer component");
+    assert_eq!(fill(&s, kids(&s, nav)[1]), "0066FF");
+
+    ex(&mut s, "instance.setProperties", json!({"ids": [nav], "properties": {"Interaction": "Default"}}));
+    healthy(&s);
+    let nav = copy_of(&s, t, nav_in_bar);
+    let ivector = kids(&s, kids(&s, nav)[0])[0];
+    assert_eq!(main_of(&s, kids(&s, nav)[0]), folder);
+    assert_eq!(fill(&s, ivector), "666666", "switching back to Default restores gray");
+    assert_eq!(fill(&s, kids(&s, nav)[1]), "666666");
+}
+
+#[test]
+fn switching_nested_variant_keeps_enclosing_main_override_on_swapped_icon() {
+    // When Toolbar explicitly overrides Nav's icon fill (#FF0000) and opacity (0.5) while leaving
+    // stroke untouched, toggling Nav between Default and Hover preserves Toolbar's fill/opacity on
+    // both unswapped and swapped icons while still updating stroke with the variant.
+    for do_swap in [false, true] {
+        let mut s = Session::new();
+        let (set, _default, _hover, folder, def_icon, _hov_icon) = nav_variant_set(&mut s, true);
+        let bar = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 600, "width": 200, "height": 60, "name": "Toolbar"})));
+        let nav_in_bar = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 10, "y": 10, "parent": bar})));
+        let toolbar = idv(&ex(&mut s, "component.create", json!({"ids": [bar]})));
+        let vec_in_bar = kids(&s, copy_of(&s, nav_in_bar, def_icon))[0];
+        ex(&mut s, "node.set", json!({"id": vec_in_bar, "props": {"fill": "#FF0000", "opacity": 0.5}}));
+
+        let t = idv(&ex(&mut s, "instance.create", json!({"component": toolbar, "x": 0, "y": 800})));
+        let nav = copy_of(&s, t, nav_in_bar);
+        if do_swap {
+            let icon_in_nav = copy_of(&s, nav, copy_of(&s, nav_in_bar, def_icon));
+            ex(&mut s, "instance.swap", json!({"ids": [icon_in_nav], "component": folder}));
+        }
+        healthy(&s);
+
+        let check = |s: &Session, want_stroke: &str, step: &str| {
+            let nav = copy_of(s, t, nav_in_bar);
+            let ivector = kids(s, kids(s, nav)[0])[0];
+            assert_eq!(fill(s, ivector), "FF0000", "do_swap={do_swap} {step}: enclosing Toolbar fill kept");
+            assert_eq!(node(s, ivector).opacity, 0.5, "do_swap={do_swap} {step}: enclosing Toolbar opacity kept");
+            assert_eq!(stroke(s, ivector), want_stroke, "do_swap={do_swap} {step}: variant stroke updates");
+        };
+
+        check(&s, "666666", "initial");
+        ex(&mut s, "instance.setProperties", json!({"ids": [nav], "properties": {"Interaction": "Hover"}}));
+        healthy(&s);
+        check(&s, "0066FF", "hover");
+
+        let nav = copy_of(&s, t, nav_in_bar);
+        ex(&mut s, "instance.setProperties", json!({"ids": [nav], "properties": {"Interaction": "Default"}}));
+        healthy(&s);
+        check(&s, "666666", "back to default");
+    }
+}
+
+#[test]
+fn switching_variants_updates_text_color_inside_swapped_nested_component() {
+    // A text layer inside a swapped nested component updates its variant-inherited fill across
+    // variant toggles while preserving user text edits, and still keeps an explicit user fill
+    // override on that text layer.
+    let badge = |s: &mut Session, x: f64, name: &str| {
+        let f = idv(&ex(s, "frame.create", json!({"x": x, "y": 300, "width": 32, "height": 24, "name": name})));
+        ex(s, "text.create", json!({"text": "1", "x": 4, "y": 4, "parent": f, "props": {"name": "Count", "fill": "#111111"}}));
+        idv(&ex(s, "component.create", json!({"ids": [f]})))
+    };
+    let mut s = Session::new();
+    let badge_a = badge(&mut s, 0.0, "Badge/A");
+    let badge_b = badge(&mut s, 60.0, "Badge/B");
+    let mut variants = Vec::new();
+    let mut badges = Vec::new();
+    for (k, (state, color)) in [("Default", "#666666"), ("Hover", "#0066FF")].into_iter().enumerate() {
+        let f =
+            idv(&ex(&mut s, "frame.create", json!({"x": k as f64 * 200.0, "y": 0, "width": 120, "height": 40, "name": format!("State={state}")})));
+        let b = idv(&ex(&mut s, "instance.create", json!({"component": badge_a, "x": 8, "y": 8, "parent": f})));
+        let count = kids(&s, b)[0];
+        ex(&mut s, "node.set", json!({"id": count, "props": {"fill": color}}));
+        variants.push(idv(&ex(&mut s, "component.create", json!({"ids": [f]}))));
+        badges.push(b);
+    }
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": variants})));
+
+    // Instance 1: user edits characters only -> color follows variant (matches unswapped behavior).
+    let i1 = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 500})));
+    let b1 = copy_of(&s, i1, badges[0]);
+    ex(&mut s, "instance.swap", json!({"ids": [b1], "component": badge_b}));
+    let c1 = kids(&s, b1)[0];
+    ex(&mut s, "text.set", json!({"id": c1, "characters": "9"}));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i1], "properties": {"State": "Hover"}}));
+    healthy(&s);
+    let c1 = kids(&s, kids(&s, i1)[0])[0];
+    assert_eq!(node(&s, c1).kind.text().unwrap().characters, "9");
+    assert_eq!(fill(&s, c1), "0066FF", "variant-inherited text fill updates to Hover");
+    ex(&mut s, "instance.setProperties", json!({"ids": [i1], "properties": {"State": "Default"}}));
+    healthy(&s);
+    let c1 = kids(&s, kids(&s, i1)[0])[0];
+    assert_eq!(node(&s, c1).kind.text().unwrap().characters, "9");
+    assert_eq!(fill(&s, c1), "666666", "variant-inherited text fill returns to Default");
+
+    // Instance 2: user explicitly overrides text fill -> explicit user fill survives variant switch.
+    let i2 = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 200, "y": 500})));
+    let b2 = copy_of(&s, i2, badges[0]);
+    ex(&mut s, "instance.swap", json!({"ids": [b2], "component": badge_b}));
+    let c2 = kids(&s, b2)[0];
+    ex(&mut s, "node.set", json!({"id": c2, "props": {"fill": "#FF00FF"}}));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i2], "properties": {"State": "Hover"}}));
+    healthy(&s);
+    let c2 = kids(&s, kids(&s, i2)[0])[0];
+    assert_eq!(fill(&s, c2), "FF00FF", "explicit user text fill override survives variant switch");
+}
