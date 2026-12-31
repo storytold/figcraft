@@ -124,10 +124,16 @@ impl Variants {
         })
     }
 
-    fn bake(&mut self, doc: &mut Document, source: &str, degrees: f32, limits: Limits) -> Option<String> {
+    fn bake(&mut self, doc: &mut Document, source: &str, degrees: f32, mut limits: Limits) -> Option<String> {
         let data = doc.images.get(source)?;
         let bytes = data.bytes()?;
         let (format, keep_orientation) = self.inspect(source, &bytes)?;
+        if format == Format::Avif {
+            // Only a still needs a decoder. Charge the part not already covered by apply.
+            let store = av1_store(data.width, data.height)?.min(ImageData::MAX_BYTES);
+            self.remaining = self.remaining.checked_sub(store.saturating_sub(limits.max_alloc))?;
+            limits.max_alloc = limits.max_alloc.max(store);
+        }
         let opts = DecodeOptions { keep_orientation, limits };
         let mut image = craft_image_codecs::decode_as_with(format, &bytes, &opts).ok()?;
         if image.dimensions() != (data.width, data.height) {
@@ -159,6 +165,15 @@ impl Variants {
         self.remaining = self.remaining.checked_sub(png.len() as u64)?;
         Some(crate::add_image(doc, png).ok()?.0)
     }
+}
+
+/// The pinned craft-video AV1 decoder (d4d1ef7, decoder.rs::store_fits) budgets padded
+/// 16-bit planes for eight references, one current and three in-flight pictures without
+/// frame threading. Allow 4:4:4 since the image dimensions don't specify subsampling.
+fn av1_store(width: u32, height: u32) -> Option<u64> {
+    let padded = |n: u32| u64::from(n).div_ceil(128) * 128 + 160;
+    craft_video::budget::PictureShape { width: padded(width), height: padded(height), shift_x: 0, shift_y: 0, chroma_planes: 2, bytes_per_sample: 2 }
+        .store_bytes(12)
 }
 
 /// A HEIF file (including AVIF) can have both a decodable primary still and
@@ -270,7 +285,7 @@ mod tests {
 
     // Two AV1 samples made in memory. The primary item indexes the first sample.
     // AVIF §§2, 3 and 6.3, https://aomediacodec.github.io/av1-avif/latest-approved.html
-    fn avif_with_track() -> (Vec<u8>, Vec<u8>) {
+    fn avif_with_track(width: u16, height: u16) -> (Vec<u8>, Vec<u8>) {
         use craft_media::isobmff::{Av1Config, SampleEntry, boxes::boxes};
         use craft_video::av1::{Encoder, EncoderConfig, Frame};
 
@@ -281,11 +296,17 @@ mod tests {
             out
         }
 
-        let mut enc = Encoder::new(EncoderConfig::new(32, 32, 10, 1)).unwrap();
-        let frames =
-            [90, 150].map(|luma| enc.encode(&Frame { y: &[luma; 1024], u: &[90; 256], v: &[170; 256], y_stride: 32, uv_stride: 16 }).unwrap());
+        let mut enc = Encoder::new(EncoderConfig::new(width.into(), height.into(), 10, 1)).unwrap();
+        let stride = usize::from(width);
+        let pixels = stride * usize::from(height);
+        let u = vec![90; pixels / 4];
+        let v = vec![170; pixels / 4];
+        let frames = [90, 150].map(|luma| {
+            let y = vec![luma; pixels];
+            enc.encode(&Frame { y: &y, u: &u, v: &v, y_stride: stride, uv_stride: stride / 2 }).unwrap()
+        });
         let config = enc.av1c();
-        let entry = SampleEntry::av1(Av1Config::parse(&config).unwrap(), 32, 32);
+        let entry = SampleEntry::av1(Av1Config::parse(&config).unwrap(), width, height);
         let mut file = crate::sketch::fixture::image_sequence(&[], entry, frames.each_ref().map(|p| (p.data.as_slice(), p.keyframe)));
         let top = |kind: &[u8; 4]| boxes(&file).map(Result::unwrap).find(|b| b.kind == kind).unwrap();
         let ftyp = top(b"ftyp").payload_range();
@@ -306,7 +327,10 @@ mod tests {
         let mut iinf = vec![0, 0, 0, 0, 0, 1];
         iinf.extend(bx(b"infe", b"\x02\0\0\0\0\x01\0\0av01\0"));
         meta.extend(bx(b"iinf", &iinf));
-        let mut props = bx(b"ispe", &[0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 32]);
+        let mut ispe = vec![0; 4];
+        ispe.extend(u32::from(width).to_be_bytes());
+        ispe.extend(u32::from(height).to_be_bytes());
+        let mut props = bx(b"ispe", &ispe);
         props.extend(bx(b"pixi", &[0, 0, 0, 0, 3, 8, 8, 8]));
         props.extend(bx(b"av1C", &config));
         let mut iprp = bx(b"ipco", &props);
@@ -318,35 +342,59 @@ mod tests {
 
     #[test]
     fn bitmap_hue_keeps_an_avif_sequence_even_with_a_decodable_primary_item() {
-        let (still, track) = avif_with_track();
+        let (still, track) = avif_with_track(32, 32);
         let mut declared = still.clone();
         declared[28..36].copy_from_slice(b"avismsf1");
         let mut animated = declared.clone();
         animated.extend_from_slice(&track);
         let mut unbranded = still.clone();
         unbranded.extend(track);
-        // Give the AV1 decoder room for its reference frames, so a failed decode
-        // cannot masquerade as protecting the animation.
-        let limits = Limits { max_alloc: 16 << 20, max_pixels: 32 * 32, ..Default::default() };
         for (src, convert) in [(still, true), (animated, false), (unbranded, false), (declared, false)] {
-            let opts = DecodeOptions { keep_orientation: false, limits };
-            let decoded = craft_image_codecs::decode_with(&src, &opts).unwrap();
+            // Confirm the primary image decodes even for the three protected containers.
+            let decoded = craft_image_codecs::decode(&src).unwrap();
             assert_eq!(decoded.dimensions(), (32, 32));
             let mut doc = Document::new("AVIF");
             let (key, _, _) = crate::add_image(&mut doc, src.clone()).unwrap();
-            let mut variants = Variants { remaining: 16 << 20, ..Default::default() };
-            let result = variants.bake(&mut doc, &key, 120.0, limits);
+            let mut variants = Variants { remaining: 6 << 20, ..Default::default() };
+            let result = variants.apply(&mut doc, &key, 120.0);
+            let remaining = variants.remaining;
+            assert_eq!(variants.apply(&mut doc, &key, 120.0), result);
+            assert_eq!(variants.remaining, remaining);
             if convert {
                 let png = doc.images[&result.unwrap()].bytes().unwrap();
                 assert_eq!(craft_image_codecs::detect(&png), Some(Format::Png));
+                let adjusted = craft_image_codecs::decode(&png).unwrap();
+                assert_eq!(adjusted.dimensions(), decoded.dimensions());
+                assert!(decoded.sample_normalized(0) > decoded.sample_normalized(1));
+                assert!(adjusted.sample_normalized(1) > adjusted.sample_normalized(0));
+                // One padded store and the PNG fit, but a second decode must be refused.
+                assert_eq!((6 << 20) - remaining, 5_971_968 + png.len() as u64);
+                assert!(variants.apply(&mut doc, &key, 240.0).is_none());
+                let after_failure = variants.remaining;
+                assert!(variants.apply(&mut doc, &key, 240.0).is_none());
+                assert_eq!(variants.remaining, after_failure);
             } else {
                 assert!(result.is_none());
-                assert!(variants.bake(&mut doc, &key, 240.0, limits).is_none());
-                assert_eq!(variants.inspections, 1);
+                assert!(variants.apply(&mut doc, &key, 240.0).is_none());
+                assert_eq!(variants.remaining, remaining);
+                assert_eq!((6 << 20) - remaining, 64 * 1024);
                 assert_eq!(doc.images.len(), 1);
             }
+            assert_eq!(variants.inspections, 1);
             assert_eq!(doc.images[&key].bytes().unwrap().as_slice(), src);
         }
+    }
+
+    #[test]
+    fn bitmap_hue_scales_the_av1_store_with_the_image() {
+        // Even a 4:2:0 store for this frame needs more than 16 MiB.
+        let (still, _) = avif_with_track(640, 480);
+        let mut doc = Document::new("AVIF");
+        let (source, _, _) = crate::add_image(&mut doc, still).unwrap();
+        let key = Variants::default().apply(&mut doc, &source, 120.0).unwrap();
+        let png = doc.images[&key].bytes().unwrap();
+        assert_eq!(craft_image_codecs::detect(&png), Some(Format::Png));
+        assert_eq!(craft_image_codecs::decode(&png).unwrap().dimensions(), (640, 480));
     }
 
     // Lengthen one UTF-16 description in FigCraft's generated Display P3 profile.
@@ -413,26 +461,34 @@ mod tests {
         assert!(read_png_profile(&png, limits, &mut remaining).is_none());
     }
 
-    #[test]
-    fn bitmap_hue_keeps_the_original_when_the_profile_does_not_fit() {
+    fn assert_skipped(src: Vec<u8>, remaining: u64) {
         use figcraft_doc::color::{ImageScaleMode, Paint};
         use figcraft_doc::{Node, NodeKind};
 
-        let (png, _) = large_profile_png();
-        let mut doc = Document::new("No room for ICC");
+        let mut doc = Document::new("No room for hue");
         let page = doc.first_page().unwrap();
-        let (key, _, _) = crate::add_image(&mut doc, png.clone()).unwrap();
+        let (key, _, _) = crate::add_image(&mut doc, src.clone()).unwrap();
         let id = doc.alloc_id();
         let mut node = Node::new(id, NodeKind::Rectangle, "Tiny", 1.0, 1.0);
         node.fills = vec![Paint::image(key.clone(), ImageScaleMode::Fill)];
         doc.insert(node, page, None).unwrap();
         let mut warnings = Warnings::default();
-        // Enough to decode the pixel and store a plain PNG, too little for the ICC profile.
-        let variants = Variants { remaining: 68 * 1024, ..Default::default() };
+        let variants = Variants { remaining, ..Default::default() };
         apply_variants(&mut doc, &[(id, 120.0)], &mut warnings, variants);
         assert!(warnings.seen().any(|w| w.contains("hue") && w.contains("skipped")));
         assert!(used_images(&doc).iter().eq([&key]));
-        assert_eq!(doc.images[&key].bytes().unwrap().as_slice(), png);
+        assert_eq!(doc.images[&key].bytes().unwrap().as_slice(), src);
+    }
+
+    #[test]
+    fn bitmap_hue_keeps_the_original_when_the_profile_does_not_fit() {
+        // Enough to decode the pixel and store a plain PNG, too little for the ICC profile.
+        assert_skipped(large_profile_png().0, 68 * 1024);
+    }
+
+    #[test]
+    fn bitmap_hue_keeps_the_original_when_the_av1_store_does_not_fit() {
+        assert_skipped(avif_with_track(32, 32).0, 1 << 20);
     }
 
     #[test]
