@@ -220,3 +220,29 @@ fn the_font_search_box_leaves_room_for_the_magnifier() {
     let x = shapes_of(&ctx, &mut f).iter().find_map(|c| left(&c.shape)).expect("the hint is painted");
     assert!(x >= FIELD.min.x + 20.0, "hint starts at {x}, field at {}", FIELD.min.x);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn connection_model_search_filters_by_provider_and_commits_only_on_enter() {
+    let ctx = egui::Context::default();
+    let mut models = (0..790).map(|k| format!("other/model-{k}")).collect::<Vec<_>>();
+    models.push("Example/Small".into());
+    let picked = std::cell::RefCell::new(None);
+    let mut draw = |ui: &mut Ui| {
+        if let Some(model) = crate::chat::model_field(ui, "other/model-1", FIELD.width(), &models) {
+            picked.replace(Some(model));
+        }
+    };
+    let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    let chevron = pos2(FIELD.right() - 8.0, FIELD.center().y);
+    click(&ctx, chevron, None, &mut draw);
+    frame(&ctx, vec![Event::Text("missing-provider".into())], &mut draw);
+    frame(&ctx, vec![key(Key::Enter)], &mut draw);
+    assert!(picked.borrow().is_none());
+    frame(&ctx, vec![key(Key::Escape)], &mut draw);
+    click(&ctx, chevron, None, &mut draw);
+    frame(&ctx, vec![Event::Text("EXAMPLE/sm".into())], &mut draw);
+    assert!(picked.borrow().is_none());
+    frame(&ctx, vec![key(Key::Enter)], &mut draw);
+    assert_eq!(picked.borrow().as_deref(), Some("Example/Small"));
+}

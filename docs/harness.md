@@ -367,7 +367,9 @@ Command-line agents (Claude Code, Codex, OpenCode) run their own loop and are no
 - **Anthropic Messages** — `{base}/messages` with `x-api-key` and `anthropic-version: 2023-06-01`.
 
 A provider is ready when it has a base URL and a model id; a subscription is always ready (an
-empty model means the program's default).
+empty model means the program's default). In connection settings, type a model id directly or
+open the Model dropdown and filter by any part of the id, including the provider prefix.
+Enter in the filter picks the first match. Escape dismisses the dropdown without selecting a model.
 
 **Model limits.** On the first request to a connection (dialect, endpoint, key and model), the
 agent reads the selected model's entry from `GET {base}/models`: its context window

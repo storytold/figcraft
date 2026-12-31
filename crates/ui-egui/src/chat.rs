@@ -2259,8 +2259,7 @@ impl Chat {
         }
         field_label(ui, tr("Model"));
         inset(ui, |ui| {
-            let options = p.models.clone();
-            if let Some(v) = widgets::combo_field(ui, ui.scope_id().with("agent-model"), &p.model, width, &options) {
+            if let Some(v) = model_field(ui, &p.model, width, &p.models) {
                 p.model = v.trim().to_string();
                 save = true;
             }
@@ -2312,6 +2311,49 @@ impl Chat {
 }
 
 // ---- Pieces --------------------------------------------------------------------------------
+
+pub(crate) fn model_field(ui: &mut Ui, current: &str, width: f32, models: &[String]) -> Option<String> {
+    let id = ui.scope_id().with("agent-model");
+    let (mut out, resp) = widgets::combo_input(ui, id, current, width, tr("Model"));
+    let search_id = id.with("filter");
+    // Discard the previous query each time the dropdown opens. Keep manual entry independent.
+    if resp.clicked() {
+        ui.data_mut(|d| d.remove::<String>(search_id));
+    }
+    crate::right::menu_popup(&resp).width(width.max(220.0)).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        let saved = ui.data(|d| d.get_temp::<String>(search_id));
+        let opening = saved.is_none();
+        let mut query = saved.unwrap_or_default();
+        let enter = ui.memory(|m| m.has_focus(search_id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), widgets::FIELD_H), Sense::hover());
+        let search = widgets::search_box(ui, field, search_id, &mut query, tr("Filter models"));
+        a11y::text(&search, tr("Filter models"), &query);
+        if opening && !search.has_focus() {
+            search.request_focus();
+        } else {
+            ui.data_mut(|d| d.insert_temp(search_id, query.clone()));
+        }
+        let needle = query.trim().to_lowercase();
+        let mut results = models.iter().filter(|m| needle.is_empty() || m.to_lowercase().contains(&needle)).peekable();
+        if results.peek().is_none() {
+            let message = tr("No matching models");
+            a11y::announce(&ui.label(message), message);
+        }
+        let mut scroll = egui::ScrollArea::vertical().max_height(320.0);
+        if opening || search.changed() {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show(ui, |ui| {
+            for (index, model) in results.enumerate() {
+                if crate::right::menu_check(ui, model == current, model, "") || (enter && index == 0) {
+                    out = Some(model.clone());
+                    ui.close();
+                }
+            }
+        });
+    });
+    out
+}
 
 /// Lay `add` out between the panel's side margins.
 fn inset<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
