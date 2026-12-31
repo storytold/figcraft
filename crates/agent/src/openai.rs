@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_openai_tool_requests_never_send_discarded_gpt6_efforts() {
+    fn direct_openai_tool_requests_honor_none_only_and_responses_only_models() {
         use crate::config::{PRESETS, Reasoning};
         let preset = PRESETS.iter().find(|p| p.name == "OpenAI");
         assert!(preset.is_some(), "OpenAI preset missing");
@@ -359,7 +359,7 @@ mod tests {
         let mut p = Provider::from_preset(preset);
         let messages = vec![Message::user_text("hi")];
         let tools = tool();
-        for model in ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra"] {
+        for model in ["gpt-5.4", "gpt-5.4-mini", "gpt-5.5", "gpt-6-sol", "gpt-6-luna"] {
             p.model = model.into();
             let choices = p.model_thinking_choices(model).to_vec();
             assert_eq!(choices, Reasoning::CHOICES_OFF_ONLY, "{model}");
@@ -368,12 +368,43 @@ mod tests {
                 let effort = payload(&p, "s", &messages, &tools).get("reasoning_effort").and_then(Value::as_str).map(str::to_string);
                 assert!(matches!(effort.as_deref(), None | Some("none")), "{model} {choice:?} sent {effort:?}");
             }
-            p.reasoning = Reasoning::High;
-            assert!(
-                payload(&p, "s", &messages, &tools).get("reasoning_effort").is_none(),
-                "{model} with stale High must omit reasoning_effort on direct OpenAI"
-            );
+            for stale in [Reasoning::Low, Reasoning::Medium, Reasoning::High] {
+                p.reasoning = stale;
+                assert!(
+                    payload(&p, "s", &messages, &tools).get("reasoning_effort").is_none(),
+                    "{model} with stale {stale:?} must omit reasoning_effort on direct OpenAI"
+                );
+            }
         }
+        for model in [
+            "gpt-6.1-terra",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6-astra",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
+            "gpt-5-pro",
+            "gpt-5.4-pro",
+            "gpt-5.3-codex",
+            "o3-pro",
+        ] {
+            p.model = model.into();
+            assert!(p.model_thinking_choices(model).is_empty(), "{model}");
+            for reasoning in Reasoning::CHOICES {
+                p.reasoning = *reasoning;
+                assert!(
+                    payload(&p, "s", &messages, &tools).get("reasoning_effort").is_none(),
+                    "{model} with {reasoning:?} must omit reasoning_effort on direct OpenAI"
+                );
+            }
+        }
+        p.model = "gpt-5.2".into();
+        p.reasoning = Reasoning::High;
+        assert_eq!(payload(&p, "s", &messages, &tools).get("reasoning_effort").and_then(Value::as_str), Some("high"));
+        p.model = "gpt-5-mini".into();
+        assert_eq!(payload(&p, "s", &messages, &tools).get("reasoning_effort").and_then(Value::as_str), Some("high"));
+        p.reasoning = Reasoning::Off;
+        assert!(payload(&p, "s", &messages, &tools).get("reasoning_effort").is_none(), "gpt-5-mini must omit unsupported none");
     }
 
     #[test]

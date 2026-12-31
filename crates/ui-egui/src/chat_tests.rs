@@ -1753,16 +1753,26 @@ fn direct_openai_gpt6_sol_and_luna_only_offer_tool_usable_efforts() {
     assert!(preset.is_some(), "OpenAI preset missing");
     let Some(preset) = preset else { return };
     let mut openai = Provider::from_preset(preset);
-    openai.models = vec!["gpt-6-sol".into(), "gpt-6-luna".into(), "gpt-5.5".into()];
-    openai.model = "gpt-6-sol".into();
+    openai.models = vec!["gpt-5.2".into(), "gpt-5.4".into(), "gpt-5.5".into(), "gpt-6-sol".into(), "gpt-6-luna".into()];
+    openai.model = "gpt-5.4".into();
     openai.reasoning = Reasoning::High;
     let mut u = model_chip_ui(openai);
 
     let label = model_chip_node(&mut u).and_then(|c| c.label().map(str::to_string)).unwrap_or_default();
-    assert!(label.contains("gpt-6-sol") && !label.contains("High"), "direct OpenAI chip should drop stale High: {label:?}");
+    assert!(label.contains("gpt-5.4") && !label.contains("High"), "direct OpenAI chip should drop stale High: {label:?}");
 
     assert_eq!(open_model_chip_menu(&mut u), Ok(()), "open direct OpenAI menu");
-    for model in ["gpt-6-sol", "gpt-6-luna"] {
+    model_chip_press(&mut u, Key::ArrowUp);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "gpt-5.2");
+    model_chip_press(&mut u, Key::ArrowRight);
+    let full_sub = assert_submenu_state(&mut u, "gpt-5.2", true, "gpt-5.2 full submenu");
+    for allowed in ["Auto", "None", "Low", "Medium", "High"] {
+        assert!(full_sub.iter().any(|n| n.label() == Some(allowed)), "gpt-5.2 must offer {allowed}");
+    }
+    model_chip_press(&mut u, Key::Escape);
+    assert_submenu_state(&mut u, "gpt-5.2", false, "Escape from gpt-5.2 submenu");
+
+    for model in ["gpt-5.4", "gpt-5.5", "gpt-6-sol", "gpt-6-luna"] {
         assert!(model_chip_step_to(&mut u, model), "ArrowDown should reach {model}");
         model_chip_press(&mut u, Key::ArrowRight);
         let sub = assert_submenu_state(&mut u, model, true, model);
@@ -1770,9 +1780,9 @@ fn direct_openai_gpt6_sol_and_luna_only_offer_tool_usable_efforts() {
         for banned in ["Low", "Medium", "High"] {
             assert!(!sub.iter().any(|n| n.label() == Some(banned)), "{model} must omit {banned} on direct OpenAI");
         }
-        if model == "gpt-6-sol" {
+        if model != "gpt-6-luna" {
             model_chip_press(&mut u, Key::Escape);
-            assert_submenu_state(&mut u, model, false, "Escape from gpt-6-sol submenu");
+            assert_submenu_state(&mut u, model, false, "Escape from none-only submenu");
         }
     }
 
@@ -1784,6 +1794,40 @@ fn direct_openai_gpt6_sol_and_luna_only_offer_tool_usable_efforts() {
     let tool = json!({"name": "run_command", "description": "d", "inputSchema": {"type": "object"}});
     let body = figcraft_agent::openai::payload(&active, "s", &[Message::user_text("hi")], &[tool]);
     assert_eq!(body.get("reasoning_effort").and_then(serde_json::Value::as_str), Some("none"));
+}
+
+#[test]
+fn direct_openai_responses_only_models_stay_direct_rows_without_submenus() {
+    use egui::Key;
+    use egui::accesskit::{HasPopup, Role};
+    use figcraft_agent::config::{PRESETS, Provider, Reasoning};
+    use figcraft_agent::neutral::Message;
+
+    let preset = PRESETS.iter().find(|p| p.name == "OpenAI");
+    assert!(preset.is_some(), "OpenAI preset missing");
+    let Some(preset) = preset else { return };
+    let models = ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-5.4-pro", "gpt-5.3-codex", "o3-pro"];
+    let mut openai = Provider::from_preset(preset);
+    openai.models = models.iter().map(|s| (*s).to_string()).collect();
+    openai.model = "gpt-6.1-terra".into();
+    openai.reasoning = Reasoning::High;
+    let mut u = model_chip_ui(openai);
+
+    assert_eq!(open_model_chip_menu(&mut u), Ok(()), "open direct OpenAI Responses-only menu");
+    let nodes = model_chip_nodes(&mut u);
+    for model in models {
+        let row = find_menu_item(&nodes, model);
+        assert_eq!(row.map(egui::accesskit::Node::role), Some(Role::MenuItemCheckBox), "{model} must be a direct checkable item");
+        assert_ne!(row.and_then(egui::accesskit::Node::has_popup), Some(HasPopup::Menu), "{model} must not expose a submenu");
+    }
+    assert!(model_chip_step_to(&mut u, "gpt-6.2-sol"), "ArrowDown should reach gpt-6.2-sol");
+    model_chip_press(&mut u, Key::Enter);
+    let active = u.app.chat.agents.active().cloned();
+    assert_eq!(active.as_ref().map(|p| p.model.as_str()), Some("gpt-6.2-sol"));
+    let Some(active) = active else { return };
+    let tool = json!({"name": "run_command", "description": "d", "inputSchema": {"type": "object"}});
+    let body = figcraft_agent::openai::payload(&active, "s", &[Message::user_text("hi")], &[tool]);
+    assert!(body.get("reasoning_effort").is_none(), "Responses-only model must omit reasoning_effort: {body}");
 }
 
 #[test]

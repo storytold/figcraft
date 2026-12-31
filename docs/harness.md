@@ -499,19 +499,27 @@ endpoint's `/models` catalog advertises capabilities — OpenRouter (`supported_
 `reasoning.supported_efforts`), DeepSeek (`effort.supported_levels`), or OpenCode
 (`capabilities.reasoning.effort`) — those entries are authoritative (and an advertised model with
 no `reasoning_effort` support stays a direct item). Otherwise FigCraft falls back to model-id
-heuristics: on direct OpenAI (`api.openai.com`), GPT-6 Sol, Luna and Terra offer only Auto and None
-because Chat Completions function tools require `"none"`; DeepSeek V4 / Flash omit Medium (a
-compatibility alias for High), offering Auto, None, Low and High; Auto, None, Low, Medium and High
-apply to `gpt-5.1+`, non-direct `gpt-6-sol`/`gpt-6.1-terra`, `deepseek-v3.2`, `qwen3`, `kimi-k3`,
-`glm-5`, `gemini-2.5` Flash, and OpenAI-compatible `claude-sonnet-4.6`/`claude-haiku-5*`; Auto, Low,
-Medium and High apply to `o1`/`o3`/`o4-mini`, base `gpt-5`, `gpt-5.*-codex`, `gpt-6.1-sol`,
-`gpt-6.2-astra`, `gpt-oss`, `gemini-2.5-pro`, `gemini-3`, `qwen3.8-max`, and OpenAI-compatible
+heuristics: on direct OpenAI (`api.openai.com` and regional `*.api.openai.com`), `gpt-5.4+`
+(`gpt-5.4`, `gpt-5.5`, etc.), `gpt-6-sol`, and `gpt-6-luna` offer only Auto and None because Chat
+Completions function tools require `"none"`; Responses-API-only and Responses-only-tool models
+(`gpt-6.1-terra`, `gpt-6.1+`/`gpt-6.2+` Sol, `gpt-6*` Astra, `gpt-5*-pro`, `gpt-5*-codex`,
+`o1-pro`, `o3-pro`, and `*-deep-research`) stay direct model items with no effort submenu because
+FigCraft sends turns to `/chat/completions`; and pre-5.4 Chat Completions models (`gpt-5.1`–`5.3`
+with Auto through High; base `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `o1`, `o3`, and `o4-mini` with
+Auto, Low, Medium and High) keep their supported levels. On non-direct OpenAI-compatible gateways,
+DeepSeek V4 / Flash omit Medium (a compatibility alias for High), offering Auto, None, Low and
+High; Auto, None, Low, Medium and High apply to `gpt-5.1+`, `gpt-6-sol`, `gpt-6-luna`,
+`gpt-6.1-terra`, `deepseek-v3.2`, `qwen3`, `kimi-k3`, `glm-5`, `gemini-2.5` Flash, and
+OpenAI-compatible `claude-sonnet-4.6`/`claude-haiku-5*`; Auto, Low, Medium and High apply to
+`o1`/`o3`/`o4-mini`, base `gpt-5`, `gpt-5.*-codex`, `gpt-6.1-sol`, `gpt-6.2-astra`, `gpt-6*-codex`,
+`gpt-oss`, `gemini-2.5-pro`, `gemini-3`, `qwen3.8-max`, and OpenAI-compatible
 `claude-sonnet-5.5+`/`claude-opus-5.5+`/`claude-fable-5*`/`claude-mythos-5*`; Auto, Medium and
 High apply to `gpt-5.*-pro`; and Auto and High apply to `gpt-5-pro`. Picking a
 level sets the model and effort together and shows `Model · Effort ▾` on the chip when non-Auto;
 Connections › Advanced exposes the same choices for the active model. Models without configurable
 effort (such as `gpt-4.1`, `gpt-4o`, `*-chat`, `*-coder`, `*-instruct`, `*-embed`, `*-rerank`,
-`*-safeguard`, `gpt-6*-cyber`, and earlier `claude-*`) stay direct checkable items in the model
+`*-safeguard`, `*-search`, `*-audio`, `*-realtime`, `*-transcribe`, `*-tts`, `*-image`,
+`*-deep-research`, `gpt-6*-cyber`, and earlier `claude-*`) stay direct checkable items in the model
 menu and omit `reasoning_effort` on requests, even if another model previously used a non-Auto
 effort. The Anthropic adapter leaves the provider's own default alone, and command-line
 subscriptions (Claude Code, Codex, OpenCode) stay direct model choices until CLI effort forwarding
