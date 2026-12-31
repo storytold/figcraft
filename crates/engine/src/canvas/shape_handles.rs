@@ -143,10 +143,14 @@ fn text_target<'a>(doc: &'a Document, sel: &[NodeId], zoom: f64) -> Option<(&'a 
     (ok && n.height * s * zoom >= crate::tools::SMALL_BOX_PX).then_some((n, t))
 }
 
+/// The sizes a text imported at a high or low zoom, already under 1 or over 5000, can be dragged to.
+const IMPORTED_SIZES: (f64, f64) = (0.01, figcraft_doc::MAX_DRAWN_SIZE);
+
 /// Scale text `id` (in the drag's starting document) for its size handle pressed at page point
 /// `start` and dragged to `p` at `zoom`: the bottom edge moves with the pointer, the top-left corner
 /// stays, and the font size lands on whole pixels, as far as every run stays within 1 to 5000 (each
-/// keeps its share of it). Within [`crate::tools::DRAG_SLOP_PX`] of the press along the text's
+/// keeps its share of it), or within [`IMPORTED_SIZES`] when a scaled import is outside that already.
+/// Below 1 it isn't rounded. Within [`crate::tools::DRAG_SLOP_PX`] of the press along the text's
 /// height nothing changes, so an unsteady press or a sideways drag keeps an odd size.
 pub fn scale_text(doc: &mut Document, id: NodeId, start: Point, p: Point, zoom: f64) -> crate::Result<()> {
     let Some(n) = doc.node(id) else { return Ok(()) };
@@ -161,19 +165,22 @@ pub fn scale_text(doc: &mut Document, id: NodeId, start: Point, p: Point, zoom: 
     let sizes = || std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)).map(|s| s.font_size);
     let (lo, hi, base) = (sizes().fold(f64::INFINITY, f64::min), sizes().fold(0.0, f64::max), t.style.font_size);
     let size = base * (n.height + dy) / n.height;
-    // The whole sizes the base can take with every run inside 1 to 5000 (none when runs are too far
-    // apart in size to fit together).
-    let (min, max) = ((base / lo).ceil(), (base * 5000.0 / hi).floor());
+    let least = if lo < 1.0 { IMPORTED_SIZES.0.min(lo) } else { 1.0 };
+    let most = if hi > 5000.0 { IMPORTED_SIZES.1.max(hi) } else { 5000.0 };
+    // The sizes the base can take with every run between those (none when runs are too far apart in
+    // size to fit together).
+    let whole = |size: f64, round: fn(f64) -> f64| if size < 1.0 { size } else { round(size) };
+    let (min, max) = (whole(base * least / lo, f64::ceil), whole(base * most / hi, f64::floor));
     if !(size.is_finite() && lo > 0.0 && base > 0.0 && min <= max) {
         return Ok(());
     }
-    let target = size.round().clamp(min, max);
+    let target = whole(size, f64::round).clamp(min, max);
     let before: Vec<f64> = sizes().collect();
     crate::cmd::arrange::scale_node(doc, id, target / base)?;
     // `base * (target / base)` can miss `target` by a rounding error (49 to 1 gives 0.999…): pin
-    // what was the base size to `target` and keep every run within 1 to 5000.
+    // what was the base size to `target` and keep every run between the limits.
     if let NodeKind::Text(t) = &mut doc.get_mut(id)?.kind {
-        let pin = |st: &mut figcraft_doc::TextStyle, b: f64| st.font_size = if b == base { target } else { st.font_size.clamp(1.0, 5000.0) };
+        let pin = |st: &mut figcraft_doc::TextStyle, b: f64| st.font_size = if b == base { target } else { st.font_size.clamp(least, most) };
         pin(&mut t.style, base);
         for (r, b) in t.runs.iter_mut().zip(before.into_iter().skip(1)) {
             pin(&mut r.style, b);

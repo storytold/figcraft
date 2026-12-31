@@ -308,3 +308,35 @@ fn no_text_size_handle_inside_a_locked_frame() {
     s.execute("node.set", &json!({"ids": [f], "props": {"locked": true}})).unwrap();
     assert!(handles(s.doc().unwrap(), &[t], 1.0).is_empty(), "the frame's lock covers the text in it");
 }
+
+/// Text imported at a high or low zoom can be under 1 or over 5000: its size handle still follows the pointer.
+#[test]
+fn the_text_size_handle_follows_the_pointer_at_any_size() {
+    let mut s = Session::new();
+    let id = create(&mut s, "text.create", json!({"text": "Hello", "x": 0, "y": 0, "props": {"fontSize": 12, "lineHeight": 16}}));
+    s.execute("text.style", &json!({"id": id, "start": 0, "end": 2, "fontSize": 6})).unwrap();
+    let sizes = |doc: &figcraft_doc::Document| {
+        let NodeKind::Text(t) = &doc.node(id).unwrap().kind else { panic!("text") };
+        std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)).map(|st| st.font_size).collect::<Vec<_>>()
+    };
+    for import_scale in [1.0 / 128.0, 1.0 / 8.0, 1.0, 50.0, 1000.0, 5000.0] {
+        let mut start = s.doc().unwrap().clone();
+        crate::cmd::arrange::scale_node(&mut start, id, import_scale).unwrap();
+        let before = sizes(&start);
+        let bottom = start.world_bounds(id).unwrap().y1;
+        for drag in [0.5, 0.8, 1.5, 3.0] {
+            let mut doc = start.clone();
+            crate::shape_handles::scale_text(&mut doc, id, Point::new(0.0, bottom), Point::new(0.0, bottom * drag), 200.0 / bottom).unwrap();
+            for (now, was) in sizes(&doc).into_iter().zip(&before) {
+                let case = format!("{was} dragged to {drag} times");
+                // The base size lands on a whole size from 1 on, at most half a size away.
+                assert!((now / was - drag).abs() <= 0.5 / before[0].max(1.0) + 1e-9, "{case}: {now}");
+                assert_eq!(now > *was, drag > 1.0, "{case}: {now}");
+            }
+        }
+        // Past the top it stays a size.
+        let mut doc = start.clone();
+        crate::shape_handles::scale_text(&mut doc, id, Point::new(0.0, bottom), Point::new(0.0, -bottom), 200.0 / bottom).unwrap();
+        assert!(sizes(&doc).iter().all(|size| *size > 0.0), "{before:?}: {:?}", sizes(&doc));
+    }
+}

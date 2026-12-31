@@ -387,6 +387,8 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    variant, detach, reset and push. *Left:* QA with real-world (not synthetic) libraries. 1 h.
 5. **Prototyping depth**: *landed:* on-canvas connections with drag-to-connect, interaction editor,
    flows, smart animate, overlays, scroll/fixed/sticky, change-to and set-variable in the presenter.
+   Navigate to searches by page or frame name and can reveal the chosen frame on the canvas.
+   The presentation keeps the starting page's settings throughout the flow.
    Custom bezier and custom spring easings with editor fields; device frames (phone, tablet,
    laptop, desktop bodies drawn in code) around the presented frame; overlays animate out with
    their opening transition reversed; several selected layers edit their interactions together

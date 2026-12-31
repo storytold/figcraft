@@ -588,7 +588,8 @@ WebAssembly in a debug build, far less in a release build), 64 MB of memory, 100
 (each also costs 10,000 fuel, including `reply_len`, `reply_read` and `set_output`), 16 MB per string either way, 1,000 log lines, and modules up to
 16 MB. A panel spec is at most 1 MB with 64 controls, each image at most 256 KB; settings are at most 64 KB per plugin (keys
 and JSON values), keys 1–128 characters. A widget callback gets the same limits; its description is
-at most 4 MB with 256 layers nested 16 deep, its state at most 16 KB (keys 1–128 characters), and
+at most 4 MB with 256 layers nested 16 deep and 100,000 objects, lists and values in all (each
+`{`, `[` and `,` outside a quoted string counts as one), its state at most 16 KB (keys 1–128 characters), and
 its images 1 MB each, 2 MB together and 4096 pixels on a side. A property menu has at most 8
 items (labels up to 32 characters), a colour item 1–8 colours; a field's value is at most 1,000
 characters.

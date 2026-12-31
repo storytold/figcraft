@@ -12,12 +12,14 @@ use egui::{Event, Key, Shape};
 use figcraft_engine::figcraft_collab::code::{self, Local};
 use figcraft_engine::figcraft_collab::message::ClientMsg;
 use figcraft_engine::live::{
-    Access, DEFAULT_SERVER, Event as LiveEvent, HostOptions, LiveLink, NetReply, NetRequest, Peer, Presence, PublishOptions, Published, Role,
-    SessionInfo, Shared as SharedLinks, SharedLink, Status, WayIn,
+    Access, DEFAULT_SERVER, Event as LiveEvent, HostOptions, Invitation, LiveLink, NetReply, NetRequest, Peer, Presence, PublishOptions, Published,
+    Role, SessionInfo, Shared as SharedLinks, SharedLink, Status, WayIn,
 };
 use serde_json::json;
 
 use crate::live_tests::{Harness, has_text, text_center, texts};
+
+mod private;
 
 /// What the link was asked to do, and the events it hands out next (as the session started last).
 #[derive(Default)]
@@ -26,6 +28,12 @@ struct Script {
     published: Vec<PublishOptions>,
     joined: Vec<String>,
     left: usize,
+    /// Who was let into a private session (`true`) or turned away.
+    answered: Vec<(u32, bool)>,
+    /// The session each answer was for.
+    answered_in: Vec<u64>,
+    /// Asked to open a private session to other networks, or to close it.
+    outside: Vec<bool>,
     events: Vec<LiveEvent>,
     session: u64,
     copied: Vec<String>,
@@ -133,6 +141,20 @@ impl LiveLink for Link {
         let reply: NetReply = self.request(req);
         self.0.lock().unwrap().answers.push(LiveEvent::Net { job, reply: Box::new(reply) });
         true
+    }
+    fn invite(&mut self, _: u64, access: Access) -> Result<Invitation, String> {
+        let link = "figcraft://join?server=wss://192.168.1.20:47900/&cert=c&file=f&token=invite".to_string();
+        Ok(Invitation { id: 1, access, way: WayIn { url: String::new(), link }, near: None })
+    }
+    fn outside(&mut self, _: u64, open: bool) -> Result<u32, String> {
+        self.0.lock().unwrap().outside.push(open);
+        Ok(1)
+    }
+    fn answer(&mut self, session: u64, request: u32, admit: bool) -> Result<(), String> {
+        let mut s = self.0.lock().unwrap();
+        s.answered.push((request, admit));
+        s.answered_in.push(session);
+        Ok(())
     }
     fn leave(&mut self, _: u64) {
         self.0.lock().unwrap().left += 1;

@@ -689,3 +689,131 @@ fn live_a_page_s_timeline_is_undone_only_on_that_page() {
     room.check();
     assert_ne!(room.server.document().timelines.get(&one).copied(), set, "undone on its page, for everyone");
 }
+
+fn md_link_style(s: &Session, d: NodeId, url: &str) -> figcraft_doc::TextStyle {
+    let doc = s.doc().unwrap();
+    doc.node(d)
+        .unwrap()
+        .children
+        .iter()
+        .filter_map(|c| doc.node(*c).and_then(|n| n.kind.text()))
+        .find_map(|td| td.runs.iter().find(|r| r.style.link.as_deref() == Some(url)).map(|r| r.style.clone()))
+        .unwrap()
+}
+
+/// Out-of-order page-scoped undo and redo combine nodes from different snapshots: when a layer on
+/// one page disappears or returns, a Markdown document on another page that links to it refreshes
+/// its link look (and later snapshots rewritten in the stack do too).
+#[test]
+fn page_scoped_undo_and_redo_refresh_cross_page_markdown_links() {
+    use figcraft_color::Paint;
+    use figcraft_doc::{MD_BROKEN, MD_LINK, TextDecoration};
+
+    // 1. Direct out-of-order undo (target disappears) and redo (target returns), plus a later
+    //    step on page Two so rewritten stack snapshots are also exercised.
+    let (mut s, one, two) = two_pages();
+    let target = rect(&mut s, 0.0);
+    let url = target.link();
+    select(&mut s, two);
+    let doc_id = id_of(&ex(&mut s, "node.create", json!({"type": "document", "x": 40, "y": 60, "markdown": format!("See [the box]({url}).")})));
+    let on_two = rect(&mut s, 200.0);
+
+    let st = md_link_style(&s, doc_id, &url);
+    assert_eq!(st.decoration, TextDecoration::Underline);
+    assert_eq!(st.fills, Some(vec![Paint::solid(MD_LINK)]));
+
+    // Undo target creation from page One while page Two's document and later step stay.
+    select(&mut s, one);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    assert!(!has(&s, target) && has(&s, doc_id) && has(&s, on_two));
+    let st = md_link_style(&s, doc_id, &url);
+    assert_eq!(st.decoration, TextDecoration::Strikethrough, "link must show broken when target disappears on page undo");
+    assert_eq!(st.fills, Some(vec![Paint::solid(MD_BROKEN)]));
+    assert!(s.execute("document.followLink", &json!({"url": url})).is_err());
+
+    // Undo the later step on page Two (in-order top of stack): the rewritten snapshot must still
+    // keep the link broken while target is absent.
+    select(&mut s, two);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    assert!(!has(&s, target) && has(&s, doc_id) && !has(&s, on_two));
+    let st = md_link_style(&s, doc_id, &url);
+    assert_eq!(st.decoration, TextDecoration::Strikethrough, "rewritten later undo snapshot must keep link broken");
+    assert_eq!(st.fills, Some(vec![Paint::solid(MD_BROKEN)]));
+
+    // Out-of-order redo on page One brings target back: link must refresh to live again.
+    select(&mut s, one);
+    assert_eq!(ex(&mut s, "edit.redo", json!({}))["redone"], true);
+    assert!(has(&s, target) && has(&s, doc_id) && !has(&s, on_two));
+    let st = md_link_style(&s, doc_id, &url);
+    assert_eq!(st.decoration, TextDecoration::Underline, "link must recover when target returns on out-of-order page redo");
+    assert_eq!(st.fills, Some(vec![Paint::solid(MD_LINK)]));
+    assert!(s.execute("document.followLink", &json!({"url": url})).is_ok());
+
+    // Redo the later step on page Two: the rewritten redo snapshot must keep the link live.
+    select(&mut s, two);
+    assert_eq!(ex(&mut s, "edit.redo", json!({}))["redone"], true);
+    assert!(has(&s, target) && has(&s, doc_id) && has(&s, on_two));
+    let st = md_link_style(&s, doc_id, &url);
+    assert_eq!(st.decoration, TextDecoration::Underline, "rewritten later redo snapshot must keep link live");
+    assert_eq!(st.fills, Some(vec![Paint::solid(MD_LINK)]));
+
+    // 2. Reverse control: target starts deleted (document link created broken), then page-scoped
+    //    undo on page One restores target, and redo removes it again.
+    let (mut s, one, two) = two_pages();
+    let target = rect(&mut s, 0.0);
+    let url = target.link();
+    ex(&mut s, "edit.delete", json!({"ids": [target]}));
+    select(&mut s, two);
+    let doc_id = id_of(&ex(&mut s, "node.create", json!({"type": "document", "x": 40, "y": 60, "markdown": format!("See [the box]({url}).")})));
+    assert_eq!(md_link_style(&s, doc_id, &url).decoration, TextDecoration::Strikethrough);
+    assert!(s.execute("document.followLink", &json!({"url": url})).is_err());
+
+    select(&mut s, one);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    assert!(has(&s, target) && has(&s, doc_id));
+    let st = md_link_style(&s, doc_id, &url);
+    assert_eq!(st.decoration, TextDecoration::Underline, "undoing target deletion out-of-order must revive cross-page link");
+    assert_eq!(st.fills, Some(vec![Paint::solid(MD_LINK)]));
+    assert!(s.execute("document.followLink", &json!({"url": url})).is_ok());
+
+    select(&mut s, one);
+    assert_eq!(ex(&mut s, "edit.redo", json!({}))["redone"], true);
+    assert!(!has(&s, target) && has(&s, doc_id));
+    let st = md_link_style(&s, doc_id, &url);
+    assert_eq!(st.decoration, TextDecoration::Strikethrough, "redoing target deletion must break cross-page link again");
+    assert_eq!(st.fills, Some(vec![Paint::solid(MD_BROKEN)]));
+    assert!(s.execute("document.followLink", &json!({"url": url})).is_err());
+
+    // 3. Reverse control (in-place Markdown source edit spliced out-of-order): editing an existing
+    //    document to add a link updates its text child in place (no node added/removed), so
+    //    redoing that edit out-of-order after the target was undone must still mark the link broken.
+    let (mut s, one, two) = two_pages();
+    let target = rect(&mut s, 0.0);
+    let url = target.link();
+    select(&mut s, two);
+    let doc_id = id_of(&ex(&mut s, "node.create", json!({"type": "document", "x": 40, "y": 60, "markdown": "Plain text"})));
+    ex(&mut s, "node.set", json!({"id": doc_id, "props": {"markdown": format!("See [the box]({url}).")}}));
+    assert_eq!(md_link_style(&s, doc_id, &url).decoration, TextDecoration::Underline);
+
+    // Undo the in-place link edit on Two, then undo target creation on One.
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    select(&mut s, one);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    assert!(!has(&s, target));
+
+    // Redo the in-place link edit on Two out-of-order while target is gone.
+    select(&mut s, two);
+    assert_eq!(ex(&mut s, "edit.redo", json!({}))["redone"], true);
+    assert!(!has(&s, target));
+    let st = md_link_style(&s, doc_id, &url);
+    assert_eq!(st.decoration, TextDecoration::Strikethrough, "in-place Markdown link edit redone without target must show broken");
+    assert_eq!(st.fills, Some(vec![Paint::solid(MD_BROKEN)]));
+
+    // Redo target creation on One: the link on Two recovers.
+    select(&mut s, one);
+    assert_eq!(ex(&mut s, "edit.redo", json!({}))["redone"], true);
+    assert!(has(&s, target));
+    let st = md_link_style(&s, doc_id, &url);
+    assert_eq!(st.decoration, TextDecoration::Underline, "link must recover once target is redone");
+    assert_eq!(st.fills, Some(vec![Paint::solid(MD_LINK)]));
+}

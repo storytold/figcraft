@@ -25,7 +25,7 @@ pub fn draw(app: &FigApp, painter: &egui::Painter, t: &Tokens, avoid: Option<Rec
     // The Scale tool's guides describe the latest pointer move. Wait for its handle to reach that frame.
     let mut guides = ov.guides.as_slice();
     if ov.scale.is_some()
-        && let Some(shown) = super::scale_handle_doc(app)
+        && let Some(shown) = super::displayed_handle_doc(app)
         && let Ok(ds) = app.session.ds()
         && !std::sync::Arc::ptr_eq(shown, &ds.doc)
     {

@@ -94,6 +94,15 @@ impl Inbox {
         self.with(|s| s.upload = Some((sent, total)));
     }
 
+    /// Take out the waiting events `which` picks, in order: the rest stay for the next drain.
+    /// Never an [`Event::Sync`], which is the sync client's alone.
+    pub(crate) fn take(&self, which: impl Fn(&Event) -> bool) -> Vec<Event> {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (taken, left): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut s.others).into_iter().partition(|(_, e)| which(e));
+        s.others = left;
+        taken.into_iter().map(|(_, e)| e).collect()
+    }
+
     /// Everything since the last drain: the events in order, then the latest presence of each
     /// peer and the latest upload progress.
     pub fn drain(&self) -> Vec<figcraft_engine::live::Event> {
