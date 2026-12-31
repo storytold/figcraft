@@ -256,6 +256,21 @@ fn write(prepared: PreparedNativeSave, roots: Option<&Arc<Roots>>) -> Result<Com
 /// (either spawned or failed with an error toast), or `false` to fall back to synchronous save /
 /// Save As dialog.
 pub(crate) fn spawn_ui_save(app: &mut FigApp) -> bool {
+    spawn_save(app, false)
+}
+
+/// A destructive choice is for the version shown now. Never queue it behind another save.
+pub(crate) fn overwrite_conflict(app: &mut FigApp) {
+    if app.async_control.has_in_flight() {
+        app.toast(tr("Wait for the current save to finish, then choose again."));
+    } else if !spawn_save(app, true)
+        && let Some(result) = app.run("file.save", json!({"overwrite": true}))
+    {
+        app.toast_saved(&result);
+    }
+}
+
+fn spawn_save(app: &mut FigApp, overwrite: bool) -> bool {
     if app.async_control.has_in_flight() {
         if let Ok(uid) = app.session.ds().map(|d| d.uid) {
             let roots = figcraft_engine::file_access::current();
@@ -268,7 +283,8 @@ pub(crate) fn spawn_ui_save(app: &mut FigApp) -> bool {
     }
     // The worker writes under the roots this frame runs in (a shortcut an agent sent keeps its own).
     let roots = figcraft_engine::file_access::current().or_else(|| app.automation_roots.clone());
-    let prepared = figcraft_engine::file_access::confined(roots.as_ref(), || PreparedNativeSave::prepare(&mut app.session, &json!({})));
+    let params = json!({"overwrite": overwrite});
+    let prepared = figcraft_engine::file_access::confined(roots.as_ref(), || PreparedNativeSave::prepare(&mut app.session, &params));
     match prepared {
         Ok(Some(prepared)) => {
             let tx = app.async_control.tx.clone();

@@ -139,6 +139,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "file.placeImage" => app.import_dialog(true),
         "file.save" => app.save_in_background(),
         "file.saveAs" => app.save_as_dialog(),
+        "file.revert" if crate::dialogs::disk_conflict::ask_to_reload(app) => {}
         "file.openRecent" => {
             app.ui.home = true;
             app.ui.home_view.section = crate::home::Section::Recents;

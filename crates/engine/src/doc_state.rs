@@ -249,6 +249,8 @@ pub struct DocState {
     // A source-specific generation: read-only commands and checkpoints also advance revision,
     // but must not invalidate an immutable captured export.
     source_revision: u64,
+    // Changes to the file's history and branches do not affect a captured export.
+    history_revision: u64,
     layer_selection_revision: u64,
     pub view: ViewState,
     pub interaction: Option<Interaction>,
@@ -378,6 +380,7 @@ impl DocState {
             path,
             revision: 1,
             source_revision: 0,
+            history_revision: 0,
             layer_selection_revision: 0,
             view: ViewState::default(),
             interaction: None,
@@ -422,9 +425,28 @@ impl DocState {
     /// The tab's file now holds what this tab read or wrote; any failed refresh or conflict with
     /// another app's save is obsolete.
     pub(crate) fn note_on_disk(&mut self) {
-        self.on_disk = self.path.as_deref().and_then(|p| library::stat(p).ok());
+        self.note_saved_stamp(self.path.as_deref().and_then(|p| library::stat(p).ok()));
+    }
+
+    pub(crate) fn note_saved_stamp(&mut self, stamp: Option<library::Stamp>) {
+        self.on_disk = stamp;
         self.refresh_failure = None;
         self.disk_conflict = None;
+    }
+
+    /// The external save that couldn't be loaded over this tab's edits.
+    /// A preview hides the editing controls, but the edits still need protection.
+    pub fn disk_conflict(&self) -> Option<&file_access::Stamp> {
+        self.disk_conflict.as_ref().filter(|_| self.is_dirty() && self.branch_of.is_none())
+    }
+
+    /// Compare only this tab's file, even while automatic refresh is waiting to retry.
+    /// A recovery copy may have a path without a saved stamp. Neither that nor a failed
+    /// read establishes that it is safe to discard the edits.
+    pub fn file_changed_on_disk(&self) -> Option<bool> {
+        let saved = self.on_disk.as_ref()?;
+        let current = library::stat(self.path.as_deref()?).ok()?;
+        Some(current != *saved)
     }
 
     pub fn images_lost_saving_to(&self, path: &str) -> Option<usize> {
@@ -522,6 +544,7 @@ impl DocState {
 
     /// The branches, for editing (the file then has unsaved changes).
     pub fn branches_mut(&mut self) -> &mut Vec<figcraft_format::Branch> {
+        self.history_revision = self.history_revision.wrapping_add(1);
         self.versions_changed = true;
         &mut self.branches
     }
@@ -533,6 +556,7 @@ impl DocState {
 
     /// The version history, for editing (the file then has unsaved changes).
     pub fn versions_mut(&mut self) -> &mut Vec<figcraft_format::Version> {
+        self.history_revision = self.history_revision.wrapping_add(1);
         self.versions_changed = true;
         &mut self.versions
     }
@@ -637,6 +661,11 @@ impl DocState {
     /// Unlike revision this generation excludes successful reads and metadata-only checkpoints.
     pub fn source_revision(&self) -> u64 {
         self.source_revision
+    }
+
+    /// Edits to version history or branches, without counting read-only commands.
+    pub fn history_revision(&self) -> u64 {
+        self.history_revision
     }
 
     /// For work tied to selected layers, even if the same layers are reselected between polls.

@@ -322,6 +322,7 @@ impl FigApp {
     }
 
     fn frame_body(&mut self, ui: &mut egui::Ui) {
+        let disk_focus = self.ui.disk_focus.take();
         let ctx = ui.ctx().clone();
         // Before anything reads the keys: the window's Escape, which the runtime routes to no
         // component while nothing has the keyboard, reaches FigCraft's handlers through egui.
@@ -443,6 +444,7 @@ impl FigApp {
             return;
         }
         let hidden = self.session.ds().map(|d| d.view.ui_hidden).unwrap_or(false);
+        dialogs::disk_conflict::bar(self, ui, disk_focus);
         // Minimized (Shift+Cmd/Ctrl+\, the Minimize button by the file name): "collapses the
         // navigation bar, left sidebar, and right sidebar"; "If you select an object while the
         // panels are minimized, the left sidebar remains minimized while the right sidebar expands
@@ -607,7 +609,7 @@ impl FigApp {
         // Before the shortcuts: keys the hovered pane's prototype uses don't reach the editor, and
         // the arrows step through comment threads with the Comment tool.
         // An embed's canvas has no shortcuts, menus or editing windows: it is only looked at.
-        if embed_canvas {
+        if embed_canvas || self.ui.disk_confirmation.is_some() {
             shortcuts::clear_field_save_marker(&ctx);
         } else {
             present::show_pane(self, &ctx);

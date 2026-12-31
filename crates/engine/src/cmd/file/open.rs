@@ -210,10 +210,17 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
     let mut new_conflicts = Vec::new();
     for i in 0..s.docs.len() {
         let Some(ds) = s.docs.get(i) else { continue };
-        let (Some(path), Some(was)) = (&ds.path, &ds.on_disk) else {
+        let Some(path) = &ds.path else {
             failures.push((i, None));
             continue;
         };
+        // A recovery copy without a stamp still owns its missing path. If the original
+        // reappears, keep both versions until the user chooses what to do with them.
+        if ds.on_disk.is_none() && (!ds.is_dirty() || ds.branch_of.is_some() || crate::file_access::is_gone(path)) {
+            failures.push((i, None));
+            conflicts.push((i, None));
+            continue;
+        }
         let stamp = match crate::library::stat(path) {
             Ok(stamp) => stamp,
             Err(e) => {
@@ -228,14 +235,15 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
         };
-        if stamp == *was {
+        if ds.on_disk.as_ref() == Some(&stamp) {
             failures.push((i, None));
             conflicts.push((i, None));
             continue;
         }
         let previous = ds.refresh_failure.as_ref().filter(|f| f.path == *path && f.stamp.as_ref() == Some(&stamp));
-        // Undo/normalisation can copy the saved document without changing its contents.
-        let edited = ds.is_dirty() && (ds.versions_changed || ds.doc != ds.saved_doc);
+        // The preview can match the saved file while the document behind it still has edits.
+        // Undo and normalisation can copy the saved document without changing its contents.
+        let edited = ds.is_dirty() && (ds.on_disk.is_none() || ds.versions_changed || ds.document_itself() != &ds.saved_doc);
         if edited {
             // Both versions stand: say so, rather than letting a later save be the first notice.
             let message = format!(

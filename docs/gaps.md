@@ -723,7 +723,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Estimate:** 1–2 h.
 
 ### 18. Display P3 on screen (several windows landed)
-- **Follow-up (2026-12-07, #2280):** a file that figcraft-cli or an agent saves while its tab is open and clean reloads in place within about a second; when the tab has unsaved edits, the app says once per such save that the file changed on disk and wasn't reloaded (`file.refresh` lists it in `conflicts`), instead of only refusing the next save.
+- **Follow-up (2026-12-07, #2280):** a file that figcraft-cli or an agent saves while its tab is open and clean reloads in place within about a second; when the tab has unsaved edits, the app says once per such save that the file changed on disk and wasn't reloaded (`file.refresh` lists it in `conflicts`), instead of only refusing the next save. A warning stays under the tabs when that file is active (#4352). Save as keeps both versions. Reload and overwrite each ask which edits to discard.
 - **Review follow-up (2026-10-26, #1392):** failed automatic refreshes retry after 30 s without requiring another metadata change, while explicit refresh retries immediately; a file/replacement warning is shown once until recovery or a new stamp.
 - **Fixed (2026-10-26, #1388):** saved native files refresh in other desktop app instances when their tabs have no local edits or active previews. Conflicting saves refuse on every native save path, path aliases reuse an open tab and Save as cannot overwrite another open tab's file. Independent processes still need a live session to share unsaved edits.
 - **Landed (2026-10-11):** several windows: File ▸ New window, a tab's Open in new window or a tab

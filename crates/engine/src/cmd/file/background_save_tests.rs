@@ -105,6 +105,216 @@ fn a_file_changed_on_disk_while_it_is_written_is_not_replaced() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn disk_conflict_overwrite_does_not_replace_a_later_unseen_save() {
+    let path = file("newer-save");
+    let mut app = Session::new();
+    app.execute("file.save", &json!({"path": path})).unwrap();
+    app.execute("page.rename", &json!({"name": "Local edit"})).unwrap();
+    let mut other = Session::empty();
+    other.execute("file.open", &json!({"path": path})).unwrap();
+    other.execute("page.rename", &json!({"name": "First external edit"})).unwrap();
+    other.execute("file.save", &json!({})).unwrap();
+    app.execute("file.refresh", &json!({})).unwrap();
+    let pending = PreparedNativeSave::prepare(&mut app, &json!({"overwrite": true})).unwrap().unwrap();
+    other.execute("page.rename", &json!({"name": "Later external edit"})).unwrap();
+    other.execute("file.save", &json!({})).unwrap();
+    let latest = std::fs::read(&path).unwrap();
+    assert!(pending.write().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), latest);
+    assert!(app.ds().unwrap().is_dirty());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn disk_conflict_an_ordinary_save_does_not_conflict_with_its_own_rename() {
+    let path = file("own-rename");
+    let mut app = Session::new();
+    for name in ["First save", "Replace the saved file"] {
+        app.execute("page.rename", &json!({"name": name})).unwrap();
+        save_in_background(&mut app, json!({"path": path}), |_| {});
+        let refresh = app.execute("file.refresh", &json!({})).unwrap();
+        assert_eq!(refresh["refreshed"], json!([]), "a save must not cause a reload of its own file");
+        app.execute("page.rename", &json!({"name": "Next edit"})).unwrap();
+        assert_eq!(app.execute("file.refresh", &json!({})).unwrap()["conflicts"], json!([]));
+    }
+    app.execute("file.save", &json!({})).unwrap();
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn disk_conflict_overwrite_rechecks_after_finding_image_stores() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Make a later write land at a precise point, without sleeping or racing a thread.
+    #[derive(Debug)]
+    struct Writer {
+        path: std::path::PathBuf,
+        armed: AtomicBool,
+    }
+    impl figcraft_doc::ImageLoader for Writer {
+        fn store_id(&self) -> u64 {
+            1
+        }
+        fn load(&self, _: &str) -> Option<Arc<Vec<u8>>> {
+            Some(Arc::new(vec![1]))
+        }
+        fn stream_to(&self, _: &str, _: &mut dyn std::io::Write) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn source_path(&self) -> Option<&std::path::Path> {
+            if self.armed.swap(false, Ordering::Relaxed) {
+                std::fs::write(&self.path, b"saved during image lookup").unwrap();
+            }
+            Some(&self.path)
+        }
+    }
+
+    let path = file("image-lookup");
+    let mut app = Session::new();
+    app.execute("file.save", &json!({"path": path})).unwrap();
+    app.execute("page.rename", &json!({"name": "Local edit"})).unwrap();
+    std::fs::write(&path, b"first external save").unwrap();
+    app.execute("file.refresh", &json!({})).unwrap();
+    // An image kept only for Undo is pinned during preparation. Its store still needs
+    // to release the backing handle before the archive can be replaced.
+    let writer = Arc::new(Writer { path: path.clone().into(), armed: AtomicBool::new(false) });
+    let image = figcraft_doc::ImageData::lazy("old".into(), 1, 1, 1, writer.clone());
+    Arc::make_mut(&mut app.ds_mut().unwrap().saved_doc).images.insert("old".into(), image);
+    let pending = PreparedNativeSave::prepare(&mut app, &json!({"overwrite": true})).unwrap().unwrap();
+    writer.armed.store(true, Ordering::Relaxed);
+    assert!(pending.write().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"saved during image lookup");
+    assert!(app.ds().unwrap().is_dirty());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn disk_conflict_commit_cannot_claim_another_writers_save() {
+    for edit_again in [false, true] {
+        let path = file(if edit_again { "commit-dirty" } else { "commit-clean" });
+        let mut app = Session::new();
+        app.execute("file.save", &json!({"path": path})).unwrap();
+        app.execute("page.rename", &json!({"name": "Local edit"})).unwrap();
+        let write_elsewhere = |name| {
+            let mut other = Session::empty();
+            other.execute("file.open", &json!({"path": path})).unwrap();
+            other.execute("page.rename", &json!({"name": name})).unwrap();
+            other.execute("file.save", &json!({})).unwrap();
+        };
+        write_elsewhere("First external edit");
+        app.execute("file.refresh", &json!({})).unwrap();
+        let pending = PreparedNativeSave::prepare(&mut app, &json!({"overwrite": true})).unwrap().unwrap();
+        let done = pending.write().unwrap();
+        // The worker has replaced the file. Its completion is still waiting for the UI thread.
+        write_elsewhere("Newest external edit");
+        let latest = std::fs::read(&path).unwrap();
+        if edit_again {
+            app.execute("page.rename", &json!({"name": "Unsaved after write"})).unwrap();
+        }
+        done.commit(&mut app);
+        let refresh = app.execute("file.refresh", &json!({})).unwrap();
+        let ds = app.ds().unwrap();
+        let page = &ds.doc.node(ds.page).unwrap().name;
+        if edit_again {
+            assert_eq!(page, "Unsaved after write");
+            assert!(ds.is_dirty());
+            assert_eq!(refresh["conflicts"].as_array().unwrap().len(), 1);
+            assert!(app.execute("file.save", &json!({})).is_err(), "another save still needs consent");
+        } else {
+            assert_eq!(page, "Newest external edit", "a clean tab reloads the later write");
+            assert!(!ds.is_dirty());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), latest);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Recovery recorded the original path, but the file wasn't there to get a stamp from.
+fn recovered_without_stamp(name: &str) -> (Session, String) {
+    use base64::Engine as _;
+
+    let path = file(name);
+    let mut source = Session::new();
+    source.execute("page.rename", &json!({"name": "Recovered edit"})).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(file_bytes(source.ds().unwrap()).unwrap());
+    let mut app = Session::empty();
+    app.execute("file.recover", &json!({"data": data, "file": path})).unwrap();
+    let ds = app.ds().unwrap();
+    assert_eq!(ds.path.as_deref(), Some(path.as_str()));
+    assert!(ds.on_disk.is_none() && ds.is_dirty());
+    (app, path)
+}
+
+#[test]
+fn disk_conflict_a_returning_original_stops_recovery_saves_even_during_encoding() {
+    let (mut app, path) = recovered_without_stamp("recovery-return");
+    let pending = PreparedNativeSave::prepare(&mut app, &json!({})).unwrap().unwrap();
+    let auto = FileSnapshot::of(app.ds().unwrap());
+    let mut other = Session::new();
+    other.execute("page.rename", &json!({"name": "External edit"})).unwrap();
+    other.execute("file.save", &json!({"path": path})).unwrap();
+    let original = std::fs::read(&path).unwrap();
+
+    assert!(pending.write().is_err(), "the original returned after the initial checks");
+    let bytes = auto.encode().unwrap();
+    assert!(auto.save(&mut app, &bytes).is_err(), "auto-save must also check after encoding");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let refresh = app.execute("file.refresh", &json!({"automatic": true})).unwrap();
+    assert_eq!(refresh["conflicts"].as_array().unwrap().len(), 1);
+    assert!(app.execute("file.save", &json!({})).is_err());
+    assert!(app.execute("file.saveAs", &json!({"path": path})).is_err());
+    let auto = FileSnapshot::of(app.ds().unwrap());
+    assert!(auto.save(&mut app, &bytes).is_err(), "refresh did not authorise auto-save");
+    let ds = app.ds().unwrap();
+    assert!(ds.is_dirty());
+    assert_eq!(ds.doc.node(ds.page).unwrap().name, "Recovered edit");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    app.execute("file.save", &json!({"overwrite": true})).unwrap();
+    assert!(!app.ds().unwrap().is_dirty());
+    other.execute("file.revert", &json!({})).unwrap();
+    assert_eq!(other.doc().unwrap().node(other.page().unwrap()).unwrap().name, "Recovered edit");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn disk_conflict_recovery_keeps_the_cli_overwrite_choice_without_a_refresh() {
+    let (mut app, path) = recovered_without_stamp("recovery-cli");
+    std::fs::write(&path, b"the returning file").unwrap();
+    assert!(app.execute("file.save", &json!({})).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"the returning file");
+    app.execute("file.save", &json!({"overwrite": true})).unwrap();
+    let mut reopened = Session::empty();
+    reopened.execute("file.open", &json!({"path": path})).unwrap();
+    let ds = reopened.ds().unwrap();
+    assert_eq!(ds.doc.node(ds.page).unwrap().name, "Recovered edit");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn disk_conflict_recovery_can_create_a_missing_original_and_save_it_again() {
+    for auto in [false, true] {
+        let (mut app, path) = recovered_without_stamp(if auto { "recovery-create-auto" } else { "recovery-create" });
+        let refresh = app.execute("file.refresh", &json!({"automatic": true})).unwrap();
+        assert_eq!(refresh["conflicts"], json!([]));
+        assert_eq!(refresh["errors"], json!([]));
+        if auto {
+            let snapshot = FileSnapshot::of(app.ds().unwrap());
+            let bytes = snapshot.encode().unwrap();
+            assert!(snapshot.save(&mut app, &bytes).unwrap());
+        } else {
+            save_in_background(&mut app, json!({}), |_| {});
+        }
+        let ds = app.ds().unwrap();
+        assert!(!ds.is_dirty());
+        assert_eq!(ds.on_disk.as_ref(), Some(&crate::file_access::stamp(&path).unwrap()));
+        app.execute("page.rename", &json!({"name": "Next edit"})).unwrap();
+        app.execute("file.save", &json!({})).unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// A save prepared, then `then` (a revert or a discarding close) before it is written: the file
 /// keeps what it held, and the save says why it didn't replace it.
 fn discarded_while_written(name: &str, then: &str, params: Value) {

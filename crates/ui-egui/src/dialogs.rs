@@ -44,6 +44,7 @@ pub use menu_input::{MenuInput, SIMPLIFY_DEFAULT, simplify_tolerance};
 pub mod branch_ui;
 pub mod check_designs;
 pub mod credits;
+pub(crate) mod disk_conflict;
 pub mod import_report;
 pub mod missing_fonts;
 pub mod plugins_ui;
@@ -243,7 +244,8 @@ fn about_body(ui: &mut egui::Ui, t: &Tokens) {
 /// shortcuts see it (it doesn't deselect), like a system dialog: from one of its fields too. A menu
 /// open over the dialog (Preferences ▸ Interface size) takes the first Escape and closes alone.
 pub fn keys(app: &mut FigApp, ctx: &Context) {
-    if !app.ui.fig_import_retries.is_empty()
+    if app.ui.disk_confirmation.is_some()
+        || !app.ui.fig_import_retries.is_empty()
         || egui::Popup::is_any_open(ctx)
         || craft_ui::runtime::overlay::any_open(ctx, craft_ui::runtime::overlay::OpenFilter::Keys)
     {
@@ -289,6 +291,7 @@ pub(crate) fn open(u: &crate::UiState) -> bool {
         || u.batch_rename.is_some()
         || u.import_report.is_some()
         || !u.fig_import_retries.is_empty()
+        || u.disk_confirmation.is_some()
         || u.missing_fonts.is_some()
         || u.confirm_close
         || matches!(u.close_tab, Some(crate::windows::TabClose::Ask(_)))
@@ -371,6 +374,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::windows::confirm_close(app, ctx);
     crate::windows::confirm_close_tab(app, ctx);
     crate::import_report::show_retry(app, ctx);
+    disk_conflict::confirm(app, ctx);
 }
 
 /// Preferences, in sections by what they set: General, Appearance, Canvas, Collaboration, then on

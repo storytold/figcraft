@@ -638,6 +638,7 @@ pub(crate) fn overlay_open(app: &FigApp, ctx: &Context) -> bool {
 pub(crate) fn blocked(app: &FigApp) -> bool {
     let u = &app.ui;
     u.palette.is_some()
+        || u.disk_confirmation.is_some()
         || u.about
         || u.preferences
         || u.variables.is_some()

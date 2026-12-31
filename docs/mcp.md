@@ -168,8 +168,9 @@ A headless session (`--headless`, or a call made with no window) edits its own c
 memory: the window sees nothing until the agent calls `save_file`. The open window notices that save
 by itself and reloads the tab in place (`file.refresh`, see [Control protocol](control-protocol.md)),
 keeping the tab, its view and the selection that still exists. Close and reopen are not needed. A
-tab with unsaved changes of its own is not reloaded: the app says once for each such save that the
-file changed on disk, and *Revert to saved* loads the agent's version (or *Save as* keeps both). A save still being
+tab with unsaved changes keeps them. A warning stays visible when you return to that tab.
+Use *Save as* with another name to keep both versions. *Reload from disk* discards your unsaved
+changes and *Overwrite* replaces the agent's save. Both ask for confirmation first. A save still being
 written, or one the app can't read, leaves the tab as it was and is tried again later. Through the
 ArtCraft Launcher, with the window open, the agent edits the window's own document and every change
 shows at once, with no save needed.
