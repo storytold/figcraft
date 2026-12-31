@@ -175,9 +175,11 @@ impl Popover {
         self
     }
 
-    /// Clear any cached anchor placement so the next frame repositions fresh (e.g. on retargeting).
+    /// Clear any cached anchor placement and measured size so the next frame re-measures and
+    /// repositions fresh (e.g. on retargeting).
     pub fn clear_anchor(&mut self) {
         self.anchored_y = None;
+        self.size = Vec2::ZERO;
     }
 
     /// Draws the panel and fills its slot with `body`; true when it asked to close — the X,

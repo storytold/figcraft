@@ -1230,20 +1230,27 @@ fn image_scale_row(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: 
 /// accent fill from the center zero to the thumb, a 1.5×6 center zero tick painted above the fill,
 /// and a 12×12 white thumb on top. Updates `v` on press or drag and returns the widget response.
 fn bipolar_slider_key(ui: &Ui, v: &mut f32) {
-    let delta = ui.input(|i| {
-        let step = if i.modifiers.shift { 0.1 } else { 0.01 };
-        if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown) {
-            Some((*v - step).clamp(-1.0, 1.0))
-        } else if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp) {
-            Some((*v + step).clamp(-1.0, 1.0))
-        } else if i.key_pressed(egui::Key::Home) {
+    let mut arrows = 0;
+    let delta = ui.input_mut(|i| {
+        let mods = i.modifiers;
+        let step = if mods.shift { 0.1 } else { 0.01 };
+        let left = i.count_and_consume_key(mods, egui::Key::ArrowLeft) + i.count_and_consume_key(mods, egui::Key::ArrowDown);
+        let right = i.count_and_consume_key(mods, egui::Key::ArrowRight) + i.count_and_consume_key(mods, egui::Key::ArrowUp);
+        arrows = left + right;
+        if arrows > 0 {
+            let dir = right as f32 - left as f32;
+            Some((*v + dir * step).clamp(-1.0, 1.0))
+        } else if i.consume_key(mods, egui::Key::Home) {
             Some(-1.0)
-        } else if i.key_pressed(egui::Key::End) {
+        } else if i.consume_key(mods, egui::Key::End) {
             Some(1.0)
         } else {
             None
         }
     });
+    if arrows > 0 {
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
     if let Some(next) = delta {
         *v = (next * 100.0).round() / 100.0;
     }
@@ -1558,13 +1565,15 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
     let stop_count = g.stops.len();
     for i in 0..stop_count {
         let stop = g.stops[i];
+        let stop_n = i + 1;
         widgets::start_row(ui, 16.0, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             // Position % (46pt).
+            let pos_name = trf("Position, stop {n}", &[("n", &stop_n)]);
             let pos_edit = match widgets::number_field(
                 ui,
                 Id::unique(("cp_stop_pos", i)),
-                widgets::Lead::Named(tr("Position")),
+                widgets::Lead::Named(&pos_name),
                 Some((f64::from(stop.position) * 100.0).round()),
                 "%",
                 46.0,
@@ -1586,7 +1595,7 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
             let (sw_box, _) = ui.allocate_exact_size(vec2(20.0, widgets::FIELD_H), Sense::hover());
             let sw_id = Id::unique(("cp_stop_swatch", i));
             let sw_resp = ui.interact(sw_box, sw_id, Sense::click()).tip(tr("Edit stop color"));
-            crate::a11y::named_button(&sw_resp, &trf("Stop {n} color", &[("n", &(i + 1))]));
+            crate::a11y::named_button(&sw_resp, &trf("Stop {n} color", &[("n", &stop_n)]));
             let active_stop = i == sel && app.ui.stop_picker_popover.is_some();
             if active_stop || sw_resp.hovered() {
                 ui.painter().rect_filled(sw_box, CornerRadius::same(4), if active_stop { t.selected_row } else { t.hover });
@@ -1613,7 +1622,8 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
                 }
             }
             // Hex field (60pt).
-            if let Some(h) = widgets::text_field(ui, Id::unique(("cp_stop_hex", i)), &stop.color.to_hex(), 60.0, tr("Hex"))
+            let hex_name = trf("Hex, stop {n}", &[("n", &stop_n)]);
+            if let Some(h) = widgets::text_field(ui, Id::unique(("cp_stop_hex", i)), &stop.color.to_hex(), 60.0, &hex_name)
                 && let Some(parsed) = Color::from_hex_or_name(&h)
             {
                 let next = parsed.with_alpha(if parsed.a < 1.0 { parsed.a } else { stop.color.a });
@@ -1625,10 +1635,11 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
                 done = true;
             }
             // Opacity % field (42pt).
+            let alpha_name = trf("Opacity, stop {n}", &[("n", &stop_n)]);
             let alpha_edit = match widgets::number_field(
                 ui,
                 Id::unique(("cp_stop_a", i)),
-                widgets::Lead::Named(tr("Opacity")),
+                widgets::Lead::Named(&alpha_name),
                 Some((f64::from(stop.color.a) * 100.0).round()),
                 "%",
                 42.0,
@@ -1648,7 +1659,9 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
             }
             // Remove stop button (24pt).
             ui.add_enabled_ui(can_remove, |ui| {
-                if icons::button(ui, Icon::Minus, 24.0, false, tr("Remove stop")).clicked() && can_remove {
+                let rm = icons::button(ui, Icon::Minus, 24.0, false, tr("Remove stop"));
+                crate::a11y::named_button(&rm, &trf("Remove stop {n}", &[("n", &stop_n)]));
+                if rm.clicked() && can_remove {
                     remove_idx = Some(i);
                 }
             });
@@ -1972,8 +1985,8 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     if let Some(stop_rect) = app.ui.stop_picker_popover.as_ref().map(|p| p.rect).filter(|r| r.is_positive()) {
         held.push(stop_rect);
     }
-    // A dropdown or secondary stop popover open as the picker draws takes this Escape first.
-    let escape = egui::Popup::is_any_open(ctx) || app.ui.stop_picker_popover.is_some();
+    // A dropdown, variable picker, or secondary stop popover open as the picker draws takes this Escape first.
+    let escape = egui::Popup::is_any_open(ctx) || crate::variable_ui::picker_open(ctx) || app.ui.stop_picker_popover.is_some();
     let closed = pop.show(ctx, open, Hold { rects: &held, escape }, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         ui.add_space(8.0);
@@ -2064,7 +2077,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
             stop_pop = stop_pop.close_on_outside(!own);
             let mut stop_held: Vec<Rect> = vec![main_rect];
             stop_held.extend(crate::variable_ui::picker_rect(ctx));
-            let stop_escape = egui::Popup::is_any_open(ctx);
+            let stop_escape = egui::Popup::is_any_open(ctx) || crate::variable_ui::picker_open(ctx);
             let stop_closed = stop_pop.show(ctx, stop_open, Hold { rects: &stop_held, escape: stop_escape }, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 ui.add_space(8.0);
@@ -3280,6 +3293,61 @@ mod tests {
         u.frame(vec![]);
         assert!(u.app.ui.stop_picker_popover.is_none(), "Escape closes the secondary stop popover");
         assert!(u.app.ui.picker.is_some(), "main fill popover remains open after closing secondary stop popover");
+    }
+
+    #[test]
+    fn add_stop_uses_position_midpoint_and_preserves_bindings() {
+        use egui::accesskit::Role;
+        use figcraft_color::ColorStop;
+
+        let mut s = Session::new();
+        let id =
+            NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40, "props": {"fill": "#ff0000"}})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+        let var = s.execute("variable.create", &json!({"collection": "Tokens", "name": "Blue", "type": "color", "value": "#0000ff"})).unwrap();
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        let mut grad = Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap());
+        grad.stops = vec![
+            ColorStop { position: 0.0, color: Color::from_hex("#ff0000").unwrap() },
+            ColorStop { position: 0.9, color: Color::from_hex("#0000ff").unwrap() },
+            ColorStop { position: 0.3, color: Color::from_hex("#00ff00").unwrap() },
+        ];
+        write(&mut u.app, &target, &Paint::gradient(grad), false);
+        u.app.session.execute("variable.bind", &json!({"ids": [id], "field": "fills/0/stops/1/color", "variable": var["id"]})).unwrap();
+        let before_binding = u.app.session.doc().unwrap().node(id).unwrap().bound.get("fills/0/stops/1/color").cloned();
+        assert!(before_binding.is_some(), "expected stop 1 color variable binding before adding stop");
+
+        u.app.ui.picker = Some(target);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let click = |u: &mut Ui, at| {
+            u.button(at, true);
+            u.button(at, false);
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+        };
+        let add = crate::panel_width_tests::control(&mut u, Role::Button, "Add stop").expect("Add stop button");
+        click(&mut u, add);
+        let doc = u.app.session.doc().unwrap();
+        let node = doc.node(id).unwrap();
+        let PaintKind::Gradient(g) = &node.fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert_eq!(g.stops.len(), 4, "new stop should be appended");
+        assert!(
+            (g.stops[3].position - 0.15).abs() < 1e-4,
+            "midpoint between pos 0.0 and next-by-position 0.3 should be 0.15, got {}",
+            g.stops[3].position
+        );
+        assert_eq!(
+            node.bound.get("fills/0/stops/1/color").cloned(),
+            before_binding,
+            "appending a stop must preserve existing stop variable bindings"
+        );
     }
 }
 

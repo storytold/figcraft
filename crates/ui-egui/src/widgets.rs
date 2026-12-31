@@ -562,7 +562,7 @@ pub(crate) fn update_selection_snapshot(ctx: &egui::Context, doc_uid: Option<u64
 }
 
 /// Drop a field draft when the active selection, document, or layer value has changed since the edit began.
-fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<String>, Option<SelectionSnapshot>) {
+fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>, fixed_decimals: Option<usize>) -> (Option<String>, Option<SelectionSnapshot>) {
     let editing_id = id.with("editing");
     let owner_id = id.with("owner_sel");
     let owner_val_id = id.with("owner_val");
@@ -594,7 +594,7 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
         && let Some(text) = editing.as_mut()
         && ui.data(|d| d.get_temp::<String>(kept_id)).as_deref() == Some(text.as_str())
     {
-        let shown = fmt_num_local(c);
+        let shown = fixed_decimals.map_or_else(|| fmt_num_local(c), |d| fmt_num_fixed_local(c, d));
         ui.data_mut(|d| {
             d.insert_temp(owner_val_id, current_val);
             d.remove::<bool>(id.with("edited"));
@@ -761,7 +761,7 @@ fn number_field_impl(
     let edit_rect = Rect::from_min_max(pos2(rect.min.x + lead_w, rect.min.y), rect.max);
     let editing_id = id.with("editing");
     let owner_id = id.with("owner_sel");
-    let (mut editing, cur_snap) = sync_field_owner(ui, id, value);
+    let (mut editing, cur_snap) = sync_field_owner(ui, id, value, fixed_decimals);
     // Alt held over the field scrubs it too, as the label always does: "hover the input field
     // itself and hold down the modifier key" (Adjust alignment, rotation, position, and
     // dimensions). The field senses drags only while Alt is held, or while a scrub begun that way
@@ -1088,7 +1088,7 @@ pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> O
         return None;
     }
     let value = value();
-    let text = sync_field_owner(ui, id, value).0?;
+    let text = sync_field_owner(ui, id, value, None).0?;
     let cursor = egui::TextEdit::load_state(ui.ctx(), id.with("te")).and_then(|s| s.cursor.char_range());
     let ctx = ui.ctx().clone();
     let replayed = replay_typing(text, cursor.map(|r| (r.secondary.index.into(), r.primary.index.into())), &before, |t| ctx.copy_text(t));
