@@ -221,10 +221,10 @@ fn click_button(u: &mut Ui, at: Pos2, button: egui::PointerButton) {
     }
 }
 
-/// Click the picker's Image tab: the sixth of its 30 wide cells, under the title.
+/// Click the picker's Image tab.
 fn click_image_tab(u: &mut Ui) {
-    let picker = u.ctx.memory(|m| m.area_rect(window_id())).unwrap();
-    press(u, picker.min + egui::vec2(177.0, 52.0));
+    let at = crate::panel_width_tests::control(u, egui::accesskit::Role::Button, "Image").expect("the Image tab");
+    press(u, at);
 }
 
 fn click_upload(u: &mut Ui) {
@@ -681,4 +681,29 @@ fn a_selection_colors_rows_image_tab_fills_its_placeholder_and_replaces_the_imag
     }
     u.app.session.execute("selection.setPaint", &json!({"targets": targets, "paint": fills[0]})).unwrap();
     image_well_replaces("selection-colors", &mut u, target, read);
+}
+
+#[test]
+fn image_adjustment_numeric_field_maps_minus_10_to_plus_10_and_clamps() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let field_id = egui::Id::unique(("cp_img_num", "Exposure")).with("field");
+    let field_center = u.ctx.read_response(field_id).expect("Exposure numeric field").rect.center();
+    let type_and_enter = |u: &mut Ui, s: &str| {
+        press(u, field_center);
+        u.frame(vec![Event::Text(s.to_string())]);
+        u.frame(vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        u.frame(vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+    };
+    type_and_enter(&mut u, "-4.5");
+    assert!((top_image(&u, id, 1).filters.exposure - (-0.45)).abs() < 1e-4);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "-4.5"));
+    type_and_enter(&mut u, "4.56");
+    assert!((top_image(&u, id, 1).filters.exposure - 0.46).abs() < 1e-4);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "4.6"));
+    type_and_enter(&mut u, "15");
+    assert!((top_image(&u, id, 1).filters.exposure - 1.0).abs() < 1e-4);
 }

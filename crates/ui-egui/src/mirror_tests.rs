@@ -1150,11 +1150,11 @@ fn dropdown_inside(u: &mut Ui, value: &str) -> (f32, Vec<f32>) {
     let shapes = painted_shapes(u);
     let label = shapes
         .iter()
-        .find_map(|s| match s {
+        .filter_map(|s| match s {
             egui::Shape::Text(t) if t.galley.text() == value => Some(t.galley.rect.translate(t.pos.to_vec2())),
             _ => None,
         })
-        .filter(|r| field.contains(r.center()))
+        .find(|r| field.contains(r.center()))
         .unwrap_or_else(|| panic!("no label {value:?} in its dropdown"));
     let mut marks: Vec<f32> = shapes
         .iter()
@@ -1168,15 +1168,19 @@ fn dropdown_inside(u: &mut Ui, value: &str) -> (f32, Vec<f32>) {
     (from_start(if mirrored { label.max.x } else { label.min.x }), marks)
 }
 
-/// The picker's dropdowns mirror inside too: mirrored, the blend mode's icon and label and the
-/// colour model's label read from the right, with the chevron at the left end, each as far from
-/// the right edge as it is from the left in English.
+/// The picker's dropdowns mirror inside too: mirrored, the gradient type's label and the colour
+/// model's label read from the right, with the chevron at the left end, each as far from the
+/// right edge as it is from the left in English.
 #[test]
 fn a_mirrored_pickers_dropdowns_read_from_the_right_inside() {
     let mut measured = Vec::new();
     for mirrored in [false, true] {
         let mut u = picker_ui(mirrored, false);
-        measured.push([dropdown_inside(&mut u, "Normal"), dropdown_inside(&mut u, "Hex")]);
+        let hex = dropdown_inside(&mut u, "Hex");
+        let gradient_tab = crate::panel_width_tests::control(&mut u, egui::accesskit::Role::Button, "Gradient").expect("the Gradient tab");
+        click_at(&mut u, gradient_tab);
+        let linear = dropdown_inside(&mut u, "Linear");
+        measured.push([linear, hex]);
     }
     let (english, arabic) = (&measured[0], &measured[1]);
     for ((label_en, marks_en), (label_ar, marks_ar)) in english.iter().zip(arabic) {
@@ -1186,9 +1190,9 @@ fn a_mirrored_pickers_dropdowns_read_from_the_right_inside() {
             assert!((a - b).abs() <= 1.0, "icon and chevron as far from the start edge: {marks_en:?} and {marks_ar:?}");
         }
     }
-    // The blend mode's: its icon before the label, the chevron at the far end.
+    // The gradient type dropdown: label at the start, chevron at the far end of the 100 pt field.
     let (label, marks) = &english[0];
-    assert!(marks.len() >= 2 && marks[0] < *label && *marks.last().unwrap() > 190.0, "icon {marks:?}, label {label}");
+    assert!(!marks.is_empty() && *marks.last().unwrap() > *label && *marks.last().unwrap() > 80.0, "chevron {marks:?}, label {label}");
 }
 
 /// Mirrored, the paint-type tabs are placed from the right but still read first to last: Solid,
@@ -1274,8 +1278,8 @@ fn assert_mirrored(rtl: &[Placed], ltr: &[Placed]) {
 }
 
 /// The colour picker mirrors: with the window mirrored each of its controls (the paint-type tabs,
-/// the blend mode and colour model dropdowns, the value and opacity fields, the eyedropper, the
-/// recent swatches) is as far from the picker's right edge as it is from the left in English,
+/// the blend mode button, the colour model dropdown, the value and opacity fields, the eyedropper,
+/// the recent swatches) is as far from the picker's right edge as it is from the left in English,
 /// so the tabs read from the right (Solid first); the hue strip still runs from red on the left.
 #[test]
 fn the_colour_picker_reads_from_the_right_when_mirrored() {
@@ -1283,7 +1287,7 @@ fn the_colour_picker_reads_from_the_right_when_mirrored() {
     let (_, ltr) = placed_in(&mut english, crate::colorpicker::window_id());
     let mut arabic = picker_ui(true, false);
     let (rect, rtl) = placed_in(&mut arabic, crate::colorpicker::window_id());
-    for label in ["Solid", "Pattern", "Pick color (I)", "Hex"] {
+    for label in ["Solid", "Gradient", "Image", "Pattern", "Blend mode", "Pick color (I)", "Hex"] {
         span_of(&ltr, label);
     }
     assert_mirrored(&rtl, &ltr);

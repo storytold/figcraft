@@ -101,6 +101,8 @@ icons! {
     DistributeH,
     DistributeV,
     Rotate,
+    /// Rotate 90° clockwise: a rounded square with a quarter-turn arc arrow above-right.
+    Rotate90,
     FlipH,
     FlipV,
     CornerRadius,

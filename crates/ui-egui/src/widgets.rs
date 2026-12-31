@@ -424,6 +424,11 @@ pub fn number_field(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, suffix:
     number_field_mixed(ui, id, lead, value, suffix, width, step)?.settled()
 }
 
+/// [`number_field`] with its value right-aligned inside the box (for stacked numeric columns).
+pub fn number_field_right(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, suffix: &str, width: f32, step: f64) -> Option<FieldEdit> {
+    number_field_impl(ui, id, lead, value, suffix, width, step, None, Empty::Text(tr("Mixed")), true).0?.settled()
+}
+
 /// Ask number field `id` to open for typing on its next frame, its text selected (a tool that
 /// opens with its field focused, such as Scale). An edit left over from when the field was last
 /// shown (it went away with the keyboard on it) is dropped first, or the request would be ignored.
@@ -467,7 +472,7 @@ pub fn number_field_mixed(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, s
 /// [`number_field`] that shows `empty` (dim) for no value instead of "Mixed" (e.g. "Auto"): there
 /// is no value to edit relative to, so `+4` is 4.
 pub fn number_field_or(ui: &mut Ui, id: Id, value: Option<f64>, empty: &str, width: f32, step: f64) -> Option<FieldEdit> {
-    number_field_impl(ui, id, Lead::None, value, "", width, step, None, Empty::Text(empty)).0?.settled()
+    number_field_impl(ui, id, Lead::None, value, "", width, step, None, Empty::Text(empty), false).0?.settled()
 }
 
 /// [`number_field`] that can bind a variable: `binding` None = not bindable, `Some(None)` = shows
@@ -485,7 +490,7 @@ pub fn number_field_bindable(
     binding: Option<Option<&str>>,
     empty: Empty<'_>,
 ) -> (Option<Edit>, Option<BindEvent>) {
-    number_field_impl(ui, id, lead, value, suffix, width, step, binding, empty)
+    number_field_impl(ui, id, lead, value, suffix, width, step, binding, empty, false)
 }
 
 /// A save admitted for another document cannot make this reused field commit its cached draft.
@@ -658,9 +663,32 @@ fn paint_number_field_lead(ui: &mut Ui, lead: &Lead, lead_rect: Rect, rect: Rect
     }
 }
 
+/// Paint an idle number field's formatted value, left- or right-aligned inside `edit_rect`.
+#[allow(clippy::too_many_arguments)]
+fn paint_number_field_value(ui: &Ui, rect: Rect, edit_rect: Rect, value: Option<f64>, suffix: &str, empty: &str, right_align: bool, t: &Tokens) {
+    let s = match value {
+        Some(v) => format!("{}{}", fmt_num_local(v), suffix),
+        None => empty.to_string(),
+    };
+    let col = if value.is_some() { t.text } else { t.text_secondary };
+    if right_align {
+        let avail = (edit_rect.width() - 6.0).max(0.0);
+        let galley = ui.painter().layout_no_wrap(s.clone(), regular(11.0), col);
+        if galley.size().x <= avail {
+            ui.painter().galley(pos2(rect.max.x - 6.0 - galley.size().x, rect.center().y - galley.size().y / 2.0), galley, col);
+        } else {
+            crate::bidi::paint_name(ui.painter(), pos2(edit_rect.min.x, rect.center().y), &s, regular(11.0), col, avail);
+        }
+    } else {
+        // A value too long for its room ends in "…", so a cut number never reads as another.
+        crate::bidi::paint_name(ui.painter(), pos2(edit_rect.min.x, rect.center().y), &s, regular(11.0), col, edit_rect.width());
+    }
+}
+
 /// Implement the shared number field: label/icon lead, scrubbing, keyboard stepping and
 /// typing, select-all when a click starts editing, bindable values and deferred-save
 /// cancellation; returns an edit and/or bind event.
+#[allow(clippy::too_many_arguments)]
 fn number_field_impl(
     ui: &mut Ui,
     id: Id,
@@ -671,6 +699,7 @@ fn number_field_impl(
     step: f64,
     binding: Option<Option<&str>>,
     empty: Empty<'_>,
+    right_align: bool,
 ) -> (Option<Edit>, Option<BindEvent>) {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
@@ -785,15 +814,16 @@ fn number_field_impl(
     }
     match editing {
         Some(mut text) => {
+            let edit_area = if right_align { Rect::from_min_max(edit_rect.min, pos2(edit_rect.max.x - 6.0, edit_rect.max.y)) } else { edit_rect };
             let te = egui::TextEdit::singleline(&mut text)
                 .id(id.with("te"))
                 .frame(egui::Frame::NONE)
                 .font(regular(11.0))
-                .desired_width(edit_rect.width() - 6.0)
-                .align(egui::Align2::LEFT_CENTER);
+                .desired_width((edit_rect.width() - 6.0).max(8.0))
+                .align(if right_align { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER });
             // TextEdit already reserves the theme's 24 pt interaction height. Insetting its
             // top would move its baseline below the centered value painted while idle.
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit_rect));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit_area));
             let r = child.add(te);
             if r.changed() {
                 // Typing (the same value again included) is what lets a Cmd/Ctrl-begun edit commit
@@ -851,13 +881,7 @@ fn number_field_impl(
             }
         }
         None => {
-            let s = match value {
-                Some(v) => format!("{}{}", fmt_num_local(v), suffix),
-                None => empty.text().to_string(),
-            };
-            let col = if value.is_some() { t.text } else { t.text_secondary };
-            // A value too long for its room ends in "…", so a cut number never reads as another.
-            crate::bidi::paint_name(ui.painter(), pos2(edit_rect.min.x, rect.center().y), &s, regular(11.0), col, edit_rect.width());
+            paint_number_field_value(ui, rect, edit_rect, value, suffix, empty.text(), right_align, &t);
         }
     }
     // The variable button shows while the pointer is over a bindable field.
