@@ -531,13 +531,14 @@ impl Scaling {
         let hugs = n.child_layout.sizing_h == Sizing::Hug || n.child_layout.sizing_v == Sizing::Hug;
         let is_rounded = |(side, length): (&Option<f64>, f64)| side.is_none_or(|side| (side - self.k).abs() * length <= 1.0);
         let is_near = self.sides.get(&n.id).is_some_and(|sides| sides.iter().zip([n.width, n.height]).all(is_rounded));
-        if hugs && is_near { self.k } else { self.growth(n.id) }
+        let growth = self.growth(n.id);
+        if hugs && is_near && growth != 1.0 { self.k } else { growth }
     }
 }
 
 /// How many times its length a side gets; `None` for one that has no length.
 fn grown_side(old: f64, new: f64) -> Option<f64> {
-    (old > 1e-9 && new > 1e-9).then(|| new / old)
+    (old > 1e-9 && new > 1e-9).then_some(new / old)
 }
 
 /// Scale the layers `ids` by `k` with `edit`, and the other variants with them (edited together as `variants` says). Tiles
@@ -571,9 +572,9 @@ pub(crate) fn scale_with_patterns(
             _ => None,
         };
         let sources = nodes().flat_map(|n| n.paints().filter_map(source));
-        // What is scaled grows by `k`, except a layer that fills its frame.
+        // What is scaled grows by `k`, except a layer that fills its frame and what is in it.
         let fills = |id: &NodeId| before.node(*id).is_some_and(|n| [n.child_layout.sizing_h, n.child_layout.sizing_v].contains(&Sizing::Fill));
-        let filling = ids.iter().copied().filter(fills);
+        let filling = ids.iter().copied().filter(fills).flat_map(|id| before.subtree(id));
         let mut settled = doc.clone();
         scale(&mut settled, &scaling)?;
         crate::derived::normalize(&mut settled, &before);
@@ -795,7 +796,7 @@ pub(crate) fn scale_counterpart_details(doc: &mut Document, before: &Document, i
     let (Some(was), Some(n)) = (before.node(id), doc.node_mut(id)) else { return };
     // A text's tiles go by its font size, which its box is rounded from.
     let grown = match (was.kind.text(), n.kind.text()) {
-        (Some(old), Some(new)) if old.style.font_size > 0.0 => new.style.font_size / old.style.font_size,
+        (Some(old), Some(new)) => font_growth(&old.style, &new.style),
         _ => scaling.tiles_growth(was),
     };
     // From the paints it had, as several scaled layers can have the same counterpart.
@@ -808,15 +809,21 @@ pub(crate) fn scale_counterpart_details(doc: &mut Document, before: &Document, i
             network.segments.iter_mut().zip(&old.segments).for_each(|(edge, old)| edge.stroke = old.stroke);
             scale_edge_weights(network, grown);
         }
-        (NodeKind::Text(text), NodeKind::Text(old)) => scale_character_tiles(text, old, grown, scaling),
+        (NodeKind::Text(text), NodeKind::Text(old)) => scale_character_tiles(text, old, scaling),
         _ => {}
     }
     let now = [grown_side(was.width, n.width), grown_side(was.height, n.height)].map(|side| side.unwrap_or(1.0));
     scale_tiles(n, &paint_spaces(was), now, grown, scaling);
 }
 
-/// Scale the tiles that the characters of `text` had in `old` by `k`, unless its styles now lie over other characters.
-fn scale_character_tiles(text: &mut TextData, old: &TextData, k: f64, scaling: &Scaling) {
+/// How many times its font size in `old` a text style has in `new`.
+fn font_growth(old: &TextStyle, new: &TextStyle) -> f64 {
+    if old.font_size > 0.0 { new.font_size / old.font_size } else { 1.0 }
+}
+
+/// Scale the tiles that the characters of `text` had in `old` with their font size, unless its styles now lie over other
+/// characters.
+fn scale_character_tiles(text: &mut TextData, old: &TextData, scaling: &Scaling) {
     let ranges = |t: &TextData| t.runs.iter().map(|run| (run.start, run.end)).collect::<Vec<_>>();
     if ranges(text) != ranges(old) {
         return;
@@ -828,7 +835,8 @@ fn scale_character_tiles(text: &mut TextData, old: &TextData, k: f64, scaling: &
         if let (Some(mention), Some(old)) = (&mut style.mention, &old.mention) {
             mention.fills.clone_from(&old.fills);
         }
-        own_fills(style).into_iter().flatten().for_each(|fills| scale_paints(fills, k, scaling, false));
+        let grown = font_growth(old, style);
+        own_fills(style).into_iter().flatten().for_each(|fills| scale_paints(fills, grown, scaling, false));
     }
 }
 

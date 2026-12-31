@@ -745,6 +745,39 @@ fn the_tiles_of_a_match_grow_as_much_as_it_does() {
     }
 }
 
+/// #4286: a matching frame that hugs what it holds keeps its tiles, and the style they come from, when it keeps its size:
+/// also when the scaling is so little that its size would be within a pixel of growing with it.
+#[test]
+fn the_tiles_of_a_hugging_match_that_stays_stay() {
+    use figcraft_color::{ImageScaleMode, Paint};
+    for factor in [1.05, 2.0] {
+        let mut s = Session::new();
+        let layers = [0, 1000].map(|x| {
+            let held = rect(&mut s, f64::from(x), 0.0, 16.0, 16.0);
+            let [hugging, holder, frame] = [16, 100, 500].map(|size| {
+                let frame = json!({"x": x, "y": 0, "width": size, "height": size});
+                id_of(&ex(&mut s, "frame.create", frame)["id"]).unwrap()
+            });
+            for (layer, parent) in [(held, hugging), (hugging, holder), (holder, frame)] {
+                ex(&mut s, "node.reparent", json!({"ids": [layer], "parent": parent}));
+            }
+            ex(&mut s, "node.set", json!({"id": holder, "props": {"name": "Holder", "layout": "horizontal"}}));
+            ex(&mut s, "node.set", json!({"id": hugging, "props": {"name": "Hugging", "layout": "horizontal"}}));
+            ex(&mut s, "node.set", json!({"id": hugging, "props": {"sizingH": "hug", "sizingV": "hug"}}));
+            s.doc_mut().unwrap().get_mut(hugging).unwrap().fills = vec![Paint::image("picture", ImageScaleMode::Tile)];
+            (hugging, holder, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
+        });
+        ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(.., variant)| variant)}));
+        ex(&mut s, "component.multiEditVariants", json!({}));
+        let look = |s: &Session, id: NodeId| (s.doc().unwrap().node(id).unwrap().width, tiles_of(s, id));
+        let [scaled, matching] = layers.map(|(hugging, ..)| hugging);
+        let before = (look(&s, scaled), look(&s, matching));
+        ex(&mut s, "transform.scale", json!({"ids": [layers[0].1], "factor": factor}));
+        assert!(near(look(&s, scaled).1[0], factor * before.0.1[0]), "by {factor}: the scaled frame's tiles");
+        assert_eq!(look(&s, matching), before.1, "by {factor}: the match");
+    }
+}
+
 /// #4286: a layer that fills its frame gets its size from that, scaled itself or with it, so its tiles only grow as much as
 /// the frame lets it, evenly; its match in another variant the same.
 #[test]
@@ -753,8 +786,9 @@ fn the_tiles_of_a_filling_shape_grow_as_much_as_it_does() {
     let fills = [("both sides", json!({"sizingH": "fill", "sizingV": "fill"})), ("one side", json!({"sizingH": "fill"}))];
     let shapes = ["plain", "flattened", "flattened beside a solid", "flattened beside a turned one"];
     let cases = fills.iter().flat_map(|fill| shapes.map(|shape| (fill, shape)));
+    let cases = cases.flat_map(|(fill, shape)| [(fill, shape, "alone"), (fill, shape, "in a filling frame")]);
     let cases = cases.flat_map(|case| [(true, 2.0), (true, 0.5), (false, 2.0), (false, 0.5)].map(|way| (case, way)));
-    for (((sides, sizing), drawn), (scales_itself, factor)) in cases {
+    for (((sides, sizing), drawn, place), (scales_itself, factor)) in cases {
         let mut s = Session::new();
         let layers = [(0, 200), (1000, 300)].map(|(x, width)| {
             let mut parts = if drawn.contains("beside") { vec![rect(&mut s, f64::from(x), 50.0, 80.0, 30.0)] } else { vec![] };
@@ -771,11 +805,21 @@ fn the_tiles_of_a_filling_shape_grow_as_much_as_it_does() {
                 id_of(&ex(&mut s, "frame.create", frame)["id"]).unwrap()
             });
             ex(&mut s, "node.set", json!({"id": holder, "props": {"name": "Holder"}}));
-            ex(&mut s, "node.reparent", json!({"ids": [art], "parent": holder}));
+            let mut filling = art;
+            if place == "in a filling frame" {
+                let n = s.doc().unwrap().node(art).unwrap();
+                let frame = json!({"x": x, "y": 0, "width": n.width, "height": n.height});
+                filling = id_of(&ex(&mut s, "frame.create", frame)["id"]).unwrap();
+                ex(&mut s, "node.reparent", json!({"ids": [art], "parent": filling}));
+                ex(&mut s, "node.set", json!({"id": filling, "props": {"name": "Box", "layout": "horizontal"}}));
+            }
+            ex(&mut s, "node.reparent", json!({"ids": [filling], "parent": holder}));
             ex(&mut s, "node.reparent", json!({"ids": [holder], "parent": frame}));
             ex(&mut s, "node.set", json!({"id": holder, "props": {"layout": "horizontal"}}));
-            ex(&mut s, "node.set", json!({"id": art, "props": sizing}));
-            (art, holder, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
+            for layer in [filling, art] {
+                ex(&mut s, "node.set", json!({"id": layer, "props": sizing}));
+            }
+            (art, filling, holder, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
         });
         ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(.., variant)| variant)}));
         ex(&mut s, "component.multiEditVariants", json!({}));
@@ -786,7 +830,7 @@ fn the_tiles_of_a_filling_shape_grow_as_much_as_it_does() {
             })
         };
         let before = look(&s);
-        let scaled = if scales_itself { layers[0].0 } else { layers[0].1 };
+        let scaled = if scales_itself { layers[0].1 } else { layers[0].2 };
         ex(&mut s, "transform.scale", json!({"ids": [scaled], "factor": factor}));
         let after = look(&s);
         let stays = scales_itself && *sides == "both sides";
@@ -797,7 +841,7 @@ fn the_tiles_of_a_filling_shape_grow_as_much_as_it_does() {
             // The layout moves the grid's start with a side that it stretches.
             let axes = |tiles: &[f64]| tiles[..4].to_vec();
             let grew = axes(&after.1).iter().zip(axes(&before.1)).all(|(a, b)| near(*a, growth * b));
-            let case = format!("{drawn} filling {sides}, by {factor}, itself {scales_itself}, variant {variant}");
+            let case = format!("{drawn} filling {sides}, {place}, by {factor}, itself {scales_itself}, variant {variant}");
             assert!(grew, "{case}: {sides_grew:?}, {:?} to {:?}", before.1, after.1);
         }
     }
@@ -808,7 +852,6 @@ fn the_tiles_of_a_filling_shape_grow_as_much_as_it_does() {
 #[test]
 fn the_tiles_of_a_matching_text_grow_with_it() {
     use figcraft_color::{ImageScaleMode, Paint, PaintKind};
-    let mut s = Session::new();
     let tiled = |scale: f64| {
         let mut image = Paint::image("picture", ImageScaleMode::Tile);
         if let PaintKind::Image(img) = &mut image.kind {
@@ -816,30 +859,42 @@ fn the_tiles_of_a_matching_text_grow_with_it() {
         }
         vec![image]
     };
-    let layers = [(0, 0.5), (1000, 0.25)].map(|(x, own)| {
-        let frame = id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 200, "height": 200}))["id"]).unwrap();
-        let text = id_of(&ex(&mut s, "text.create", json!({"text": "Tiles", "x": x, "y": 0}))["id"]).unwrap();
-        s.doc_mut().unwrap().get_mut(text).unwrap().fills = tiled(1.0);
-        ex(&mut s, "text.style", json!({"id": text, "start": 0, "end": 3, "textFills": ["#0000FF"]}));
-        if let NodeKind::Text(t) = &mut s.doc_mut().unwrap().get_mut(text).unwrap().kind {
-            t.runs[0].style.fills = Some(tiled(own));
-        }
-        ex(&mut s, "node.reparent", json!({"ids": [text], "parent": frame}));
-        (text, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
-    });
-    ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(_, variant)| variant)}));
-    ex(&mut s, "component.multiEditVariants", json!({}));
-    ex(&mut s, "transform.scale", json!({"ids": [layers[0].0], "factor": 2}));
-    let look = |id: NodeId| {
+    // The width of a text, and of its styles the font size and the scale of the image.
+    let look = |s: &Session, id: NodeId| {
         let n = s.doc().unwrap().node(id).unwrap();
-        let own = n.kind.text().unwrap().runs[0].style.fills.as_ref().unwrap();
-        let scales = [&n.fills, own].map(|paints| match &paints[0].kind {
-            PaintKind::Image(img) => img.scale,
+        let text = n.kind.text().unwrap();
+        let own = &text.runs[0].style;
+        let styles = [(text.style.font_size, &n.fills), (own.font_size, own.fills.as_ref().unwrap())];
+        let styles = styles.map(|(size, paints)| match &paints[0].kind {
+            PaintKind::Image(img) => (size, img.scale),
             other => panic!("no image: {other:?}"),
         });
-        (n.width, scales)
+        (n.width, styles)
     };
-    let [scaled, matching] = layers.map(|(text, _)| look(text));
-    assert_eq!(matching.0, scaled.0);
-    assert_eq!((scaled.1, matching.1), ([2.0, 1.0], [2.0, 0.5]));
+    for own_size in [20, 40] {
+        let mut s = Session::new();
+        let layers = [(0, 0.5), (1000, 0.25)].map(|(x, own)| {
+            let frame = id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 200, "height": 200}))["id"]).unwrap();
+            let text = id_of(&ex(&mut s, "text.create", json!({"text": "Tiles", "x": x, "y": 0}))["id"]).unwrap();
+            ex(&mut s, "node.set", json!({"id": text, "props": {"fontSize": 20}}));
+            s.doc_mut().unwrap().get_mut(text).unwrap().fills = tiled(1.0);
+            ex(&mut s, "text.style", json!({"id": text, "start": 0, "end": 3, "fontSize": own_size, "textFills": ["#0000FF"]}));
+            if let NodeKind::Text(t) = &mut s.doc_mut().unwrap().get_mut(text).unwrap().kind {
+                t.runs[0].style.fills = Some(tiled(own));
+            }
+            ex(&mut s, "node.reparent", json!({"ids": [text], "parent": frame}));
+            (text, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
+        });
+        ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(_, variant)| variant)}));
+        ex(&mut s, "component.multiEditVariants", json!({}));
+        let texts = layers.map(|(text, _)| text);
+        let before = texts.map(|text| look(&s, text));
+        ex(&mut s, "transform.scale", json!({"ids": [texts[0]], "factor": 2}));
+        let after = texts.map(|text| look(&s, text));
+        assert!(near(after[0].1[1].1, 2.0 * before[0].1[1].1), "{own_size}: the scaled text's own tiles");
+        assert!(near(after[1].1[0].1, 2.0 * before[1].1[0].1), "{own_size}: the match's tiles");
+        for (after, before) in after.iter().zip(&before).flat_map(|(a, b)| a.1.iter().zip(&b.1)) {
+            assert!(near(after.1 / before.1, after.0 / before.0), "characters of {own_size}: {before:?} to {after:?}");
+        }
+    }
 }
