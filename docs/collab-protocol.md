@@ -189,7 +189,18 @@ Every synced thing is an **object** with an id, a type and a set of **properties
   A refused update leaves both revisions unchanged. The sender should
   reconnect to refresh any local changes to the base.
 
-  The same check applies to a shared version saved from the branch base,
+  If main deletes a layer while a transfer is in flight, the server checks
+  the last recorded edge settings for that generation, including a cleared
+  override. This applies when a branch or checkpoint first receives the
+  layer and when the batch deletes it again. Taking main's deletion into
+  the base still allows the branch to keep its own head.
+
+  A merge in the other direction carries no branch id. Once a layer has
+  disappeared from a branch, the server cannot distinguish a delayed
+  merge from a local edit to the live layer on main. A branch deletion
+  alone therefore does not block that edit.
+
+  A shared version saved from the branch base must retain the head's ink,
   even if its diff omits the vector. If the branch head lost the layer
   while the save was in flight, a checkpoint containing that generation
   must preserve the last recorded edge settings. A checkpoint omitting

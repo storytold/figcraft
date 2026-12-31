@@ -70,6 +70,16 @@ impl DeletedStrokes {
         !saved.edges.is_empty() && network.segments.len() == saved.segments && stroke_edges(network).eq(saved.edges.iter().cloned())
     }
 
+    /// Both sides deleted the same generation. Neither truncated record
+    /// can establish that a transfer preserved the edge settings.
+    pub(crate) fn matches_capture(&self, id: NodeId, other: &Self) -> bool {
+        match (self.0.get(&id), other.0.get(&id)) {
+            (None, None) => true,
+            (Some(a), Some(b)) => !a.edges.is_empty() && a.segments == b.segments && a.edges == b.edges,
+            _ => false,
+        }
+    }
+
     /// An editor can restore a layer, clear its strokes and delete it again
     /// without changing its id or generation. The last deletion wins.
     pub(crate) fn forget(&mut self, deleted: &BTreeMap<NodeId, NodeGuid>) {

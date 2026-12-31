@@ -132,12 +132,18 @@ struct StrokeTarget<'a> {
     id: NodeId,
     guid: NodeGuid,
     network: Option<&'a VectorNetwork>,
+    // A create followed by a delete leaves its paint only in the undo record.
+    captured: Option<&'a DeletedStrokes>,
 }
 
 impl StrokeTarget<'_> {
+    fn same_generation(self, guid: NodeGuid) -> bool {
+        self.guid.is_zero() || guid.is_zero() || self.guid == guid
+    }
+
     fn source(self, replica: &Replica) -> Option<&VectorNetwork> {
         let node = replica.document().node(self.id)?;
-        if !self.guid.is_zero() && !node.guid.is_zero() && self.guid != node.guid {
+        if !self.same_generation(node.guid) {
             return None;
         }
         let NodeKind::Vector { network } = &node.kind else { return None };
@@ -1612,9 +1618,41 @@ impl Server {
     fn misses_stroke_changes(base: &Replica, source: &Replica, destinations: &[&Replica]) -> bool {
         source.document().nodes().any(|n| {
             let NodeKind::Vector { network } = &n.kind else { return false };
-            let path = StrokeTarget { id: n.id, guid: n.guid, network: Some(network) };
+            let path = StrokeTarget { id: n.id, guid: n.guid, network: Some(network), captured: None };
             let matches = |other: &Replica| path.source(other).map_or_else(|| !network.has_segment_strokes(), |v| path.same_strokes(v));
             !matches(base) && destinations.iter().any(|d| !matches(d))
+        })
+    }
+
+    /// Main can delete the source while a branch transfer is in flight.
+    /// A tokenless creation cannot prove it was a different generation.
+    fn loses_from_main(&self, target: StrokeTarget<'_>) -> bool {
+        if target.loses_from(&self.state) {
+            return true;
+        }
+        let Some(&guid) = self.deleted_guids.get(&target.id) else { return false };
+        if !target.same_generation(guid) {
+            return false;
+        }
+        if let Some(network) = target.network {
+            return !self.deleted_strokes.matches(target.id, network);
+        }
+        target.captured.is_some_and(|capture| !self.deleted_strokes.matches_capture(target.id, capture))
+    }
+
+    fn misses_update_from_main(&self, base: &Replica, next_base: &Replica, next_head: &Replica) -> bool {
+        if Self::misses_stroke_changes(base, &self.state, &[next_base, next_head]) {
+            return true;
+        }
+        // A stroke-only change followed by deletion can leave no incoming
+        // vector diff. Taking the deletion into the base still permits a
+        // local resolution that keeps the branch's own head.
+        self.deleted_guids.iter().any(|(&id, &guid)| {
+            let source = StrokeTarget { id, guid, network: None, captured: None };
+            let Some(before) = source.source(base) else { return false };
+            let Some(after) = source.source(next_base) else { return false };
+            let differs = |path| !self.deleted_strokes.matches(id, path);
+            differs(before) && (differs(after) || source.source(next_head).is_some_and(differs))
         })
     }
 
@@ -1627,7 +1665,7 @@ impl Server {
         let tokens = Self::vector_tokens(&branch.base, diff);
         branch.head_deleted_guids.iter().any(|(&id, &guid)| {
             let guid = if tokens.get(&id) == Some(&false) { NodeGuid::ZERO } else { guid };
-            let deleted = StrokeTarget { id, guid, network: None };
+            let deleted = StrokeTarget { id, guid, network: None, captured: None };
             deleted.source(version).is_some_and(|network| !branch.head_deleted_strokes.matches(id, network))
         })
     }
@@ -1679,7 +1717,8 @@ impl Server {
                     (guid, None)
                 }
             };
-            let target = StrokeTarget { id, guid: if known { guid } else { NodeGuid::ZERO }, network };
+            let captured = network.is_none().then_some(&applied.deleted_strokes);
+            let target = StrokeTarget { id, guid: if known { guid } else { NodeGuid::ZERO }, network, captured };
             let unstyled = network.map_or_else(|| !applied.deleted_strokes.contains(id), |n| !n.has_segment_strokes());
             (unstyled && target.source(before).is_some_and(VectorNetwork::has_segment_strokes)) || loses_source(target)
         })
@@ -1728,7 +1767,7 @@ impl Server {
         if name.is_empty() {
             return self.branch_reject(from, &id, "branch name can't be empty");
         }
-        let from_main = |target: StrokeTarget<'_>| target.loses_from(&self.state);
+        let from_main = |target: StrokeTarget<'_>| self.loses_from_main(target);
         let Some((base, base_applied)) = self.apply_branch(from, &self.state, &base_diff, from_main) else {
             return self.branch_reject(from, &id, "branch base couldn't be applied");
         };
@@ -1824,7 +1863,7 @@ impl Server {
         let source = |target: StrokeTarget<'_>| {
             let id = target.id;
             target.conflicts_with_history(branch)
-                || (!branch.head.document().contains(id) && !branch.head_deleted_guids.contains_key(&id) && target.loses_from(&self.state))
+                || (!branch.head.document().contains(id) && !branch.head_deleted_guids.contains_key(&id) && self.loses_from_main(target))
         };
         let Some((next, captured)) = self.apply_branch(from, &branch.head, &changes, source) else {
             return self.branch_reject(from, id, "branch edit couldn't be applied");
@@ -1913,14 +1952,14 @@ impl Server {
         {
             return self.branch_reject(from, id, e.to_string());
         }
-        let from_main = |target: StrokeTarget<'_>| target.loses_from(&self.state);
+        let from_main = |target: StrokeTarget<'_>| self.loses_from_main(target);
         let Some((next_base, base_applied)) = self.apply_branch(from, &branch.base, &base_changes, from_main) else {
             return self.branch_reject(from, id, "branch base update couldn't be applied");
         };
         let Some((next_head, head_applied)) = self.apply_branch(from, &branch.head, &head_changes, from_main) else {
             return self.branch_reject(from, id, "branch head update couldn't be applied");
         };
-        if !self.reads(from).segment_strokes && Self::misses_stroke_changes(&branch.base, &self.state, &[&next_base, &next_head]) {
+        if !self.reads(from).segment_strokes && self.misses_update_from_main(&branch.base, &next_base, &next_head) {
             return self.branch_reject(from, id, "Update FigCraft and reconnect to sync a branch with per-segment strokes.");
         }
         if self
@@ -2182,7 +2221,7 @@ impl Server {
             return reject("the version uses a node id outside your id space");
         }
         let source =
-            |target: StrokeTarget<'_>| target.conflicts_with_history(b) || (!b.base.document().contains(target.id) && target.loses_from(&self.state));
+            |target: StrokeTarget<'_>| target.conflicts_with_history(b) || (!b.base.document().contains(target.id) && self.loses_from_main(target));
         let Some((doc, _)) = self.apply_branch(from, &b.base, &v.diff, source) else {
             return reject("the version couldn't be applied");
         };

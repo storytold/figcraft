@@ -707,6 +707,203 @@ mod segment_stroke_branches {
         check_version_restore(None);
     }
 
+    mod deleted_main {
+        use super::*;
+
+        struct Layer {
+            id: NodeId,
+            page: NodeId,
+            guid: NodeGuid,
+        }
+
+        impl Layer {
+            fn create(&self, weight: Option<f64>, guid: Option<NodeGuid>) -> Change {
+                let props = guid.into_iter().map(|g| (Prop::Guid, Json::of(&g).unwrap())).collect();
+                Change::Create {
+                    id: self.id,
+                    kind: Json::of(&path(0.0, weight.map(ink))).unwrap(),
+                    parent: Some(self.page),
+                    position: "a5".into(),
+                    props,
+                }
+            }
+        }
+
+        fn main_edit(s: &mut Server, author: u32, change: Change) {
+            let seq = s.seq();
+            s.receive(author, ClientMsg::Changes { base_seq: seq, batch_id: next_batch(), changes: vec![change] });
+            assert_eq!(s.seq(), seq + 1);
+        }
+
+        fn after_delete(weight: Option<f64>) -> (Server, u32, u32, Layer) {
+            let (d, page, _) = doc();
+            let (mut s, editor, old) = clients(d);
+            start(&mut s, editor, vec![]);
+            let layer = Layer { id: NodeId((u64::from(editor) << 32) | 10), page, guid: NodeGuid::fresh() };
+            main_edit(&mut s, editor, layer.create(weight, Some(layer.guid)));
+            assert_eq!(s.document().node(layer.id).unwrap().kind, path(0.0, weight.map(ink)));
+            main_edit(&mut s, editor, Change::Delete { id: layer.id });
+            assert!(!s.document().contains(layer.id));
+            (s, editor, old, layer)
+        }
+
+        fn update(base_changes: Vec<Change>, head_changes: Vec<Change>) -> ClientMsg {
+            ClientMsg::Branch(Box::new(BranchReq::UpdateFromMain { id: "b1".into(), base_changes, head_changes }))
+        }
+
+        fn refused(s: &mut Server, old: u32, request: ClientMsg) {
+            let before = s.state().unwrap();
+            s.journaling(true);
+            let out = s.receive(old, request);
+            assert!(
+                matches!(out.as_slice(), [Outgoing::To(to, ServerMsg::Branch(ev))] if *to == old
+                    && matches!(ev.as_ref(), BranchEvent::Rejected { .. })),
+                "{out:?}"
+            );
+            assert_eq!(s.state().unwrap(), before);
+            assert!(s.take_journal().is_empty());
+        }
+
+        #[test]
+        fn a_transfer_prepared_before_deletion_cannot_lose_the_stroke_on_either_side() {
+            let (mut s, editor, old, layer) = after_delete(Some(6.0));
+            let stale = vec![layer.create(None, Some(layer.guid))];
+            refused(&mut s, old, update(stale.clone(), stale.clone()));
+            refused(&mut s, old, update(stale.clone(), vec![]));
+            refused(&mut s, old, update(vec![], stale.clone()));
+
+            let unknown = vec![layer.create(None, None)];
+            refused(&mut s, old, update(unknown.clone(), unknown));
+
+            // A capable editor may deliberately omit the stroke.
+            s.receive(editor, update(stale.clone(), stale));
+            assert_eq!(branch_head(&s).node(layer.id).unwrap().kind, path(0.0, None));
+        }
+
+        #[test]
+        fn a_restart_and_a_later_kind_write_cannot_hide_a_tokenless_transfer() {
+            let (s, _, _, layer) = after_delete(Some(6.0));
+            let mut s = Server::restore(s.state().unwrap(), "tok", Limits::default()).unwrap();
+            let (old, _) = s.join(hello_of(&client_version().replace(" segment-strokes", ""))).unwrap();
+            let moved = Change::Set { id: layer.id, prop: Prop::Kind, value: Json::of(&path(1.0, None)).unwrap() };
+            let changes = vec![layer.create(None, None), moved];
+            refused(&mut s, old, update(changes.clone(), changes));
+        }
+
+        #[test]
+        fn a_create_then_delete_cannot_store_a_stripped_undo_record() {
+            let (mut s, _, old, layer) = after_delete(Some(6.0));
+            let changes = vec![layer.create(None, None), Change::Delete { id: layer.id }];
+            refused(&mut s, old, update(changes.clone(), changes));
+        }
+
+        #[test]
+        fn restoring_then_deleting_an_edge_must_keep_the_same_undo_record() {
+            for clear in [false, true] {
+                let (mut d, page, _) = doc();
+                let id = d.create(page, path(0.0, Some(ink(2.0))), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+                let layer = Layer { id, page, guid: d.node(id).unwrap().guid };
+                let (mut s, editor, old) = clients(d);
+                start(&mut s, editor, vec![]);
+                if clear {
+                    main_edit(&mut s, editor, Change::Set { id, prop: Prop::Kind, value: Json::of(&path(0.0, None)).unwrap() });
+                }
+                main_edit(&mut s, editor, Change::Delete { id });
+                s.receive(editor, update(vec![Change::Delete { id }], vec![Change::Delete { id }]));
+                assert_eq!(s.state().unwrap().branches[0].rev, 1);
+                let undo = vec![layer.create(None, None), Change::Delete { id }];
+                let request = update(undo.clone(), undo);
+                if clear {
+                    refused(&mut s, old, request);
+                } else {
+                    s.receive(old, request);
+                    assert_eq!(s.state().unwrap().branches[0].rev, 2);
+                }
+            }
+        }
+
+        #[test]
+        fn a_delayed_branch_creation_cannot_strip_the_deleted_source() {
+            let (mut s, _, old, layer) = after_delete(Some(6.0));
+            let req = BranchReq::Create {
+                id: "b2".into(),
+                name: "Delayed".into(),
+                time: 2,
+                base_seq: 1,
+                base_diff: vec![layer.create(None, Some(layer.guid))],
+                head_diff: vec![],
+            };
+            refused(&mut s, old, ClientMsg::Branch(Box::new(req)));
+        }
+
+        #[test]
+        fn an_edit_bringing_the_layer_to_a_branch_checks_the_deleted_source() {
+            let (mut s, _, old, layer) = after_delete(Some(6.0));
+            refused(&mut s, old, branch_edit(layer.create(None, Some(layer.guid))));
+        }
+
+        #[test]
+        fn a_delayed_checkpoint_cannot_strip_a_layer_deleted_only_on_main() {
+            let (mut s, _, old, layer) = after_delete(Some(6.0));
+            s.journaling(true);
+            refused_save(&mut s, old, vec![layer.create(None, Some(layer.guid))]);
+            assert!(s.take_journal().is_empty());
+        }
+
+        #[test]
+        fn a_deleted_plain_path_and_a_new_generation_remain_available() {
+            for weight in [None, Some(6.0)] {
+                let (mut s, _, old, layer) = after_delete(weight);
+                let guid = if weight.is_some() { NodeGuid::fresh() } else { layer.guid };
+                let changes = vec![layer.create(None, Some(guid))];
+                s.receive(old, update(changes.clone(), changes));
+                let head = branch_head(&s);
+                let node = head.node(layer.id).unwrap();
+                assert_eq!(node.guid, guid);
+                assert_eq!(node.kind, path(0.0, None));
+            }
+        }
+
+        #[test]
+        fn an_empty_update_cannot_skip_a_weight_change_before_deletion() {
+            for last in [Some(6.0), None, Some(2.0)] {
+                let (mut d, page, _) = doc();
+                let id = d.create(page, path(0.0, Some(ink(2.0))), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+                let (mut s, editor, old) = clients(d);
+                let local = path(1.0, Some(ink(9.0)));
+                start(&mut s, editor, vec![Change::Set { id, prop: Prop::Kind, value: Json::of(&local).unwrap() }]);
+                let paint = Change::Set { id, prop: Prop::Kind, value: Json::of(&path(0.0, last.map(ink))).unwrap() };
+                main_edit(&mut s, editor, paint);
+                main_edit(&mut s, editor, Change::Delete { id });
+                if last == Some(2.0) {
+                    s.receive(old, update(vec![], vec![]));
+                    assert_eq!(s.state().unwrap().branches[0].rev, 1);
+                } else {
+                    refused(&mut s, old, update(vec![], vec![]));
+                }
+
+                // Taking main's deletion for the base can still keep the local head.
+                s.receive(old, update(vec![Change::Delete { id }], vec![]));
+                assert!(s.state().unwrap().branches[0].base_diff.is_empty());
+                assert_eq!(branch_head(&s).node(id).unwrap().kind, local);
+            }
+        }
+
+        #[test]
+        fn a_deleted_branch_layer_does_not_lock_local_edits_to_a_live_main_path() {
+            let (mut d, page, _) = doc();
+            let id = d.create(page, path(0.0, None), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+            let (mut s, editor, old) = clients(d);
+            let painted = path(0.0, Some(ink(6.0)));
+            start(&mut s, editor, vec![Change::Set { id, prop: Prop::Kind, value: Json::of(&painted).unwrap() }]);
+            s.receive(editor, branch_edit(Change::Delete { id }));
+            assert!(!branch_head(&s).contains(id));
+            let local = path(1.0, None);
+            main_edit(&mut s, old, Change::Set { id, prop: Prop::Kind, value: Json::of(&local).unwrap() });
+            assert_eq!(s.document().node(id).unwrap().kind, local);
+        }
+    }
+
     mod delayed_strokes {
         use super::*;
 
