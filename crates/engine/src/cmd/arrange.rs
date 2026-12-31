@@ -1,6 +1,6 @@
 //! Arrange: align, distribute, tidy, z-order, flips, rotations and numeric transforms.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use figcraft_doc::{Document, EffectKind, LetterSpacing, LineHeight, Node, NodeId, NodeKind, Sizing, TextAutoResize, TextStyle};
 use figcraft_geom::{Affine, Point, Rect};
@@ -483,31 +483,48 @@ pub(crate) fn scale_fits(doc: &Document, id: NodeId, k: f64) -> bool {
 /// keeps its bindings, which draw at the variable's value times the factor; any other layer not
 /// inside an instance keeps the scaled value and drops the binding of each length it scaled.
 pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
-    let scaled = doc.subtree(id).into_iter().collect();
-    scale_node_among(doc, id, k, &scaled)
+    let growth = doc.subtree(id).into_iter().map(|i| (i, k)).collect();
+    scale_node_among(doc, id, k, &growth)
 }
 
-/// The layers that grow when `ids` are scaled: those, all in them, and their instances elsewhere.
-pub(crate) fn layers_growing(doc: &Document, ids: &[NodeId]) -> HashSet<NodeId> {
-    let scaled: HashSet<NodeId> = ids.iter().flat_map(|id| doc.subtree(*id)).collect();
-    let instances = doc.nodes().filter(|n| main_giving_its_size(doc, n).is_some_and(|main| scaled.contains(&main))).map(|n| n.id);
-    instances.collect::<Vec<_>>().into_iter().chain(scaled).collect()
+/// How many times its size each layer gets from an edit; 1 for one that isn't there.
+pub(crate) type Growth = HashMap<NodeId, f64>;
+
+/// Scale the layers `ids` by `k` with `edit`, which is told how they and the sources of their patterns, wherever those
+/// are, grow. That is read off a first `edit` of a copy, once instances follow their main and auto layout has its say.
+pub(crate) fn scale_with_patterns(doc: &mut Document, ids: &[NodeId], k: f64, edit: impl Fn(&mut Document, &Growth) -> Result<()>) -> Result<()> {
+    let mut growth: Growth = ids.iter().flat_map(|id| doc.subtree(*id)).map(|i| (i, k)).collect();
+    let source = |paint: &figcraft_color::Paint| match &paint.kind {
+        figcraft_color::PaintKind::Pattern(pattern) => Some(NodeId(pattern.source)),
+        _ => None,
+    };
+    let sources: HashSet<NodeId> = growth.keys().filter_map(|i| doc.node(*i)).flat_map(|n| n.paints().filter_map(source)).collect();
+    if !sources.is_empty() {
+        let mut scaled = doc.clone();
+        edit(&mut scaled, &growth)?;
+        super::styles::detach_edited(&mut scaled, &super::styles::bound_before(doc, ids));
+        crate::derived::normalize(&mut scaled, doc);
+        growth.extend(sources.into_iter().filter_map(|i| Some((i, growth_of(doc, &scaled, i, k)?))));
+    }
+    edit(doc, &growth)
 }
 
-/// The main component that the instance `n`, not a layer of another one, has its size from: none when its size is
-/// its own or that of the frame it fills.
-fn main_giving_its_size(doc: &Document, n: &Node) -> Option<NodeId> {
-    let NodeKind::Instance { component, .. } = &n.kind else { return None };
-    let main = doc.node(*component)?;
-    let is_its_size = |own: f64, of_main: f64| (own - of_main * n.scale_factor).abs() < 1e-6;
-    let fills = [n.child_layout.sizing_h, n.child_layout.sizing_v].contains(&Sizing::Fill);
-    let has_its_size = is_its_size(n.width, main.width) && is_its_size(n.height, main.height);
-    (n.source.is_none_or(|source| source == *component) && !fills && !n.overrides.contains("size") && has_its_size).then_some(*component)
+/// How many times its size in `before` the layer `id` has in `after`, of the two sides together; `k` when it holds
+/// text, whose box ends on a whole pixel, and is that near.
+fn growth_of(before: &Document, after: &Document, id: NodeId, k: f64) -> Option<f64> {
+    let (old, new) = (before.node(id)?, after.node(id)?);
+    let is_k_times = |old: f64, new: f64| (new - old * k).abs() <= 1.0;
+    let holds_text = || before.subtree(id).into_iter().any(|i| before.node(i).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))));
+    if is_k_times(old.width, new.width) && is_k_times(old.height, new.height) && holds_text() {
+        return Some(k);
+    }
+    let growth = (new.width / old.width * (new.height / old.height)).sqrt();
+    Some(if growth.is_finite() && growth > 0.0 { growth } else { 1.0 })
 }
 
-/// [`scale_node`] for one of several layers scaled together: a pattern whose source is among the `scaled` layers
-/// (see [`layers_growing`]) grows with it.
-pub(crate) fn scale_node_among(doc: &mut Document, id: NodeId, k: f64, scaled: &HashSet<NodeId>) -> Result<()> {
+/// [`scale_node`] for one of several layers scaled together, where pattern sources grow by `growth`: what they don't,
+/// the pattern does.
+pub(crate) fn scale_node_among(doc: &mut Document, id: NodeId, k: f64, growth: &Growth) -> Result<()> {
     let k = if k.is_finite() && k > 0.0 { k } else { return Ok(()) };
     if !scale_fits(doc, id, k) {
         return Err(scale_range_error());
@@ -527,15 +544,15 @@ pub(crate) fn scale_node_among(doc: &mut Document, id: NodeId, k: f64, scaled: &
     // An instance inside another instance of the subtree is covered by the outer factor through
     // `scale_of`'s product (#2090); only an instance with no instance above it, up to `id`, takes k.
     let covered = covered_by_instance(doc, &sub, id);
-    // Tiles in document units: a tiled image's, and a pattern's when its source is scaled here too.
+    // Tiles in document units: a tiled image's, and a pattern's when its source grows too.
     let has_own_units = |paint: &figcraft_color::Paint| match &paint.kind {
         figcraft_color::PaintKind::Image(img) => img.scale_mode == figcraft_color::ImageScaleMode::Tile,
-        figcraft_color::PaintKind::Pattern(pattern) => scaled.contains(&NodeId(pattern.source)),
+        figcraft_color::PaintKind::Pattern(pattern) => growth.get(&NodeId(pattern.source)).is_some_and(|by| (by - 1.0).abs() > 1e-9),
         _ => false,
     };
     // `fixed_space`: they are drawn in a paint space whose units don't grow, so every pattern has to.
     let tiles = |paints: &mut Vec<figcraft_color::Paint>, fixed_space: bool| {
-        paints.iter_mut().filter(|p| fixed_space || has_own_units(p)).for_each(|p| scale_tile(&mut p.kind, k, scaled));
+        paints.iter_mut().for_each(|p| scale_tile(&mut p.kind, k, growth, fixed_space));
     };
     for (depth, i) in sub.iter().enumerate() {
         let n = doc.get_mut(*i)?;
@@ -667,8 +684,9 @@ fn draws_fills_in_a_paint_space(n: &Node) -> bool {
     network.regions.iter().any(|r| r.fills.is_none() && r.paint_space.is_some())
 }
 
-/// Scale the tiles of a paint by `k`; a pattern's own aren't where its source is one of the `scaled` layers.
-fn scale_tile(paint: &mut figcraft_color::PaintKind, k: f64, scaled: &HashSet<NodeId>) {
+/// Scale the tiles of a paint by `k`: a pattern's by what the `growth` of its source leaves in a `fixed_space`.
+/// Elsewhere they only follow their source, and the space between them with it.
+fn scale_tile(paint: &mut figcraft_color::PaintKind, k: f64, growth: &Growth, fixed_space: bool) {
     match paint {
         figcraft_color::PaintKind::Image(img) if img.scale_mode == figcraft_color::ImageScaleMode::Tile => {
             img.scale *= k;
@@ -677,10 +695,10 @@ fn scale_tile(paint: &mut figcraft_color::PaintKind, k: f64, scaled: &HashSet<No
             img.tile_transform[5] *= k;
         }
         figcraft_color::PaintKind::Pattern(pattern) => {
-            pattern.spacing = (pattern.spacing.0 * k, pattern.spacing.1 * k);
-            if !scaled.contains(&NodeId(pattern.source)) {
-                pattern.scale *= k;
-            }
+            let by_source = growth.get(&NodeId(pattern.source)).copied().unwrap_or(1.0);
+            let by = if fixed_space { k } else { by_source };
+            pattern.spacing = (pattern.spacing.0 * by, pattern.spacing.1 * by);
+            pattern.scale *= by / by_source;
         }
         _ => {}
     }
@@ -730,16 +748,18 @@ fn scale_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if !ids.iter().all(|i| scale_fits(doc, *i, k)) {
         return Err(scale_range_error());
     }
-    let scaled = layers_growing(doc, &ids);
-    for i in ids {
-        let Some(nb) = doc.world_bounds(i) else { continue };
-        scale_node_among(doc, i, k, &scaled)?;
-        // Keep relative position to the pivot.
-        let target = Point::new(pivot.x + (nb.x0 - pivot.x) * k, pivot.y + (nb.y0 - pivot.y) * k);
-        if let Some(after) = doc.world_bounds(i) {
-            move_world(doc, i, target.x - after.x0, target.y - after.y0)?;
+    scale_with_patterns(doc, &ids, k, |doc, growth| {
+        for i in &ids {
+            let Some(nb) = doc.world_bounds(*i) else { continue };
+            scale_node_among(doc, *i, k, growth)?;
+            // Keep relative position to the pivot.
+            let target = Point::new(pivot.x + (nb.x0 - pivot.x) * k, pivot.y + (nb.y0 - pivot.y) * k);
+            if let Some(after) = doc.world_bounds(*i) {
+                move_world(doc, *i, target.x - after.x0, target.y - after.y0)?;
+            }
         }
-    }
+        Ok(())
+    })?;
     ok()
 }
 

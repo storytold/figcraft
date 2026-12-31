@@ -317,6 +317,11 @@ fn scaling_a_flattened_shape_scales_its_tiles_once() {
         "pattern selected with its source's main",
         "image and pattern selected with its source's main",
         "image and pattern selected with its resized source's main",
+        "pattern selected with its limited source's main",
+        "image and pattern selected with its limited source's main",
+        "image and pattern selected with its half limited source's main",
+        "image and pattern selected with its filling source's main",
+        "image and pattern grouped with its limited source",
     ];
     let cases = cases.into_iter().flat_map(|tiles| [(tiles, true, false), (tiles, false, false), (tiles, true, true), (tiles, false, true)]);
     for (tiles, beside_a_solid, by_dragging) in cases {
@@ -329,6 +334,17 @@ fn scaling_a_flattened_shape_scales_its_tiles_once() {
             if tiles.contains("resized") {
                 ex(&mut s, "node.set", json!({"id": source, "props": {"width": 12}}));
             }
+        }
+        // In an auto layout frame that keeps it from doubling.
+        let limits = [("half limited", json!({"maxWidth": 12, "maxHeight": 12})), ("limited", json!({"maxWidth": 8, "maxHeight": 8}))];
+        let fills = ("filling", json!({"sizingH": "fill", "sizingV": "fill"}));
+        let mut in_layout = source;
+        if let Some((_, props)) = limits.into_iter().chain([fills]).find(|(name, _)| tiles.contains(name)) {
+            in_layout = id_of(&ex(&mut s, "frame.create", json!({"x": 700, "y": 100, "width": 8, "height": 8}))["id"]).unwrap();
+            ex(&mut s, "node.reparent", json!({"ids": [source], "parent": in_layout}));
+            ex(&mut s, "node.set", json!({"id": in_layout, "props": {"layout": "horizontal"}}));
+            ex(&mut s, "node.set", json!({"id": source, "props": props}));
+            assert!(near(s.doc().unwrap().node(source).unwrap().width, 8.0));
         }
         let mut ids = if beside_a_solid { vec![rect(&mut s, 0.0, 0.0, 50.0, 50.0)] } else { vec![] };
         let tiled = rect(&mut s, 60.0, 10.0, 80.0, 40.0);
@@ -348,7 +364,7 @@ fn scaling_a_flattened_shape_scales_its_tiles_once() {
         if tiles.contains("selected with") {
             scaled.push(grown);
         } else if tiles.contains("grouped with") {
-            scaled = vec![id_of(&ex(&mut s, "object.group", json!({"ids": [flat, source]}))["id"]).unwrap()];
+            scaled = vec![id_of(&ex(&mut s, "object.group", json!({"ids": [flat, in_layout]}))["id"]).unwrap()];
         }
         let before = tiles_of(&s, flat);
         if by_dragging {
@@ -363,5 +379,54 @@ fn scaling_a_flattened_shape_scales_its_tiles_once() {
         let case = format!("{tiles}, beside a solid {beside_a_solid}, by dragging {by_dragging}: {before:?} to {after:?}");
         assert_eq!((before.len(), after.len()), (7 * shown, 7 * shown), "{case}");
         assert!(after.iter().zip(&before).all(|(a, b)| near(*a, 2.0 * b)), "{case}");
+    }
+}
+
+/// #4286: a pattern of a group whose layers are all scaled grows with the group, which the layers' new places make
+/// wider too; one on a plain shape follows its source, however little that grows.
+#[test]
+fn a_pattern_is_measured_by_how_its_source_really_grows() {
+    use figcraft_color::{ImageScaleMode, Paint, PaintKind, PatternPaint};
+    let pattern_of = |source: NodeId, spacing: f64| Paint {
+        kind: PaintKind::Pattern(PatternPaint { spacing: (spacing, 0.0), ..PatternPaint::new(source.0) }),
+        ..Paint::image("picture", ImageScaleMode::Tile)
+    };
+    // The width of the pattern's tile and the space beside it, in its paint space.
+    let tile = |s: &Session, id: NodeId, source: NodeId| {
+        let doc = s.doc().unwrap();
+        let n = doc.node(id).unwrap();
+        let of = |paints: &[Paint]| {
+            paints.iter().find_map(|p| match &p.kind {
+                PaintKind::Pattern(p) => Some((p.scale * doc.node(source).unwrap().width, p.spacing.0)),
+                _ => None,
+            })
+        };
+        of(&n.fills).unwrap()
+    };
+    let mut s = Session::new();
+    let parts = [rect(&mut s, 500.0, 0.0, 10.0, 10.0), rect(&mut s, 520.0, 0.0, 10.0, 10.0)];
+    let group = id_of(&ex(&mut s, "object.group", json!({"ids": parts}))["id"]).unwrap();
+    let shape = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    s.doc_mut().unwrap().get_mut(shape).unwrap().fills = vec![Paint::image("picture", ImageScaleMode::Tile), pattern_of(group, 3.0)];
+    let flat = id_of(&ex(&mut s, "vector.flatten", json!({"ids": [shape]}))["id"]).unwrap();
+    ex(&mut s, "transform.scale", json!({"ids": [parts[0], parts[1], flat], "factor": 2}));
+    let (width, spacing) = tile(&s, flat, group);
+    assert!(near(width, 60.0) && near(spacing, 6.0), "the group's tile: {width} and {spacing}");
+
+    for (limit, grows) in [(8.0, 1.0), (12.0, 1.5), (100.0, 2.0)] {
+        let mut s = Session::new();
+        let source = rect(&mut s, 700.0, 100.0, 8.0, 8.0);
+        let row = id_of(&ex(&mut s, "frame.create", json!({"x": 700, "y": 100, "width": 8, "height": 8}))["id"]).unwrap();
+        ex(&mut s, "node.reparent", json!({"ids": [source], "parent": row}));
+        let main = id_of(&ex(&mut s, "component.create", json!({"ids": [source]}))["id"]).unwrap();
+        let copy = id_of(&ex(&mut s, "instance.create", json!({"component": main, "x": 900, "y": 100}))["id"]).unwrap();
+        ex(&mut s, "node.reparent", json!({"ids": [copy], "parent": row}));
+        ex(&mut s, "node.set", json!({"id": row, "props": {"layout": "horizontal"}}));
+        ex(&mut s, "node.set", json!({"id": copy, "props": {"maxWidth": limit, "maxHeight": limit}}));
+        let shape = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+        s.doc_mut().unwrap().get_mut(shape).unwrap().fills = vec![pattern_of(copy, 3.0)];
+        ex(&mut s, "transform.scale", json!({"ids": [shape, main], "factor": 2}));
+        let (width, spacing) = tile(&s, shape, copy);
+        assert!(near(width, 8.0 * grows) && near(spacing, 3.0 * grows), "at most {limit}: {width} and {spacing}");
     }
 }
