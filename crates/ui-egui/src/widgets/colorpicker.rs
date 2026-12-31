@@ -847,11 +847,13 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, overlay: &SvContrastOverlay
     // A white line with a dark edge, seen on any hue and brightness.
     for line in overlay.lines {
         let points: Vec<_> = line.iter().map(|&(s, b)| pos2(rect.min.x + s * rect.width(), rect.min.y + (1.0 - b) * rect.height())).collect();
-        for seg in widgets::rounded::clip_polyline_to_rounded_rect(&points, rect.shrink(1.5), (SV_RADIUS - 1.5).max(0.0)) {
-            ui.painter().add(egui::Shape::line(seg, Stroke::new(3.0, Color32::from_black_alpha(80))));
+        let dark = widgets::rounded::clipped_polyline_stroke_mesh(&points, 3.0, Color32::from_black_alpha(80), rect, SV_RADIUS);
+        if !dark.is_empty() {
+            ui.painter().add(dark);
         }
-        for seg in widgets::rounded::clip_polyline_to_rounded_rect(&points, rect.shrink(0.75), (SV_RADIUS - 0.75).max(0.0)) {
-            ui.painter().add(egui::Shape::line(seg, Stroke::new(1.5, Color32::WHITE)));
+        let light = widgets::rounded::clipped_polyline_stroke_mesh(&points, 1.5, Color32::WHITE, rect, SV_RADIUS);
+        if !light.is_empty() {
+            ui.painter().add(light);
         }
     }
     ui.painter().rect_stroke(rect, CornerRadius::same(SV_RADIUS as u8), Stroke::new(1.0, Tokens::get(ui.ctx()).border), StrokeKind::Inside);
@@ -1607,9 +1609,9 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
                         st.position = next_pos;
                     }
                     changed = true;
+                    sel = i;
                 }
                 done |= end;
-                sel = i;
             }
             // Swatch button (20pt) — opens/toggles the secondary colour-picker popover for this stop.
             let (sw_box, _) = ui.allocate_exact_size(vec2(20.0, widgets::FIELD_H), Sense::hover());
@@ -1654,8 +1656,8 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
                     }
                     changed = true;
                     done = true;
+                    sel = i;
                 }
-                sel = i;
             }
             // Opacity % field (42pt).
             let alpha_name = trf("Opacity, stop {n}", &[("n", &stop_n)]);
@@ -1679,9 +1681,9 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
                         st.color = st.color.with_alpha(next_a);
                     }
                     changed = true;
+                    sel = i;
                 }
                 done |= end;
-                sel = i;
             }
             // Remove stop button (24pt).
             ui.add_enabled_ui(can_remove, |ui| {
@@ -1909,6 +1911,7 @@ fn color_editor_body(
 
 fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     if app.ui.picker.is_none() {
+        clear_all_picker_drafts(ctx);
         // A colour sampled for a picker that has closed has no paint to go to.
         app.session.tool.picked = None;
         if app.session.tool.pick_only {
@@ -1920,6 +1923,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     let before = app.ui.picker.clone();
     if !sync_picker_target(app) {
         if app.ui.picker.is_none() {
+            clear_all_picker_drafts(ctx);
             app.session.tool.picked = None;
             if app.session.tool.pick_only {
                 app.run("tool.move", json!({}));
@@ -1969,6 +1973,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         current_paint(app, &target)
     };
     let Some(mut paint) = current else {
+        clear_all_picker_drafts(ctx);
         if matches!(target, PickerTarget::SelectionColor { .. }) {
             finish(app);
         } else {
@@ -1977,6 +1982,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         clear_picker_ui(app);
         return;
     };
+    sync_picker_draft_owner(app, ctx, &target, &paint);
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     // A plugin's colour field: beside its window, which sits where the picker otherwise would.
@@ -2166,11 +2172,13 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     if closed {
         commit_pending_stop_edits(app, ctx, &target, &mut paint);
         commit_pending_image_edits(app, ctx, &target, &mut paint);
+        clear_all_picker_drafts(ctx);
         set_image_pending(ctx, None);
         close(app);
     } else if pop.tab_clicked && crate::style_picker::open_for_paint(app, &target, pop.rect.min.y) {
         commit_pending_stop_edits(app, ctx, &target, &mut paint);
         commit_pending_image_edits(app, ctx, &target, &mut paint);
+        clear_all_picker_drafts(ctx);
         set_image_pending(ctx, None);
         if app.ui.stop_picker_popover.is_some() {
             finish(app);
@@ -2228,23 +2236,79 @@ fn apply_image_adjustment(filters: &mut ImageFilters, label: &str, v: f32) {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct PickerDraftOwner {
+    document: Option<u64>,
+    target: PickerTarget,
+    stop_count: usize,
+}
+
+fn draft_owner_id() -> Id {
+    Id::unique("cp_draft_owner")
+}
+
+/// Discard all pending gradient-stop and image-adjustment field drafts and reset draft ownership.
+fn clear_all_picker_drafts(ctx: &egui::Context) {
+    let prev = ctx.data(|d| d.get_temp::<PickerDraftOwner>(draft_owner_id()));
+    ctx.data_mut(|d| d.remove::<PickerDraftOwner>(draft_owner_id()));
+    let stops = prev.map_or(0, |o| o.stop_count);
+    if stops > 0 {
+        clear_stop_drafts(ctx, 0..stops);
+    }
+    clear_image_drafts(ctx);
+}
+
+/// Clear any pending image-adjustment numeric drafts.
+fn clear_image_drafts(ctx: &egui::Context) {
+    for label in ["Exposure", "Contrast", "Saturation", "Temperature", "Tint", "Highlights", "Shadows"] {
+        widgets::forget_field_draft(ctx, Id::unique(("cp_img_num", label)));
+    }
+}
+
+/// Track which document and `PickerTarget` own active picker field drafts, discarding drafts
+/// whenever the picker moves to another document, layer, or paint target.
+fn sync_picker_draft_owner(app: &FigApp, ctx: &egui::Context, target: &PickerTarget, paint: &Paint) {
+    let doc = app.session.ds().ok().map(|d| d.uid);
+    let stop_count = match &paint.kind {
+        PaintKind::Gradient(g) => g.stops.len(),
+        _ => 0,
+    };
+    let prev = ctx.data(|d| d.get_temp::<PickerDraftOwner>(draft_owner_id()));
+    let same_owner = prev.as_ref().is_some_and(|o| o.document == doc && o.target == *target);
+    if !same_owner {
+        clear_all_picker_drafts(ctx);
+    }
+    let next_stops = if same_owner { prev.map_or(stop_count, |o| o.stop_count.max(stop_count)) } else { stop_count };
+    ctx.data_mut(|d| d.insert_temp(draft_owner_id(), PickerDraftOwner { document: doc, target: target.clone(), stop_count: next_stops }));
+}
+
+/// Flush pending gradient-stop field edits for the currently open gradient picker before an
+/// external control (such as a canvas stop click) changes the active stop or mutates the gradient.
+pub(crate) fn flush_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context) {
+    let Some(target) = app.ui.picker.clone() else { return };
+    let Some(mut paint) = current_paint(app, &target) else { return };
+    if matches!(paint.kind, PaintKind::Gradient(_)) {
+        commit_pending_stop_edits(app, ctx, &target, &mut paint);
+    }
+}
+
 /// Discard pending text, numeric, and polar drafts for gradient stop indices in `range`
 /// so removing a stop never leaks its draft onto a successor shifted down into its slot.
 fn clear_stop_drafts(ctx: &egui::Context, range: std::ops::Range<usize>) {
     const CH_IDS: [&str; 15] =
         ["r", "g", "b", "hsl_h", "hsl_s", "hsl_l", "hsb_h", "hsb_s", "hsb_b", "lch_l", "lch_c", "lch_h", "oklch_l", "oklch_c", "oklch_h"];
     for i in range {
+        widgets::forget_field_draft(ctx, Id::unique(("cp_stop_hex", i)));
+        widgets::forget_field_draft(ctx, Id::unique(("cp_hex", "stop", i)));
+        widgets::forget_field_draft(ctx, Id::unique(("cp_css", "stop", i)));
+        widgets::forget_field_draft(ctx, Id::unique(("cp_stop_pos", i)));
+        widgets::forget_field_draft(ctx, Id::unique(("cp_stop_a", i)));
+        widgets::forget_field_draft(ctx, Id::unique(("cp_a", "stop", i)));
         ctx.data_mut(|d| {
-            d.remove::<String>(Id::unique(("cp_stop_hex", i)).with("editing"));
-            d.remove::<String>(Id::unique(("cp_hex", "stop", i)).with("editing"));
-            d.remove::<String>(Id::unique(("cp_css", "stop", i)).with("editing"));
             d.remove::<(&'static str, [f64; 3], [u8; 4])>(Id::unique(("cp_polar", "stop", i)));
         });
-        let _ = widgets::take_number_draft(ctx, Id::unique(("cp_stop_pos", i)), 0.0, "%");
-        let _ = widgets::take_number_draft(ctx, Id::unique(("cp_stop_a", i)), 0.0, "%");
-        let _ = widgets::take_number_draft(ctx, Id::unique(("cp_a", "stop", i)), 0.0, "%");
         for ch_id in CH_IDS {
-            let _ = widgets::take_number_draft(ctx, Id::unique(("cp_f", "stop", i, ch_id)), 0.0, "");
+            widgets::forget_field_draft(ctx, Id::unique(("cp_f", "stop", i, ch_id)));
         }
     }
 }
@@ -2296,22 +2360,19 @@ fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &Pic
     let PaintKind::Gradient(g) = &mut paint.kind else {
         return;
     };
+    let doc = app.session.ds().ok().map(|d| d.uid);
+    let owner_matches = ctx.data(|d| d.get_temp::<PickerDraftOwner>(draft_owner_id())).is_none_or(|o| o.document == doc && o.target == *target);
+    if !owner_matches {
+        clear_all_picker_drafts(ctx);
+        return;
+    }
     let sel_stop_id = stop_id();
     let sel: usize = ctx.data(|d| d.get_temp(sel_stop_id)).unwrap_or(0).min(g.stops.len().saturating_sub(1));
     let mut changed = false;
 
-    let take_text_draft = |id: Id| -> Option<String> {
-        let edit_id = id.with("editing");
-        let draft = ctx.data(|d| d.get_temp::<String>(edit_id))?;
-        ctx.data_mut(|d| {
-            d.remove::<String>(edit_id);
-        });
-        Some(draft)
-    };
-
     for i in 0..g.stops.len() {
         let Some(stop) = g.stops.get_mut(i) else { continue };
-        if let Some(h) = take_text_draft(Id::unique(("cp_stop_hex", i)))
+        if let Some(h) = widgets::take_text_draft(ctx, Id::unique(("cp_stop_hex", i)), &stop.color.to_hex())
             && let Some(parsed) = Color::from_hex_or_name(&h)
         {
             let next = parsed.with_alpha(if parsed.a < 1.0 { parsed.a } else { stop.color.a });
@@ -2388,7 +2449,7 @@ fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &Pic
                 }
             }
             "CSS" => {
-                if let Some(css) = take_text_draft(Id::unique(("cp_css", "stop", sel)))
+                if let Some(css) = widgets::take_text_draft(ctx, Id::unique(("cp_css", "stop", sel)), &stop.color.to_css())
                     && let Some(next) = Color::parse_css(&css)
                     && next.to_rgba8() != stop.color.to_rgba8()
                 {
@@ -2397,7 +2458,7 @@ fn commit_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context, target: &Pic
                 }
             }
             _ => {
-                if let Some(h) = take_text_draft(Id::unique(("cp_hex", "stop", sel)))
+                if let Some(h) = widgets::take_text_draft(ctx, Id::unique(("cp_hex", "stop", sel)), &stop.color.to_hex())
                     && let Some(parsed) = Color::from_hex_or_name(&h)
                 {
                     let next = parsed.with_alpha(if parsed.a < 1.0 { parsed.a } else { stop.color.a });
@@ -4344,46 +4405,44 @@ mod tests {
         let ctx = egui::Context::default();
         let sv_rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(AREA, AREA));
         let mut hsb = Hsb { h: 120.0, s: 0.5, b: 0.7 };
-        let line = vec![(0.0, 1.0), (0.04, 0.96), (0.15, 0.85)];
-        let lines = [line];
-        let overlay = SvContrastOverlay { lines: &lines, probe: None, alpha: 1.0, needed: 4.5, fix_preview: None, reduce_motion: true };
-
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                sv_square(ui, sv_rect, &mut hsb, &overlay);
+        // Near-edge light-colour contour over #757575 at hue 120° (~1.04–2.26pt from top/left)
+        // plus a diagonal contour entering the rounded corner.
+        let near_edge = vec![(0.0, 1.0 - 2.26 / AREA), (4.33 / AREA, 1.0 - 1.04 / AREA)];
+        let corner = vec![(0.0, 1.0), (0.04, 0.96), (0.15, 0.85)];
+        for lines in [[near_edge], [corner]] {
+            let overlay = SvContrastOverlay { lines: &lines, probe: None, alpha: 1.0, needed: 4.5, fix_preview: None, reduce_motion: true };
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    sv_square(ui, sv_rect, &mut hsb, &overlay);
+                });
             });
-        });
-        out.textures_delta.clear();
-        let shapes = crate::live_tests::flat(&out.shapes);
-        let mut dark_checked = 0;
-        let mut white_checked = 0;
-        let dark_rect = sv_rect.shrink(1.5);
-        let dark_radius = (SV_RADIUS - 1.5).max(0.0);
-        let white_rect = sv_rect.shrink(0.75);
-        let white_radius = (SV_RADIUS - 0.75).max(0.0);
-        for shape in &shapes {
-            if let egui::Shape::Path(path) = shape {
-                if (path.stroke.width - 3.0).abs() < 1e-4 {
-                    for &p in &path.points {
-                        assert!(
-                            widgets::rounded::point_in_rounded_rect(p, dark_rect, dark_radius),
-                            "dark contrast stroke vertex {p:?} escaped inset rounded rect"
-                        );
-                        dark_checked += 1;
-                    }
-                } else if (path.stroke.width - 1.5).abs() < 1e-4 {
-                    for &p in &path.points {
-                        assert!(
-                            widgets::rounded::point_in_rounded_rect(p, white_rect, white_radius),
-                            "white contrast stroke vertex {p:?} escaped inset rounded rect"
-                        );
-                        white_checked += 1;
+            out.textures_delta.clear();
+            let shapes = crate::live_tests::flat(&out.shapes);
+            let mut dark_checked = 0;
+            let mut white_checked = 0;
+            for shape in &shapes {
+                if let egui::Shape::Mesh(mesh) = shape {
+                    let is_dark = !mesh.vertices.is_empty() && mesh.vertices.iter().all(|v| v.color == Color32::from_black_alpha(80));
+                    let is_white = !mesh.vertices.is_empty() && mesh.vertices.iter().all(|v| v.color == Color32::WHITE);
+                    if is_dark || is_white {
+                        for v in &mesh.vertices {
+                            assert!(
+                                widgets::rounded::point_in_rounded_rect(v.pos, sv_rect, SV_RADIUS),
+                                "contrast stroke vertex {:?} escaped rounded SV rect",
+                                v.pos
+                            );
+                            if is_dark {
+                                dark_checked += 1;
+                            } else {
+                                white_checked += 1;
+                            }
+                        }
                     }
                 }
             }
+            assert!(dark_checked > 0, "expected visible dark contrast stroke mesh");
+            assert!(white_checked > 0, "expected visible white contrast stroke mesh");
         }
-        assert!(dark_checked > 0, "expected dark contrast stroke vertices");
-        assert!(white_checked > 0, "expected white contrast stroke vertices");
     }
 
     #[test]
@@ -4454,6 +4513,349 @@ mod tests {
             &mut v,
         );
         assert!((v - 0.5).abs() < 1e-4, "expected Increment+Decrement to cancel back to 0.5, got {v}");
+    }
+
+    fn click_at(u: &mut Ui, at: egui::Pos2) {
+        u.button(at, true);
+        u.button(at, false);
+    }
+
+    #[test]
+    fn clicking_stop_1_swatch_while_stop_2_hex_focused_keeps_stop_1_selected() {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id = crate::present_tests::id(&r);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let grad = Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                ColorStop { position: 0.0, color: Color::from_hex("#ff0000").unwrap() },
+                ColorStop { position: 1.0, color: Color::from_hex("#0000ff").unwrap() },
+            ],
+            ..Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap())
+        };
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        write(&mut u.app, &target, &Paint::gradient(grad), false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+
+        // Focus stop 2's Hex field without changing its text.
+        let hex2 = u.ctx.read_response(Id::unique(("cp_stop_hex", 1usize)).with("click")).expect("stop 2 Hex field").rect.center();
+        click_at(&mut u, hex2);
+        u.frame(vec![]);
+
+        // Click stop 1's swatch — stop 2's unchanged Hex focus loss must not steal selection back.
+        let sw1 = u.ctx.read_response(Id::unique(("cp_stop_swatch", 0usize))).expect("stop 1 swatch").rect.center();
+        click_at(&mut u, sw1);
+        u.frame(vec![]);
+
+        assert_eq!(u.ctx.data(|d| d.get_temp::<usize>(stop_id())), Some(0), "stop 1 must remain selected");
+        assert!(u.app.ui.stop_picker_popover.is_some(), "secondary popover should open for stop 1");
+    }
+
+    #[test]
+    fn stale_stop_draft_does_not_leak_across_layer_switch_or_canvas_stop_select() {
+        let mut s = Session::new();
+        let r1 = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id1 = crate::present_tests::id(&r1);
+        let r2 = s.execute("shape.rectangle", &json!({"x": 220, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id2 = crate::present_tests::id(&r2);
+        let grad_a = Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                ColorStop { position: 0.0, color: Color::from_hex("#ff0000").unwrap() },
+                ColorStop { position: 1.0, color: Color::from_hex("#0000ff").unwrap() },
+            ],
+            ..Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap())
+        };
+        let grad_b = Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                ColorStop { position: 0.0, color: Color::from_hex("#112233").unwrap() },
+                ColorStop { position: 1.0, color: Color::from_hex("#445566").unwrap() },
+            ],
+            ..Gradient::default_for(GradientKind::Linear, Color::from_hex("#112233").unwrap())
+        };
+        let mut u = Ui::new(s);
+        let t1 = PickerTarget::Paint { fills: true, index: 0, ids: vec![id1] };
+        let t2 = PickerTarget::Paint { fills: true, index: 0, ids: vec![id2] };
+        write(&mut u.app, &t1, &Paint::gradient(grad_a), false);
+        write(&mut u.app, &t2, &Paint::gradient(grad_b), false);
+
+        // Open layer 1 gradient and type a pending Hex draft on stop 0.
+        u.app.session.execute("select.set", &json!({"ids": [id1]})).unwrap();
+        u.app.ui.picker = Some(t1.clone());
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let hex0 = u.ctx.read_response(Id::unique(("cp_stop_hex", 0usize)).with("click")).expect("stop 0 Hex").rect.center();
+        click_at(&mut u, hex0);
+        u.frame(vec![egui::Event::Text("00FF00".into())]);
+
+        // Switching selection clears the picker and must discard layer 1's draft.
+        u.app.session.execute("select.set", &json!({"ids": [id2]})).unwrap();
+        u.frame(vec![]);
+        assert!(u.app.ui.picker.is_none());
+
+        // Open layer 2's gradient and dismiss outside — layer 1's "00FF00" draft must NOT apply to layer 2.
+        u.app.ui.picker = Some(t2);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        click_at(&mut u, pos2(400.0, 400.0));
+        u.frame(vec![]);
+        let PaintKind::Gradient(g2) = &u.app.session.doc().unwrap().node(id2).unwrap().fills[0].kind else {
+            panic!("expected gradient on layer 2");
+        };
+        assert_eq!(g2.stops[0].color.to_rgba8(), [0x11, 0x22, 0x33, 0xff], "stale draft leaked onto layer 2");
+
+        // Now test canvas stop switch: edit stop 0 Hex on layer 1, flush before changing stop_id() to 1.
+        u.app.session.execute("select.set", &json!({"ids": [id1]})).unwrap();
+        u.app.ui.picker = Some(t1);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let hex0 = u.ctx.read_response(Id::unique(("cp_stop_hex", 0usize)).with("click")).expect("stop 0 Hex").rect.center();
+        click_at(&mut u, hex0);
+        u.frame(vec![egui::Event::Text("00FF00".into())]);
+        flush_pending_stop_edits(&mut u.app, &u.ctx);
+        u.ctx.data_mut(|d| d.insert_temp(stop_id(), 1usize));
+        u.frame(vec![]);
+        let PaintKind::Gradient(g1) = &u.app.session.doc().unwrap().node(id1).unwrap().fills[0].kind else {
+            panic!("expected gradient on layer 1");
+        };
+        assert_eq!(g1.stops[0].color.to_rgba8(), [0x00, 0xff, 0x00, 0xff], "stop 0 edit should commit to stop 0");
+        assert_eq!(g1.stops[1].color.to_rgba8(), [0x00, 0x00, 0xff, 0xff], "stop 1 must remain unchanged");
+    }
+
+    #[test]
+    fn outside_dismissal_flushes_numeric_channel_image_adjustment_and_shared_parser() {
+        use base64::Engine as _;
+
+        // 1. Secondary stop RGB channel with relative "+10" flushed on outside press.
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id = crate::present_tests::id(&r);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let grad = Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                ColorStop { position: 0.0, color: Color::from_hex("#641414").unwrap() }, // R=100
+                ColorStop { position: 1.0, color: Color::from_hex("#0000ff").unwrap() },
+            ],
+            ..Gradient::default_for(GradientKind::Linear, Color::from_hex("#641414").unwrap())
+        };
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        write(&mut u.app, &target, &Paint::gradient(grad), false);
+        u.app.ui.picker = Some(target.clone());
+        // Switch model to RGB (index 1).
+        u.ctx.data_mut(|d| d.insert_temp(Id::unique("cp_model"), 1usize));
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let sw0 = u.ctx.read_response(Id::unique(("cp_stop_swatch", 0usize))).expect("stop 0 swatch").rect.center();
+        click_at(&mut u, sw0);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let r_field = u.ctx.read_response(Id::unique(("cp_f", "stop", 0usize, "r")).with("field")).expect("RGB R field").rect.center();
+        click_at(&mut u, r_field);
+        u.frame(vec![]);
+        u.frame(vec![egui::Event::Text("+10".into())]);
+        // Dismiss picker by clicking outside on the Design panel without deselecting the layer.
+        let outside = pos2(u.screen.x - 20.0, u.screen.y - 20.0);
+        click_at(&mut u, outside);
+        u.frame(vec![]);
+        assert!(u.app.ui.picker.is_none(), "outside press should dismiss the picker");
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert_eq!(g.stops[0].color.to_rgba8()[0], 110, "relative +10 RGB R edit should flush on outside dismissal");
+
+        // 2. Unchanged stop position draft on a linked paint style preserves the style link on dismissal.
+        let style_id = u.app.session.execute("style.create", &json!({"type": "paint", "name": "GradStyle", "from": id})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(), Some(style_id.as_str()));
+        u.app.ui.picker = Some(target);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let pos0 = u.ctx.read_response(Id::unique(("cp_stop_pos", 0usize)).with("field")).expect("stop 0 pos").rect.center();
+        click_at(&mut u, pos0);
+        u.frame(vec![]);
+        click_at(&mut u, outside);
+        u.frame(vec![]);
+        assert!(u.app.ui.picker.is_none(), "outside press should dismiss the picker");
+        assert_eq!(
+            u.app.session.doc().unwrap().node(id).unwrap().styles.fill.as_deref(),
+            Some(style_id.as_str()),
+            "unchanged numeric draft must not detach linked paint style on dismissal"
+        );
+
+        // 3. Image adjustment Exposure with decimal comma "2,5" flushed on outside press.
+        let mut s_img = Session::new();
+        let r_img = s_img.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id_img = crate::present_tests::id(&r_img);
+        s_img.execute("select.set", &json!({"ids": [id_img]})).unwrap();
+        let img_buf = image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 100, 50, 255]));
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        img_buf.write_to(&mut png_bytes, image::ImageFormat::Png).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png_bytes.into_inner());
+        s_img.execute("image.place", &json!({"data": data, "target": id_img, "mode": "fit"})).unwrap();
+        let mut u_img = Ui::new(s_img);
+        u_img.app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 1, ids: vec![id_img] });
+        for _ in 0..3 {
+            u_img.frame(vec![]);
+        }
+        let exp_field = u_img.ctx.read_response(Id::unique(("cp_img_num", "Exposure")).with("field")).expect("Exposure field").rect.center();
+        click_at(&mut u_img, exp_field);
+        u_img.frame(vec![]);
+        u_img.frame(vec![egui::Event::Text("2,5".into())]);
+        let outside_img = pos2(u_img.screen.x - 20.0, u_img.screen.y - 20.0);
+        click_at(&mut u_img, outside_img);
+        u_img.frame(vec![]);
+        assert!(u_img.app.ui.picker.is_none(), "outside press should dismiss the image picker");
+        let PaintKind::Image(img) = &u_img.app.session.doc().unwrap().node(id_img).unwrap().fills[1].kind else {
+            panic!("expected image fill");
+        };
+        assert!((img.filters.exposure - 0.25).abs() < 1e-4, "expected Exposure 0.25 from '2,5', got {}", img.filters.exposure);
+    }
+
+    #[test]
+    fn scrub_release_at_last_live_value_finishes_interaction() {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id = crate::present_tests::id(&r);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let grad = Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                ColorStop { position: 0.2, color: Color::from_hex("#ff0000").unwrap() },
+                ColorStop { position: 1.0, color: Color::from_hex("#0000ff").unwrap() },
+            ],
+            ..Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap())
+        };
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        write(&mut u.app, &target, &Paint::gradient(grad), false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let pos_rect = u.ctx.read_response(Id::unique(("cp_stop_pos", 0usize)).with("field")).expect("stop 0 pos").rect;
+        let start = pos_rect.center();
+        let moved = pos2(start.x + 20.0, start.y);
+        // Hold Alt, press, drag horizontally to scrub live, then release at the exact same position.
+        u.frame_with(vec![egui::Event::PointerMoved(start)], egui::Modifiers::ALT);
+        u.frame_with(
+            vec![egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::ALT }],
+            egui::Modifiers::ALT,
+        );
+        u.frame_with(vec![egui::Event::PointerMoved(moved)], egui::Modifiers::ALT);
+        assert!(u.app.session.ds().unwrap().interaction.is_some(), "scrub drag should open an interaction");
+        u.frame_with(
+            vec![egui::Event::PointerButton { pos: moved, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::ALT }],
+            egui::Modifiers::ALT,
+        );
+        u.frame(vec![]);
+        assert!(u.app.session.ds().unwrap().interaction.is_none(), "releasing scrub at the last live value must finish the undo interaction");
+    }
+
+    #[test]
+    fn image_picker_accesskit_slider_edits_update_filters_and_undo_history() {
+        use base64::Engine as _;
+        use egui::accesskit::{Action, ActionData, ActionRequest};
+
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id = crate::present_tests::id(&r);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let img_buf = image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 100, 50, 255]));
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        img_buf.write_to(&mut png_bytes, image::ImageFormat::Png).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png_bytes.into_inner());
+        s.execute("image.place", &json!({"data": data, "target": id, "mode": "fit"})).unwrap();
+
+        let mut u = Ui::new(s);
+        u.ctx.enable_accesskit();
+        u.app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 1, ids: vec![id] });
+        let mut node_id = None;
+        for _ in 0..3 {
+            let out = u.frame_output(vec![]);
+            if let Some(update) = out.platform_output.accesskit_update
+                && let Some(nid) = update
+                    .nodes
+                    .iter()
+                    .find_map(|(nid, n)| (n.role() == egui::accesskit::Role::Slider && n.label() == Some("Exposure")).then_some(*nid))
+            {
+                node_id = Some(nid);
+            }
+        }
+        let node_id = node_id.expect("expected Exposure slider AccessKit node in image picker");
+
+        let exposure = |u: &Ui| -> f32 {
+            let PaintKind::Image(img) = &u.app.session.doc().unwrap().node(id).unwrap().fills[1].kind else {
+                panic!("expected image fill");
+            };
+            img.filters.exposure
+        };
+
+        let send = |u: &mut Ui, reqs: Vec<ActionRequest>| {
+            let events = reqs.into_iter().map(egui::Event::AccessKitActionRequest).collect();
+            u.frame(events);
+        };
+        let req = |action: Action, data: Option<ActionData>| ActionRequest {
+            action,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: node_id,
+            data,
+        };
+
+        assert!((exposure(&u) - 0.0).abs() < 1e-4);
+
+        // SetValue(0.25)
+        send(&mut u, vec![req(Action::SetValue, Some(ActionData::NumericValue(0.25)))]);
+        assert!((exposure(&u) - 0.25).abs() < 1e-4, "SetValue 0.25 failed: {}", exposure(&u));
+
+        // Increment (+0.01 -> 0.26)
+        send(&mut u, vec![req(Action::Increment, None)]);
+        assert!((exposure(&u) - 0.26).abs() < 1e-4, "Increment failed: {}", exposure(&u));
+
+        // Decrement (-0.01 -> 0.25)
+        send(&mut u, vec![req(Action::Decrement, None)]);
+        assert!((exposure(&u) - 0.25).abs() < 1e-4, "Decrement failed: {}", exposure(&u));
+
+        // Queued Increment + Decrement in one frame cancel out (stays 0.25)
+        send(&mut u, vec![req(Action::Increment, None), req(Action::Decrement, None)]);
+        assert!((exposure(&u) - 0.25).abs() < 1e-4, "Increment+Decrement should cancel: {}", exposure(&u));
+
+        // Clamp to -1.0 and 1.0
+        send(&mut u, vec![req(Action::SetValue, Some(ActionData::NumericValue(-2.5)))]);
+        assert!((exposure(&u) - (-1.0)).abs() < 1e-4, "lower clamp failed: {}", exposure(&u));
+        send(&mut u, vec![req(Action::SetValue, Some(ActionData::NumericValue(2.5)))]);
+        assert!((exposure(&u) - 1.0).abs() < 1e-4, "upper clamp failed: {}", exposure(&u));
+
+        // NaN is rejected (stays 1.0)
+        send(&mut u, vec![req(Action::SetValue, Some(ActionData::NumericValue(f64::NAN)))]);
+        assert!((exposure(&u) - 1.0).abs() < 1e-4, "NaN should be ignored: {}", exposure(&u));
+
+        // Undo steps back cleanly through the discrete AccessKit edits.
+        u.app.session.undo().unwrap();
+        assert!((exposure(&u) - (-1.0)).abs() < 1e-4, "undo 1 should restore -1.0, got {}", exposure(&u));
+        u.app.session.undo().unwrap();
+        assert!((exposure(&u) - 0.25).abs() < 1e-4, "undo 2 should restore 0.25, got {}", exposure(&u));
+        u.app.session.undo().unwrap();
+        assert!((exposure(&u) - 0.26).abs() < 1e-4, "undo 3 should restore 0.26, got {}", exposure(&u));
+        u.app.session.undo().unwrap();
+        assert!((exposure(&u) - 0.25).abs() < 1e-4, "undo 4 should restore 0.25, got {}", exposure(&u));
+        u.app.session.undo().unwrap();
+        assert!((exposure(&u) - 0.0).abs() < 1e-4, "undo 5 should restore 0.0, got {}", exposure(&u));
     }
 }
 

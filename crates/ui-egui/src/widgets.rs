@@ -1088,14 +1088,24 @@ fn finish_number_edit(ui: &mut Ui, id: Id, text: &str, value: Option<f64>, suffi
     changed.then(|| typed_number(text, value, suffix, empty)).flatten()
 }
 
-/// Take and clear a pending number-field draft if it differs from the field's `"kept"` display
-/// text, parsing it with the shared numeric parser (supporting relative edits, decimal commas,
-/// and arithmetic). Returns `None` when no draft exists, when the text was untouched, or when it
-/// cannot be parsed.
+/// Take and clear a pending number-field draft if its document/selection and value owner still
+/// match and it differs from the field's `"kept"` display text, parsing it with the shared numeric
+/// parser (supporting relative edits, decimal commas, and arithmetic). Returns `None` when no
+/// draft exists, when the owner no longer matches, when the text was untouched, or when it cannot
+/// be parsed.
 pub(crate) fn take_number_draft(ctx: &egui::Context, id: Id, current: f64, suffix: &str) -> Option<f64> {
     let text = ctx.data(|d| d.get_temp::<String>(id.with("editing")))?;
     let kept = ctx.data(|d| d.get_temp::<String>(id.with("kept"))).unwrap_or_default();
+    let cur_snap: Option<SelectionSnapshot> = ctx.data(|d| d.get_temp(egui::Id::unique("app_current_selection")));
+    let owner_snap: Option<SelectionSnapshot> = ctx.data(|d| d.get_temp(id.with("owner_sel")));
+    let owner_val: Option<Option<f64>> = ctx.data(|d| d.get_temp(id.with("owner_val")));
     forget_field_draft(ctx, id);
+    let selection_changed = matches!((&cur_snap, &owner_snap), (Some(cur), Some(owner)) if cur != owner);
+    let value_changed = owner_val.is_some_and(|was| was != Some(current));
+    if selection_changed || value_changed {
+        ctx.memory_mut(|m| m.surrender_focus(id.with("te")));
+        return None;
+    }
     if text == kept {
         return None;
     }
@@ -1103,6 +1113,27 @@ pub(crate) fn take_number_draft(ctx: &egui::Context, id: Id, current: f64, suffi
         Edit::All(FieldEdit::Set(v)) => Some(v),
         _ => None,
     }
+}
+
+/// Take and clear a pending text-field draft if its document/selection and string owner still
+/// match `current` and the text changed. Returns `None` when no draft exists, when the owner no
+/// longer matches, or when the draft is unchanged.
+pub(crate) fn take_text_draft(ctx: &egui::Context, id: Id, current: &str) -> Option<String> {
+    let text = ctx.data(|d| d.get_temp::<String>(id.with("editing")))?;
+    let cur_snap: Option<SelectionSnapshot> = ctx.data(|d| d.get_temp(egui::Id::unique("app_current_selection")));
+    let owner_snap: Option<SelectionSnapshot> = ctx.data(|d| d.get_temp(id.with("owner_sel")));
+    let owner_text: Option<String> = ctx.data(|d| d.get_temp(id.with("owner_text")));
+    forget_field_draft(ctx, id);
+    let selection_changed = matches!((&cur_snap, &owner_snap), (Some(cur), Some(owner)) if cur != owner);
+    let value_changed = owner_text.as_deref().is_some_and(|t| t != current);
+    if selection_changed || value_changed {
+        ctx.memory_mut(|m| m.surrender_focus(id.with("te")));
+        return None;
+    }
+    if text == current {
+        return None;
+    }
+    Some(text)
 }
 
 /// Commit the focused number field when a press lands outside it, before the click's handler can
@@ -1217,10 +1248,14 @@ pub(crate) fn replay_typing(text: String, cursor: Option<(usize, usize)>, events
 pub fn forget_field_draft(ctx: &egui::Context, id: Id) {
     ctx.data_mut(|d| {
         d.remove::<String>(id.with("editing"));
+        d.remove::<String>(id.with("kept"));
         d.remove::<SelectionSnapshot>(id.with("owner_sel"));
         d.remove::<Option<f64>>(id.with("owner_val"));
         d.remove::<Option<f64>>(id.with("adopt"));
         d.remove::<String>(id.with("owner_text"));
+        d.remove::<bool>(id.with("selectall"));
+        d.remove::<bool>(id.with("cmdstart"));
+        d.remove::<bool>(id.with("edited"));
     });
 }
 

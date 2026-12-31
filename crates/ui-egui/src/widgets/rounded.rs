@@ -94,6 +94,7 @@ fn lerp_vertex(a: Vertex, b: Vertex, t: f32) -> Vertex {
 
 /// Clip a polyline against the rounded rectangle `(rect, radius)` using Cyrus-Beck segment
 /// clipping, returning contiguous runs that stay inside the rounded boundary.
+#[cfg(test)]
 pub(crate) fn clip_polyline_to_rounded_rect(points: &[Pos2], rect: Rect, radius: f32) -> Vec<Vec<Pos2>> {
     if points.len() < 2 || !rect.is_positive() {
         return Vec::new();
@@ -265,6 +266,55 @@ pub(crate) fn clip_mesh_to_rounded_rect(mesh: &Mesh, rect: Rect, radius: f32) ->
         }
     }
     out
+}
+
+/// Build a thick stroke mesh along `points` with `width` and `color`, clipped directly to the
+/// rounded rectangle `(rect, radius)` so strokes close to the edge remain visible while zero
+/// outer stroke geometry escapes the rounded corners.
+pub(crate) fn clipped_polyline_stroke_mesh(points: &[Pos2], width: f32, color: Color32, rect: Rect, radius: f32) -> Mesh {
+    if points.len() < 2 || width <= 0.0 || !rect.is_positive() {
+        return Mesh::default();
+    }
+    let hw = width * 0.5;
+    let mut m = Mesh::default();
+    let mut prev_seg = false;
+    for pair in points.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let d = b - a;
+        let len = d.length();
+        if len <= 1e-5 {
+            continue;
+        }
+        let n = egui::vec2(-d.y / len, d.x / len) * hw;
+        if prev_seg {
+            // Fill interior vertex joins with a small 6-gon of radius `hw` to avoid bend notches
+            // without creating miter spikes.
+            const JOIN_STEPS: usize = 6;
+            let center = m.vertices.len() as u32;
+            m.colored_vertex(a, color);
+            for k in 0..JOIN_STEPS {
+                let ang = (k as f32 / JOIN_STEPS as f32) * std::f32::consts::TAU;
+                m.colored_vertex(pos2(a.x + hw * ang.cos(), a.y + hw * ang.sin()), color);
+            }
+            for k in 0..JOIN_STEPS as u32 {
+                let next = (k + 1) % JOIN_STEPS as u32;
+                m.add_triangle(center, center + 1 + k, center + 1 + next);
+            }
+        }
+        let base = m.vertices.len() as u32;
+        m.colored_vertex(a - n, color);
+        m.colored_vertex(a + n, color);
+        m.colored_vertex(b + n, color);
+        m.colored_vertex(b - n, color);
+        m.add_triangle(base, base + 1, base + 2);
+        m.add_triangle(base, base + 2, base + 3);
+        prev_seg = true;
+    }
+    if m.is_empty() {
+        return m;
+    }
+    clip_mesh_to_rounded_rect(&m, rect, radius)
 }
 
 /// Build a horizontal multi-stop gradient mesh across `rect` from `n` segments sampled by `sample`,
@@ -454,5 +504,20 @@ mod tests {
         // A line strictly across the clipped-off top-left corner yields nothing.
         let outside = [pos2(10.0, 11.0), pos2(11.0, 10.0)];
         assert!(clip_polyline_to_rounded_rect(&outside, bounds, r).is_empty());
+    }
+
+    #[test]
+    fn clipped_polyline_stroke_mesh_keeps_near_edge_contour_inside_rounded_rect() {
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(208.0, 208.0));
+        let radius = 6.0;
+        // Normal AA light-colour contour over #757575 at hue 120° sits ~1.04–2.26pt from top/left.
+        let pts = [pos2(rect.min.x, rect.min.y + 2.26), pos2(rect.min.x + 4.33, rect.min.y + 1.04)];
+        for (width, color) in [(3.0, Color32::from_black_alpha(80)), (1.5, Color32::WHITE)] {
+            let mesh = clipped_polyline_stroke_mesh(&pts, width, color, rect, radius);
+            assert!(!mesh.is_empty(), "near-edge contour stroke width {width} must remain visible");
+            for v in &mesh.vertices {
+                assert!(point_in_rounded_rect(v.pos, rect, radius), "stroke vertex {:?} escaped rounded rect for width {width}", v.pos);
+            }
+        }
     }
 }
