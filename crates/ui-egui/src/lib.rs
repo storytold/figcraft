@@ -14,6 +14,9 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     ..craft_update::suite::FIGCRAFT
 };
 
+/// Shared egui identifier for native macOS tab bar vibrancy.
+pub const MACOS_VIBRANCY_ID: &str = "macos_vibrancy";
+
 pub mod a11y;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;

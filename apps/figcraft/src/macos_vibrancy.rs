@@ -82,6 +82,10 @@ pub fn install(cc: &eframe::CreationContext<'_>) -> bool {
 
     // Avoid leaving the editor obscured.
     log::warn!("Could not position vibrancy layer");
-    let _ = clear_vibrancy(cc);
+
+    if let Err(e) = clear_vibrancy(cc) {
+     log::warn!("Failed to clear vibrancy: {e}");
+    }
+
     false
 }

@@ -724,12 +724,15 @@ fn main() -> eframe::Result {
             #[cfg(target_os = "macos")]
             let native_menu = install_macos_menu(&cc.egui_ctx);
             let tablet = craft_tablet::egui::Tablet::start(&cc.egui_ctx, cc.winit_window().cloned(), craft_tablet::egui::Options::new("figcraft"));
-            // Add Frosted Glass effect on macOS
+            // Enable native macOS tab bar vibrancy.
             #[cfg(target_os = "macos")]
             {
                 let installed = macos_vibrancy::install(cc);
                 cc.egui_ctx.data_mut(|data| {
-                    data.insert_temp(egui::Id::unique("macos_vibrancy"), installed);
+                    data.insert_temp(
+                        egui::Id::unique(figcraft_ui_egui::MACOS_VIBRANCY_ID),
+                        installed,
+                    );
                 });
             }
             Ok(Box::new(App {

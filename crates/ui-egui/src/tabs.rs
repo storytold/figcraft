@@ -119,7 +119,7 @@ fn drop_position(places: &[(usize, usize, Rect)], from: usize, pointer_x: f32) -
 pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let vibrancy = ui.ctx().data(|data| {
-        data.get_temp::<bool>(egui::Id::unique("macos_vibrancy"))
+        data.get_temp::<bool>(egui::Id::unique(crate::MACOS_VIBRANCY_ID))
             .unwrap_or(false)
     });
     let background = if vibrancy && ui.ctx().viewport_id() == egui::ViewportId::ROOT {
@@ -127,10 +127,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
     } else {
         t.tab_bar
     };
-    egui::Panel::top("tab_bar")
-      .exact_size(HEIGHT)
-      .frame(egui::Frame::NONE.fill(background))
-      .show(ui, |ui| {
+    egui::Panel::top("tab_bar").exact_size(HEIGHT).frame(egui::Frame::NONE.fill(background)).show(ui, |ui| {
         let rect = ui.max_rect();
         let (left_w, buttons_w) = if app.ui.title_bar == TitleBar::Custom { window_buttons(app, ui, rect) } else { (0.0, 0.0) };
         // The strip is laid out from its start, its left, and mirrored across the bar in a
