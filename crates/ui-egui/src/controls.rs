@@ -55,11 +55,11 @@ impl EditorUi for Ui {
     }
 
     fn caption(&mut self, text: impl Into<WidgetText>) -> Response {
-        caption(self, text.into(), self.wrap_mode(), None, None)
+        caption(self, None, text.into(), self.wrap_mode(), None, None)
     }
 
     fn caption_with_sense(&mut self, text: impl Into<WidgetText>, sense: egui::Sense) -> Response {
-        caption(self, text.into(), self.wrap_mode(), Some(sense), None)
+        caption(self, None, text.into(), self.wrap_mode(), Some(sense), None)
     }
 
     fn action(&mut self, text: impl Into<WidgetText>) -> Response {
@@ -110,12 +110,17 @@ impl EditorUi for Ui {
 /// document runs, without flattening data and prose to the same face.
 pub struct Caption {
     text: WidgetText,
+    id: Option<egui::Id>,
     wrap_mode: Option<TextWrapMode>,
     selectable: Option<bool>,
 }
 impl Caption {
     pub fn new(text: impl Into<WidgetText>) -> Self {
-        Self { text: text.into(), wrap_mode: None, selectable: None }
+        Self { text: text.into(), id: None, wrap_mode: None, selectable: None }
+    }
+    pub fn id(mut self, id: egui::Id) -> Self {
+        self.id = Some(id);
+        self
     }
     pub fn truncate(mut self) -> Self {
         self.wrap_mode = Some(TextWrapMode::Truncate);
@@ -136,7 +141,7 @@ impl Caption {
 }
 impl Widget for Caption {
     fn ui(self, ui: &mut Ui) -> Response {
-        caption(ui, self.text, self.wrap_mode.unwrap_or_else(|| ui.wrap_mode()), None, self.selectable)
+        caption(ui, self.id, self.text, self.wrap_mode.unwrap_or_else(|| ui.wrap_mode()), None, self.selectable)
     }
 }
 
@@ -367,13 +372,21 @@ fn galley_anchor(rect: egui::Rect, halign: egui::Align) -> egui::Pos2 {
     }
 }
 
-fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, sense: Option<egui::Sense>, selectable: Option<bool>) -> Response {
+fn caption(
+    ui: &mut Ui,
+    explicit_id: Option<egui::Id>,
+    text: WidgetText,
+    mode: TextWrapMode,
+    sense: Option<egui::Sense>,
+    selectable: Option<bool>,
+) -> Response {
     let room = ui.available_width();
     let prepared = prepare_caption(ui, text, mode, room);
     let cache_key = caption_cache_key(ui, &prepared, mode, room);
     let cached_size = cache_key.and_then(|key| lookup_caption_size(ui.ctx(), key));
     let (id, rect, galley) = if let Some(size) = cached_size {
-        let (id, rect) = ui.allocate_space(size);
+        let (auto_id, rect) = ui.allocate_space(size);
+        let id = explicit_id.unwrap_or(auto_id);
         let rect = ui.layout().align_size_within_rect(size, rect);
         if !ui.is_rect_visible(rect) {
             let offscreen_sense = sense.unwrap_or(egui::Sense::hover());
@@ -390,7 +403,8 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, sense: Option<egui
         if let Some(key) = cache_key {
             store_caption_size(ui.ctx(), key, size);
         }
-        let (id, rect) = ui.allocate_space(size);
+        let (auto_id, rect) = ui.allocate_space(size);
+        let id = explicit_id.unwrap_or(auto_id);
         let rect = ui.layout().align_size_within_rect(size, rect);
         // A long library update can be scrolled entirely outside the review.
         // Keep its extent for the scrollbar without submitting hidden text or running a second layout.
@@ -833,37 +847,52 @@ enum RevealKind {
     Exact,
 }
 
-/// Tracks keyboard focus across frames inside a virtualized list so the focused row and its
-/// focusable neighbors stay laid out (preserving Tab and Shift+Tab traversal) and controls focused
-/// by keyboard or accessibility actions scroll into view automatically without moving content under
-/// a pointer press.
+#[derive(Clone, Copy)]
+pub(crate) struct RowMark {
+    candidate: usize,
+    widget: usize,
+}
+
+/// Tracks keyboard focus and AccessKit `ScrollIntoView` targets across frames inside a virtualized
+/// list so the focused row and its focusable neighbors stay laid out (preserving Tab and Shift+Tab
+/// traversal), offscreen nodes requested via `ScrollIntoView` lay out at their exact bounds on the
+/// same frame, and controls focused by keyboard or accessibility actions scroll into view
+/// automatically without moving content under a pointer press.
 #[derive(Clone, Default)]
 pub(crate) struct VirtualFocus {
     revealed: Option<(egui::Id, RevealKind)>,
     last_pointer_press: Option<(u64, Option<egui::Pos2>)>,
     last_pass_widgets: Vec<(egui::Id, usize)>,
+    last_pass_nodes: Vec<(egui::Id, usize)>,
 }
 
 pub(crate) struct VirtualFocusPass {
     id: egui::Id,
+    layer_id: egui::LayerId,
+    accessible: bool,
     state: VirtualFocus,
     frame: u64,
     pointer_down: bool,
     focused: Option<egui::Id>,
     focused_row: Option<usize>,
+    scroll_target: Option<(egui::Id, usize)>,
     this_pass_widgets: Vec<(egui::Id, usize)>,
+    this_pass_nodes: Vec<(egui::Id, usize)>,
     saw_focused: bool,
 }
 
 impl VirtualFocusPass {
     pub(crate) fn begin(ui: &Ui, id: egui::Id) -> Self {
         let mut state = ui.data_mut(|d| d.remove_temp::<VirtualFocus>(id)).unwrap_or_default();
+        let layer_id = ui.layer_id();
+        let accessible = crate::a11y::active(ui.ctx());
         let frame = ui.ctx().cumulative_frame_nr();
-        let (pointer_pressed, pointer_pos, pointer_down, explicit_nav, focus_request) = ui.input(|i| {
+        let (pointer_pressed, pointer_pos, pointer_down, explicit_nav, focus_request, scroll_request) = ui.input(|i| {
             let mut pressed = i.pointer.any_pressed();
             let mut pos = i.pointer.press_origin().or_else(|| i.pointer.interact_pos());
             let mut nav = false;
             let mut focus_target = None;
+            let mut scroll_target = None;
             for event in &i.raw.events {
                 match event {
                     egui::Event::PointerButton { pos: p, pressed: true, .. } => {
@@ -881,14 +910,20 @@ impl VirtualFocusPass {
                     egui::Event::Key { pressed: true, .. } => {
                         nav = true;
                     }
-                    egui::Event::AccessKitActionRequest(req) if matches!(req.action, egui::accesskit::Action::Focus) => {
-                        nav = true;
-                        focus_target = Some(req.target_node);
-                    }
+                    egui::Event::AccessKitActionRequest(req) if req.target_tree == egui::accesskit::TreeId::ROOT => match req.action {
+                        egui::accesskit::Action::Focus => {
+                            nav = true;
+                            focus_target = Some(req.target_node);
+                        }
+                        egui::accesskit::Action::ScrollIntoView => {
+                            scroll_target = Some(req.target_node);
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
             }
-            (pressed, pos, i.pointer.any_down(), nav, focus_target)
+            (pressed, pos, i.pointer.any_down(), nav, focus_target, scroll_target)
         });
         if explicit_nav {
             state.last_pointer_press = None;
@@ -902,50 +937,94 @@ impl VirtualFocusPass {
             state.revealed = None;
         }
         let focused_row = focused.and_then(|fid| state.last_pass_widgets.iter().find_map(|&(wid, row)| (wid == fid).then_some(row)));
-        Self { id, state, frame, pointer_down, focused, focused_row, this_pass_widgets: Vec::new(), saw_focused: false }
+        let scroll_target = scroll_request.and_then(|target| {
+            state
+                .last_pass_nodes
+                .iter()
+                .chain(state.last_pass_widgets.iter())
+                .find_map(|&(wid, row)| (wid.accesskit_id() == target).then_some((wid, row)))
+        });
+        let mut this_pass_widgets = std::mem::take(&mut state.last_pass_widgets);
+        this_pass_widgets.clear();
+        let mut this_pass_nodes = std::mem::take(&mut state.last_pass_nodes);
+        this_pass_nodes.clear();
+        Self {
+            id,
+            layer_id,
+            accessible,
+            state,
+            frame,
+            pointer_down,
+            focused,
+            focused_row,
+            scroll_target,
+            this_pass_widgets,
+            this_pass_nodes,
+            saw_focused: false,
+        }
     }
 
     pub(crate) fn focused_row(&self) -> Option<usize> {
         self.focused_row
     }
 
-    /// Whether `row` owns the currently focused control and still needs its real laid-out geometry
-    /// to scroll that control into view (before its first exact reveal or after an approximate
-    /// offscreen placeholder pass).
+    /// Whether `row` needs its real laid-out geometry this pass — either because an AccessKit
+    /// `ScrollIntoView` request targets a node inside `row`, or because `row` owns the currently
+    /// focused control and still needs its exact bounds to scroll into view.
     pub(crate) fn needs_exact_row(&self, row: usize) -> bool {
-        self.focused_row == Some(row) && self.focused.is_some_and(|fid| self.state.revealed != Some((fid, RevealKind::Exact)))
+        self.scroll_target.is_some_and(|(_, target_row)| target_row == row)
+            || (self.focused_row == Some(row) && self.focused.is_some_and(|fid| self.state.revealed != Some((fid, RevealKind::Exact))))
     }
 
-    pub(crate) fn begin_row(&self, ui: &Ui) -> usize {
-        ui.memory(|m| m.focus_candidates().len())
+    pub(crate) fn begin_row(&self, ui: &Ui) -> RowMark {
+        let candidate = ui.memory(|m| m.focus_candidates().len());
+        let widget = if self.accessible {
+            let layer_id = self.layer_id;
+            ui.ctx().viewport(|v| v.this_pass.widgets.layers().find(|(l, _)| **l == layer_id).map_or(0, |(_, widgets)| widgets.len()))
+        } else {
+            0
+        };
+        RowMark { candidate, widget }
     }
 
     /// Records a laid-out row's focusable widgets and scrolls newly keyboard/AccessKit-focused
-    /// controls to their exact laid-out rectangle. Returns `true` when the focused row changed.
-    pub(crate) fn end_row(&mut self, ui: &mut Ui, row: usize, start_candidate: usize, fallback_rect: egui::Rect) -> bool {
-        self.finish_row(ui, row, start_candidate, fallback_rect, true)
+    /// controls (or `ScrollIntoView` targets) to their exact laid-out rectangle. Returns `true`
+    /// when the focused row changed.
+    pub(crate) fn end_row(&mut self, ui: &mut Ui, row: usize, start: RowMark, fallback_rect: egui::Rect) -> bool {
+        self.finish_row(ui, row, start, fallback_rect, true)
     }
 
-    /// Records an offscreen placeholder row's focusable widgets. Scrolls toward the placeholder
-    /// rectangle without marking the focused control as finally revealed, so the real laid-out
-    /// control still scrolls cleanly into view once measured (critical for tall rows).
-    pub(crate) fn end_placeholder_row(&mut self, ui: &mut Ui, row: usize, start_candidate: usize, fallback_rect: egui::Rect) -> bool {
-        self.finish_row(ui, row, start_candidate, fallback_rect, false)
+    /// Records an offscreen placeholder row's widgets. Scrolls toward the placeholder rectangle
+    /// without marking the focused control as finally revealed, so the real laid-out control still
+    /// scrolls cleanly into view once measured (critical for tall rows).
+    pub(crate) fn end_placeholder_row(&mut self, ui: &mut Ui, row: usize, start: RowMark, fallback_rect: egui::Rect) -> bool {
+        self.finish_row(ui, row, start, fallback_rect, false)
     }
 
-    fn finish_row(&mut self, ui: &mut Ui, row: usize, start_candidate: usize, fallback_rect: egui::Rect, exact: bool) -> bool {
+    fn finish_row(&mut self, ui: &mut Ui, row: usize, start: RowMark, fallback_rect: egui::Rect, exact: bool) -> bool {
+        if self.accessible {
+            let layer_id = self.layer_id;
+            ui.ctx().viewport(|v| {
+                if let Some((_, widgets)) = v.this_pass.widgets.layers().find(|(l, _)| **l == layer_id) {
+                    for w in widgets.get(start.widget..).unwrap_or_default() {
+                        self.this_pass_nodes.push((w.id, row));
+                    }
+                }
+            });
+        }
         let focused = ui.memory(|m| m.focused());
         let mut row_has_focus = None;
         ui.memory(|m| {
-            for candidate in m.focus_candidates().get(start_candidate..).unwrap_or_default() {
+            for candidate in m.focus_candidates().get(start.candidate..).unwrap_or_default() {
                 self.this_pass_widgets.push((candidate.id, row));
                 if focused == Some(candidate.id) {
                     row_has_focus = Some(candidate.id);
                 }
             }
         });
+        let mut changed = false;
         if let Some(fid) = row_has_focus {
-            let changed = self.focused_row != Some(row);
+            changed = self.focused_row != Some(row);
             self.focused = Some(fid);
             self.focused_row = Some(row);
             self.saw_focused = true;
@@ -967,9 +1046,21 @@ impl VirtualFocusPass {
                 }
                 self.state.revealed = Some((fid, if exact || from_pointer { RevealKind::Exact } else { RevealKind::Approximate }));
             }
-            return changed;
         }
-        false
+        if let Some((target_id, target_row)) = self.scroll_target
+            && target_row == row
+        {
+            let target = ui.ctx().read_response(target_id).map_or(fallback_rect, |r| {
+                let clamped = r.rect.intersect(fallback_rect);
+                if clamped.is_positive() { clamped } else { r.rect }
+            });
+            let align = if target.height() > ui.clip_rect().height() { Some(egui::Align::Min) } else { Some(egui::Align::Center) };
+            ui.scroll_to_rect_animation(target, align, egui::style::ScrollAnimation::none());
+            if !exact {
+                ui.ctx().request_repaint();
+            }
+        }
+        changed
     }
 
     pub(crate) fn finish(mut self, ui: &Ui) {
@@ -977,6 +1068,7 @@ impl VirtualFocusPass {
             self.state.revealed = None;
         }
         self.state.last_pass_widgets = self.this_pass_widgets;
+        self.state.last_pass_nodes = self.this_pass_nodes;
         ui.data_mut(|d| d.insert_temp(self.id, self.state));
     }
 }

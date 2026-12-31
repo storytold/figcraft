@@ -2146,6 +2146,12 @@ pub fn label(ui: &mut Ui, text: &str, color: Color32) {
     ui.caption(egui::RichText::new(text).font(regular(11.0)).color(color));
 }
 
+/// [`label`] with an explicit widget `id` so virtualized offscreen labels keep the same AccessKit
+/// identity when they scroll into view.
+pub(crate) fn label_with_id(ui: &mut Ui, id: Id, text: &str, color: Color32) {
+    ui.add(crate::controls::Caption::new(egui::RichText::new(text).font(regular(11.0)).color(color)).id(id));
+}
+
 /// Text shown in `rect` that turns into an editor on click (or when its editor has focus, e.g.
 /// after a double-click rename). Returns the new text on Enter / focus loss.
 pub fn text_field_inline(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui::FontId) -> Option<String> {

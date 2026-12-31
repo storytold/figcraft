@@ -339,7 +339,7 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
                                 let name = elide_row_text(ui, &clean_name, name_w - 30.0);
                                 ui.allocate_ui(vec2(name_w, crate::widgets::FIELD_H), |ui| {
                                     if r.field != "text" {
-                                        crate::widgets::label(ui, &name, t.text_secondary);
+                                        crate::widgets::label_with_id(ui, row_scope.with("name"), &name, t.text_secondary);
                                     } else if crate::widgets::checkbox_with_id(ui, check_id, is_picked, &name) {
                                         toggle(&mut f.picked, r.id);
                                         if let Some(s) = &mut picked_set
@@ -350,7 +350,7 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
                                     }
                                 });
                                 let clean_page = single_line(&r.page_name);
-                                crate::widgets::label(ui, &elide_row_text(ui, &clean_page, PAGE_W), t.text_secondary);
+                                crate::widgets::label_with_id(ui, row_scope.with("page"), &elide_row_text(ui, &clean_page, PAGE_W), t.text_secondary);
                             });
                             // Second line: the matched text, which steps to the result.
                             let full = r.describe();
@@ -759,5 +759,73 @@ mod tests {
         }
         let revealed = h.frame_output(vec![]).platform_output.accesskit_update.expect("revealed tree");
         assert_eq!(revealed.focus, *opt_id, "focusing an offscreen Find row must keep the same AccessKit NodeId after scrolling into view");
+    }
+
+    #[test]
+    fn find_result_labels_preserve_node_ids_and_scroll_into_view() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, NodeId as AkNodeId, Role as AkRole, TreeId};
+
+        let (mut h, _) = crate::live_tests::Harness::new();
+        h.ctx.enable_accesskit();
+        let doc_scope = scope(&h.app);
+        let results: Vec<FindResult> = (0..40u64)
+            .map(|i| FindResult {
+                id: NodeId(700 + i),
+                page: None,
+                name: format!("Layer {i}"),
+                page_name: format!("Page {i}"),
+                field: if i % 2 == 0 { "name".into() } else { "text".into() },
+                text: format!("Excerpt {i}"),
+                at: 0,
+            })
+            .collect();
+        h.app.ui.find =
+            Some(FindUi { find: "Excerpt".into(), searched: "Excerpt".into(), scope: doc_scope, results: results.clone(), ..FindUi::default() });
+        h.frames(4);
+
+        let label_id = |tree: &egui::accesskit::TreeUpdate, text: &str| -> AkNodeId {
+            tree.nodes
+                .iter()
+                .find_map(|(id, n)| (n.role() == AkRole::Label && (n.value() == Some(text) || n.label() == Some(text))).then_some(*id))
+                .unwrap_or_else(|| panic!("missing Find label {text:?}"))
+        };
+        let scroll = |id: AkNodeId| {
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: AkAction::ScrollIntoView,
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                data: None,
+            })]
+        };
+
+        let initial_out = h.frame_output(vec![]);
+        let initial_shapes = crate::live_tests::flat(&initial_out.shapes);
+        assert!(!crate::live_tests::has_text(&initial_shapes, "Layer 30"), "row 30 must start offscreen");
+        let initial_tree = initial_out.platform_output.accesskit_update.expect("initial Find tree");
+        let row0_name_id = label_id(&initial_tree, "Layer 0");
+        let row30_name_id = label_id(&initial_tree, "Layer 30");
+        let row30_page_id = label_id(&initial_tree, "Page 30");
+
+        // ScrollIntoView on row 30's offscreen layer-name label reveals row 30 with identical NodeIds.
+        h.frame(scroll(row30_name_id));
+        h.frames(2);
+        let revealed_out = h.frame_output(vec![]);
+        let revealed_shapes = crate::live_tests::flat(&revealed_out.shapes);
+        assert!(crate::live_tests::has_text(&revealed_shapes, "Layer 30"), "ScrollIntoView must reveal row 30");
+        assert!(crate::live_tests::has_text(&revealed_shapes, "Page 30"), "ScrollIntoView must reveal row 30's page label");
+        let revealed_tree = revealed_out.platform_output.accesskit_update.expect("revealed Find tree");
+        assert_eq!(label_id(&revealed_tree, "Layer 30"), row30_name_id, "onscreen Find layer label must keep its offscreen NodeId");
+        assert_eq!(label_id(&revealed_tree, "Page 30"), row30_page_id, "onscreen Find page label must keep its offscreen NodeId");
+
+        // Scroll back to row 0 so row 30 returns offscreen, and verify its label NodeIds still match.
+        h.frame(scroll(row0_name_id));
+        h.frames(2);
+        let back_out = h.frame_output(vec![]);
+        let back_shapes = crate::live_tests::flat(&back_out.shapes);
+        assert!(crate::live_tests::has_text(&back_shapes, "Layer 0"), "ScrollIntoView must reveal row 0 again");
+        assert!(!crate::live_tests::has_text(&back_shapes, "Layer 30"), "row 30 must return offscreen");
+        let back_tree = back_out.platform_output.accesskit_update.expect("back-to-top Find tree");
+        assert_eq!(label_id(&back_tree, "Layer 30"), row30_name_id, "offscreen Find layer label must keep its NodeId");
+        assert_eq!(label_id(&back_tree, "Page 30"), row30_page_id, "offscreen Find page label must keep its NodeId");
     }
 }

@@ -1725,7 +1725,7 @@ impl Chat {
                         8.0
                     }
                     Entry::User(text) => {
-                        user_bubble(ui, t, text);
+                        user_bubble(ui, t, entry_id.with("user-text"), text);
                         if Some(i) == last_user && !self.running {
                             ui.add_space(10.0);
                             inset(ui, |ui| {
@@ -1765,13 +1765,16 @@ impl Chat {
                         }
                     }
                     Entry::Note(text) => {
-                        note(ui, t, text);
+                        note(ui, t, entry_id.with("note"), text);
                         8.0
                     }
                     Entry::Stats { secs, tokens } => {
                         inset(ui, |ui| {
                             let text = stats_line(*secs, *tokens);
-                            let resp = ui.caption(RichText::new(&text).font(regular(9.5)).color(t.text_tertiary));
+                            let resp = ui.add(
+                                crate::controls::Caption::new(RichText::new(&text).font(regular(9.5)).color(t.text_tertiary))
+                                    .id(entry_id.with("stats")),
+                            );
                             a11y::label(&resp, &text);
                         });
                         6.0
@@ -1796,7 +1799,9 @@ impl Chat {
                         6.0
                     }
                     Entry::Code { language, code } => {
-                        if let Some(text) = inset(ui, |ui| code_block(ui, t, entry_id.with("code-copy"), language, code, i)) {
+                        let ids =
+                            CodeBlockIds { lang: entry_id.with("code-lang"), copy: entry_id.with("code-copy"), body: entry_id.with("code-body") };
+                        if let Some(text) = inset(ui, |ui| code_block(ui, t, ids, language, code, i)) {
                             *action = Some(Action::CopyText(text));
                         }
                         0.0
@@ -2805,7 +2810,7 @@ fn check_mark(on: bool, label: &str) -> String {
     if on { format!("✓ {label}") } else { format!("   {label}") }
 }
 
-fn user_bubble(ui: &mut Ui, t: &Tokens, text: &str) {
+fn user_bubble(ui: &mut Ui, t: &Tokens, id: egui::Id, text: &str) {
     inset(ui, |ui| {
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             let max = ui.available_width() * 0.85;
@@ -2813,7 +2818,7 @@ fn user_bubble(ui: &mut Ui, t: &Tokens, text: &str) {
                 ui.set_max_width(max);
                 // The bubble sits on the right; its text reads from the left.
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    ui.add(crate::controls::Caption::new(RichText::new(text).font(regular(12.0)).color(t.text)).wrap());
+                    ui.add(crate::controls::Caption::new(RichText::new(text).font(regular(12.0)).color(t.text)).id(id).wrap());
                 });
             });
         });
@@ -2878,24 +2883,42 @@ fn assistant_text(ui: &mut Ui, t: &Tokens, entry_id: egui::Id, parts: &[Assistan
     let mut copy = None;
     inset(ui, |ui| {
         let mut blocks = 0;
-        for part in parts {
+        for (part_idx, part) in parts.iter().enumerate() {
             match part {
                 AssistantPart::Blank => ui.add_space(5.0),
                 AssistantPart::Heading(body) => {
-                    ui.add(crate::controls::Caption::new(RichText::new(body).font(semibold(12.5)).color(t.text)).wrap());
+                    ui.add(
+                        crate::controls::Caption::new(RichText::new(body).font(semibold(12.5)).color(t.text))
+                            .id(entry_id.with(("part", part_idx)))
+                            .wrap(),
+                    );
                 }
                 AssistantPart::Bullet(body) => {
                     let font = regular(12.0);
                     ui.horizontal_top(|ui| {
-                        ui.caption(RichText::new("•").font(font.clone()).color(t.text_secondary));
-                        ui.add(crate::controls::Caption::new(RichText::new(body).font(font).color(t.text)).wrap());
+                        ui.add(
+                            crate::controls::Caption::new(RichText::new("•").font(font.clone()).color(t.text_secondary))
+                                .id(entry_id.with(("part-bullet", part_idx))),
+                        );
+                        ui.add(
+                            crate::controls::Caption::new(RichText::new(body).font(font).color(t.text)).id(entry_id.with(("part", part_idx))).wrap(),
+                        );
                     });
                 }
                 AssistantPart::Paragraph(body) => {
-                    ui.add(crate::controls::Caption::new(RichText::new(body).font(regular(12.0)).color(t.text)).wrap());
+                    ui.add(
+                        crate::controls::Caption::new(RichText::new(body).font(regular(12.0)).color(t.text))
+                            .id(entry_id.with(("part", part_idx)))
+                            .wrap(),
+                    );
                 }
                 AssistantPart::Code { lang, code } => {
-                    if let Some(c) = code_block(ui, t, entry_id.with(("code-copy", blocks)), lang, code, blocks) {
+                    let ids = CodeBlockIds {
+                        lang: entry_id.with(("code-lang", blocks)),
+                        copy: entry_id.with(("code-copy", blocks)),
+                        body: entry_id.with(("code-body", blocks)),
+                    };
+                    if let Some(c) = code_block(ui, t, ids, lang, code, blocks) {
                         copy = Some(c);
                     }
                     blocks += 1;
@@ -2906,8 +2929,15 @@ fn assistant_text(ui: &mut Ui, t: &Tokens, entry_id: egui::Id, parts: &[Assistan
     copy
 }
 
+#[derive(Clone, Copy)]
+struct CodeBlockIds {
+    lang: egui::Id,
+    copy: egui::Id,
+    body: egui::Id,
+}
+
 /// Fenced code: its language and Copy above, the code in monospace, scrolling both ways.
-fn code_block(ui: &mut Ui, t: &Tokens, copy_id: egui::Id, lang: &str, code: &str, n: usize) -> Option<String> {
+fn code_block(ui: &mut Ui, t: &Tokens, ids: CodeBlockIds, lang: &str, code: &str, n: usize) -> Option<String> {
     let mut copy = None;
     ui.add_space(4.0);
     egui::Frame::NONE.fill(t.field).stroke(Stroke::new(1.0, t.border)).corner_radius(CornerRadius::same(6)).inner_margin(Margin::same(8)).show(
@@ -2916,15 +2946,15 @@ fn code_block(ui: &mut Ui, t: &Tokens, copy_id: egui::Id, lang: &str, code: &str
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let label = if lang.is_empty() { tr("Code").to_string() } else { lang.to_string() };
-                ui.caption(RichText::new(label).font(regular(9.5)).color(t.text_tertiary));
+                ui.add(crate::controls::Caption::new(RichText::new(label).font(regular(9.5)).color(t.text_tertiary)).id(ids.lang));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if quiet_button_id(ui, t, copy_id, tr("Copy"), tr("Copy this code")) {
+                    if quiet_button_id(ui, t, ids.copy, tr("Copy"), tr("Copy this code")) {
                         copy = Some(code.to_string());
                     }
                 });
             });
             egui::ScrollArea::both().id_salt(("agent-code", n, code.len())).max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
-                craft_ui::text::SelectableText::new(tr("Code"), code).mono().show(ui);
+                craft_ui::text::SelectableText::new(tr("Code"), code).id(ids.body).mono().show(ui);
             });
         },
     );
@@ -3214,12 +3244,19 @@ fn tool_group(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Tokens
                 };
                 ui.horizontal_top(|ui| {
                     ui.add_space(8.0);
-                    ui.caption(RichText::new(m).font(semibold(10.0)).color(c));
+                    ui.add(crate::controls::Caption::new(RichText::new(m).font(semibold(10.0)).color(c)).id(entry_id.with(("tool-state", step_idx))));
                     ui.vertical(|ui| {
-                        ui.caption(RichText::new(title.as_str()).font(egui::FontId::monospace(10.0)).color(t.text));
+                        ui.add(
+                            crate::controls::Caption::new(RichText::new(title.as_str()).font(egui::FontId::monospace(10.0)).color(t.text))
+                                .id(entry_id.with(("tool-title", step_idx))),
+                        );
                         if !summary.is_empty() {
                             let shown: String = summary.chars().take(160).collect();
-                            ui.add(crate::controls::Caption::new(RichText::new(shown).font(regular(10.0)).color(t.text_tertiary)).wrap());
+                            ui.add(
+                                crate::controls::Caption::new(RichText::new(shown).font(regular(10.0)).color(t.text_tertiary))
+                                    .id(entry_id.with(("tool-summary", step_idx)))
+                                    .wrap(),
+                            );
                         }
                         if !layers.is_empty()
                             && quiet_button_id(
@@ -3276,7 +3313,10 @@ fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, state: ChangesRowState) -
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 let what = changes_status_text(layers.len(), undone);
-                let resp = ui.caption(RichText::new(&what).font(regular(10.5)).color(t.text_secondary));
+                let resp = ui.add(
+                    crate::controls::Caption::new(RichText::new(&what).font(regular(10.5)).color(t.text_secondary))
+                        .id(state.entry_id.with("changes-status")),
+                );
                 a11y::label(&resp, &what);
                 if !undone
                     && !layers.is_empty()
@@ -3319,8 +3359,8 @@ const OFFER_ROWS: usize = 8;
 
 /// One row of an offer, wrapped onto more lines rather than cut, so a long name never hides its
 /// format.
-fn offered_row(ui: &mut Ui, t: &Tokens, line: &str) {
-    let resp = ui.add(crate::controls::Caption::new(RichText::new(line).font(regular(10.5)).color(t.text_secondary)).wrap());
+fn offered_row(ui: &mut Ui, t: &Tokens, id: egui::Id, line: &str) {
+    let resp = ui.add(crate::controls::Caption::new(RichText::new(line).font(regular(10.5)).color(t.text_secondary)).id(id).wrap());
     a11y::label(&resp, line);
 }
 
@@ -3344,11 +3384,11 @@ fn exports_card(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Toke
     let title = if rows.is_empty() { tr("Nothing to export") } else { tr("Ready to export") };
     let mut clicked = false;
     card_inner(ui, t, title, false, |ui| {
-        let resp = ui.caption(RichText::new(title).font(semibold(11.0)).color(t.text));
+        let resp = ui.add(crate::controls::Caption::new(RichText::new(title).font(semibold(11.0)).color(t.text)).id(entry_id.with("export-title")));
         a11y::label(&resp, title);
         ui.add_space(2.0);
-        for line in rows.iter().take(OFFER_ROWS) {
-            offered_row(ui, t, line);
+        for (idx, line) in rows.iter().take(OFFER_ROWS).enumerate() {
+            offered_row(ui, t, entry_id.with(("export-row", idx)), line);
         }
         if rows.len() > OFFER_ROWS {
             let open_id = tools_scope.with(("agent-offer-open", n));
@@ -3368,8 +3408,8 @@ fn exports_card(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Toke
             }
             if open {
                 egui::ScrollArea::vertical().id_salt(("agent-offer-rest", n)).max_height(200.0).show(ui, |ui| {
-                    for line in &rows[OFFER_ROWS..] {
-                        offered_row(ui, t, line);
+                    for (idx, line) in rows[OFFER_ROWS..].iter().enumerate() {
+                        offered_row(ui, t, entry_id.with(("export-row-more", idx)), line);
                     }
                 });
             }
@@ -3380,7 +3420,8 @@ fn exports_card(ui: &mut Ui, tools_scope: egui::Id, entry_id: egui::Id, t: &Toke
         ui.add_space(6.0);
         clicked = primary_button_id(ui, t, entry_id.with("export"), tr("Export"));
         let notice = tr("Nothing is written until you export.");
-        let resp = ui.caption(RichText::new(notice).font(regular(10.0)).color(t.text_secondary));
+        let resp = ui
+            .add(crate::controls::Caption::new(RichText::new(notice).font(regular(10.0)).color(t.text_secondary)).id(entry_id.with("export-notice")));
         a11y::label(&resp, notice);
     });
     clicked
@@ -3432,10 +3473,10 @@ pub(crate) fn changed_layers(before: &figcraft_doc::Document, after: &figcraft_d
     changed.into_iter().filter(|(id, new)| !under_new.contains(id) && (*new || !holds_change.contains(id))).map(|(id, _)| id.0).take(MAX).collect()
 }
 
-fn note(ui: &mut Ui, t: &Tokens, text: &str) {
+fn note(ui: &mut Ui, t: &Tokens, id: egui::Id, text: &str) {
     inset(ui, |ui| {
         ui.vertical_centered(|ui| {
-            ui.caption(RichText::new(text).font(regular(10.5)).color(t.text_tertiary));
+            ui.add(crate::controls::Caption::new(RichText::new(text).font(regular(10.5)).color(t.text_tertiary)).id(id));
         });
     });
 }
@@ -3452,8 +3493,15 @@ fn error_card(ui: &mut Ui, t: &Tokens, entry_id: egui::Id, text: &str, can_retry
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.caption(RichText::new(tr("Something went wrong")).font(semibold(11.0)).color(t.danger));
-                craft_ui::text::SelectableText::new(tr("Something went wrong"), text).role(craft_ui::style::TypeRole::Caption).multiline().show(ui);
+                ui.add(
+                    crate::controls::Caption::new(RichText::new(tr("Something went wrong")).font(semibold(11.0)).color(t.danger))
+                        .id(entry_id.with("error-title")),
+                );
+                craft_ui::text::SelectableText::new(tr("Something went wrong"), text)
+                    .id(entry_id.with("error-body"))
+                    .role(craft_ui::style::TypeRole::Caption)
+                    .multiline()
+                    .show(ui);
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if can_retry && ui.add(crate::controls::Action::new(tr("Try again")).id(entry_id.with("retry")).small().frame(false)).clicked() {
@@ -3560,11 +3608,12 @@ fn image_chip(ui: &mut Ui, t: &Tokens, img: &Attachment) -> bool {
 }
 
 /// An image a past request carried: its name, not clickable.
-fn image_name_chip(ui: &mut Ui, t: &Tokens, name: &str) {
+fn image_name_chip(ui: &mut Ui, t: &Tokens, id: egui::Id, name: &str) {
     let font = regular(10.5);
     let shown = widgets::elide_font(ui, name, 120.0, font.clone());
     let galley = ui.painter().layout_no_wrap(shown, font, t.text_secondary);
-    let (rect, resp) = ui.allocate_exact_size(vec2(26.0 + galley.size().x, 22.0), Sense::hover());
+    let (_, rect) = ui.allocate_space(vec2(26.0 + galley.size().x, 22.0));
+    let resp = ui.interact(rect, id, Sense::hover());
     ui.painter().rect(rect, CornerRadius::same(6), t.panel, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
     icons::paint(
         ui.painter(),
@@ -3585,8 +3634,8 @@ fn refs_row(ui: &mut Ui, t: &Tokens, entry_id: egui::Id, layers: &[LayerRef], im
             for (idx, s) in skills.iter().enumerate().rev() {
                 let _ = layer_chip_id(ui, t, entry_id.with(("skill", idx)), &format!("/{s}"), icons::Icon::Library);
             }
-            for img in images.iter().rev() {
-                image_name_chip(ui, t, img);
+            for (idx, img) in images.iter().enumerate().rev() {
+                image_name_chip(ui, t, entry_id.with(("image", idx)), img);
             }
             for (idx, l) in layers.iter().enumerate().rev() {
                 if let ChipClick::Body = layer_chip_id(ui, t, entry_id.with(("layer", idx)), &l.name, icons::Icon::Frame) {
@@ -5751,5 +5800,313 @@ mod tests {
             "top code-block Copy button must be revealed when focused from below [0, {viewport_h}], got {code_copy_rect:?}"
         );
         assert!(has_drawn_copy_inside(&top_revealed, code_copy_rect), "top code-block Copy button must be painted inside its revealed bounds");
+    }
+
+    fn accesskit_label_id(tree: &egui::accesskit::TreeUpdate, text: &str) -> egui::accesskit::NodeId {
+        tree.nodes
+            .iter()
+            .find_map(|(id, n)| (n.role() == egui::accesskit::Role::Label && (n.value() == Some(text) || n.label() == Some(text))).then_some(*id))
+            .unwrap_or_else(|| panic!("missing Role::Label node for {text:?}"))
+    }
+
+    fn accesskit_selectable_id(tree: &egui::accesskit::TreeUpdate, label: &str, value: &str) -> egui::accesskit::NodeId {
+        tree.nodes
+            .iter()
+            .find_map(|(id, n)| (n.role() == egui::accesskit::Role::Label && n.label() == Some(label) && n.value() == Some(value)).then_some(*id))
+            .unwrap_or_else(|| panic!("missing selectable text node ({label:?}, {value:?})"))
+    }
+
+    fn accesskit_node_rect(tree: &egui::accesskit::TreeUpdate, id: egui::accesskit::NodeId) -> egui::Rect {
+        let b =
+            tree.nodes.iter().find(|(nid, _)| *nid == id).unwrap_or_else(|| panic!("missing AccessKit node {id:?}")).1.bounds().expect("node bounds");
+        egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
+    }
+
+    #[test]
+    fn chat_text_and_controls_preserve_accesskit_node_ids_across_scrolling() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, NodeId, TreeId};
+        use figcraft_agent::readonly::OfferedAsset;
+
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, Tokens::light());
+
+        let assets: Vec<OfferedAsset> = (0..9)
+            .map(|k| OfferedAsset { id: k as u64 + 1, name: format!("Asset {k}"), kind: "export".into(), exports: vec!["PNG 2x".into()] })
+            .collect();
+        let stats_text = stats_line(3, 420);
+        let assistant_code = ".panel { padding: 12px; }";
+        let standalone_code = "const gap = 16;";
+        let error_text = "Connection timed out after 30 seconds.";
+        app.chat.entries = vec![
+            Entry::Refs {
+                layers: vec![LayerRef { id: 7, name: "Hero Card".into() }],
+                images: vec!["wireframe.png".into()],
+                skills: vec!["spacing".into()],
+            },
+            Entry::User("First user request text".into()),
+            Entry::Tool { title: "shape.rectangle".into(), summary: "Created hero banner".into(), state: ToolState::Ok, layers: vec![42] },
+            Entry::Tool { title: "shape.missing".into(), summary: "Missing target layer".into(), state: ToolState::Failed, layers: vec![] },
+            Entry::Assistant(format!(
+                "## Section Heading\n\nFirst assistant paragraph text.\n\n- Bullet item detail\n\nSecond assistant paragraph text.\n\n```css\n{assistant_code}\n```"
+            )),
+            Entry::Note("Turn paused by user.".into()),
+            Entry::Stats { secs: 3, tokens: 420 },
+            Entry::Changes { layers: vec![99], steps: 1, depth: 1, undone: false, live: false },
+            Entry::Exports { assets, document: Some(1), jobs: None, roots: Vec::new() },
+            Entry::Code { language: "js".into(), code: standalone_code.into() },
+            Entry::Error(error_text.into()),
+            Entry::User("Latest editable user prompt".into()),
+        ];
+        for i in 0..35 {
+            app.chat.entries.push(Entry::Assistant(format!("Filler answer {i} line one.\nFiller answer {i} line two.")));
+        }
+
+        // Render tall enough at the top to draw every entry under test onscreen at once.
+        let mut frame = |height, offset, events| chat_frame(&mut app, &ctx, height, offset, events).0;
+        let click = |id: NodeId| {
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: AkAction::Click,
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                data: None,
+            })]
+        };
+        let _ = frame(1800.0, Some(0.0), vec![]);
+        let initial_tree = frame(1800.0, Some(0.0), vec![]).platform_output.accesskit_update.expect("initial tree");
+        let tool_toggle_id = accesskit_button(&initial_tree, "2 steps, 1 failed").0;
+        let more_offer_id = accesskit_button(&initial_tree, "+1 more").0;
+        let _ = frame(1800.0, Some(0.0), click(tool_toggle_id));
+        let _ = frame(1800.0, Some(0.0), click(more_offer_id));
+        let _ = frame(1800.0, Some(0.0), vec![]);
+        let onscreen_before_out = frame(1800.0, Some(0.0), vec![]);
+        assert!(visible_text_span(&onscreen_before_out, "First user request text").is_some());
+        assert!(visible_text_span(&onscreen_before_out, "First assistant paragraph text.").is_some());
+        assert!(visible_text_span(&onscreen_before_out, "Asset 8 · PNG 2x").is_some());
+        assert!(visible_text_span(&onscreen_before_out, "Latest editable user prompt").is_some());
+
+        let snapshot = |tree: &egui::accesskit::TreeUpdate| -> Vec<(&'static str, NodeId)> {
+            vec![
+                ("ref-skill", accesskit_button(tree, "Layer /spacing: select it").0),
+                ("ref-image", accesskit_label_id(tree, "Attached image wireframe.png")),
+                ("ref-layer", accesskit_button(tree, "Layer Hero Card: select it").0),
+                ("user-text-0", accesskit_label_id(tree, "First user request text")),
+                ("tool-toggle", accesskit_button(tree, "2 steps, 1 failed").0),
+                ("tool-state-ok", accesskit_label_id(tree, "✓")),
+                ("tool-title-0", accesskit_label_id(tree, "shape.rectangle")),
+                ("tool-summary-0", accesskit_label_id(tree, "Created hero banner")),
+                ("tool-layers-0", accesskit_button(tree, "Show 1 layer").0),
+                ("tool-state-fail", accesskit_label_id(tree, "!")),
+                ("tool-title-1", accesskit_label_id(tree, "shape.missing")),
+                ("tool-summary-1", accesskit_label_id(tree, "Missing target layer")),
+                ("assistant-heading", accesskit_label_id(tree, "Section Heading")),
+                ("assistant-para-1", accesskit_label_id(tree, "First assistant paragraph text.")),
+                ("assistant-bullet-mark", accesskit_label_id(tree, "•")),
+                ("assistant-bullet-body", accesskit_label_id(tree, "Bullet item detail")),
+                ("assistant-para-2", accesskit_label_id(tree, "Second assistant paragraph text.")),
+                ("assistant-code-lang", accesskit_label_id(tree, "css")),
+                ("assistant-code-body", accesskit_selectable_id(tree, "Code", assistant_code)),
+                ("note", accesskit_label_id(tree, "Turn paused by user.")),
+                ("stats", accesskit_label_id(tree, &stats_text)),
+                ("changes-status", accesskit_label_id(tree, "Changed 1 layer")),
+                ("changes-show", accesskit_button(tree, "Show").0),
+                ("changes-undo", accesskit_button(tree, "Undo").0),
+                ("export-title", accesskit_label_id(tree, "Ready to export")),
+                ("export-row-0", accesskit_label_id(tree, "Asset 0 · PNG 2x")),
+                ("export-more", accesskit_button(tree, "+1 more").0),
+                ("export-row-more-0", accesskit_label_id(tree, "Asset 8 · PNG 2x")),
+                ("export-btn", accesskit_button(tree, "Export").0),
+                ("export-notice", accesskit_label_id(tree, "Nothing is written until you export.")),
+                ("standalone-code-lang", accesskit_label_id(tree, "js")),
+                ("standalone-code-body", accesskit_selectable_id(tree, "Code", standalone_code)),
+                ("error-title", accesskit_label_id(tree, "Something went wrong")),
+                ("error-body", accesskit_selectable_id(tree, "Something went wrong", error_text)),
+                ("error-retry", accesskit_button(tree, "Try again").0),
+                ("error-settings", accesskit_button(tree, "Check the connection").0),
+                ("user-text-last", accesskit_label_id(tree, "Latest editable user prompt")),
+                ("user-edit", accesskit_button(tree, "Edit").0),
+            ]
+        };
+
+        let copy_button_ids = |tree: &egui::accesskit::TreeUpdate| -> Vec<NodeId> {
+            tree_order_nodes(tree)
+                .into_iter()
+                .filter_map(|(id, n)| (n.role() == egui::accesskit::Role::Button && n.label() == Some("Copy")).then_some(id))
+                .collect()
+        };
+
+        let before_tree = onscreen_before_out.platform_output.accesskit_update.expect("onscreen tree before");
+        let before_ids = snapshot(&before_tree);
+        let before_copies = copy_button_ids(&before_tree);
+        assert!(before_copies.len() >= 3, "expected assistant code Copy, assistant reply Copy, and standalone code Copy");
+
+        // Scroll far past all tested entries in a compact viewport so every one of them goes through offscreen_entry_a11y.
+        let _ = frame(280.0, Some(10_000.0), vec![]);
+        let offscreen_out = frame(280.0, None, vec![]);
+        assert!(visible_text_span(&offscreen_out, "First user request text").is_none());
+        assert!(visible_text_span(&offscreen_out, "First assistant paragraph text.").is_none());
+        assert!(visible_text_span(&offscreen_out, "Latest editable user prompt").is_none());
+        let offscreen_tree = offscreen_out.platform_output.accesskit_update.expect("offscreen tree");
+        let offscreen_ids = snapshot(&offscreen_tree);
+        assert_eq!(offscreen_ids, before_ids, "every chat text node and control must keep the exact same NodeId when scrolled offscreen");
+        assert_eq!(copy_button_ids(&offscreen_tree), before_copies, "every Copy button must keep the exact same NodeId when scrolled offscreen");
+
+        // Scroll back to the top so every entry is drawn onscreen again.
+        let _ = frame(1800.0, Some(0.0), vec![]);
+        let onscreen_after_out = frame(1800.0, Some(0.0), vec![]);
+        assert!(visible_text_span(&onscreen_after_out, "First assistant paragraph text.").is_some());
+        assert!(visible_text_span(&onscreen_after_out, "Latest editable user prompt").is_some());
+        let after_tree = onscreen_after_out.platform_output.accesskit_update.expect("onscreen tree after");
+        let after_ids = snapshot(&after_tree);
+        assert_eq!(after_ids, before_ids, "every chat text node and control must keep the exact same NodeId when scrolled back onscreen");
+        assert_eq!(copy_button_ids(&after_tree), before_copies, "every Copy button must keep the exact same NodeId when scrolled back onscreen");
+    }
+
+    #[test]
+    fn scroll_into_view_on_tall_offscreen_chat_entry_reveals_requested_paragraph_without_fighting_scroll() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, NodeId, TreeId};
+
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx, Tokens::light());
+
+        let viewport_h = 280.0_f32;
+        let spacer = (0..18).map(|n| format!("Spacer note line {n} separating the tall reply from the viewport.")).collect::<Vec<_>>().join("\n");
+        let first_para = "First tall paragraph: opening summary that must appear inside the viewport when scrolled into view.";
+        let mid_para = "Middle tall paragraph 14: deep inside the body of the tall assistant answer far below the first paragraph.";
+        let last_para = "Final tall paragraph: closing recommendation right before the trailing fenced code snippet.";
+        let trailing_code = "let reveal_code = true;\nprintln!(\"visible\");";
+        let mut body_parts = vec![first_para.to_string()];
+        for n in 1..28 {
+            if n == 14 {
+                body_parts.push(mid_para.to_string());
+            } else {
+                body_parts.push(format!("Filler tall paragraph {n}: detailed explanation wrapping across the column to make this reply very tall."));
+            }
+        }
+        body_parts.push(last_para.to_string());
+        body_parts.push(format!("```rust\n{trailing_code}\n```"));
+
+        app.chat.entries = vec![
+            Entry::User("Opening prompt".into()),
+            Entry::Assistant("Short top reply.".into()),
+            Entry::Note(spacer.clone()),
+            Entry::Assistant(body_parts.join("\n\n")),
+            Entry::Note(spacer),
+            Entry::Assistant("Bottom reply one.\nSecond bottom line.".into()),
+            Entry::Assistant("Bottom reply two.\nSecond bottom line.".into()),
+        ];
+
+        let mut frame = |offset, events| chat_frame(&mut app, &ctx, viewport_h, offset, events).0;
+        let scroll_request = |id: NodeId| {
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: AkAction::ScrollIntoView,
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                data: None,
+            })]
+        };
+        let wheel = |dy| {
+            vec![
+                egui::Event::PointerMoved(pos2(140.0, viewport_h * 0.5)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Wheel,
+                    delta: vec2(0.0, dy),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        // Populate height cache at the top of the conversation.
+        let _ = frame(Some(0.0), vec![]);
+        let _ = frame(Some(0.0), vec![]);
+        let initial_tree = frame(None, vec![]).platform_output.accesskit_update.expect("initial tree");
+        let first_id = accesskit_label_id(&initial_tree, first_para);
+        let mid_id = accesskit_label_id(&initial_tree, mid_para);
+        let last_id = accesskit_label_id(&initial_tree, last_para);
+        let code_id = accesskit_selectable_id(&initial_tree, "Code", trailing_code);
+
+        // Confirm the tall reply is > 2x viewport height and starts offscreen below.
+        let placeholder = accesskit_node_rect(&initial_tree, first_id);
+        assert!(placeholder.height() > viewport_h * 2.0, "tall reply must exceed 2x viewport height: {placeholder:?}");
+        assert!(placeholder.min.y > viewport_h, "tall reply must begin below the viewport: {placeholder:?}");
+
+        // 1. ScrollIntoView on the FIRST paragraph from above must reveal the first paragraph (NOT the middle of the reply).
+        let _ = frame(None, scroll_request(first_id));
+        let _ = frame(None, vec![]);
+        let revealed_first = frame(None, vec![]);
+        let first_tree = revealed_first.platform_output.accesskit_update.as_ref().expect("revealed first tree");
+        assert_eq!(accesskit_label_id(first_tree, first_para), first_id, "first paragraph must keep the same NodeId");
+        let first_rect = accesskit_node_rect(first_tree, first_id);
+        assert!(first_rect.height() < viewport_h, "first paragraph must report its own rect, not the tall entry rect: {first_rect:?}");
+        assert!(
+            first_rect.min.y >= 0.0 && first_rect.max.y <= viewport_h,
+            "first paragraph must lie inside the visible viewport [0, {viewport_h}], got {first_rect:?}"
+        );
+        assert!(visible_text_span(&revealed_first, "First tall paragraph:").is_some(), "first paragraph must be visibly painted");
+        let mid_rect = accesskit_node_rect(first_tree, mid_id);
+        assert!(mid_rect.min.y > viewport_h, "revealing the first paragraph must not jump to the middle of the tall reply: {mid_rect:?}");
+
+        // 2. Subsequent user mouse-wheel scrolling away must not snap back to the paragraph.
+        let _ = frame(None, wheel(-viewport_h * 3.0));
+        for _ in 0..10 {
+            let _ = frame(None, vec![]);
+        }
+        let after_wheel = frame(None, vec![]);
+        let after_wheel_tree = after_wheel.platform_output.accesskit_update.as_ref().expect("after-wheel tree");
+        let moved_first_rect = accesskit_node_rect(after_wheel_tree, first_id);
+        assert!(moved_first_rect.max.y < 0.0, "mouse-wheel scroll away must not snap back to the first paragraph: {moved_first_rect:?}");
+
+        // 3. ScrollIntoView on the LAST paragraph and trailing code block from above reveals each inside the viewport.
+        for (target_id, probe, is_code) in [(last_id, "Final tall paragraph:", false), (code_id, "let reveal_code = true;", true)] {
+            let _ = frame(Some(0.0), vec![]);
+            let _ = frame(None, vec![]);
+            let _ = frame(None, scroll_request(target_id));
+            let _ = frame(None, vec![]);
+            let revealed = frame(None, vec![]);
+            let tree = revealed.platform_output.accesskit_update.as_ref().expect("revealed trailing tree");
+            if is_code {
+                assert_eq!(accesskit_selectable_id(tree, "Code", trailing_code), target_id, "code block must keep its NodeId");
+            } else {
+                assert_eq!(accesskit_label_id(tree, last_para), target_id, "last paragraph must keep its NodeId");
+            }
+            let rect = accesskit_node_rect(tree, target_id);
+            assert!(
+                rect.min.y >= 0.0 && rect.max.y <= viewport_h,
+                "ScrollIntoView from above must place {probe:?} inside [0, {viewport_h}], got {rect:?}"
+            );
+            assert!(visible_text_span(&revealed, probe).is_some(), "{probe:?} must be visibly painted");
+        }
+
+        // 4. From below the tall reply, ScrollIntoView on the LAST paragraph and on the FIRST paragraph each reveal the requested target.
+        for (target_id, full_text, probe) in [(last_id, last_para, "Final tall paragraph:"), (first_id, first_para, "First tall paragraph:")] {
+            let _ = frame(Some(10_000.0), vec![]);
+            let below_tree = frame(None, vec![]).platform_output.accesskit_update.expect("below tree");
+            assert!(accesskit_node_rect(&below_tree, target_id).max.y < 0.0, "tall reply must lie above the viewport at the bottom");
+            let _ = frame(None, scroll_request(target_id));
+            let _ = frame(None, vec![]);
+            let revealed = frame(None, vec![]);
+            let tree = revealed.platform_output.accesskit_update.as_ref().expect("revealed from below tree");
+            assert_eq!(accesskit_label_id(tree, full_text), target_id, "{probe:?} must keep its NodeId when revealed from below");
+            let rect = accesskit_node_rect(tree, target_id);
+            assert!(
+                rect.min.y >= 0.0 && rect.max.y <= viewport_h,
+                "ScrollIntoView from below must place {probe:?} inside [0, {viewport_h}], got {rect:?}"
+            );
+            assert!(visible_text_span(&revealed, probe).is_some(), "{probe:?} must be visibly painted when revealed from below");
+        }
+
+        // Mouse-wheel scroll down again after revealing from below must stay scrolled away.
+        let _ = frame(None, wheel(-viewport_h * 3.0));
+        for _ in 0..10 {
+            let _ = frame(None, vec![]);
+        }
+        let final_out = frame(None, vec![]);
+        let final_tree = final_out.platform_output.accesskit_update.as_ref().expect("final tree");
+        assert!(accesskit_node_rect(final_tree, first_id).max.y < 0.0, "scrolling away after ScrollIntoView from below must not snap back");
     }
 }
