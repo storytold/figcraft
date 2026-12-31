@@ -260,6 +260,32 @@ fn a_notched_hole_comes_apart() {
     assert_eq!(pieces.iter().filter_map(|p| p.bounds()).map(|b| b.width().round()).collect::<Vec<_>>(), [100.0, 40.0]);
 }
 
+/// A loop of two segments leaves a hole when it is drawn as one: drawn region by region it winds as it is stored, in the
+/// path of the whole layer the other way round.
+#[test]
+fn a_hole_of_two_segments_comes_apart() {
+    let inside = Point::new(40.0, 50.0);
+    for (inner, winds_back) in [("M30 20V80Q100 50 30 20Z", true), ("M30 20Q100 50 30 80Z", false)] {
+        let path = BezPath::from_svg(&format!("M0 0H100V100H0Z {inner}")).unwrap();
+        // From either of its points, and with either way of storing its segments.
+        for (own_fills, turn, swapped) in [false, true].into_iter().flat_map(|own| (0..2).flat_map(move |turn| (0..3).map(move |k| (own, turn, k)))) {
+            let mut n = VectorNetwork::from_path(&path);
+            n.regions[0].fills = own_fills.then(painted);
+            n.regions[0].loops[1].rotate_left(turn);
+            for i in n.regions[0].loops[1].clone().into_iter().take(swapped) {
+                let s = &mut n.segments[i];
+                (s.a, s.b, s.ta, s.tb) = (s.b, s.a, s.tb, s.ta);
+            }
+            let is_filled = if own_fills { n.region_contains(0, inside) } else { n.fill_contains(inside) };
+            let case = format!("{inner}, fills of its own {own_fills}, from point {turn}, {swapped} swapped");
+            assert_eq!(n.without_holes(&painted()).len(), if is_filled { 1 } else { 2 }, "{case}");
+            if own_fills && (turn, swapped) == (0, 0) {
+                assert_eq!(is_filled, !winds_back, "{case}");
+            }
+        }
+    }
+}
+
 /// A curved hole that touches the edge around it stays, wherever on the curve that is.
 #[test]
 fn a_curved_hole_comes_apart_only_when_it_is_clear_of_the_edge() {

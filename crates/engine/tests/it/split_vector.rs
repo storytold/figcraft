@@ -334,3 +334,27 @@ fn a_ring_splits_once_the_shape_that_fills_it_is_hidden() {
         }
     }
 }
+
+/// A flattened shape with a hole of two segments splits, and one whose inner outline runs the same way as the outer one,
+/// which fills it, stays whole.
+#[test]
+fn a_flattened_shape_with_a_hole_of_two_segments_splits() {
+    for (inner, is_hole) in [("M30 20V80Q100 50 30 20Z", true), ("M30 20Q100 50 30 80Z", false)] {
+        let mut s = Session::new();
+        let props = json!({"fill": "#FF0000"});
+        let path = format!("M0 0H100V100H0Z {inner}");
+        let v = id(&run(&mut s, "vector.create", json!({"path": path, "x": 0, "y": 0, "props": props}))["id"]);
+        let v = id(&run(&mut s, "vector.flatten", json!({"ids": [v]}))["id"]);
+        let red = |s: &Session| pixels(s.doc().unwrap()).chunks(4).filter(|px| px[0] > 200 && px[2] < 100).count();
+        let before = red(&s);
+        let split = s.execute("vector.split", &json!({"ids": [v]}));
+        if !is_hole {
+            assert!(matches!(split, Err(EngineError::Disabled(..))), "{inner}: {split:?}");
+            continue;
+        }
+        let doc = s.doc().unwrap();
+        let ids = split.unwrap()["ids"].as_array().unwrap().iter().map(id).collect::<Vec<_>>();
+        assert_eq!(ids.iter().map(|i| doc.node(*i).unwrap().width.round()).collect::<Vec<_>>(), [100.0, 35.0], "{inner}");
+        assert!(red(&s) > before, "{inner}: the hole is filled now");
+    }
+}
