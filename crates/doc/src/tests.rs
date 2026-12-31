@@ -178,11 +178,70 @@ fn exact_thin_layer_hits_win_over_adjacent_tolerance() {
     let p = page(&d);
     let left = d.create(p, NodeKind::Rectangle, "Left", 0.0, 0.0, 100.0, 20.0).unwrap();
     let thin = d.create(p, NodeKind::Rectangle, "Thin", 100.0, 0.0, 1.0, 20.0).unwrap();
-    d.create(p, NodeKind::Rectangle, "Right", 101.0, 0.0, 100.0, 20.0).unwrap();
+    let right = d.create(p, NodeKind::Rectangle, "Right", 101.0, 0.0, 100.0, 20.0).unwrap();
+    let right_node = d.get_mut(right).unwrap();
+    right_node.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    right_node.stroke.align = StrokeAlign::Inside;
 
     assert_eq!(d.hit_test(p, Point::new(100.25, 10.0), 1.0, None), Some(thin));
     assert_eq!(d.hit_test(p, Point::new(100.75, 10.0), 1.0, None), Some(thin));
     assert_eq!(d.hit_test(p, Point::new(99.75, 10.0), 1.0, None), Some(left));
+}
+
+#[test]
+fn child_stroke_tolerance_precedes_its_frame() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let frame = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let line = d.create(frame, NodeKind::Line, "Line", 40.0, 40.0, 20.0, 1.0).unwrap();
+
+    assert_eq!(d.hit_test(p, Point::new(50.0, 44.0), 2.0, None), Some(line));
+}
+
+#[test]
+fn line_tolerance_precedes_a_filled_shape_beneath_it() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    d.create(p, NodeKind::Rectangle, "Background", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let line = d.create(p, NodeKind::Line, "Line", 40.0, 40.0, 20.0, 1.0).unwrap();
+
+    assert_eq!(d.hit_test(p, Point::new(50.0, 44.0), 2.0, None), Some(line));
+}
+
+#[test]
+fn exact_thin_fill_and_stroke_precede_line_tolerance() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let thin = d.create(p, NodeKind::Rectangle, "Thin", 10.0, 0.0, 1.0, 20.0).unwrap();
+    d.create(p, NodeKind::Line, "Nearby line", 11.75, 10.0, 20.0, 1.0).unwrap();
+    assert_eq!(d.hit_test(p, Point::new(10.75, 10.0), 2.0, None), Some(thin));
+
+    let exact_stroke = d.create(p, NodeKind::Line, "Exact stroke", 40.0, 14.0, 20.0, 1.0).unwrap();
+    d.create(p, NodeKind::Line, "Tolerant line", 40.0, 10.0, 20.0, 1.0).unwrap();
+    assert_eq!(d.hit_test(p, Point::new(50.0, 14.0), 2.0, None), Some(exact_stroke));
+}
+
+#[test]
+fn page_outline_hit_ignores_sibling_mask_coverage() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let mask = d.create(p, NodeKind::Rectangle, "Mask", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(mask).unwrap().is_mask = true;
+    let rect = d.create(p, NodeKind::Rectangle, "Rect", 10.0, 0.0, 20.0, 20.0).unwrap();
+
+    assert_eq!(geometry::hit_outlines(&d, p, Point::new(30.1, 10.0), 0.25, None, Default::default()), Some(rect));
+}
+
+#[test]
+fn nested_outline_hit_ignores_sibling_mask_coverage() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let frame = d.create(p, NodeKind::Frame, "Frame", 40.0, 0.0, 40.0, 20.0).unwrap();
+    let mask = d.create(frame, NodeKind::Rectangle, "Mask", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(mask).unwrap().is_mask = true;
+    let rect = d.create(frame, NodeKind::Rectangle, "Rect", 10.0, 0.0, 20.0, 20.0).unwrap();
+
+    assert_eq!(geometry::hit_outlines(&d, p, Point::new(70.1, 10.0), 0.25, None, Default::default()), Some(rect));
 }
 
 #[test]

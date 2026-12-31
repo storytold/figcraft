@@ -68,6 +68,8 @@ pub fn is_closed(n: &Node) -> bool {
 /// How much further than `tol` a stroke with nothing filled reaches: a thin line or stroke-only path
 /// is hard to land on with the plain tolerance, so it gets a wider band (5 screen px for the usual 2 px tolerance).
 const STROKE_REACH: f64 = 2.5;
+// Keep one-pixel separators' exact hits ahead of a nearby line's tolerance band.
+const THIN_RECTANGLE_MAX_DIMENSION: f64 = 1.0;
 
 /// Whether `pt` hits `n` itself; in `outline` mode (nothing filled on the canvas) a shape only where
 /// its outline is.
@@ -86,7 +88,13 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
         }
         NodeKind::Frame | NodeKind::Component { .. } | NodeKind::ComponentSet { .. } | NodeKind::Instance { .. } | NodeKind::Section { .. } => {
             n.local_rect().inflate(tol_l, tol_l).contains(lp)
-                && (n.corners.style.is_round() || shape_path(n).is_some_and(|path| path.contains(lp) || (tol_l > 0.0 && near_path(&path, lp, tol_l))))
+                && shape_path(n).is_some_and(|path| {
+                    if outline {
+                        near_path(&path, lp, tol_l)
+                    } else {
+                        n.corners.style.is_round() || path.contains(lp) || (tol_l > 0.0 && near_path(&path, lp, tol_l))
+                    }
+                })
         }
         NodeKind::Vector { network } if network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some()) => {
             let drawn = drawn_network(network, n.corners.smoothing);
@@ -102,11 +110,8 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
             let path = net.stroke_path();
             let has_fill = net.regions.iter().any(|region| region.fills.as_deref().unwrap_or(&n.fills).iter().any(|paint| paint.visible));
             let stroke_only = n.has_visible_stroke() && !has_fill;
-            let reach = if n.has_visible_stroke() {
-                (n.stroke.max_weight() / 2.0).max(if stroke_only { tol_l * STROKE_REACH } else { tol_l })
-            } else {
-                tol_l
-            };
+            let stroke_reach = if n.has_visible_stroke() { stroke_outside_reach(n) } else { 0.0 };
+            let reach = stroke_reach.max(if stroke_only { tol_l * STROKE_REACH } else { tol_l });
             path.bounding_box().inflate(reach, reach).contains(lp) && near_path(&path, lp, reach)
         }
         // Outline mode shows no border widths, so there only the outline counts.
@@ -136,11 +141,22 @@ fn hits_path(n: &Node, path: &BezPath, lp: Point, tol: f64, inside: bool, image:
     }
     // Only a stroke with nothing filled gets the wider band: a filled shape's edge keeps the plain one.
     let stroke_only = n.has_visible_stroke() && !filled;
-    let reach = if n.has_visible_stroke() { (n.stroke.max_weight() / 2.0).max(if stroke_only { tol * STROKE_REACH } else { tol }) } else { tol };
+    let stroke_reach = if n.has_visible_stroke() { stroke_outside_reach(n) } else { 0.0 };
+    let reach = stroke_reach.max(if stroke_only { tol * STROKE_REACH } else { tol });
     if !path.bounding_box().inflate(reach, reach).contains(lp) {
         return false;
     }
     near_path(path, lp, reach)
+}
+
+fn stroke_outside_reach(n: &Node) -> f64 {
+    let align = if is_closed(n) { n.stroke.align } else { StrokeAlign::Center };
+    let outside = match align {
+        StrokeAlign::Inside => 0.0,
+        StrokeAlign::Center => 0.5,
+        StrokeAlign::Outside => 1.0,
+    };
+    n.stroke.max_weight() * outside
 }
 
 /// Whether `lp` is on one of `n`'s per-side borders, across its whole width. Where corners are
@@ -223,7 +239,40 @@ pub fn hit_leaf(doc: &Document, page: NodeId, pt: Point, tol: f64, result: BoolR
 
 /// [`hit_leaf`] with `opts` (a deep pick reaches through unfilled nested frames, see [`HitOpts::deep`]) and an `image` sampler (see [`ImageCoverage`]).
 pub fn hit_leaf_opts(doc: &Document, page: NodeId, pt: Point, tol: f64, result: BoolResult, opts: HitOpts, image: ImageCoverage) -> Option<NodeId> {
-    hit_children(doc, page, pt, tol, result, None, opts, image)
+    hit_children(doc, page, pt, tol, 0, result, None, opts, image, true).map(|hit| hit.id)
+}
+
+#[derive(Clone, Copy)]
+struct Hit {
+    id: NodeId,
+    exact: bool,
+}
+
+fn hit_is_exact(doc: &Document, id: NodeId, pt: Point, result: BoolResult, also: Option<OutlineHits>, opts: HitOpts, image: ImageCoverage) -> bool {
+    let Some(n) = doc.node(id) else { return false };
+    let outline = also.is_some();
+    if matches!(&n.kind, NodeKind::Section { contents_hidden: true }) {
+        return hits_node_itself(doc, id, n, pt, 0.0, outline, image);
+    }
+    let in_result = if matches!(n.kind, NodeKind::BooleanOp { .. }) { hits_result(doc, id, n, pt, 0.0, result, outline, image) } else { None };
+    in_result == Some(true)
+        || hits_self(doc, id, n, pt, 0.0, outline, opts, image)
+        || also.is_some_and(|a| a.bounds) && on_box_edge(doc, id, n, pt, 0.0)
+}
+
+fn line_over_filled_shape(doc: &Document, line: NodeId, fill: NodeId, pt: Point, image: ImageCoverage) -> bool {
+    let Some(line_node) = doc.node(line).filter(|n| matches!(n.kind, NodeKind::Line) && n.has_visible_stroke()) else { return false };
+    let Some(fill_node) = doc.node(fill) else { return false };
+    if fill_node.has_visible_stroke()
+        || matches!(fill_node.kind, NodeKind::Rectangle)
+            && (fill_node.width <= THIN_RECTANGLE_MAX_DIMENSION || fill_node.height <= THIN_RECTANGLE_MAX_DIMENSION)
+        || !fill_node.fills.iter().any(|paint| paint.visible && paint.opacity > 0.0)
+    {
+        return false;
+    }
+    let local = doc.world_transform(line).inverse() * pt;
+    let center = doc.world_transform(line) * Point::new(local.x.clamp(0.0, line_node.width), 0.0);
+    hits_node_itself(doc, fill, fill_node, center, 0.0, false, image)
 }
 
 fn hit_children(
@@ -231,42 +280,37 @@ fn hit_children(
     parent: NodeId,
     pt: Point,
     tol: f64,
+    child_depth: usize,
     result: BoolResult,
     also: Option<OutlineHits>,
     opts: HitOpts,
     image: ImageCoverage,
-) -> Option<NodeId> {
+    respect_masks: bool,
+) -> Option<Hit> {
     let p = doc.node(parent)?;
-    let hit_at = |tol| {
-        p.children
-            .iter()
-            .rev()
-            .find_map(|c| hit_rec(doc, *c, pt, tol, 0, result, also, opts, image).filter(|_| !masked_out_by(doc, p, *c, pt, result)))
-    };
-    if tol > 0.0
-        && let hit @ Some(_) = hit_at(0.0)
-    {
-        return hit;
+    let mut tolerant = None;
+    let mut tolerant_line = None;
+    for c in p.paint_order().rev() {
+        let Some(hit) =
+            hit_rec(doc, c, pt, tol, child_depth, result, also, opts, image).filter(|_| !respect_masks || !masked_out_by(doc, p, c, pt, result))
+        else {
+            continue;
+        };
+        if tol <= 0.0 {
+            return Some(hit);
+        }
+        if hit.exact {
+            if let Some(line) = tolerant_line.filter(|line: &Hit| line_over_filled_shape(doc, line.id, hit.id, pt, image)) {
+                return Some(line);
+            }
+            return Some(hit);
+        }
+        if doc.node(hit.id).is_some_and(|n| matches!(n.kind, NodeKind::Line)) {
+            tolerant_line.get_or_insert(hit);
+        }
+        tolerant.get_or_insert(hit);
     }
-    hit_at(tol)
-}
-
-fn hit_with_tolerance(
-    doc: &Document,
-    root: NodeId,
-    pt: Point,
-    tol: f64,
-    result: BoolResult,
-    also: Option<OutlineHits>,
-    opts: HitOpts,
-    image: ImageCoverage,
-) -> Option<NodeId> {
-    if tol > 0.0
-        && let hit @ Some(_) = hit_rec(doc, root, pt, 0.0, 0, result, also, opts, image)
-    {
-        return hit;
-    }
-    hit_rec(doc, root, pt, tol, 0, result, also, opts, image)
+    tolerant
 }
 
 /// Whether child `c` of `parent` is masked at `pt`: a visible mask below it (the nearest mask
@@ -395,7 +439,7 @@ pub fn hit_in(doc: &Document, root: NodeId, pt: Point, tol: f64, result: BoolRes
 
 /// [`hit_in`] with `opts` (see [`hit_leaf_opts`]).
 pub fn hit_in_opts(doc: &Document, root: NodeId, pt: Point, tol: f64, result: BoolResult, opts: HitOpts, image: ImageCoverage) -> Option<NodeId> {
-    hit_with_tolerance(doc, root, pt, tol, result, None, opts, image)
+    hit_rec(doc, root, pt, tol, 0, result, None, opts, image).map(|hit| hit.id)
 }
 
 /// [`hit_leaf`] (or [`hit_in`] for a `root` that isn't a page) in outline mode: shapes are hit
@@ -405,8 +449,8 @@ pub fn hit_in_opts(doc: &Document, root: NodeId, pt: Point, tol: f64, result: Bo
 /// when it shows them, and every layer on the edge of its box when it shows object bounds.
 pub fn hit_outlines(doc: &Document, root: NodeId, pt: Point, tol: f64, result: BoolResult, also: OutlineHits) -> Option<NodeId> {
     match doc.node(root) {
-        Some(p) if p.is_page() => hit_children(doc, root, pt, tol, result, Some(also), HitOpts::default(), None),
-        _ => hit_with_tolerance(doc, root, pt, tol, result, Some(also), HitOpts::default(), None),
+        Some(p) if p.is_page() => hit_children(doc, root, pt, tol, 0, result, Some(also), HitOpts::default(), None, false).map(|hit| hit.id),
+        _ => hit_rec(doc, root, pt, tol, 0, result, Some(also), HitOpts::default(), None).map(|hit| hit.id),
     }
 }
 
@@ -466,7 +510,7 @@ fn hit_rec(
     also: Option<OutlineHits>,
     opts: HitOpts,
     image: ImageCoverage,
-) -> Option<NodeId> {
+) -> Option<Hit> {
     if depth > 512 {
         return None;
     }
@@ -476,7 +520,8 @@ fn hit_rec(
         return None;
     }
     if let NodeKind::Section { contents_hidden: true } = n.kind {
-        return hits_node_itself(doc, id, n, pt, tol, outline, image).then_some(id);
+        return hits_node_itself(doc, id, n, pt, tol, outline, image)
+            .then_some(Hit { id, exact: hits_node_itself(doc, id, n, pt, 0.0, outline, image) });
     }
     let clips = n.clip && n.kind.is_frame_like();
     // Clipping follows the frame's shape, not its image's pixels.
@@ -492,18 +537,23 @@ fn hit_rec(
     }
     // A repeated group's copies are hit as its layers, the topmost copy first.
     let copies = n.repeat_shown().map(|_| doc.repeat_points(n, pt));
+    let mut tolerant = None;
     for &p in copies.as_deref().unwrap_or(std::slice::from_ref(&pt)) {
-        for c in n.paint_order().rev() {
-            if let Some(h) = hit_rec(doc, c, p, tol, depth + 1, result, also, opts, image).filter(|_| !masked_out_by(doc, n, c, p, result)) {
+        if let Some(h) = hit_children(doc, id, p, tol, depth + 1, result, also, opts, image, !outline) {
+            if tol <= 0.0 || h.exact {
                 return Some(h);
             }
+            tolerant.get_or_insert(h);
         }
+    }
+    if let Some(hit) = tolerant {
+        return Some(hit);
     }
     if in_result == Some(true)
         || hits_self(doc, id, n, pt, tol, outline, opts, image)
         || also.is_some_and(|a| a.bounds) && on_box_edge(doc, id, n, pt, tol)
     {
-        return Some(id);
+        return Some(Hit { id, exact: hit_is_exact(doc, id, pt, result, also, opts, image) });
     }
     None
 }
