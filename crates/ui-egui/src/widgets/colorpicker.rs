@@ -847,8 +847,10 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, overlay: &SvContrastOverlay
     // A white line with a dark edge, seen on any hue and brightness.
     for line in overlay.lines {
         let points: Vec<_> = line.iter().map(|&(s, b)| pos2(rect.min.x + s * rect.width(), rect.min.y + (1.0 - b) * rect.height())).collect();
-        for seg in widgets::rounded::clip_polyline_to_rounded_rect(&points, rect, SV_RADIUS) {
-            ui.painter().add(egui::Shape::line(seg.clone(), Stroke::new(3.0, Color32::from_black_alpha(80))));
+        for seg in widgets::rounded::clip_polyline_to_rounded_rect(&points, rect.shrink(1.5), (SV_RADIUS - 1.5).max(0.0)) {
+            ui.painter().add(egui::Shape::line(seg, Stroke::new(3.0, Color32::from_black_alpha(80))));
+        }
+        for seg in widgets::rounded::clip_polyline_to_rounded_rect(&points, rect.shrink(0.75), (SV_RADIUS - 0.75).max(0.0)) {
             ui.painter().add(egui::Shape::line(seg, Stroke::new(1.5, Color32::WHITE)));
         }
     }
@@ -1328,15 +1330,7 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
     image_presets(app, ui, target, paint, img.filters);
     let adjustments = [tr("Exposure"), tr("Contrast"), tr("Saturation"), tr("Temperature"), tr("Tint"), tr("Highlights"), tr("Shadows")];
     let column = adjustment_label_width(ui, &adjustments);
-    let apply_adjustment = |filters: &mut ImageFilters, label: &str, v: f32| match label {
-        "Exposure" => filters.exposure = v,
-        "Contrast" => filters.contrast = filters.model.from_panel_contrast(v),
-        "Saturation" => filters.saturation = v,
-        "Temperature" => filters.temperature = v,
-        "Tint" => filters.tint = v,
-        "Highlights" => filters.highlights = v,
-        _ => filters.shadows = v,
-    };
+    let apply_adjustment = apply_image_adjustment;
     for (label, val) in [
         (tr_noop("Exposure"), img.filters.exposure),
         (tr_noop("Contrast"), img.filters.panel_contrast()),
@@ -1696,6 +1690,7 @@ fn gradient_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint
     if let Some(idx) = remove_idx
         && g.stops.len() > 2
     {
+        clear_stop_drafts(ui.ctx(), idx..g.stops.len());
         g.stops.remove(idx);
         if sel >= g.stops.len() {
             sel = g.stops.len().saturating_sub(1);
@@ -1820,8 +1815,10 @@ fn color_editor_body(
     let mut done = d1 || d2;
     let mut changed = c1 || c2;
     if let Some((a, d)) = new_alpha {
-        nc = nc.with_alpha(a);
-        changed = true;
+        if (a - nc.a).abs() > 1e-6 {
+            nc = nc.with_alpha(a);
+            changed = true;
+        }
         done |= d;
     }
     // Colour model fields (Hex, RGB, HSL, HSB, LCH, OKLCH or CSS) + alpha.
@@ -2162,10 +2159,12 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     }
     if closed {
         commit_pending_stop_edits(app, ctx, &target, &mut paint);
+        commit_pending_image_edits(app, ctx, &target, &mut paint);
         set_image_pending(ctx, None);
         close(app);
     } else if pop.tab_clicked && crate::style_picker::open_for_paint(app, &target, pop.rect.min.y) {
         commit_pending_stop_edits(app, ctx, &target, &mut paint);
+        commit_pending_image_edits(app, ctx, &target, &mut paint);
         set_image_pending(ctx, None);
         if app.ui.stop_picker_popover.is_some() {
             finish(app);
@@ -2209,6 +2208,68 @@ pub fn close_if_open(app: &mut FigApp) -> bool {
     }
     close(app);
     true
+}
+
+fn apply_image_adjustment(filters: &mut ImageFilters, label: &str, v: f32) {
+    match label {
+        "Exposure" => filters.exposure = v,
+        "Contrast" => filters.contrast = filters.model.from_panel_contrast(v),
+        "Saturation" => filters.saturation = v,
+        "Temperature" => filters.temperature = v,
+        "Tint" => filters.tint = v,
+        "Highlights" => filters.highlights = v,
+        _ => filters.shadows = v,
+    }
+}
+
+/// Discard pending text, numeric, and polar drafts for gradient stop indices in `range`
+/// so removing a stop never leaks its draft onto a successor shifted down into its slot.
+fn clear_stop_drafts(ctx: &egui::Context, range: std::ops::Range<usize>) {
+    const CH_IDS: [&str; 15] =
+        ["r", "g", "b", "hsl_h", "hsl_s", "hsl_l", "hsb_h", "hsb_s", "hsb_b", "lch_l", "lch_c", "lch_h", "oklch_l", "oklch_c", "oklch_h"];
+    for i in range {
+        ctx.data_mut(|d| {
+            d.remove::<String>(Id::unique(("cp_stop_hex", i)).with("editing"));
+            d.remove::<String>(Id::unique(("cp_hex", "stop", i)).with("editing"));
+            d.remove::<String>(Id::unique(("cp_css", "stop", i)).with("editing"));
+            d.remove::<(&'static str, [f64; 3], [u8; 4])>(Id::unique(("cp_polar", "stop", i)));
+        });
+        let _ = widgets::take_number_draft(ctx, Id::unique(("cp_stop_pos", i)), 0.0, "%");
+        let _ = widgets::take_number_draft(ctx, Id::unique(("cp_stop_a", i)), 0.0, "%");
+        let _ = widgets::take_number_draft(ctx, Id::unique(("cp_a", "stop", i)), 0.0, "%");
+        for ch_id in CH_IDS {
+            let _ = widgets::take_number_draft(ctx, Id::unique(("cp_f", "stop", i, ch_id)), 0.0, "");
+        }
+    }
+}
+
+/// Flush any unsubmitted numeric draft in image-adjustment fields before dismissing the picker
+/// or switching to Libraries.
+fn commit_pending_image_edits(app: &mut FigApp, ctx: &egui::Context, target: &PickerTarget, paint: &mut Paint) {
+    let PaintKind::Image(img) = &mut paint.kind else {
+        return;
+    };
+    let before = img.filters;
+    for (label, val) in [
+        ("Exposure", img.filters.exposure),
+        ("Contrast", img.filters.panel_contrast()),
+        ("Saturation", img.filters.saturation),
+        ("Temperature", img.filters.temperature),
+        ("Tint", img.filters.tint),
+        ("Highlights", img.filters.highlights),
+        ("Shadows", img.filters.shadows),
+    ] {
+        let shown = (f64::from(val) * 100.0).round() / 10.0;
+        let shown = if shown == 0.0 { 0.0 } else { shown };
+        if let Some(x) = widgets::take_number_draft(ctx, Id::unique(("cp_img_num", label)), shown, "") {
+            let quantized = (x * 10.0).round() / 10.0;
+            let next = (quantized / 10.0).clamp(-1.0, 1.0) as f32;
+            apply_image_adjustment(&mut img.filters, label, next);
+        }
+    }
+    if img.filters != before {
+        write(app, target, paint, false);
+    }
 }
 
 /// Flush any unsubmitted text or numeric draft in a gradient stop's fields before dismissing the
@@ -4258,6 +4319,123 @@ mod tests {
         check_mesh(sv_rect, SV_RADIUS, "sv_square");
         check_mesh(hue_rect, hue_rect.height() * 0.5, "hue_slider");
         check_mesh(alpha_rect, alpha_rect.height() * 0.5, "alpha_slider");
+    }
+
+    #[test]
+    fn sv_square_clips_full_contrast_stroke_widths_inside_rounded_corners() {
+        let ctx = egui::Context::default();
+        let sv_rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(AREA, AREA));
+        let mut hsb = Hsb { h: 120.0, s: 0.5, b: 0.7 };
+        let line = vec![(0.0, 1.0), (0.04, 0.96), (0.15, 0.85)];
+        let lines = [line];
+        let overlay = SvContrastOverlay { lines: &lines, probe: None, alpha: 1.0, needed: 4.5, fix_preview: None, reduce_motion: true };
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                sv_square(ui, sv_rect, &mut hsb, &overlay);
+            });
+        });
+        out.textures_delta.clear();
+        let shapes = crate::live_tests::flat(&out.shapes);
+        let mut dark_checked = 0;
+        let mut white_checked = 0;
+        let dark_rect = sv_rect.shrink(1.5);
+        let dark_radius = (SV_RADIUS - 1.5).max(0.0);
+        let white_rect = sv_rect.shrink(0.75);
+        let white_radius = (SV_RADIUS - 0.75).max(0.0);
+        for shape in &shapes {
+            if let egui::Shape::Path(path) = shape {
+                if (path.stroke.width - 3.0).abs() < 1e-4 {
+                    for &p in &path.points {
+                        assert!(
+                            widgets::rounded::point_in_rounded_rect(p, dark_rect, dark_radius),
+                            "dark contrast stroke vertex {p:?} escaped inset rounded rect"
+                        );
+                        dark_checked += 1;
+                    }
+                } else if (path.stroke.width - 1.5).abs() < 1e-4 {
+                    for &p in &path.points {
+                        assert!(
+                            widgets::rounded::point_in_rounded_rect(p, white_rect, white_radius),
+                            "white contrast stroke vertex {p:?} escaped inset rounded rect"
+                        );
+                        white_checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(dark_checked > 0, "expected dark contrast stroke vertices");
+        assert!(white_checked > 0, "expected white contrast stroke vertices");
+    }
+
+    #[test]
+    fn bipolar_slider_handles_accesskit_set_and_chained_increment_decrement() {
+        use egui::accesskit::{Action, ActionData, ActionRequest};
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let id = Id::unique("test_bipolar_a11y");
+        let mut v = 0.5_f32;
+        let run = |events: Vec<egui::Event>, val: &mut f32| {
+            let raw = egui::RawInput { events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let t = Tokens::get(ui.ctx());
+                egui::CentralPanel::default().show(ui, |ui| {
+                    bipolar_slider(ui, id, val, 140.0, "Exposure", &t);
+                });
+            });
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update
+        };
+
+        let update = run(vec![], &mut v).expect("expected AccessKit update");
+        let node_id =
+            update.nodes.iter().find_map(|(nid, n)| (n.label() == Some("Exposure")).then_some(*nid)).expect("expected Exposure slider node");
+
+        // SetValue applies the requested numeric value.
+        run(
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: node_id,
+                data: Some(ActionData::NumericValue(0.25)),
+            })],
+            &mut v,
+        );
+        assert!((v - 0.25).abs() < 1e-4, "expected SetValue 0.25, got {v}");
+
+        // Increment steps by 0.01.
+        run(
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Increment,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: node_id,
+                data: None,
+            })],
+            &mut v,
+        );
+        assert!((v - 0.26).abs() < 1e-4, "expected Increment 0.26, got {v}");
+
+        // Reset to 0.5, then queue Increment + Decrement in one frame; they cancel back to 0.5.
+        v = 0.5;
+        run(
+            vec![
+                egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Increment,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: node_id,
+                    data: None,
+                }),
+                egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Decrement,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: node_id,
+                    data: None,
+                }),
+            ],
+            &mut v,
+        );
+        assert!((v - 0.5).abs() < 1e-4, "expected Increment+Decrement to cancel back to 0.5, got {v}");
     }
 }
 
