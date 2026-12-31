@@ -1460,19 +1460,47 @@ pub(crate) fn bound_before(doc: &Document, ids: &[NodeId]) -> Vec<std::sync::Arc
 /// Compared by value, so keys written unchanged keep their bindings and fields moved along with
 /// another (proportions, min/max) lose theirs.
 pub(crate) fn detach_edited(doc: &mut Document, before: &[std::sync::Arc<Node>]) {
+    detach_edited_with_props(doc, before, |_| None);
+}
+
+/// Only an explicitly chosen sizing mode counts as an edit of an unchanged size. In particular,
+/// making a child absolute can force Fill to Fixed without editing its bound size.
+pub(crate) fn detach_edited_with_props<'a>(
+    doc: &mut Document,
+    before: &[std::sync::Arc<Node>],
+    props: impl Fn(NodeId) -> Option<&'a serde_json::Map<String, Value>>,
+) {
     for old in before {
         let Some(n) = doc.node(old.id) else { continue };
         // An instance the Scale tool scaled keeps its bindings: they draw at its new scale (#2090).
         if n.scale_factor != old.scale_factor {
             continue;
         }
+        let props = props(old.id);
+        let size_mode_edited = |f: &str| {
+            props.is_some_and(|p| match f {
+                "width" | "w" => {
+                    (p.contains_key("sizingH") || p.contains_key("layoutSizingHorizontal")) && old.child_layout.sizing_h != n.child_layout.sizing_h
+                }
+                "height" | "h" => {
+                    (p.contains_key("sizingV") || p.contains_key("layoutSizingVertical")) && old.child_layout.sizing_v != n.child_layout.sizing_v
+                }
+                _ => false,
+            })
+        };
+        let size_binding_written = |f: &str| {
+            matches!(f, "width" | "w" | "height" | "h")
+                && props.and_then(|p| p.get("boundVariables")).and_then(|v| v.get(f)).and_then(Value::as_str).is_some()
+        };
         let edited: Vec<String> = n
             .bound
             .keys()
             // A binding the edit itself made (`boundVariables`) stays.
             .filter(|f| old.bound.get(*f) == n.bound.get(*f))
             .filter(|f| super::lists::list_binding(f).is_none() && !f.starts_with(crate::components::PROP_BINDING))
-            .filter(|f| bound_field(old, f) != bound_field(n, f))
+            // A same-ID size binding explicitly written in this edit also stays.
+            .filter(|f| !(size_mode_edited(f) && size_binding_written(f)))
+            .filter(|f| bound_field(old, f) != bound_field(n, f) || size_mode_edited(f))
             .cloned()
             .collect();
         if edited.is_empty() {
@@ -1496,10 +1524,8 @@ fn bound_field(n: &Node, field: &str) -> Option<String> {
     let cl = &n.child_layout;
     let pad = |i: usize| layout.and_then(|l| l.padding.get(i).copied());
     Some(match field {
-        // A bound size also sets its sizing mode (props::fix_axis), so switching modes is an
-        // edit of that axis even before layout changes its number.
-        "width" | "w" => format!("{} {:?}", n.width, cl.sizing_h),
-        "height" | "h" => format!("{} {:?}", n.height, cl.sizing_v),
+        "width" | "w" => format!("{}", n.width),
+        "height" | "h" => format!("{}", n.height),
         "minWidth" => format!("{:?}", cl.min_w),
         "maxWidth" => format!("{:?}", cl.max_w),
         "minHeight" => format!("{:?}", cl.min_h),

@@ -609,6 +609,89 @@ fn changing_bound_size_modes_detaches_only_the_axis_binding() {
 }
 
 #[test]
+fn explicit_size_bindings_survive_a_same_call_sizing_edit() {
+    use figcraft_doc::Sizing;
+
+    let mut s = Session::new();
+    run(&mut s, "variable.createCollection", json!({"name": "Size"}));
+    let w = vid(run(&mut s, "variable.create", json!({"collection": "Size", "name": "w", "type": "number", "value": 720})));
+    let h = vid(run(&mut s, "variable.create", json!({"collection": "Size", "name": "h", "type": "number", "value": 600})));
+    let mut children = Vec::new();
+    for is_frame in [true, false] {
+        let parent = id(run(
+            &mut s,
+            "frame.create",
+            json!({"x": 0, "y": 0, "width": 375, "height": 300,
+            "props": {"layout": "vertical", "padding": 0, "sizingH": "fixed", "sizingV": "fixed"}}),
+        ));
+        let child = if is_frame { frame(&mut s, Some(parent)) } else { rect(&mut s, Some(parent)) };
+        if is_frame {
+            run(&mut s, "node.set", json!({"ids": [child], "layout": "vertical"}));
+        }
+        run(&mut s, "variable.bind", json!({"ids": [child], "field": "width", "variable": w}));
+        run(&mut s, "variable.bind", json!({"ids": [child], "field": "height", "variable": h}));
+        let n = node(&s, child);
+        assert_eq!((n.child_layout.sizing_h, n.child_layout.sizing_v), (Sizing::Fixed, Sizing::Fixed));
+        children.push(child);
+    }
+    // Gap is skipped on the rectangle, but the explicit sizing and same-ID bindings apply to both.
+    let reply = run(
+        &mut s,
+        "node.set",
+        json!({"ids": children, "props": {"layoutSizingHorizontal": "fill", "sizingV": "fill",
+        "boundVariables": {"width": w, "height": h}, "gap": 4}}),
+    );
+    assert!(reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("`gap` skipped"))));
+    for &child in &children {
+        let n = node(&s, child);
+        assert_eq!((n.bound.get("width"), n.bound.get("height")), (Some(&w), Some(&h)));
+        assert_eq!((n.width, n.height), (720.0, 600.0));
+        assert_eq!((n.child_layout.sizing_h, n.child_layout.sizing_v), (Sizing::Fixed, Sizing::Fixed));
+    }
+    run(&mut s, "variable.set", json!({"variable": w, "value": 500}));
+    run(&mut s, "variable.set", json!({"variable": h, "value": 450}));
+    for child in children {
+        let n = node(&s, child);
+        assert_eq!((n.width, n.height), (500.0, 450.0));
+    }
+}
+
+#[test]
+fn absolute_positioning_keeps_unchanged_size_bindings() {
+    use figcraft_doc::Sizing;
+
+    for key in ["absolute", "ignoreAutoLayout"] {
+        let mut s = Session::new();
+        run(&mut s, "variable.createCollection", json!({"name": "Size"}));
+        let w = vid(run(&mut s, "variable.create", json!({"collection": "Size", "name": "w", "type": "number", "value": 375})));
+        let h = vid(run(&mut s, "variable.create", json!({"collection": "Size", "name": "h", "type": "number", "value": 300})));
+        let parent = id(run(
+            &mut s,
+            "frame.create",
+            json!({"x": 0, "y": 0, "width": 375, "height": 300,
+            "props": {"layout": "vertical", "padding": 0, "sizingH": "fixed", "sizingV": "fixed"}}),
+        ));
+        let child = rect(&mut s, Some(parent));
+        run(&mut s, "variable.bind", json!({"ids": [child], "field": "width", "variable": w}));
+        run(&mut s, "variable.bind", json!({"ids": [child], "field": "height", "variable": h}));
+        let before = node(&s, child);
+        assert_eq!((before.child_layout.sizing_h, before.child_layout.sizing_v), (Sizing::Fill, Sizing::Fill));
+        let props = serde_json::Map::from_iter([(key.to_string(), json!(true))]);
+        run(&mut s, "node.set", json!({"ids": [child], "props": props}));
+        let positioned = node(&s, child);
+        assert!(positioned.child_layout.absolute);
+        assert_eq!((positioned.child_layout.sizing_h, positioned.child_layout.sizing_v), (Sizing::Fixed, Sizing::Fixed));
+        assert_eq!((positioned.width, positioned.height), (before.width, before.height));
+        assert_eq!(positioned.bound, before.bound);
+        run(&mut s, "variable.set", json!({"variable": w, "value": 500}));
+        run(&mut s, "variable.set", json!({"variable": h, "value": 450}));
+        let positioned = node(&s, child);
+        assert_eq!((positioned.width, positioned.height), (500.0, 450.0));
+        assert_eq!((positioned.child_layout.sizing_h, positioned.child_layout.sizing_v), (Sizing::Fixed, Sizing::Fixed));
+    }
+}
+
+#[test]
 fn a_gesture_or_a_text_style_on_a_bound_field_detaches_it() {
     let mut s = Session::new();
     run(&mut s, "variable.createCollection", json!({"name": "C"}));
