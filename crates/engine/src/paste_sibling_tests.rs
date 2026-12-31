@@ -785,3 +785,54 @@ fn a_copied_main_counts_as_the_instance_it_pastes() {
         assert_eq!(parent_of(&s, pasted) == Some(frame), shows, "a stroke of {then} when copied, {now} now");
     }
 }
+
+/// Under a mask a copy stays in place wherever that shows, whether it fits in the frame or not. Without one, a layer
+/// past the frame's edge is centred, unless that alone hides it.
+#[test]
+fn a_masked_layer_pastes_in_place_where_it_shows() {
+    // (the frame round the layers; the mask, if any; the layer; whether its copy stays in place)
+    type Box4 = [f64; 4];
+    let cases: [(&str, Box4, Option<Box4>, Box4, bool); 6] = [
+        ("a mask in the corner", [0.0, 0.0, 100.0, 100.0], Some([80.0, 40.0, 20.0, 20.0]), [80.0, 40.0, 40.0, 20.0], true),
+        ("a mask past the edge", [0.0, 0.0, 100.0, 100.0], Some([80.0, 40.0, 40.0, 20.0]), [80.0, 40.0, 40.0, 20.0], true),
+        ("a large photo cut to a part", [0.0, 0.0, 100.0, 100.0], Some([10.0, 10.0, 50.0, 50.0]), [-60.0, -90.0, 300.0, 200.0], true),
+        ("a small photo", [0.0, 0.0, 100.0, 100.0], Some([10.0, 10.0, 50.0, 50.0]), [20.0, 20.0, 10.0, 10.0], true),
+        ("no mask", [0.0, 0.0, 100.0, 100.0], None, [80.0, 40.0, 40.0, 20.0], false),
+        ("no mask, the frame's middle cut off", [0.0, 0.0, 100.0, 400.0], None, [80.0, 40.0, 40.0, 20.0], true),
+    ];
+    for (name, [fx, fy, fw, fh], mask, [x, y, w, h], stays) in cases {
+        for (in_group, moved, scrolled) in (0..8).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0)) {
+            let mut s = sess();
+            let outer = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+            let made = json!({"parent": outer, "x": fx, "y": fy, "width": fw, "height": fh});
+            let frame = id(&s.execute("frame.create", &made).unwrap());
+            s.execute("node.set", &json!({"ids": [outer, frame], "props": {"clip": true}})).unwrap();
+            let layer_at = |s: &mut Session, [x, y, w, h]: Box4| {
+                id(&s.execute("shape.rectangle", &json!({"parent": frame, "x": x, "y": y, "width": w, "height": h})).unwrap())
+            };
+            let mask = mask.map(|at| layer_at(&mut s, at));
+            let photo = layer_at(&mut s, [x, y, w, h]);
+            if in_group {
+                s.execute("object.group", &json!({"ids": [photo]})).unwrap();
+            }
+            if let Some(mask) = mask {
+                let over = if in_group { parent_of(&s, photo).unwrap() } else { photo };
+                s.execute("object.mask", &json!({"ids": [mask, over]})).unwrap();
+            }
+            s.set_selection(vec![photo]);
+            s.execute("edit.copy", &json!({})).unwrap();
+            if moved {
+                s.execute("node.set", &json!({"id": outer, "props": {"x": 40, "y": 30}})).unwrap();
+            }
+            if scrolled {
+                s.ds_mut().unwrap().view.cx = 5000.0;
+            }
+            let pasted = paste(&mut s)[0];
+            let case = format!("{name}, in a group {in_group}, the frame moved {moved}, scrolled away {scrolled}");
+            assert_eq!(parent_of(&s, pasted), parent_of(&s, photo), "{case}");
+            // Without a mask, a frame that moved may have room where the layer was on the page.
+            let stays = stays && (mask.is_some() || !moved);
+            assert_eq!(bounds(&s, pasted) == bounds(&s, photo), stays, "{case}: {:?}", bounds(&s, pasted));
+        }
+    }
+}

@@ -21,6 +21,12 @@ pub(super) fn can_hide(doc: &Document, parent: NodeId) -> bool {
     path_from(doc, parent).filter_map(|c| doc.node(c)).any(|c| clips(c) || c.children.iter().any(is_mask))
 }
 
+/// Whether `layer` is a mask or lies under one, directly or with a container round it.
+pub(super) fn is_masked(doc: &Document, layer: NodeId) -> bool {
+    let has_mask_over = |i: NodeId| doc.node(i).and_then(|n| doc.node(n.parent?)).is_some_and(|p| masks_over(doc, p).contains_key(&i));
+    doc.node(layer).is_some_and(|n| n.is_mask) || path_from(doc, layer).any(has_mask_over)
+}
+
 /// Whether any of the `copies` put in `parent` since `before` will show. One that went elsewhere does, and one that an
 /// auto layout places counts wherever that is.
 pub(super) fn any_shows(doc: &Document, before: &Document, parent: NodeId, copies: &[NodeId]) -> bool {

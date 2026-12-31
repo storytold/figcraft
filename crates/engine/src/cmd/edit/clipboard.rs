@@ -1,4 +1,4 @@
-use super::paste_shows::{any_shows, can_hide};
+use super::paste_shows::{any_shows, can_hide, is_masked};
 use super::{
     Affine, BTreeMap, BTreeSet, Document, EngineError, ImageData, Node, NodeId, NodeKind, Result, Session, Value, bad, delete, get, id, json, num,
     ok, req_targets, roots, string, targets, vector_clipboard, z_sorted,
@@ -638,25 +638,58 @@ fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
     let can_leave = sibling_of.is_some() || pointer.is_some() && selected.is_some();
     let clipped_away = |target: &NodeId| can_leave && pointer.is_some_and(|at| clips_away(doc, *target, at));
     let Some(target) = target.filter(|t| !clipped_away(t)) else { return paste_on_page(s, page, pointer, mains_as_instances) };
-    let before = (can_leave && can_hide(doc, target)).then(|| doc.clone());
-    let ids = paste_layers(s, target, at, variants_set.is_some(), mains_as_instances)?;
-    if let Some(sel) = sibling_of {
-        let above = s.doc()?.index_in_parent(sel).map(|ix| ix + 1);
-        move_above(s, &ids, target, above)?;
-    }
-    match before {
-        Some(before) if !any_shows(s.doc()?, &before, target, &ids) => {
-            let hidden = std::mem::replace(s.doc_mut()?, before.clone());
-            let on_page = paste_on_page(s, page, pointer, mains_as_instances)?;
-            if any_shows(s.doc()?, &before, page, &on_page) {
-                return Ok(on_page);
-            }
-            // Nothing of it shows there either.
-            *s.doc_mut()? = hidden;
-            Ok(ids)
+    let paste_at = |s: &mut Session, at: Option<(f64, f64)>| {
+        let ids = paste_layers(s, target, at, variants_set.is_some(), mains_as_instances)?;
+        if let Some(sel) = sibling_of {
+            let above = s.doc()?.index_in_parent(sel).map(|ix| ix + 1);
+            move_above(s, &ids, target, above)?;
         }
-        _ => Ok(ids),
+        Ok(ids)
+    };
+    let before = (can_leave && can_hide(doc, target)).then(|| doc.clone());
+    let Some(before) = before else { return paste_at(s, at) };
+    let as_copied = if pointer.is_none() { place_as_copied(s, doc, target, at)?.map(Some) } else { None };
+    // Under a mask what shows is up to the mask, not to whether the copy fits in the frame.
+    let masked = sibling_of.is_some_and(|sel| is_masked(doc, sel));
+    let places = if masked { [as_copied, Some(at)] } else { [Some(at), as_copied] };
+    let first = places.into_iter().flatten().next().unwrap_or(at);
+    for place in places.into_iter().flatten() {
+        let ids = paste_at(s, place)?;
+        if any_shows(s.doc()?, &before, target, &ids) {
+            return Ok(ids);
+        }
+        *s.doc_mut()? = before.clone();
     }
+    let on_page = paste_on_page(s, page, pointer, mains_as_instances)?;
+    if any_shows(s.doc()?, &before, page, &on_page) {
+        return Ok(on_page);
+    }
+    // Nothing of it shows there either.
+    *s.doc_mut()? = before;
+    paste_at(s, first)
+}
+
+/// The place in `target` the copies had where they were copied, when it is another than `at` and in view, or all
+/// of the frame is out of it.
+fn place_as_copied(s: &Session, doc: &Document, target: NodeId, at: Option<(f64, f64)>) -> Result<Option<(f64, f64)>> {
+    let Some(b) = s.clipboard.bounds else { return Ok(None) };
+    let frame = placing_frame(doc, target).and_then(|frame| Some((frame, doc.world_bounds(frame)?)));
+    let in_frame = frame.and_then(|(frame, box_now)| same_place(&s.clipboard, b, frame, box_now));
+    let as_copied = in_frame.unwrap_or((b.x0, b.y0));
+    let view = shown_area(&s.ds()?.view);
+    let shows = meets(b.with_origin(as_copied), view) || frame.is_some_and(|(_, box_now)| box_now.intersect(view).is_zero_area());
+    Ok((shows && at.unwrap_or((b.x0, b.y0)) != as_copied).then_some(as_copied))
+}
+
+/// Where the copies go in `frame`, now at `box_now`, to lie in it as in the frame they were copied from.
+fn same_place(clip: &crate::Clipboard, b: figcraft_geom::Rect, frame: NodeId, box_now: figcraft_geom::Rect) -> Option<(f64, f64)> {
+    copied_frame_origin(clip, frame).map(|(fx, fy)| (box_now.x0 + b.x0 - fx, box_now.y0 + b.y0 - fy))
+}
+
+/// The part of the page the view shows.
+fn shown_area(v: &crate::view_state::ViewState) -> figcraft_geom::Rect {
+    let (ox, oy) = v.origin();
+    figcraft_geom::Rect::new(ox, oy, ox + v.vw / v.zoom.max(1e-9), oy + v.vh / v.zoom.max(1e-9))
 }
 
 /// Paste at `pointer`, else where a plain paste on the page goes.
@@ -671,8 +704,7 @@ fn paste_on_page(s: &mut Session, page: NodeId, pointer: Option<(f64, f64)>, mai
 fn place_in(s: &Session, doc: &Document, target: Option<NodeId>, copy_local: bool) -> Result<Option<(f64, f64)>> {
     let b = s.clipboard.bounds;
     let v = &s.ds()?.view;
-    let (ox, oy) = v.origin();
-    let vr = figcraft_geom::Rect::new(ox, oy, ox + v.vw / v.zoom.max(1e-9), oy + v.vh / v.zoom.max(1e-9));
+    let vr = shown_area(v);
     Ok(match (target.and_then(|t| placing_frame(doc, t)), b) {
         (Some(t), Some(b)) => match doc.world_bounds(t) {
             Some(tb) => {
@@ -686,9 +718,7 @@ fn place_in(s: &Session, doc: &Document, target: Option<NodeId>, copy_local: boo
                 };
                 // Copied from inside a frame: the same place in this one, when it shows there (#2967).
                 let past_edge = shows_past_its_edge(doc, t, &s.clipboard, copy_local);
-                let same_place = copied_frame_origin(&s.clipboard, t)
-                    .map(|(fx, fy)| (tb.x0 + b.x0 - fx, tb.y0 + b.y0 - fy))
-                    .filter(|at| in_view(*at) && (past_edge || inside(*at)));
+                let same_place = same_place(&s.clipboard, b, t, tb).filter(|at| in_view(*at) && (past_edge || inside(*at)));
                 match same_place {
                     Some(at) => Some(at),
                     None if in_view((b.x0, b.y0)) && inside((b.x0, b.y0)) => None,
