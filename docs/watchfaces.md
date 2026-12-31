@@ -266,16 +266,27 @@ This is separate from the manual analog slicing workflow above.
    Select exactly the two finished frames.
 2. Choose **File ▸ Export… ▸ Watchface resource ZIP (HWHD09)**. Assign ACTIVE
    explicitly (the second frame becomes AOD); the frame names are only hints.
-3. For each mode, enter the local pixel X, Y, Width and Height of five
+3. For each mode, provide the local pixel X, Y, Width and Height of five
    distinct opaque cells: hour tens, hour ones, colon, minute tens and minute
-   ones. All 40 fields need explicit whole-pixel values; positions can be
+   ones. All 40 fields must contain whole-pixel values; positions can be
    zero, sizes must be positive, and the cells must fit and be ordered
    left to right without overlap. Each field has a mode, role and coordinate
-   accessibility name. No values are inferred. For the example Liberation
-   Mono Regular 40 px design, the synthetic integration fixture uses five
-   24×76 cells at y=195 and x=172, 196, 220, 244, 268 in each mode. These
-   are example coordinates, not a general preset; measure your own glyphs
-   if the font or layout differs, and let the exhaustive build verify them.
+   accessibility name.
+
+   With both tables empty and ACTIVE assigned, choose **Suggest cells**
+   to derive cell bounds from the exact font and layout across all 1,440
+   minutes in each mode. Review all ten suggested cells, edit any value as
+   needed, and choose **Apply suggested cells** explicitly. This fills the
+   setup fields; it does not build or save a ZIP. You can cancel or discard
+   suggestions and enter the dimensions manually instead. Changing ACTIVE
+   clears the tables. Unsupported layouts and overlapping or out-of-bounds
+   proposals are refused rather than guessed.
+
+   For the example Liberation Mono Regular 40 px design, the synthetic
+   integration fixture uses five 24×76 cells at y=195 and x=172, 196, 220,
+   244, 268 in each mode. These are example coordinates, not a general
+   preset. Suggestions check glyph geometry, not final rendered pixel
+   reconstruction: the exhaustive build in the next step remains required.
 4. Choose **Build resource ZIP**. The native renderer checks all 1,440
    minutes of a day in each mode (2,880 samples). It requires the same
    static backing and exact pixel reconstruction from the collected cell

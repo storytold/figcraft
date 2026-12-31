@@ -67,6 +67,29 @@ fn xd_files_open_with_point_text_on_its_anchor() {
     }
 }
 
+/// Text with a width and an automatic height wraps, with its first baseline where XD drew it.
+#[test]
+fn xd_auto_height_text_is_measured() {
+    let mut text = centred_text();
+    text["text"]["paragraphs"][0]["lines"][0][0]["y"] = 30.into();
+    text["text"]["frame"] = json!({"type": "autoHeight", "width": 80});
+    text["text"]["rawText"] = "A paragraph long enough to wrap onto several lines".into();
+    // Larger text further down doesn't move the first line.
+    text["meta"] = json!({"ux": {"rangedStyles": [{"length": 40, "fontSize": 24}, {"length": 10, "fontSize": 60}]}});
+    let mut s = Session::new();
+    open(&mut s, &xd(json!([text])));
+    let doc = s.doc().unwrap();
+    let label = doc.nodes().find(|n| n.name == "Label").unwrap();
+    let NodeKind::Text(t) = &label.kind else { panic!("not text") };
+    let laid_out = figcraft_text::layout_cached(t, Some(80.0), None);
+    assert!((label.width, label.height) == (80.0, laid_out.height), "{} x {}", label.width, label.height);
+    let at = doc.world_transform(label.id) * Point::ORIGIN;
+    assert_eq!(at.x, 300.0);
+    if let Some(line) = laid_out.lines.first() {
+        assert!((at.y + line.baseline - 230.0).abs() < 1e-6, "{at:?} + {}", line.baseline);
+    }
+}
+
 /// The pages take the interface's canvas colour, told before the file opens or after (a file the
 /// app is started with).
 #[test]

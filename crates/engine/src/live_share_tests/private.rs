@@ -98,6 +98,12 @@ fn a_private_session_opens_to_other_networks_when_asked() {
     script.lock().unwrap().events.push(Event::OutsideKept { attempt: 1, kept: kept(47900) });
     s.live_poll();
     assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"]["status"], "open");
+    // The address is dead: no invite names it, while the router is still asked to close the port.
+    script.lock().unwrap().lost = true;
+    script.lock().unwrap().events.extend([1, 2].map(|attempt| Event::OutsideLost { attempt }));
+    s.live_poll();
+    let r = ex(&mut s, "collab.peers", json!({}));
+    assert_eq!((&r["private"]["outside"]["status"], &r["link"]), (&json!("asking"), &start["link"]));
     script.lock().unwrap().events.push(Event::Outside { attempt: 2, result: Err("no router".into()) });
     s.live_poll();
     assert_eq!(ex(&mut s, "collab.peers", json!({}))["private"]["outside"], json!({"status": "failed", "reason": "no router"}));

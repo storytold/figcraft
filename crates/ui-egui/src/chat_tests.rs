@@ -1404,3 +1404,29 @@ fn inspect_code_is_kept_whole_in_the_conversation() {
     chat.apply(figcraft_agent::ChatEvent::Code { language: "react".into(), code: code.clone() });
     assert!(matches!(chat.entries.last(), Some(Entry::Code { code: c, .. }) if *c == code), "the block holds the code as Inspect made it");
 }
+
+#[test]
+fn new_skill_exposes_named_text_inputs_in_the_agent_pane() {
+    use crate::plugins_browse_tests::{centre, click, named};
+    use egui::accesskit::Role;
+
+    let mut u = crate::layers_drag_tests::Ui::new(figcraft_engine::Session::new());
+    u.ctx.enable_accesskit();
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    u.app.ui.left_collapsed = false;
+    u.frame(vec![]);
+    u.app.chat.skills_open = true;
+    u.frame(vec![]);
+    let new = named(&mut u, "New skill");
+    click(&mut u, centre(new.first().expect("the Skills list offers New skill")));
+    u.frame(vec![]);
+
+    // The Design pane has a separate field called Name.
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    let pane = nodes.iter().find(|(_, n)| n.role() == Role::Pane && n.label() == Some("Agent")).and_then(|(_, n)| n.bounds()).unwrap();
+    let inside = |b: egui::accesskit::Rect| b.x0 >= pane.x0 && b.x1 <= pane.x1 && b.y0 >= pane.y0 && b.y1 <= pane.y1;
+    for (name, role) in [("Name", Role::TextInput), ("When to use it", Role::TextInput), ("Instructions", Role::MultilineTextInput)] {
+        let field = nodes.iter().find(|(_, n)| n.label() == Some(name) && n.bounds().is_some_and(inside)).expect("named skill field");
+        assert_eq!(field.1.role(), role, "{name}");
+    }
+}

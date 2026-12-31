@@ -20,7 +20,7 @@ use crate::inbox::Inbox;
 use crate::invite::Endpoint;
 pub use crate::join::ENDED;
 use crate::net::NetLimits;
-use crate::portmap::{Forward, PORTS, Report};
+use crate::portmap::{Forward, PORTS, Report, in_use};
 
 /// How often the system is asked for a free port before hosting fails.
 const ANY_PORT_TRIES: usize = 16;
@@ -317,12 +317,13 @@ impl Host {
         Ok(self.attempt)
     }
 
-    /// Listen for people from other networks at `ip`, on the first of [`PORTS`] that is free there.
+    /// Listen for people from other networks at `ip`, on the first of [`PORTS`] that is free there and
+    /// that no other session has a router lead to, at another address of this computer.
     /// Only where the router leads them, not on every address the session has: another session may
     /// have the same port on one of those (Windows and macOS let an address and "every address"
     /// share a port), and the router's people would reach whichever the system picks.
     fn open_door(&self, ip: Ipv4Addr) -> Result<Door, String> {
-        let listener = PORTS.into_iter().find_map(|port| TcpListener::bind((ip, port)).ok()).ok_or_else(|| {
+        let listener = PORTS.into_iter().filter(|port| !in_use(*port)).find_map(|port| TcpListener::bind((ip, port)).ok()).ok_or_else(|| {
             let (first, last) = (PORTS.start(), PORTS.end());
             format!("ports {first} to {last} are all taken on this computer: stop sharing another file with other networks first")
         })?;
@@ -455,6 +456,7 @@ fn reporter(attempt: u32, inbox: Inbox, after: Option<Inbox>, over: Arc<Mutex<bo
             Report::Open { at, router } => {
                 inbox.push(Event::Outside { attempt, result: Ok(Opened { address: at.to_string(), router: router.to_string() }) });
             }
+            Report::Withdrawn => inbox.push(Event::OutsideLost { attempt }),
             Report::Failed(why) => inbox.push(Event::Outside { attempt, result: Err(why) }),
         }
     }

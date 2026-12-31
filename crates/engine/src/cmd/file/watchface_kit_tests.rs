@@ -10,7 +10,7 @@ const ROLES: [SampleRole; 5] = [SampleRole::HourHigh, SampleRole::HourLow, Sampl
 fn key(d: &Document, id: NodeId) -> NodeKey {
     NodeKey { id, guid: d.node(id).unwrap().guid }
 }
-fn fixture(family: &str) -> (Arc<Document>, NodeId, WatchfaceKitFace, WatchfaceKitFace) {
+pub(super) fn fixture(family: &str) -> (Arc<Document>, NodeId, WatchfaceKitFace, WatchfaceKitFace) {
     let mut d = Document::new("synthetic pair only");
     let original = d.clone();
     let page = d.pages[0];
