@@ -544,6 +544,71 @@ fn explicit_edits_of_bound_fields_stick_and_detach_that_binding() {
 }
 
 #[test]
+fn changing_bound_size_modes_detaches_only_the_axis_binding() {
+    use figcraft_doc::Sizing;
+
+    // A size variable is reapplied before layout. Changing the sizing mode, even without
+    // changing the stored number, must detach that axis's binding for the edit to stick.
+    for (field, key, other, limit, horizontal) in
+        [("width", "sizingH", "height", "maxWidth", true), ("height", "layoutSizingVertical", "width", "maxHeight", false)]
+    {
+        let mut s = Session::new();
+        run(&mut s, "variable.createCollection", json!({"name": "Size"}));
+        for (name, value) in [("bound", 720), ("other", 80), ("limit", 1000)] {
+            run(&mut s, "variable.create", json!({"collection": "Size", "name": name, "type": "number", "value": value}));
+        }
+        let parent = id(run(
+            &mut s,
+            "frame.create",
+            json!({"x": 0, "y": 0, "width": 375, "height": 300, "props": {"layout": "vertical", "padding": 0, "sizingH": "fixed", "sizingV": "fixed"}}),
+        ));
+        let child = frame(&mut s, Some(parent));
+        for (field, variable) in [(field, "bound"), (other, "other"), (limit, "limit")] {
+            run(&mut s, "variable.bind", json!({"ids": [child], "field": field, "variable": variable}));
+        }
+        let size = |n: &Node| if horizontal { n.width } else { n.height };
+        let sizing = |n: &Node| if horizontal { n.child_layout.sizing_h } else { n.child_layout.sizing_v };
+        let set_mode = |s: &mut Session, value: &str| {
+            let props = serde_json::Map::from_iter([(key.to_string(), json!(value))]);
+            run(s, "node.set", json!({"ids": [child], "props": props}));
+        };
+        let before = node(&s, child);
+        assert!(size(&before) > size(&node(&s, parent)));
+        assert_eq!(sizing(&before), Sizing::Fixed);
+        set_mode(&mut s, "fixed");
+        assert_eq!(node(&s, child).bound, before.bound, "an unchanged mode keeps its binding");
+
+        let mut remaining = before.bound;
+        remaining.remove(field);
+        set_mode(&mut s, "fill");
+        let filled = node(&s, child);
+        assert_eq!(sizing(&filled), Sizing::Fill);
+        assert_eq!(size(&filled), size(&node(&s, parent)));
+        assert_eq!(filled.bound, remaining, "the other axis and the size limit stay bound");
+
+        // Later token edits cannot undo Fill, and the filled layer follows its parent.
+        run(&mut s, "variable.set", json!({"variable": "bound", "value": 600}));
+        let props = serde_json::Map::from_iter([(field.to_string(), json!(500))]);
+        run(&mut s, "node.set", json!({"ids": [parent], "props": props}));
+        let filled = node(&s, child);
+        assert_eq!(sizing(&filled), Sizing::Fill);
+        assert_eq!(size(&filled), size(&node(&s, parent)));
+        assert_eq!(filled.bound, remaining);
+
+        // A number that matches the available space can itself select Fill. An explicit
+        // change to Fixed must also stick without the numeric size having to change.
+        run(&mut s, "variable.set", json!({"variable": "bound", "value": size(&filled)}));
+        run(&mut s, "variable.bind", json!({"ids": [child], "field": field, "variable": "bound"}));
+        assert_eq!(sizing(&node(&s, child)), Sizing::Fill);
+        set_mode(&mut s, "fixed");
+        let fixed = node(&s, child);
+        assert_eq!(sizing(&fixed), Sizing::Fixed);
+        assert_eq!(size(&fixed), size(&filled));
+        assert_eq!(fixed.bound, remaining);
+    }
+}
+
+#[test]
 fn a_gesture_or_a_text_style_on_a_bound_field_detaches_it() {
     let mut s = Session::new();
     run(&mut s, "variable.createCollection", json!({"name": "C"}));

@@ -1496,8 +1496,10 @@ fn bound_field(n: &Node, field: &str) -> Option<String> {
     let cl = &n.child_layout;
     let pad = |i: usize| layout.and_then(|l| l.padding.get(i).copied());
     Some(match field {
-        "width" | "w" => format!("{}", n.width),
-        "height" | "h" => format!("{}", n.height),
+        // A bound size also sets its sizing mode (props::fix_axis), so switching modes is an
+        // edit of that axis even before layout changes its number.
+        "width" | "w" => format!("{} {:?}", n.width, cl.sizing_h),
+        "height" | "h" => format!("{} {:?}", n.height, cl.sizing_v),
         "minWidth" => format!("{:?}", cl.min_w),
         "maxWidth" => format!("{:?}", cl.max_w),
         "minHeight" => format!("{:?}", cl.min_h),
