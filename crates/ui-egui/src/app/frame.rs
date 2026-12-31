@@ -427,13 +427,10 @@ impl FigApp {
     /// the `toolbar` covers.
     pub(super) fn docked_rail(&mut self, ui: &mut egui::Ui, side: egui::Panel, toolbar: Option<egui::Rect>) {
         let t = theme::Tokens::get(ui.ctx());
-        side.exact_size(crate::layers::RAIL_WIDTH)
-            .resizable(false)
-            .frame(egui::Frame::NONE.fill(t.panel).stroke(egui::Stroke::new(1.0, t.border)))
-            .show(ui, |ui| {
-                a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
-                self.above_toolbar(ui, toolbar, crate::layers::rail);
-            });
+        side.exact_size(crate::layers::RAIL_WIDTH).resizable(false).frame(egui::Frame::NONE.fill(t.panel)).show(ui, |ui| {
+            a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
+            self.above_toolbar(ui, toolbar, crate::layers::rail);
+        });
     }
 
     /// The navigation bar when it hides itself (`view.autoHideNavBar`): it comes out over the layers

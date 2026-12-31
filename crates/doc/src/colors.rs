@@ -81,7 +81,7 @@ impl Node {
 
 impl Node {
     /// Visit every fill list of this node: its own, a vector's regions', a text's and its runs'.
-    fn fill_lists_mut(&mut self, f: &mut dyn FnMut(&mut Vec<Paint>)) {
+    pub fn fill_lists_mut(&mut self, f: &mut dyn FnMut(&mut Vec<Paint>)) {
         f(&mut self.fills);
         match &mut self.kind {
             NodeKind::Vector { network } => network.regions.iter_mut().filter_map(|r| r.fills.as_mut()).for_each(&mut *f),

@@ -1760,6 +1760,10 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   off by default, when the wheel only scrolls the panels. A field without the keyboard never takes
   the wheel (#286).
 - `pref.importAssetsAsGroups {on?}` toggles importing SVG artwork as groups. It defaults to off.
+- `pref.importAssetsAtZoom {on?}`: images and SVGs added with `file.import` (dropped, pasted or
+  placed with a click in the window) and SVGs pasted to replace a layer take their own size on the screen at the current zoom instead
+  of on the canvas: a 200 px image is 400 px wide on the canvas at 50%. A given `width`, `drag` or
+  `target` wins, and `image.place` never scales. Off by default (#4286).
 - `pref.showNewMasks {on?}` makes new masks start with **Show mask** enabled. Defaults to off.
 - `pref.shapeColorFromSelection {on?}`: New shapes use the selected layer's color (off by
   default). On, rectangles, ellipses, polygons and stars drawn or clicked with their tools take the

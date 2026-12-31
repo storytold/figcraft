@@ -754,20 +754,21 @@ fn assets_layout(u: &mut Ui) -> AssetsLayout {
 fn the_assets_panel_mirrors_from_its_right_end() {
     let mut english = assets_ui(false);
     let ltr = assets_layout(&mut english);
-    // English, from the panel's left edge (its 1 pt border first), as before: the search field
-    // with its magnifier and hint, the design-system map and Libraries buttons after it, the
-    // folder's chevron and name, the first tile and its name, the style's swatch and name.
+    // English, from the panel's left edge (no frame stroke since #4329, matching `right_panel`):
+    // the search field with its magnifier and hint, the design-system map and Libraries buttons
+    // after it, the folder's chevron and name, the first tile and its name, the style's swatch and
+    // name.
     let english_layout = AssetsLayout {
-        search_field: (13.0, 166.0),
-        search_text: 37.0,
-        libraries_button: 212.0,
-        map_button: 184.0,
-        folder_chevron: (31.0, 37.0),
-        folder_name: 46.0,
-        tile: (17.0, 115.5),
-        tile_name: 17.0,
-        style_swatch: (16.0, 30.0),
-        style_name: 41.0,
+        search_field: (12.0, 167.0),
+        search_text: 36.0,
+        libraries_button: 213.0,
+        map_button: 185.0,
+        folder_chevron: (30.0, 36.0),
+        folder_name: 45.0,
+        tile: (16.0, 115.5),
+        tile_name: 16.0,
+        style_swatch: (15.0, 29.0),
+        style_name: 40.0,
     };
     assert_eq!(ltr, english_layout);
 

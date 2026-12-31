@@ -101,6 +101,34 @@ fn full_frame_native_export_excludes_overlapping_other_page_layer_and_does_not_m
 }
 
 #[test]
+fn portrait_reference_frame_renders_without_square_clipping() {
+    let (mut doc, page, frame, glyph, _) = fixture();
+    {
+        let root = doc.node_mut(frame).unwrap();
+        root.width = 408.;
+        root.height = 480.;
+        root.transform = Affine::translate((30.25, 32.2));
+    }
+    // A marker below row 466 detects accidental square clipping or scaling.
+    let marker = doc.create(frame, NodeKind::Rectangle, "portrait marker", 390., 460., 14., 18.).unwrap();
+    doc.node_mut(marker).unwrap().fills = vec![Paint::solid(Color::new(1., 1., 0., 1.))];
+    let before = serde_json::to_vec(&doc).unwrap();
+    let key = frame_key(&doc, frame);
+    let sample = retry_font_change(|| render_watchface_frame(&doc, page, key, SampleMode::Aod)).unwrap();
+    assert_eq!(sample.mode, SampleMode::Aod);
+    let img = decode(&sample.png);
+    assert_eq!(img.dimensions(), (408, 480));
+    assert_eq!(img.get_pixel(400, 470).0, [255, 255, 0, 255]);
+    assert_eq!(img.get_pixel(105, 205).0, [255, 0, 0, 255]);
+    assert_ne!(img.get_pixel(1, 1).0, [0, 0, 255, 255]);
+    assert_eq!(serde_json::to_vec(&doc).unwrap(), before);
+
+    // Single-frame portrait support does not imply a portrait cell export.
+    let cell = binding(&doc, glyph, SampleRole::HourHigh, 95);
+    assert!(matches!(render_opaque_watchface_cells(&doc, page, key, SampleMode::Aod, &[cell]), Err(ResourceRenderError::FrameGeometry)));
+}
+
+#[test]
 fn role_cells_match_native_source_and_exact_recomposition_with_opaque_backing() {
     let (doc, page, frame, glyph, second) = fixture();
     let before = serde_json::to_vec(&doc).unwrap();
@@ -145,9 +173,15 @@ fn rejects_missing_or_duplicate_roles_nodes_stale_guids_and_invalid_rectangles()
 fn rejects_wrong_size_rotated_frame_and_hidden_role() {
     let (mut doc, page, frame, glyph, _) = fixture();
     let key = frame_key(&doc, frame);
-    doc.node_mut(frame).unwrap().width = 465.;
-    assert!(render_watchface_frame(&doc, page, key, SampleMode::Aod).is_err());
-    doc.node_mut(frame).unwrap().width = 466.;
+    for (width, height) in [(465., 466.), (480., 408.), (408., 481.), (408., 408.)] {
+        let root = doc.node_mut(frame).unwrap();
+        root.width = width;
+        root.height = height;
+        assert!(matches!(render_watchface_frame(&doc, page, key, SampleMode::Aod), Err(ResourceRenderError::FrameGeometry)));
+    }
+    let root = doc.node_mut(frame).unwrap();
+    root.width = 466.;
+    root.height = 466.;
     let transform = doc.node(frame).unwrap().transform;
     doc.node_mut(frame).unwrap().transform = Affine::rotate(0.1) * transform;
     assert!(render_watchface_frame(&doc, page, key, SampleMode::Active).is_err());
