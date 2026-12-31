@@ -214,7 +214,8 @@ impl FigApp {
         self.toast_translated(i18n::engine_reason(why).to_owned(), why.to_owned());
     }
 
-    fn toast_translated(&mut self, shown: String, english: String) {
+    /// Toast `shown`; the notifications the control channel reads keep `english`.
+    pub(crate) fn toast_translated(&mut self, shown: String, english: String) {
         let english = (shown != english).then_some(english);
         self.toast_as(shown, english);
     }

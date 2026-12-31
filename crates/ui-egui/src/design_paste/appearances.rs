@@ -228,7 +228,10 @@ pub(super) fn poll(app: &mut FigApp) {
                 )));
             }
         }
-        Err(e) => app.show_error(tr(&e).to_string()),
+        Err(e) => {
+            app.toast_translated(tr(&e).to_string(), e.clone());
+            app.ui.last_error = Some(e);
+        }
     }
 }
 
