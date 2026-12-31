@@ -66,6 +66,7 @@ impl FigApp {
     pub fn picker_control(&mut self, target: crate::colorpicker::PickerTarget, response: &egui::Response) {
         self.refresh_picker_control(&target, response);
         if response.clicked() {
+            crate::colorpicker::flush_pending_edits(self, &response.ctx);
             self.toggle_picker(target, Some(response.rect));
             if self.ui.picker.is_some() {
                 self.ui.picker_button_id = Some(response.id);

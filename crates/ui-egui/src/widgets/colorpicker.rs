@@ -2292,6 +2292,15 @@ pub(crate) fn flush_pending_stop_edits(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
+/// Flush pending gradient-stop and image-adjustment field edits for the currently open picker
+/// before a swatch control closes or switches the picker.
+pub(crate) fn flush_pending_edits(app: &mut FigApp, ctx: &egui::Context) {
+    let Some(target) = app.ui.picker.clone() else { return };
+    let Some(mut paint) = current_paint(app, &target) else { return };
+    commit_pending_stop_edits(app, ctx, &target, &mut paint);
+    commit_pending_image_edits(app, ctx, &target, &mut paint);
+}
+
 /// Discard pending text, numeric, and polar drafts for gradient stop indices in `range`
 /// so removing a stop never leaks its draft onto a successor shifted down into its slot.
 fn clear_stop_drafts(ctx: &egui::Context, range: std::ops::Range<usize>) {
@@ -2342,15 +2351,13 @@ fn commit_pending_image_edits(app: &mut FigApp, ctx: &egui::Context, target: &Pi
     }
 }
 
-/// Commit any pending draft in the currently open secondary stop popover and refresh `g` so
-/// subsequent gradient edits do not overwrite it.
+/// Commit any pending draft in the gradient stop rows or secondary stop popover and refresh `g`
+/// so subsequent gradient edits do not overwrite it.
 fn settle_open_stop(app: &mut FigApp, ctx: &egui::Context, target: &PickerTarget, paint: &mut Paint, g: &mut Gradient) {
-    if app.ui.stop_picker_popover.is_some() {
-        paint.kind = PaintKind::Gradient(g.clone());
-        commit_pending_stop_edits(app, ctx, target, paint);
-        if let PaintKind::Gradient(updated) = &paint.kind {
-            *g = updated.clone();
-        }
+    paint.kind = PaintKind::Gradient(g.clone());
+    commit_pending_stop_edits(app, ctx, target, paint);
+    if let PaintKind::Gradient(updated) = &paint.kind {
+        *g = updated.clone();
     }
 }
 
@@ -4856,6 +4863,146 @@ mod tests {
         assert!((exposure(&u) - 0.25).abs() < 1e-4, "undo 4 should restore 0.25, got {}", exposure(&u));
         u.app.session.undo().unwrap();
         assert!((exposure(&u) - 0.0).abs() < 1e-4, "undo 5 should restore 0.0, got {}", exposure(&u));
+    }
+
+    #[test]
+    fn main_stop_hex_draft_commits_before_add_stop_without_enter() {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id = crate::present_tests::id(&r);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let grad = Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                ColorStop { position: 0.0, color: Color::from_hex("#ff0000").unwrap() },
+                ColorStop { position: 1.0, color: Color::from_hex("#0000ff").unwrap() },
+            ],
+            ..Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap())
+        };
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        write(&mut u.app, &target, &Paint::gradient(grad), false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        assert!(u.app.ui.stop_picker_popover.is_none(), "secondary stop popover should remain closed");
+
+        // Type a new Hex into stop 0's main row without pressing Enter, then click Add stop.
+        let hex0 = u.ctx.read_response(Id::unique(("cp_stop_hex", 0usize)).with("click")).expect("stop 0 hex field").rect.center();
+        click_at(&mut u, hex0);
+        u.frame(vec![]);
+        u.frame(vec![egui::Event::Text("00ff00".into())]);
+        let add = crate::panel_width_tests::control(&mut u, egui::accesskit::Role::Button, "Add stop").expect("Add stop button");
+        click_at(&mut u, add);
+        u.frame(vec![]);
+
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert_eq!(g.stops.len(), 3, "Add stop should insert a third stop");
+        assert_eq!(g.stops[0].color.to_rgba8(), [0x00, 0xff, 0x00, 0xff], "stop 0 hex draft should commit before Add stop");
+        let expected_mid = Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                ColorStop { position: 0.0, color: Color::from_hex("#00ff00").unwrap() },
+                ColorStop { position: 1.0, color: Color::from_hex("#0000ff").unwrap() },
+            ],
+            ..Gradient::default_for(GradientKind::Linear, Color::from_hex("#00ff00").unwrap())
+        }
+        .sample(0.5);
+        assert_eq!(
+            g.stops[2].color.to_rgba8(),
+            expected_mid.to_rgba8(),
+            "new midpoint stop should sample from the committed green stop, not the stale red stop"
+        );
+        let sel: Option<usize> = u.ctx.data(|d| d.get_temp(stop_id()));
+        assert_eq!(sel, Some(2), "newly added stop should remain selected after Add stop");
+    }
+
+    #[test]
+    fn clicking_opening_sidebar_swatch_preserves_pending_stop_hex_edit() {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id = crate::present_tests::id(&r);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let grad = Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                ColorStop { position: 0.0, color: Color::from_hex("#ff0000").unwrap() },
+                ColorStop { position: 1.0, color: Color::from_hex("#0000ff").unwrap() },
+            ],
+            ..Gradient::default_for(GradientKind::Linear, Color::from_hex("#ff0000").unwrap())
+        };
+        let mut u = Ui::new(s);
+        let target = PickerTarget::Paint { fills: true, index: 0, ids: vec![id] };
+        write(&mut u.app, &target, &Paint::gradient(grad), false);
+        u.app.ui.picker = Some(target);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        assert!(u.app.ui.stop_picker_popover.is_none(), "secondary stop popover should remain closed");
+        let opening_swatch = u.app.ui.picker_button.expect("opening sidebar fill swatch rect").center();
+
+        let hex0 = u.ctx.read_response(Id::unique(("cp_stop_hex", 0usize)).with("click")).expect("stop 0 hex field").rect.center();
+        click_at(&mut u, hex0);
+        u.frame(vec![]);
+        u.frame(vec![egui::Event::Text("00ff00".into())]);
+
+        // Click the same sidebar swatch that opened the picker to close it.
+        click_at(&mut u, opening_swatch);
+        u.frame(vec![]);
+
+        assert!(u.app.ui.picker.is_none(), "clicking the opening swatch should close the picker");
+        let PaintKind::Gradient(g) = &u.app.session.doc().unwrap().node(id).unwrap().fills[0].kind else {
+            panic!("expected gradient");
+        };
+        assert_eq!(
+            g.stops[0].color.to_rgba8(),
+            [0x00, 0xff, 0x00, 0xff],
+            "pending stop hex edit should be preserved when closing via opening swatch"
+        );
+    }
+
+    #[test]
+    fn clicking_opening_sidebar_swatch_preserves_pending_image_exposure_edit() {
+        use base64::Engine as _;
+
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap();
+        let id = crate::present_tests::id(&r);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let img_buf = image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 100, 50, 255]));
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        img_buf.write_to(&mut png_bytes, image::ImageFormat::Png).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png_bytes.into_inner());
+        s.execute("image.place", &json!({"data": data, "target": id, "mode": "fit"})).unwrap();
+
+        let mut u = Ui::new(s);
+        u.app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 1, ids: vec![id] });
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let opening_swatch = u.app.ui.picker_button.expect("opening sidebar image swatch rect").center();
+
+        let exp_field = u.ctx.read_response(Id::unique(("cp_img_num", "Exposure")).with("field")).expect("Exposure field").rect.center();
+        click_at(&mut u, exp_field);
+        u.frame(vec![]);
+        u.frame(vec![egui::Event::Text("2.5".into())]);
+
+        // Click the same sidebar swatch that opened the picker to close it.
+        click_at(&mut u, opening_swatch);
+        u.frame(vec![]);
+
+        assert!(u.app.ui.picker.is_none(), "clicking the opening swatch should close the picker");
+        let PaintKind::Image(img) = &u.app.session.doc().unwrap().node(id).unwrap().fills[1].kind else {
+            panic!("expected image fill");
+        };
+        assert!(
+            (img.filters.exposure - 0.25).abs() < 1e-4,
+            "pending image Exposure edit should be preserved when closing via opening swatch, got {}",
+            img.filters.exposure
+        );
     }
 }
 
