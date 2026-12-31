@@ -1,96 +1,201 @@
-//! Whether a paste shows where it would land: the copies are drawn there in a trial document,
-//! inside the frames and masks round them.
+//! Whether pasted layers show where they are: each is drawn alone, inside the frames and masks round it.
 
 use super::{Affine, BTreeMap, Document, Node, NodeId, NodeKind};
-use crate::Clipboard;
+use figcraft_geom::{Rect, transform_rect_bbox};
 
-/// Longest side, in pixels, the copies are drawn at.
+/// Longest side, in pixels, of one drawing.
 const DRAWN_SIDE: f64 = 2048.0;
 
-/// Whether the copies, moved by `by`, show on the page and none of them does in `parent` above its
-/// first `below` layers.
-pub(super) fn only_shows_on_the_page(doc: &Document, parent: NodeId, below: usize, clip: &Clipboard, by: Affine) -> bool {
-    let shows = |at: NodeId, below: usize| draws_something(doc, at, below, clip, by).unwrap_or(true);
-    can_hide(doc, parent) && !shows(parent, below) && doc.page_of(parent).is_some_and(|page| shows(page, usize::MAX))
-}
+/// How many drawings a long thin area takes at most.
+const MOST_PARTS: f64 = 256.0;
+
+/// The finest a layer is drawn, in pixels a unit.
+const FINEST: f64 = 64.0;
+
+/// A thinner area is rounding: what lies flush against an edge doesn't show past it.
+const ROUNDING: f64 = 1e-6;
 
 /// Whether a frame round the layers of `parent` clips, or a mask lies beside them or their containers.
-fn can_hide(doc: &Document, parent: NodeId) -> bool {
+pub(super) fn can_hide(doc: &Document, parent: NodeId) -> bool {
     let is_mask = |layer: &NodeId| doc.node(*layer).is_some_and(|n| n.is_mask);
-    let mut containers = std::iter::once(parent).chain(doc.ancestors(parent)).filter_map(|c| doc.node(c));
-    containers.any(|c| clips(c) || c.children.iter().any(is_mask))
+    path_from(doc, parent).filter_map(|c| doc.node(c)).any(|c| clips(c) || c.children.iter().any(is_mask))
+}
+
+/// Whether any of the `copies` put in `parent` since `before` will show. One that went elsewhere does, and one that an
+/// auto layout places counts wherever that is.
+pub(super) fn any_shows(doc: &Document, before: &Document, parent: NodeId, copies: &[NodeId]) -> bool {
+    // As the end of the command leaves them: groups fitted to them, repeats spaced by that.
+    let mut settled = doc.clone();
+    crate::normalize(&mut settled, before);
+    let doc = &settled;
+    let levels = levels_from(doc, parent);
+    let masks = doc.node(parent).map(|n| masks_over(doc, n)).unwrap_or_default();
+    let lays_out = doc.node(parent).is_some_and(|n| n.layout.is_some());
+    let is_placed = |copy: &Node| lays_out && copy.visible && !copy.child_layout.absolute;
+    let mut trial = Trial::new(doc, &levels);
+    copies.iter().any(|copy| {
+        let Some(node) = doc.node(*copy).filter(|n| n.parent == Some(parent)) else { return true };
+        is_placed(node) && draws_in(doc, *copy, painted(doc, *copy)) || trial.shows(&levels, *copy, masks.get(copy).copied())
+    })
+}
+
+/// `parent` and the containers round it, the page last.
+fn path_from(doc: &Document, parent: NodeId) -> impl Iterator<Item = NodeId> {
+    std::iter::once(parent).chain(doc.ancestors(parent))
 }
 
 fn clips(container: &Node) -> bool {
     container.clip && container.kind.is_frame_like()
 }
 
-/// `None` when it can't be told.
-fn draws_something(doc: &Document, parent: NodeId, below: usize, clip: &Clipboard, by: Affine) -> Option<bool> {
-    let mut trial = doc.clone();
-    trial.images.extend(clip.images.iter().map(|(hash, image)| (hash.clone(), image.clone())));
-    let copies = put_copies(&mut trial, parent, below, &clip.nodes, by)?;
-    let frames: Vec<_> = std::iter::once(parent).chain(doc.ancestors(parent)).filter(|c| doc.node(*c).is_some_and(clips)).collect();
-    let layer = leave_only(&mut trial, parent, &copies)?;
-    // Each copy at its own scale: a small one far from the others is still drawn.
-    for copy in copies {
-        let whole = figcraft_render::raster_bounds(&trial, copy)?;
-        let area = frames.iter().filter_map(|f| doc.world_bounds(*f)).fold(whole, |area, frame| area.intersect(frame));
-        if area.width() <= 0.0 || area.height() <= 0.0 {
-            continue;
-        }
-        // Enough for a sliver of a layer to fill some pixels.
-        let scale = (4.0 / area.width().min(area.height())).max(2.0).min(DRAWN_SIDE / area.width().max(area.height()));
-        let drawn = figcraft_render::render_area(&trial, &layer, area, scale)?;
-        if drawn.data().chunks_exact(4).any(|pixel| pixel[3] > 0) {
-            return Some(true);
-        }
-    }
-    Some(false)
+/// The mask over each layer of `container` that has one.
+fn masks_over(doc: &Document, container: &Node) -> BTreeMap<NodeId, NodeId> {
+    let is_mask = |layer: &NodeId| doc.node(*layer).is_some_and(|n| n.is_mask);
+    let runs = doc.paint_runs(container).into_iter().filter_map(|run| container.children.get(run)?.split_first());
+    runs.filter(|(first, _)| is_mask(first)).flat_map(|(mask, layers)| layers.iter().map(|layer| (*layer, *mask))).collect()
 }
 
-fn put_copies(doc: &mut Document, parent: NodeId, below: usize, copied: &[(NodeId, Vec<Node>)], by: Affine) -> Option<Vec<NodeId>> {
-    let to_parent = doc.world_transform(parent).inverse() * by;
-    let below = below.min(doc.node(parent)?.children.len());
-    let mut copies = Vec::new();
-    for (k, (root, layers)) in copied.iter().enumerate() {
-        let map: BTreeMap<NodeId, NodeId> = layers.iter().map(|n| (n.id, doc.alloc_id())).collect();
-        let copy = doc.paste_nodes(layers, &map, *root, parent, Some(below + k)).ok()?;
-        let node = doc.node_mut(copy)?;
-        node.transform = to_parent * node.transform;
-        copies.push(copy);
-    }
-    Some(copies)
+/// The page area `layer` paints in.
+fn painted(doc: &Document, layer: NodeId) -> Rect {
+    figcraft_render::raster_bounds(doc, layer).unwrap_or(Rect::ZERO)
 }
 
-/// Leave `copies` in `parent` and what can hide them, the frames and masks round them, as the only
-/// things that draw. Gives the layers left on the page.
-fn leave_only(doc: &mut Document, parent: NodeId, copies: &[NodeId]) -> Option<Vec<NodeId>> {
-    let mut kept = copies.to_vec();
-    let mut container = parent;
-    loop {
-        let layers = doc.node(container)?.children.clone();
-        let mut left = Vec::new();
-        for layer in layers {
-            let other_mask = !kept.contains(&layer) && doc.node(layer)?.is_mask;
-            if other_mask {
-                doc.node_mut(layer)?.show_mask = false;
+/// A container on the way from the copies to the page.
+struct Level {
+    container: NodeId,
+    /// The layer the copies are in, and the mask over it. `None` where they are its layers.
+    inner: Option<(NodeId, Option<NodeId>)>,
+    /// What cuts its layers off: its box when it clips, and that mask's area.
+    limits: Vec<Rect>,
+    /// The maps to each copy of its layers when it repeats them.
+    repeats: Vec<Affine>,
+}
+
+fn levels_from(doc: &Document, parent: NodeId) -> Vec<Level> {
+    let mut inner = None;
+    let nodes = path_from(doc, parent).filter_map(|c| doc.node(c));
+    nodes
+        .map(|node| {
+            let holds = inner.replace(node.id).map(|layer| (layer, masks_over(doc, node).get(&layer).copied()));
+            let mask = holds.and_then(|(_, mask)| mask).map(|m| painted(doc, m));
+            let clip = clips(node).then(|| doc.world_bounds(node.id).unwrap_or(Rect::ZERO));
+            let repeats = doc.shown_repeat(node).map(|r| r.copies(node.width, node.height).collect()).unwrap_or_default();
+            Level { container: node.id, inner: holds, limits: mask.into_iter().chain(clip).collect(), repeats }
+        })
+        .collect()
+}
+
+/// One of the places the repeats draw a copy in: the page area it can show in, and which map each
+/// repeating container has there.
+struct Place {
+    area: Rect,
+    maps: BTreeMap<NodeId, Affine>,
+}
+
+impl Place {
+    /// This place where `container` repeats it by `map`.
+    fn repeated(&self, doc: &Document, container: NodeId, map: Affine) -> Self {
+        let world = doc.world_transform(container);
+        let mut maps = self.maps.clone();
+        maps.insert(container, map);
+        Self { area: transform_rect_bbox(world * map * world.inverse(), self.area), maps }
+    }
+}
+
+/// `doc` with one copy left to draw, inside what can hide it.
+struct Trial<'a> {
+    doc: &'a Document,
+    drawn: Document,
+}
+
+impl<'a> Trial<'a> {
+    fn new(doc: &'a Document, levels: &[Level]) -> Self {
+        let mut trial = Self { doc, drawn: doc.clone() };
+        for level in levels {
+            if let Some(container) = trial.drawn.node_mut(level.container) {
+                draw_only_its_layers(container);
             }
-            if other_mask || kept.contains(&layer) {
-                left.push(layer);
+            if let Some((layer, mask)) = level.inner {
+                trial.leave_only(level.container, layer, mask);
             }
         }
-        // The others leave the container but stay in the document: a pattern can draw them.
-        doc.node_mut(container)?.children.clone_from(&left);
-        if doc.node(container)?.is_page() {
-            return Some(left);
+        trial
+    }
+
+    /// The other layers leave `container` but stay in the document: a pattern can draw them.
+    fn leave_only(&mut self, container: NodeId, layer: NodeId, mask: Option<NodeId>) {
+        if let Some(mask) = mask.and_then(|m| self.drawn.node_mut(m)) {
+            mask.show_mask = false;
         }
-        draw_only_its_layers(doc.node_mut(container)?);
-        kept = vec![container];
-        container = doc.node(container)?.parent?;
+        if let Some(container) = self.drawn.node_mut(container) {
+            container.children = mask.into_iter().chain([layer]).collect();
+        }
+    }
+
+    fn shows(&mut self, levels: &[Level], copy: NodeId, mask: Option<NodeId>) -> bool {
+        let Some(parent) = levels.first() else { return false };
+        self.leave_only(parent.container, copy, mask);
+        // A mask over an earlier copy shows itself too.
+        if let (Some(drawn), Some(node)) = (self.drawn.node_mut(copy), self.doc.node(copy)) {
+            drawn.show_mask = node.show_mask;
+        }
+        let own = painted(self.doc, copy);
+        let area = mask.map_or(own, |mask| own.intersect(painted(self.doc, mask)));
+        self.shows_at(levels, levels, Place { area, maps: BTreeMap::new() }, false)
+    }
+
+    /// Whether the copy shows at `place` inside the `outer` ones of the levels. `drawn`: it does so far.
+    fn shows_at(&mut self, levels: &[Level], outer: &[Level], mut place: Place, mut drawn: bool) -> bool {
+        for (i, level) in outer.iter().enumerate() {
+            place.area = level.limits.iter().fold(place.area, |area, limit| area.intersect(*limit));
+            drawn &= level.limits.is_empty();
+            if !level.repeats.is_empty() {
+                // Only a place it shows in so far is worth repeating.
+                let further = outer.get(i + 1..).unwrap_or_default();
+                return (drawn || self.draws(levels, level.container, &place))
+                    && level.repeats.iter().any(|map| self.shows_at(levels, further, place.repeated(self.doc, level.container, *map), true));
+            }
+        }
+        drawn || levels.last().is_some_and(|page| self.draws(levels, page.container, &place))
+    }
+
+    /// Whether what `container` holds fills any pixel of `place`.
+    fn draws(&mut self, levels: &[Level], container: NodeId, place: &Place) -> bool {
+        for repeating in levels.iter().filter(|level| !level.repeats.is_empty()) {
+            let map = place.maps.get(&repeating.container).copied().unwrap_or(Affine::IDENTITY);
+            if let (Some(drawn), Some(node)) = (self.drawn.node_mut(repeating.container), self.doc.node(repeating.container)) {
+                drawn.transform = node.transform * map;
+                drawn.repeat = None;
+            }
+        }
+        draws_in(&self.drawn, container, place.area)
     }
 }
 
+/// Whether `layer` fills any pixel of `area`.
+fn draws_in(doc: &Document, layer: NodeId, area: Rect) -> bool {
+    let is_empty = area.width() <= ROUNDING || area.height() <= ROUNDING;
+    let (mut parts, scale) = parts_to_draw(area);
+    !is_empty
+        && parts.any(|part| {
+            let drawn = figcraft_render::render_area(doc, &[layer], part, scale);
+            drawn.is_some_and(|pixels| pixels.data().chunks_exact(4).any(|pixel| pixel.get(3).is_some_and(|alpha| *alpha > 0)))
+        })
+}
+
+/// `area` cut along its longer side, and the scale to draw it at: enough for a sliver to fill some pixels.
+fn parts_to_draw(area: Rect) -> (impl Iterator<Item = Rect>, f64) {
+    let (short, long) = (area.width().min(area.height()), area.width().max(area.height()));
+    let wanted = (4.0 / short).max((DRAWN_SIDE / long).min(2.0)).min(FINEST);
+    let count = (long * wanted / DRAWN_SIDE).ceil().clamp(1.0, MOST_PARTS);
+    let is_wide = area.width() >= area.height();
+    let (size, step) = if is_wide { ((long / count, short), (long / count, 0.0)) } else { ((short, long / count), (0.0, long / count)) };
+    let first = Rect::from_origin_size(area.origin(), size);
+    let parts = (0..count as u32).map(move |i| first + figcraft_geom::Vec2::from(step) * f64::from(i));
+    (parts, wanted.min(count * DRAWN_SIDE / long))
+}
+
+/// Draw what `container` holds and nothing of its own.
 fn draw_only_its_layers(container: &mut Node) {
     container.visible = true;
     container.opacity = 1.0;
@@ -98,7 +203,7 @@ fn draw_only_its_layers(container: &mut Node) {
     container.fills.clear();
     container.strokes.clear();
     container.effects.clear();
-    // A section draws its name, and a boolean draws its layers as one shape.
+    // A page and a section draw their own colour, and a boolean draws its layers as one shape.
     if !container.kind.is_frame_like() {
         container.kind = NodeKind::Group;
     }

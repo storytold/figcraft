@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use crate::Session;
 use crate::params::id_of;
-use figcraft_doc::NodeId;
+use figcraft_doc::{NodeId, NodeKind};
 use figcraft_geom::Shape as _;
 
 fn id(v: &Value) -> NodeId {
@@ -418,10 +418,11 @@ fn masked_photo(s: &mut Session) -> NodeId {
     photo
 }
 
-/// Copy `copied` and paste it beside `beside`: whether the copies joined that layer's parent.
+/// Copy `copied`, delete it and paste it beside `beside`: whether the copies joined that layer's parent.
 fn joins(s: &mut Session, copied: Vec<NodeId>, beside: NodeId, params: &Value) -> bool {
     s.set_selection(copied);
     s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("edit.delete", &json!({})).unwrap();
     s.set_selection(vec![beside]);
     let out = s.execute("edit.paste", params).unwrap();
     let parents: Vec<_> = out["ids"].as_array().unwrap().iter().map(|i| parent_of(s, id_of(i).unwrap())).collect();
@@ -609,6 +610,28 @@ fn an_absolute_copy_the_auto_layout_frame_hides_goes_to_the_page() {
     }
 }
 
+/// Layers that show nothing, hidden or without paint, don't keep a hidden copy in an auto layout frame.
+#[test]
+fn a_layer_that_shows_nothing_keeps_no_copy_in_an_auto_layout_frame() {
+    let nothing = [json!({"visible": false}), json!({"fills": []}), json!({"visible": false, "absolute": true})];
+    for (with, at, shows) in nothing.iter().flat_map(|props| [(props, 88.0, false), (props, 40.0, true)]) {
+        let mut s = sess();
+        let frame = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+        let props = json!({"layout": "horizontal", "sizingH": "fixed", "sizingV": "fixed", "clip": true, "cornerRadius": 50});
+        s.execute("node.set", &json!({"id": frame, "props": props})).unwrap();
+        let (copied, other) = (rect(&mut s, Some(frame), 10.0, 10.0), rect(&mut s, Some(frame), 10.0, 10.0));
+        s.execute("node.set", &json!({"id": copied, "props": {"absolute": true, "x": 10, "y": 10}})).unwrap();
+        s.execute("node.set", &json!({"id": other, "props": with})).unwrap();
+        s.set_selection(vec![copied, other]);
+        s.execute("edit.copy", &json!({})).unwrap();
+        let offset = bounds(&s, copied).origin() - bounds(&s, copied).union(bounds(&s, other)).origin();
+        s.set_selection(vec![frame]);
+        let out = s.execute("edit.paste", &json!({"x": at - offset.x, "y": at - offset.y})).unwrap();
+        let pasted = id_of(&out["ids"][0]).unwrap();
+        assert_eq!(parent_of(&s, pasted), if shows { Some(frame) } else { s.page().ok() }, "at {at}, beside {with}");
+    }
+}
+
 /// However little of a copy shows, it stays in the frame.
 #[test]
 fn a_copy_that_shows_a_little_stays_in_the_frame() {
@@ -625,5 +648,140 @@ fn a_copy_that_shows_a_little_stays_in_the_frame() {
             let expected = if shows { Some(group) } else { s.page().ok() };
             assert_eq!(parent_of(&s, id_of(&out["ids"][0]).unwrap()), expected, "at {x}, turned by {turn}");
         }
+    }
+}
+
+/// A repeat draws the copy again where the frames round it can show it.
+#[test]
+fn a_copy_joins_when_a_repeat_shows_it() {
+    // The copy pastes 300 right of the photo: how far left the repeat draws it, whether the mask is
+    // in the repeated group too, and whether another group repeats that one far away.
+    for (left, mask_repeats, shows) in [(300.0, false, true), (100.0, false, false), (300.0, true, false)] {
+        for repeated_again in [false, true] {
+            let mut s = sess();
+            let mask = id(&s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+            let photo = rect(&mut s, None, 40.0, 40.0);
+            let (width, other) = (bounds(&s, photo).width(), if mask_repeats { mask } else { photo });
+            s.execute(
+                if mask_repeats { "object.mask" } else { "object.group" },
+                &json!({"ids": if mask_repeats { vec![mask, photo] } else { vec![photo] }}),
+            )
+            .unwrap();
+            let group = parent_of(&s, photo).unwrap();
+            // The group ends round the photo and the copy, or round its mask.
+            let box_width = if mask_repeats { bounds(&s, other).width() } else { 300.0 + width };
+            let repeat = |by: f64, box_width: f64| json!({"repeat": {"kind": "horizontal", "count": 2, "offset": by - box_width}});
+            s.execute("node.set", &json!({"id": group, "props": repeat(-left, box_width)})).unwrap();
+            let mut inside = group;
+            if repeated_again {
+                s.execute("object.group", &json!({"ids": [group]})).unwrap();
+                inside = parent_of(&s, group).unwrap();
+                s.execute("node.set", &json!({"id": inside, "props": {"repeat": {"kind": "vertical", "count": 3, "offset": 5000}}})).unwrap();
+            }
+            if !mask_repeats {
+                s.execute("object.mask", &json!({"ids": [mask, inside]})).unwrap();
+            }
+            let copied = rect(&mut s, None, 700.0, 700.0);
+            let case = format!("{left} left, mask in it {mask_repeats}, repeated again {repeated_again}");
+            assert_eq!(joins(&mut s, vec![copied], photo, &json!({"x": 340, "y": 40})), shows, "{case}");
+        }
+    }
+}
+
+/// A mask that shows a sliver of the copy is enough, along either edge.
+#[test]
+fn a_sliver_in_a_mask_counts() {
+    for (x, y) in [(30.0, 1.0), (1.0, 30.0)] {
+        for (reach, shows) in [(0.05, true), (0.0, false)] {
+            let mut s = sess();
+            let mask = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+            let photo = rect(&mut s, None, 40.0, 40.0);
+            s.execute("object.mask", &json!({"ids": [mask, photo]})).unwrap();
+            let copied = rect(&mut s, None, 400.0, 400.0);
+            let at = |place: f64| if place == 1.0 { 100.0 - reach } else { place };
+            assert_eq!(joins(&mut s, vec![copied], photo, &json!({"x": at(x), "y": at(y)})), shows, "{reach} in, at {x}, {y}");
+        }
+    }
+}
+
+/// A copy flush against a mask doesn't show, even where rounding leaves them a hair apart.
+#[test]
+fn a_copy_flush_against_a_mask_goes_to_the_page() {
+    let mut s = sess();
+    let mask = id(&s.execute("shape.rectangle", &json!({"x": 39.9, "y": 0, "width": 198.3, "height": 100})).unwrap());
+    let photo = rect(&mut s, None, 60.0, 40.0);
+    s.execute("object.mask", &json!({"ids": [mask, photo]})).unwrap();
+    let copied = rect(&mut s, None, 400.0, 400.0);
+    assert!(bounds(&s, mask).x1 > 238.2);
+    assert!(!joins(&mut s, vec![copied], photo, &json!({"x": 238.2, "y": 40})));
+}
+
+/// A straight line has no height or no width, and still pastes in place where the view shows it.
+#[test]
+fn a_line_in_view_pastes_in_place() {
+    for (wrap, turn) in [("object.group", 0.0), ("object.group", 90.0), ("object.mask", 0.0), ("object.mask", 90.0)] {
+        for (view, stays) in [((0.0, 0.0), true), ((100.0, 100.0), true), ((9000.0, 9000.0), false)] {
+            let mut s = sess();
+            let below = rect(&mut s, None, -100.0, -100.0);
+            s.execute("node.set", &json!({"id": below, "props": {"width": 300, "height": 300}})).unwrap();
+            let line = id(&s.execute("shape.line", &json!({"x": 20, "y": 30, "width": 60})).unwrap());
+            s.execute("node.set", &json!({"id": line, "props": {"rotation": turn}})).unwrap();
+            let was = bounds(&s, line);
+            assert!(was.width().min(was.height()) < 1e-6, "{was:?}");
+            s.execute(wrap, &json!({"ids": [below, line]})).unwrap();
+            let v = &mut s.ds_mut().unwrap().view;
+            (v.cx, v.cy) = view;
+            s.set_selection(vec![line]);
+            s.execute("edit.copy", &json!({})).unwrap();
+            let out = s.execute("edit.paste", &json!({})).unwrap();
+            let pasted = id_of(&out["ids"][0]).unwrap();
+            let case = format!("{wrap}, turned {turn}, the view at {view:?}");
+            assert_eq!((bounds(&s, pasted).origin() - was.origin()).hypot() < 1e-6, stays, "{case}");
+            assert!(!stays || parent_of(&s, pasted) == parent_of(&s, line), "{case}");
+        }
+    }
+}
+
+/// A copy counts by the part a mask leaves of it, however long the copy is.
+#[test]
+fn a_long_copy_counts_by_what_the_mask_leaves() {
+    let sizes = [(1_000_000.0, 40.0), (1_000_000.0, 1.0), (40.0, 40.0)];
+    let cases = sizes.iter().flat_map(|size| [(size, 99.0, true), (size, 101.0, false)]);
+    for ((length, height), y, shows) in cases {
+        let mut s = sess();
+        let mask = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 1, "height": 100})).unwrap());
+        let photo = rect(&mut s, None, 0.0, 0.0);
+        s.execute("object.mask", &json!({"ids": [mask, photo]})).unwrap();
+        let long = json!({"x": -length / 2.0, "y": y, "width": length, "height": height});
+        let long = id(&s.execute("shape.rectangle", &long).unwrap());
+        assert_eq!(joins(&mut s, vec![long], photo, &json!({})), shows, "{length} by {height} at {y}");
+    }
+}
+
+/// A copied main pastes as an instance of what it is now, not of what it was when copied.
+#[test]
+fn a_copied_main_counts_as_the_instance_it_pastes() {
+    for (then, now, shows) in [(0.0, 20.0, true), (20.0, 0.0, false)] {
+        let mut s = sess();
+        let frame = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+        s.execute("node.set", &json!({"id": frame, "props": {"clip": true, "cornerRadius": 50}})).unwrap();
+        let beside = rect(&mut s, Some(frame), 40.0, 40.0);
+        let inside = rect(&mut s, None, 400.0, 400.0);
+        s.execute("component.create", &json!({"ids": [inside]})).unwrap();
+        let main = parent_of(&s, inside).filter(|p| Some(*p) != s.page().ok()).unwrap_or(inside);
+        s.execute("node.set", &json!({"id": main, "props": {"clip": false}})).unwrap();
+        let stroke = |s: &mut Session, weight: f64| {
+            let strokes = if weight > 0.0 { json!(["#000000"]) } else { json!([]) };
+            s.execute("node.set", &json!({"id": inside, "props": {"strokes": strokes, "strokeWeight": weight, "strokeAlign": "center"}})).unwrap();
+        };
+        stroke(&mut s, then);
+        s.set_selection(vec![main]);
+        s.execute("edit.copy", &json!({})).unwrap();
+        stroke(&mut s, now);
+        s.set_selection(vec![beside]);
+        let out = s.execute("edit.paste", &json!({"x": 90, "y": 90})).unwrap();
+        let pasted = id_of(&out["ids"][0]).unwrap();
+        assert!(matches!(s.doc().unwrap().node(pasted).unwrap().kind, NodeKind::Instance { .. }));
+        assert_eq!(parent_of(&s, pasted) == Some(frame), shows, "a stroke of {then} when copied, {now} now");
     }
 }
