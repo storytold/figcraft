@@ -387,3 +387,184 @@ fn scrolling_sideways_keeps_dragged_widths() {
     }
     assert!(scrolled, "the wheel never moved the table sideways");
 }
+
+#[test]
+fn grab_bag_keeps_all_contributor_links_tab_reachable_and_offscreen_accessible() {
+    use egui::accesskit::{Action, ActionRequest, Role, TreeId};
+
+    let list = people(90);
+    let ordered = sorted(&list, NameMode::Username, SortKey::FirstCommit, true);
+    let expected_names: Vec<String> = ordered.iter().map(|c| c.name(NameMode::Username)).collect();
+
+    let mut u = Ui::new();
+    u.ctx.enable_accesskit();
+    u.set_view(View { table: false, ..View::default() });
+    let mut run_full = |events: Vec<Event>| {
+        u.time += 0.25;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(ABOUT_WIDTH + 40.0, 600.0))),
+            time: Some(u.time),
+            events,
+            ..Default::default()
+        };
+        let mut out = u.ctx.run_ui(input, |ui| {
+            // A narrow list puts the middle contributor rows well below the 320 pt scroll area.
+            ui.set_max_width(160.0);
+            contributors_in(ui, &list, 1);
+        });
+        out.textures_delta.clear();
+        out
+    };
+    let mut out = run_full(vec![]);
+    for _ in 0..2 {
+        out = run_full(vec![]);
+    }
+    let shapes = crate::live_tests::flat(&out.shapes);
+    let mut tree = out.platform_output.accesskit_update.expect("AccessKit tree");
+
+    for name in &expected_names {
+        assert!(tree.nodes.iter().any(|(_, n)| n.role() == Role::Link && n.label() == Some(name.as_str())), "missing contributor link: {name}");
+    }
+
+    // Verify an offscreen contributor (well below the 320 pt viewport) is unpainted yet individually activatable via AccessKit.
+    let offscreen = ordered[ordered.len() * 3 / 4];
+    let offscreen_name = offscreen.name(NameMode::Username);
+    assert!(!crate::live_tests::has_text(&shapes, &offscreen_name), "offscreen contributor must stay unpainted");
+    let (offscreen_id, _) =
+        tree.nodes.iter().find(|(_, n)| n.role() == Role::Link && n.label() == Some(offscreen_name.as_str())).expect("offscreen contributor link");
+    let click_out = run_full(vec![Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: *offscreen_id,
+        data: None,
+    })]);
+    let opened_urls: Vec<String> = click_out
+        .platform_output
+        .commands
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            egui::OutputCommand::OpenUrl(open) => Some(open.url),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opened_urls, [format!("https://github.com/{}", offscreen.login)], "AccessKit click must activate the offscreen contributor link");
+
+    // Focus the first contributor link and Tab all the way to the last contributor link.
+    let (first_id, _) =
+        tree.nodes.iter().find(|(_, n)| n.role() == Role::Link && n.label() == Some(expected_names[0].as_str())).expect("first contributor link");
+    run_full(vec![Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Focus,
+        target_tree: TreeId::ROOT,
+        target_node: *first_id,
+        data: None,
+    })]);
+    tree = run_full(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+    let focused_name = |t: &egui::accesskit::TreeUpdate| {
+        t.nodes.iter().find(|(id, _)| *id == t.focus).and_then(|(_, n)| (n.role() == Role::Link).then(|| n.label().map(str::to_owned)).flatten())
+    };
+    assert_eq!(focused_name(&tree).as_deref(), Some(expected_names[0].as_str()));
+
+    let tab = |shift: bool| {
+        let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+        vec![
+            Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers },
+            Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers },
+        ]
+    };
+
+    let mut forward = vec![expected_names[0].clone()];
+    for _ in 1..expected_names.len() {
+        run_full(tab(false));
+        tree = run_full(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let name = focused_name(&tree).expect("Tab stayed on a contributor link");
+        forward.push(name);
+    }
+    assert_eq!(forward, expected_names, "Tab must traverse every contributor link in order");
+
+    // Shift+Tab traverses all the way back to the first contributor link.
+    let mut backward = vec![forward.last().unwrap().clone()];
+    for _ in 1..expected_names.len() {
+        run_full(tab(true));
+        tree = run_full(vec![]).platform_output.accesskit_update.expect("AccessKit tree");
+        let name = focused_name(&tree).expect("Shift+Tab stayed on a contributor link");
+        backward.push(name);
+    }
+    backward.reverse();
+    assert_eq!(backward, expected_names, "Shift+Tab must traverse every contributor link back to the first");
+}
+
+#[test]
+fn grab_bag_virtualized_without_accesskit_tabs_every_link() {
+    let list = people(90);
+    let ordered = sorted(&list, NameMode::Username, SortKey::FirstCommit, true);
+    let first_name = ordered[0].name(NameMode::Username);
+    let offscreen_name = ordered[ordered.len() * 3 / 4].name(NameMode::Username);
+    let last_name = ordered.last().unwrap().name(NameMode::Username);
+
+    let mut u = Ui::new();
+    u.set_view(View { table: false, ..View::default() });
+    let mut run = |events: Vec<Event>| {
+        u.time += 0.25;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(ABOUT_WIDTH + 40.0, 600.0))),
+            time: Some(u.time),
+            events,
+            ..Default::default()
+        };
+        let mut out = u.ctx.run_ui(input, |ui| {
+            ui.set_max_width(160.0);
+            contributors_in(ui, &list, 1);
+        });
+        out.textures_delta.clear();
+        crate::live_tests::flat(&out.shapes)
+    };
+    let mut shapes = run(vec![]);
+    for _ in 0..2 {
+        shapes = run(vec![]);
+    }
+    assert!(!crate::live_tests::has_text(&shapes, &offscreen_name), "offscreen contributor must be virtualized when AccessKit is off");
+
+    let first_pos = crate::live_tests::text_center(&shapes, &first_name);
+    let candidates: Vec<egui::Id> = u.ctx.memory(|m| m.focus_candidates().iter().map(|c| c.id).collect());
+    let first_id = candidates
+        .into_iter()
+        .filter_map(|id| u.ctx.read_response(id).filter(|r| r.rect.contains(first_pos)).map(|r| (id, r.rect.area())))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, _)| id)
+        .expect("first contributor candidate");
+    u.ctx.memory_mut(|m| m.request_focus(first_id));
+    run(vec![]);
+
+    let tab = |shift: bool| {
+        let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+        vec![
+            Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers },
+            Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers },
+        ]
+    };
+    let mut forward = vec![first_id];
+    for _ in 1..ordered.len() {
+        run(tab(false));
+        run(vec![]);
+        let focused = u.ctx.memory(|m| m.focused()).expect("Tab stayed on a contributor link");
+        assert!(!forward.contains(&focused), "Tab must reach distinct contributor links");
+        forward.push(focused);
+    }
+    assert_eq!(forward.len(), ordered.len());
+    let _ = run(vec![]);
+    shapes = run(vec![]);
+    assert!(
+        crate::live_tests::has_text(&shapes, &last_name),
+        "last contributor {last_name:?} must scroll into view; visible texts: {:?}",
+        crate::live_tests::texts(&shapes).into_iter().map(|(t, _, _)| t).collect::<Vec<_>>()
+    );
+
+    let mut backward = vec![*forward.last().unwrap()];
+    for _ in 1..ordered.len() {
+        run(tab(true));
+        run(vec![]);
+        backward.push(u.ctx.memory(|m| m.focused()).expect("Shift+Tab stayed on a contributor link"));
+    }
+    backward.reverse();
+    assert_eq!(backward, forward, "Shift+Tab must revisit every virtualized contributor link in reverse");
+}

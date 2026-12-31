@@ -10,6 +10,7 @@
 //! colour variables to bind (this file's, then each enabled library's).
 //! Opened from a Selection colors row ([`open_for_colors`]) it acts on that row's paints instead.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_color::{Paint, PaintKind};
 use figcraft_doc::{
@@ -604,7 +605,7 @@ fn menu_button(ui: &mut Ui, label: &str) -> Response {
 /// A dim caption on the popover, at its start edge.
 fn caption(ui: &mut Ui, text: &str) {
     let t = Tokens::get(ui.ctx());
-    widgets::at_start(ui, |ui| ui.label(egui::RichText::new(text).font(regular(10.0)).color(t.menu_dim)));
+    widgets::at_start(ui, |ui| ui.caption(egui::RichText::new(text).font(regular(10.0)).color(t.menu_dim)));
 }
 
 /// The folder part of a style name ("Brand/Blue/500" → "Brand/Blue"), empty at the top level.
@@ -1465,7 +1466,7 @@ fn font_family_menu(ui: &Ui, doc: &Document, id: &str, def: &TextStyle, family_r
             crate::variable_ui::open_style(ui, id, "fontFamily", VariableType::String, family_resp.rect.left_bottom());
             ui.close();
         } else {
-            ui.separator();
+            ui.rule();
         }
         picked
     };
@@ -1489,7 +1490,7 @@ fn font_style_menu(id: &str, def: &TextStyle, style_resp: &Response, out: &mut F
             ui.close();
             return;
         }
-        ui.separator();
+        ui.rule();
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
             for s in figcraft_text::family_styles(&def.font_family) {
                 let mark = if def.font_style == s { "✓ " } else { "   " };

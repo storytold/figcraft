@@ -2,6 +2,7 @@
 //! connector style; boards hide the Design panel until asked for), and the swatches it and the
 //! board tools' flyouts share.
 
+use crate::controls::EditorUi as _;
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_doc::{
     BOARD_COLORS, BoardItem, BoardShape, CodeLanguage, NodeId, NodeKind, Routing, StackLayout, Stamp, Sticker, StrokeCap, TapePattern,
@@ -672,7 +673,7 @@ fn tape_part(app: &mut FigApp, ui: &mut Ui, pattern: TapePattern, ids: &[NodeId]
                 ui.close();
             }
         }
-        ui.separator();
+        ui.rule();
         if crate::right::menu_check(ui, pattern == TapePattern::Image, tr("Image…"), "") {
             let ids = ids.to_vec();
             app.pick_file(tr("Choose image"), &crate::colorpicker::IMAGE_FILES, true, move |app, file| {
@@ -702,7 +703,7 @@ fn mind_part(app: &mut FigApp, ui: &mut Ui, sides: MindSides, at: Pos2, t: &Toke
                 ui.close();
             }
         }
-        ui.separator();
+        ui.rule();
         // The map's outline is a section of the board's side panel.
         if crate::right::menu_check(ui, app.ui.board_panel, tr("Outline"), "") {
             app.run("view.design", json!({}));
@@ -750,7 +751,7 @@ fn stack_part(app: &mut FigApp, ui: &mut Ui, layout: StackLayout, at: Pos2, t: &
                 ui.close();
             }
         }
-        ui.separator();
+        ui.rule();
         if crate::right::menu_check(ui, false, tr("Spread into a grid"), "") {
             app.run("board.spreadStack", json!({}));
             ui.close();
@@ -764,7 +765,7 @@ fn stack_part(app: &mut FigApp, ui: &mut Ui, layout: StackLayout, at: Pos2, t: &
 fn mind_image_items(app: &mut FigApp, ui: &mut Ui) {
     let Some(node) = figcraft_engine::board::mind_node_target(&app.session) else { return };
     let has = app.session.doc().is_ok_and(|d| figcraft_engine::board::mind_has_image(d, node));
-    ui.separator();
+    ui.rule();
     if crate::right::menu_check(ui, false, tr("Image…"), "") {
         app.pick_file(tr("Choose image"), &crate::colorpicker::IMAGE_FILES, true, move |app, file| {
             let mut params = json!({"id": node});
@@ -914,7 +915,7 @@ fn style_menu(app: &mut FigApp, ui: &mut Ui, t: &Tokens, at: Pos2, line: &Line) 
                 ui.close();
             }
         }
-        ui.separator();
+        ui.rule();
         for w in WEIGHTS {
             if crate::right::menu_item_with(ui, &format!("{} {w}", tr("Stroke weight")), "", 48.0, art(false, w)) {
                 app.set_props(&ids, json!({"strokeWeight": w}));
@@ -997,8 +998,8 @@ pub(crate) fn grid_spacing(zoom: f64, base: f64, major: u32, min_gap: f64) -> Op
 pub(crate) fn grid_settings(app: &mut FigApp, ui: &mut Ui) {
     let g = app.session.prefs.board_grid.clone().sanitized();
     let mut set = None;
-    ui.horizontal(|ui| {
-        ui.label(tr("Board grid"));
+    ui.horizontal_wrapped(|ui| {
+        ui.caption(tr("Board grid"));
         let styles = [
             (GridStyle::Dots, tr_noop("Dots")),
             (GridStyle::Lines, tr_noop("Lines")),
@@ -1006,40 +1007,66 @@ pub(crate) fn grid_settings(app: &mut FigApp, ui: &mut Ui) {
             (GridStyle::None, tr_noop("None")),
         ];
         for (style, label) in styles {
-            if ui.selectable_label(g.style == style, tr(label)).clicked() {
+            if ui.choice(g.style == style, tr(label)).clicked() {
                 set = Some(json!({"style": style.id()}));
             }
         }
     });
     if g.style != GridStyle::None {
-        ui.horizontal(|ui| {
-            let (mut spacing, mut major) = (g.spacing, g.major);
-            ui.label(tr("Spacing"));
+        let narrow = ui.available_width() < 340.0;
+        let (mut spacing, mut major) = (g.spacing, g.major);
+        let draw_spacing = |ui: &mut Ui, spacing: &mut f64, set: &mut Option<serde_json::Value>| {
+            ui.caption(tr("Spacing"));
             let (lo, hi) = figcraft_engine::board_grid::SPACING;
-            if ui.add(egui::DragValue::new(&mut spacing).range(lo..=hi)).changed() {
-                set = Some(json!({"spacing": spacing}));
+            if crate::controls::number(ui, tr("Spacing"), spacing, lo..=hi, 1.0).changed() {
+                *set = Some(json!({"spacing": *spacing}));
             }
+        };
+        let draw_major = |ui: &mut Ui, major: &mut u32, set: &mut Option<serde_json::Value>| {
+            ui.caption(tr("Strong line every"));
+            let (lo, hi) = figcraft_engine::board_grid::MAJOR;
+            if crate::controls::number(ui, tr("Strong line every"), major, lo..=hi, 0.25).changed() {
+                *set = Some(json!({"major": *major}));
+            }
+        };
+        if narrow {
+            ui.horizontal_wrapped(|ui| draw_spacing(ui, &mut spacing, &mut set));
             if g.style == GridStyle::Graph {
-                ui.label(tr("Strong line every"));
-                let (lo, hi) = figcraft_engine::board_grid::MAJOR;
-                if ui.add(egui::DragValue::new(&mut major).range(lo..=hi)).changed() {
-                    set = Some(json!({"major": major}));
+                ui.horizontal_wrapped(|ui| draw_major(ui, &mut major, &mut set));
+            }
+        } else {
+            ui.horizontal(|ui| {
+                draw_spacing(ui, &mut spacing, &mut set);
+                if g.style == GridStyle::Graph {
+                    draw_major(ui, &mut major, &mut set);
                 }
-            }
-        });
-        ui.horizontal(|ui| {
-            let (mut size, mut contrast) = (g.size, g.contrast);
-            ui.label(tr("Size"));
+            });
+        }
+        let (mut size, mut contrast) = (g.size, g.contrast);
+        let draw_size = |ui: &mut Ui, size: &mut f64, set: &mut Option<serde_json::Value>| {
+            ui.caption(tr("Size"));
             let (lo, hi) = figcraft_engine::board_grid::SIZE;
-            if ui.add(egui::Slider::new(&mut size, lo..=hi).max_decimals(2)).changed() {
-                set = Some(json!({"size": size}));
+            if crate::controls::slider(ui, tr("Size"), size, lo..=hi).changed() {
+                *set = Some(json!({"size": *size}));
             }
-            ui.label(tr("Contrast"));
+        };
+        let draw_contrast = |ui: &mut Ui, contrast: &mut f64, set: &mut Option<serde_json::Value>| {
+            ui.caption(tr("Contrast"));
             let (lo, hi) = figcraft_engine::board_grid::CONTRAST;
-            if ui.add(egui::Slider::new(&mut contrast, lo..=hi).max_decimals(2)).changed() {
-                set = Some(json!({"contrast": contrast}));
+            if crate::controls::slider(ui, tr("Contrast"), contrast, lo..=hi).changed() {
+                *set = Some(json!({"contrast": *contrast}));
             }
-        });
+        };
+        let narrow_sliders = ui.available_width() < 410.0;
+        if narrow_sliders {
+            ui.horizontal_wrapped(|ui| draw_size(ui, &mut size, &mut set));
+            ui.horizontal_wrapped(|ui| draw_contrast(ui, &mut contrast, &mut set));
+        } else {
+            ui.horizontal(|ui| {
+                draw_size(ui, &mut size, &mut set);
+                draw_contrast(ui, &mut contrast, &mut set);
+            });
+        }
         if g != Default::default() && crate::widgets::button(ui, tr("Reset grid"), false, true).clicked() {
             set = Some(json!({"reset": true}));
         }

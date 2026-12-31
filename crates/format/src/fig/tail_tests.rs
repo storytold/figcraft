@@ -784,6 +784,113 @@ fn vectors_import_as_editable_networks() {
     assert!(warnings.iter().any(|w| w.contains("dashed or variable-width strokes render with the layer join")), "{warnings:?}");
 }
 
+// The same synthetic square travels as a shared network, or inline with a painted region.
+fn segment_canvas(override_fields: Vec<(&'static str, Kv<'static>)>, inline: bool) -> Vec<u8> {
+    let mut message = tail_message();
+    let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+    let wave = nodes.iter_mut().find(|node| node.get("name").and_then(Kv::str) == Some("Wave")).unwrap();
+    let Kv::Object(fields) = wave else { panic!() };
+    fields.extend([("strokePaints", arr(vec![solid(0.0, 0.0, 1.0)])), ("strokeWeight", f(2.0))]);
+    let data = field_mut(wave, "vectorData").unwrap();
+    let Kv::Array(styles) = field_mut(data, "styleOverrideTable").unwrap() else { panic!() };
+    let mut row = vec![("styleID", u(4))];
+    row.extend(override_fields);
+    styles.push(o(row));
+    let mut network = network::decode(&square_blob()).unwrap();
+    network.segments[0].style = 4;
+    if inline {
+        let Kv::Object(fields) = &mut styles[0] else { panic!() };
+        fields.push(("fillPaints", arr(vec![solid(1.0, 0.0, 0.0)])));
+        network.regions[0].style = 1;
+    }
+    let Kv::Array(blobs) = field_mut(&mut message, "blobs").unwrap() else { panic!() };
+    *field_mut(&mut blobs[1], "bytes").unwrap() = Kv::Bytes(network::encode(&network));
+    let schema = Schema::parse(
+        &SCHEMA
+            .replace("StyleId styleIdForFill", "StyleId styleIdForFill, StyleId styleIdForStrokeFill")
+            .replace("VariableDataMap parameterConsumptionMap", "VariableDataMap parameterConsumptionMap, VariableDataMap variableConsumptionMap")
+            .replace("enum VariableField MISSING VISIBLE TEXT_DATA", "enum VariableField MISSING VISIBLE TEXT_DATA STROKE_WEIGHT"),
+    )
+    .unwrap();
+    canvas(&schema, &message)
+}
+
+#[test]
+fn segment_stroke_warns_instead_of_freezing_a_cached_variable_weight() {
+    for (field, bound) in [("STROKE_WEIGHT", true), ("VISIBLE", false)] {
+        let entry = o(vec![("variableData", alias_data(41)), ("variableField", e(field))]);
+        let fields = vec![
+            ("variableConsumptionMap", o(vec![("entries", arr(vec![entry]))])),
+            ("strokePaints", arr(vec![solid(1.0, 0.0, 0.0)])),
+            ("strokeWeight", f(6.0)),
+        ];
+        let (doc, warnings) = import(&segment_canvas(fields, false), "Weight alias").unwrap();
+        let stroke = network_of(&doc, "Wave").segments[0].stroke;
+        assert_eq!(stroke.is_none(), bound, "{field}");
+        assert_eq!(warnings.iter().any(|w| w.contains("vector segments") && w.contains("Wave")), bound, "{field}: {warnings:?}");
+    }
+}
+
+#[test]
+fn segment_stroke_with_an_explicitly_detached_paint_keeps_the_solid() {
+    // The no-style GUID emitted by the layer writer for a detached link.
+    let clear = o(vec![("sessionID", u(u32::MAX.into())), ("localID", u(u32::MAX.into()))]);
+    let fields = vec![("styleIdForStrokeFill", o(vec![("guid", clear)])), ("strokePaints", arr(vec![solid(1.0, 0.0, 0.0)]))];
+    let (doc, warnings) = import(&segment_canvas(fields, false), "Detached").unwrap();
+    let ink = network_of(&doc, "Wave").segments[0].stroke.unwrap().color.unwrap();
+    assert_eq!(ink.to_hex(), "FF0000");
+    assert!(!warnings.iter().any(|w| w.contains("vector segments") && w.contains("Wave")), "{warnings:?}");
+}
+
+#[test]
+fn segment_stroke_with_a_linked_paint_and_cached_solid_inherits_and_warns() {
+    let fields = vec![("styleIdForStrokeFill", o(vec![("guid", g(52))])), ("strokePaints", arr(vec![solid(1.0, 0.0, 0.0)]))];
+    let (doc, warnings) = import(&segment_canvas(fields, false), "Linked").unwrap();
+    assert!(network_of(&doc, "Wave").segments[0].stroke.is_none());
+    assert!(warnings.iter().any(|w| w.contains("vector segments") && w.contains("Wave")), "{warnings:?}");
+}
+
+#[test]
+fn segment_stroke_keeps_the_curve_editable_and_the_other_edges_inherited() {
+    for inline in [false, true] {
+        let bytes = segment_canvas(vec![("strokePaints", arr(vec![solid(0.0, 1.0, 0.0)])), ("strokeWeight", f(6.0))], inline);
+        let (doc, warnings) = import(&bytes, "Tail").unwrap();
+        assert!(!warnings.iter().any(|w| w.contains("vector segments")), "{warnings:?}");
+        let net = network_of(&doc, "Wave");
+        assert_eq!((net.vertices.len(), net.segments.len(), net.regions.len()), (4, 4, 1));
+        assert!(!net.segments[0].is_straight());
+        assert_eq!(net.regions[0].fills.is_some(), inline);
+        let layer = named(&doc, "Wave");
+        assert!(layer.strokes[0].solid_color().unwrap().b > 0.9);
+        let edge = net.segments[0].stroke.unwrap();
+        assert!(edge.color.is_some_and(|c| c.g > 0.9 && c.b < 0.1));
+        assert!(edge.weight.is_some_and(|w| w > layer.stroke.weight));
+        assert!(net.segments[1..].iter().all(|s| s.stroke.is_none()));
+        let native = crate::save_bytes(&doc, None).unwrap();
+        let (reopened, _) = crate::load_bytes(&native).unwrap();
+        assert_eq!(network_of(&reopened, "Wave").segments, net.segments);
+        let (saved, _) = crate::fig::export::export(&doc, None).unwrap();
+        let (again, _) = import(&saved, "Again").unwrap();
+        let restored = network_of(&again, "Wave");
+        assert_eq!(restored.segments[0].stroke, Some(edge));
+        assert!(restored.segments[1..].iter().all(|s| s.stroke.is_none()));
+    }
+}
+
+#[test]
+fn segment_stroke_distinguishes_inherited_empty_and_unrepresentable_paints() {
+    let (doc, _) = import(&segment_canvas(vec![("strokeWeight", f(5.0))], false), "Weight").unwrap();
+    let edge = network_of(&doc, "Wave").segments[0].stroke.unwrap();
+    assert!(edge.color.is_none() && edge.weight.is_some());
+    let (doc, _) = import(&segment_canvas(vec![("strokePaints", arr(vec![]))], false), "Empty").unwrap();
+    let edge = network_of(&doc, "Wave").segments[0].stroke.unwrap();
+    assert!(edge.color.is_some_and(|c| c.a == 0.0));
+    let stack = arr(vec![solid(1.0, 0.0, 0.0), solid(0.0, 1.0, 0.0)]);
+    let (doc, warnings) = import(&segment_canvas(vec![("strokePaints", stack)], false), "Stack").unwrap();
+    assert!(network_of(&doc, "Wave").segments[0].stroke.is_none());
+    assert!(warnings.iter().any(|w| w.contains("vector segments") && w.contains("Wave")), "{warnings:?}");
+}
+
 #[test]
 fn per_segment_stroke_styles_are_reported() {
     let styled_import = |segment_style: u32| {
@@ -805,13 +912,15 @@ fn per_segment_stroke_styles_are_reported() {
     assert!(!plain.iter().any(|w| w.contains("vector segments")), "{plain:?}");
     let uninterpreted = |w: &String| w.contains("style settings of some vector segments aren't supported; those segments use the layer's stroke");
     let missing = |w: &String| w.contains("some vector segments refer to style settings missing from the file; they use the layer's stroke");
-    // Style 1 has a row in the layer's override table; its contents are not applied.
+    // Style 1 contains point settings only, with no usable stroke for a segment.
     let known = styled_import(1);
     assert_eq!(known.iter().filter(|w| uninterpreted(w)).count(), 1, "{known:?}");
+    assert!(known.iter().any(|w| uninterpreted(w) && w.contains("Wave")), "{known:?}");
     assert!(!known.iter().any(missing), "{known:?}");
     // Style 7 names no row at all.
     let unknown = styled_import(7);
     assert_eq!(unknown.iter().filter(|w| missing(w)).count(), 1, "{unknown:?}");
+    assert!(unknown.iter().any(|w| missing(w) && w.contains("Wave")), "{unknown:?}");
     assert!(!unknown.iter().any(uninterpreted), "{unknown:?}");
 }
 

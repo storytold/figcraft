@@ -8,6 +8,7 @@
 //! (once a drag or a text preview is over), so bound layers leave it. It opens from the Design
 //! panel with nothing selected.
 
+use crate::controls::EditorUi as _;
 use std::sync::{Arc, Weak};
 
 use egui::{Align2, Id, RichText, Sense, pos2, vec2};
@@ -79,6 +80,8 @@ impl Row {
 /// The window's state.
 pub struct Shown {
     pub rows: Vec<Row>,
+    /// Cached `left_by_apply_all` flags matching `rows`, recomputed only when the list changes.
+    left: Vec<bool>,
     /// The file, page and version listed: another one lists again.
     uid: u64,
     page: Option<NodeId>,
@@ -92,7 +95,7 @@ pub struct Shown {
 
 /// Open the window on the page in front (it lists on its first frame).
 pub fn open(app: &mut FigApp) {
-    app.ui.check_designs = Some(Shown { rows: Vec::new(), uid: 0, page: None, listed: Weak::new(), stale: false, focus: true });
+    app.ui.check_designs = Some(Shown { rows: Vec::new(), left: Vec::new(), uid: 0, page: None, listed: Weak::new(), stale: false, focus: true });
 }
 
 /// Ask `variable.suggest` again when the file in front, its page or its version changed since the
@@ -125,6 +128,7 @@ fn list_when_changed(app: &mut FigApp) {
             shown.stale = true;
             if !same_view {
                 shown.rows.clear();
+                shown.left.clear();
                 shown.listed = Weak::new();
             }
         }
@@ -138,6 +142,7 @@ fn list_when_changed(app: &mut FigApp) {
     if same_file {
         keep_picks(&shown.rows, &mut rows);
     }
+    shown.left = compute_left(&rows);
     shown.rows = rows;
     shown.stale = false;
     (shown.uid, shown.page, shown.listed) = (uid, page, listed);
@@ -159,10 +164,13 @@ pub(crate) fn keep_picks(before: &[Row], rows: &mut [Row]) {
 /// bindings.
 const TEXT_STYLE_SETS: [&str; 3] = ["fontSize", "lineHeight", "letterSpacing"];
 
-/// Whether `r` is the text style row of a layer that also has a row for a value the style sets:
-/// Apply to all binds those variables and leaves the style, so no binding it makes is dropped.
-fn left_by_apply_all(rows: &[Row], r: &Row) -> bool {
-    r.property == "textStyle" && rows.iter().any(|o| o.node == r.node && TEXT_STYLE_SETS.contains(&o.property.as_str()))
+/// For each row, whether it is the text style row of a layer that also has a row for a value the
+/// style sets: Apply to all binds those variables and leaves the style, so no binding it makes is
+/// dropped.
+fn compute_left(rows: &[Row]) -> Vec<bool> {
+    let variable_nodes: std::collections::HashSet<u64> =
+        rows.iter().filter(|r| TEXT_STYLE_SETS.contains(&r.property.as_str())).map(|r| r.node).collect();
+    rows.iter().map(|r| r.property == "textStyle" && variable_nodes.contains(&r.node)).collect()
 }
 
 /// What the user did in the window this frame.
@@ -194,7 +202,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             return;
         }
         Act::Apply(i) => shown.rows.get(i).map(Row::step).into_iter().collect(),
-        Act::All => shown.rows.iter().filter(|r| !left_by_apply_all(&shown.rows, r)).map(Row::step).collect(),
+        Act::All => shown.rows.iter().enumerate().filter(|(i, _)| !shown.left.get(*i).copied().unwrap_or(false)).map(|(_, r)| r.step()).collect(),
     };
     apply(app, steps);
 }
@@ -215,32 +223,34 @@ fn apply(app: &mut FigApp, steps: Vec<Value>) {
 
 fn body(ui: &mut egui::Ui, t: &Tokens, shown: &mut Shown) -> Act {
     let mut act = Act::None;
-    ui.set_width(380.0);
+    ui.set_width(crate::dialogs::body_width(ui.ctx(), 380.0));
     let focus = std::mem::take(&mut shown.focus);
     if shown.stale {
-        ui.label(RichText::new(tr("Waiting for the edit to finish…")).color(t.text_secondary).font(regular(11.0)));
+        ui.caption(RichText::new(tr("Waiting for the edit to finish…")).color(t.text_secondary).font(regular(11.0)));
     }
     if shown.rows.is_empty() {
         if !shown.stale {
-            ui.add(egui::Label::new(tr("Nothing found: no hard-coded value on this page matches a variable or style.")).wrap());
+            ui.add(crate::controls::Caption::new(tr("Nothing found: no hard-coded value on this page matches a variable or style.")).wrap());
         }
     } else {
         let n = shown.rows.len();
         let intro = trf("Hard-coded values that match a variable or style: {n}", &[("n", &n)]);
-        ui.add(egui::Label::new(RichText::new(intro).color(t.text_secondary).font(regular(11.0))).wrap());
+        ui.add(crate::controls::Caption::new(RichText::new(intro).color(t.text_secondary).font(regular(11.0))).wrap());
         ui.add_space(6.0);
-        let left: Vec<bool> = shown.rows.iter().map(|r| left_by_apply_all(&shown.rows, r)).collect();
+        if shown.left.len() != shown.rows.len() {
+            shown.left = compute_left(&shown.rows);
+        }
         let enabled = !shown.stale;
         egui::ScrollArea::vertical().id_salt("check_designs").max_height(320.0).show(ui, |ui| {
             for (i, r) in shown.rows.iter_mut().enumerate() {
-                if ui.push_id((r.node, i), |ui| row(ui, t, r, enabled, left[i])).inner {
+                if ui.push_id((r.node, i), |ui| row(ui, t, r, enabled, shown.left[i])).inner {
                     act = Act::Apply(i);
                 }
             }
         });
     }
     ui.add_space(12.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let close = widgets::button(ui, tr("Close"), false, true);
         let all = widgets::button(ui, tr("Apply to all"), true, !shown.rows.is_empty() && !shown.stale);
         if focus {
@@ -258,29 +268,29 @@ fn body(ui: &mut egui::Ui, t: &Tokens, shown: &mut Shown) -> Act {
 
 /// One value: a swatch for a colour, the layer, the property and value, the match menu and Apply.
 /// `enabled`: Apply can run; `left`: Apply to all leaves this text style row (see
-/// [`left_by_apply_all`]), which it says. True when Apply was clicked.
+/// [`compute_left`]), which it says. True when Apply was clicked.
 fn row(ui: &mut egui::Ui, t: &Tokens, r: &mut Row, enabled: bool, left: bool) -> bool {
     let mut apply = false;
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-        if let Some(c) = r.value.as_str().and_then(Color::from_hex) {
-            widgets::paint_swatch(ui.painter(), rect, &Paint::solid(c));
-        }
-        let property = property_label(&r.property);
-        let value = value_text(&r.value);
+    let property = property_label(&r.property);
+    let value = value_text(&r.value);
+    let detail = format!("{property} · {value}");
+    let narrow = ui.available_width() < 280.0;
+    let draw_name = |ui: &mut egui::Ui, name: &str, width: f32| {
         ui.vertical(|ui| {
-            ui.set_width(150.0);
-            ui.add(egui::Label::new(RichText::new(&r.name).color(t.text)).truncate());
-            let detail = RichText::new(format!("{property} · {value}")).color(t.text_secondary).font(regular(11.0));
-            ui.add(egui::Label::new(detail).truncate());
+            ui.set_width(width);
+            ui.add(crate::controls::Caption::new(RichText::new(name).color(t.text)).truncate());
+            let detail = RichText::new(&detail).color(t.text_secondary).font(regular(11.0));
+            ui.add(crate::controls::Caption::new(detail).truncate());
         });
+    };
+    let draw_controls = |ui: &mut egui::Ui, r: &mut Row, apply: &mut bool| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let picked = match_label(r.picked());
             let button = widgets::button(ui, tr("Apply"), false, enabled);
             let name = trf("Apply {match} to {property} of {layer}", &[("match", &picked), ("property", &property), ("layer", &r.name)]);
             a11y::named_button(&button, &name);
-            apply = button.clicked();
-            let menu = widgets::dropdown(ui, &picked, ui.available_width().min(150.0), None);
+            *apply = button.clicked();
+            let menu = widgets::dropdown(ui, &picked, ui.available_width().clamp(48.0, 150.0), None);
             crate::right::menu_popup(&menu).show(|ui| {
                 for (i, m) in r.matches.iter().enumerate() {
                     if crate::right::menu_item(ui, &match_label(m), "") {
@@ -289,10 +299,30 @@ fn row(ui: &mut egui::Ui, t: &Tokens, r: &mut Row, enabled: bool, left: bool) ->
                 }
             });
         });
-    });
+    };
+    if narrow {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            if let Some(c) = r.value.as_str().and_then(Color::from_hex) {
+                widgets::paint_swatch(ui.painter(), rect, &Paint::solid(c));
+            }
+            draw_name(ui, &r.name, ui.available_width().max(0.0));
+        });
+        ui.horizontal(|ui| draw_controls(ui, r, &mut apply));
+    } else {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            if let Some(c) = r.value.as_str().and_then(Color::from_hex) {
+                widgets::paint_swatch(ui.painter(), rect, &Paint::solid(c));
+            }
+            let name_w = (ui.available_width() * 0.43).clamp(80.0, 150.0);
+            draw_name(ui, &r.name, name_w);
+            draw_controls(ui, r, &mut apply);
+        });
+    }
     if left {
         let note = tr("Apply to all binds this layer's variables and leaves this style, which would drop them.");
-        ui.add(egui::Label::new(RichText::new(note).color(t.text_tertiary).font(regular(11.0))).wrap());
+        ui.add(crate::controls::Caption::new(RichText::new(note).color(t.text_tertiary).font(regular(11.0))).wrap());
     }
     apply
 }

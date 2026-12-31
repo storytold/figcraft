@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use figcraft_color::{ImageScaleMode, Paint, PaintKind};
-use figcraft_doc::{Document, EffectKind, LetterSpacing, LineHeight, Node, NodeId, NodeKind, RegionPaintSpace, Sizing, TextAutoResize, TextStyle};
+use figcraft_doc::{
+    Document, EffectKind, LetterSpacing, LineHeight, Node, NodeId, NodeKind, RegionPaintSpace, Sizing, TextAutoResize, TextStyle, VectorNetwork,
+};
 use figcraft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 
@@ -579,8 +581,10 @@ pub(crate) fn scale_node_among(doc: &mut Document, id: NodeId, k: f64, growth: &
         }
         let spaces = paint_spaces(n);
         if let NodeKind::Vector { network } = &mut n.kind {
+            // Resizing the box alone uses `network.scale` and keeps radii and explicit edge weights.
             network.scale(k, k);
             network.vertices.iter_mut().for_each(|v| v.radius *= k);
+            scale_edge_weights(network, k);
         }
         scale_tiles(n, &spaces, k, growth);
         let cl = &mut n.child_layout;
@@ -691,14 +695,14 @@ pub(crate) fn scale_node_among(doc: &mut Document, id: NodeId, k: f64, growth: &
 }
 
 /// The paint spaces of a vector's regions.
-pub(crate) fn paint_spaces(n: &Node) -> Vec<Option<RegionPaintSpace>> {
+fn paint_spaces(n: &Node) -> Vec<Option<RegionPaintSpace>> {
     let NodeKind::Vector { network } = &n.kind else { return Vec::new() };
     network.regions.iter().map(|r| r.paint_space.clone()).collect()
 }
 
 /// Scale the tiles of layer `n`, whose outline is scaled already, by `k`. A region's paint space grew with the outline and
 /// what is painted in it too, so one that draws tiles with units of their own gets the units back that it `had`.
-pub(crate) fn scale_tiles(n: &mut Node, had: &[Option<RegionPaintSpace>], k: f64, growth: &Growth) {
+fn scale_tiles(n: &mut Node, had: &[Option<RegionPaintSpace>], k: f64, growth: &Growth) {
     // Tiles in document units: a tiled image's, and a pattern's when its source grows too.
     let has_own_units = |paint: &Paint| match &paint.kind {
         PaintKind::Image(img) => img.scale_mode == ImageScaleMode::Tile,
@@ -724,8 +728,9 @@ pub(crate) fn scale_tiles(n: &mut Node, had: &[Option<RegionPaintSpace>], k: f64
     scale_paints(&mut n.strokes, k, growth, false);
 }
 
-/// Scale the tiles that `id`, the counterpart in another variant of a layer scaled by `k`, had `before` as much as it grew.
-pub(crate) fn scale_counterpart_tiles(doc: &mut Document, before: &Document, id: NodeId, k: f64, growth: &Growth) {
+/// Scale the tiles that `id`, the counterpart in another variant of a layer scaled by `k`, had `before` as much as it grew,
+/// and what else a vector's outline doesn't take along: the radii of its points and the weights of its edges.
+pub(crate) fn scale_counterpart_details(doc: &mut Document, before: &Document, id: NodeId, k: f64, growth: &Growth) {
     let boxes = growth_of(before, doc, id, k).unwrap_or(1.0);
     let (Some(was), Some(n)) = (before.node(id), doc.node_mut(id)) else { return };
     // A text's box follows from its font size, later.
@@ -742,6 +747,8 @@ pub(crate) fn scale_counterpart_tiles(doc: &mut Document, before: &Document, id:
         network.regions.iter_mut().zip(&old.regions).for_each(|(region, old)| region.fills.clone_from(&old.fills));
         let untouched = network.vertices.iter_mut().zip(&old.vertices).filter(|(v, old)| v.radius == old.radius);
         untouched.for_each(|(v, _)| v.radius *= grown);
+        network.segments.iter_mut().zip(&old.segments).for_each(|(edge, old)| edge.stroke = old.stroke);
+        scale_edge_weights(network, grown);
     }
     scale_tiles(n, &paint_spaces(was), grown, growth);
 }
@@ -779,6 +786,12 @@ fn scale_tile(paint: &mut PaintKind, k: f64, growth: &Growth, fixed_space: bool)
         }
         _ => {}
     }
+}
+
+/// Scale the weights that edges of a vector have of their own.
+fn scale_edge_weights(network: &mut VectorNetwork, k: f64) {
+    let weights = network.segments.iter_mut().filter_map(|edge| edge.stroke.as_mut()?.weight.as_mut());
+    weights.for_each(|weight| *weight *= k);
 }
 
 fn scale_range_error() -> crate::EngineError {

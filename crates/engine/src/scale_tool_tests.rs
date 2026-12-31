@@ -281,6 +281,22 @@ fn scale_node_scales_vector_point_corner_radius() {
     }
 }
 
+#[test]
+fn scale_node_scales_explicit_segment_stroke_weights_and_preserves_inheritance() {
+    let mut s = Session::new();
+    let v = id_of(&ex(&mut s, "vector.create", json!({"points": [[0, 0], [100, 0], [100, 100]]}))["id"]).unwrap();
+    let n = s.doc_mut().unwrap().get_mut(v).unwrap();
+    n.stroke.weight = 2.0;
+    let NodeKind::Vector { network } = &mut n.kind else { panic!("not a vector") };
+    network.segments[0].stroke = Some(figcraft_doc::SegmentStroke { weight: Some(6.0), color: None });
+    ex(&mut s, "transform.scale", json!({"ids": [v], "factor": 2}));
+    let n = s.doc().unwrap().node(v).unwrap();
+    let NodeKind::Vector { network } = &n.kind else { panic!("not a vector") };
+    assert_eq!(n.stroke.weight, 4.0);
+    assert_eq!(network.segments[0].stroke.unwrap().weight, Some(12.0));
+    assert!(network.segments[1].stroke.is_none());
+}
+
 /// How the tiles of the last region's paints lie in a layer: (from tile to layer, the space between two there).
 fn tiles_of(s: &Session, id: NodeId) -> Vec<f64> {
     use figcraft_color::PaintKind;
@@ -643,7 +659,7 @@ fn scaling_a_flattened_shape_scales_its_match_in_another_variant() {
 #[test]
 fn the_tiles_of_a_match_grow_as_much_as_it_does() {
     use figcraft_color::{ImageScaleMode, Paint};
-    let cases = [("two selected", 2.0), ("a rounded point", 2.0), ("in a frame", 1.0), ("vector edited", 1.0)];
+    let cases = [("two selected", 2.0), ("a rounded point and a thick edge", 2.0), ("in a frame", 1.0), ("vector edited", 1.0)];
     for ((case, growth), beside_a_solid) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
         let mut s = Session::new();
         let layers = [0, 1000, 2000].map(|x| {
@@ -653,10 +669,11 @@ fn the_tiles_of_a_match_grow_as_much_as_it_does() {
             s.doc_mut().unwrap().get_mut(shape).unwrap().fills = vec![Paint::image("picture", ImageScaleMode::Tile)];
             shapes.push(shape);
             let art = id_of(&ex(&mut s, "vector.flatten", json!({"ids": shapes}))["id"]).unwrap();
-            if case == "a rounded point"
+            if case == "a rounded point and a thick edge"
                 && let NodeKind::Vector { network } = &mut s.doc_mut().unwrap().get_mut(art).unwrap().kind
             {
                 network.vertices[0].radius = 4.0;
+                network.segments[0].stroke = Some(figcraft_doc::SegmentStroke { weight: Some(6.0), color: None });
             }
             ex(&mut s, "node.set", json!({"id": art, "props": {"name": "Art"}}));
             let [inner, outer] =
@@ -672,7 +689,8 @@ fn the_tiles_of_a_match_grow_as_much_as_it_does() {
         let look = |s: &Session| {
             let n = s.doc().unwrap().node(matching).unwrap();
             let NodeKind::Vector { network } = &n.kind else { panic!("not a vector") };
-            [vec![n.width, n.height, network.vertices[0].radius], tiles_of(s, matching)].concat()
+            let edge = network.segments[0].stroke.and_then(|stroke| stroke.weight).unwrap_or_default();
+            [vec![n.width, n.height, network.vertices[0].radius, edge], tiles_of(s, matching)].concat()
         };
         let before = look(&s);
         let scaled = match case {

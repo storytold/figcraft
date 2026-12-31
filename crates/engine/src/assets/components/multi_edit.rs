@@ -5,7 +5,7 @@ use figcraft_geom::{Affine, Point, Vec2};
 use serde_json::{Map, Value};
 
 use super::{BTreeSet, Document, Node, NodeId, NodeKind, owning_component, refused_override, variant_set};
-use crate::cmd::arrange::{Growth, scale_counterpart_tiles};
+use crate::cmd::arrange::{Growth, scale_counterpart_details};
 use crate::cmd::{lists, styles};
 use figcraft_doc::TextData;
 
@@ -352,7 +352,7 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
                 let _ = crate::cmd::props::apply("node.set", doc, twin, props);
             }
             if let Some((k, growth)) = edit.scaled {
-                scale_counterpart_tiles(doc, before, twin, k, growth);
+                scale_counterpart_details(doc, before, twin, k, growth);
             }
             for (field, sid) in &p.styles {
                 apply_style(doc, twin, field, sid.as_deref(), edit.applied);

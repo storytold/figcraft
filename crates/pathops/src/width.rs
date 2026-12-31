@@ -340,28 +340,54 @@ pub(crate) struct StyledRun<'a> {
 /// caps, and a point with a join of its own turns with it, scaled to the width there. The width
 /// follows `profile` along each run as along a subpath of [`variable_outline`].
 pub(crate) fn variable_outline_runs(runs: &[StyledRun], width: f64, props: &StrokeProps, profile: &WidthProfile) -> Option<BezPath> {
+    variable_outline_spans(runs, width, props, profile, &[], &mut SampleBudget::default())
+}
+
+/// One flattening and resampling allowance for the stroke, even if its pieces
+/// are painted separately. Failure on any piece drops the whole profile.
+pub(super) struct SampleBudget {
+    flat: usize,
+    samples: usize,
+}
+
+impl Default for SampleBudget {
+    fn default() -> Self {
+        Self { flat: MAX_WIDTH_SAMPLES, samples: MAX_WIDTH_SAMPLES }
+    }
+}
+
+/// As above, measuring a split run over its part of the unsplit stroke.
+pub(super) fn variable_outline_spans(
+    runs: &[StyledRun],
+    width: f64,
+    props: &StrokeProps,
+    profile: &WidthProfile,
+    spans: &[[f64; 2]],
+    budget: &mut SampleBudget,
+) -> Option<BezPath> {
     if !(width.is_finite() && width > 0.0) {
         return Some(BezPath::new());
     }
     let mut outliner = Outliner::new(width, props, profile);
     let mut out = BezPath::new();
-    // One flattening budget for the whole path, as `polylines` has for an unstyled one.
-    let mut flat = MAX_WIDTH_SAMPLES;
-    for run in runs {
+    outliner.budget = budget.samples;
+    for (i, run) in runs.iter().enumerate() {
+        outliner.span = spans.get(i).copied().unwrap_or([0.0, 1.0]);
         let [cap_start, cap_end] = run.caps;
         let style = Style { cap_start, cap_end, ..outliner.style };
-        match run_line(run.path, &run.joins, &mut flat)? {
+        match run_line(run.path, &run.joins, &mut budget.flat)? {
             Some((line, joins)) => outliner.line(&mut out, &line, style, &joins)?,
             // Not one subpath: the layer's joins, its samples taken from the same budget.
             None => {
                 let lines = polylines(run.path)?;
-                flat = flat.checked_sub(lines.iter().map(|l| l.points.len()).sum())?;
+                budget.flat = budget.flat.checked_sub(lines.iter().map(|l| l.points.len()).sum())?;
                 for line in &lines {
                     outliner.line(&mut out, line, style, &[])?;
                 }
             }
         }
     }
+    budget.samples = outliner.budget;
     Some(out)
 }
 
@@ -462,6 +488,7 @@ pub(crate) fn run_line(path: &BezPath, joins: &[Option<StrokeJoin>], budget: &mu
 struct Outliner {
     width: f64,
     profile: WidthProfile,
+    span: [f64; 2],
     style: Style,
     pattern: Option<Vec<f64>>,
     budget: usize,
@@ -475,6 +502,7 @@ impl Outliner {
         Outliner {
             width,
             profile: profile.sanitized(),
+            span: [0.0, 1.0],
             style: Style { join: props.join, miter_limit: props.miter_limit.clamp(1.0, 100.0), cap_start, cap_end },
             pattern: dash_pattern(props),
             budget: MAX_WIDTH_SAMPLES,
@@ -489,12 +517,21 @@ impl Outliner {
         if len <= 1e-9 {
             return Some(());
         }
-        let (pts, lens, at) = resample(line, len / SAMPLES_PER_SUBPATH, &mut self.budget)?;
+        let [start, end] = self.span;
+        // Share the original run's sampling budget instead of spending it per dash.
+        let samples = (SAMPLES_PER_SUBPATH * (end - start).abs()).max(1.0);
+        let (pts, lens, at) = resample(line, len / samples, &mut self.budget)?;
         let hw: Vec<Half> = lens
             .iter()
             .map(|s| {
-                let (left, right) = self.profile.sides_at(s / len);
-                [0.5 * self.width * right, 0.5 * self.width * left]
+                let t = start + (end - start) * (s / len);
+                let t = if (0.0..=1.0).contains(&t) { t } else { t.rem_euclid(1.0) };
+                let (left, right) = self.profile.sides_at(t);
+                let mut half = [0.5 * self.width * right, 0.5 * self.width * left];
+                if end < start {
+                    half.reverse();
+                }
+                half
             })
             .collect();
         // Budgeted by the pattern as fitted to this line (a short line still takes a whole pattern).

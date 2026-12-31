@@ -299,3 +299,61 @@ fn waiting_result_becomes_applicable_after_untouched_manual_editor_loses_focus()
     assert!(Arc::ptr_eq(&source, &u.app.session.ds().unwrap().doc));
     assert!(u.app.pending_dialog.is_none());
 }
+
+#[test]
+fn manual_cell_input_keeps_its_name_through_tab_and_resets_on_mode_change() {
+    use crate::component_swap_search_tests::{key, typed};
+    use egui::{Key, accesskit::Role};
+    for theme in ["light", "dark"] {
+        let (mut s, a, b) = session();
+        s.prefs.theme = theme.into();
+        let source = s.ds().unwrap().doc.clone();
+        let label = |name: &str, id: NodeId| format!("{name} ({}) · Time ({})", id.0, source.node(id).unwrap().children[0].0);
+        let mut u = Ui::new(s);
+        u.screen.y = 1200.;
+        u.ctx.enable_accesskit();
+        assert!(begin(&mut u.app));
+        button(&mut u, &label("Day", a));
+        let fields = pixel_fields(&mut u);
+        click(&mut u, fields["ACTIVE Hour tens X"]);
+        let assert_focus = |u: &mut Ui, name: &str, value: &str| {
+            let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+            let (_, node) = update.nodes.iter().find(|(id, _)| *id == update.focus).expect("focused cell");
+            assert_eq!(node.role(), Role::TextInput);
+            assert_eq!(node.label(), Some(name));
+            assert_eq!(node.value().unwrap_or_default(), value);
+        };
+        typed(&mut u, "17");
+        assert_focus(&mut u, "ACTIVE Hour tens X", "17");
+        key(&mut u, Key::Tab);
+        assert_focus(&mut u, "ACTIVE Hour tens Y", "");
+        typed(&mut u, "42");
+        assert_focus(&mut u, "ACTIVE Hour tens Y", "42");
+        button(&mut u, &label("Day", a));
+        assert_eq!(setup(&mut u.app).first_manual_x_for_test(), "17");
+        button(&mut u, &label("Night", b));
+        assert!(setup(&mut u.app).first_manual_x_for_test().is_empty());
+        assert!(Arc::ptr_eq(&source, &u.app.session.ds().unwrap().doc));
+        assert!(u.app.pending_dialog.is_none());
+    }
+}
+
+#[test]
+fn running_export_announces_what_the_progress_indicator_is_doing() {
+    let (s, a, _) = session();
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    assert!(begin(&mut u.app));
+    let prepared = Arc::new(prepared_pair(&mut u.app, a));
+    let (_sender, result) = mpsc::channel();
+    u.app.watchface_export.as_mut().unwrap().phase = Phase::Running { prepared, roots: None, result };
+    let message = tr("Rendering both modes for all 1440 clock minutes. This may take several minutes.");
+    let _ = labelled(&mut u);
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+    assert!(
+        update
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.role() == egui::accesskit::Role::ProgressIndicator && node.is_busy() && node.label() == Some(message) })
+    );
+}

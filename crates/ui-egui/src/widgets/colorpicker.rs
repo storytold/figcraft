@@ -1,6 +1,7 @@
 //! The colour picker popover: paint type, saturation/brightness square, hue and alpha sliders,
 //! hex and RGB fields, gradient stops, image and pattern fills and document colours.
 
+use crate::controls::EditorUi as _;
 use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, Id, Mesh, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -1145,7 +1146,7 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
     };
     widgets::start_row(ui, 16.0, |ui| {
         let text = trf("Color profile: {name}", &[("name", &source)]);
-        ui.add(egui::Label::new(egui::RichText::new(text).font(regular(11.0)).color(t.text_secondary)).truncate());
+        ui.add(crate::controls::Caption::new(egui::RichText::new(text).font(regular(11.0)).color(t.text_secondary)).truncate());
     });
     image_presets(app, ui, target, paint, img.filters);
     let adjustments = [tr("Exposure"), tr("Contrast"), tr("Saturation"), tr("Temperature"), tr("Tint"), tr("Highlights"), tr("Shadows")];
@@ -1313,20 +1314,20 @@ fn gradient_controls(
     let labels = [tr("Remove stop"), tr("Flip"), tr("Rotate 90°")];
     let one_row = buttons_fit(ui, ui.available_width() - 16.0, &labels);
     let actions = |ui: &mut Ui| {
-        if ui.small_button(tr("Remove stop")).clicked() && g.stops.len() > 2 {
+        if ui.compact_action(tr("Remove stop")).clicked() && g.stops.len() > 2 {
             g.stops.remove(sel);
             ui.data_mut(|d| d.insert_temp(sel_stop_id, 0usize));
             paint.kind = PaintKind::Gradient(g.clone());
             write(app, target, paint, false);
         }
-        if ui.small_button(tr("Flip")).clicked() {
+        if ui.compact_action(tr("Flip")).clicked() {
             for s in &mut g.stops {
                 s.position = 1.0 - s.position;
             }
             paint.kind = PaintKind::Gradient(g.clone());
             write(app, target, paint, false);
         }
-        if ui.small_button(tr("Rotate 90°")).clicked() {
+        if ui.compact_action(tr("Rotate 90°")).clicked() {
             g.rotate_90();
             paint.kind = PaintKind::Gradient(g.clone());
             write(app, target, paint, false);
@@ -2248,7 +2249,7 @@ fn image_presets(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &m
                     ui.close();
                 }
             }
-            ui.separator();
+            ui.rule();
             for (name, _) in &saved {
                 if let Some(a) = saved_preset_row(ui, name) {
                     action = Some(a);
@@ -2256,7 +2257,7 @@ fn image_presets(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &m
                 }
             }
             if !saved.is_empty() {
-                ui.separator();
+                ui.rule();
             }
             if crate::right::menu_item(ui, tr("Save as preset…"), "") {
                 naming = Some(format!("Preset {}", saved.len() + 1));

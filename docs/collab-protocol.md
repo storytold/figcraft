@@ -163,6 +163,84 @@ Every synced thing is an **object** with an id, a type and a set of **properties
   strokes, effects, auto layout, text content and runs, component data, bindings, prototype
   interactions…). Large or list-valued fields (fills, text runs, vector networks) are a single
   property each: replaced whole, last writer wins.
+  A client that preserves vector edge strokes announces `segment-strokes` in
+  `Hello::client_version`. An older editor can join and edit other properties.
+  If its whole-vector replacement would erase the existing edge strokes, this
+  server rejects the batch and returns the current property. This also applies
+  when the same batch then deletes the vector, including on a shared branch.
+  The server also rejects a merge or an update from main when an older
+  editor would lose the source vector's edge strokes, even when both sides
+  already have that vector. A merge reaches main as ordinary changes.
+  While an active branch holds a styled version of a vector, this guard
+  can therefore also block an older editor's local replacement or restoration
+  of that vector on main. A deletion can restore an older weight or ink the
+  source explicitly cleared. A different known generation of the same id
+  is independent. A creation with no known token is checked by id alone.
+  The server tracks the last successful creation and any subsequent token
+  write on each side. A skipped duplicate, a kind write or a token restored
+  from a local deletion cannot identify the source of a transfer. A kind
+  write can still edit the branch's own layer. A zero token stays zero on
+  replay. It cannot prove a new generation, so a compatible local undo
+  restores the saved ink. An incompatible restoration is refused.
+  Other properties remain editable.
+
+  An older editor can mark a branch `Merged` only once main has its edge
+  changes. An accepted rename or an empty merge batch alone does not confirm
+  them. On refusal the sender alone receives `Rejected` and the current
+  `Active` state at the same revision. Archiving remains available.
+
+  On `UpdateFromMain`, both the proposed base and the proposed head must
+  include main's edge changes since the branch base, even for an empty diff
+  or a rename. Without such changes the branch can keep its own strokes.
+  A refused update leaves both revisions unchanged. The sender should
+  reconnect to refresh any local changes to the base.
+
+  If main deletes a layer while a transfer is in flight, the server checks
+  the last recorded edge settings for that generation, including a cleared
+  override. This applies when a branch or checkpoint first receives the
+  layer and when the batch deletes it again. Taking main's deletion into
+  the base still allows the branch to keep its own head. Editors without
+  `node-guid` can omit a generation change along with its edge settings.
+  For a delayed update or checkpoint the server checks the deleted source
+  by id in that case, even if the transfer contains only a rename.
+
+  A merge in the other direction carries no branch id. Once a layer has
+  disappeared from a branch, the server cannot distinguish a delayed
+  merge from a local edit to the live layer on main. A branch deletion
+  alone therefore does not block that edit.
+
+  A shared version saved from the branch base must retain the head's ink,
+  even if its diff omits the vector. If the branch head lost the layer
+  while the save was in flight, a checkpoint containing that generation
+  must preserve the last recorded edge settings. A checkpoint omitting
+  the layer or carrying a different known generation remains valid.
+
+  A branch edit or save names no source version. When the incoming path
+  matches a saved path of this generation and shape, an older editor must
+  preserve its edge settings, including a cleared override. This can block
+  an indistinguishable local edit or undo. Without a conflicting version,
+  a tokenless undo on a branch uses its own deletion record. An explicit
+  token for a different layer cannot claim that exception.
+  An editor announcing `segment-strokes` can deliberately keep main's
+  settings or clear the strokes. Older servers lack this guard.
+
+  When an older editor undoes a deletion, the server restores the edge settings
+  before broadcasting the vector. It remembers them with the deleted layer's
+  generation, separately on the main document and on each branch's base and head.
+  For each id the server uses the last successful creation and its final token,
+  including any later token writes in the batch. If the batch then deletes the
+  vector or an ancestor, the server checks the edge settings saved at deletion
+  against the transfer source.
+  These records survive snapshots and journal replay. A shared branch journals
+  a deletion with the changes leading up to it, so even the last complete
+  record before a crash can restore the final edge settings. The live branch,
+  its snapshot and a replay all use the group repeat in effect at deletion.
+  Peers still receive just the net changes. See [server backups](server.md#backups) before
+  an upgrade or rollback. Each set holds at most
+  262,144 edge overrides. If the server still knows the deletion but could not
+  keep all the settings for that vector, or if its segment count or the saved
+  endpoints no longer match, it asks the editor to upgrade. A new generation
+  with the same numeric id does not inherit the deleted layer's strokes.
 - **Tree structure** is two properties on the child: `parent` (an object id) and `position` (a
   **fractional index** string, e.g. between `"a0"` and `"a1"` sits `"a0V"`). A parent's children
   are its children sorted by `position`, so two clients inserting into the same frame never

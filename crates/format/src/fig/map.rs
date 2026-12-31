@@ -14,6 +14,7 @@ mod empty_stickies;
 mod guides;
 mod mind_maps;
 mod run_styles;
+mod segment_strokes;
 
 pub(crate) use guides::layer_guides;
 pub(crate) use mind_maps::MIND_NODE_STASH;
@@ -100,6 +101,7 @@ pub(super) fn to_rest_with(
     // mapped, so the extra mapping reading them takes is dropped before theirs is made: a large
     // file holding both at once took gigabytes more (#3933).
     let positions = text_positions(msg, name, &options);
+    let segments = segment_strokes::sources(msg, name, &options);
     let mut mapped = rest::to_rest(msg, name, &options);
     run_styles::restore(&mut mapped.json, &run_styles);
     // Before the table cells and label pills below, which set paddings of their own.
@@ -109,8 +111,9 @@ pub(super) fn to_rest_with(
     library_keys(msg, &mut mapped.json);
     region_fill_styles(msg, &mut mapped.json);
     // Each network passes the importer's own checks, as the JSON's `vectorNetwork` does.
-    let networks: Vec<Option<VectorNetwork>> =
+    let mut networks: Vec<Option<VectorNetwork>> =
         mapped.networks.into_iter().map(|n| serde_json::to_value(n?).ok().and_then(|v| crate::rest::network(&v))).collect();
+    segment_strokes::restore(segments, msg, &mut mapped.json, &mut networks, &mut mapped.warnings);
     if board {
         native_board_shapes(msg, &mut mapped.json, &mut mapped.warnings);
         empty_stickies::native_empty_stickies(msg, &mut mapped.json, &mut mapped.warnings);

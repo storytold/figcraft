@@ -3,6 +3,7 @@
 //! build.rs from contributors/contributors.json; nothing is
 //! read at run time.
 
+use crate::controls::EditorUi as _;
 use std::cmp::Ordering;
 
 use egui::RichText;
@@ -261,57 +262,93 @@ fn contributors_in(ui: &mut egui::Ui, contributors: &[Contributor], total_commit
     let id = egui::Id::unique("credits_view");
     let mut v = ui.data_mut(|d| d.get_temp::<View>(id)).unwrap_or_default();
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(tr("Show")).color(t.text_secondary));
+        ui.caption(RichText::new(tr("Show")).color(t.text_secondary));
         for m in NameMode::ALL {
-            if ui.selectable_label(v.names == m, m.label()).clicked() {
+            if ui.choice(v.names == m, m.label()).clicked() {
                 v.names = m;
             }
         }
-        ui.separator();
-        ui.label(RichText::new(tr("Sort")).color(t.text_secondary));
-        egui::ComboBox::from_id_salt("credits_sort").selected_text(v.key.label().0).show_ui(ui, |ui| {
-            for k in SortKey::ALL {
-                if ui.selectable_label(v.key == k, k.label().0).clicked() {
-                    v.key = k;
-                    v.ascending = k.default_ascending();
-                }
-            }
-        });
+        ui.rule();
+        ui.caption(RichText::new(tr("Sort")).color(t.text_secondary));
+        use craft_ui::contract::{Bind, Entry, Show as _};
+        let keys = SortKey::ALL.map(|k| Entry::new(k, k.label().0));
+        let previous = v.key;
+        craft_ui::pickers::Select::new(tr("Sort"), Bind::bound(&mut v.key), &keys).look(craft_ui::pickers::SelectLook::Fitted).show(ui);
+        if v.key != previous {
+            v.ascending = v.key.default_ascending();
+        }
         // egui's icon font has these arrows; the UI font (Inter) may not have ▲/▼.
-        if ui.button(if v.ascending { "⏶" } else { "⏷" }).on_hover_text(tr("Reverse the order")).clicked() {
+        if ui.action(if v.ascending { "⏶" } else { "⏷" }).on_hover_text(tr("Reverse the order")).clicked() {
             v.ascending = !v.ascending;
         }
-        ui.separator();
-        if ui.selectable_label(!v.table, tr("Grab bag")).clicked() {
+        ui.rule();
+        if ui.choice(!v.table, tr("Grab bag")).clicked() {
             v.table = false;
         }
-        if ui.selectable_label(v.table, tr("Table")).clicked() {
+        if ui.choice(v.table, tr("Table")).clicked() {
             v.table = true;
         }
     });
     let list = sorted(contributors, v.names, v.key, v.ascending);
     let counts = trf("Contributors: {people} · Commits: {commits}", &[("people", &group(list.len() as u64)), ("commits", &group(total_commits))]);
-    ui.label(RichText::new(counts).small().color(t.text_secondary));
-    ui.separator();
+    let count = ui.caption(RichText::new(counts).small().color(t.text_secondary));
+    let accessible = ui.ctx().has_accesskit_node(count.id);
+    ui.rule();
     if list.is_empty() {
-        ui.label(RichText::new(tr("No contributor data was built into this copy.")).color(t.text_secondary));
+        ui.caption(RichText::new(tr("No contributor data was built into this copy.")).color(t.text_secondary));
     } else if v.table {
         table(ui, &list, &mut v, LIST_HEIGHT);
     } else {
-        egui::ScrollArea::vertical().id_salt("credits_bag").auto_shrink([false, false]).max_height(LIST_HEIGHT).show(ui, |ui| {
+        let gap = egui::vec2(14.0, 8.0);
+        let row_h = ui.text_style_height(&egui::TextStyle::Body);
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let avail_w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(80.0);
+        let rows = grab_bag_rows(ui, &list, v, avail_w, gap.x, &font);
+        ui.scope(|ui| {
             // Spacing alone separates the names: a "·" between them started some lines.
-            ui.spacing_mut().item_spacing = egui::vec2(14.0, 8.0);
+            ui.spacing_mut().item_spacing = gap;
             // Each name is one unit: otherwise egui flows a link that doesn't fit onto the next
             // line as wrapped text, at the font's line height instead of the row spacing.
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            // horizontal_wrapped gives its first row the interact height; text rows are shorter,
-            // so the first gap came out wider than the rest.
+            // Keep rows at the text height rather than inflating the first row to interact height.
             ui.spacing_mut().interact_size.y = 0.0;
-            ui.horizontal_wrapped(|ui| {
-                for c in &list {
-                    link(ui, c, v.names);
-                }
-            });
+            let stride = row_h + gap.y;
+            let total_rows = rows.len();
+            let total_h = (stride * total_rows as f32 - gap.y).max(0.0);
+            egui::ScrollArea::vertical().id_salt("credits_bag").auto_shrink([false, false]).max_height(LIST_HEIGHT).show_viewport(
+                ui,
+                |ui, viewport| {
+                    ui.set_height(total_h);
+                    let content_rect = ui.max_rect();
+                    let list_id = ui.scope_id();
+                    let vis_start = ((viewport.min.y / stride).floor().max(0.0) as usize).min(total_rows);
+                    let vis_end = ((viewport.max.y / stride).ceil().max(0.0) as usize + 1).min(total_rows);
+                    let mut focus = crate::controls::VirtualFocusPass::begin(ui, list_id.with("credits_bag_focus"));
+                    for (row_idx, items) in rows.iter().enumerate() {
+                        let y = content_rect.top() + row_idx as f32 * stride;
+                        let row_rect = egui::Rect::from_x_y_ranges(content_rect.x_range(), y..=(y + row_h));
+                        let focused = focus.focused_row();
+                        let live = accessible
+                            || (vis_start..vis_end).contains(&row_idx)
+                            || row_idx == 0
+                            || row_idx + 1 == total_rows
+                            || focused.is_some_and(|f| f < total_rows && row_idx >= f.saturating_sub(1) && row_idx <= f + 1);
+                        if !live {
+                            continue;
+                        }
+                        let start_candidate = focus.begin_row(ui);
+                        ui.scope_builder(egui::UiBuilder::new().scope_id(list_id.with(("credits-row", row_idx))).max_rect(row_rect), |ui| {
+                            ui.horizontal(|ui| {
+                                for c in &list[items.clone()] {
+                                    link(ui, c, v.names);
+                                }
+                            });
+                        });
+                        focus.end_row(ui, row_idx, start_candidate, row_rect);
+                    }
+                    focus.finish(ui);
+                },
+            );
         });
     }
     ui.data_mut(|d| d.insert_temp(id, v));
@@ -325,8 +362,63 @@ fn table_height(ui: &egui::Ui, rows: usize) -> f32 {
     (TABLE_HEADER_H + body).min(LIST_HEIGHT)
 }
 
+#[derive(Clone)]
+struct GrabBagRowsCache {
+    key: (u64, u32, u32, u32, NameMode, SortKey, bool),
+    font_rev: egui::epaint::text::FontCacheRevision,
+    rows: std::sync::Arc<Vec<std::ops::Range<usize>>>,
+}
+
+fn grab_bag_rows(
+    ui: &egui::Ui,
+    list: &[&Contributor],
+    v: View,
+    avail_w: f32,
+    gap_x: f32,
+    font: &egui::FontId,
+) -> std::sync::Arc<Vec<std::ops::Range<usize>>> {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    list.len().hash(&mut h);
+    for c in list {
+        c.login.hash(&mut h);
+    }
+    let key = (h.finish(), avail_w.to_bits(), font.size.to_bits(), ui.ctx().pixels_per_point().to_bits(), v.names, v.key, v.ascending);
+    let font_rev = ui.ctx().fonts_mut(|f| f.cache_revision_and_mark_used());
+    let cache_id = egui::Id::unique("credits_bag_rows");
+    if let Some(cached) = ui.data(|d| d.get_temp::<GrabBagRowsCache>(cache_id))
+        && cached.key == key
+        && cached.font_rev == font_rev
+    {
+        return cached.rows;
+    }
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut x = 0.0_f32;
+    for (idx, c) in list.iter().enumerate() {
+        let w = text_width(ui, &c.name(v.names), font).ceil();
+        if idx > start && x + gap_x + w > avail_w {
+            rows.push(start..idx);
+            start = idx;
+            x = w;
+        } else {
+            x += if idx > start { gap_x } else { 0.0 } + w;
+        }
+    }
+    if start < list.len() {
+        rows.push(start..list.len());
+    }
+    let rows = std::sync::Arc::new(rows);
+    ui.data_mut(|d| d.insert_temp(cache_id, GrabBagRowsCache { key, font_rev, rows: rows.clone() }));
+    rows
+}
+
 fn link(ui: &mut egui::Ui, c: &Contributor, names: NameMode) -> egui::Response {
-    ui.hyperlink_to(c.name(names), format!("https://github.com/{}", c.login)).on_hover_text(c.summary())
+    let resp = ui.web_link(c.name(names), format!("https://github.com/{}", c.login));
+    let contributor = *c;
+    resp.on_hover_ui(move |ui| {
+        ui.caption(contributor.summary());
+    })
 }
 
 fn text_width(ui: &egui::Ui, text: &str, font: &egui::FontId) -> f32 {
@@ -454,7 +546,7 @@ fn cell(ui: &mut egui::Ui, numeric: bool, text: &str) {
     let layout = if numeric { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
     ui.with_layout(layout, |ui| {
         ui.add_space(CELL_PAD);
-        ui.add(egui::Label::new(text).selectable(false));
+        ui.add(crate::controls::Caption::new(text).selectable(false));
     });
 }
 
@@ -533,7 +625,7 @@ fn model_widths(ui: &egui::Ui, rows: &[[String; 6]]) -> Vec<Option<f32>> {
 fn models_in(ui: &mut egui::Ui, models: &[Model], total_commits: u64) {
     let t = Tokens::get(ui.ctx());
     if models.is_empty() {
-        ui.label(RichText::new(tr("No model credits were built into this copy.")).color(t.text_secondary));
+        ui.caption(RichText::new(tr("No model credits were built into this copy.")).color(t.text_secondary));
         return;
     }
     // Counted against every commit, or the busiest model's if the total somehow trails it.

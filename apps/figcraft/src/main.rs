@@ -221,7 +221,7 @@ impl eframe::App for App {
         // Pointer and key events sent over the control channel (`ui.input`), for the window
         // about to draw.
         if let Some(events) = with_app(|fig| {
-            fig.before_input(ctx);
+            fig.before_input_with_system_theme(ctx, raw_input.system_theme);
             figcraft_ui_egui::windows::take_input(fig, raw_input.viewport_id)
         }) {
             raw_input.events.extend(events);
