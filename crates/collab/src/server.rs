@@ -185,7 +185,9 @@ impl StrokeTarget<'_> {
         fn edges(network: &VectorNetwork) -> impl Iterator<Item = (usize, usize, usize, SegmentStroke)> + '_ {
             network.segments.iter().enumerate().filter_map(|(i, s)| s.stroke.map(|stroke| (i, s.a, s.b, stroke)))
         }
-        let Some(path) = self.network else { return !other.has_segment_strokes() };
+        let Some(path) = self.network else {
+            return self.captured.map_or_else(|| !other.has_segment_strokes(), |capture| capture.matches(self.id, other));
+        };
         std::ptr::eq(path, other) || edges(path).eq(edges(other))
     }
 
@@ -684,7 +686,7 @@ impl Server {
                 if acc.changes.iter().any(Change::is_image) && self.state.clone().apply_kept(&mut acc.changes, Change::is_image)? > 0 {
                     self.resync = true;
                 }
-                self.accept(acc.author, self.seq, &acc.changes, &BTreeSet::new())?;
+                self.accept(acc.author, self.seq, &mut acc.changes, &BTreeSet::new())?;
                 self.issued.entry(acc.author).or_default().note(acc.batch_id, false);
                 self.next_client = self.next_client.max(acc.author.saturating_add(1));
                 self.remember(acc);
@@ -1071,8 +1073,7 @@ impl Server {
                     Some(Access::Comment) if !changes.iter().all(Change::is_comment) => Err(Error::Invalid(COMMENT_ONLY.into())),
                     _ => {
                         denied = false;
-                        let restores = if self.reads(from).segment_strokes { Ok(()) } else { self.deleted_strokes.restore(&mut changes) };
-                        restores.and_then(|()| self.accept(from, base_seq, &changes, &injected))
+                        self.accept(from, base_seq, &mut changes, &injected)
                     }
                 };
                 if let Some(p) = self.issued.get_mut(&from) {
@@ -1208,14 +1209,14 @@ impl Server {
     }
 
     /// Validate and apply a batch; on success it has the next sequence number.
-    fn accept(&mut self, from: u32, base_seq: u64, changes: &[Change], injected: &BTreeSet<usize>) -> Result<(), Error> {
+    fn accept(&mut self, from: u32, base_seq: u64, changes: &mut [Change], injected: &BTreeSet<usize>) -> Result<(), Error> {
         if changes.len() > self.limits.max_changes {
             return Err(Error::Invalid(format!("{} changes in one batch (at most {})", changes.len(), self.limits.max_changes)));
         }
         if base_seq > self.seq {
             return Err(Error::Protocol(format!("based on sequence {base_seq}, but the server is at {}", self.seq)));
         }
-        for c in changes {
+        for c in changes.iter() {
             if let Change::Create { id, .. } = c
                 && !self.state.document().contains(*id)
                 && !self.deleted.contains(id)
@@ -1225,9 +1226,11 @@ impl Server {
                 return Err(Error::Invalid(format!("new node {id} isn't in client {from}'s id space")));
             }
         }
-        // Tokens of deleted layers are captured by the apply itself (`Applied::deleted_guids`),
-        // at the moment each delete lands — batch-internal moves and creations included, at no
-        // extra traversal cost even for a batch that ends up refused (it applies to a clone).
+        if !self.reads(from).segment_strokes {
+            self.deleted_strokes.restore(&self.state, changes, Mode::Strict)?;
+        }
+        // Capture each deleted layer as it stood at deletion, including any
+        // restored strokes that another editor's undo will need.
         let (next, applied, tokens) = self.apply_with_tokens(from, &self.state, changes, injected, Mode::Strict)?;
         // The merge arrives as ordinary changes, without a source branch id.
         // A deletion on main may have restored an older weight. Compare it
@@ -1250,7 +1253,7 @@ impl Server {
             return Err(Error::Invalid(format!("more than {} layers", self.limits.max_nodes)));
         }
         let entries = self.check_entries(from, changes, next.document())?;
-        for c in changes {
+        for c in changes.iter() {
             if let Change::Create { id, .. } = c {
                 self.deleted.remove(id);
                 self.deleted_guids.remove(id);
@@ -1908,7 +1911,7 @@ impl Server {
             Self::inject_tombstone_repeats(&mut changes, &branch.head_deleted_repeats);
         }
         if !self.reads(from).segment_strokes
-            && let Err(e) = branch.head_deleted_strokes.restore(&mut changes)
+            && let Err(e) = branch.head_deleted_strokes.restore(&branch.head, &mut changes, Mode::Lenient)
         {
             return self.branch_reject(from, id, e.to_string());
         }
@@ -2000,8 +2003,10 @@ impl Server {
             Self::inject_tombstone_repeats(&mut head_changes, &branch.head_deleted_repeats);
         }
         if !self.reads(from).segment_strokes
-            && let Err(e) =
-                branch.base_deleted_strokes.restore(&mut base_changes).and_then(|()| branch.head_deleted_strokes.restore(&mut head_changes))
+            && let Err(e) = branch
+                .base_deleted_strokes
+                .restore(&branch.base, &mut base_changes, Mode::Lenient)
+                .and_then(|()| branch.head_deleted_strokes.restore(&branch.head, &mut head_changes, Mode::Lenient))
         {
             return self.branch_reject(from, id, e.to_string());
         }

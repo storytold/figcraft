@@ -227,6 +227,10 @@ Every synced thing is an **object** with an id, a type and a set of **properties
   When an older editor undoes a deletion, the server restores the edge settings
   before broadcasting the vector. It remembers them with the deleted layer's
   generation, separately on the main document and on each branch's base and head.
+  For each id the server uses the last successful creation and its final token,
+  including any later token writes in the batch. If the batch then deletes the
+  vector or an ancestor, the server checks the edge settings saved at deletion
+  against the transfer source.
   These records survive snapshots and journal replay. A shared branch journals
   a deletion with the changes leading up to it, so even the last complete
   record before a crash can restore the final edge settings. The live branch,

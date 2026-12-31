@@ -2,12 +2,13 @@
 //! just those overrides while the deleted layer's identity is still known.
 //! The rows stored here have a fixed layout for binary session snapshots.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use figcraft_doc::{Node, NodeGuid, NodeId, NodeKind, SegmentStroke, VectorNetwork, color::Color};
 use serde::{Deserialize, Serialize};
 
+use super::{Mode, Replica};
 use crate::Error;
 use crate::change::{Change, Json, Prop};
 use crate::server::MAX_DELETED;
@@ -122,30 +123,39 @@ impl DeletedStrokes {
         }
     }
 
-    /// Restore before applying and broadcasting the creation. Another generation
-    /// can reuse an id. A changed topology cannot reliably take the old paints.
-    pub(crate) fn restore(&self, changes: &mut [Change]) -> Result<(), Error> {
+    /// Restore the creation that survives the batch, either live or as an undo
+    /// record. A later token write can change which generation it belongs to.
+    pub(crate) fn restore(&self, before: &Replica, changes: &mut [Change], mode: Mode) -> Result<(), Error> {
+        if self.is_empty() || !changes.iter().any(|c| matches!(c, Change::Create { id, .. } if self.contains(*id))) {
+            return Ok(());
+        }
+        // A branch can skip a duplicate creation or an invalid write. Use the
+        // replica's own decisions, including moves into a deleted subtree.
+        let mut next = before.clone();
+        let mut created = BTreeMap::new();
+        let applied = next.apply_observed(changes, mode, |i| match &changes[i] {
+            Change::Create { id, .. } => {
+                if let Some(saved) = self.0.get(id) {
+                    created.insert(*id, (i, saved, false));
+                }
+            }
+            Change::Set { id, prop: Prop::Kind, .. } => {
+                if let Some((_, _, replaced)) = created.get_mut(id) {
+                    *replaced = true;
+                }
+            }
+            _ => {}
+        })?;
         let incompatible = || Error::Invalid("Update FigCraft to restore this vector with per-segment strokes.".into());
-        let mut restored = BTreeSet::new();
-        for change in changes {
-            // A new generation can follow a local undo in the same batch.
-            // A duplicate Create alone may be skipped, so wait for deletion.
-            if let Change::Delete { id } = change {
-                restored.remove(id);
+        for (id, (index, saved, replaced)) in created {
+            let guid = next.document().node(id).map(|n| n.guid).or_else(|| applied.deleted_guids.get(&id).copied()).ok_or_else(incompatible)?;
+            if Self::distinct_generations(guid, saved.guid) {
                 continue;
             }
-            if let Change::Set { id, prop: Prop::Kind, .. } = change
-                && restored.contains(id)
-            {
+            if replaced {
                 return Err(incompatible());
             }
-            let Change::Create { id, kind, props, .. } = change else { continue };
-            let Some(saved) = self.0.get(id) else { continue };
-            if let Some((_, guid)) = props.iter().rfind(|(p, _)| *p == Prop::Guid)
-                && Self::distinct_generations(guid.read::<NodeGuid>("guid")?, saved.guid)
-            {
-                continue;
-            }
+            let Some(Change::Create { kind, .. }) = changes.get_mut(index) else { return Err(incompatible()) };
             let NodeKind::Vector { mut network } = kind.read("kind")? else { return Err(incompatible()) };
             if network.segments.len() != saved.segments || saved.edges.is_empty() {
                 return Err(incompatible());
@@ -158,7 +168,6 @@ impl DeletedStrokes {
                 s.stroke = Some(SegmentStroke { color: edge.rgba.map(|[r, g, b, a]| Color { r, g, b, a }), weight: edge.weight });
             }
             *kind = Json::of(&NodeKind::Vector { network })?;
-            restored.insert(*id);
         }
         Ok(())
     }
