@@ -670,9 +670,7 @@ fn scaling_a_flattened_shape_scales_its_match_in_another_variant() {
         let stays = place == "in a hugging frame";
         let of_match = if stays { (f64::from(match_width), height_before) } else { (width, height) };
         assert!(near(matching.0, of_match.0) && near(matching.1, of_match.1), "{case}: {matching:?}");
-        // A pattern alone, of a source that stays, is stretched with its shape, and this match changes its proportions.
-        let is_stretched = tiles == "pattern" && !scales_second && match_width != 80 && !stays;
-        for i in [0, 1].into_iter().filter(|i| is_vector[*i] && !(*i == 1 && is_stretched)) {
+        for i in [0, 1].into_iter().filter(|i| is_vector[*i]) {
             let k = if i == 1 && stays { 1.0 } else { k };
             let after = tiles_of(&s, arts[i]);
             assert_eq!(after.len(), before[i].len(), "{case}");
@@ -742,6 +740,112 @@ fn the_tiles_of_a_match_grow_as_much_as_it_does() {
         let after = look(&s);
         let grew = after.iter().zip(&before).all(|(a, b)| near(*a, growth * b));
         assert!(grew, "{case}, beside a solid {beside_a_solid}: {before:?} to {after:?}");
+    }
+}
+
+/// #4286: beside a text, which ends on a whole pixel, a filling shape of a scaled frame doesn't grow by exactly the factor
+/// along the row. Its tiles do, on both axes, and so do its match's.
+#[test]
+fn the_tiles_of_a_shape_beside_a_text_grow_evenly() {
+    use figcraft_color::{ImageScaleMode, Paint, PaintKind, PatternPaint};
+    let cases = ["i", "Tile", "A longer label"].into_iter().flat_map(|label| ["image and pattern", "pattern"].map(|tiles| (label, tiles)));
+    let cases = cases.flat_map(|case| [(false, false), (true, false), (false, true), (true, true)].map(|way| (case, way)));
+    let mut was_rounded = false;
+    for ((label, tiles), (with_source, by_dragging)) in cases {
+        let mut s = Session::new();
+        let source = rect(&mut s, 0.0, 600.0, 8.0, 8.0);
+        let layers = [(0, 301), (1000, 401)].map(|(x, width)| {
+            let text = id_of(&ex(&mut s, "text.create", json!({"text": label, "x": x, "y": 0}))["id"]).unwrap();
+            let shape = rect(&mut s, f64::from(x), 0.0, 80.0, 40.0);
+            let image = Paint::image("picture", ImageScaleMode::Tile);
+            let pattern = PaintKind::Pattern(PatternPaint { spacing: (3.0, 0.0), ..PatternPaint::new(source.0) });
+            let pattern = Paint { kind: pattern, ..image.clone() };
+            s.doc_mut().unwrap().get_mut(shape).unwrap().fills = if tiles == "pattern" { vec![pattern] } else { vec![image, pattern] };
+            let art = id_of(&ex(&mut s, "vector.flatten", json!({"ids": [shape]}))["id"]).unwrap();
+            let [row, frame] =
+                [width, 500].map(|width| id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": width, "height": 101}))["id"]).unwrap());
+            for (layer, parent) in [(text, row), (art, row), (row, frame)] {
+                ex(&mut s, "node.reparent", json!({"ids": [layer], "parent": parent}));
+            }
+            ex(&mut s, "node.set", json!({"id": row, "props": {"name": "Row", "layout": "horizontal"}}));
+            ex(&mut s, "node.set", json!({"id": art, "props": {"name": "Art", "sizingH": "fill", "sizingV": "fill"}}));
+            (art, row, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
+        });
+        ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(.., variant)| variant)}));
+        ex(&mut s, "component.multiEditVariants", json!({}));
+        let look = |s: &Session| layers.map(|(art, ..)| (s.doc().unwrap().node(art).unwrap().width, tiles_of(s, art)));
+        let before = look(&s);
+        let mut scaled = vec![layers[0].1];
+        scaled.extend(with_source.then_some(source));
+        if by_dragging {
+            let r = s.doc().unwrap().bounds_of(&scaled).unwrap();
+            ex(&mut s, "select.set", json!({"ids": scaled}));
+            ex(&mut s, "tool.scale", json!({}));
+            drag(&mut s, (r.x1, r.y1), (r.x1 + r.width() * 0.5, r.y1 + r.height() * 0.5), false);
+        } else {
+            ex(&mut s, "transform.scale", json!({"ids": scaled, "factor": 1.5}));
+        }
+        let k = s.doc().unwrap().node(layers[0].1).unwrap().width / 301.0;
+        for (variant, (after, before)) in look(&s).into_iter().zip(before).enumerate() {
+            was_rounded |= !near(after.0, k * before.0);
+            // The grid's start moves with the side that the layout stretches.
+            let is_start = |i: usize| [4, 5].contains(&(i % 7));
+            let grew = after.1.iter().zip(&before.1).enumerate().all(|(i, (a, b))| is_start(i) || near(*a, k * b));
+            let case = format!("{tiles} beside {label:?}, with its source {with_source}, dragged {by_dragging}, variant {variant}");
+            assert!(grew, "{case}: {:?} to {:?} by {k}", before.1, after.1);
+        }
+    }
+    assert!(was_rounded, "no text ended off the factor");
+}
+
+/// #4286: with the variants edited together, each corner, point, side and edge of a match keeps what it has of its own: the
+/// radii and weights grow with the match, whatever the scaled layer's are.
+#[test]
+fn the_radii_and_weights_of_a_match_stay_its_own() {
+    let lengths = |s: &Session, id: NodeId| {
+        let n = s.doc().unwrap().node(id).unwrap();
+        let NodeKind::Vector { network } = &n.kind else { return [n.corners.radii.to_vec(), n.stroke.sides.unwrap().to_vec()].concat() };
+        let edges = network.segments.iter().filter_map(|edge| edge.stroke?.weight);
+        network.vertices.iter().map(|v| v.radius).chain(edges).collect()
+    };
+    let places = [("alone", 2.0), ("filling a frame", 2.0), ("in a frame", 1.0)];
+    for (flattened, (place, growth)) in [false, true].into_iter().flat_map(|flattened| places.map(|place| (flattened, place))) {
+        let mut s = Session::new();
+        let layers = [0, 1000].map(|x| {
+            let shape = rect(&mut s, f64::from(x), 0.0, 80.0, 40.0);
+            let art = if flattened { id_of(&ex(&mut s, "vector.flatten", json!({"ids": [shape]}))["id"]).unwrap() } else { shape };
+            ex(&mut s, "node.set", json!({"id": art, "props": {"name": "Art", "cornerRadius": 5}}));
+            let n = s.doc_mut().unwrap().get_mut(art).unwrap();
+            let own = if x == 0 { 5.0 } else { 0.0 };
+            if let NodeKind::Vector { network } = &mut n.kind {
+                network.vertices[0].radius = own;
+                network.segments[0].stroke = Some(figcraft_doc::SegmentStroke { weight: Some(own + 1.0), color: None });
+            } else {
+                n.corners.radii[0] = own;
+                n.stroke.sides = Some([own, 1.0, 1.0, 1.0]);
+            }
+            let [holder, frame] = [json!({"x": x, "y": 0, "width": 80, "height": 40}), json!({"x": x, "y": 0, "width": 300, "height": 300})]
+                .map(|frame| id_of(&ex(&mut s, "frame.create", frame)["id"]).unwrap());
+            ex(&mut s, "node.set", json!({"id": holder, "props": {"name": "Holder"}}));
+            ex(&mut s, "node.reparent", json!({"ids": [art], "parent": holder}));
+            ex(&mut s, "node.reparent", json!({"ids": [holder], "parent": frame}));
+            if place == "filling a frame" {
+                ex(&mut s, "node.set", json!({"id": holder, "props": {"layout": "horizontal"}}));
+                ex(&mut s, "node.set", json!({"id": art, "props": {"sizingH": "fill", "sizingV": "fill"}}));
+            }
+            (art, holder, id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap())
+        });
+        ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(.., variant)| variant)}));
+        ex(&mut s, "component.multiEditVariants", json!({}));
+        let before = layers.map(|(art, ..)| lengths(&s, art));
+        let scaled = if place == "alone" { layers[0].0 } else { layers[0].1 };
+        ex(&mut s, "transform.scale", json!({"ids": [scaled], "factor": 2}));
+        let after = layers.map(|(art, ..)| lengths(&s, art));
+        for i in [0, 1] {
+            let k = if i == 0 { 2.0 } else { growth };
+            let grew = after[i].iter().zip(&before[i]).all(|(a, b)| near(*a, k * b));
+            assert!(grew, "{place}, flattened {flattened}, variant {i}: {:?} to {:?}", before[i], after[i]);
+        }
     }
 }
 

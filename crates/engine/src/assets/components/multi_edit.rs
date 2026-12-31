@@ -95,6 +95,7 @@ impl Change {
 
 /// What goes to one counterpart.
 struct Plan {
+    edited: NodeId,
     twin: NodeId,
     /// The changed fields.
     changes: Vec<Change>,
@@ -283,7 +284,9 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
             }
         }
         let mut props = vec![size];
-        props.extend(corner_props(old, new, edit.props));
+        if edit.scaled.is_none() {
+            props.extend(corner_props(old, new, edit.props));
+        }
         props.retain(|p| !p.is_empty());
         let links: Vec<(String, Option<String>)> = links.iter().map(|(f, s)| (f.to_string(), s.map(str::to_string))).collect();
         let nothing = changes.is_empty() && moved.is_none() && props.is_empty() && binds.is_empty() && links.is_empty();
@@ -301,6 +304,7 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
             // over to still takes the typing.
             if let Some(twin) = find(before, *other, &path).filter(|t| text.is_some() || !edited.contains(t)) {
                 plans.push(Plan {
+                    edited: *id,
                     twin,
                     changes: changes.clone(),
                     moved,
@@ -351,7 +355,7 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
                 let _ = crate::cmd::props::apply("node.set", doc, twin, props);
             }
             if let Some(scaled) = edit.scaled {
-                scale_counterpart_details(doc, before, twin, scaled);
+                scale_counterpart_details(doc, before, twin, p.edited, scaled);
             }
             for (field, sid) in &p.styles {
                 apply_style(doc, twin, field, sid.as_deref(), edit.applied);
