@@ -108,6 +108,16 @@ fn xd_import_notes_reach_convert_export_render_and_run() {
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.contains("parts of this input weren't imported"), "{err}");
     assert!(std::fs::read(&input).unwrap() == source, "the source is unchanged");
+    // So are an export and a render to a hard link of the source: they write into the file it shares.
+    for (command, name) in [("export", "alias.svg"), ("render", "alias.png")] {
+        let alias = d.join(name);
+        std::fs::hard_link(&input, &alias).unwrap();
+        let out = bin().arg(command).arg(&input).arg("-o").arg(&alias).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{command}: {err}");
+        assert!(err.contains("is the input, which it would replace"), "{command}: {err}");
+        assert!(std::fs::read(&input).unwrap() == source, "{command}: the source is unchanged");
+    }
     // An output that is a link to the source would replace the only copy of "About".
     #[cfg(unix)]
     {

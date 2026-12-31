@@ -26,7 +26,8 @@ when a signal ends the process. Output goes to stdout and diagnostics to stderr;
 (`figcraft-cli commands | head -1`) ends the run quietly instead of with a panic.
 
 Writing over the input is refused: `convert` and `run` with an output that is the input file
-(`--out` the same file as `--in`), and `export -o` or `render -o` naming the file they read, exit
+(`--out` the same file as `--in`), and `export -o` or `render -o` naming the file they read (also
+through a symbolic or hard link), exit
 with 2 and say so, rather than replacing the document. Pass `--in-place` to `convert` or `run` to
 mean it. `--in-place` with a different output file is a usage error too. `connect publish`
 saves into the design file by design, as described below.
