@@ -178,6 +178,161 @@ fn add_variant_on_a_lone_component_in_auto_layout_keeps_its_place() {
     healthy(&s);
 }
 
+/// Combining slash-named components keeps their names' choices: the shared leading segment names
+/// the set and the rest become its properties, and one undo gives back the four mains as named.
+#[test]
+fn combining_slash_named_components_keeps_their_choices() {
+    let mut s = Session::new();
+    let names = ["Chip/Small/Quiet", "Chip/Small/Bold", "Chip/Large/Quiet", "Chip/Large/Bold"];
+    let ids: Vec<NodeId> = names.iter().enumerate().map(|(k, n)| component(&mut s, n, k as f64 * 200.0)).collect();
+    let before = s.doc().unwrap().clone();
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": ids})));
+    assert_eq!(sets(&s), 1);
+    assert_eq!(node(&s, set).name, "Chip");
+    let options = crate::components::variant_options(s.doc().unwrap(), set);
+    let values = |p: &str| options.iter().find(|(k, _)| k == p).map(|(_, v)| v.len());
+    assert_eq!((options.len(), values("Property 1"), values("Property 2")), (2, Some(2), Some(2)), "{options:?}");
+    // An instance offers both sizes and both treatments.
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 200})));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Property 1": "Large", "Property 2": "Bold"}}));
+    assert!(matches!(node(&s, i).kind, NodeKind::Instance { component, .. } if component == ids[3]));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Property 1": "Small", "Property 2": "Quiet"}}));
+    assert!(matches!(node(&s, i).kind, NodeKind::Instance { component, .. } if component == ids[0]));
+    healthy(&s);
+    ex(&mut s, "edit.undo", json!({}));
+    ex(&mut s, "edit.undo", json!({}));
+    ex(&mut s, "edit.undo", json!({}));
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(*s.doc().unwrap(), before, "undo gives back the four mains and their names");
+}
+
+/// Slash names that share no leading segment still keep every segment as a value; a name without
+/// a slash leaves the numbered defaults.
+#[test]
+fn slash_names_without_a_shared_segment_or_a_slash() {
+    let mut s = Session::new();
+    let a = component(&mut s, "Small/Quiet", 0.0);
+    let b = component(&mut s, "Large/Bold", 200.0);
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [a, b]})));
+    assert!(!node(&s, set).name.contains('/'), "{}", node(&s, set).name);
+    assert_eq!((node(&s, a).name.as_str(), node(&s, b).name.as_str()), ("Property 1=Small, Property 2=Quiet", "Property 1=Large, Property 2=Bold"));
+    let c = component(&mut s, "Chip/Small", 400.0);
+    let d = component(&mut s, "Plain", 600.0);
+    ex(&mut s, "component.combineVariants", json!({"ids": [c, d]}));
+    assert!(node(&s, d).name.starts_with("Property 1="), "{}", node(&s, d).name);
+    assert!(!node(&s, c).name.contains('/'), "{}", node(&s, c).name);
+    // Uneven segment counts and a comma in a value keep the numbered defaults too.
+    for (k, pair) in [["Chip/Small", "Chip/Large/Bold"], ["Chip/Small, Compact", "Chip/Large"]].iter().enumerate() {
+        let x = 800.0 + k as f64 * 400.0;
+        let (e, f) = (component(&mut s, pair[0], x), component(&mut s, pair[1], x + 200.0));
+        ex(&mut s, "component.combineVariants", json!({"ids": [e, f]}));
+        let names = [node(&s, e).name, node(&s, f).name];
+        assert!(names.iter().all(|n| n.starts_with("Property 1=") && !n.contains(',')), "{names:?}");
+    }
+}
+
+/// A set lacking some combinations (Small/Quiet and Large/Bold only): changing one property at a
+/// time, as the Design panel does, reaches the variant with that value in both directions.
+#[test]
+fn one_property_at_a_time_reaches_a_set_with_missing_combinations() {
+    let mut s = Session::new();
+    let a = component(&mut s, "Chip/Small/Quiet", 0.0);
+    let b = component(&mut s, "Chip/Large/Bold", 200.0);
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [a, b]})));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 200})));
+    let uses_main = |s: &Session, target| matches!(node(s, i).kind, NodeKind::Instance { component, .. } if component == target);
+    assert!(uses_main(&s, a));
+    for (prop, value, to) in [("Property 1", "Large", b), ("Property 1", "Small", a), ("Property 2", "Bold", b), ("Property 2", "Quiet", a)] {
+        ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {prop: value}}));
+        assert!(uses_main(&s, to), "{prop}={value}");
+    }
+    healthy(&s);
+}
+
+/// The numbered fallback takes a free property name too: a text property already called
+/// "Property 1" stays editable, and the variants still switch.
+#[test]
+fn numbered_fallback_leaves_an_existing_property_name_alone() {
+    let mut s = Session::new();
+    let a = component(&mut s, "Chip/Small", 0.0);
+    let b = component(&mut s, "Chip/Large/Bold", 200.0);
+    let label = idv(&ex(&mut s, "text.create", json!({"text": "Chip", "x": 10, "y": 10, "parent": a, "props": {"name": "Label"}})));
+    ex(&mut s, "component.addProperty", json!({"id": a, "name": "Property 1", "type": "text", "layer": label}));
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [a, b]})));
+    let options = crate::components::variant_options(s.doc().unwrap(), set);
+    assert!(options.len() == 1 && options.iter().all(|(p, _)| p != "Property 1"), "{options:?}");
+    let (prop, values) = options[0].clone();
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 200})));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Property 1": "Buy"}}));
+    assert_eq!(crate::components::tests::chars(&s, kids(&s, i)[1]), "Buy", "the text property is set");
+    let mut props = json!({});
+    props[&prop] = json!(values[1]);
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": props}));
+    assert!(matches!(node(&s, i).kind, NodeKind::Instance { component, .. } if component == b));
+    healthy(&s);
+}
+
+#[test]
+fn numbered_fallback_skips_explicit_variant_properties() {
+    let mut s = Session::new();
+    let explicit = component(&mut s, "Property 2=Variant2", 0.0);
+    let fallback = component(&mut s, "Chip/Small", 200.0);
+    let label = idv(&ex(&mut s, "text.create", json!({"text": "Chip", "parent": explicit, "props": {"name": "Label"}})));
+    ex(&mut s, "component.addProperty", json!({"id": explicit, "name": "Property 1", "type": "text", "layer": label}));
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [explicit, fallback]})));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set})));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Property 1": "Buy"}}));
+    assert_eq!(crate::components::tests::chars(&s, kids(&s, i)[1]), "Buy");
+    for (prop, target) in [("Property 3", fallback), ("Property 2", explicit)] {
+        ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {prop: "Variant2"}}));
+        assert!(matches!(node(&s, i).kind, NodeKind::Instance { component, .. } if component == target));
+    }
+    healthy(&s);
+}
+
+/// A value every component shares is still a choice: the set is named after the first segment only.
+/// A comma in that first segment doesn't stop the rest becoming values.
+#[test]
+fn shared_values_and_a_comma_in_the_set_name_stay_choices() {
+    let mut s = Session::new();
+    let a = component(&mut s, "Chip/Small/Quiet", 0.0);
+    let b = component(&mut s, "Chip/Small/Bold", 200.0);
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [a, b]})));
+    assert_eq!(node(&s, set).name, "Chip");
+    let options = crate::components::variant_options(s.doc().unwrap(), set);
+    assert_eq!(options.iter().map(|(_, v)| v.len()).collect::<Vec<_>>(), vec![1, 2], "{options:?}");
+
+    let c = component(&mut s, "Chip, Compact/Small", 400.0);
+    let d = component(&mut s, "Chip, Compact/Large", 600.0);
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [c, d]})));
+    assert_eq!(node(&s, set).name, "Chip, Compact");
+    let options = crate::components::variant_options(s.doc().unwrap(), set);
+    assert_eq!(options.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(), vec![vec!["Small".to_string(), "Large".to_string()]]);
+}
+
+/// A component property already named like a generated variant property keeps working: the
+/// variant property takes a free name, and both can be set on an instance.
+#[test]
+fn slash_variants_leave_existing_property_names_alone() {
+    let mut s = Session::new();
+    let names = ["Chip/Small/Quiet", "Chip/Small/Bold", "Chip/Large/Quiet", "Chip/Large/Bold"];
+    let ids: Vec<NodeId> = names.iter().enumerate().map(|(k, n)| component(&mut s, n, k as f64 * 200.0)).collect();
+    let label = idv(&ex(&mut s, "text.create", json!({"text": "Chip", "x": 10, "y": 10, "parent": ids[0], "props": {"name": "Label"}})));
+    ex(&mut s, "component.addProperty", json!({"id": ids[0], "name": "Property 2", "type": "text", "layer": label}));
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": ids})));
+    let options = crate::components::variant_options(s.doc().unwrap(), set);
+    assert!(options.iter().all(|(p, _)| p != "Property 2"), "{options:?}");
+    let treatment = options.iter().find(|(_, v)| v.iter().any(|v| v == "Bold")).map(|(p, _)| p.clone()).unwrap();
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 200})));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Property 2": "Buy"}}));
+    assert_eq!(crate::components::tests::chars(&s, kids(&s, i)[1]), "Buy", "the text property is set");
+    let mut props = json!({});
+    props[&treatment] = json!("Bold");
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": props}));
+    assert!(matches!(node(&s, i).kind, NodeKind::Instance { component, .. } if component == ids[1]));
+    healthy(&s);
+}
+
 /// #2182: a set without auto layout keeps its size when a variant grows past it (it is sized only
 /// when variants are combined or added) and clips it. `node.set` says so in `warnings`; with auto
 /// layout on the set, it grows and there is nothing to say.

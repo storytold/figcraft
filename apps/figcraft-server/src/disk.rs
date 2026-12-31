@@ -92,13 +92,40 @@ fn write_atomic_as(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
 /// Make a rename in `dir` durable (directories can't be opened for that on Windows).
 pub fn sync_dir(dir: Option<&Path>) {
     #[cfg(unix)]
-    if let Some(d) = dir
-        && let Ok(f) = File::open(d)
-    {
-        let _ = f.sync_all();
+    if let Some(d) = dir {
+        match File::open(d) {
+            Ok(f) => {
+                if let Err(e) = f.sync_all() {
+                    log::warn!("can't sync {}: {e}", d.display());
+                }
+            }
+            Err(e) => log::warn!("can't open {} to sync: {e}", d.display()),
+        }
     }
     #[cfg(not(unix))]
     let _ = dir;
+}
+
+/// Remove a leftover file; one that is already gone is fine, any other failure is logged.
+pub fn remove_stale(path: &Path) {
+    if let Err(e) = fs::remove_file(path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        log::warn!("can't remove {}: {e}", path.display());
+    }
+}
+
+/// A file's size, or `None` when it is missing (any other failure is logged).
+pub fn len_of(path: &Path) -> Option<u64> {
+    match fs::metadata(path) {
+        Ok(m) => Some(m.len()),
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                log::warn!("can't read the size of {}: {e}", path.display());
+            }
+            None
+        }
+    }
 }
 
 /// Read a file of at most `max` bytes (a longer one is refused without being read).
@@ -530,6 +557,17 @@ mod tests {
         deleted: BTreeSet<figcraft_collab::NodeId>,
         removed: BTreeSet<figcraft_collab::Entry>,
         log: Vec<figcraft_collab::Accepted>,
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_dir_logs_when_the_directory_cannot_be_opened() {
+        let missing = std::env::temp_dir().join("figcraft-sync-dir-missing-dir");
+        let (_, captured) = crate::test_log::capture(|| sync_dir(Some(&missing)));
+        assert!(
+            captured.iter().any(|line| line.contains("can't open") && line.contains("figcraft-sync-dir-missing-dir")),
+            "the open failure is warned about, got {captured:?}"
+        );
     }
 
     #[test]

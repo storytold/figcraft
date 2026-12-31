@@ -32,6 +32,58 @@ fn unchecking_an_offered_style_publishes_without_it() {
     assert!(offered("Alpha") && !offered("Beta"), "{:?}", m.styles);
 }
 
+/// Two files whose components share ids each keep their own checked rows and description: a
+/// choice made in one and left unpublished neither shows in nor publishes with the other.
+#[test]
+fn each_file_keeps_its_own_publish_choices() {
+    use egui::Event;
+    let mut s = Session::empty();
+    let mut ids = Vec::new();
+    for file in ["One", "Two"] {
+        s.execute("file.new", &json!({"name": file})).unwrap();
+        for name in ["Card", "Badge"] {
+            let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 80, "height": 40, "name": name})).unwrap();
+            ids.push(s.execute("component.create", &json!({"ids": [f["id"]]})).unwrap()["id"].clone());
+        }
+    }
+    assert_eq!(ids[..2], ids[2..], "the files' components share ids");
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.app.ui.left_tab = crate::LeftTab::Assets;
+    u.app.ui.libraries = true;
+    u.app.run("doc.switch", json!({"index": 0}));
+    u.frame(vec![]);
+    // Clicks the text `text` that `key` ranks first.
+    let click_first = |u: &mut crate::layers_drag_tests::Ui, text: &str, key: fn(egui::Pos2) -> f32| {
+        let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+        let (_, p, size) =
+            crate::live_tests::texts(&shapes).into_iter().filter(|(t, ..)| t == text).min_by(|a, b| key(a.1).total_cmp(&key(b.1))).unwrap();
+        u.button(p + size / 2.0, true);
+        u.button(p + size / 2.0, false);
+        u.frame(vec![]);
+    };
+    // The form's row, not the frame's title on the canvas to its right.
+    click_first(&mut u, "Card", |p| p.x);
+    click_text(&mut u, "Description (optional)");
+    u.frame(vec![Event::Text("Card retired".into())]);
+    // The file tab (the strip on top), clicked while the description is still being typed.
+    click_first(&mut u, "Two", |p| p.y);
+    assert_eq!(u.app.session.docs[u.app.session.active].doc.name, "Two", "the tab switched files");
+    let manifest = |u: &crate::layers_drag_tests::Ui, i: usize| u.app.session.docs[i].doc.published.as_ref().map(|p| p.manifest.clone());
+    let offered = |m: &figcraft_doc::LibraryManifest, name: &str| m.components.iter().any(|c| c.name == name && c.published);
+
+    click_text(&mut u, "Publish");
+    let two = manifest(&u, 1).expect("the second file published");
+    assert!(offered(&two, "Card") && offered(&two, "Badge"), "{:?}", two.components);
+    assert!(two.description.is_empty(), "{:?}", two.description);
+    assert!(manifest(&u, 0).is_none(), "the first file is not published");
+
+    click_first(&mut u, "One", |p| p.y);
+    click_text(&mut u, "Publish");
+    let one = manifest(&u, 0).expect("the first file published");
+    assert!(!offered(&one, "Card") && offered(&one, "Badge"), "{:?}", one.components);
+    assert_eq!(one.description, "Card retired");
+}
+
 #[test]
 fn the_form_names_the_guidelines_that_go_along() {
     let mut s = Session::new();

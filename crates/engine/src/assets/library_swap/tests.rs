@@ -164,11 +164,11 @@ fn swap_to_a_library_file_not_enabled_yet_enables_it() {
 
     for refused in [plain.as_str(), "no such library"] {
         assert!(s.execute("library.swap", &json!({"from": a, "to": refused})).is_err(), "{refused}");
-        assert_eq!(enabled(&s), [a.clone()], "{refused}: nothing enabled");
+        assert_eq!(enabled(&s), [a.as_str()], "{refused}: nothing enabled");
     }
     let r = ex(&mut s, "library.swap", json!({"from": a, "to": pb}));
     assert_eq!((r["components"].as_u64(), &r["removed"]), (Some(1), &json!(true)), "{r}");
-    assert_eq!(enabled(&s), [b.clone()]);
+    assert_eq!(enabled(&s), [b.as_str()]);
     let text = |s: &Session| {
         let doc = s.doc().unwrap();
         doc.node(doc.node(inst).unwrap().children[0]).unwrap().kind.text().map(|t| t.characters.clone())
@@ -190,8 +190,51 @@ fn swap_to_a_library_file_not_enabled_yet_enables_it() {
     // One undo of each brings A back, enabled alone.
     s.undo().unwrap();
     s.undo().unwrap();
-    assert_eq!(enabled(&s), [a.clone()]);
+    assert_eq!(enabled(&s), [a.as_str()]);
     assert_eq!(library_of(s.doc().unwrap(), main_of(&s, inst)), Some(a.as_str()));
+}
+
+#[test]
+fn team_links_must_be_enabled_before_a_swap() {
+    let dir = Scratch(std::env::temp_dir().join(format!("figcraft-libswap-team-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("source.figcraft").to_string_lossy().into_owned();
+    let id = library(&path, "#0000ff", &[]);
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let link = "figcraft://example.invalid/file?token=swap-test-token";
+    let source = s.load_library(&path).unwrap();
+    s.libraries.insert(link, Ok(source));
+    let before = s.doc().unwrap().libraries.enabled.clone();
+    assert!(!s.library_allowed(link));
+    let err = s.execute("library.swap", &json!({"from": id, "to": link})).unwrap_err().to_string();
+    assert!(!err.contains("swap-test-token"));
+    assert_eq!(s.doc().unwrap().libraries.enabled, before);
+    assert!(!s.library_allowed(link));
+}
+
+#[test]
+fn plugins_swap_only_to_enabled_libraries() {
+    use crate::plugins_tests::{OnRefusal, install, manifest, run_err, script};
+
+    let dir = Scratch(std::env::temp_dir().join(format!("figcraft-libswap-plugin-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let pa = dir.0.join("a.figcraft").to_string_lossy().into_owned();
+    let pb = dir.0.join("b.figcraft").to_string_lossy().into_owned();
+    let a = library(&pa, "#0000ff", &[]);
+    let b = library(&pb, "#00ff00", &[]);
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": pa}));
+    let inst = idv(&ex(&mut s, "library.place", json!({"library": a, "component": "Button"})));
+    for (plugin, to) in [("org.test.local", pb.as_str()), ("org.test.team", "figcraft://example.invalid/file?token=swap-test-token")] {
+        let calls = [("library.swap", json!({"from": a, "to": to}))];
+        install(&mut s, manifest(plugin, "write", &["library.swap"]), &script(&calls, OnRefusal::Fail, ""));
+        assert!(run_err(&mut s, plugin).contains("only to an enabled library"));
+        assert_eq!(s.doc().unwrap().libraries.enabled.len(), 1);
+    }
+    ex(&mut s, "library.add", json!({"path": pb}));
+    ex(&mut s, "plugin.run", json!({"id": "org.test.local"}));
+    assert_eq!(library_of(s.doc().unwrap(), main_of(&s, inst)), Some(b.as_str()));
 }
 
 #[test]

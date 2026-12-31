@@ -598,7 +598,9 @@ fn variant_properties_follow_string_variables() {
         NodeKind::Instance { component, .. } => component,
         _ => panic!(),
     };
-    assert!(s.execute("variable.bind", &json!({"ids": [i], "field": "componentProperties/State", "variable": "count"})).is_err());
+    // A number naming no variant (`1`) binds and leaves the variant as it is.
+    ex(&mut s, "variable.bind", json!({"ids": [i], "field": "componentProperties/State", "variable": "count"}));
+    assert_eq!(main(&s), variants[0]);
     ex(&mut s, "variable.bind", json!({"ids": [i], "field": "componentProperties/State", "variable": "state"}));
     assert_eq!(main(&s), variants[0]);
     ex(&mut s, "variable.setMode", json!({"ids": [i], "collection": "UI", "mode": "Busy"}));
@@ -968,6 +970,75 @@ fn plain_design_tokens_update_the_default_mode() {
     let radius = s.doc().unwrap().variables.get("radius").unwrap().clone();
     assert_eq!(radius.values.get(&coll.modes[0].id), Some(&VariableValue::Number(10.0)));
     assert_eq!(radius.values.get(&coll.modes[1].id), Some(&VariableValue::Number(6.5)), "the other mode keeps its value");
+}
+
+// Brand tokens imported over one mode of an extended collection: only what differs from the
+// collection it extends becomes an override, which reset takes back; the other mode keeps its values.
+#[test]
+fn tokens_imported_into_an_extended_mode_override_only_what_differs() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Brand", "modes": ["Light", "Dark"]}));
+    for (name, light, dark) in [("primary", "#ff0000", "#110000"), ("secondary", "#00ff00", "#001100")] {
+        ex(&mut s, "variable.create", json!({"collection": "Brand", "name": name, "type": "color", "values": {"Light": light, "Dark": dark}}));
+    }
+    let ext = ex(&mut s, "variable.extendCollection", json!({"collection": "Brand"}))["id"].as_str().unwrap().to_string();
+    let (light, dark) = {
+        let c = s.doc().unwrap().variables.collection(&ext).unwrap();
+        (c.modes[0].id.clone(), c.modes[1].id.clone())
+    };
+    // An override from before, which the parent's value in the file takes back.
+    let primary = var(&s, &ext, "primary").id.clone();
+    ex(&mut s, "variable.set", json!({"variable": primary, "mode": "Light", "value": "#0000ff"}));
+    let file = json!({"Acme": {"primary": {"$type": "color", "$value": "#ff0000"}, "secondary": {"$type": "color", "$value": "#123456"}}});
+    for bad in [json!({"variables": file, "mode": "Light"}), json!({"variables": file, "collection": ext, "mode": "Dim"})] {
+        assert!(s.execute("variable.import", &bad).is_err(), "{bad}");
+    }
+    let r = ex(&mut s, "variable.import", json!({"variables": file, "collection": ext, "mode": "Light"}));
+    assert_eq!((r["collections"].as_u64(), r["variables"].as_u64(), r["updated"].as_u64()), (Some(0), Some(0), Some(2)), "{r}");
+    let (p, sec) = (var(&s, &ext, "primary").clone(), var(&s, &ext, "secondary").clone());
+    assert!(p.overrides.is_empty(), "the parent's value is no override");
+    assert_eq!(hex(p.values.get(&light)), "FF0000");
+    assert_eq!(sec.overrides.iter().collect::<Vec<_>>(), [&light], "only the difference is an override");
+    assert_eq!(hex(sec.values.get(&light)), "123456");
+    assert_eq!((hex(p.values.get(&dark)), hex(sec.values.get(&dark))), ("110000".into(), "001100".into()), "the other mode keeps its values");
+    let brand = s.doc().unwrap().variables.collection("Brand").unwrap().id.clone();
+    assert_eq!(hex(var(&s, &brand, "secondary").values.get(&light)), "00FF00", "the parent keeps its value");
+
+    ex(&mut s, "variable.resetOverride", json!({"variable": sec.id, "mode": "Light"}));
+    let sec = var(&s, &ext, "secondary");
+    assert!(sec.overrides.is_empty());
+    assert_eq!(hex(sec.values.get(&light)), "00FF00", "reset brings back the parent's value");
+    healthy(&s);
+}
+
+#[test]
+fn ambiguous_mode_import_preserves_variables_and_aliases() {
+    let mut s = Session::new();
+    let file = json!({
+        "Brand": {"primary": {"$type": "color", "$value": "#ff0000"}, "foreground": {"$value": "{Brand.primary}"}},
+        "Accent": {"primary": {"$type": "color", "$value": "#0000ff"}, "background": {"$value": "{Accent.primary}"}}
+    });
+    let r = ex(&mut s, "variable.import", json!({"variables": file}));
+    assert_eq!(r["variables"], 4);
+    assert_eq!(r["updated"], 0);
+    let mode = s.doc().unwrap().variables.collection("Brand").unwrap().modes[0].id.clone();
+    let before = ex(&mut s, "variable.export", json!({}));
+    let err = s.execute("variable.import", &json!({"variables": file, "collection": "Brand", "mode": mode})).unwrap_err().to_string();
+    assert!(err.contains("ambiguous") && err.contains("primary"), "{err}");
+    assert_eq!(ex(&mut s, "variable.export", json!({})), before, "both colors and alias targets survive");
+}
+
+#[test]
+fn malformed_import_target_cannot_fall_back_to_importing_the_file() {
+    let mut s = Session::new();
+    let file = json!({"variableCollections": {}, "variables": {}, "textStyles": [{"name": "Body", "style": {}}]});
+    let before = ex(&mut s, "variable.export", json!({}));
+    for target in [json!({"collection": ["Brand"]}), json!({"collection": {}}), json!({"collection": null}), json!({"mode": null})] {
+        let mut params = target;
+        params["variables"] = file.clone();
+        assert!(s.execute("variable.import", &params).is_err(), "{params}");
+        assert_eq!(ex(&mut s, "variable.export", json!({})), before);
+    }
 }
 
 // A tokens file of only an empty collection (#3499) reads back: it has no `$value` anywhere, only

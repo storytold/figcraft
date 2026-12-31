@@ -366,6 +366,7 @@ impl FigApp {
                         self.ui.home = false;
                         let mut pane = present::Pane::new(start, &self.session);
                         pane.window = r.data.get("window").and_then(Value::as_bool).unwrap_or(false);
+                        pane.set_follow(r.data.get("follow").and_then(Value::as_bool).unwrap_or(false));
                         self.ui.preview = Some(pane);
                     }
                 }
@@ -505,6 +506,7 @@ impl FigApp {
         updates_ui::tick(self, ctx);
         crate::plugins_ui::check_updates(self, ctx);
         crate::assets_panel::refresh_libraries(self, ctx);
+        crate::assets_panel::forget_moved_publish_choices(self, ctx);
         // The timer music follows a pause, stop or 0:00 that arrived while the window is hidden;
         // it asks to be woken when the soonest timer runs out.
         crate::timer_music::sync(self, ctx);

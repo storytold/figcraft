@@ -56,7 +56,7 @@ impl FigApp {
             }
         };
         let name = keep.unwrap_or_else(|| r["name"].as_str().unwrap_or_default()).to_string();
-        let delivery = self.deliver_document(&name, &r);
+        let delivery = self.deliver_document(&name, &r, keep.is_none());
         if let Some(out) = r.as_object_mut() {
             out.remove("data");
             out.insert("name".into(), json!(name));
@@ -101,12 +101,12 @@ impl FigApp {
 
     /// [`download`](Self::download) for the document's own file (`file.saveAs {data: true}`'s
     /// result), through [`Services::deliver_document`] with the file as it is now.
-    fn deliver_document(&mut self, name: &str, result: &Value) -> Delivery {
+    fn deliver_document(&mut self, name: &str, result: &Value, save_as: bool) -> Delivery {
         use base64::Engine as _;
         let bytes = result["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok());
         let file = self.session.docs.get(figcraft_engine::branches::file_tab(&self.session)).map(FileSnapshot::of);
         let delivery = match (bytes, file) {
-            (Some(bytes), Some(file)) => self.services.deliver_document(name, &bytes, file),
+            (Some(bytes), Some(file)) => self.services.deliver_document(name, &bytes, file, save_as),
             _ => Delivery::Refused,
         };
         if delivery == Delivery::Refused {

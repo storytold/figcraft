@@ -236,6 +236,25 @@ pub struct Libraries {
     /// snapshot: which of the published ones are).
     #[serde(default, skip_serializing_if = "StickerMarks::is_empty")]
     pub stickers: StickerMarks,
+    /// Main components cut from a file that published them and pasted into this one: the
+    /// library asset each was, so this file's publish review tells them from new components.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<MovedComponent>,
+}
+
+/// A main component (or set) moved into this file from a library file that published it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MovedComponent {
+    /// The local main's (or set's) id.
+    pub root: NodeId,
+    /// The library it was published in: its id and its name then.
+    pub library: String,
+    #[serde(default)]
+    pub library_name: String,
+    /// Its id in that library, and its published name.
+    pub key: NodeId,
+    #[serde(default)]
+    pub name: String,
 }
 
 /// How a library offers its components as board stickers. In a file: the whole library, or the
@@ -341,6 +360,7 @@ impl Libraries {
             && self.inserted.is_empty()
             && self.asset_counts.is_empty()
             && self.stickers.is_empty()
+            && self.moved.is_empty()
     }
 
     /// Serde helper: leave the field out of files that use no libraries.
@@ -355,6 +375,11 @@ impl Libraries {
     /// The import record of the copy rooted at local node `root`.
     pub fn import_of(&self, root: NodeId) -> Option<&ImportedComponent> {
         self.components.iter().find(|c| c.root == root)
+    }
+
+    /// Where local main (or set) `root` was moved from, when it was cut from a library file.
+    pub fn moved_from(&self, root: NodeId) -> Option<&MovedComponent> {
+        self.moved.iter().find(|m| m.root == root)
     }
 
     /// The import record of the local (remote) style `local`.

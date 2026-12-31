@@ -4,6 +4,8 @@ import base64
 import gzip
 import hashlib
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -26,7 +28,8 @@ class PackageSiteTests(unittest.TestCase):
         )
 
     def test_oversize_module_round_trips_and_both_requests_use_the_packed_digest(self):
-        package_site(self.site, len(self.raw) // 2)
+        script = Path(__file__).resolve().with_name("package_site.py")
+        subprocess.run([sys.executable, str(script), str(len(self.raw) // 2)], cwd=self.site, check=True)
         packed, = self.site.glob("*.wasm.bin")
         payload = packed.read_bytes()
         self.assertEqual(gzip.decompress(payload), self.raw)

@@ -49,7 +49,9 @@ def package_site(site: Path, limit: int) -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: run package_site.py MAX_BYTES from the staged site")
     try:
-        package_site(Path(sys.argv[1]), int(sys.argv[2]))
+        package_site(Path.cwd(), int(sys.argv[1]))
     except (ValueError, OSError) as error:
         sys.exit(f"error: {error}")

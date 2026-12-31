@@ -177,7 +177,7 @@ unsaved changes. Two opt-in transports carry the same messages:
 |---|---|---|
 | `figcraft:ready` | app → page | `version`, `appVersion`: the app is running and listening; send a file now |
 | `figcraft:open` | page → app | `name`, `bytes` (an `ArrayBuffer` or `Uint8Array`): open like File › Open (a payload over the browser open limit of 512 MB is refused; anything malformed is ignored) |
-| `figcraft:save` | app → page | `name`, `saveAs`, `bytes` (a transferred `ArrayBuffer`), and `id` for a document save to a page that confirms saves (below): every file the app would otherwise download. The page stores it and reports failures itself. `saveAs` says whether the file becomes the document's file: `false` after Save of the file the page sent, by the document it opened as, under its own name; `true` for a document file (`.figcraft`, `.json`) under a name the page didn't send — Save As, or a Save of a document the page never sent — or from another document under the name of the file the page sent, after which the next Save carries that name with `false`; `false` for copies and exports that don't become the document (rendered images, SVG, PDF, `.fig` copies, the variables exports) |
+| `figcraft:save` | app → page | `name`, `saveAs`, `bytes` (a transferred `ArrayBuffer`), and `id` for a document save to a page that confirms saves (below): every file the app would otherwise download. The page stores it and reports failures itself. `saveAs` says whether the file becomes the document's file: `false` after Save of the file the page sent, by the document it opened as, under its own name; `true` for File ▸ Save as… (Ctrl/Cmd+Shift+S), even when the suggested name matches the current file, or a Save of a document file (`.figcraft`, `.json`) the page does not yet own for that tab, after which the next Save carries that name with `false`; `false` for copies and exports that don't become the document (rendered images, SVG, PDF, `.fig` copies, the variables exports) |
 | `figcraft:saved` | page → app | `id`: the page stored the `figcraft:save` that carried this `id` (only with confirmed saves) |
 | `figcraft:dirty` | app → page | `dirty`: unsaved changes appeared or went away |
 | `figcraft:failed` | app → page | `error`, and `id` for a save the page didn't confirm in time: the app couldn't start (no WebGPU or WebGL2, for example), or that save counts as not stored |
@@ -211,8 +211,8 @@ must say so itself. A page that wants the app to wait opts in with `&save=manage
   page). The document keeps its unsaved changes (`figcraft:dirty` stays `true`) until the page
   answers `figcraft:saved` with that `id`. Edits made while the save was on its way stay unsaved
   after the answer: the document is saved as of the file the page stored.
-- A Save As (`saveAs: true`) becomes the document's file only once confirmed, so a Save after a
-  failed Save As is still `saveAs: true`.
+- A Save As (`saveAs: true`) becomes the document's file only once confirmed. If it fails, Save
+  still targets the previous file, or requests a new file if the document had none.
 - One save waits at a time. A newer save replaces it, and a `figcraft:saved` for any other `id` (an
   older save, a repeat) is ignored. A `figcraft:open` forgets the save still waiting: the user is told it wasn't saved, and the document it was for keeps its unsaved changes.
 - A save the page doesn't confirm within 30 seconds counts as not stored: the user is told, and the

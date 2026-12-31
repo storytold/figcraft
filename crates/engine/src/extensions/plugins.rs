@@ -396,6 +396,9 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
         return Some("plugins cannot invoke another code generator".into());
     }
     // A saved version is the file's history, which plugins can't read (`version.` is denied).
+    if command == "version.list" && get(params, "layer").is_some() {
+        return Some("plugins cannot inspect layer history".into());
+    }
     if command == "dev.compare" && get(params, "version").is_some_and(|v| !v.is_null()) {
         return Some("plugins can't read saved versions: leave out `version`".into());
     }
@@ -627,6 +630,13 @@ impl figcraft_plugin::Host for EngineHost<'_> {
                     return Err(format!("the image is {len} bytes, too large for a reply of at most {max} bytes once encoded"));
                 }
             }
+        }
+        // Enabling a new library goes through library.add and its manifest checks.
+        if command == "library.swap"
+            && let Some(to) = string(&params, "to")
+            && crate::library::find_link(self.s.doc().map_err(|e| e.to_string())?, &to).is_none()
+        {
+            return Err("plugins may swap only to an enabled library".into());
         }
         let (params, own, team) = match command {
             "library.add" => match library_to_add(self.s, self.manifest, &params)? {
@@ -1527,6 +1537,7 @@ mod refusal_tests {
     #[test]
     fn plugins_cannot_compare_against_a_saved_version() {
         let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm","permissions":{"access":"write"}}"#).unwrap();
+        assert!(refusal(&m, "version.list", &json!({"layer": 1})).is_some());
         assert!(refusal(&m, "dev.compare", &json!({"version": "v1"})).is_some());
         assert!(refusal(&m, "dev.compare", &json!({"version": null})).is_none());
         assert!(refusal(&m, "dev.compare", &json!({})).is_none());

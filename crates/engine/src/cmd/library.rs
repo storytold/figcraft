@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.list",
             "List libraries",
-            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish), documents? (also each library's guideline documents, the Markdown document layers it was published with: [{name, markdown}]; from the version this file already has when its server can't be asked)}  → enabled libraries (version, updates, errors), then the built-in ones (`builtin`: shipped with FigCraft, usable in every file without adding them; the first use enables one), and this file's published library",
+            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish: a component cut from a library file and pasted here names that library and its component there in `movedFrom` {library, libraryName, component, name}),documents? (also each library's guideline documents, the Markdown document layers it was published with: [{name, markdown}]; from the version this file already has when its server can't be asked)}  → enabled libraries (version, updates, errors), then the built-in ones (`builtin`: shipped with FigCraft, usable in every file without adding them; the first use enables one), and this file's published library",
             false,
             list
         ),
@@ -76,7 +76,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.swap",
             "Swap library",
-            "{from (an enabled library: id, name or path), to (another enabled library; or a library file or team library link not enabled yet, enabled by the swap as library.add does)}  re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], dropped: [names of `from`'s copies nothing used (a component imported but not placed, a variable imported but not bound): removed, not moved], removed (nothing of `from` is used any more: it was removed)}",
+            "{from (an enabled library: id, name or path), to (another enabled library; or a local library file to enable)}  re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], dropped: [names of `from`'s copies nothing used (a component imported but not placed, a variable imported but not bound): removed, not moved], removed (nothing of `from` is used any more: it was removed)}",
             true,
             swap_cmd
         ),
@@ -125,13 +125,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.swapAt",
             "Swap instance to library component",
-            "{library, component (id or name of a published component, set or variant), x, y (page point)}  copies the component in and swaps the instance there to it (as instance.swapAt)",
+            "{library, component (id or name of a published component, set or variant), x, y (page point), nested?}  copies the component in and swaps the instance there to it (as instance.swapAt)",
             true,
             |s, p| {
                 let (_, lib, key) = component_arg(s, "library.swapAt", p)?;
                 let map = import(s.doc_mut()?, &lib, &[key], false)?;
                 let local = map.get(&key).copied().ok_or_else(|| EngineError::Other("the component didn't import".into()))?;
-                super::component::swap_at(s, &with(p, &["x", "y"], json!({"component": local})))
+                super::component::swap_at(s, &with(p, &["x", "y", "nested"], json!({"component": local})))
             }
         ),
         spec!(
@@ -215,6 +215,11 @@ pub(crate) fn library(s: &mut Session, cmd: &str, p: &Value) -> Result<(LibraryL
     let link = find_link(s.doc()?, &key)
         .cloned()
         .ok_or_else(|| bad(cmd, format!("no enabled library `{key}` (library.list shows them; library.add enables one)")))?;
+    let lib = load_link(s, &link)?;
+    Ok((link, lib))
+}
+
+fn load_link(s: &mut Session, link: &LibraryLink) -> Result<Arc<PublishedLibrary>> {
     let lib = s.load_library(&link.path)?;
     if lib.manifest.id != link.id {
         return Err(EngineError::Other(format!(
@@ -224,7 +229,7 @@ pub(crate) fn library(s: &mut Session, cmd: &str, p: &Value) -> Result<(LibraryL
             link.name
         )));
     }
-    Ok((link, lib))
+    Ok(lib)
 }
 
 /// The `library` and published `component` params: (link, library, the component's snapshot id).
@@ -440,7 +445,16 @@ fn set_stickers(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"library": marks.library, "pages": pages}))
 }
 
+/// A library publishes from its main file: a branch's edits reach consumers once merged.
+fn main_file_only(s: &Session, cmd: &str) -> Result<()> {
+    if s.ds()?.branch_of.is_some() {
+        return Err(EngineError::Disabled(cmd.into(), "this tab is a branch: merge it into the main file, then publish from there".into()));
+    }
+    Ok(())
+}
+
 fn publish_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    main_file_only(s, "library.publish")?;
     let doc = s.doc()?;
     let prev = doc.published.clone();
     let (sel, description) = publish_args("library.publish", doc, p, prev.as_ref().map(|l| &l.manifest))?;
@@ -457,6 +471,7 @@ fn unexpected(r: &LibraryReply) -> EngineError {
 
 fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.publishToServer";
+    main_file_only(s, cmd)?;
     let key = string(p, "key").map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     let server = string(p, "server").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;
@@ -755,18 +770,17 @@ fn detach_reports(reply: Result<LibraryReply>) -> Result<Option<Vec<FileDetached
 fn swap_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.swap";
     let from = req_string(cmd, p, "from")?;
-    let from = find_link(s.doc()?, &from).map(|l| l.id.clone()).ok_or_else(|| bad(cmd, format!("no enabled library `{from}`")))?;
-    let mut to = req_string(cmd, p, "to")?;
-    // A file or link not enabled yet is enabled first; a failed swap rolls that back too.
-    if find_link(s.doc()?, &to).is_none() {
-        let added = add(s, &json!({"path": to})).map_err(|e| match e {
-            EngineError::Waiting => e,
-            e => bad(cmd, format!("`{to}` is no enabled library, and it can't be added: {e}")),
-        })?;
-        to = added["id"].as_str().unwrap_or_default().to_string();
-    }
-    let (link, lib) = library(s, cmd, &json!({"library": to}))?;
-    if link.id == from {
+    let from = find_link(s.doc()?, &from).map(|l| l.id.clone()).ok_or_else(|| bad(cmd, format!("no enabled library `{}`", shown_path(&from))))?;
+    let to = req_string(cmd, p, "to")?;
+    let lib = if let Some(link) = find_link(s.doc()?, &to).cloned() {
+        load_link(s, &link)?
+    } else {
+        if is_server_link(&to) || is_builtin_link(to.trim()) {
+            return Err(bad(cmd, "enable the destination library before swapping to it"));
+        }
+        enable(s, cmd, &absolute_path(to.trim()))?
+    };
+    if lib.manifest.id == from {
         return Err(bad(cmd, "`from` and `to` are the same library"));
     }
     let r = crate::library_swap::swap_library(s.doc_mut()?, &from, &lib)?;
@@ -830,8 +844,15 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let mut res = json!({"libraries": out, "published": published});
     if with_assets {
         let (def, all) = (default_selection(doc, doc.published.as_ref().map(|l| &l.manifest)), publishable(doc));
+        let component = |c: &NodeId, name: &str| {
+            let mut v = json!({"id": c, "name": name, "selected": def.components.contains(c)});
+            if let Some(m) = doc.libraries.moved_from(*c) {
+                v["movedFrom"] = json!({"library": m.library, "libraryName": m.library_name, "component": m.key, "name": m.name});
+            }
+            v
+        };
         res["publishable"] = json!({
-            "components": all.components.iter().filter_map(|c| doc.node(*c).map(|n| json!({"id": c, "name": n.name, "selected": def.components.contains(c)}))).collect::<Vec<_>>(),
+            "components": all.components.iter().filter_map(|c| doc.node(*c).map(|n| component(c, &n.name))).collect::<Vec<_>>(),
             "styles": all.styles.iter().filter_map(|x| doc.style(x).map(|st| json!({"id": st.id, "name": st.name, "selected": def.styles.contains(x)}))).collect::<Vec<_>>(),
             "collections": all.collections.iter().filter_map(|x| doc.variables.collection_by_id(x).map(|c| json!({"id": c.id, "name": c.name, "selected": def.collections.contains(x)}))).collect::<Vec<_>>(),
         });
@@ -843,11 +864,22 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.add";
     let raw = req_string(cmd, p, "path")?;
     let path = if is_server_link(&raw) || is_builtin_link(raw.trim()) { raw.trim().to_string() } else { absolute_path(raw.trim()) };
-    let lib = s.load_library(&path)?;
+    let lib = enable(s, cmd, &path)?;
     if is_server_link(&path) {
         // Added by you: its server may be checked for updates from now on (#1097).
         s.allow_library(&path);
     }
+    let m = &lib.manifest;
+    let mut out = assets_json(&lib);
+    out["id"] = json!(m.id);
+    out["name"] = json!(m.name);
+    out["version"] = json!(m.version);
+    out["path"] = json!(path);
+    Ok(out)
+}
+
+fn enable(s: &mut Session, cmd: &str, path: &str) -> Result<Arc<PublishedLibrary>> {
+    let lib = s.load_library(path)?;
     let m = &lib.manifest;
     let doc = s.doc()?;
     if doc.published.as_ref().is_some_and(|me| me.manifest.id == m.id) {
@@ -859,24 +891,19 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         match libs.enabled.iter_mut().find(|l| l.id == m.id) {
             // The same library from another place (the file moved): follow it.
             Some(l) => {
-                l.path = path.clone();
+                l.path = path.to_string();
                 l.name = m.name.clone();
             }
             None => libs.enabled.push(LibraryLink {
                 id: m.id.clone(),
                 name: m.name.clone(),
-                path: path.clone(),
+                path: path.to_string(),
                 version: m.version,
                 relative: String::new(),
             }),
         }
     }
-    let mut out = assets_json(&lib);
-    out["id"] = json!(m.id);
-    out["name"] = json!(m.name);
-    out["version"] = json!(m.version);
-    out["path"] = json!(path);
-    Ok(out)
+    Ok(lib)
 }
 
 /// `library.check`: the user lets this file's team libraries (or one) be checked; they are asked now.

@@ -211,6 +211,9 @@ pub(super) struct Chrome {
     /// The width at the right a floating side panel covers below the bar: the prototype is fitted
     /// beside it.
     pub(super) covered_right: f32,
+    /// The pane's Follow button is on: the editor selects and shows each screen the prototype reaches.
+    pub(super) follow: bool,
 }
 
-pub(super) const FULL: Chrome = Chrome { pane: false, bar_h: 40.0, pad: 32.0, round: 0, keys: true, view_only: false, pop: None, covered_right: 0.0 };
+pub(super) const FULL: Chrome =
+    Chrome { pane: false, bar_h: 40.0, pad: 32.0, round: 0, keys: true, view_only: false, pop: None, covered_right: 0.0, follow: false };

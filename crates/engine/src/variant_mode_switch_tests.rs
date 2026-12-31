@@ -394,3 +394,115 @@ fn an_opened_files_nested_variant_keeps_its_mains_overrides() {
     crate::cmd::styles::apply_prop_bindings_on_load(doc);
     assert_dark_with_red_tint(&s, used);
 }
+
+/// Each instance in the `Screen` frame: the variant it shows and its `Label` text.
+fn screen_shows(s: &Session) -> Vec<(String, String)> {
+    let doc = s.doc().unwrap();
+    let screen = doc.nodes().find(|n| n.name == "Screen").unwrap();
+    screen
+        .children
+        .iter()
+        .map(|i| {
+            let NodeKind::Instance { component, .. } = &doc.node(*i).unwrap().kind else { panic!("not an instance") };
+            let label = doc.subtree(*i).into_iter().find_map(|l| doc.node(l).filter(|n| n.name == "Label")).unwrap();
+            (doc.node(*component).unwrap().name.clone(), label.kind.text().unwrap().characters.clone())
+        })
+        .collect()
+}
+
+/// A boolean variable picks between `On=false` and `On=true` variants and a number variable
+/// between `Size=1` and `Size=2`: switching the frame's mode switches both instances, keeps their
+/// typed labels, and the saved file opens showing the same.
+#[test]
+fn boolean_and_number_variables_select_variants_when_the_mode_switches() {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    ex(&mut s, "variable.createCollection", json!({"name": "Scheme", "modes": ["Light", "Dark"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Scheme", "name": "On", "type": "boolean", "values": {"Light": false, "Dark": true}}));
+    ex(&mut s, "variable.create", json!({"collection": "Scheme", "name": "Size", "type": "number", "values": {"Light": 1, "Dark": 2}}));
+    let screen = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 200, "width": 300, "height": 80, "name": "Screen"})));
+    for (row, (prop, values)) in [("On", ["false", "true"]), ("Size", ["1", "2"])].into_iter().enumerate() {
+        let comps: Vec<u64> = values
+            .iter()
+            .enumerate()
+            .map(|(k, v)| {
+                let f =
+                    id_of(&ex(&mut s, "frame.create", json!({"x": k * 60, "y": row * 60, "width": 40, "height": 20, "name": format!("{prop}={v}")})));
+                ex(&mut s, "text.create", json!({"text": *v, "x": 0, "y": 0, "parent": f, "props": {"name": "Label"}}));
+                id_of(&ex(&mut s, "component.create", json!({"ids": [f]})))
+            })
+            .collect();
+        ex(&mut s, "component.combineVariants", json!({"ids": comps}));
+        let used = id_of(&ex(&mut s, "instance.create", json!({"component": comps[0], "x": row * 100, "y": 0, "parent": screen})));
+        ex(&mut s, "variable.bind", json!({"ids": [used], "field": format!("componentProperties/{prop}"), "variable": prop}));
+        let label = {
+            let doc = s.doc().unwrap();
+            doc.subtree(NodeId(used)).into_iter().find(|i| doc.node(*i).is_some_and(|n| n.name == "Label")).unwrap()
+        };
+        ex(&mut s, "text.set", json!({"id": label.0, "characters": format!("Typed {prop}")}));
+    }
+    ex(&mut s, "variable.setMode", json!({"ids": [screen], "collection": "Scheme", "mode": "Dark"}));
+    let want = vec![("On=true".to_string(), "Typed On".to_string()), ("Size=2".to_string(), "Typed Size".to_string())];
+    assert_eq!(screen_shows(&s), want);
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap());
+    let mut reopened = Session::new();
+    ex(&mut reopened, "file.open", json!({"data": data, "name": "typed-variants.figcraft"}));
+    assert_eq!(screen_shows(&reopened), want, "the reopened file shows the same variants and labels");
+}
+
+/// A number picks the variant spelled with all its digits: `1.234` is not `1.23`.
+#[test]
+fn a_number_variable_selects_the_variant_with_its_exact_value() {
+    check_mode_variants("number", json!({"Light": 1.23, "Dark": 1.234}), &["1.23", "1.234"], [0, 1]);
+}
+
+#[test]
+fn boolean_variant_names_accept_title_case_and_prefer_exact_matches() {
+    let modes = json!({"Light": false, "Dark": true});
+    check_mode_variants("boolean", modes.clone(), &["False", "True"], [0, 1]);
+    check_mode_variants("boolean", modes, &["False", "True", "false", "true"], [2, 3]);
+}
+
+fn check_mode_variants(kind: &str, modes: Value, names: &[&str], expected: [usize; 2]) {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    ex(&mut s, "variable.createCollection", json!({"name": "Scheme", "modes": ["Light", "Dark"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Scheme", "name": "Size", "type": kind, "values": modes}));
+    let comps: Vec<u64> = names
+        .iter()
+        .enumerate()
+        .map(|(k, v)| {
+            let f = id_of(&ex(&mut s, "frame.create", json!({"x": k * 60, "y": 0, "width": 40, "height": 20, "name": format!("Size={v}")})));
+            id_of(&ex(&mut s, "component.create", json!({"ids": [f]})))
+        })
+        .collect();
+    ex(&mut s, "component.combineVariants", json!({"ids": comps}));
+    let screen = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 200, "width": 100, "height": 60, "name": "Screen"})));
+    let used = id_of(&ex(&mut s, "instance.create", json!({"component": comps[0], "x": 0, "y": 0, "parent": screen})));
+    ex(&mut s, "variable.bind", json!({"ids": [used], "field": "componentProperties/Size", "variable": "Size"}));
+    let shown = |s: &Session| match s.doc().unwrap().node(NodeId(used)).unwrap().kind {
+        NodeKind::Instance { component, .. } => component.0,
+        _ => panic!("not an instance"),
+    };
+    assert_eq!(shown(&s), comps[expected[0]]);
+    ex(&mut s, "variable.setMode", json!({"ids": [screen], "collection": "Scheme", "mode": "Dark"}));
+    assert_eq!(shown(&s), comps[expected[1]]);
+    ex(&mut s, "variable.setMode", json!({"ids": [screen], "collection": "Scheme", "mode": "Light"}));
+    assert_eq!(shown(&s), comps[expected[0]]);
+}
+
+/// A variant property takes string, number and boolean variables, never a colour.
+#[test]
+fn a_colour_variable_cannot_select_a_variant() {
+    let (mut s, _, _) = scene();
+    ex(&mut s, "variable.create", json!({"collection": "Scheme", "name": "Ink", "type": "color", "values": {"Light": "#000000", "Dark": "#FFFFFF"}}));
+    let chip = s
+        .doc()
+        .unwrap()
+        .nodes()
+        .find(|n| matches!(n.kind, NodeKind::Instance { .. }) && n.bound.contains_key("componentProperties/Mode"))
+        .unwrap()
+        .id;
+    assert!(s.execute("variable.bind", &json!({"ids": [chip.0], "field": "componentProperties/Mode", "variable": "Ink"})).is_err());
+}
