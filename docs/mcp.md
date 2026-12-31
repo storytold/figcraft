@@ -3795,11 +3795,11 @@ turned off 0°.
 - **Adding a frame beside a frame**: `frame.addBeside {id?, empty?}` → `{id}` puts a copy of a frame
   placed on the page (`edit.duplicate`) to its right and selects it. It goes in the first clear part
   of its row that holds it, before the next frame, section or layer at least half its width, at the
-  spacing of the frames around (at most 100) or in the middle with less. Both sides keep at least the
-  lesser of that spacing and 10 (none, if need be, beside a locked layer), and nothing moves. Without
-  such a part it goes where the least moving makes room, and only the layers past it that share its
-  row move, by what is missing: it keeps the spacing of the frames around, or the whole gap when that
-  is narrower than the frame. Notes before it stay, and with only notes on its right it goes past
+  spacing of the frames around (at most 100) or in the middle with less, and nothing moves. Without
+  such a part it goes where the least moving makes room: the layers in its way move right by what is
+  missing, up to the first gap in the row that takes the move. It keeps the spacing of the frames
+  around, or the whole gap when that is narrower than the frame, and less only where a locked layer
+  leaves no more. Notes before it stay, and with only notes on its right it goes past
   them. With nothing on its right it goes at the gap to its nearest neighbour on the left, else 100.
   Layers that stick out of a frame that doesn't clip count too. It is one undo step. Hidden layers
   neither set the gap nor move; a locked layer that would have to move, or a layer that stays (it

@@ -61,11 +61,11 @@ fn add_beside_copies_at_the_spacing_and_pushes_the_row() {
 }
 
 /// #4326: a gap that holds the copy takes it, at the row's spacing or centred, and nothing moves, so past a
-/// locked neighbour too. In a tighter one the row moves only by what is missing.
+/// locked neighbour too.
 #[test]
 fn add_beside_uses_a_wide_gap_on_the_right() {
     // The 200 wide frames of a row, the one copied, where its copy goes and how far the frames after it move.
-    let rows: [(&str, &[f64], usize, f64, f64); 13] = [
+    let rows: [(&str, &[f64], usize, f64, f64); 14] = [
         ("a wide gap: at the spacing further on", &[0.0, 1000.0, 1230.0], 0, 230.0, 0.0),
         ("a wide gap without another spacing", &[0.0, 1000.0], 0, 300.0, 0.0),
         ("a wide gap among wider ones", &[0.0, 1000.0, 1700.0], 1, 1300.0, 0.0),
@@ -75,7 +75,8 @@ fn add_beside_uses_a_wide_gap_on_the_right() {
         ("less than half of it", &[0.0, 490.0, 790.0], 0, 245.0, 0.0),
         ("just enough on both sides", &[0.0, 240.0, 660.0], 1, 450.0, 0.0),
         ("just enough, off by rounding", &[12.05, 432.05, 732.05], 0, 222.05, 0.0),
-        ("too tight", &[0.0, 240.0, 650.0], 1, 480.0, 70.0),
+        ("less than 10 on both sides", &[0.0, 416.0, 646.0], 0, 208.0, 0.0),
+        ("only just enough", &[0.0, 240.0, 640.0], 1, 440.0, 0.0),
         ("an even row", &[0.0, 350.0, 700.0], 0, 350.0, 350.0),
         ("frames that touch", &[0.0, 200.0, 400.0], 0, 200.0, 200.0),
         ("frames that touch, off by rounding", &[16.17, 216.17, 416.17], 0, 216.17, 200.0),
@@ -92,17 +93,13 @@ fn add_beside_uses_a_wide_gap_on_the_right() {
         for locked in [false, true] {
             s.execute("node.set", &json!({"ids": frames[from + 1..], "props": {"locked": locked}})).unwrap();
             let done = s.execute("frame.addBeside", &json!({"id": frames[from]}));
-            if locked && moved > 0.0 && at[from] + 400.0 > at[from + 1] {
+            if locked && moved > 0.0 {
                 assert!(done.is_err(), "{row}: a locked neighbour refuses the copy");
                 continue;
             }
             let copy = left(&s, id_of(&done.expect(row)["id"]).unwrap());
             let after: Vec<_> = frames.iter().map(|f| left(&s, *f)).collect();
             s.undo().unwrap();
-            if locked && moved > 0.0 {
-                assert_eq!((copy - at[from] - 200.0, after), (at[from + 1] - copy - 200.0, at.to_vec()), "{row}, locked: centred, nothing moves");
-                continue;
-            }
             assert!((copy - copy_at).abs() < 1e-6, "{row}: the copy is at {copy}");
             for (i, (now, was)) in after.iter().zip(at).enumerate() {
                 let expected = if i > from { was + moved } else { *was };
@@ -115,7 +112,8 @@ fn add_beside_uses_a_wide_gap_on_the_right() {
 /// #4326: other layers in the gap stay too: the copy takes the first clear part that holds it.
 #[test]
 fn add_beside_uses_the_clear_part_of_a_gap() {
-    // (the rectangles of the row, the frames after the one at 0, the copy's place, how far the layers after it move)
+    // (the rectangles of the row, the frames after the one at 0, the copy's place, how far the layers at most 600
+    // past it move)
     type Layers<'a> = &'a [(f64, f64)];
     let rows: [(&str, Layers, &[f64], f64, f64); 10] = [
         ("one over the frame's edge", &[(150.0, 120.0)], &[650.0, 880.0], 300.0, 0.0),
@@ -140,7 +138,7 @@ fn add_beside_uses_the_clear_part_of_a_gap() {
         let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).expect(row)["id"]).unwrap();
         assert_eq!(left(&s, copy), copy_at, "{row}: the copy");
         for (id, x) in others {
-            assert_eq!(left(&s, id), if x >= copy_at { x + moved } else { x }, "{row}: the layer at {x}");
+            assert_eq!(left(&s, id), if (copy_at..copy_at + 600.0).contains(&x) { x + moved } else { x }, "{row}: the layer at {x}");
         }
     }
 }
@@ -148,20 +146,21 @@ fn add_beside_uses_the_clear_part_of_a_gap() {
 /// #4326: where the row has to make room, only the layers past the copy move, by what is missing.
 #[test]
 fn add_beside_leaves_notes_before_the_copy_alone() {
-    // (the notes of the row, the frames after the one at 0, the copy's place, how far the frames move,
-    // how many notes, all before the copy, stay)
-    type Row<'a> = (&'a str, &'a [(f64, f64)], &'a [f64], f64, f64, usize);
+    // (the notes of the row, the frames after the one at 0; with the notes unlocked the copy's place, how far the
+    // frames move and how many notes, all before the copy, stay; the place and the move with them locked)
+    type Row<'a> = (&'a str, &'a [(f64, f64)], &'a [f64], (f64, f64, usize), (f64, f64));
     let rows: [Row; 7] = [
-        ("a note beside the frame", &[(210.0, 20.0)], &[420.0, 650.0], 260.0, 70.0, 1),
-        ("a note beside the next frame", &[(390.0, 20.0)], &[420.0, 650.0], 230.0, 50.0, 0),
-        ("one on both sides", &[(210.0, 20.0), (390.0, 20.0)], &[420.0, 650.0], 260.0, 80.0, 1),
-        ("an uneven split", &[(300.0, 20.0)], &[480.0, 710.0], 350.0, 100.0, 1),
-        ("a gap narrower than the frame", &[(210.0, 20.0)], &[350.0, 700.0], 350.0, 350.0, 1),
-        ("a narrow gap, a note beside the next frame", &[(325.0, 20.0)], &[350.0, 700.0], 350.0, 350.0, 0),
-        ("frames that touch", &[], &[200.0, 400.0], 200.0, 200.0, 0),
+        ("a note beside the frame", &[(210.0, 20.0)], &[420.0, 650.0], (260.0, 70.0, 1), (260.0, 70.0)),
+        ("a note beside the next frame", &[(390.0, 20.0)], &[420.0, 650.0], (230.0, 50.0, 0), (440.0, 250.0)),
+        ("one on both sides", &[(210.0, 20.0), (390.0, 20.0)], &[420.0, 650.0], (260.0, 80.0, 1), (440.0, 250.0)),
+        ("an uneven split", &[(300.0, 20.0)], &[480.0, 710.0], (350.0, 100.0, 1), (350.0, 100.0)),
+        ("a gap narrower than the frame", &[(210.0, 20.0)], &[350.0, 700.0], (350.0, 350.0, 1), (350.0, 350.0)),
+        ("a narrow gap, a note beside the next frame", &[(325.0, 20.0)], &[350.0, 700.0], (350.0, 350.0, 0), (355.0, 355.0)),
+        ("frames that touch", &[], &[200.0, 400.0], (200.0, 200.0, 0), (200.0, 200.0)),
     ];
-    for (row, notes, next, copy_at, moved, staying) in rows {
+    for (row, notes, next, unlocked, (locked_at, locked_move)) in rows {
         for locked in [false, true] {
+            let (copy_at, moved, staying) = if locked { (locked_at, locked_move, notes.len()) } else { unlocked };
             let mut s = Session::new();
             let a = frame(&mut s, 0.0, 0.0);
             let frames: Vec<_> = next.iter().map(|x| (frame(&mut s, *x, 0.0), *x + moved)).collect();
@@ -174,9 +173,6 @@ fn add_beside_leaves_notes_before_the_copy_alone() {
             }
             let before: Vec<_> = frames.iter().chain(&layers).map(|(id, _)| left(&s, *id)).collect();
             let done = s.execute("frame.addBeside", &json!({"id": a}));
-            if locked && staying < notes.len() {
-                continue;
-            }
             let copy = s.doc().unwrap().world_bounds(id_of(&done.expect(row)["id"]).unwrap()).unwrap();
             assert_eq!(copy.x0, copy_at, "{row}, notes locked {locked}: the copy");
             for (id, x) in frames.iter().chain(&layers) {
@@ -223,6 +219,159 @@ fn add_beside_moves_the_next_frame_not_the_copy_past_it() {
         assert!(left(&s, next) >= copy_at + 200.0, "{case}: the frame is past the copy");
         assert!(!locked || left(&s, around) == x, "{case}: the note stays");
     }
+}
+
+/// #4326: the frames past the copy move up to the first gap that takes the whole move, so a locked one further on
+/// refuses nothing.
+#[test]
+fn add_beside_moves_the_row_up_to_a_gap_that_takes_it() {
+    // (the frames of the row, the note, how many frames move and how far): the one at 0 is copied.
+    type Row<'a> = (&'a [f64], Option<f64>, usize, f64);
+    let rows: [Row; 6] = [
+        (&[480.0, 2000.0], Some(300.0), 1, 100.0),
+        (&[480.0, 810.0], Some(300.0), 1, 100.0),
+        (&[480.0, 800.0], Some(300.0), 2, 100.0),
+        (&[230.0, 460.0, 1000.0], None, 2, 230.0),
+        (&[230.0, 660.0], None, 2, 230.0),
+        (&[200.0, 610.0], None, 1, 200.0),
+    ];
+    for (at, note, moving, push) in rows {
+        for lock_the_rest in [false, true] {
+            let mut s = Session::new();
+            frame(&mut s, -230.0, 0.0);
+            let a = frame(&mut s, 0.0, 0.0);
+            let frames: Vec<_> = at.iter().map(|x| frame(&mut s, *x, 0.0)).collect();
+            let note = note.map(|x| (s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap(), x));
+            for rest in &frames[moving..] {
+                s.execute("node.set", &json!({"id": rest, "props": {"locked": lock_the_rest}})).unwrap();
+            }
+            let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).unwrap()["id"]).unwrap();
+            let now: Vec<_> = frames.iter().map(|f| left(&s, *f)).collect();
+            let expected: Vec<_> = at.iter().enumerate().map(|(i, x)| if i < moving { x + push } else { *x }).collect();
+            assert_eq!(now, expected, "{at:?}, the rest locked {lock_the_rest}");
+            assert!(left(&s, copy) >= 200.0 && left(&s, copy) + 200.0 <= now[0], "{at:?}");
+            assert!(note.is_none_or(|(note, x)| left(&s, id_of(&note["id"]).unwrap()) == x), "{at:?}: the note stays");
+            s.undo().unwrap();
+            assert_eq!(frames.iter().map(|f| left(&s, *f)).collect::<Vec<_>>(), at, "one undo");
+        }
+    }
+}
+
+/// #4326: a locked layer refuses the copy only where nothing else makes room.
+#[test]
+fn add_beside_finds_the_room_a_locked_layer_leaves() {
+    // (the frames after the one at 0, the last one locked; a layer that sticks out of the last; whether there is room)
+    type Row<'a> = (&'a [f64], Option<f64>, bool);
+    let rows: [Row; 6] = [
+        (&[420.0, 2000.0], Some(210.0), true),
+        (&[300.0, 870.0], None, true),
+        (&[230.0, 670.0], None, true),
+        (&[390.0, 795.0], None, true),
+        (&[230.0, 610.0], None, false),
+        (&[390.0], None, false),
+    ];
+    for (at, child, has_room) in rows {
+        let mut s = Session::new();
+        let a = frame(&mut s, 0.0, 0.0);
+        let frames: Vec<_> = at.iter().map(|x| frame(&mut s, *x, 0.0)).collect();
+        let last = *frames.last().unwrap();
+        if let Some(x) = child {
+            let layer = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap();
+            s.execute("node.reparent", &json!({"ids": [layer["id"]], "parent": last})).unwrap();
+        }
+        s.execute("node.set", &json!({"id": last, "props": {"clip": false, "locked": true}})).unwrap();
+        let done = s.execute("frame.addBeside", &json!({"id": a}));
+        assert_eq!(done.is_ok(), has_room, "{at:?}: {done:?}");
+        let Ok(made) = done else { continue };
+        let copy = left(&s, id_of(&made["id"]).unwrap());
+        assert!(copy >= child.map_or(200.0, |x| x + 20.0) && copy + 200.0 <= left(&s, frames[0]), "{at:?}: the copy at {copy}");
+        assert!(left(&s, frames[0]) + 200.0 <= left(&s, last), "{at:?}");
+        assert_eq!(left(&s, last), at[at.len() - 1], "{at:?}: the locked one stays");
+    }
+}
+
+/// #4326: what moves never lands on a layer of another row that reaches into this one, nor does the copy.
+#[test]
+fn add_beside_moves_nothing_onto_another_rows_layer() {
+    // (the frames after the one at 0, a layer that sticks out of the first, one of the other row, and one over the
+    // copied frame's edge)
+    type Row<'a> = (&'a [f64], Option<(f64, f64)>, (f64, f64), Option<(f64, f64)>);
+    let rows: [Row; 3] = [
+        (&[490.0], Some((205.0, 30.0)), (240.0, 60.0), None),
+        (&[300.0], None, (650.0, 50.0), None),
+        (&[], None, (460.0, 40.0), Some((150.0, 100.0))),
+    ];
+    for (at, child, other, over) in rows {
+        let mut s = Session::new();
+        frame(&mut s, -230.0, 0.0);
+        let a = frame(&mut s, 0.0, 0.0);
+        let below = frame(&mut s, 3000.0, 500.0);
+        let mut boxes: Vec<_> = at.iter().map(|x| frame(&mut s, *x, 0.0)).collect();
+        let owner = boxes.first().copied();
+        for ((x, width), parent) in child.map(|c| (c, owner)).into_iter().chain([(other, Some(below))]).chain(over.map(|o| (o, None))) {
+            let layer = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": width, "height": 20})).unwrap();
+            let layer = id_of(&layer["id"]).unwrap();
+            if let Some(parent) = parent {
+                s.execute("node.reparent", &json!({"ids": [layer], "parent": parent})).unwrap();
+                s.execute("node.set", &json!({"id": parent, "props": {"clip": false}})).unwrap();
+            }
+            boxes.push(layer);
+        }
+        boxes.push(id_of(&s.execute("frame.addBeside", &json!({"id": a})).unwrap()["id"]).unwrap());
+        let rects: Vec<_> = boxes.iter().map(|id| s.doc().unwrap().world_bounds(*id).unwrap()).collect();
+        for (i, p) in rects.iter().enumerate() {
+            assert!(rects.iter().skip(i + 1).all(|q| p.intersect(*q).width() < 1e-6), "{at:?}: {rects:?}");
+        }
+    }
+}
+
+/// #4326: what sticks out to the left of a frame that moves may stay before the copy, but never lands on it, on the
+/// frame beside it or on a note.
+#[test]
+fn add_beside_counts_what_sticks_out_to_the_left_where_it_lands() {
+    // (the layer that sticks out, how far the row moves for it)
+    for (child, push) in [(-200.0, 70.0), (-130.0, 70.0), (-60.0, 520.0), (240.0, 220.0)] {
+        for locked in [false, true] {
+            let mut s = Session::new();
+            let a = frame(&mut s, 0.0, 0.0);
+            let next = [frame(&mut s, 420.0, 0.0), frame(&mut s, 650.0, 0.0)];
+            let layer = |s: &mut Session, x: f64, width: f64| {
+                id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": width, "height": 20})).unwrap()["id"]).unwrap()
+            };
+            let note = layer(&mut s, 210.0, 20.0);
+            s.execute("node.set", &json!({"id": note, "props": {"locked": locked}})).unwrap();
+            let out = layer(&mut s, child, 50.0);
+            s.execute("node.reparent", &json!({"ids": [out], "parent": next[0]})).unwrap();
+            s.execute("node.set", &json!({"id": next[0], "props": {"clip": false}})).unwrap();
+            let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).unwrap()["id"]).unwrap();
+            let case = format!("a layer at {child}, the note locked {locked}: the copy at {}", left(&s, copy));
+            let boxes = |s: &Session, id| s.doc().unwrap().world_bounds(id).unwrap();
+            for still in [a, copy, note] {
+                assert!(boxes(&s, out).intersect(boxes(&s, still)).is_zero_area(), "{case}: under what sticks out");
+            }
+            assert!(left(&s, next[0]) - 420.0 <= push, "{case}: moved to {}", left(&s, next[0]));
+            assert_eq!(left(&s, next[1]) - left(&s, next[0]), 230.0, "{case}");
+            assert!(!locked || left(&s, note) == 210.0, "{case}");
+            s.undo().unwrap();
+            assert_eq!((left(&s, next[0]), left(&s, out)), (420.0, child), "{case}: one undo");
+        }
+    }
+}
+
+/// Past a locked note at the end of a narrow gap, the copy still clears what sticks out of a frame below.
+#[test]
+fn add_beside_past_a_locked_note_clears_a_layer_that_sticks_out() {
+    let mut s = Session::new();
+    let a = frame(&mut s, 0.0, 0.0);
+    let note = s.execute("shape.rectangle", &json!({"x": 340, "y": 10, "width": 90, "height": 20})).unwrap();
+    s.execute("node.set", &json!({"id": note["id"], "props": {"locked": true}})).unwrap();
+    let next = frame(&mut s, 350.0, 0.0);
+    let below = frame(&mut s, 1000.0, 500.0);
+    s.execute("node.set", &json!({"id": below, "props": {"clip": false}})).unwrap();
+    let layer = s.execute("shape.rectangle", &json!({"x": 550, "y": 10, "width": 100, "height": 20})).unwrap();
+    s.execute("node.reparent", &json!({"ids": [layer["id"]], "parent": below})).unwrap();
+    let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).unwrap()["id"]).unwrap();
+    assert!(left(&s, copy) > 650.0 && left(&s, next) >= left(&s, copy) + 200.0, "{} {}", left(&s, copy), left(&s, next));
 }
 
 /// #4326: beside a section the copy doesn't jump over it, and a locked frame further on takes the roomy part of
@@ -286,12 +435,12 @@ fn add_beside_leaves_hidden_and_locked_layers_alone() {
     let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).unwrap()["id"]).unwrap();
     assert_eq!(left(&s, copy), 300.0, "the hidden layer's 20 gap is not the spacing");
     assert_eq!(left(&s, hidden), 220.0, "the hidden layer stays");
-    let locked = frame(&mut s, 1000.0, 0.0);
+    let locked = frame(&mut s, 600.0, 0.0);
     s.execute("node.set", &json!({"ids": [locked], "props": {"locked": true}})).unwrap();
     let count = |s: &Session| s.doc().unwrap().node(s.ds().unwrap().page).unwrap().children.len();
     let (n, at) = (count(&s), left(&s, copy));
     assert!(s.execute("frame.addBeside", &json!({"id": a, "empty": true})).is_err());
-    assert_eq!((count(&s), left(&s, copy), left(&s, locked)), (n, at, 1000.0), "refused, nothing made or moved");
+    assert_eq!((count(&s), left(&s, copy), left(&s, locked)), (n, at, 600.0), "refused, nothing made or moved");
 }
 
 /// With Alt beside a turned frame, the empty frame has the frame's size and turn, and doesn't
@@ -420,9 +569,15 @@ fn add_beside_counts_what_a_mask_shows_past_a_frame() {
 #[test]
 fn add_beside_goes_past_what_sticks_out_of_any_container() {
     // (what holds the layer at 450 to 550, whether that layer is in the way)
-    for (holder, counts) in
-        [("frame", true), ("shown mask", true), ("section", true), ("closed section", false), ("grouped frame", true), ("frame below", true)]
-    {
+    for (holder, counts) in [
+        ("frame", true),
+        ("shown mask", true),
+        ("section", true),
+        ("closed section", false),
+        ("inner closed section", false),
+        ("grouped frame", true),
+        ("frame below", true),
+    ] {
         let mut s = Session::new();
         let a = frame(&mut s, 0.0, 0.0);
         let below = if holder == "frame below" { 500.0 } else { 0.0 };
@@ -436,7 +591,11 @@ fn add_beside_goes_past_what_sticks_out_of_any_container() {
         if kind == "frame" {
             s.execute("node.set", &json!({"id": container, "props": {"clip": false}})).unwrap();
         }
-        if holder == "closed section" {
+        if holder == "inner closed section" {
+            let outer = s.execute("node.create", &json!({"type": kind, "x": 1000, "y": below, "width": 200, "height": 100})).unwrap();
+            s.execute("node.reparent", &json!({"ids": [container], "parent": outer["id"]})).unwrap();
+        }
+        if holder.ends_with("closed section") {
             s.doc_mut().unwrap().get_mut(container).unwrap().kind = figcraft_doc::NodeKind::Section { contents_hidden: true };
         }
         if holder == "grouped frame" {
