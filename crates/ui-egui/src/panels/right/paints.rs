@@ -1,3 +1,4 @@
+use crate::controls::EditorUi as _;
 use std::sync::Arc;
 
 use figcraft_doc::geom::CornerStyle;
@@ -257,7 +258,7 @@ fn mode_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], o
                 if menu_check(ui, own == Some(None), &auto, "") {
                     pick = Some(Value::Null);
                 }
-                ui.separator();
+                ui.rule();
                 for m in &c.modes {
                     if menu_check(ui, own.as_ref().is_some_and(|o| o.as_ref() == Some(&m.id)), &m.name, "") {
                         pick = Some(json!(m.id));
