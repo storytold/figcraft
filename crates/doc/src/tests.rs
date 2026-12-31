@@ -173,6 +173,156 @@ fn hit_test_respects_z_and_clip() {
 }
 
 #[test]
+fn exact_thin_layer_hits_win_over_adjacent_tolerance() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let left = d.create(p, NodeKind::Rectangle, "Left", 0.0, 0.0, 100.0, 20.0).unwrap();
+    let thin = d.create(p, NodeKind::Rectangle, "Thin", 100.0, 0.0, 1.0, 20.0).unwrap();
+    let right = d.create(p, NodeKind::Rectangle, "Right", 101.0, 0.0, 100.0, 20.0).unwrap();
+    let right_node = d.get_mut(right).unwrap();
+    right_node.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    right_node.stroke.align = StrokeAlign::Inside;
+
+    assert_eq!(d.hit_test(p, Point::new(100.25, 10.0), 1.0, None), Some(thin));
+    assert_eq!(d.hit_test(p, Point::new(100.75, 10.0), 1.0, None), Some(thin));
+    assert_eq!(d.hit_test(p, Point::new(99.75, 10.0), 1.0, None), Some(left));
+}
+
+#[test]
+fn child_stroke_tolerance_precedes_its_frame() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let frame = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let line = d.create(frame, NodeKind::Line, "Line", 40.0, 40.0, 20.0, 1.0).unwrap();
+
+    assert_eq!(d.hit_test(p, Point::new(50.0, 44.0), 2.0, None), Some(line));
+}
+
+#[test]
+fn line_tolerance_precedes_a_filled_shape_beneath_it() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    d.create(p, NodeKind::Rectangle, "Background", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let line = d.create(p, NodeKind::Line, "Line", 40.0, 40.0, 20.0, 1.0).unwrap();
+
+    assert_eq!(d.hit_test(p, Point::new(50.0, 44.0), 2.0, None), Some(line));
+}
+
+#[test]
+fn vector_stroke_tolerance_precedes_a_filled_shape_beneath_it() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    d.create(p, NodeKind::Rectangle, "Background", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let network = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0)], false);
+    let vector = d.create(p, NodeKind::Vector { network: network.into() }, "Vector", 40.0, 40.0, 20.0, 1.0).unwrap();
+    let node = d.get_mut(vector).unwrap();
+    node.fills.clear();
+    node.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+
+    assert_eq!(d.hit_test(p, Point::new(50.0, 44.0), 2.0, None), Some(vector));
+}
+
+#[test]
+fn frame_exact_coverage_beats_tolerant_non_line_children() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    d.create(p, NodeKind::Rectangle, "Background", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let frame = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.create(frame, NodeKind::Rectangle, "Child", 40.0, 40.0, 20.0, 20.0).unwrap();
+
+    assert_eq!(d.hit_test(p, Point::new(61.0, 50.0), 2.0, None), Some(frame));
+}
+
+#[test]
+fn tolerant_line_only_overrides_a_stroked_fill_away_from_its_stroke() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let fill = d.create(p, NodeKind::Rectangle, "Stroked fill", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let fill_node = d.get_mut(fill).unwrap();
+    fill_node.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    fill_node.stroke.weight = 4.0;
+    let line = d.create(p, NodeKind::Line, "Line", 40.0, 5.0, 20.0, 1.0).unwrap();
+
+    assert_eq!(d.hit_test(p, Point::new(50.0, 1.0), 2.0, None), Some(fill));
+    assert_eq!(d.hit_test(p, Point::new(50.0, 10.0), 2.0, None), Some(line));
+}
+
+#[test]
+fn exact_thin_fill_and_stroke_precede_line_tolerance() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let thin = d.create(p, NodeKind::Rectangle, "Thin", 10.0, 0.0, 1.0, 20.0).unwrap();
+    d.create(p, NodeKind::Line, "Nearby line", 11.75, 10.0, 20.0, 1.0).unwrap();
+    assert_eq!(d.hit_test(p, Point::new(10.75, 10.0), 2.0, None), Some(thin));
+
+    let exact_stroke = d.create(p, NodeKind::Line, "Exact stroke", 40.0, 14.0, 20.0, 1.0).unwrap();
+    d.create(p, NodeKind::Line, "Tolerant line", 40.0, 10.0, 20.0, 1.0).unwrap();
+    assert_eq!(d.hit_test(p, Point::new(50.0, 14.0), 2.0, None), Some(exact_stroke));
+}
+
+#[test]
+fn page_outline_hit_ignores_sibling_mask_coverage() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let mask = d.create(p, NodeKind::Rectangle, "Mask", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(mask).unwrap().is_mask = true;
+    let rect = d.create(p, NodeKind::Rectangle, "Rect", 10.0, 0.0, 20.0, 20.0).unwrap();
+
+    assert_eq!(geometry::hit_outlines(&d, p, Point::new(30.1, 10.0), 0.25, None, Default::default()), Some(rect));
+}
+
+#[test]
+fn nested_outline_hit_ignores_sibling_mask_coverage() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let frame = d.create(p, NodeKind::Frame, "Frame", 40.0, 0.0, 40.0, 20.0).unwrap();
+    let mask = d.create(frame, NodeKind::Rectangle, "Mask", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(mask).unwrap().is_mask = true;
+    let rect = d.create(frame, NodeKind::Rectangle, "Rect", 10.0, 0.0, 20.0, 20.0).unwrap();
+
+    assert_eq!(geometry::hit_outlines(&d, p, Point::new(70.1, 10.0), 0.25, None, Default::default()), Some(rect));
+}
+
+#[test]
+fn stroke_alignment_hit_reach_stays_on_the_painted_side() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let rect = d.create(p, NodeKind::Rectangle, "Rect", 10.0, 10.0, 20.0, 20.0).unwrap();
+    let node = d.get_mut(rect).unwrap();
+    node.fills.clear();
+    node.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    node.stroke.weight = 10.0;
+
+    node.stroke.align = StrokeAlign::Inside;
+    assert_eq!(d.hit_test(p, Point::new(12.0, 20.0), 0.0, None), Some(rect));
+    assert_eq!(d.hit_test(p, Point::new(9.0, 20.0), 0.0, None), None);
+
+    d.get_mut(rect).unwrap().stroke.align = StrokeAlign::Center;
+    assert_eq!(d.hit_test(p, Point::new(7.0, 20.0), 0.0, None), Some(rect));
+    assert_eq!(d.hit_test(p, Point::new(13.0, 20.0), 0.0, None), Some(rect));
+
+    d.get_mut(rect).unwrap().stroke.align = StrokeAlign::Outside;
+    assert_eq!(d.hit_test(p, Point::new(1.0, 20.0), 0.0, None), Some(rect));
+    assert_eq!(d.hit_test(p, Point::new(12.0, 20.0), 0.0, None), None);
+}
+
+#[test]
+fn inside_vector_stroke_hit_reach_stays_inside_its_path() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let network = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(20.0, 20.0), Point::new(0.0, 20.0)], true);
+    let vector = d.create(p, NodeKind::Vector { network: network.into() }, "Vector", 40.0, 10.0, 20.0, 20.0).unwrap();
+    let node = d.get_mut(vector).unwrap();
+    node.fills.clear();
+    node.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    node.stroke.weight = 10.0;
+    node.stroke.align = StrokeAlign::Inside;
+
+    assert_eq!(d.hit_test(p, Point::new(42.0, 20.0), 0.0, None), Some(vector));
+    assert_eq!(d.hit_test(p, Point::new(39.0, 20.0), 0.0, None), None);
+}
+
+#[test]
 fn region_paints_participate_in_colors_images_and_pattern_remapping() {
     let mut d = Document::new("region resources");
     let p = page(&d);
