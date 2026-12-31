@@ -492,8 +492,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 para(s, p, |t| t.word_break = mode)
             }
         ),
-        spec!("text.sizeUp", "Increase font size", "{ids?}", true, |s, p| style(s, p, |st| st.font_size = (st.font_size + 1.0).min(5000.0))),
-        spec!("text.sizeDown", "Decrease font size", "{ids?}", true, |s, p| style(s, p, |st| st.font_size = (st.font_size - 1.0).max(1.0))),
+        spec!("text.sizeUp", "Increase font size", "{ids?}", true, |s, p| style(s, p, |st| st.font_size =
+            (st.font_size + 1.0).min(st.font_size.max(5000.0)))),
+        spec!("text.sizeDown", "Decrease font size", "{ids?}", true, |s, p| style(s, p, |st| st.font_size =
+            (st.font_size - 1.0).max(st.font_size.min(1.0)))),
         spec!("text.weightUp", "Increase font weight", "{ids?}", true, |s, p| step_weight(s, p, true)),
         spec!("text.weightDown", "Decrease font weight", "{ids?}", true, |s, p| step_weight(s, p, false)),
         spec!("text.lineHeightUp", "Increase line height", "{ids?}", true, |s, p| {

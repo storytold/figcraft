@@ -221,8 +221,9 @@ fn buttons(u: &mut Ui, label: &str) -> Vec<egui::Rect> {
 }
 
 /// Review: an ordinary row as wide as the view keeps its eye where it was before the eye and padlock
-/// were held in view (measured on `main`: 262 to 282 pt, mirrored 1158 to 1178 pt), with a vertical
-/// scrollbar or without.
+/// were held in view (263 to 283 pt, mirrored 1157 to 1177 pt — 1 pt wider inner panel after #4329
+/// removed `left_panel`'s redundant frame stroke, matching `right_panel`), with a vertical scrollbar
+/// or without.
 #[test]
 fn the_eye_of_an_ordinary_row_stays_where_it_was() {
     for count in [1, 60] {
@@ -239,7 +240,7 @@ fn the_eye_of_an_ordinary_row_stays_where_it_was() {
                 u.frame(vec![]);
             }
             let eye = buttons(&mut u, "Hidden");
-            let x = if mirrored { 1158.0 } else { 262.0 };
+            let x = if mirrored { 1157.0 } else { 263.0 };
             assert_eq!(eye.iter().map(|r| (r.min.x, r.max.x)).collect::<Vec<_>>(), [(x, x + 20.0)], "{count} rows, mirrored {mirrored}");
         }
     }

@@ -78,6 +78,7 @@ const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("pref.showNewMasks", |p| p.show_new_masks),
     ("pref.highlightHover", |p| p.highlight_on_hover),
     ("pref.importAssetsAsGroups", |p| p.import_assets_as_groups),
+    ("pref.importAssetsAtZoom", |p| p.import_assets_at_zoom),
     ("pref.renameDuplicates", |p| p.rename_duplicates),
     ("pref.showDimensions", |p| p.show_dimensions),
     ("pref.numberKeysOpacity", |p| p.number_keys_opacity),
@@ -640,6 +641,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("pref.importAssetsAsGroups", "Import SVG assets as groups", "{on?}", false, |s, p| {
             kept_bool_pref(s, p, "pref.importAssetsAsGroups", |x| &mut x.import_assets_as_groups)
         }),
+        spec!(
+            "pref.importAssetsAtZoom",
+            "Scale imported assets to the zoom level",
+            "{on?}  images and SVGs that `file.import` adds, and an `svg` given to `edit.pasteReplace`, take their own size on the screen at the current zoom, so at 50% they are twice as large on the canvas; a given `width`, `drag` or `target` wins; off by default → {on}",
+            false,
+            |s, p| kept_bool_pref(s, p, "pref.importAssetsAtZoom", |x| &mut x.import_assets_at_zoom)
+        ),
         spec!("pref.renameDuplicates", "Rename duplicated layers", "{on?}", false, |s, p| pref(s, p, |x| &mut x.rename_duplicates)),
         spec!("pref.showDimensions", "Show dimensions on objects", "{on?}", false, |s, p| pref(s, p, |x| &mut x.show_dimensions)),
         spec!("pref.numberKeysOpacity", "Use number keys for opacity", "{on?}", false, |s, p| pref(s, p, |x| &mut x.number_keys_opacity)),

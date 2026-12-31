@@ -511,23 +511,19 @@ impl FigApp {
                 let (x, grows) = edge(ui, true, left_w);
                 edges.push(("left", x, left_w, grows));
             }
-            side(true, "left_panel")
-                .resizable(false)
-                .exact_size(left_w)
-                .frame(egui::Frame::NONE.fill(t.panel))
-                .show(ui, |ui| {
-                    let label = match self.ui.left_tab {
-                        _ if self.ui.versions.open => i18n::tr("Version history"),
-                        LeftTab::File => i18n::tr("Layers"),
-                        LeftTab::Assets => i18n::tr("Assets"),
-                        LeftTab::Plugins => i18n::tr("Plugins"),
-                        LeftTab::Agent => i18n::tr("Agent"),
-                        LeftTab::Icons => i18n::tr("Icons"),
-                        LeftTab::Shapes => i18n::tr("More shapes"),
-                    };
-                    a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Pane, label);
-                    self.above_toolbar(ui, bar, layers::left_panel)
-                });
+            side(true, "left_panel").resizable(false).exact_size(left_w).frame(egui::Frame::NONE.fill(t.panel)).show(ui, |ui| {
+                let label = match self.ui.left_tab {
+                    _ if self.ui.versions.open => i18n::tr("Version history"),
+                    LeftTab::File => i18n::tr("Layers"),
+                    LeftTab::Assets => i18n::tr("Assets"),
+                    LeftTab::Plugins => i18n::tr("Plugins"),
+                    LeftTab::Agent => i18n::tr("Agent"),
+                    LeftTab::Icons => i18n::tr("Icons"),
+                    LeftTab::Shapes => i18n::tr("More shapes"),
+                };
+                a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Pane, label);
+                self.above_toolbar(ui, bar, layers::left_panel)
+            });
         }
         self.ui.right_panel_rect = None;
         self.ui.proto_editor_rect = None;
