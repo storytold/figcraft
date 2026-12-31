@@ -342,6 +342,393 @@ fn legacy_segment_stroke_transfers_also_protect_existing_vectors() {
     );
 }
 
+mod segment_stroke_branches {
+    use super::*;
+    use crate::message::{BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, SharedVersion};
+    use figcraft_doc::{SegmentStroke, VectorNetwork, color::Color};
+    use figcraft_geom::Point;
+
+    fn path(y: f64, stroke: Option<SegmentStroke>) -> NodeKind {
+        let mut network = VectorNetwork::from_points(&[Point::ZERO, Point::new(8.0, y)], false);
+        network.segments[0].stroke = stroke;
+        NodeKind::Vector { network: network.into() }
+    }
+
+    fn ink(weight: f64) -> SegmentStroke {
+        SegmentStroke { color: None, weight: Some(weight) }
+    }
+
+    fn branch_path(editor: u32, page: NodeId, stroke: Option<SegmentStroke>) -> Change {
+        Change::Create {
+            id: NodeId((u64::from(editor) << 32) | 10),
+            kind: Json::of(&path(0.0, stroke)).unwrap(),
+            parent: Some(page),
+            position: "a5".into(),
+            props: vec![(Prop::Guid, Json::of(&NodeGuid::ZERO).unwrap())],
+        }
+    }
+
+    fn clients(d: Document) -> (Server, u32, u32) {
+        let mut s = Server::new(d, "tok", Limits::default());
+        let editor = join(&mut s).id();
+        let (old, _) = s.join(hello_of(&client_version().replace(" segment-strokes", ""))).unwrap();
+        (s, editor, old)
+    }
+
+    fn start(s: &mut Server, editor: u32, head_diff: Vec<Change>) {
+        let req = BranchReq::Create { id: "b1".into(), name: "Work".into(), time: 1, base_seq: s.seq(), base_diff: vec![], head_diff };
+        s.receive(editor, ClientMsg::Branch(Box::new(req)));
+        assert_eq!(s.state().unwrap().branches[0].status, BranchStatus::Active);
+    }
+
+    fn finish(status: BranchStatus) -> ClientMsg {
+        ClientMsg::Branch(Box::new(BranchReq::SetState { id: "b1".into(), status }))
+    }
+
+    fn save(id: &str, diff: Vec<Change>) -> ClientMsg {
+        let version = SharedVersion { id: id.into(), name: "Checkpoint".into(), description: String::new(), time: 2, auto: false, diff };
+        ClientMsg::BranchVersion(Box::new(BranchVersionReq::Save { branch: "b1".into(), base_rev: 0, version }))
+    }
+
+    fn refused_save(s: &mut Server, old: u32, diff: Vec<Change>) {
+        let before = s.state().unwrap();
+        let out = s.receive(old, save("v2", diff));
+        assert!(
+            matches!(out.as_slice(), [Outgoing::To(to, ServerMsg::BranchVersion(ev))] if *to == old
+            && matches!(ev.as_ref(), BranchVersionEvent::Rejected { retry: false, .. })),
+            "{out:?}"
+        );
+        assert_eq!(s.state().unwrap(), before);
+    }
+
+    fn check_branch_restore(previous: Option<SegmentStroke>, current: Option<SegmentStroke>) {
+        let (mut d, page, _) = doc();
+        let id = d.create(page, path(0.0, previous), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+        let (mut s, editor, old) = clients(d);
+        start(&mut s, editor, vec![]);
+        s.receive(editor, ClientMsg::Changes { base_seq: 0, batch_id: next_batch(), changes: vec![Change::Delete { id }] });
+        assert!(!s.document().contains(id));
+        let moved = path(1.0, current);
+        let changes = vec![Change::Set { id, prop: Prop::Kind, value: Json::of(&moved).unwrap() }];
+        s.receive(editor, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes })));
+        assert!(!s.state().unwrap().branches[0].head_diff.is_empty());
+
+        let restore =
+            |kind: &NodeKind| Change::Create { id, kind: Json::of(kind).unwrap(), parent: Some(page), position: "a5".into(), props: vec![] };
+        let (reason, _) = rejected(&mut s, old, vec![restore(&path(1.0, None))]);
+        assert!(reason.contains("segment"), "{reason}");
+        s.receive(editor, ClientMsg::Changes { base_seq: s.seq(), batch_id: next_batch(), changes: vec![restore(&moved)] });
+        assert_eq!(s.document().node(id).unwrap().kind, moved);
+        // Once the edge settings are on main, even the old editor can finish.
+        s.receive(old, finish(BranchStatus::Merged));
+        assert_eq!(s.state().unwrap().branches[0].status, BranchStatus::Merged);
+    }
+
+    #[test]
+    fn restoring_a_path_deleted_on_main_must_include_the_new_branch_stroke() {
+        check_branch_restore(None, Some(ink(6.0)));
+    }
+
+    #[test]
+    fn restoring_a_path_from_the_branch_cannot_substitute_mains_older_weight() {
+        check_branch_restore(Some(ink(2.0)), Some(ink(6.0)));
+    }
+
+    #[test]
+    fn restoring_a_path_from_the_branch_cannot_bring_back_a_cleared_stroke() {
+        check_branch_restore(Some(ink(2.0)), None);
+    }
+
+    #[test]
+    fn legacy_undo_on_main_allows_equal_strokes_and_ignores_archived_branches() {
+        for archive in [false, true] {
+            let (mut d, page, _) = doc();
+            let original = path(0.0, Some(ink(2.0)));
+            let id = d.create(page, original.clone(), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+            let (mut s, editor, old) = clients(d);
+            let branch = path(0.0, Some(ink(if archive { 6.0 } else { 2.0 })));
+            start(&mut s, editor, vec![Change::Set { id, prop: Prop::Kind, value: Json::of(&branch).unwrap() }]);
+            if archive {
+                s.receive(old, finish(BranchStatus::Archived));
+                assert_eq!(s.state().unwrap().branches[0].status, BranchStatus::Archived);
+            }
+            s.receive(old, ClientMsg::Changes { base_seq: s.seq(), batch_id: next_batch(), changes: vec![Change::Delete { id }] });
+            assert!(!s.document().contains(id));
+            let undo = Change::Create { id, kind: Json::of(&path(0.0, None)).unwrap(), parent: Some(page), position: "a5".into(), props: vec![] };
+            s.receive(old, ClientMsg::Changes { base_seq: s.seq(), batch_id: next_batch(), changes: vec![undo] });
+            assert_eq!(s.document().node(id).unwrap().kind, original);
+        }
+    }
+
+    fn check_missing_stroke(rename: bool) {
+        let (mut d, page, frame) = doc();
+        let original = path(0.0, Some(ink(2.0)));
+        let id = d.create(page, original.clone(), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+        let (mut s, editor, old) = clients(d);
+        let stroke = if rename { SegmentStroke { color: Some(Color::BLACK), ..ink(2.0) } } else { ink(6.0) };
+        let mut diff = vec![Change::Set { id, prop: Prop::Kind, value: Json::of(&path(0.0, Some(stroke))).unwrap() }];
+        let name = Change::Set { id: frame, prop: Prop::Name, value: Json::of("Renamed").unwrap() };
+        if rename {
+            diff.push(name.clone());
+        }
+        start(&mut s, editor, diff);
+        if rename {
+            s.receive(old, ClientMsg::Changes { base_seq: 0, batch_id: next_batch(), changes: vec![name] });
+            assert_eq!(s.document().node(frame).unwrap().name, "Renamed");
+        }
+        let before = s.state().unwrap();
+        s.journaling(true);
+        let out = s.receive(old, finish(BranchStatus::Merged));
+        let [Outgoing::To(to, ServerMsg::Branch(error)), Outgoing::To(client, ServerMsg::Branch(current))] = out.as_slice() else {
+            panic!("expected a rejection and a state correction for the sender, got {out:?}");
+        };
+        assert_eq!((*to, *client), (old, old));
+        assert!(matches!(error.as_ref(), BranchEvent::Rejected { id, reason } if id == "b1" && reason.contains("segment")));
+        assert!(matches!(current.as_ref(), BranchEvent::State { id, author, rev, status: BranchStatus::Active }
+            if id == "b1" && *author == old && *rev == before.branches[0].rev));
+        assert!(s.take_journal().is_empty());
+        assert_eq!(s.state().unwrap(), before);
+
+        // A capable editor may choose main. Archiving does not claim a merge.
+        let (from, status) = if rename { (editor, BranchStatus::Merged) } else { (old, BranchStatus::Archived) };
+        s.receive(from, finish(status));
+        assert_eq!(s.state().unwrap().branches[0].status, status);
+        assert_eq!(s.document().node(id).unwrap().kind, original);
+    }
+
+    #[test]
+    fn a_weight_only_edit_cannot_be_merged_by_a_state_change_alone() {
+        check_missing_stroke(false);
+    }
+
+    #[test]
+    fn a_rename_on_main_does_not_confirm_the_branch_colour() {
+        check_missing_stroke(true);
+    }
+
+    #[test]
+    fn a_stroke_changed_only_on_main_does_not_prevent_a_merge() {
+        let (mut d, page, _) = doc();
+        let id = d.create(page, path(0.0, Some(ink(2.0))), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+        let (mut s, editor, old) = clients(d);
+        start(&mut s, editor, vec![]);
+        let changed = path(0.0, Some(ink(6.0)));
+        let changes = vec![Change::Set { id, prop: Prop::Kind, value: Json::of(&changed).unwrap() }];
+        s.receive(editor, ClientMsg::Changes { base_seq: s.seq(), batch_id: next_batch(), changes });
+        s.receive(old, finish(BranchStatus::Merged));
+        assert_eq!(s.state().unwrap().branches[0].status, BranchStatus::Merged);
+        assert_eq!(s.document().node(id).unwrap().kind, changed);
+    }
+
+    #[test]
+    fn a_checkpoint_cannot_omit_a_stroke_only_edit_from_its_diff() {
+        let (mut d, page, _) = doc();
+        let id = d.create(page, path(0.0, None), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+        let (mut s, editor, old) = clients(d);
+        start(&mut s, editor, vec![Change::Set { id, prop: Prop::Kind, value: Json::of(&path(0.0, Some(ink(6.0)))).unwrap() }]);
+        refused_save(&mut s, old, vec![]);
+        // A capable editor may intentionally save the earlier, unstyled base.
+        s.receive(editor, save("v2", vec![]));
+        assert!(s.state().unwrap().branch_versions[0].versions[0].diff.is_empty());
+    }
+
+    #[test]
+    fn a_checkpoint_keeps_the_stroke_of_a_vector_known_only_to_this_branch() {
+        let (d, page, _) = doc();
+        let (mut s, editor, old) = clients(d);
+        let create = |stroke| branch_path(editor, page, stroke);
+        start(&mut s, editor, vec![create(Some(ink(6.0)))]);
+        refused_save(&mut s, old, vec![create(None)]);
+
+        let diff = s.state().unwrap().branches[0].head_diff.clone();
+        let out = s.receive(editor, save("v1", diff.clone()));
+        assert!(for_client(&out, editor).iter().any(|m| matches!(m, ServerMsg::BranchVersion(ev)
+            if matches!(ev.as_ref(), BranchVersionEvent::Saved { version, .. } if version.diff == diff))));
+        let restored = Server::restore(s.state().unwrap(), "tok", Limits::default()).unwrap();
+        assert_eq!(restored.state().unwrap().branch_versions[0].versions[0].diff, diff);
+    }
+
+    #[test]
+    fn an_older_version_can_be_the_only_source_of_the_edge_settings() {
+        let (d, page, _) = doc();
+        let (mut s, editor, old) = clients(d);
+        start(&mut s, editor, vec![]);
+        let create = |stroke| branch_path(editor, page, stroke);
+        s.receive(editor, save("v1", vec![create(Some(ink(6.0)))]));
+        assert_eq!(s.state().unwrap().branch_versions[0].versions.len(), 1);
+        refused_save(&mut s, old, vec![create(None)]);
+        let restore = |c| ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![c] }));
+        let out = s.receive(old, restore(create(None)));
+        assert!(matches!(out.as_slice(), [Outgoing::To(_, ServerMsg::Branch(ev))] if matches!(ev.as_ref(), BranchEvent::Rejected { .. })));
+        s.receive(editor, restore(create(Some(ink(6.0)))));
+        let state = s.state().unwrap();
+        assert_eq!(state.branches[0].head_diff, state.branch_versions[0].versions[0].diff);
+    }
+
+    fn branch_edit(change: Change) -> ClientMsg {
+        ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![change] }))
+    }
+
+    fn branch_head(s: &Server) -> Document {
+        let state = s.state().unwrap();
+        let mut replica = s.replica().clone();
+        replica.apply(&state.branches[0].base_diff, Mode::Lenient).unwrap();
+        replica.apply(&state.branches[0].head_diff, Mode::Lenient).unwrap();
+        replica.document().clone()
+    }
+
+    #[test]
+    fn an_explicit_new_generation_does_not_inherit_the_branch_or_checkpoint_stroke() {
+        for on_branch in [false, true] {
+            let (mut d, page, _) = doc();
+            let id = d.create(page, path(0.0, Some(ink(6.0))), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+            let (mut s, editor, old) = clients(d);
+            start(&mut s, editor, vec![]);
+            s.receive(editor, save("v1", vec![]));
+            assert_eq!(s.state().unwrap().branch_versions[0].versions.len(), 1);
+            let edit = |change| {
+                if on_branch { branch_edit(change) } else { ClientMsg::Changes { base_seq: 0, batch_id: next_batch(), changes: vec![change] } }
+            };
+            s.receive(old, edit(Change::Delete { id }));
+            let guid = NodeGuid::fresh();
+            let plain = path(0.0, None);
+            let props = vec![(Prop::Guid, Json::of(&guid).unwrap())];
+            s.receive(old, edit(Change::Create { id, kind: Json::of(&plain).unwrap(), parent: Some(page), position: "a5".into(), props }));
+            let doc = if on_branch { branch_head(&s) } else { s.document().clone() };
+            let node = doc.node(id).unwrap();
+            assert_eq!(node.guid, guid);
+            assert_eq!(node.kind, plain);
+        }
+    }
+
+    #[test]
+    fn a_kind_write_after_create_keeps_the_explicit_new_generation() {
+        let (mut d, page, _) = doc();
+        let id = d.create(page, path(0.0, Some(ink(6.0))), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+        let (mut s, editor, old) = clients(d);
+        start(&mut s, editor, vec![]);
+        s.receive(editor, ClientMsg::Changes { base_seq: s.seq(), batch_id: next_batch(), changes: vec![Change::Delete { id }] });
+        assert!(!s.document().contains(id));
+        let guid = NodeGuid::fresh();
+        let props = vec![(Prop::Guid, Json::of(&guid).unwrap())];
+        let moved = path(1.0, None);
+        let changes = vec![
+            Change::Create { id, kind: Json::of(&path(0.0, None)).unwrap(), parent: Some(page), position: "a5".into(), props },
+            Change::Set { id, prop: Prop::Kind, value: Json::of(&moved).unwrap() },
+        ];
+        s.receive(old, ClientMsg::Changes { base_seq: s.seq(), batch_id: next_batch(), changes });
+        let node = s.document().node(id).expect("a new generation can be created and edited in one batch");
+        assert_eq!(node.guid, guid);
+        assert_eq!(node.kind, moved);
+    }
+
+    #[test]
+    fn a_kind_write_after_a_tokenless_create_cannot_hide_a_lost_stroke() {
+        let (mut d, page, _) = doc();
+        let id = d.create(page, path(0.0, Some(ink(6.0))), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+        let (mut s, _, old) = clients(d);
+        let changes = vec![
+            Change::Delete { id },
+            Change::Create { id, kind: Json::of(&path(0.0, None)).unwrap(), parent: Some(page), position: "a5".into(), props: vec![] },
+            Change::Set { id, prop: Prop::Kind, value: Json::of(&path(1.0, None)).unwrap() },
+        ];
+        let (reason, _) = rejected(&mut s, old, changes);
+        assert!(reason.contains("segment"), "{reason}");
+    }
+
+    #[test]
+    fn updating_from_main_cannot_restore_an_old_branch_weight_on_a_plain_path() {
+        let (mut d, page, _) = doc();
+        let id = d.create(page, path(0.0, None), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+        let (mut s, editor, old) = clients(d);
+        start(&mut s, editor, vec![Change::Set { id, prop: Prop::Kind, value: Json::of(&path(0.0, Some(ink(2.0)))).unwrap() }]);
+        s.receive(editor, branch_edit(Change::Delete { id }));
+        assert!(!branch_head(&s).contains(id));
+        let plain = path(1.0, None);
+        let base = Change::Set { id, prop: Prop::Kind, value: Json::of(&plain).unwrap() };
+        s.receive(editor, ClientMsg::Changes { base_seq: 0, batch_id: next_batch(), changes: vec![base.clone()] });
+        assert_eq!(s.document().node(id).unwrap().kind, plain);
+        let head = Change::Create { id, kind: Json::of(&plain).unwrap(), parent: Some(page), position: "a5".into(), props: vec![] };
+        let update = BranchReq::UpdateFromMain { id: "b1".into(), base_changes: vec![base], head_changes: vec![head] };
+        let before = s.state().unwrap();
+        let out = s.receive(old, ClientMsg::Branch(Box::new(update.clone())));
+        assert!(matches!(out.as_slice(), [Outgoing::To(_, ServerMsg::Branch(ev))] if matches!(ev.as_ref(), BranchEvent::Rejected { .. })));
+        assert_eq!(s.state().unwrap(), before);
+        s.receive(editor, ClientMsg::Branch(Box::new(update)));
+        assert_eq!(branch_head(&s).node(id).unwrap().kind, plain);
+    }
+
+    fn check_version_restore(stroke: Option<SegmentStroke>) {
+        let (mut d, page, _) = doc();
+        let id = d.create(page, path(0.0, Some(ink(2.0))), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+        let (mut s, editor, old) = clients(d);
+        start(&mut s, editor, vec![]);
+        let moved = Json::of(&path(1.0, stroke)).unwrap();
+        let version = Change::Set { id, prop: Prop::Kind, value: moved.clone() };
+        s.receive(editor, save("v1", vec![version.clone()]));
+        s.receive(editor, branch_edit(Change::Delete { id }));
+        let before = s.state().unwrap();
+        assert!(before.branch_versions[0].versions[0].diff.contains(&version));
+        assert!(before.branches[0].head_diff.contains(&Change::Delete { id }));
+        let restore = |kind| branch_edit(Change::Create { id, kind, parent: Some(page), position: "a5".into(), props: vec![] });
+        let out = s.receive(old, restore(Json::of(&path(1.0, None)).unwrap()));
+        assert!(
+            matches!(out.as_slice(), [Outgoing::To(to, ServerMsg::Branch(ev))]
+            if *to == old && matches!(ev.as_ref(), BranchEvent::Rejected { .. })),
+            "{out:?}"
+        );
+        assert_eq!(s.state().unwrap(), before);
+        s.receive(editor, restore(moved));
+        assert!(s.state().unwrap().branches[0].head_diff.contains(&version));
+        if stroke.is_none() {
+            return;
+        }
+
+        // After an explicit clear, a local undo on this exact path looks
+        // identical to an old editor stripping the saved version's ink.
+        let plain = Json::of(&path(1.0, None)).unwrap();
+        let clear = Change::Set { id, prop: Prop::Kind, value: plain.clone() };
+        s.receive(editor, branch_edit(clear.clone()));
+        assert!(s.state().unwrap().branches[0].head_diff.contains(&clear));
+        s.receive(old, branch_edit(Change::Delete { id }));
+        let out = s.receive(old, restore(plain.clone()));
+        assert!(matches!(out.as_slice(), [Outgoing::To(_, ServerMsg::Branch(ev))] if matches!(ev.as_ref(), BranchEvent::Rejected { .. })));
+        s.receive(editor, restore(plain));
+        assert!(s.state().unwrap().branches[0].head_diff.contains(&clear));
+    }
+
+    #[test]
+    fn restoring_a_version_cannot_substitute_the_deleted_heads_older_weight() {
+        check_version_restore(Some(ink(6.0)));
+    }
+
+    #[test]
+    fn restoring_a_version_cannot_bring_back_a_cleared_stroke() {
+        check_version_restore(None);
+    }
+
+    #[test]
+    fn a_styled_checkpoint_does_not_block_local_edits_saves_or_undo_of_a_different_shape() {
+        let (mut d, page, _) = doc();
+        let id = d.create(page, path(0.0, None), "Path", 0.0, 0.0, 8.0, 1.0).unwrap();
+        let (mut s, editor, old) = clients(d);
+        start(&mut s, editor, vec![]);
+        let replace = |y, stroke| Change::Set { id, prop: Prop::Kind, value: Json::of(&path(y, stroke)).unwrap() };
+        s.receive(editor, save("v1", vec![replace(1.0, Some(ink(6.0)))]));
+        assert_eq!(s.state().unwrap().branch_versions[0].versions.len(), 1);
+        let local = replace(2.0, None);
+        s.receive(old, branch_edit(local.clone()));
+        assert!(s.state().unwrap().branches[0].head_diff.contains(&local));
+        s.receive(old, save("v2", vec![local.clone()]));
+        assert!(s.state().unwrap().branch_versions[0].versions[1].diff.contains(&local));
+        s.receive(old, branch_edit(Change::Delete { id }));
+        assert!(s.state().unwrap().branches[0].head_diff.contains(&Change::Delete { id }));
+        let undo = Change::Create { id, kind: Json::of(&path(2.0, None)).unwrap(), parent: Some(page), position: "a5".into(), props: vec![] };
+        s.receive(old, branch_edit(undo));
+        assert!(s.state().unwrap().branches[0].head_diff.contains(&local));
+    }
+}
+
 #[test]
 fn legacy_vector_replacement_cannot_erase_a_segment_stroke() {
     use crate::message::{BranchEvent, BranchReq};

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use figcraft_doc::{Document, ImageData, NodeGuid, NodeId, Repeat};
+use figcraft_doc::{Document, ImageData, NodeGuid, NodeId, NodeKind, Repeat, SegmentStroke, VectorNetwork};
 use serde::{Deserialize, Serialize};
 
 use crate::change::{Change, Entry, Family, Json, Prop, Reads, Target};
@@ -123,6 +123,54 @@ struct VersionData {
     time: u64,
     auto: bool,
     doc: Replica,
+}
+
+/// The vector left by an older editor's transfer or undo. A later delete
+/// in the same batch can leave only the layer's identity.
+#[derive(Clone, Copy)]
+struct StrokeTarget<'a> {
+    id: NodeId,
+    guid: NodeGuid,
+    network: Option<&'a VectorNetwork>,
+}
+
+impl StrokeTarget<'_> {
+    fn source(self, replica: &Replica) -> Option<&VectorNetwork> {
+        let node = replica.document().node(self.id)?;
+        if !self.guid.is_zero() && !node.guid.is_zero() && self.guid != node.guid {
+            return None;
+        }
+        let NodeKind::Vector { network } = &node.kind else { return None };
+        Some(network)
+    }
+
+    fn same_strokes(self, other: &VectorNetwork) -> bool {
+        fn edges(network: &VectorNetwork) -> impl Iterator<Item = (usize, usize, usize, SegmentStroke)> + '_ {
+            network.segments.iter().enumerate().filter_map(|(i, s)| s.stroke.map(|stroke| (i, s.a, s.b, stroke)))
+        }
+        let Some(path) = self.network else { return !other.has_segment_strokes() };
+        std::ptr::eq(path, other) || edges(path).eq(edges(other))
+    }
+
+    /// What an editor that doesn't read edge settings can see.
+    fn same_shape(self, other: &VectorNetwork) -> bool {
+        let Some(path) = self.network else { return true };
+        path.vertices == other.vertices
+            && path.regions == other.regions
+            && path.segments.len() == other.segments.len()
+            && path.segments.iter().zip(&other.segments).all(|(a, b)| (a.a, a.b, a.ta, a.tb) == (b.a, b.b, b.ta, b.tb))
+    }
+
+    fn loses_from(self, source: &Replica) -> bool {
+        // A tombstone can also bring back ink the source explicitly cleared.
+        self.source(source).is_some_and(|v| !self.same_strokes(v) && (v.has_segment_strokes() || self.same_shape(v)))
+    }
+
+    /// History restores arrive as ordinary edits. A checkpoint of a different
+    /// shape must not prevent a local edit or undo on the same layer.
+    fn conflicts_with_history(self, branch: &BranchData) -> bool {
+        branch.versions.iter().filter_map(|v| self.source(&v.doc)).any(|v| self.same_shape(v) && !self.same_strokes(v))
+    }
 }
 
 /// One shared branch kept on the server.
@@ -1146,17 +1194,18 @@ impl Server {
         let mut next = self.state.clone();
         let applied = next.apply(changes, Mode::Strict)?;
         // The merge arrives as ordinary changes, without a source branch id.
-        // A local restoration has already used main's own deletion record.
-        let from_branch = |id| {
-            if self.deleted.contains(&id) {
-                return false;
-            }
-            // Only an active branch can merge into an existing layer. For a
-            // creation keep checking all the branches that can supply its id.
-            let existing = self.state.document().contains(id);
-            self.branches
-                .iter()
-                .any(|b| (!existing || b.status == BranchStatus::Active) && (Self::styled_vector(&b.head, id) || Self::styled_vector(&b.base, id)))
+        // A deletion on main may have restored an older weight. Compare it
+        // to the active head, even when both vectors have edge settings.
+        let from_branch = |target: StrokeTarget<'_>| {
+            let id = target.id;
+            let restoring = self.deleted.contains(&id);
+            let local = restoring || self.state.document().contains(id);
+            self.branches.iter().any(|b| {
+                if local && b.status != BranchStatus::Active {
+                    return false;
+                }
+                target.loses_from(&b.head) || (!restoring && target.loses_from(&b.base))
+            })
         };
         if self.loses_segment_strokes(from, &self.state, &next, changes, &applied, from_branch) {
             return Err(Error::Invalid("Update FigCraft to edit a vector with per-segment strokes.".into()));
@@ -1558,8 +1607,15 @@ impl Server {
         }
     }
 
-    fn styled_vector(replica: &Replica, id: NodeId) -> bool {
-        matches!(replica.document().node(id).map(|n| &n.kind), Some(figcraft_doc::NodeKind::Vector { network }) if network.has_segment_strokes())
+    /// An older editor may send no vector change at all, even if an edge
+    /// changed colour or weight. Ignore changes made only on main.
+    fn misses_stroke_changes(branch: &BranchData, destination: &Replica) -> bool {
+        branch.head.document().nodes().any(|n| {
+            let NodeKind::Vector { network } = &n.kind else { return false };
+            let head = StrokeTarget { id: n.id, guid: n.guid, network: Some(network) };
+            let matches = |other: &Replica| head.source(other).map_or_else(|| !network.has_segment_strokes(), |v| head.same_strokes(v));
+            !matches(&branch.base) && !matches(destination)
+        })
     }
 
     /// An older editor may send either a replacement or a creation when bringing
@@ -1572,33 +1628,52 @@ impl Server {
         after: &Replica,
         changes: &[Change],
         applied: &Applied,
-        styled_source: impl Fn(NodeId) -> bool,
+        loses_source: impl Fn(StrokeTarget<'_>) -> bool,
     ) -> bool {
         if self.reads(from).segment_strokes {
             return false;
         }
-        let changed: BTreeSet<_> = changes
-            .iter()
-            .filter_map(|c| match c {
-                Change::Set { id, prop: Prop::Kind, .. } | Change::Create { id, .. } => Some(*id),
-                _ => None,
-            })
-            .collect();
-        changed.into_iter().any(|id| {
+        let mut changed = BTreeMap::new();
+        for change in changes {
+            match change {
+                // Only the last creation establishes the generation. A later
+                // kind write cannot turn a locally derived token into proof
+                // that the source layer had a different identity.
+                Change::Create { id, props, .. } => {
+                    changed.insert(*id, props.iter().any(|(p, _)| *p == Prop::Guid));
+                }
+                Change::Set { id, prop: Prop::Kind, .. } => {
+                    changed.entry(*id).or_insert_with(|| before.document().contains(*id));
+                }
+                _ => {}
+            }
+        }
+        changed.into_iter().any(|(id, known)| {
             // A later deletion in this batch leaves the replacement only in
             // the undo record. An ignored change has no capture at all.
-            let unstyled = match after.document().node(id).map(|n| &n.kind) {
-                Some(figcraft_doc::NodeKind::Vector { network }) => !network.has_segment_strokes(),
-                None => applied.deleted_guids.contains_key(&id) && !applied.deleted_strokes.contains(id),
-                _ => false,
+            let (guid, network) = match after.document().node(id) {
+                Some(n) => {
+                    let NodeKind::Vector { network } = &n.kind else { return false };
+                    (n.guid, Some(network.as_ref()))
+                }
+                None => {
+                    let Some(&guid) = applied.deleted_guids.get(&id) else { return false };
+                    (guid, None)
+                }
             };
-            // A transfer onto an existing, plain vector sends Set(Kind).
-            // Its only copy of the edge settings may be on the source side.
-            unstyled && (Self::styled_vector(before, id) || styled_source(id))
+            let target = StrokeTarget { id, guid: if known { guid } else { NodeGuid::ZERO }, network };
+            let unstyled = network.map_or_else(|| !applied.deleted_strokes.contains(id), |n| !n.has_segment_strokes());
+            (unstyled && target.source(before).is_some_and(VectorNetwork::has_segment_strokes)) || loses_source(target)
         })
     }
 
-    fn apply_branch(&self, from: u32, replica: &Replica, changes: &[Change], styled_source: impl Fn(NodeId) -> bool) -> Option<(Replica, Applied)> {
+    fn apply_branch(
+        &self,
+        from: u32,
+        replica: &Replica,
+        changes: &[Change],
+        loses_source: impl Fn(StrokeTarget<'_>) -> bool,
+    ) -> Option<(Replica, Applied)> {
         for c in changes {
             if matches!(c, Change::Put { entry: Entry::Image(_), .. }) {
                 let mut probe = replica.clone();
@@ -1607,7 +1682,7 @@ impl Server {
         }
         let mut next = replica.clone();
         let applied = next.apply(changes, Mode::Lenient).ok()?;
-        if self.loses_segment_strokes(from, replica, &next, changes, &applied, styled_source) {
+        if self.loses_segment_strokes(from, replica, &next, changes, &applied, loses_source) {
             return None;
         }
         next.check(&applied.touched).ok()?;
@@ -1635,7 +1710,7 @@ impl Server {
         if name.is_empty() {
             return self.branch_reject(from, &id, "branch name can't be empty");
         }
-        let from_main = |id| Self::styled_vector(&self.state, id);
+        let from_main = |target: StrokeTarget<'_>| target.loses_from(&self.state);
         let Some((base, base_applied)) = self.apply_branch(from, &self.state, &base_diff, from_main) else {
             return self.branch_reject(from, &id, "branch base couldn't be applied");
         };
@@ -1728,9 +1803,12 @@ impl Server {
         }
         // Local edits use the branch's own layers and Undo records, even
         // when main paints the same path differently.
-        let from_main =
-            |id| !branch.head.document().contains(id) && !branch.head_deleted_guids.contains_key(&id) && Self::styled_vector(&self.state, id);
-        let Some((next, captured)) = self.apply_branch(from, &branch.head, &changes, from_main) else {
+        let source = |target: StrokeTarget<'_>| {
+            let id = target.id;
+            target.conflicts_with_history(branch)
+                || (!branch.head.document().contains(id) && !branch.head_deleted_guids.contains_key(&id) && target.loses_from(&self.state))
+        };
+        let Some((next, captured)) = self.apply_branch(from, &branch.head, &changes, source) else {
             return self.branch_reject(from, id, "branch edit couldn't be applied");
         };
         let existing: Vec<&Document> = [self.state.document(), branch.base.document()].into_iter().chain(versions).collect();
@@ -1817,7 +1895,7 @@ impl Server {
         {
             return self.branch_reject(from, id, e.to_string());
         }
-        let from_main = |id| Self::styled_vector(&self.state, id);
+        let from_main = |target: StrokeTarget<'_>| target.loses_from(&self.state);
         let Some((next_base, base_applied)) = self.apply_branch(from, &branch.base, &base_changes, from_main) else {
             return self.branch_reject(from, id, "branch base update couldn't be applied");
         };
@@ -1904,9 +1982,20 @@ impl Server {
         if status == BranchStatus::Active {
             return self.branch_reject(from, id, "can't reopen a merged or archived branch");
         }
+        let legacy_merge = status == BranchStatus::Merged && !self.reads(from).segment_strokes;
         let Some(b) = self.branches.iter_mut().find(|b| b.id == id && b.status == BranchStatus::Active) else {
             return self.branch_reject(from, id, "the branch isn't active");
         };
+        if legacy_merge && Self::misses_stroke_changes(b, &self.state) {
+            // The sender already marked the branch merged. A rejection
+            // alone rolls back its edits but leaves that local status set.
+            let current = BranchEvent::State { id: id.into(), author: from, rev: b.rev, status: b.status };
+            let mut out = self.branch_reject(from, id, "Update FigCraft to merge a branch with per-segment strokes.");
+            if !out.is_empty() {
+                out.push(Outgoing::To(from, ServerMsg::Branch(Box::new(current))));
+            }
+            return out;
+        }
         b.status = status;
         b.rev = b.rev.saturating_add(1);
         let rev = b.rev;
@@ -2071,10 +2160,16 @@ impl Server {
         if !self.branch_node_ids_ok(from, &v.diff, &existing, Some(&b.deleted)) {
             return reject("the version uses a node id outside your id space");
         }
-        let from_main = |id| !b.base.document().contains(id) && Self::styled_vector(&self.state, id);
-        let Some((doc, _)) = self.apply_branch(from, &b.base, &v.diff, from_main) else {
+        let source =
+            |target: StrokeTarget<'_>| target.conflicts_with_history(b) || (!b.base.document().contains(target.id) && target.loses_from(&self.state));
+        let Some((doc, _)) = self.apply_branch(from, &b.base, &v.diff, source) else {
             return reject("the version couldn't be applied");
         };
+        // A checkpoint is a diff from the base. The head can be the only
+        // copy of a styled vector, even when the diff itself is empty.
+        if !self.reads(from).segment_strokes && Self::misses_stroke_changes(b, &doc) {
+            return reject("Update FigCraft to save a version with per-segment strokes.");
+        }
         if self.branch_entries_ok(from, b.base.document(), &v.diff, doc.document(), &existing, Some(&b.removed)).is_none() {
             return reject("the version uses an entry id outside your id space");
         }

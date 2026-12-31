@@ -172,9 +172,24 @@ Every synced thing is an **object** with an id, a type and a set of **properties
   editor would lose the source vector's edge strokes, even when both sides
   already have that vector. A merge reaches main as ordinary changes.
   While an active branch holds a styled version of a vector, this guard
-  can therefore also block an older editor's local replacement of that
-  vector on main. Other properties remain editable. An editor that announces
-  the capability can deliberately clear the strokes. Older servers lack this guard.
+  can therefore also block an older editor's local replacement or restoration
+  of that vector on main. A deletion can restore an older weight or ink the
+  source explicitly cleared. A different known generation of the same id
+  is independent. A creation with no known token is checked by id alone.
+  Other properties remain editable.
+
+  An older editor can mark a branch `Merged` only once main has its edge
+  changes. An accepted rename or an empty merge batch alone does not confirm
+  them. On refusal the sender alone receives `Rejected` and the current
+  `Active` state at the same revision. Archiving remains available.
+
+  The same check applies to a shared version saved from the branch base,
+  even if its diff omits the vector. A branch edit or save names no source
+  version. When the incoming path matches a saved path of this generation
+  and shape, an older editor must preserve its edge settings, including a
+  cleared override. This can block an indistinguishable local edit or undo.
+  An editor announcing `segment-strokes` can deliberately keep main's
+  settings or clear the strokes. Older servers lack this guard.
 
   When an older editor undoes a deletion, the server restores the edge settings
   before broadcasting the vector. It remembers them with the deleted layer's
