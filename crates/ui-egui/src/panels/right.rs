@@ -1,5 +1,6 @@
 //! The right panel: Design, Prototype and Inspect tabs.
 
+use crate::controls::EditorUi as _;
 use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -261,7 +262,7 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
                 ui.close();
             }
         }
-        ui.separator();
+        ui.rule();
         let Ok(v) = app.session.ds().map(|d| d.view.clone()) else { return };
         for (label, scale) in [(tr("Pixel preview 1x"), 1u8), (tr("Pixel preview 2x"), 2)] {
             let on = v.pixel_preview && v.pixel_scale == scale;
@@ -645,7 +646,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         let menu = menu_popup(&resp).width(260.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         menu.show(|ui| {
             kind_items(app, ui, true);
-            ui.separator();
+            ui.rule();
             let mut query: String = ui.data(|d| d.get_temp(query_id)).unwrap_or_default();
             let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_H), Sense::hover());
             let search = widgets::search_box(ui, field, search_id, &mut query, tr("Search presets"));
@@ -667,7 +668,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                 for (c, name, pw, ph) in found {
                     if *c != cat {
                         cat = c;
-                        ui.label(egui::RichText::new(tr(c)).font(semibold(11.0)).color(t.text_secondary));
+                        ui.caption(egui::RichText::new(tr(c)).font(semibold(11.0)).color(t.text_secondary));
                     }
                     if menu_item(ui, name, &format!("{}×{}", pw, ph)) {
                         app.set_props(sel, json!({"width": pw, "height": ph}));
@@ -676,7 +677,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                 }
                 if cat.is_empty() {
                     let message = tr("No matching presets");
-                    let row = ui.label(egui::RichText::new(message).font(regular(11.0)).color(t.text_tertiary));
+                    let row = ui.caption(egui::RichText::new(message).font(regular(11.0)).color(t.text_tertiary));
                     a11y::announce(&row, message);
                 }
             });

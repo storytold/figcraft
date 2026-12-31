@@ -1,5 +1,5 @@
 //! Native-only review transaction. The worker owns no UI, picker or document write access.
-use super::{DocState, PreparedWatchface, RawCells, SampleMode, SetupError, SuggestionScope, WatchfaceKitFace, WatchfaceSetup, recheck};
+use super::{DocState, PreparedWatchface, RawCells, SampleMode, SetupError, SuggestionScope, WatchfaceKitFace, WatchfaceSetup, hint, note, recheck};
 use crate::i18n::tr;
 use figcraft_engine::cmd::file::watchface_kit::{
     WatchfaceKitError,
@@ -190,7 +190,7 @@ impl WatchfaceSetup {
         let grid_id = egui::Id::unique(("watchface_fields", scope.map(|s| (s.modal, s.focus)), self.edit_epoch));
         if let Some(draft) = self.suggestion.as_mut().and_then(|s| s.draft.as_mut()) {
             let message = tr("Review all ten cells. Edit any value before applying. Building the ZIP is a separate step.");
-            crate::a11y::announce(&ui.label(message), message);
+            crate::a11y::announce(&note(ui, message), message);
             // A press or editor undo history from another request must never carry over.
             let (apply, discard) = ui
                 .push_id((grid_id, "draft"), |ui| {
@@ -213,15 +213,15 @@ impl WatchfaceSetup {
                 self.apply(ds, scope)?;
             } else if draft.validate().is_err() {
                 let message = SetupError::Cells.message();
-                crate::a11y::announce(&ui.label(message), message);
+                crate::a11y::announce(&note(ui, message), message);
             }
             return Ok(None);
         }
         if self.suggesting() {
             ui.horizontal(|ui| {
-                ui.spinner();
                 let message = tr("Checking all 1,440 minutes in both modes…");
-                crate::a11y::announce(&ui.label(message), message);
+                crate::a11y::progress(&ui.spinner(), message);
+                crate::a11y::announce(&note(ui, message), message);
                 if ui.button(tr("Cancel suggestion")).clicked() {
                     self.cancel_suggestion();
                 }
@@ -233,10 +233,10 @@ impl WatchfaceSetup {
                 self.notice = self.start_suggestion(ui.ctx(), ds, scope).err();
             }
             if let Some(message) = self.notice {
-                crate::a11y::announce(&ui.label(message), message);
+                crate::a11y::announce(&note(ui, message), message);
             }
             if !self.empty() {
-                ui.weak(tr("Suggestions require empty fields. Changing ACTIVE clears both tables."));
+                hint(ui, tr("Suggestions require empty fields. Changing ACTIVE clears both tables."));
             }
         }
         let manual = grid_id.with("manual");

@@ -549,3 +549,26 @@ fn share_popover_and_join_dialog() {
     h.frames(1);
     assert!(h.app.ui.live.join.is_none());
 }
+
+#[test]
+fn share_dividers_match_the_panel_separators() {
+    for theme in ["dark", "light"] {
+        let (mut h, _) = Harness::new();
+        h.app.session.prefs.theme = theme.into();
+        let shapes = h.frames(3);
+        h.click(text_center(&shapes, "Share"));
+        h.skip(1.0);
+        let shapes = h.frames(2);
+        // Only inspect lines painted within the popover, after its opening animation.
+        let at = |label: &str| shapes.iter().position(|s| matches!(s, Shape::Text(t) if t.galley.text() == label)).unwrap();
+        let rules: Vec<Color32> = shapes[at("Share this file")..at("Export…")]
+            .iter()
+            .filter_map(|s| match s {
+                Shape::LineSegment { points: [a, b], stroke } if (a.y - b.y).abs() < 0.5 && (a.x - b.x).abs() >= 100.0 => Some(stroke.color),
+                _ => None,
+            })
+            .collect();
+        let separator = h.ctx.global_style().visuals.widgets.noninteractive.bg_stroke.color;
+        assert_eq!(rules, [separator, separator], "{theme}");
+    }
+}

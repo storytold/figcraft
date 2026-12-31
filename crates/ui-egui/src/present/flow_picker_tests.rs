@@ -66,8 +66,13 @@ fn a_formatted_description_reads_and_opens_from_the_picker_after_reopening() {
     let has = |want: &str| all.iter().any(|n| text(n).is_some_and(|l| l.trim() == want));
     assert!(has("1.") && has("2.") && has("Settings"), "the steps keep their numbers and the bold word");
     assert!(!all.iter().any(|n| text(n).is_some_and(|l| l.contains("Participant guide"))), "the link's title shows nowhere");
-    let sentence = all.iter().find(|n| text(n).is_some_and(|l| l.contains("hand the device back"))).expect("the long step");
-    assert!(sentence.bounds().unwrap().x1 <= 480.0, "the step wraps inside the window: {:?}", sentence.bounds());
+    let sentence =
+        all.iter().find(|n| n.role() == Role::Label && text(n).is_some_and(|l| l.contains("hand the device back"))).expect("the long step");
+    let bold = all.iter().find(|n| n.role() == Role::Label && text(n).is_some_and(|l| l.trim() == "Settings")).expect("the bold word");
+    let (sb, bb) = (sentence.bounds().unwrap(), bold.bounds().unwrap());
+    assert!((sb.y0 - bb.y0).abs() < 2.0, "the run after the bold word continues on the same row: bold={bb:?}, next={sb:?}");
+    assert!(sb.y1 > bb.y1, "the long run wraps onto following rows: bold={bb:?}, next={sb:?}");
+    assert!(sb.x1 <= 480.0, "the step wraps inside the window: {sb:?}");
     let link = all.iter().find(|n| n.role() == Role::Link && text(n).is_some_and(|l| l.trim() == "the guide")).expect("the link");
     assert!(link.bounds().unwrap().x1 <= 480.0);
 
