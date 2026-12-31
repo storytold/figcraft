@@ -6,6 +6,32 @@ use std::io::Write;
 
 use serde_json::{Value, json};
 
+/// Two timed pictures. If a primary item already exists, append the track at
+/// the end, preserving the original item's file offsets and file-type box.
+pub(super) fn image_sequence(prefix: &[u8], entry: craft_media::isobmff::SampleEntry, samples: [(&[u8], bool); 2]) -> Vec<u8> {
+    use craft_media::isobmff::{Brand, Mp4Writer, TrackConfig, WriteSample, WriterOptions, boxes::boxes};
+
+    let mut out = std::io::Cursor::new(prefix.to_vec());
+    out.set_position(prefix.len() as u64);
+    let mut mux = Mp4Writer::new(out, WriterOptions::new(Brand::Mp4)).unwrap();
+    let id = mux.add_track(TrackConfig::new(entry, 10)).unwrap();
+    for (data, is_sync) in samples {
+        mux.write_sample(id, WriteSample { data, duration: 1, composition_offset: 0, is_sync }).unwrap();
+    }
+    let mut file = mux.finish().unwrap().into_inner();
+    let added = &mut file[prefix.len()..];
+    if !prefix.is_empty() {
+        // Make the muxer's second ftyp padding without moving the samples.
+        assert_eq!(&added[4..8], b"ftyp");
+        added[4..8].copy_from_slice(b"free");
+    }
+    let movie = boxes(added).map(Result::unwrap).find(|b| b.kind == b"moov").unwrap().payload_range();
+    let moov = &mut added[movie];
+    let handler = moov.windows(4).position(|s| s == b"vide").unwrap();
+    moov[handler..handler + 4].copy_from_slice(b"pict");
+    file
+}
+
 /// A `.sketch` zip: `document.json`, `meta.json` saying `app_version` / `version`, one
 /// `pages/<id>.json` per page and any other `files` (images, fonts).
 pub(crate) fn sketch_zip(app_version: &str, version: u64, document: Value, pages: &[Value], files: &[(&str, &[u8])]) -> Vec<u8> {

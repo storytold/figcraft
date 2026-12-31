@@ -11,6 +11,7 @@
 //!   <https://github.com/storytold/figcraft/blob/5b9e18317d25736cf89523ce0505c41ccfd3da1a/crates/format/src/sketch/style.rs#L246-L247>
 //! - W3C PNG (Third Edition), §§5.3 and 11.3.2, <https://www.w3.org/TR/png-3/>
 //! - AVIF §§3 and 6.3, <https://aomediacodec.github.io/av1-avif/latest-approved.html>
+//! - MP4 Registration Authority, HEIF and AVIF sequence brands, <https://mp4ra.org/registered-types/brands>
 
 use std::collections::BTreeMap;
 
@@ -43,7 +44,7 @@ fn apply_variants(doc: &mut Document, paints: &[(NodeId, f32)], warnings: &mut W
         }
     }
     let used = used_images(doc);
-    for (source, _) in variants.cache.into_keys() {
+    for source in variants.formats.into_keys() {
         if !used.contains(&source) {
             doc.images.remove(&source);
         }
@@ -51,6 +52,10 @@ fn apply_variants(doc: &mut Document, paints: &[(NodeId, f32)], warnings: &mut W
 }
 
 struct Variants {
+    // Inspect the container once per content key, including rejected sources.
+    formats: BTreeMap<String, Option<(Format, bool)>>,
+    #[cfg(test)]
+    inspections: usize,
     // The source's content key and the normalized angle in degrees, including failed attempts.
     cache: BTreeMap<(String, u32), Option<String>>,
     remaining: u64,
@@ -59,7 +64,14 @@ struct Variants {
 
 impl Default for Variants {
     fn default() -> Self {
-        Self { cache: BTreeMap::new(), remaining: craft_sketch::Limits::default().max_image_total, max_images: crate::IMAGE_BUDGET.images }
+        Self {
+            formats: BTreeMap::new(),
+            #[cfg(test)]
+            inspections: 0,
+            cache: BTreeMap::new(),
+            remaining: craft_sketch::Limits::default().max_image_total,
+            max_images: crate::IMAGE_BUDGET.images,
+        }
     }
 }
 
@@ -67,6 +79,10 @@ impl Variants {
     fn apply(&mut self, doc: &mut Document, source: &str, degrees: f32) -> Option<String> {
         // Missing-image placeholders never claim a content hash.
         if !ImageData::claims_content_hash(source) {
+            return None;
+        }
+        // A rejected container needs no further work, whatever the angle.
+        if matches!(self.formats.get(source), Some(None)) {
             return None;
         }
         let key = (source.to_owned(), degrees.to_bits());
@@ -84,67 +100,75 @@ impl Variants {
         }
         self.remaining = self.remaining.checked_sub(cost)?;
         let limits = Limits { max_pixels: pixels, max_alloc: cost.min(ImageData::MAX_BYTES), ..Default::default() };
-        let result = bake(doc, source, degrees, limits, &mut self.remaining);
+        let result = self.bake(doc, source, degrees, limits);
         self.cache.insert(key, result.clone());
         result
     }
-}
 
-fn bake(doc: &mut Document, source: &str, degrees: f32, limits: Limits, remaining: &mut u64) -> Option<String> {
-    let data = doc.images.get(source)?;
-    let bytes = data.bytes()?;
-    let format = craft_image_codecs::detect(&bytes)?;
-    // Never flatten animations, additional pages or channels into a single frame.
-    if (format == Format::Avif && !still_avif(&bytes))
-        || crate::jpeg::finer_than_first(&bytes)
-        || craft_image_codecs::has_unretained_source_data(&bytes).ok()?
-    {
-        return None;
+    fn inspect(&mut self, source: &str, bytes: &[u8]) -> Option<(Format, bool)> {
+        // Even a header-only animation check can inflate a PNG colour profile.
+        // Its result depends on the source, not on the angle or the pixel decode.
+        *self.formats.entry(source.to_owned()).or_insert_with(|| {
+            #[cfg(test)]
+            {
+                self.inspections += 1;
+            }
+            let format = craft_image_codecs::detect(bytes)?;
+            if (matches!(format, Format::Avif | Format::Heif) && !still_heif(bytes))
+                || crate::jpeg::finer_than_first(bytes)
+                || craft_image_codecs::has_unretained_source_data(bytes).ok()?
+            {
+                return None;
+            }
+            Some((format, crate::keeps_stored_orientation(bytes)))
+        })
     }
-    let opts = DecodeOptions { keep_orientation: crate::keeps_stored_orientation(&bytes), limits };
-    let mut image = craft_image_codecs::decode_with(&bytes, &opts).ok()?;
-    if image.dimensions() != (data.width, data.height) {
-        return None;
-    }
-    if image.layout().is_gray() {
-        return Some(source.to_owned());
-    }
-    if !image.layout().is_rgb() || !matches!(image.sample_type(), SampleType::U8 | SampleType::U16) {
-        return None;
-    }
-    let mut colour = PngColour::default();
-    if format == Format::Png {
-        colour = png_colour(&bytes)?;
-        if colour.icc && image.icc.is_none() {
-            image.icc = Some(read_png_profile(&bytes, limits, remaining)?);
+
+    fn bake(&mut self, doc: &mut Document, source: &str, degrees: f32, limits: Limits) -> Option<String> {
+        let data = doc.images.get(source)?;
+        let bytes = data.bytes()?;
+        let (format, keep_orientation) = self.inspect(source, &bytes)?;
+        let opts = DecodeOptions { keep_orientation, limits };
+        let mut image = craft_image_codecs::decode_as_with(format, &bytes, &opts).ok()?;
+        if image.dimensions() != (data.width, data.height) {
+            return None;
         }
+        if image.layout().is_gray() {
+            return Some(source.to_owned());
+        }
+        if !image.layout().is_rgb() || !matches!(image.sample_type(), SampleType::U8 | SampleType::U16) {
+            return None;
+        }
+        let mut colour = PngColour::default();
+        if format == Format::Png {
+            colour = png_colour(&bytes)?;
+            if colour.icc && image.icc.is_none() {
+                image.icc = Some(read_png_profile(&bytes, limits, &mut self.remaining)?);
+            }
+        }
+        rotate(&mut image, degrees);
+        let mut png = craft_image_codecs::encode(&image, Format::Png, &EncodeOptions { embed_metadata: false, ..Default::default() }).ok()?;
+        drop(image);
+        if colour.chunks.iter().any(Option::is_some) {
+            png.get(..PNG_HEADER)?;
+            png.splice(PNG_HEADER..PNG_HEADER, colour.chunks.into_iter().flatten().flatten().copied());
+        }
+        if png.len() as u64 > ImageData::MAX_BYTES {
+            return None;
+        }
+        self.remaining = self.remaining.checked_sub(png.len() as u64)?;
+        Some(crate::add_image(doc, png).ok()?.0)
     }
-    rotate(&mut image, degrees);
-    let mut png = craft_image_codecs::encode(&image, Format::Png, &EncodeOptions { embed_metadata: false, ..Default::default() }).ok()?;
-    drop(image);
-    if colour.chunks.iter().any(Option::is_some) {
-        png.get(..PNG_HEADER)?;
-        png.splice(PNG_HEADER..PNG_HEADER, colour.chunks.into_iter().flatten().flatten().copied());
-    }
-    if png.len() as u64 > ImageData::MAX_BYTES {
-        return None;
-    }
-    *remaining = remaining.checked_sub(png.len() as u64)?;
-    Some(crate::add_image(doc, png).ok()?.0)
 }
 
-/// An AVIF sequence can also have a decodable primary still. Keep the whole source
-/// when it declares a sequence or has a movie, even if a brand is missing.
-#[cfg(not(target_arch = "wasm32"))]
-fn still_avif(src: &[u8]) -> bool {
-    !craft_image_codecs::ftyp_brands(src).any(|brand| matches!(brand, b"avis" | b"msf1"))
-        && craft_media::isobmff::boxes::boxes(src).all(|item| item.is_ok_and(|b| b.kind != b"moov" && b.kind != b"moof"))
-}
-
-// Neither the AVIF decoder nor the ISO BMFF reader ships in the browser build.
-#[cfg(target_arch = "wasm32")]
-fn still_avif(_: &[u8]) -> bool {
-    false
+/// A HEIF file (including AVIF) can have both a decodable primary still and
+/// timed images. Check the movie independently of the declared sequence brands.
+fn still_heif(src: &[u8]) -> bool {
+    let sequence = craft_image_codecs::ftyp_brands(src).any(|brand| {
+        matches!(brand, b"msf1" | b"avis" | b"hevc" | b"hevx" | b"hevm" | b"hevs")
+            || matches!(brand, b"avcs" | b"vvis" | b"evbs" | b"evms" | b"jpgs" | b"j2ks" | b"j2is" | b"jxss")
+    });
+    !sequence && craft_media::isobmff::boxes::boxes(src).all(|item| item.is_ok_and(|b| b.kind != b"moov" && b.kind != b"moof"))
 }
 
 const PNG_HEADER: usize = 8 + 12 + 13; // Signature and IHDR.
@@ -246,9 +270,8 @@ mod tests {
 
     // Two AV1 samples made in memory. The primary item indexes the first sample.
     // AVIF §§2, 3 and 6.3, https://aomediacodec.github.io/av1-avif/latest-approved.html
-    #[cfg(not(target_arch = "wasm32"))]
     fn avif_with_track() -> (Vec<u8>, Vec<u8>) {
-        use craft_media::isobmff::{Av1Config, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions, boxes::boxes};
+        use craft_media::isobmff::{Av1Config, SampleEntry, boxes::boxes};
         use craft_video::av1::{Encoder, EncoderConfig, Frame};
 
         fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -262,20 +285,13 @@ mod tests {
         let frames =
             [90, 150].map(|luma| enc.encode(&Frame { y: &[luma; 1024], u: &[90; 256], v: &[170; 256], y_stride: 32, uv_stride: 16 }).unwrap());
         let config = enc.av1c();
-        let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).unwrap();
         let entry = SampleEntry::av1(Av1Config::parse(&config).unwrap(), 32, 32);
-        let id = mux.add_track(TrackConfig::new(entry, 10)).unwrap();
-        for p in &frames {
-            mux.write_sample(id, WriteSample { data: &p.data, duration: 1, composition_offset: 0, is_sync: p.keyframe }).unwrap();
-        }
-        let mut file = mux.finish().unwrap().into_inner();
+        let mut file = crate::sketch::fixture::image_sequence(&[], entry, frames.each_ref().map(|p| (p.data.as_slice(), p.keyframe)));
         let top = |kind: &[u8; 4]| boxes(&file).map(Result::unwrap).find(|b| b.kind == kind).unwrap();
         let ftyp = top(b"ftyp").payload_range();
         let offset = top(b"mdat").payload_range().start;
         let movie = top(b"moov").offset;
-        let mut moov = file.split_off(movie);
-        let handler = moov.windows(4).position(|s| s == b"vide").unwrap();
-        moov[handler..handler + 4].copy_from_slice(b"pict");
+        let moov = file.split_off(movie);
         file[ftyp].copy_from_slice(b"avif\0\0\0\0avifmif1miafMA1Bavio");
 
         let mut meta = vec![0; 4];
@@ -300,7 +316,6 @@ mod tests {
         (file, moov)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn bitmap_hue_keeps_an_avif_sequence_even_with_a_decodable_primary_item() {
         let (still, track) = avif_with_track();
@@ -319,13 +334,15 @@ mod tests {
             assert_eq!(decoded.dimensions(), (32, 32));
             let mut doc = Document::new("AVIF");
             let (key, _, _) = crate::add_image(&mut doc, src.clone()).unwrap();
-            let mut left = 16 << 20;
-            let result = bake(&mut doc, &key, 120.0, limits, &mut left);
+            let mut variants = Variants { remaining: 16 << 20, ..Default::default() };
+            let result = variants.bake(&mut doc, &key, 120.0, limits);
             if convert {
                 let png = doc.images[&result.unwrap()].bytes().unwrap();
                 assert_eq!(craft_image_codecs::detect(&png), Some(Format::Png));
             } else {
                 assert!(result.is_none());
+                assert!(variants.bake(&mut doc, &key, 240.0, limits).is_none());
+                assert_eq!(variants.inspections, 1);
                 assert_eq!(doc.images.len(), 1);
             }
             assert_eq!(doc.images[&key].bytes().unwrap().as_slice(), src);
@@ -469,6 +486,31 @@ mod tests {
     }
 
     #[test]
+    fn bitmap_hue_does_not_charge_another_angle_for_a_rejected_source() {
+        use craft_heif::testdata::{Spec, build};
+
+        let mut doc = Document::new("One rejected source and one still");
+        let mut heic = build(&Spec::new(32, 32, &|_, _| [90, 90, 170]));
+        heic[20..24].copy_from_slice(b"msf1");
+        let (sequence, _, _) = crate::add_image(&mut doc, heic).unwrap();
+        let red = Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgb, vec![255, 0, 0]).unwrap();
+        let png = craft_image_codecs::encode(&red, Format::Png, &EncodeOptions::default()).unwrap();
+        let (still, _, _) = crate::add_image(&mut doc, png).unwrap();
+
+        // Room to inspect the HEIC once and convert the PNG once.
+        let mut hues = Variants { remaining: 132 * 1024, ..Default::default() };
+        assert!(hues.apply(&mut doc, &sequence, 120.0).is_none());
+        let left = hues.remaining;
+        assert!(left < 132 * 1024);
+        assert!(hues.apply(&mut doc, &sequence, 240.0).is_none());
+        assert_eq!(hues.remaining, left);
+        assert_eq!(hues.inspections, 1);
+        let key = hues.apply(&mut doc, &still, 120.0).unwrap();
+        let bytes = doc.images[&key].bytes().unwrap();
+        assert_eq!(craft_image_codecs::decode(&bytes).unwrap().data(), [0, 255, 0]);
+    }
+
+    #[test]
     fn bitmap_hue_limits_many_angles_on_one_source_but_reuses_cached_paints() {
         let mut doc = Document::new("One source");
         let mut png = Vec::new();
@@ -479,6 +521,7 @@ mod tests {
         let green = hues.apply(&mut doc, &key, 120.0).unwrap();
         let blue = hues.apply(&mut doc, &key, 240.0).unwrap();
         assert_ne!(green, blue);
+        assert_eq!(hues.inspections, 1);
         assert!(hues.apply(&mut doc, &key, 60.0).is_none());
         let left = hues.remaining;
         assert_eq!(hues.apply(&mut doc, &key, 120.0), Some(green));

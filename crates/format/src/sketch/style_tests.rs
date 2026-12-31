@@ -545,6 +545,48 @@ fn bitmap_hue_keeps_an_animation_intact_and_reports_what_was_skipped() {
 }
 
 #[test]
+fn bitmap_hue_keeps_a_heif_sequence_with_a_decodable_primary_still() {
+    use craft_heif::testdata::{Spec, build};
+    use craft_image_codecs::{DecodeOptions, Format, Limits, decode_with, detect};
+    use craft_media::isobmff::{HevcConfig, SampleEntry, boxes::find};
+
+    // At 32 × 32 each image is one coded picture, also usable as a track sample.
+    let picture = |y| build(&Spec::new(32, 32, &|_, _| [y, 90, 170]));
+    let still = picture(90);
+    let other = picture(150);
+    let meta = find(&still, b"meta").unwrap();
+    let iprp = find(&meta[4..], b"iprp").unwrap();
+    let props = find(iprp, b"ipco").unwrap();
+    let config = HevcConfig::parse(find(props, b"hvcC").unwrap()).unwrap();
+    let samples = [&still, &other].map(|image| (find(image, b"mdat").unwrap(), true));
+    let track = image_sequence(&still, SampleEntry::hevc(config, 32, 32), samples);
+    let mut branded = track.clone();
+    branded[20..24].copy_from_slice(b"msf1");
+    let mut declared = still.clone();
+    declared[20..24].copy_from_slice(b"hevc");
+
+    // The movie alone must protect the source, without relying on a sequence
+    // brand or on the decoder running out of room for the primary picture.
+    let limits = Limits { max_pixels: 32 * 32, max_alloc: 64 * 1024, ..Default::default() };
+    for (src, keep) in [(still, false), (track, true), (branded, true), (declared, true)] {
+        assert_eq!(detect(&src), Some(Format::Heif));
+        let decoded = decode_with(&src, &DecodeOptions { keep_orientation: false, limits }).unwrap();
+        assert_eq!(decoded.dimensions(), (32, 32));
+        let (doc, warnings) = open_doc(document(&["P"]), vec![hue_bitmap("Photo", 1.0)], &[("images/shared", &src)]);
+        let PaintKind::Image(img) = &node(&doc, "Photo").fills[0].kind else { panic!("no image") };
+        let bytes = doc.images[&img.image].bytes().unwrap();
+        assert_eq!(doc.images.len(), 1);
+        if keep {
+            assert_eq!(bytes.as_slice(), src);
+        } else {
+            assert_eq!(detect(&bytes), Some(Format::Png));
+        }
+        assert_eq!(warnings.iter().any(|w| w.contains("hue") && w.contains("skipped")), keep, "{warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w.contains("hue") && w.contains("applied")), !keep, "{warnings:?}");
+    }
+}
+
+#[test]
 fn bitmap_hue_does_not_replace_an_undecodable_image() {
     // The dimensions still probe correctly, but the IDAT stream cannot be decoded.
     let mut broken = Vec::new();
