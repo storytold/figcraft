@@ -127,6 +127,43 @@ fn disk_conflict_overwrite_does_not_replace_a_later_unseen_save() {
 }
 
 #[test]
+fn disk_conflict_a_confirmed_overwrite_cannot_recreate_a_moved_file() {
+    for overwrite in [false, true] {
+        let path = file(if overwrite { "overwrite-moved" } else { "save-moved" });
+        let mut app = Session::new();
+        app.execute("file.save", &json!({"path": path})).unwrap();
+        app.execute("page.rename", &json!({"name": "Local edit"})).unwrap();
+        if overwrite {
+            let mut other = Session::empty();
+            other.execute("file.open", &json!({"path": path})).unwrap();
+            other.execute("page.rename", &json!({"name": "External edit"})).unwrap();
+            other.execute("file.save", &json!({})).unwrap();
+            let refresh = app.execute("file.refresh", &json!({})).unwrap();
+            assert_eq!(refresh["conflicts"].as_array().unwrap().len(), 1);
+        }
+        let params = json!({"overwrite": overwrite});
+        let pending = PreparedNativeSave::prepare(&mut app, &params).unwrap().unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let moved = format!("{path}.moved");
+        std::fs::rename(&path, &moved).unwrap();
+        if overwrite {
+            assert!(pending.write().is_err());
+            assert!(PreparedNativeSave::prepare(&mut app, &params).is_err());
+            assert!(!std::path::Path::new(&path).exists());
+            assert!(app.ds().unwrap().is_dirty());
+        } else {
+            pending.write().unwrap().commit(&mut app);
+            assert!(!app.ds().unwrap().is_dirty());
+            app.execute("file.revert", &json!({})).unwrap();
+            assert_eq!(app.doc().unwrap().node(app.page().unwrap()).unwrap().name, "Local edit");
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(std::fs::read(&moved).unwrap(), original);
+        std::fs::remove_file(moved).unwrap();
+    }
+}
+
+#[test]
 fn disk_conflict_an_ordinary_save_does_not_conflict_with_its_own_rename() {
     let path = file("own-rename");
     let mut app = Session::new();

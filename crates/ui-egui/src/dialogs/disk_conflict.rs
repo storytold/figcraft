@@ -4,7 +4,7 @@ use crate::controls::EditorUi as _;
 use crate::i18n::{tr, trf};
 use crate::{FigApp, a11y, theme::Tokens, widgets};
 use egui::{Context, Id, Ui};
-use figcraft_engine::file_access::Stamp;
+use figcraft_engine::{branches, file_access::Stamp};
 use serde_json::json;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -14,6 +14,14 @@ pub(crate) enum Action {
 }
 
 impl Action {
+    fn stamp(self, app: &FigApp) -> Option<&Stamp> {
+        let ds = app.session.ds().ok()?;
+        match self {
+            Self::Reload => ds.reload_stamp(&app.session),
+            Self::Overwrite => ds.disk_conflict(&app.session),
+        }
+    }
+
     fn command(self) -> &'static str {
         match self {
             Self::Reload => "file.revert",
@@ -43,7 +51,7 @@ fn revisions(app: &FigApp, uid: u64) -> impl Iterator<Item = (u64, u64, u64)> + 
 
 fn ask(app: &mut FigApp, action: Action) -> bool {
     let Ok(ds) = app.session.ds() else { return false };
-    let Some(stamp) = ds.disk_conflict().cloned() else { return false };
+    let Some(stamp) = action.stamp(app).cloned() else { return false };
     let uid = ds.uid;
     let revisions = revisions(app, uid).collect();
     app.ui.disk_confirmation = Some(Confirmation { uid, stamp, revisions, action, first_frame: true });
@@ -53,10 +61,10 @@ fn ask(app: &mut FigApp, action: Action) -> bool {
 /// Revert to saved makes the same destructive choice as Reload in the warning.
 pub(crate) fn ask_to_reload(app: &mut FigApp) -> bool {
     let Ok(ds) = app.session.ds() else { return false };
-    if ds.branch_of.is_some() || ds.path.is_none() || !ds.is_dirty() {
+    if ds.path.is_none() || !branches::needs_copy(&app.session, ds) {
         return false;
     }
-    if ds.disk_conflict().is_some() {
+    if ds.disk_conflict(&app.session).is_some() {
         return ask(app, Action::Reload);
     }
     // Revert can arrive before the first watcher notification. Only a verified match
@@ -69,7 +77,7 @@ pub(crate) fn ask_to_reload(app: &mut FigApp) -> bool {
         return true;
     }
     // Refresh can itself reload an unedited document after undo.
-    if app.session.ds().is_ok_and(|ds| ds.is_dirty()) {
+    if app.session.ds().is_ok_and(|ds| branches::needs_copy(&app.session, ds)) {
         app.toast(tr("Couldn't check the file on disk. Your edits are still open. Use Save as to keep a copy."));
     }
     true
@@ -77,7 +85,7 @@ pub(crate) fn ask_to_reload(app: &mut FigApp) -> bool {
 
 pub(crate) fn bar(app: &mut FigApp, ui: &mut Ui, restore: Option<(u64, Action)>) {
     let Ok(ds) = app.session.ds() else { return };
-    if app.ui.view_only.is_some() || ds.view.ui_hidden || ds.preview.is_some() || ds.disk_conflict().is_none() {
+    if app.ui.view_only.is_some() || ds.view.ui_hidden || ds.preview.is_some() || ds.disk_conflict(&app.session).is_none() {
         return;
     }
     let uid = ds.uid;
@@ -121,6 +129,19 @@ fn return_focus(app: &mut FigApp, ctx: &Context, pending: &Confirmation) {
     ctx.request_repaint();
 }
 
+// Refresh can be followed by another write before even the first frame of the
+// question. Check on entry and on confirmation, without polling on every frame.
+fn check_disk(app: &mut FigApp, ctx: &Context, pending: &Confirmation) -> bool {
+    let path = app.session.ds().ok().and_then(|ds| ds.path.as_deref());
+    if path.and_then(|path| figcraft_engine::file_access::stamp(path).ok()).as_ref() == Some(&pending.stamp) {
+        return true;
+    }
+    app.run("file.refresh", json!({}));
+    app.toast(tr("The file on disk changed again or is unavailable. Check it before choosing again."));
+    return_focus(app, ctx, pending);
+    false
+}
+
 pub(crate) fn confirm(app: &mut FigApp, ctx: &Context) {
     let Some(mut pending) = app.ui.disk_confirmation.take() else { return };
     if app.ui.home || app.ui.present.is_some() || app.ui.view_only.is_some() || !app.session.ds().is_ok_and(|ds| ds.uid == pending.uid) {
@@ -131,14 +152,17 @@ pub(crate) fn confirm(app: &mut FigApp, ctx: &Context) {
         return_focus(app, ctx, &pending);
         return;
     }
-    let Ok(ds) = app.session.ds() else { return };
     let changed = tr("The file on disk changed again or is unavailable. Check it before choosing again.");
-    let disk_changed = ds.disk_conflict() != Some(&pending.stamp);
+    let disk_changed = pending.action.stamp(app) != Some(&pending.stamp);
     if disk_changed || !revisions(app, pending.uid).eq(pending.revisions.iter().copied()) {
         app.toast(if disk_changed { changed } else { tr("The current document changed. Choose again.") });
         return_focus(app, ctx, &pending);
         return;
     }
+    if pending.first_frame && !check_disk(app, ctx, &pending) {
+        return;
+    }
+    let Ok(ds) = app.session.ds() else { return };
     let (title, warning, action) = match pending.action {
         Action::Reload => (
             trf("Reload {name} from disk?", &[("name", &ds.document_itself().name)]),
@@ -179,12 +203,7 @@ pub(crate) fn confirm(app: &mut FigApp, ctx: &Context) {
     if cancel || modal.should_close() {
         return_focus(app, ctx, &pending);
     } else if proceed {
-        // A second external write might have landed since the last automatic refresh.
-        let Some(path) = ds.path.as_deref() else { return };
-        if figcraft_engine::file_access::stamp(path).as_ref().ok() != Some(&pending.stamp) {
-            app.run("file.refresh", json!({}));
-            app.toast(changed);
-            return_focus(app, ctx, &pending);
+        if !check_disk(app, ctx, &pending) {
             return;
         }
         match pending.action {

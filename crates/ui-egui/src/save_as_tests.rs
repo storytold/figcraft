@@ -643,6 +643,138 @@ fn disk_conflict_revert_checks_the_file_before_the_first_refresh() {
     assert_eq!(saved_page(&temp.path("Sketch.figcraft")), "External edit");
 }
 
+fn with_saved_branch(path: &std::path::Path) -> Harness {
+    let (mut h, _) = Harness::new();
+    h.ctx.enable_accesskit();
+    h.app.run("branch.create", json!({"name": "Draft"})).unwrap();
+    h.app.run("doc.switch", json!({"index": 0})).unwrap();
+    h.app.run("file.saveAs", json!({"path": path})).unwrap();
+    assert!(!figcraft_engine::branches::needs_copy(&h.app.session, h.app.session.ds().unwrap()));
+    h
+}
+
+fn edit_branch_behind_main(h: &mut Harness, index: usize) {
+    let branch = h.app.session.docs[index].uid;
+    crate::control::in_document(&mut h.app, &json!({"document": branch}), |s| {
+        s.execute("page.rename", &json!({"name": "Branch edit"})).map_err(|e| e.to_string())
+    })
+    .unwrap();
+}
+
+fn rename_to_same_name(h: &mut Harness) {
+    let ds = h.app.session.ds().unwrap();
+    let saved = ds.doc.clone();
+    let name = saved.node(ds.page).unwrap().name.clone();
+    h.app.run("page.rename", json!({"name": name})).unwrap();
+    let ds = h.app.session.ds().unwrap();
+    assert!(ds.is_dirty());
+    assert_eq!(ds.doc, saved, "renaming to the same name only detached the snapshot");
+}
+
+#[test]
+fn disk_conflict_revert_protects_branch_edits_before_the_next_sync() {
+    let temp = Temp::new();
+    let path = temp.path("Sketch.figcraft");
+    let mut h = with_saved_branch(&path);
+    edit_branch_behind_main(&mut h, 1);
+    save_elsewhere(&path, "External edit");
+    let refresh = h.app.run("file.refresh", json!({"automatic": true})).unwrap();
+    let main = h.app.session.ds().unwrap();
+    assert!(!main.is_dirty(), "the targeted edit is still only in the branch tab");
+    assert!(figcraft_engine::branches::needs_copy(&h.app.session, main));
+    assert_eq!(refresh["conflicts"].as_array().unwrap().len(), 1);
+    crate::menus::invoke(&mut h.app, "file.revert");
+    assert!(has_text(&h.frames(3), "Discard and reload"));
+    h.frame(key(egui::Key::Escape));
+    assert!(has_text(&h.frames(2), "Reload from disk…"));
+    assert!(h.app.ui.disk_confirmation.is_none());
+    let branch = &h.app.session.docs[1];
+    assert_eq!(branch.doc.node(branch.page).unwrap().name, "Branch edit");
+    assert_eq!(saved_page(&path), "External edit");
+}
+
+#[test]
+fn disk_conflict_revert_confirms_when_an_open_branch_defers_refresh() {
+    let temp = Temp::new();
+    let path = temp.path("Sketch.figcraft");
+    let mut h = with_saved_branch(&path);
+    let saved = h.app.session.ds().unwrap().doc.clone();
+    rename_to_same_name(&mut h);
+    save_elsewhere(&path, "External edit");
+    crate::menus::invoke(&mut h.app, "file.revert");
+    assert!(has_text(&h.frames(3), "Discard and reload"));
+    assert_eq!(crate::a11y::focused_name(&h.ctx), "Cancel");
+    let nodes = h.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    assert!(nodes.iter().any(|(_, n)| n.is_modal() && n.description().is_some_and(|s| s.contains("open branches"))));
+    h.frame(key(egui::Key::Escape));
+    assert!(!has_text(&h.frames(2), "Overwrite…"));
+    assert!(h.app.ui.disk_confirmation.is_none());
+    assert_eq!(h.app.session.docs.len(), 2);
+    assert_eq!(h.app.session.ds().unwrap().doc, saved);
+
+    crate::menus::invoke(&mut h.app, "file.revert");
+    h.frames(3);
+    save_elsewhere(&path, "Newer external edit");
+    choose(&mut h, "Discard and reload");
+    assert_eq!(h.app.session.docs.len(), 2);
+    assert_eq!(h.app.session.ds().unwrap().doc, saved);
+    assert_eq!(saved_page(&path), "Newer external edit");
+
+    crate::menus::invoke(&mut h.app, "file.revert");
+    choose(&mut h, "Discard and reload");
+    assert_eq!(h.app.session.docs.len(), 1);
+    let ds = h.app.session.ds().unwrap();
+    assert_eq!(ds.doc.node(ds.page).unwrap().name, "Newer external edit");
+    assert!(!ds.is_dirty());
+}
+
+#[test]
+fn disk_conflict_undo_then_deferred_refresh_uses_the_new_external_save() {
+    let temp = Temp::new();
+    let path = temp.path("Sketch.figcraft");
+    let mut h = with_saved_branch(&path);
+    h.app.run("page.rename", json!({"name": "Local edit"})).unwrap();
+    save_elsewhere(&path, "External edit");
+    let first = h.app.run("file.refresh", json!({})).unwrap();
+    assert_eq!(first["conflicts"].as_array().unwrap().len(), 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    rename_to_same_name(&mut h);
+    save_elsewhere(&path, "Newer external edit");
+    let second = h.app.run("file.refresh", json!({})).unwrap();
+    assert_eq!(second["conflicts"], json!([]));
+    assert!(!has_text(&h.frames(2), "Overwrite…"));
+    crate::menus::invoke(&mut h.app, "file.revert");
+    choose(&mut h, "Discard and reload");
+    let ds = h.app.session.ds().unwrap();
+    assert_eq!(ds.doc.node(ds.page).unwrap().name, "Newer external edit");
+    assert_eq!(h.app.session.docs.len(), 1);
+}
+
+#[test]
+fn disk_conflict_deferred_revert_checks_the_first_frame_and_later_branch_edits() {
+    let temp = Temp::new();
+    let path = temp.path("Sketch.figcraft");
+    let mut h = with_saved_branch(&path);
+    h.app.run("branch.create", json!({"name": "Second draft"})).unwrap();
+    h.app.run("doc.switch", json!({"index": 0})).unwrap();
+    h.app.run("file.save", json!({})).unwrap();
+    rename_to_same_name(&mut h);
+    save_elsewhere(&path, "External edit");
+    crate::menus::invoke(&mut h.app, "file.revert");
+    save_elsewhere(&path, "Newer external edit");
+    assert!(!has_text(&h.frames(3), "Discard and reload"));
+    assert!(conflict_announced(&mut h, "changed again"));
+
+    crate::menus::invoke(&mut h.app, "file.revert");
+    assert!(has_text(&h.frames(3), "Discard and reload"));
+    edit_branch_behind_main(&mut h, 2);
+    assert!(!has_text(&h.frames(2), "Discard and reload"));
+    assert_eq!(h.app.session.docs.len(), 3);
+    let branch = &h.app.session.docs[2];
+    assert_eq!(branch.doc.node(branch.page).unwrap().name, "Branch edit");
+    assert_eq!(saved_page(&path), "Newer external edit");
+}
+
 #[test]
 fn disk_conflict_revert_waits_for_a_missing_file_and_rechecks_when_it_returns() {
     let temp = Temp::new();

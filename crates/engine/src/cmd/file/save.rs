@@ -245,21 +245,23 @@ fn refuse_dropping_images(ds: &DocState, path: &str) -> Result<()> {
 enum SaveCheck {
     Unchecked,
     MustBeMissing,
-    Unchanged(crate::library::Stamp),
+    OwnFile(crate::library::Stamp),
+    Overwrite(crate::library::Stamp),
 }
 
 impl SaveCheck {
     fn own_file(ds: &DocState) -> Self {
-        ds.on_disk.clone().map_or(Self::MustBeMissing, Self::Unchanged)
+        ds.on_disk.clone().map_or(Self::MustBeMissing, Self::OwnFile)
     }
 
     fn verify(&self, path: &str) -> Result<()> {
         let changed = match self {
             Self::Unchecked => false,
             Self::MustBeMissing => !crate::file_access::is_gone(path),
-            Self::Unchanged(was) => match crate::library::stat(path) {
+            Self::OwnFile(was) | Self::Overwrite(was) => match crate::library::stat(path) {
                 Ok(now) => now != *was,
-                Err(_) if crate::file_access::is_gone(path) => false,
+                // Ordinary Save can recreate a moved file. Overwrite requires the exact file reviewed.
+                Err(_) if matches!(self, Self::OwnFile(_)) && crate::file_access::is_gone(path) => false,
                 Err(reason) => return Err(EngineError::Other(reason)),
             },
         };
@@ -520,7 +522,10 @@ fn check_destination(s: &Session, i: usize, path: &str, overwrite: bool) -> Resu
         SaveCheck::Unchecked
     } else if overwrite {
         // An explicit overwrite without a preceding refresh remains available to the CLI.
-        ds.disk_conflict.clone().map_or(SaveCheck::Unchecked, SaveCheck::Unchanged)
+        match &ds.disk_change {
+            Some(crate::doc_state::DiskChange::Conflict(stamp)) => SaveCheck::Overwrite(stamp.clone()),
+            _ => SaveCheck::Unchecked,
+        }
     } else {
         SaveCheck::own_file(ds)
     };

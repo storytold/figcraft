@@ -236,6 +236,14 @@ pub struct Preedit {
     pub cursor: usize,
 }
 
+/// The external save that refresh last observed. Branch tabs can defer
+/// reloading even when the main document still matches the saved snapshot.
+#[derive(Clone, Debug)]
+pub(crate) enum DiskChange {
+    Conflict(library::Stamp),
+    Deferred(library::Stamp),
+}
+
 /// Per-document editing state.
 #[derive(Clone, Debug)]
 pub struct DocState {
@@ -302,9 +310,8 @@ pub struct DocState {
     pub(crate) on_disk: Option<library::Stamp>,
     /// A failed external refresh and its next automatic retry (transient, never saved).
     pub refresh_failure: Option<cmd::file::RefreshFailure>,
-    /// Another app's save of the file that this tab's unsaved edits kept from loading, once the
-    /// user was told (transient, never saved).
-    pub(crate) disk_conflict: Option<library::Stamp>,
+    /// Another app's save that refresh could not load (transient, never saved).
+    pub(crate) disk_change: Option<DiskChange>,
     /// Image fills being edited in another app (`image.editInPhotoCraft`; not saved).
     pub(crate) image_edits: Vec<cmd::image::ImageEdit>,
     /// The stamp each edited image file had when FigCraft last wrote it (not saved).
@@ -405,7 +412,7 @@ impl DocState {
             images_left_in_file: None,
             on_disk: None,
             refresh_failure: None,
-            disk_conflict: None,
+            disk_change: None,
             image_edits: Vec::new(),
             image_writes: BTreeMap::new(),
             page_views: BTreeMap::new(),
@@ -431,13 +438,22 @@ impl DocState {
     pub(crate) fn note_saved_stamp(&mut self, stamp: Option<library::Stamp>) {
         self.on_disk = stamp;
         self.refresh_failure = None;
-        self.disk_conflict = None;
+        self.disk_change = None;
     }
 
-    /// The external save that couldn't be loaded over this tab's edits.
-    /// A preview hides the editing controls, but the edits still need protection.
-    pub fn disk_conflict(&self) -> Option<&file_access::Stamp> {
-        self.disk_conflict.as_ref().filter(|_| self.is_dirty() && self.branch_of.is_none())
+    /// A targeted edit can still be in a branch tab when the main tab comes back to the front.
+    pub fn disk_conflict(&self, session: &crate::Session) -> Option<&file_access::Stamp> {
+        match &self.disk_change {
+            Some(DiskChange::Conflict(stamp)) if crate::branches::needs_copy(session, self) => Some(stamp),
+            _ => None,
+        }
+    }
+
+    /// Revert also needs confirmation when the file is unchanged but reloading would close branches.
+    pub fn reload_stamp(&self, session: &crate::Session) -> Option<&file_access::Stamp> {
+        let Some(DiskChange::Deferred(stamp)) = &self.disk_change else { return self.disk_conflict(session) };
+        let open_branch = crate::branches::tabs(session, self.uid).next().is_some();
+        (open_branch && self.is_dirty() && self.refresh_failure.is_none()).then_some(stamp)
     }
 
     /// Compare only this tab's file, even while automatic refresh is waiting to retry.
