@@ -373,6 +373,43 @@ fn add_beside_moves_nothing_onto_another_rows_layer() {
     }
 }
 
+/// #4326: a tall frame that moves and what sticks out above or below a copy clear the layers of the other rows, but
+/// go no further for it than the frame's width and the gap beside it.
+#[test]
+fn add_beside_clears_the_rows_above_and_below() {
+    // (the box of the layer below or above, what sticks out of the copied frame, how far the tall frame and the next
+    // one move)
+    type Case = ([f64; 4], Option<[f64; 4]>, [f64; 2]);
+    let cases: [Case; 8] = [
+        ([580.0, 150.0, 100.0, 100.0], None, [330.0, 330.0]),
+        ([580.0, 310.0, 100.0, 100.0], None, [110.0, 110.0]),
+        ([400.0, 250.0, 200.0, 100.0], None, [110.0, 110.0]),
+        ([-100.0, 150.0, 100.0, 100.0], Some([50.0, 120.0, 100.0, 40.0]), [110.0, 110.0]),
+        ([300.0, 150.0, 40.0, 100.0], Some([50.0, 120.0, 100.0, 40.0]), [170.0, 170.0]),
+        ([300.0, -150.0, 40.0, 100.0], Some([50.0, -100.0, 100.0, 40.0]), [170.0, 170.0]),
+        ([580.0, 150.0, 2000.0, 100.0], None, [110.0, 110.0]),
+        ([210.0, 150.0, 2000.0, 100.0], Some([50.0, 120.0, 100.0, 40.0]), [110.0, 110.0]),
+    ];
+    for ([x, y, width, height], child, moved) in cases {
+        for locked in [true, false] {
+            let mut s = Session::new();
+            let a = frame(&mut s, 0.0, 0.0);
+            let next = [350.0, 580.0].map(|x| frame(&mut s, x, 0.0));
+            s.execute("node.set", &json!({"id": next[0], "props": {"height": 300}})).unwrap();
+            let other = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap();
+            s.execute("node.set", &json!({"id": other["id"], "props": {"locked": locked}})).unwrap();
+            if let Some([x, y, width, height]) = child {
+                let layer = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap();
+                s.execute("node.reparent", &json!({"ids": [layer["id"]], "parent": a})).unwrap();
+                s.execute("node.set", &json!({"id": a, "props": {"clip": false}})).unwrap();
+            }
+            let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).unwrap()["id"]).unwrap();
+            let by = [left(&s, next[0]) - 350.0, left(&s, next[1]) - 580.0];
+            assert_eq!(by, moved, "past a layer at {x}, {y}, locked {locked}, with {child:?}: the copy at {}", left(&s, copy));
+        }
+    }
+}
+
 /// #4326: what sticks out to the left of a frame that moves may stay before the copy, but never lands on it, on the
 /// frame beside it or on a note.
 #[test]

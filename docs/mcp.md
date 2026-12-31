@@ -3805,7 +3805,9 @@ turned off 0°.
   spacing first, and to less only where a locked layer leaves no more. Up to 10 is kept beside a
   note. Notes before the copy stay, and with only notes on its right it goes past
   them. With nothing on its right it goes at the gap to its nearest neighbour on the left, else 100.
-  Layers that stick out of a frame that doesn't clip count too, those of the copy included. It is one undo step. Hidden layers
+  Layers that stick out of a frame that doesn't clip count too, those of the copy included.
+  Neither the copy nor what moves lands on a layer of another row, unless something would have to go
+  further for it than the frame's width and the gap beside it. It is one undo step. Hidden layers
   neither set the gap nor move; a locked layer that would have to move, or a layer that stays (it
   starts left of the frame's right edge) but reaches into the new frame's place, refuses it
   (Disabled). `empty: true` makes an empty frame there instead, with the frame's size and turn. In the app, a
