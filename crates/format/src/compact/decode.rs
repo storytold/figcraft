@@ -2,7 +2,9 @@
 //!
 //! Reads legacy v1 `document.json` and compact mirror/vector-table `document.json` in a single
 //! streaming pass, resolving mirror chains iteratively with cycle detection and a materialized
-//! memory budget against amplification bombs.
+//! memory budget against amplification bombs. The budget counts everything but the fixed size of what
+//! a mirror shares with its source, and only holds for a document with mirrors or `vectorRef`s: every
+//! other layer is spelled out in the file, whose own size is limited.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -14,18 +16,20 @@ use figcraft_doc::anim::motion::TimelineSettings;
 use figcraft_doc::color::{BlendMode, Color, ColorProfile};
 use figcraft_doc::geom::Affine;
 use figcraft_doc::{
-    AnnotationCategory, Ballots, BoardTimer, Comment, DesignReview, DevSnapshot, Document, FileKind, FontRecord, ImagePreset, LAYER_BYTES, LayerPool,
-    Libraries, Node, NodeGuid, NodeId, NodeKind, Shared, Style, Variables, VectorNetwork, Vote, VoteRecord,
+    AnnotationCategory, Ballots, BoardTimer, Comment, DesignReview, DevSnapshot, Document, FileKind, FontRecord, ImagePreset, LayerPool, Libraries,
+    Node, NodeGuid, NodeId, NodeKind, Shared, Style, Variables, VectorNetwork, Vote, VoteRecord,
 };
 use serde::de::{DeserializeSeed, Error as DeError, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::fields::{MirrorPatch, apply_full_patch, apply_mirror_patch, deserialize_patch_field, est_node_bytes, est_vector_bytes};
+use super::fields::{
+    MirrorCharge, MirrorPatch, apply_full_patch, apply_mirror_patch, deserialize_patch_field, est_node_bytes, est_vector_bytes, patch_parts,
+};
 use crate::FormatError;
 
-/// Maximum number of nodes accepted in one `document.json`.
-const MAX_NODES: usize = 5_000_000;
+/// Maximum number of nodes accepted in one compact `document.json`.
+pub(super) const MAX_NODES: usize = 5_000_000;
 /// Minimum materialized memory budget (bytes) allowed for compact expansion.
 const MIN_MATERIALIZED_BUDGET: usize = 16 * 1024 * 1024;
 /// Maximum allowed materialized expansion ratio relative to input JSON byte length.
@@ -78,8 +82,7 @@ struct CompactDocWire {
     name: String,
     kind: FileKind,
     pages: Vec<NodeId>,
-    nodes: BTreeMap<NodeId, CompactNodeEntry>,
-    nodes_parsed_bytes: usize,
+    nodes: ParsedNodes,
     vectors_raw: Option<Value>,
     next_id: NodeId,
     styles: Vec<Style>,
@@ -102,12 +105,23 @@ struct CompactDocWire {
     plugin_data: figcraft_doc::PluginStore,
 }
 
+/// The `nodes` map as parsed: mirrors wait for their sources.
+struct ParsedNodes {
+    entries: BTreeMap<NodeId, CompactNodeEntry>,
+    /// What the entries are charged against the budget.
+    charged: usize,
+    /// Whether an entry is a mirror or has a `vectorRef`: what the budget is there for.
+    compact: bool,
+    /// What the full layers hold, for those met next to share.
+    pool: LayerPool,
+}
+
 enum CompactNodeEntry {
     Full { node: Box<Node>, vector_ref: Option<u32> },
     Mirror(Box<CompactMirror>),
 }
 
-struct CompactMirror {
+pub(super) struct CompactMirror {
     id: NodeId,
     source: NodeId,
     parent: Option<NodeId>,
@@ -154,7 +168,7 @@ struct DocParseState {
     name: Option<String>,
     kind: Option<FileKind>,
     pages: Option<Vec<NodeId>>,
-    nodes: Option<(BTreeMap<NodeId, CompactNodeEntry>, usize)>,
+    nodes: Option<ParsedNodes>,
     vectors_raw: Option<Value>,
     next_id: Option<NodeId>,
     styles: Option<Vec<Style>>,
@@ -179,13 +193,11 @@ struct DocParseState {
 
 impl DocParseState {
     fn finish<E: DeError>(self) -> Result<CompactDocWire, E> {
-        let (nodes, nodes_parsed_bytes) = self.nodes.ok_or_else(|| E::missing_field("nodes"))?;
         Ok(CompactDocWire {
             name: self.name.ok_or_else(|| E::missing_field("name"))?,
             kind: self.kind.unwrap_or_default(),
             pages: self.pages.ok_or_else(|| E::missing_field("pages"))?,
-            nodes,
-            nodes_parsed_bytes,
+            nodes: self.nodes.ok_or_else(|| E::missing_field("nodes"))?,
             vectors_raw: self.vectors_raw,
             next_id: self.next_id.ok_or_else(|| E::missing_field("next_id"))?,
             styles: self.styles.unwrap_or_default(),
@@ -248,7 +260,7 @@ struct NodesMapSeed {
 }
 
 impl<'de> DeserializeSeed<'de> for NodesMapSeed {
-    type Value = (BTreeMap<NodeId, CompactNodeEntry>, usize);
+    type Value = ParsedNodes;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_map(NodesMapVisitor { budget: self.budget })
@@ -260,31 +272,37 @@ struct NodesMapVisitor {
 }
 
 impl<'de> Visitor<'de> for NodesMapVisitor {
-    type Value = (BTreeMap<NodeId, CompactNodeEntry>, usize);
+    type Value = ParsedNodes;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a map of node ids to nodes")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut nodes = BTreeMap::new();
-        let mut charged = 0usize;
+        let mut nodes = ParsedNodes { entries: BTreeMap::new(), charged: 0, compact: false, pool: LayerPool::default() };
         while let Some(id) = map.next_key::<NodeId>()? {
-            if nodes.len() >= MAX_NODES {
+            let mut entry = map.next_value::<CompactNodeEntry>()?;
+            let (charge, compact) = match &mut entry {
+                CompactNodeEntry::Full { node, vector_ref } => {
+                    let charge = est_node_bytes(node);
+                    // Shared now rather than once all are read: what layers have in common is then
+                    // held once meanwhile.
+                    nodes.pool.share(node);
+                    (charge, vector_ref.is_some())
+                }
+                CompactNodeEntry::Mirror(m) => (MirrorCharge::record(patch_parts(&m.patch)).1, true),
+            };
+            nodes.charged = nodes.charged.saturating_add(charge);
+            nodes.compact |= compact;
+            nodes.entries.insert(id, entry);
+            if nodes.compact && nodes.entries.len() > MAX_NODES {
                 return Err(A::Error::custom(format!("document exceeds maximum of {MAX_NODES} nodes")));
             }
-            let entry = map.next_value::<CompactNodeEntry>()?;
-            let charge = match &entry {
-                CompactNodeEntry::Full { node, .. } => est_node_bytes(node),
-                CompactNodeEntry::Mirror(_) => LAYER_BYTES,
-            };
-            charged = charged.saturating_add(charge);
-            if charged > self.budget {
+            if nodes.compact && nodes.charged > self.budget {
                 return Err(A::Error::custom("document exceeds materialized memory budget"));
             }
-            nodes.insert(id, entry);
         }
-        Ok((nodes, charged))
+        Ok(nodes)
     }
 }
 
@@ -431,7 +449,8 @@ fn build_full_kind<E: DeError>(
 }
 
 fn materialize(wire: CompactDocWire, budget: usize) -> Result<Document, FormatError> {
-    let uses_vectors = wire.nodes.values().any(|entry| match entry {
+    let ParsedNodes { entries: mut raw, mut charged, compact, mut pool } = wire.nodes;
+    let uses_vectors = raw.values().any(|entry| match entry {
         CompactNodeEntry::Full { vector_ref, .. } => vector_ref.is_some(),
         CompactNodeEntry::Mirror(m) => m.vector_ref.is_some(),
     });
@@ -447,21 +466,17 @@ fn materialize(wire: CompactDocWire, budget: usize) -> Result<Document, FormatEr
     } else {
         Vec::new()
     };
-    // Carry forward the live raw-node subtotal from `NodesMapVisitor` so parsed nodes + vectors
-    // cannot together exceed `budget` before resolution begins; resolution below then charges only
-    // the incremental growth when each raw entry is replaced by its materialized node.
-    let vectors_charge: usize = vectors.iter().map(|v| est_vector_bytes(v)).fold(0usize, usize::saturating_add);
-    let mut charged: usize = wire.nodes_parsed_bytes.saturating_add(vectors_charge);
-    if charged > budget {
+    // Parsed nodes + vectors cannot together exceed `budget` before resolution begins; resolution
+    // below then charges only the incremental growth when each mirror is replaced by its layer.
+    charged = vectors.iter().map(|v| est_vector_bytes(v)).fold(charged, usize::saturating_add);
+    if compact && charged > budget {
         return Err(FormatError::Corrupt("document vectors exceed materialized memory budget".into()));
     }
 
-    let mut raw = wire.nodes;
     let ids: Vec<NodeId> = raw.keys().copied().collect();
     let mut resolved: HashMap<NodeId, Arc<Node>> = HashMap::with_capacity(ids.len());
     let mut resolving: Vec<NodeId> = Vec::new();
     let mut in_stack: HashMap<NodeId, bool> = HashMap::new();
-    let mut pool = LayerPool::default();
 
     for root_id in ids {
         if resolved.contains_key(&root_id) {
@@ -545,11 +560,11 @@ fn resolve_chain(
         let Some(entry) = raw.remove(&id) else { continue };
         let mut node = match entry {
             CompactNodeEntry::Full { mut node, vector_ref } => {
-                // `est_node_bytes(&node)` was already charged in `NodesMapVisitor`.
+                // Charged but for its vector, and its look shared, in `NodesMapVisitor`.
                 if let Some(idx) = vector_ref {
-                    let net = lookup_vector(vectors, idx)?;
-                    charge_budget(charged, est_vector_bytes(net), budget)?;
-                    node.kind = NodeKind::Vector { network: net.clone() };
+                    let network = lookup_vector(vectors, idx)?;
+                    charge_budget(charged, est_vector_bytes(network), budget)?;
+                    node.kind = NodeKind::Vector { network: network.clone() };
                 }
                 *node
             }
@@ -560,11 +575,11 @@ fn resolve_chain(
                     Some(idx) => Some(lookup_vector(vectors, idx)?),
                     None => None,
                 };
-                // `LAYER_BYTES` was already charged in `NodesMapVisitor`; charge the
-                // incremental pre-clone cost before cloning to prevent OOM spikes.
-                let pre_charge = est_node_bytes(src).saturating_add(vref_net.map_or(0, |v| est_vector_bytes(v)));
-                let raw_mirror_charge = LAYER_BYTES;
-                charge_budget(charged, pre_charge.saturating_sub(raw_mirror_charge), budget)?;
+                // The record was already charged in `NodesMapVisitor`; charge the incremental
+                // pre-clone cost before cloning to prevent OOM spikes.
+                let own = patch_parts(&m.patch);
+                let (mut charge, _) = MirrorCharge::record(own);
+                charge_budget(charged, charge.copy(src, own), budget)?;
                 let mut node = (**src).clone();
                 node.id = m.id;
                 node.source = Some(m.source);
@@ -576,9 +591,7 @@ fn resolve_chain(
                     node.kind = NodeKind::Vector { network: net.clone() };
                 }
                 apply_mirror_patch(&mut node, m.patch);
-                let accounted = pre_charge.max(raw_mirror_charge);
-                let extra = est_node_bytes(&node).saturating_sub(accounted);
-                charge_budget(charged, extra, budget)?;
+                charge_budget(charged, charge.layer(&node, own), budget)?;
                 node
             }
         };

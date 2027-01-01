@@ -11,8 +11,11 @@ use figcraft_doc::{Document, MaskType, Node, NodeId, NodeKind, VectorNetwork};
 use serde::ser::{SerializeMap, SerializeStruct};
 use serde::{Serialize, Serializer};
 
-use super::decode::materialized_budget;
-use super::fields::{est_node_bytes, est_vector_bytes, exact_kind_eq, exact_vector_network_eq, serialize_mirror_diff_fields, vector_fingerprint};
+use super::decode::{MAX_NODES, materialized_budget};
+use super::fields::{
+    MirrorCharge, diff_parts, est_node_bytes, est_vector_bytes, exact_kind_eq, exact_vector_network_eq, serialize_mirror_diff_fields,
+    vector_fingerprint,
+};
 
 /// Proven lower bound on the encoded bytes of one `nodes` entry: the shortest mirror record,
 /// `"1":{"mirror":true,"id":1,"source":2}`, is 37 bytes; a full record (with `name`, `type`,
@@ -30,10 +33,15 @@ pub(crate) struct CompactDocument<'a> {
 
 impl<'a> CompactDocument<'a> {
     pub(crate) fn new(doc: &'a Document) -> Self {
+        Self::within(doc, materialized_budget)
+    }
+
+    /// [`new`](Self::new) for a reader whose memory budget for a document of so many bytes is `budget`.
+    pub(crate) fn within(doc: &'a Document, budget: impl Fn(usize) -> usize) -> Self {
         let mirrors = find_acyclic_mirrors(doc);
         let (vectors, vector_refs) = build_vector_table(doc, &mirrors);
         let mut compact = Self { doc, mirrors, vectors, vector_refs };
-        if !compact.reloads_within_budget() {
+        if !compact.reloads_within(budget) {
             compact.mirrors.clear();
             compact.vectors.clear();
             compact.vector_refs.clear();
@@ -149,44 +157,36 @@ fn build_vector_table<'a>(doc: &'a Document, mirrors: &BTreeSet<NodeId>) -> (Vec
 }
 
 impl CompactDocument<'_> {
-    /// Whether the decoder's amplification budget, which follows the input's byte length, admits
-    /// this compact encoding, so an honest save always reopens.
+    /// Whether the decoder's limits admit this compact encoding, so an honest save always reopens: its
+    /// amplification `budget`, which follows the input's byte length, and its number of layers.
     ///
-    /// Mirrors the decoder's per-record pre-clone and post-patch charge so shrinking overrides
-    /// (e.g. long source text overridden with a short string) are accounted identically to `decode.rs`.
-    fn reloads_within_budget(&self) -> bool {
-        let (doc, mirrors, vectors) = (self.doc, &self.mirrors, &self.vectors);
-        if mirrors.is_empty() && vectors.is_empty() {
+    /// Charges each layer exactly what `decode.rs` does. A document that doesn't fit is written with
+    /// every layer in full, which the decoder doesn't limit.
+    fn reloads_within(&self, budget: impl Fn(usize) -> usize) -> bool {
+        let (doc, vectors) = (self.doc, &self.vectors);
+        if !self.is_compact() {
             return true;
         }
-        let nodes_charge: usize = doc
-            .nodes()
-            .map(|node| {
-                let own = est_node_bytes(node);
-                if mirrors.contains(&node.id)
-                    && let Some(src) = node.source.and_then(|id| doc.node(id))
-                {
-                    let vref_extra = self
-                        .vector_refs
-                        .get(&node.id)
-                        .and_then(|&idx| usize::try_from(idx).ok())
-                        .and_then(|i| vectors.get(i))
-                        .map_or(0, |v| est_vector_bytes(v));
-                    let pre = est_node_bytes(src).saturating_add(vref_extra);
-                    pre.max(own)
-                } else {
-                    own
-                }
-            })
-            .fold(0usize, usize::saturating_add);
+        if doc.node_count() > MAX_NODES {
+            return false;
+        }
+        let nodes_charge: usize = doc.nodes().map(|node| self.charge(node)).fold(0usize, usize::saturating_add);
         let vecs_charge: usize = vectors.iter().map(|v| est_vector_bytes(v)).fold(0usize, usize::saturating_add);
         let total_materialized = nodes_charge.saturating_add(vecs_charge);
-        if total_materialized <= materialized_budget(doc.node_count().saturating_mul(MIN_RECORD_JSON_BYTES)) {
+        if total_materialized <= budget(doc.node_count().saturating_mul(MIN_RECORD_JSON_BYTES)) {
             return true;
         }
         // The lower bound is not enough: measure the encoded bytes (a lower bound of the whole file).
         let mut counter = ByteCounter(0);
-        serde_json::to_writer(&mut counter, &crate::FiniteValue(self)).is_ok() && total_materialized <= materialized_budget(counter.0)
+        serde_json::to_writer(&mut counter, &crate::FiniteValue(self)).is_ok() && total_materialized <= budget(counter.0)
+    }
+
+    /// What the decoder charges for `node`.
+    fn charge(&self, node: &Node) -> usize {
+        match node.source.filter(|_| self.mirrors.contains(&node.id)).and_then(|id| self.doc.node(id)) {
+            Some(src) => MirrorCharge::total(src, node, diff_parts(src, node)),
+            None => est_node_bytes(node),
+        }
     }
 }
 

@@ -223,6 +223,8 @@ fn cut_point(doc: &Document, from: NodeId, to: NodeId) -> Option<NodeId> {
 /// Detach instance `top` and every instance inside it: its layers stay as they are, linked to no
 /// main.
 fn detach_all(doc: &mut Document, top: NodeId) {
+    // Layers that shared their look still do: a file may count on it to fit in memory.
+    let mut pool = figcraft_doc::LayerPool::default();
     for d in doc.subtree(top) {
         let modes = match doc.node(d).map(|n| &n.kind) {
             Some(NodeKind::Instance { component, .. }) => Some(doc.node(*component).map(|m| m.var_modes.clone()).unwrap_or_default()),
@@ -239,7 +241,10 @@ fn detach_all(doc: &mut Document, top: NodeId) {
         }
         n.source = None;
         n.overrides.clear();
-        n.prop_refs.clear();
+        if !n.prop_refs.is_empty() {
+            n.prop_refs.clear();
+        }
+        pool.share(n);
     }
     crate::cmd::styles::bake_stale_scales(doc, top);
 }

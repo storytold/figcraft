@@ -1518,11 +1518,7 @@ impl Document {
     pub fn link_layer_text_styles(&mut self) {
         let texts: std::collections::BTreeSet<String> =
             self.styles.iter().filter(|s| matches!(s.kind, StyleKind::Text { .. })).map(|s| s.id.clone()).collect();
-        let legacy = |n: &Node| match &n.kind {
-            NodeKind::Text(t) => n.styles.text.is_some() && t.spans().iter().all(|(_, _, s)| s.style_id.is_none()),
-            _ => false,
-        };
-        let ids: Vec<NodeId> = self.nodes.iter().filter(|(_, n)| legacy(n)).map(|(k, _)| *k).collect();
+        let ids: Vec<NodeId> = self.nodes.iter().filter(|(_, n)| n.links_text_style_by_layer()).map(|(k, _)| *k).collect();
         for id in ids {
             let Some(n) = self.nodes.get_mut(&id) else { continue };
             let n = n.make_mut();

@@ -348,8 +348,11 @@ fn a_layer_is_charged_for_the_parts_it_may_not_share() {
     let layer = size_of::<Node>() + size_of::<NodeLook>() + size_of::<NodeRare>();
     let n = 500;
     let full = |id: usize| format!(r#""{id}":{{"id":{id},"name":"","type":"group","parent":1,"width":1.0,"height":1.0}}"#);
-    let mirror = |id: usize| format!(r#""{id}":{{"mirror":true,"id":{id},"source":2,"parent":1}}"#);
-    for of in [&full as &dyn Fn(usize) -> String, &mirror] {
+    // Writing one of its rare fields gives a mirror every part for itself.
+    let mirror = |id: usize| format!(r#""{id}":{{"mirror":true,"id":{id},"source":2,"parent":1,"exposed":true}}"#);
+    // The limit is there for mirrors: one is enough for every layer to count.
+    let full_but_one = |id: usize| if id == 3 { mirror(id) } else { full(id) };
+    for of in [&full_but_one as &dyn Fn(usize) -> String, &mirror] {
         let layers: Vec<String> = std::iter::once(full(2)).chain((3..n + 2).map(of)).collect();
         let ids: Vec<String> = (2..n + 2).map(|i| i.to_string()).collect();
         let text = format!(
@@ -664,4 +667,128 @@ fn many_small_layers_and_long_text_mirrors_reopen_after_save() {
     write_json(&doc, &mut json).unwrap();
     // The layers have no page, so validation drops them afterwards; what matters is that it opens.
     from_json(std::str::from_utf8(&json).unwrap()).expect("a saved document reopens");
+}
+
+/// The least budget with which `fits`.
+fn least(fits: impl Fn(usize) -> bool) -> usize {
+    let (mut short, mut enough) = (0, 1 << 30);
+    assert!(fits(enough) && !fits(short));
+    while enough - short > 1 {
+        let middle = (short + enough) / 2;
+        *(if fits(middle) { &mut enough } else { &mut short }) = middle;
+    }
+    enough
+}
+
+fn json_within(doc: &Document, budget: usize) -> (bool, String) {
+    let compact = compact::CompactDocument::within(doc, |_| budget);
+    let mut json = Vec::new();
+    craft_figcraft_format::write_document_json(&FiniteValue(&compact), &native_image_index(doc), &mut json).unwrap();
+    (compact.is_compact(), String::from_utf8(json).unwrap())
+}
+
+/// Mirrors that differ from their sources in every way the budget tells apart.
+fn varied_mirrors() -> Document {
+    let mut doc = build_component_instances_doc(12, 8, 40);
+    let mirrors: Vec<_> = doc.nodes().filter(|n| n.source.is_some()).map(|n| n.id).collect();
+    for (i, id) in mirrors.into_iter().enumerate() {
+        let n = doc.get_mut(id).unwrap();
+        match i % 9 {
+            0 => n.name = "A longer name than the layer it is a copy of has".into(),
+            1 => n.fills = vec![Paint::solid(Color::BLACK); 9],
+            2 => n.plugin_data = [("agent".to_string(), "x".repeat(300))].into(),
+            3 => n.fills.clear(),
+            // Changed back to what it was: nothing is written.
+            4 => {
+                n.clip = !n.clip;
+                n.clip = !n.clip;
+            }
+            5 => n.bound = [("width".to_string(), "v".into())].into(),
+            6 => {
+                n.kind = NodeKind::Text(TextData::new("Linked").into());
+                n.styles.text = Some("s".into());
+            }
+            7 => n.kind = NodeKind::Vector { network: star_vector(12, 5.0).into() },
+            _ => n.kind = NodeKind::Text(TextData::new(format!("Another text {i}")).into()),
+        }
+    }
+    doc
+}
+
+#[test]
+fn a_document_is_written_compact_exactly_when_reading_takes_it() {
+    let doc = varied_mirrors();
+    let (is_compact, json) = json_within(&doc, usize::MAX);
+    assert!(is_compact && json.contains("\"vectorRef\""));
+    let written = least(|budget| json_within(&doc, budget).0);
+    let read = least(|budget| compact::parse_compact_document_with_budget(&json, budget).is_ok());
+    assert_eq!(written, read, "both charge each layer the same");
+}
+
+#[test]
+fn a_document_past_the_compact_budget_is_written_in_full_and_reopens() {
+    use figcraft_doc::HandleMirroring;
+    let mut doc = build_component_instances_doc(20, 8, 16);
+    // Files spell a vertex's handles "mirror" too, as compact ones do a copied layer.
+    let vectors: Vec<_> = doc.nodes().filter(|n| matches!(n.kind, NodeKind::Vector { .. })).map(|n| n.id).collect();
+    for id in vectors {
+        if let NodeKind::Vector { network } = &mut doc.get_mut(id).unwrap().kind {
+            network.vertices[0].mirror = Some(HandleMirroring::None);
+        }
+    }
+    let budget = 32 * 1024;
+    let (is_compact, json) = json_within(&doc, budget);
+    assert!(!is_compact && json.contains("\"mirror\"") && !json.contains("\"mirror\":true"));
+    let (back, _) = compact::parse_compact_document_with_budget(&json, budget).unwrap();
+    assert_docs_exact(&doc, &back);
+    // The same layers as copies are held to it.
+    let (is_compact, json) = json_within(&doc, usize::MAX);
+    assert!(is_compact);
+    assert!(matches!(compact::parse_compact_document_with_budget(&json, budget), Err(FormatError::Corrupt(_))));
+}
+
+/// A file of a page, a layer with `source` and `copies` copies of it.
+fn copies_of(source: &str, copies: usize) -> String {
+    let ids: Vec<String> = (3..copies + 3).map(|id| id.to_string()).collect();
+    let layers: String = ids.iter().map(|id| format!(r#","{id}":{{"mirror":true,"id":{id},"source":2,"parent":1}}"#)).collect();
+    let children = std::iter::once("2").chain(ids.iter().map(String::as_str)).collect::<Vec<_>>().join(",");
+    format!(
+        r#"{{"format":"figcraft","version":1,"imageIndex":[],"name":"B","pages":[1],"next_id":{},"nodes":{{
+        "1":{{"id":1,"name":"Page","type":"page","width":0,"height":0,"children":[{children}]}},
+        "2":{{"id":2,"name":"","parent":1,"width":1,"height":1,{source}}}{layers}}}}}"#,
+        copies + 3
+    )
+}
+
+/// What each copy of a layer with `source` is charged.
+fn charge_of_a_copy(source: &str) -> usize {
+    let [few, many] = [100, 300].map(|copies| {
+        let text = copies_of(source, copies);
+        least(|budget| compact::parse_compact_document_with_budget(&text, budget).is_ok())
+    });
+    (many - few) / 200
+}
+
+#[test]
+fn a_copy_is_charged_the_fixed_part_of_its_look_only_when_opening_gives_it_one() {
+    let with_a_look = size_of::<Node>() + size_of::<NodeLook>();
+    assert!(charge_of_a_copy(r#""type":"rectangle""#) < with_a_look, "it has neither a look nor rare fields of its own");
+    let bound = charge_of_a_copy(r#""type":"rectangle","bound":{"fills/0/color":"v"}"#);
+    assert!(bound >= with_a_look, "its variable's colour is written to its look");
+    let linked = charge_of_a_copy(r#""type":"text","characters":"A","styles":{"text":"s"}"#);
+    assert!(linked >= with_a_look, "its text style's link moves to its characters");
+}
+
+#[test]
+fn a_small_file_that_copies_something_long_many_times_is_refused() {
+    let many = |one: &str| vec![one; 2000].join(",");
+    let fills = format!(r#""type":"rectangle","fills":[{}]"#, many(r#"{"type":"solid","color":{"r":0,"g":0,"b":0,"a":1}}"#));
+    let vertices = format!(r#""type":"vector","network":{{"vertices":[{}],"segments":[],"regions":[]}}"#, many(r#"{"x":1,"y":2}"#));
+    let characters = format!(r#""type":"text","characters":"{}""#, "x".repeat(200_000));
+    for source in [&fills, &vertices, &characters] {
+        let what = &source[..30];
+        assert!(from_json(&copies_of(source, 10)).is_ok(), "{what}");
+        let refused = from_json(&copies_of(source, 3000));
+        assert!(matches!(&refused, Err(FormatError::Corrupt(e)) if e.contains("memory budget")), "{what}: {:?}", refused.err());
+    }
 }

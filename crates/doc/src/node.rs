@@ -1008,6 +1008,15 @@ impl Node {
         self.board.as_ref().is_some_and(crate::BoardItem::is_atom) || self.markdown.is_some()
     }
 
+    /// Whether it is a text linked to a text style none of whose characters carry the link, which
+    /// [`Document::link_layer_text_styles`](crate::Document::link_layer_text_styles) gives them.
+    pub fn links_text_style_by_layer(&self) -> bool {
+        match &self.kind {
+            NodeKind::Text(t) => self.styles.text.is_some() && t.spans().iter().all(|(_, _, s)| s.style_id.is_none()),
+            _ => false,
+        }
+    }
+
     /// The regions of a vector whose own fills follow a shared style or variables (none for other
     /// layers), with their index.
     pub fn linked_regions(&self) -> impl Iterator<Item = (usize, &crate::vector::Region)> {

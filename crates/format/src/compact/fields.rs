@@ -14,23 +14,67 @@ use figcraft_doc::proto::{Interaction, Overflow, ScrollPosition};
 use figcraft_doc::{
     Annotation, AutoLayout, BoardItem, BoolOp, ChildLayout, CodeLink, CollectionId, Constraints, Corners, DevResource, DevStatus, Effect,
     ExportSetting, Guide, LAYER_BYTES, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeFields, NodeGuid, NodeKind,
-    Region, Repeat, Segment, Shared, StrokeProps, StyleRefs, TextData, TextStyle, VariableId, VectorNetwork, Vertex,
+    NodeLook, NodeRare, Region, Repeat, Segment, Shared, StrokeProps, StyleRefs, TextData, TextStyle, VariableId, VectorNetwork, Vertex,
 };
 use serde::Serialize;
 use serde::de::MapAccess;
 use serde::ser::SerializeMap;
+
+use super::decode::CompactMirror;
+
+/// Which part of a layer holds a field (see [`Node`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Part {
+    /// [`Node`] itself: every copy has its own.
+    Layer,
+    Look,
+    Rare,
+}
+
+/// Which parts a mirror has besides the layer itself; the others it shares with its source.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct OwnParts {
+    pub(super) look: bool,
+    pub(super) rare: bool,
+}
+
+impl OwnParts {
+    /// What a layer that shares nothing has.
+    pub(super) const ALL: Self = Self { look: true, rare: true };
+
+    fn has(self, part: Part) -> bool {
+        match part {
+            Part::Layer => true,
+            Part::Look => self.look,
+            Part::Rare => self.rare,
+        }
+    }
+
+    /// Writing to `part` makes it, and what points at it, the mirror's own.
+    fn add(&mut self, part: Part) {
+        self.look |= part != Part::Layer;
+        self.rare |= part == Part::Rare;
+    }
+
+    /// These and what opening the document, or the first edit after it, gives `node`: the values its
+    /// variables have by then, and its text style's link to each character. Both write to its look.
+    fn once_open(self, node: &Node) -> Self {
+        Self { look: self.look || !node.bound.is_empty() || node.links_text_style_by_layer(), ..self }
+    }
+}
 
 /// Defines `MirrorPatch` plus mirror diff-serialization, streaming field deserialization, and
 /// patch application from one field table so adding or editing a field keeps all paths in lockstep.
 ///
 /// Every mirror of a file is held as a patch until its source is known, and most differ from it in a
 /// few fields: a field few mirrors carry is `boxed` (a pointer each). Fields are written in the
-/// table's order, so the boxed ones are two lists.
+/// table's order, so the boxed ones are two lists. Each is listed with the [`Part`] of the layer that
+/// holds it.
 macro_rules! compact_mirror_fields {
     (
-        boxed: [ $( $bkey:literal => $bfield:ident : $bty:ty => $beq:ident ),* $(,)? ],
-        value: [ $( $vkey:literal => $vfield:ident : $vty:ty => $veq:ident ),* $(,)? ],
-        boxed_too: [ $( $ckey:literal => $cfield:ident : $cty:ty => $ceq:ident ),* $(,)? ]
+        boxed: [ $( $bkey:literal => $bpart:ident $bfield:ident : $bty:ty => $beq:ident ),* $(,)? ],
+        value: [ $( $vkey:literal => $vpart:ident $vfield:ident : $vty:ty => $veq:ident ),* $(,)? ],
+        boxed_too: [ $( $ckey:literal => $cpart:ident $cfield:ident : $cty:ty => $ceq:ident ),* $(,)? ]
     ) => {
         #[derive(Default)]
         pub(super) struct MirrorPatch {
@@ -100,6 +144,43 @@ macro_rules! compact_mirror_fields {
             }
         }
 
+        /// The parts a mirror gets of its own from the fields its patch writes.
+        pub(super) fn patch_parts(patch: &MirrorPatch) -> OwnParts {
+            let mut own = OwnParts::default();
+            if patch.guides.is_some() {
+                own.add(Part::Rare);
+            }
+            $( if patch.$bfield.is_some() { own.add(Part::$bpart); } )*
+            $( if patch.$vfield.is_some() { own.add(Part::$vpart); } )*
+            $( if patch.$cfield.is_some() { own.add(Part::$cpart); } )*
+            own
+        }
+
+        /// [`patch_parts`] of the patch [`serialize_mirror_diff_fields`] writes for `node`.
+        pub(super) fn diff_parts(src: &Node, node: &Node) -> OwnParts {
+            let mut own = OwnParts::default();
+            if node.look.ptr_eq(&src.look) {
+                return own;
+            }
+            if !std::ptr::eq(&node.guides, &src.guides) && !eq_vec_exact(&node.guides, &src.guides) {
+                own.add(Part::Rare);
+            }
+            $( if !own.has(Part::$bpart) && !std::ptr::eq(&node.$bfield, &src.$bfield) && !$beq(&node.$bfield, &src.$bfield) { own.add(Part::$bpart); } )*
+            $( if !own.has(Part::$vpart) && !std::ptr::eq(&node.$vfield, &src.$vfield) && !$veq(&node.$vfield, &src.$vfield) { own.add(Part::$vpart); } )*
+            $( if !own.has(Part::$cpart) && !std::ptr::eq(&node.$cfield, &src.$cfield) && !$ceq(&node.$cfield, &src.$cfield) { own.add(Part::$cpart); } )*
+            own
+        }
+
+        /// For each field, the part it is in and a patch that writes only it, with `node`'s value.
+        #[cfg(test)]
+        fn patches_of_one_field(node: &Node) -> Vec<(&'static str, Part, MirrorPatch)> {
+            let mut out = vec![("guides", Part::Rare, MirrorPatch { guides: Some(node.guides.clone()), ..Default::default() })];
+            $( out.push(($bkey, Part::$bpart, MirrorPatch { $bfield: Some(Box::new(node.$bfield.clone())), ..Default::default() })); )*
+            $( out.push(($vkey, Part::$vpart, MirrorPatch { $vfield: Some(node.$vfield.clone()), ..Default::default() })); )*
+            $( out.push(($ckey, Part::$cpart, MirrorPatch { $cfield: Some(Box::new(node.$cfield.clone())), ..Default::default() })); )*
+            out
+        }
+
         pub(super) fn apply_mirror_patch(node: &mut Node, patch: MirrorPatch) {
             if let Some(guides) = patch.guides {
                 node.guides = guides;
@@ -129,58 +210,58 @@ macro_rules! compact_mirror_fields {
 
 compact_mirror_fields! {
     boxed: [
-        "stroke" => stroke: StrokeProps => eq_stroke,
-        "child_layout" => child_layout: ChildLayout => eq_child_layout,
-        "styles" => styles: StyleRefs => eq_plain,
+        "stroke" => Look stroke: StrokeProps => eq_stroke,
+        "child_layout" => Look child_layout: ChildLayout => eq_child_layout,
+        "styles" => Look styles: StyleRefs => eq_plain,
     ],
     value: [
-        "guid" => guid: NodeGuid => eq_plain,
-        "name" => name: String => eq_plain,
-        "visible" => visible: bool => eq_plain,
-        "locked" => locked: bool => eq_plain,
-        "opacity" => opacity: f32 => eq_f32,
-        "blend" => blend: BlendMode => eq_plain,
-        "transform" => transform: Affine => eq_affine,
-        "width" => width: f64 => eq_f64,
-        "height" => height: f64 => eq_f64,
+        "guid" => Layer guid: NodeGuid => eq_plain,
+        "name" => Layer name: String => eq_plain,
+        "visible" => Layer visible: bool => eq_plain,
+        "locked" => Layer locked: bool => eq_plain,
+        "opacity" => Layer opacity: f32 => eq_f32,
+        "blend" => Layer blend: BlendMode => eq_plain,
+        "transform" => Layer transform: Affine => eq_affine,
+        "width" => Layer width: f64 => eq_f64,
+        "height" => Layer height: f64 => eq_f64,
     ],
     boxed_too: [
-        "fills" => fills: Vec<Paint> => eq_paint_vec,
-        "strokes" => strokes: Vec<Paint> => eq_paint_vec,
-        "effects" => effects: Vec<Effect> => eq_vec_exact,
-        "corners" => corners: Corners => eq_corners,
-        "constraints" => constraints: Constraints => eq_plain,
-        "layout" => layout: Option<AutoLayout> => eq_opt_exact,
-        "clip" => clip: bool => eq_plain,
-        "is_mask" => is_mask: bool => eq_plain,
-        "mask_type" => mask_type: MaskType => eq_plain,
-        "show_mask" => show_mask: bool => eq_plain,
-        "repeat" => repeat: Option<Box<Repeat>> => eq_plain,
-        "grids" => grids: Vec<LayoutGrid> => eq_vec_exact,
-        "exports" => exports: Vec<ExportSetting> => eq_vec_exact,
-        "interactions" => interactions: Vec<Interaction> => eq_vec_exact,
-        "motion" => motion: NodeMotion => eq_exact,
-        "overflow" => overflow: Overflow => eq_plain,
-        "scroll_position" => scroll_position: ScrollPosition => eq_scroll_position,
-        "bound" => bound: BTreeMap<String, VariableId> => eq_plain,
-        "var_modes" => var_modes: BTreeMap<CollectionId, ModeId> => eq_plain,
-        "scale_factor" => scale_factor: f64 => eq_f64,
-        "bool_op" => bool_op: Option<BoolOp> => eq_plain,
-        "constrain_proportions" => constrain_proportions: bool => eq_plain,
-        "exposed" => exposed: bool => eq_plain,
-        "dev_status" => dev_status: DevStatus => eq_plain,
-        "dev_changed" => dev_changed: bool => eq_plain,
-        "dev_note" => dev_note: String => eq_plain,
-        "overrides" => overrides: BTreeSet<String> => eq_plain,
-        "prop_refs" => prop_refs: BTreeMap<String, String> => eq_plain,
-        "plugin_data" => plugin_data: BTreeMap<String, String> => eq_plain,
-        "annotations" => annotations: Vec<Annotation> => eq_vec_exact,
-        "code_links" => code_links: Vec<CodeLink> => eq_plain,
-        "dev_resources" => dev_resources: Vec<DevResource> => eq_plain,
-        "measurements" => measurements: Vec<Measurement> => eq_vec_exact,
-        "board" => board: Option<BoardItem> => eq_opt_exact,
-        "markdown" => markdown: Option<Shared<String>> => eq_plain,
-        "docs_url" => docs_url: Option<Shared<String>> => eq_plain,
+        "fills" => Look fills: Vec<Paint> => eq_paint_vec,
+        "strokes" => Look strokes: Vec<Paint> => eq_paint_vec,
+        "effects" => Look effects: Vec<Effect> => eq_vec_exact,
+        "corners" => Look corners: Corners => eq_corners,
+        "constraints" => Look constraints: Constraints => eq_plain,
+        "layout" => Look layout: Option<AutoLayout> => eq_opt_exact,
+        "clip" => Look clip: bool => eq_plain,
+        "is_mask" => Layer is_mask: bool => eq_plain,
+        "mask_type" => Rare mask_type: MaskType => eq_plain,
+        "show_mask" => Rare show_mask: bool => eq_plain,
+        "repeat" => Rare repeat: Option<Box<Repeat>> => eq_plain,
+        "grids" => Rare grids: Vec<LayoutGrid> => eq_vec_exact,
+        "exports" => Rare exports: Vec<ExportSetting> => eq_vec_exact,
+        "interactions" => Rare interactions: Vec<Interaction> => eq_vec_exact,
+        "motion" => Rare motion: NodeMotion => eq_exact,
+        "overflow" => Rare overflow: Overflow => eq_plain,
+        "scroll_position" => Rare scroll_position: ScrollPosition => eq_scroll_position,
+        "bound" => Look bound: BTreeMap<String, VariableId> => eq_plain,
+        "var_modes" => Rare var_modes: BTreeMap<CollectionId, ModeId> => eq_plain,
+        "scale_factor" => Rare scale_factor: f64 => eq_f64,
+        "bool_op" => Rare bool_op: Option<BoolOp> => eq_plain,
+        "constrain_proportions" => Rare constrain_proportions: bool => eq_plain,
+        "exposed" => Rare exposed: bool => eq_plain,
+        "dev_status" => Rare dev_status: DevStatus => eq_plain,
+        "dev_changed" => Rare dev_changed: bool => eq_plain,
+        "dev_note" => Rare dev_note: String => eq_plain,
+        "overrides" => Layer overrides: BTreeSet<String> => eq_plain,
+        "prop_refs" => Look prop_refs: BTreeMap<String, String> => eq_plain,
+        "plugin_data" => Rare plugin_data: BTreeMap<String, String> => eq_plain,
+        "annotations" => Rare annotations: Vec<Annotation> => eq_vec_exact,
+        "code_links" => Rare code_links: Vec<CodeLink> => eq_plain,
+        "dev_resources" => Rare dev_resources: Vec<DevResource> => eq_plain,
+        "measurements" => Rare measurements: Vec<Measurement> => eq_vec_exact,
+        "board" => Rare board: Option<BoardItem> => eq_opt_exact,
+        "markdown" => Layer markdown: Option<Shared<String>> => eq_plain,
+        "docs_url" => Rare docs_url: Option<Shared<String>> => eq_plain,
     ]
 }
 
@@ -328,15 +409,92 @@ pub(super) fn est_vector_bytes(net: &VectorNetwork) -> usize {
         .saturating_add(region_fills)
 }
 
-/// Conservative heap byte estimate for one materialized `Node`.
+/// Conservative byte estimate for one materialized `Node` that shares nothing.
 pub(super) fn est_node_bytes(node: &Node) -> usize {
-    let kind_extra = match &node.kind {
+    est_own_bytes(node, OwnParts::ALL)
+}
+
+/// What `node` is charged when it has only the parts `own` for itself: of the parts it shares, all
+/// but their fixed size. Their lists, its text and its vector count for every layer, shared or not:
+/// each of them could be long, and an edit, or opening the document, can give a layer its own.
+fn est_own_bytes(node: &Node, own: OwnParts) -> usize {
+    est_parts_bytes(node, own).saturating_add(est_content_bytes(&node.kind))
+}
+
+/// [`est_own_bytes`] without the text or vector.
+fn est_parts_bytes(node: &Node, own: OwnParts) -> usize {
+    est_layer_bytes(node)
+        .saturating_add(if own.look { size_of::<NodeLook>() } else { 0 })
+        .saturating_add(if own.rare { size_of::<NodeRare>() } else { 0 })
+        .saturating_add(est_look_list_bytes(&node.look))
+        .saturating_add(est_rare_list_bytes(&node.look.rare))
+}
+
+/// What reading a mirror takes until its source is known: its record, with the fields it writes.
+fn est_record_bytes(own: OwnParts) -> usize {
+    size_of::<CompactMirror>()
+        .saturating_add(if own.look { size_of::<NodeLook>() } else { 0 })
+        .saturating_add(if own.rare { size_of::<NodeRare>() } else { 0 })
+        .min(LAYER_BYTES)
+}
+
+/// What a mirror that gets `own` parts takes while it is read, in the order the reader reaches each
+/// step: its record, then the copy of `src` made to write the patch to, then the layer itself. The
+/// reader charges each step what it adds to the one before, so in all the mirror is charged the
+/// largest: [`total`](Self::total), which the writer counts on.
+pub(super) struct MirrorCharge {
+    /// Charged so far.
+    charged: usize,
+}
+
+impl MirrorCharge {
+    /// The charge for the record: the first to make.
+    pub(super) fn record(own: OwnParts) -> (Self, usize) {
+        let bytes = est_record_bytes(own);
+        (Self { charged: bytes }, bytes)
+    }
+
+    /// What the copy of `src` adds. Its text or vector is never copied, only replaced.
+    pub(super) fn copy(&mut self, src: &Node, own: OwnParts) -> usize {
+        self.raise_to(est_parts_bytes(src, own))
+    }
+
+    /// What the finished layer adds.
+    pub(super) fn layer(&mut self, node: &Node, own: OwnParts) -> usize {
+        self.raise_to(est_own_bytes(node, own.once_open(node)))
+    }
+
+    /// All a mirror of `src` that reads back as `node` is charged.
+    pub(super) fn total(src: &Node, node: &Node, own: OwnParts) -> usize {
+        let (mut charge, _) = Self::record(own);
+        charge.copy(src, own);
+        charge.layer(node, own);
+        charge.charged
+    }
+
+    fn raise_to(&mut self, bytes: usize) -> usize {
+        let more = bytes.saturating_sub(self.charged);
+        self.charged = self.charged.saturating_add(more);
+        more
+    }
+}
+
+/// A layer's text or vector.
+fn est_content_bytes(kind: &NodeKind) -> usize {
+    match kind {
         NodeKind::Vector { network } => est_vector_bytes(network),
         NodeKind::Text(t) => t
             .characters
             .len()
-            .saturating_add(t.runs.len().saturating_mul(std::mem::size_of::<figcraft_doc::StyleRun>()))
+            .saturating_add(t.runs.len().saturating_mul(size_of::<figcraft_doc::StyleRun>()))
             .saturating_add(t.paragraphs.len().saturating_mul(16)),
+        _ => 0,
+    }
+}
+
+/// What every layer has of its own, copies too.
+fn est_layer_bytes(node: &Node) -> usize {
+    let kind_extra = match &node.kind {
         NodeKind::Component { description, props, prop_order } => {
             description.len().saturating_add(props.len().saturating_mul(64)).saturating_add(prop_order.len().saturating_mul(24))
         }
@@ -344,16 +502,32 @@ pub(super) fn est_node_bytes(node: &Node) -> usize {
         NodeKind::Instance { props, .. } => props.len().saturating_mul(64),
         _ => 0,
     };
-    let bound_bytes: usize = node.bound.iter().map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(64)).sum();
-    let var_modes_bytes: usize = node.var_modes.iter().map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(64)).sum();
-    let plugin_bytes: usize = node.plugin_data.iter().map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(48)).sum();
-    let prop_refs_bytes: usize = node.prop_refs.iter().map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(48)).sum();
-    let ann_bytes: usize = node
+    size_of::<Node>()
+        .saturating_add(node.name.len())
+        .saturating_add(node.children.len().saturating_mul(8))
+        .saturating_add(node.overrides.iter().map(|s| s.len().saturating_add(32)).sum::<usize>())
+        .saturating_add(kind_extra)
+}
+
+fn est_look_list_bytes(look: &NodeLook) -> usize {
+    let bound_bytes: usize = look.bound.iter().map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(64)).sum();
+    let prop_refs_bytes: usize = look.prop_refs.iter().map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(48)).sum();
+    est_paint_slice_bytes(&look.fills)
+        .saturating_add(est_paint_slice_bytes(&look.strokes))
+        .saturating_add(look.effects.len().saturating_mul(size_of::<Effect>()))
+        .saturating_add(bound_bytes)
+        .saturating_add(prop_refs_bytes)
+}
+
+fn est_rare_list_bytes(rare: &NodeRare) -> usize {
+    let var_modes_bytes: usize = rare.var_modes.iter().map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(64)).sum();
+    let plugin_bytes: usize = rare.plugin_data.iter().map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(48)).sum();
+    let ann_bytes: usize = rare
         .annotations
         .iter()
-        .map(|a| a.label.len().saturating_add(a.properties.iter().map(String::len).sum::<usize>()).saturating_add(std::mem::size_of::<Annotation>()))
+        .map(|a| a.label.len().saturating_add(a.properties.iter().map(String::len).sum::<usize>()).saturating_add(size_of::<Annotation>()))
         .sum();
-    let links_bytes: usize = node
+    let links_bytes: usize = rare
         .code_links
         .iter()
         .map(|c| {
@@ -364,28 +538,19 @@ pub(super) fn est_node_bytes(node: &Node) -> usize {
                 .saturating_add(c.template.len())
                 .saturating_add(c.source.len())
                 .saturating_add(c.notes.len())
-                .saturating_add(std::mem::size_of::<CodeLink>())
+                .saturating_add(size_of::<CodeLink>())
         })
         .sum();
     let resources_bytes: usize =
-        node.dev_resources.iter().map(|r| r.url.len().saturating_add(r.name.len()).saturating_add(std::mem::size_of::<DevResource>())).sum();
-    LAYER_BYTES
-        .saturating_add(node.name.len())
-        .saturating_add(node.dev_note.len())
-        .saturating_add(node.docs_url().len())
-        .saturating_add(node.children.len().saturating_mul(8))
-        .saturating_add(est_paint_slice_bytes(&node.fills))
-        .saturating_add(est_paint_slice_bytes(&node.strokes))
-        .saturating_add(node.effects.len().saturating_mul(std::mem::size_of::<Effect>()))
-        .saturating_add(node.overrides.iter().map(|s| s.len().saturating_add(32)).sum::<usize>())
-        .saturating_add(bound_bytes)
+        rare.dev_resources.iter().map(|r| r.url.len().saturating_add(r.name.len()).saturating_add(size_of::<DevResource>())).sum();
+    rare.dev_note
+        .len()
+        .saturating_add(rare.docs_url.as_deref().map_or(0, String::len))
         .saturating_add(var_modes_bytes)
         .saturating_add(plugin_bytes)
-        .saturating_add(prop_refs_bytes)
         .saturating_add(ann_bytes)
         .saturating_add(links_bytes)
         .saturating_add(resources_bytes)
-        .saturating_add(kind_extra)
 }
 
 #[inline]
@@ -611,5 +776,20 @@ pub(super) fn exact_kind_eq(a: &NodeKind, b: &NodeKind) -> bool {
         (NodeKind::Vector { network: na }, NodeKind::Vector { network: nb }) => exact_vector_network_eq(na, nb),
         (NodeKind::Text(ta), NodeKind::Text(tb)) => eq_text_data(ta, tb),
         _ => eq_exact(a, b),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_field_a_mirror_writes_gives_it_the_part_its_charge_counts() {
+    // A field listed under a part too small would let a small file take more memory than its budget.
+    let src = Node::new(figcraft_doc::NodeId(1), NodeKind::Rectangle, "Source", 0.0, 0.0);
+    for (key, part, patch) in patches_of_one_field(&src) {
+        let own = patch_parts(&patch);
+        let mut copy = src.clone();
+        apply_mirror_patch(&mut copy, patch);
+        let (look, rare) = (!copy.look.ptr_eq(&src.look), !copy.look.rare.ptr_eq(&src.look.rare));
+        assert_eq!((own.look, own.rare), (look, rare), "`{key}` is listed under {part:?}");
+        assert!(own.has(part), "`{key}`");
     }
 }

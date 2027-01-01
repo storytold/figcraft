@@ -110,3 +110,69 @@ fn a_copy_that_only_equals_its_main_keeps_its_own_look() {
     assert!(!shares(&s, copy, bg));
     assert_eq!(alphas(&s), before);
 }
+
+/// What the layers of `doc` take: each look, text and vector once, however many layers share it.
+fn memory(doc: &figcraft_doc::Document) -> usize {
+    use std::mem::size_of_val;
+    let paints = |list: &[figcraft_doc::color::Paint]| size_of_val(list);
+    let mut parts = std::collections::BTreeMap::new();
+    for n in doc.nodes() {
+        parts.insert(std::sync::Arc::as_ptr(n.look.as_arc()) as usize, size_of_val(&*n.look) + paints(&n.fills) + paints(&n.strokes));
+        match &n.kind {
+            NodeKind::Text(t) => parts.insert(std::sync::Arc::as_ptr(t.as_arc()) as usize, t.characters.len()),
+            NodeKind::Vector { network } => {
+                let regions = network.regions.iter().map(|r| paints(r.fills.as_deref().unwrap_or_default())).sum::<usize>();
+                parts.insert(std::sync::Arc::as_ptr(network.as_arc()) as usize, size_of_val(&*network.vertices) + regions)
+            }
+            _ => None,
+        };
+    }
+    doc.nodes().map(size_of_val).sum::<usize>() + parts.values().sum::<usize>()
+}
+
+/// Opening gives a layer the colours its variables have, and a text its style's link to each
+/// character: copies that shared all of it no longer do, so reading has to count on it.
+#[test]
+fn opening_a_small_file_takes_no_more_memory_than_reading_allows_it() {
+    const LEAST_BUDGET: usize = 16 * 1024 * 1024;
+    let fills = vec![r#"{"type":"solid","color":{"r":0,"g":0,"b":0,"a":1}}"#; 1000].join(",");
+    let sources = [
+        format!(r#""type":"rectangle","bound":{{"fills/0/color":"v"}},"fills":[{fills}]"#),
+        format!(
+            r#""type":"vector","network":{{"vertices":[],"segments":[],"regions":[
+            {{"winding":"nonZero","loops":[],"bound":{{"fills/0/color":"v"}},"fills":[{fills}]}}]}}"#
+        ),
+        format!(r#""type":"text","styles":{{"text":"s"}},"characters":"{}""#, "x".repeat(100_000)),
+    ];
+    for source in &sources {
+        let file = |copies: usize| {
+            let ids: Vec<String> = (3..copies + 3).map(|id| id.to_string()).collect();
+            let layers: String = ids.iter().map(|id| format!(r#","{id}":{{"mirror":true,"id":{id},"source":2,"parent":1}}"#)).collect();
+            format!(
+                r#"{{"format":"figcraft","version":1,"imageIndex":[],"name":"B","pages":[1],"next_id":{},
+                "styles":[{{"id":"s","name":"S","type":"text","style":{{}}}}],
+                "variables":{{"collections":[{{"id":"c","name":"C","modes":[{{"id":"m","name":"M"}}]}}],"variables":[{{"id":"v","name":"V",
+                "collection":"c","resolvedType":"color","values":{{"m":{{"type":"color","value":{{"r":1,"g":0,"b":0,"a":1}}}}}}}}]}},"nodes":{{
+                "1":{{"id":1,"name":"Page","type":"page","width":0,"height":0,"children":[2,{}]}},
+                "2":{{"id":2,"name":"","parent":1,"width":1,"height":1,{source}}}{layers}}}}}"#,
+                copies + 3,
+                ids.join(",")
+            )
+        };
+        let what = &source[..30];
+        // The most copies a file may have.
+        let (doc, budget) = [2000, 1000, 500, 250, 100, 50]
+            .into_iter()
+            .find_map(|copies| {
+                let text = file(copies);
+                let (doc, issues) = figcraft_format::from_json(&text).ok()?;
+                assert!(issues.is_empty(), "{what}: {issues:?}");
+                Some((doc, (256 * text.len()).max(LEAST_BUDGET)))
+            })
+            .unwrap();
+        let read = memory(&doc);
+        let opened = memory(&crate::DocState::new(doc, None).doc);
+        assert!(opened > 10 * read, "{what}: opening gives the copies their own ({read} to {opened})");
+        assert!(opened < budget, "{what}: {opened} of {budget}");
+    }
+}
