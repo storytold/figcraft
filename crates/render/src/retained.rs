@@ -6,7 +6,7 @@
 //! for (another zoom, page or set of options, new fonts, a page-level edit, a large change) is a
 //! full render, the same as [`render_view`](crate::render_view).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use figcraft_doc::{Document, Effect, EffectKind, Node, NodeId, NodeKind};
 use figcraft_geom::Rect;
@@ -67,6 +67,10 @@ struct Sensitive {
     backdrop_blur: f64,
     /// Pattern fill sources: an edit inside one shows wherever the pattern does.
     pattern_sources: Vec<NodeId>,
+    /// The page's visible layers whose bounds take a walk or a layout, which a full render works
+    /// out before its bands: those with children, and texts, whose largest font size is read once
+    /// it is needed (most edits redraw a part of the view, which doesn't need it).
+    measured: Vec<(NodeId, Option<OnceLock<f64>>)>,
 }
 
 /// The pattern source `p` draws, when it is a pattern.
@@ -113,6 +117,7 @@ fn page_walk(doc: &Document, page: NodeId) -> Option<Sensitive> {
     let mut noisy: Vec<(NodeId, Rect)> = Vec::new();
     let mut backdrop_blur = 0.0f64;
     let mut pattern_sources = Vec::new();
+    let mut measured = Vec::new();
     let mut sources = std::collections::BTreeSet::new();
     // Layers walked as part of a source: sources inside sources are walked once.
     let mut in_sources = std::collections::BTreeSet::new();
@@ -129,6 +134,15 @@ fn page_walk(doc: &Document, page: NodeId) -> Option<Sensitive> {
             continue;
         }
         let Some(n) = doc.node(id) else { continue };
+        if on_page && n.visible && n.parent == Some(page) {
+            match &n.kind {
+                // A ring's aren't always kept: the bands would walk down it again.
+                _ if draw::is_ring(n) => {}
+                _ if !n.children.is_empty() => measured.push((id, None)),
+                NodeKind::Text(_) => measured.push((id, Some(OnceLock::new()))),
+                _ => {}
+            }
+        }
         if on_page
             && grainy(n)
             && let Some(r) = draw::paint_bounds(doc, id)
@@ -149,7 +163,7 @@ fn page_walk(doc: &Document, page: NodeId) -> Option<Sensitive> {
     }
     // In id order, as a pass over the file finds them.
     noisy.sort_by_key(|(id, _)| *id);
-    Some(Sensitive { areas: noisy.into_iter().map(|(_, r)| r).collect(), backdrop_blur, pattern_sources })
+    Some(Sensitive { areas: noisy.into_iter().map(|(_, r)| r).collect(), backdrop_blur, pattern_sources, measured })
 }
 
 /// [`sensitive`] for every layer of the file, whatever page it is on.
@@ -158,6 +172,7 @@ fn whole_file(doc: &Document) -> Sensitive {
         areas: doc.nodes().filter(|n| grainy(n)).filter_map(|n| draw::paint_bounds(doc, n.id)).collect(),
         backdrop_blur: crate::max_backdrop_blur(doc),
         pattern_sources: doc.nodes().flat_map(pattern_sources_of).collect(),
+        measured: Vec::new(),
     }
 }
 
@@ -300,6 +315,12 @@ impl Retained {
         &self.kept
     }
 
+    /// How many texts' font sizes were read to tell whether the bands lay them out.
+    #[cfg(test)]
+    pub(crate) fn text_sizes_read(&self) -> usize {
+        self.last.iter().flat_map(|l| &l.sensitive.measured).filter(|(_, size)| size.as_ref().is_some_and(|s| s.get().is_some())).count()
+    }
+
     /// The image kept from the last render.
     pub fn image(&self) -> Option<&Pixmap> {
         self.last.as_ref().map(|f| &f.pix)
@@ -416,6 +437,12 @@ impl Retained {
             self.keep(doc, page, (&snapped, px, fonts), opts, pix, s);
             self.patched = areas;
             return Some(Prepared::Patched(snapped, work));
+        }
+        // A patch finds the bounds of the render before kept, and a layer drawn alone needs only its
+        // own.
+        if crate::in_bands(&snapped) && opts.solo.is_none() {
+            draw::keep_page_bounds(doc, &s.measured, &snapped, opts, &self.kept);
+            Kept::absorb(&mut self.kept);
         }
         Some(Prepared::Full { snapped, px, fonts, sensitive: s })
     }

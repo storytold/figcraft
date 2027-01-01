@@ -159,10 +159,8 @@ pub(crate) fn render_view_with(
     start_render();
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(pool) = band_pool() {
-        let threads = pool.current_num_threads().clamp(1, 16) as u32;
-        let bands = threads.min(view.height / 96).max(1);
+        let bands = view_bands(pool, view);
         if bands > 1
-            && view.width.saturating_mul(view.height) > 300_000
             && let Some(p) = pool.install(|| render_bands_with(doc, page, view, opts, bands, backdrop, kept))
         {
             return Some(p);
@@ -171,6 +169,23 @@ pub(crate) fn render_view_with(
     #[cfg(target_arch = "wasm32")]
     let _ = backdrop;
     render_one(doc, page, view, opts, kept)
+}
+
+/// How many bands [`render_view_with`] draws `view` in.
+#[cfg(not(target_arch = "wasm32"))]
+fn view_bands(pool: &rayon::ThreadPool, view: &View) -> u32 {
+    let threads = pool.current_num_threads().clamp(1, 16) as u32;
+    if view.width.saturating_mul(view.height) > 300_000 { threads.min(view.height / 96).max(1) } else { 1 }
+}
+
+/// Whether a full render of `view` is drawn in several bands (in the browser, one after another:
+/// [`retained::Steps`]).
+pub(crate) fn in_bands(view: &View) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    let several = band_pool().is_some_and(|pool| view_bands(pool, view) > 1);
+    #[cfg(target_arch = "wasm32")]
+    let several = view.height > 0;
+    several
 }
 
 /// [`render_part_with`] for backdrop radii up to the file's largest.

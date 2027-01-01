@@ -9,7 +9,7 @@ use figcraft_geom::Affine;
 
 use crate::kept::Kept;
 use crate::retained_tests::assert_same;
-use crate::{Options, Retained, View, draw, render_view};
+use crate::{Options, Retained, View, Work, draw, render_view};
 
 /// System fonts load once, before any render here (new ones forget everything kept).
 fn fonts() {
@@ -195,6 +195,47 @@ fn turned_copies_look_the_same_whatever_was_rendered_before() {
         // Not a pixel off (`assert_same` lets a few be).
         assert!(pix.data() == render_view(&doc, page, &shown, &preview()).unwrap().data(), "at {z}");
     }
+}
+
+/// Every band asks for the bounds of all the page's layers: those that take a walk or a layout are
+/// worked out before the first one, and nothing is laid out that no band would.
+#[test]
+fn bands_find_the_bounds_of_the_pages_layers_worked_out() {
+    let s = scene();
+    let mut texts = [NodeId(0); 2];
+    let doc = edit(&s.doc, |d| texts = [12.0, 40.0].map(|size| long_text(d, s.page, size, 800.0)));
+    // Large enough to be drawn in several bands; the small text is greeked.
+    let v = View { width: 1100, ..view(0.2) };
+    let mut r = Retained::default();
+    let Some(crate::Begun::Steps(_)) = r.begin(&doc, s.page, &v, &preview(), 64) else { panic!("a full render") };
+    // (Not on a machine that draws in one band.)
+    let before = crate::in_bands(&v);
+    let known = |r: &Retained| (r.kept().paint(s.card, doc.world_transform(s.card), Some(0.2)).is_some(), texts.map(|t| r.kept().ink(t).is_some()));
+    assert_eq!(known(&r), (before, [false, before]));
+    // An edit that redraws only a part of the view doesn't look at them.
+    check(&mut r, &doc, s.page, &v, "drawn");
+    let after = edit(&doc, |d| d.get_mut(s.mask).unwrap().width = 50.0);
+    let (_, _, work) = r.render(&after, s.page, &v, &preview()).unwrap();
+    assert!(matches!(work, Work::Partial { .. }), "{work:?}");
+    assert_eq!(r.text_sizes_read(), 0);
+}
+
+/// A canvas asks for the image it has again and again: on a page of very many layers, looking at
+/// them all each time would be most of its work.
+#[test]
+fn a_render_that_draws_nothing_works_no_bounds_out() {
+    let s = scene();
+    // Large enough to be drawn in several bands.
+    let v = View { width: 1100, ..view(1.0) };
+    let mut r = Retained::default();
+    let card = |r: &Retained| r.kept().paint(s.card, s.doc.world_transform(s.card), None).is_some();
+    check(&mut r, &s.doc, s.page, &v, "first");
+    assert!(card(&r));
+    // Below the view: the image stands, and the card's bounds are forgotten until they are needed.
+    let after = edit(&s.doc, |d| d.get_mut(s.mask).unwrap().width = 50.0);
+    let (_, _, work) = r.render(&after, s.page, &v, &preview()).unwrap();
+    assert_eq!(work, Work::Reused);
+    assert!(!card(&r));
 }
 
 /// (About two seconds in a debug build: each edit is made and undone at two zooms, and each render

@@ -953,7 +953,7 @@ pub(crate) fn bounds_within<'a>(
 }
 
 /// Whether `n` is a group repeated around a circle.
-fn is_ring(n: &Node) -> bool {
+pub(crate) fn is_ring(n: &Node) -> bool {
     n.repeat_shown().is_some_and(|r| r.kind == figcraft_doc::RepeatKind::Radial)
 }
 
@@ -971,6 +971,35 @@ fn in_a_ring<'a>(doc: &'a Document, n: &Node, bounds: &Bounds<'a>) -> bool {
         at = n.parent.and_then(|p| bounds.node(doc, p));
     }
     true
+}
+
+/// Work out the paint bounds of `layers` of a page (see `Sensitive::measured`) that `kept` doesn't
+/// have for a render of `view`: every band asks for all of them first, and would each walk down
+/// the same layers. Those of a childless layer take less than finding it, and aren't kept.
+pub(crate) fn keep_page_bounds(
+    doc: &Document,
+    layers: &[(NodeId, Option<OnceLock<f64>>)],
+    view: &crate::View,
+    opts: &crate::Options,
+    kept: &crate::kept::Kept,
+) {
+    let bounds = Bounds::going_on(Some(kept));
+    // As `render_one` decides it.
+    let greek = (opts.lod && !opts.outline_mode && view.scale <= lod::MAX_SCALE).then_some(view.scale);
+    let size_of = |id| if let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind) { lod::max_font_size(t) } else { 0.0 };
+    for (id, size) in layers {
+        // A text greeked here isn't laid out, and one laid out before needn't be again.
+        if let Some(size) = size
+            && (greek.is_some_and(|s| *size.get_or_init(|| size_of(*id)) * s < lod::GREEK_PX) || kept.ink(*id).is_some())
+        {
+            continue;
+        }
+        if let Some(n) = doc.node(*id) {
+            let to_page = Affine::scale(1.0 / view.scale) * (view.transform() * n.transform);
+            bounds_within(doc, n, to_page, 0, greek, Some(&bounds));
+        }
+    }
+    bounds.finish();
 }
 
 /// The most one effect counts for in [`effect_margin`] (document units): far past any view, and
