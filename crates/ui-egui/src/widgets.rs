@@ -2616,4 +2616,76 @@ mod section_spacing_tests {
         let between: Vec<f32> = divs.into_iter().filter(|&y| y > interactions.max.y && y < playback.min.y).collect();
         assert_eq!(between.len(), 1, "expected a single divider between Interactions and Video playback, got {between:?}");
     }
+
+    #[test]
+    fn instance_heading_matches_shared_section_top_gap() {
+        let mut s = Session::new();
+        let rect = s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 100, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        let comp = s.execute("component.create", &json!({"ids": [rect]})).unwrap()["id"].as_u64().unwrap();
+        let inst = s.execute("instance.create", &json!({"component": comp, "x": 200, "y": 0})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [inst]})).unwrap();
+        let mut u = Ui::new(s);
+        let shapes = flat(&u.frame_output(vec![]).shapes);
+        let min_x = 1180.0;
+        let divs = right_panel_dividers(&shapes, min_x);
+
+        let pos_hdr = text_rect(&shapes, min_x, "Position");
+        let div_above_pos = *divs.iter().rev().find(|&&y| y < pos_hdr.min.y).expect("divider above Position");
+        let pos_top_gap = pos_hdr.min.y - div_above_pos;
+
+        let inst_hdr = text_rect(&shapes, min_x, "Instance");
+        let div_above_inst = *divs.iter().rev().find(|&&y| y < inst_hdr.min.y).expect("divider above Instance");
+        let inst_top_gap = inst_hdr.min.y - div_above_inst;
+
+        assert!((inst_top_gap - pos_top_gap).abs() <= 1.0, "Instance top gap ({inst_top_gap:.1}pt) should match Position ({pos_top_gap:.1}pt)");
+    }
+
+    #[test]
+    fn markdown_heading_to_field_gap_matches_standard_section() {
+        let mut s = Session::new();
+        let doc_id = s.execute("node.create", &json!({"type": "document", "markdown": "# Heading\n\nBody"})).unwrap()["id"].as_u64().unwrap();
+        let rect_id =
+            s.execute("node.create", &json!({"type": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+
+        s.execute("select.set", &json!({"ids": [doc_id]})).unwrap();
+        let mut u = Ui::new(s);
+        let md_shapes = flat(&u.frame_output(vec![]).shapes);
+        let t = Tokens::get(&u.ctx);
+        let min_x = 1180.0;
+        let md_divs = right_panel_dividers(&md_shapes, min_x);
+        let md_hdr = text_rect(&md_shapes, min_x, "Markdown");
+        let div_below_md = *md_divs.iter().find(|&&y| y > md_hdr.max.y).expect("divider below Markdown");
+        let md_field_top = md_shapes
+            .iter()
+            .filter_map(|sh| match sh {
+                egui::Shape::Rect(r) if r.fill == t.field && r.rect.min.x >= min_x && r.rect.min.y > md_hdr.min.y && r.rect.max.y < div_below_md => {
+                    Some(r.rect.min.y)
+                }
+                _ => None,
+            })
+            .fold(f32::INFINITY, f32::min);
+        assert!(md_field_top.is_finite(), "Markdown section should render a field");
+
+        u.app.session.execute("select.set", &json!({"ids": [rect_id]})).unwrap();
+        let rect_shapes = flat(&u.frame_output(vec![]).shapes);
+        let rect_divs = right_panel_dividers(&rect_shapes, min_x);
+        let fill_hdr = text_rect(&rect_shapes, min_x, "Fill");
+        let div_below_fill = *rect_divs.iter().find(|&&y| y > fill_hdr.max.y).expect("divider below Fill");
+        let fill_field_top = rect_shapes
+            .iter()
+            .filter_map(|sh| match sh {
+                egui::Shape::Rect(r)
+                    if r.fill == t.field && r.rect.min.x >= min_x && r.rect.min.y > fill_hdr.min.y && r.rect.max.y < div_below_fill =>
+                {
+                    Some(r.rect.min.y)
+                }
+                _ => None,
+            })
+            .fold(f32::INFINITY, f32::min);
+        assert!(fill_field_top.is_finite(), "Fill section should render a field");
+
+        let md_gap = md_field_top - md_hdr.max.y;
+        let fill_gap = fill_field_top - fill_hdr.max.y;
+        assert!((md_gap - fill_gap).abs() <= 1.0, "Markdown heading-to-field gap ({md_gap:.1}pt) should match Fill ({fill_gap:.1}pt)");
+    }
 }
