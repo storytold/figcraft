@@ -22,16 +22,22 @@ use serde::ser::SerializeMap;
 
 /// Defines `MirrorPatch` plus mirror diff-serialization, streaming field deserialization, and
 /// patch application from one field table so adding or editing a field keeps all paths in lockstep.
+///
+/// Every mirror of a file is held as a patch until its source is known, and most differ from it in a
+/// few fields: a field few mirrors carry is `boxed` (a pointer each). Fields are written in the
+/// table's order, so the boxed ones are two lists.
 macro_rules! compact_mirror_fields {
     (
         boxed: [ $( $bkey:literal => $bfield:ident : $bty:ty => $beq:ident ),* $(,)? ],
-        value: [ $( $vkey:literal => $vfield:ident : $vty:ty => $veq:ident ),* $(,)? ]
+        value: [ $( $vkey:literal => $vfield:ident : $vty:ty => $veq:ident ),* $(,)? ],
+        boxed_too: [ $( $ckey:literal => $cfield:ident : $cty:ty => $ceq:ident ),* $(,)? ]
     ) => {
         #[derive(Default)]
         pub(super) struct MirrorPatch {
             pub(super) guides: Option<Vec<Guide>>,
             $( pub(super) $bfield: Option<Box<$bty>>, )*
             $( pub(super) $vfield: Option<$vty>, )*
+            $( pub(super) $cfield: Option<Box<$cty>>, )*
         }
 
         /// Write the fields that differ. One at the same address in both is in a part the two layers share.
@@ -51,6 +57,11 @@ macro_rules! compact_mirror_fields {
             $(
                 if !std::ptr::eq(&node.$vfield, &src.$vfield) && !$veq(&node.$vfield, &src.$vfield) {
                     map.serialize_entry($vkey, &node.$vfield)?;
+                }
+            )*
+            $(
+                if !std::ptr::eq(&node.$cfield, &src.$cfield) && !$ceq(&node.$cfield, &src.$cfield) {
+                    map.serialize_entry($ckey, &node.$cfield)?;
                 }
             )*
             Ok(())
@@ -74,6 +85,12 @@ macro_rules! compact_mirror_fields {
                     }
                 )*
                 $(
+                    $ckey => {
+                        patch.$cfield = Some(Box::new(map.next_value::<$cty>()?));
+                        Ok(true)
+                    }
+                )*
+                $(
                     $vkey => {
                         patch.$vfield = Some(map.next_value::<$vty>()?);
                         Ok(true)
@@ -90,6 +107,11 @@ macro_rules! compact_mirror_fields {
             $(
                 if let Some(v) = patch.$bfield {
                     node.$bfield = *v;
+                }
+            )*
+            $(
+                if let Some(v) = patch.$cfield {
+                    node.$cfield = *v;
                 }
             )*
             $(
@@ -121,6 +143,8 @@ compact_mirror_fields! {
         "transform" => transform: Affine => eq_affine,
         "width" => width: f64 => eq_f64,
         "height" => height: f64 => eq_f64,
+    ],
+    boxed_too: [
         "fills" => fills: Vec<Paint> => eq_paint_vec,
         "strokes" => strokes: Vec<Paint> => eq_paint_vec,
         "effects" => effects: Vec<Effect> => eq_vec_exact,

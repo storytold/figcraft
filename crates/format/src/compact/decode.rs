@@ -113,7 +113,7 @@ struct CompactMirror {
     parent: Option<NodeId>,
     children: Vec<NodeId>,
     vector_ref: Option<u32>,
-    explicit_kind: Option<NodeKind>,
+    explicit_kind: Option<Box<NodeKind>>,
     patch: MirrorPatch,
 }
 
@@ -367,7 +367,7 @@ impl NodeAccumulator {
                 parent: self.parent.flatten(),
                 children: self.children.unwrap_or_default(),
                 vector_ref: self.vector_ref,
-                explicit_kind: self.explicit_kind,
+                explicit_kind: self.explicit_kind.map(Box::new),
                 patch: self.patch,
             })));
         }
@@ -568,7 +568,7 @@ fn resolve_chain(
                 node.parent = m.parent;
                 node.children = m.children;
                 if let Some(kind) = m.explicit_kind {
-                    node.kind = kind;
+                    node.kind = *kind;
                 } else if let Some(net) = vref_net {
                     node.kind = NodeKind::Vector { network: net.clone() };
                 }
@@ -594,4 +594,13 @@ fn charge_budget(charged: &mut usize, amount: usize, budget: usize) -> Result<()
         return Err(FormatError::Corrupt("document exceeds materialized memory budget".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_mirror_waiting_for_its_source_stays_small() {
+    // A file has one per copied layer, all held until it is read: 1248 B each before their rarer
+    // fields were boxed.
+    let size = std::mem::size_of::<CompactMirror>();
+    assert!(size <= 616, "CompactMirror grew unexpectedly: {size} bytes");
 }
