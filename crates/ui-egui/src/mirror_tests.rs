@@ -1301,13 +1301,22 @@ fn the_colour_picker_reads_from_the_right_when_mirrored() {
     let hue = shapes
         .iter()
         .find_map(|s| match s {
-            egui::Shape::Mesh(m) if m.vertices.len() == 26 && rect.contains(m.vertices[0].pos) => Some(m.clone()),
+            egui::Shape::Mesh(m)
+                if m.texture_id == egui::TextureId::default()
+                    && m.vertices.len() > 12
+                    && rect.contains_rect(m.calc_bounds())
+                    && (m.calc_bounds().height() - 12.0).abs() < 1.0
+                    && m.vertices.iter().any(|v| v.color.g() > 200) =>
+            {
+                Some(m.clone())
+            }
             _ => None,
         })
         .expect("the hue strip");
-    let (first, last) = (hue.vertices[0], hue.vertices[24]);
-    assert!(first.pos.x < last.pos.x, "hue 0 on the left");
-    assert!(first.color.r() > 200 && first.color.g() < 60 && first.color.b() < 60, "red at the left end: {:?}", first.color);
+    let leftmost = hue.vertices.iter().min_by(|a, b| a.pos.x.total_cmp(&b.pos.x)).unwrap();
+    let rightmost = hue.vertices.iter().max_by(|a, b| a.pos.x.total_cmp(&b.pos.x)).unwrap();
+    assert!(leftmost.pos.x < rightmost.pos.x, "hue 0 on the left");
+    assert!(leftmost.color.r() > 200 && leftmost.color.g() < 60 && leftmost.color.b() < 60, "red at the left end: {:?}", leftmost.color);
 }
 
 /// The Image tab's controls (Upload, the fill mode, Rotate, the presets and Reset) mirror too.

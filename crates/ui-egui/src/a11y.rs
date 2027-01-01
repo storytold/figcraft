@@ -1334,6 +1334,57 @@ pub fn slider(resp: &Response, label: &str, value: Option<f64>, min: f64, max: f
     });
 }
 
+/// A slider over `min`..=`max` at `value` advertising AccessKit `SetValue`, `Increment`, and
+/// `Decrement` actions. Returns the new clamped value when an assistive-technology action arrives.
+pub fn slider_actions(resp: &Response, label: &str, value: f64, min: f64, max: f64, step: f64) -> Option<f64> {
+    node(resp, label, |n| {
+        n.set_role(Role::Slider);
+        n.set_min_numeric_value(min);
+        n.set_max_numeric_value(max);
+        n.set_numeric_value(value);
+        n.set_value(crate::widgets::fmt_num_local(value));
+        n.add_action(accesskit::Action::SetValue);
+        n.add_action(accesskit::Action::Increment);
+        n.add_action(accesskit::Action::Decrement);
+    });
+    let target_node = resp.id.accesskit_id();
+    let mut out = None;
+    resp.ctx.input_mut(|i| {
+        i.events.retain(|ev| {
+            let Event::AccessKitActionRequest(req) = ev else {
+                return true;
+            };
+            if req.target_node != target_node {
+                return true;
+            }
+            match req.action {
+                accesskit::Action::SetValue => {
+                    let next = match &req.data {
+                        Some(accesskit::ActionData::NumericValue(v)) => Some(*v),
+                        Some(accesskit::ActionData::Value(s)) => s.trim().parse::<f64>().ok(),
+                        _ => None,
+                    }
+                    .filter(|v| v.is_finite());
+                    if let Some(v) = next {
+                        out = Some(v.clamp(min, max));
+                    }
+                    false
+                }
+                accesskit::Action::Increment => {
+                    out = Some((out.unwrap_or(value) + step).clamp(min, max));
+                    false
+                }
+                accesskit::Action::Decrement => {
+                    out = Some((out.unwrap_or(value) - step).clamp(min, max));
+                    false
+                }
+                _ => true,
+            }
+        });
+    });
+    out
+}
+
 /// A text field showing `value`.
 pub fn text(resp: &Response, label: &str, value: &str) {
     node(resp, label, |n| {

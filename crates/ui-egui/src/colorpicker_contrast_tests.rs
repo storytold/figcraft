@@ -78,6 +78,9 @@ fn lines_on_the_area(u: &mut Ui) -> usize {
         .iter()
         .filter(|c| match &c.shape {
             Shape::Path(p) => p.points.len() > 2 && p.stroke.width == 1.5 && p.points.iter().all(|q| square.expand(1.0).contains(*q)),
+            Shape::Mesh(m) => {
+                !m.vertices.is_empty() && m.vertices.iter().all(|v| v.color == egui::Color32::WHITE && square.expand(1.0).contains(v.pos))
+            }
             _ => false,
         })
         .count()
