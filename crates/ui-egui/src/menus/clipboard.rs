@@ -80,7 +80,7 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
         if dev_mode_refuses(app, "edit.paste") {
             return;
         }
-        crate::design_paste::paste(app, bytes, design_clipboard_metadata(html), at);
+        crate::design_paste::paste(app, bytes, design_clipboard_metadata(html), sys_text.map(|text| text.into_owned()), at);
         return;
     }
     let (cx, cy) = at.or_else(|| app.session.ds().ok().map(|d| (d.view.cx, d.view.cy))).unwrap_or((0.0, 0.0));

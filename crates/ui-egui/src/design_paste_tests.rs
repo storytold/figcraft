@@ -2,7 +2,7 @@ use figcraft_engine::Session;
 use figcraft_engine::cmd::edit::{CLIP_CLOSE, CLIP_OPEN};
 use serde_json::json;
 
-use crate::{FigApp, Services};
+use crate::{FigApp, Services, layers_drag_tests::Ui};
 
 struct Clip {
     html: String,
@@ -18,15 +18,9 @@ impl Services for Clip {
     }
 }
 
-struct UnreadableClip(String);
+struct UnreadableClip;
 
 impl Services for UnreadableClip {
-    fn clipboard_get_html(&mut self) -> Option<String> {
-        Some(self.0.clone())
-    }
-    fn clipboard_get_text(&mut self) -> Option<String> {
-        Some("clipboard test".into())
-    }
     fn clipboard_read_text(&mut self) -> crate::services::TextFuture {
         Box::pin(std::future::ready(Err(())))
     }
@@ -61,16 +55,35 @@ fn paste_takes_layers_copied_in_another_design_app() {
 
 #[test]
 fn menu_paste_recovers_foreign_design_layers_when_clipboard_read_fails() {
-    let mut app = FigApp::new(Session::new(), Box::new(UnreadableClip(copied_html())));
-    crate::menus::paste(&mut app, None, None);
-    assert_eq!(selected_names(&app), ["Copied layer"]);
-    assert_eq!(app.ui.last_copy.as_deref(), Some("figcraft://clipboard/1"));
-    assert_eq!(app.ui.last_copy_generation, app.session.clipboard.layers_generation);
-    app.services = Box::new(UnreadableClip(String::new()));
-    app.control_synthetic = true;
-    crate::menus::paste(&mut app, None, None);
-    app.control_synthetic = false;
-    assert_eq!(app.session.doc().unwrap().nodes().filter(|n| n.name == "Copied layer").count(), 2);
+    let mut u = Ui::new(Session::new());
+    u.app.services = Box::new(Clip { html: copied_html(), text: None });
+    crate::menus::paste_from_menu(&mut u.app, None);
+    u.frame(vec![]);
+    let first = u.app.session.selection();
+    assert_eq!(selected_names(&u.app), ["Copied layer"]);
+
+    u.app.services = Box::new(UnreadableClip);
+    crate::menus::paste_from_menu(&mut u.app, None);
+    u.frame(vec![]);
+    assert_ne!(u.app.session.selection(), first);
+    assert_eq!(selected_names(&u.app), ["Copied layer"]);
+}
+
+#[test]
+fn menu_paste_repeats_foreign_design_layers_when_only_the_text_is_readable() {
+    let mut u = Ui::new(Session::new());
+    let text = Some("clipboard test".to_owned());
+    u.app.services = Box::new(Clip { html: copied_html(), text: text.clone() });
+    crate::menus::paste_from_menu(&mut u.app, None);
+    u.frame(vec![]);
+    let first = u.app.session.selection();
+    assert_eq!(selected_names(&u.app), ["Copied layer"]);
+
+    u.app.services = Box::new(Clip { html: String::new(), text });
+    crate::menus::paste_from_menu(&mut u.app, None);
+    u.frame(vec![]);
+    assert_ne!(u.app.session.selection(), first);
+    assert_eq!(selected_names(&u.app), ["Copied layer"]);
 }
 
 struct HtmlAndImage(String);

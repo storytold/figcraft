@@ -30,6 +30,7 @@ struct Pending {
     clipboard_generation: u64,
     window: u64,
     params: Value,
+    text: Option<String>,
     result: Receiver<Fetch>,
 }
 
@@ -41,6 +42,7 @@ pub(super) fn start(
     source: figcraft_engine::cmd::edit::DesignClipboardMetadata,
     bytes: Vec<u8>,
     params: Value,
+    text: Option<String>,
 ) {
     // A brand-new profile needs neither preflight nor a worker for ordinary vector-only paste.
     if source.images.is_empty()
@@ -48,13 +50,13 @@ pub(super) fn start(
             .as_ref()
             .is_none_or(|d| !d.join(CACHE).join(&source.file).is_dir() && !d.join(TOKEN).is_file() && !super::appearances::folder(d).is_dir())
     {
-        return finish(app, params, Some(SETUP));
+        return finish(app, params, text, Some(SETUP));
     }
     if app.design_paste.pending.is_some() {
         app.toast(tr("A design paste is still loading images."));
         return;
     }
-    let Ok(doc) = app.session.ds() else { return finish(app, params, None) };
+    let Ok(doc) = app.session.ds() else { return finish(app, params, text, None) };
     let window = app.windows.current;
     let (send, result) = channel();
     let pending = Pending {
@@ -65,6 +67,7 @@ pub(super) fn start(
         clipboard_generation: app.session.clipboard.layers_generation,
         window,
         params,
+        text,
         result,
     };
     let ctx = app.ui_context.clone();
@@ -76,7 +79,7 @@ pub(super) fn start(
         }
     });
     if started.is_err() {
-        return finish(app, pending.params, Some("The image loader could not start."));
+        return finish(app, pending.params, pending.text, Some("The image loader could not start."));
     }
     app.design_paste.pending = Some(pending);
     app.toast(tr("Loading images for pasted layers…"));
@@ -119,7 +122,7 @@ pub(crate) fn poll(app: &mut FigApp) {
     if result.1.as_array().is_some_and(|a| !a.is_empty()) {
         p.params["imageRenditions"] = result.1;
     }
-    finish(app, p.params, result.2);
+    finish(app, p.params, p.text, result.2);
 }
 
 /// The source reference must match the actual encoded bytes of a local cache entry. Remote
@@ -281,6 +284,7 @@ mod tests {
                 window: 0,
                 clipboard_generation: app.session.clipboard.layers_generation,
                 params: json!({"data":archive}),
+                text: Some("Clipboard text".into()),
                 result,
             });
             if change {
@@ -302,6 +306,7 @@ mod tests {
                 assert!(app.design_paste.pending.is_none());
             } else {
                 assert!(app.session.doc().unwrap().nodes().count() > count);
+                assert_eq!(app.ui.last_copy.as_deref(), Some("Clipboard text"));
                 app.session.execute("edit.undo", &json!({})).unwrap();
                 assert_eq!(app.session.doc().unwrap().nodes().count(), count);
             }

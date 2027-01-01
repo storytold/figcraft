@@ -23,7 +23,7 @@ fn ids(v: &Value) -> Vec<NodeId> {
 }
 
 fn clipboard_html(s: &Session) -> Option<String> {
-    let (doc, ids) = clipboard_design_document(s)?;
+    let (doc, ids) = clipboard_design_document(s, false)?;
     design_clipboard_html(&doc, &ids, "clipboard test")
 }
 
@@ -160,13 +160,23 @@ fn clipboard_carries_style_bindings_aliases_and_source_colour_profile() {
     run(&mut s, "style.bind", json!({"style": style, "field": "fill", "variable": "Alias"}));
     run(&mut s, "style.apply", json!({"style": style, "id": swatch}));
     let vector = id(&mut s, "vector.create", json!({"parent": outer, "points": [[0, 0], [40, 0], [0, 40]], "closed": true, "name": "Region"}));
+    let linked = id(&mut s, "vector.create", json!({"parent": outer, "points": [[0, 0], [40, 0], [0, 40]], "closed": true, "name": "Styled region"}));
+    let paint =
+        run(&mut s, "style.create", json!({"type": "paint", "name": "Region paint", "value": ["#000000"]}))["id"].as_str().unwrap().to_owned();
     run(&mut s, "variable.create", json!({"collection": "Palette", "name": "Tint", "type": "color", "value": "#ee7700"}));
-    run(&mut s, "variable.bind", json!({"ids": [vector], "field": "fill", "variable": "Tint"}));
+    let tint = s.doc().unwrap().variables.get("Tint").unwrap().id.clone();
+    let doc = s.doc_mut().unwrap();
+    let NodeKind::Vector { network } = &mut doc.get_mut(vector).unwrap().kind else { panic!("expected a vector") };
+    network.regions[0].fills = Some(vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)]);
+    network.regions[0].bound.insert("fills/0/color".into(), tint);
+    let NodeKind::Vector { network } = &mut doc.get_mut(linked).unwrap().kind else { panic!("expected a vector") };
+    network.regions[0].fills = Some(vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)]);
+    network.regions[0].fill_style = Some(paint);
     let main = id(&mut s, "component.create", json!({"ids": [outer]}));
     let instance = id(&mut s, "instance.create", json!({"component": main}));
     run(&mut s, "edit.copy", json!({"ids": [instance]}));
 
-    assert_eq!(clipboard_design_document(&s).unwrap().0.color_profile, ColorProfile::DisplayP3);
+    assert_eq!(clipboard_design_document(&s, false).unwrap().0.color_profile, ColorProfile::DisplayP3);
 
     let canvas = design_clipboard_buffer(&clipboard_html(&s).unwrap()).unwrap();
     let (back, _) = figcraft_format::fig::try_import_pasted(&canvas, "Clipboard").unwrap().unwrap();
@@ -183,7 +193,11 @@ fn clipboard_carries_style_bindings_aliases_and_source_colour_profile() {
     assert_eq!(swatch.styles.fill.as_deref(), Some(brand.id.as_str()));
     let tint = back.variables.variables.iter().find(|v| v.name == "Tint").unwrap();
     let vector = back.nodes().find(|n| n.name == "Region" && back.is_remote(n.id)).unwrap();
-    assert!(vector.bound.values().any(|v| v == &tint.id));
+    let NodeKind::Vector { network } = &vector.kind else { panic!("expected a vector") };
+    assert_eq!(network.regions[0].bound.get("fills/0/color"), Some(&tint.id));
+    let styled = back.nodes().find(|n| n.name == "Styled region" && back.is_remote(n.id)).unwrap();
+    let (_, region) = styled.linked_regions().next().expect("the region stays linked");
+    assert_eq!(back.style(region.fill_style.as_deref().unwrap()).unwrap().name, "Region paint");
 }
 
 #[test]
@@ -195,24 +209,56 @@ fn clipboard_keeps_supported_prototype_variable_actions() {
         .as_str()
         .unwrap()
         .to_owned();
-    run(&mut s, "variable.bind", json!({"ids": [rect], "field": "width", "variable": "Count"}));
+    run(&mut s, "variable.createCollection", json!({"name": "Theme", "modes": ["Light", "Dark"]}));
     run(
         &mut s,
         "proto.interaction.add",
-        json!({"id": rect, "trigger": {"type": "onClick"}, "action": {"type": "setVariable", "variable": variable, "value": 5}}),
+        json!({"id": rect, "trigger": {"type": "onClick"}, "actions": [
+            {"type": "setVariable", "variable": variable, "value": 5},
+            {"type": "setVariableMode", "collection": "Theme", "mode": "Dark"}
+        ]}),
     );
     run(&mut s, "edit.copy", json!({"ids": [rect]}));
+    assert!(clipboard_design_html(&s).is_none(), "ordinary copy must not expose a variable only used by an action");
     let html = clipboard_html(&s).unwrap();
     let canvas = design_clipboard_buffer(&html).unwrap();
     let (doc, _) = figcraft_format::fig::try_import_pasted(&canvas, "Clipboard").unwrap().unwrap();
     let copied = doc.nodes().find(|n| n.name == "Action target").unwrap();
     assert_eq!(copied.interactions.len(), 1, "interaction: {:?}", copied.interactions);
-    assert_eq!(copied.interactions[0].actions.len(), 1, "actions: {:?}", copied.interactions[0].actions);
-    let figcraft_doc::proto::Action::SetVariable { variable, value, .. } = &copied.interactions[0].actions[0] else {
-        panic!("unexpected action: {:?}", copied.interactions[0].actions[0]);
+    use figcraft_doc::proto::Action;
+    let [Action::SetVariable { variable, value, .. }, Action::SetVariableMode { collection, mode }] = &copied.interactions[0].actions[..] else {
+        panic!("unexpected actions: {:?}", copied.interactions[0].actions);
     };
     assert_eq!(value.as_f64(), Some(5.0));
     assert!(doc.variables.get_by_id(variable).is_some(), "localized variable exists");
+    let theme = doc.variables.collection("Theme").unwrap();
+    assert_eq!(collection, &theme.id);
+    assert_eq!(theme.mode_by_id(mode).unwrap().name, "Dark");
+
+    run(&mut s, "variable.bind", json!({"ids": [rect], "field": "width", "variable": "Count"}));
+    run(&mut s, "edit.copy", json!({"ids": [rect]}));
+    assert!(clipboard_design_html(&s).is_some(), "a bound single-mode variable still copies as editable HTML");
+}
+
+#[test]
+fn clipboard_preserves_inherited_modes_without_publishing_other_mode_values() {
+    let mut s = Session::new();
+    let frame = id(&mut s, "frame.create", json!({}));
+    let child = id(&mut s, "shape.rectangle", json!({"parent": frame, "name": "Swatch"}));
+    run(&mut s, "variable.createCollection", json!({"name": "Theme", "modes": ["Light", "Dark"]}));
+    run(&mut s, "variable.create", json!({"collection": "Theme", "name": "Tint", "type": "color", "value": "#dd4500"}));
+    run(&mut s, "variable.set", json!({"variable": "Tint", "mode": "Dark", "value": "#333333"}));
+    run(&mut s, "variable.bind", json!({"ids": [child], "field": "fill", "variable": "Tint"}));
+    run(&mut s, "variable.setMode", json!({"collection": "Theme", "mode": "Dark", "ids": [frame]}));
+    run(&mut s, "edit.copy", json!({"ids": [child]}));
+
+    assert!(clipboard_design_html(&s).is_none(), "ordinary copy must not expose inactive mode values");
+    let canvas = design_clipboard_buffer(&clipboard_html(&s).unwrap()).unwrap();
+    let (back, _) = figcraft_format::fig::try_import_pasted(&canvas, "Clipboard").unwrap().unwrap();
+    let theme = back.variables.collection("Theme").unwrap();
+    let dark = theme.modes.iter().find(|m| m.name == "Dark").unwrap();
+    let swatch = back.nodes().find(|n| n.name == "Swatch").unwrap();
+    assert_eq!(swatch.var_modes.get(&theme.id), Some(&dark.id));
 }
 
 #[test]

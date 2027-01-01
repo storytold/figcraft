@@ -197,20 +197,15 @@ pub fn design_clipboard_html(doc: &Document, layers: &[NodeId], text: &str) -> O
     ))
 }
 
-/// [`design_clipboard_html`] for the layers on the engine clipboard: a scratch document holding
-/// them, the main components their instances use, and the styles and variables they bind, so the
-/// paste keeps its components and bindings. `None` when nothing was copied.
+/// [`design_clipboard_html`] for the layers on the engine clipboard. `None` falls back to SVG or
+/// text when the editable design would carry unselected mains or unseen variable values.
 pub fn clipboard_design_html(s: &Session) -> Option<String> {
-    let (scratch, top) = clipboard_design_document(s)?;
-    // A helper main belongs only in the local engine clipboard, not the system clipboard payload.
-    if scratch.pages.len() > 1 {
-        return None;
-    }
+    let (scratch, top) = clipboard_design_document(s, true)?;
     let text = clipboard_plain_text(&scratch, &top);
     design_clipboard_html(&scratch, &top, &text)
 }
 
-pub(super) fn clipboard_design_document(s: &Session) -> Option<(Document, Vec<NodeId>)> {
+pub(super) fn clipboard_design_document(s: &Session, system_clipboard: bool) -> Option<(Document, Vec<NodeId>)> {
     let (nodes, images) = (&s.clipboard.nodes, &s.clipboard.images);
     if nodes.is_empty() {
         return None;
@@ -219,8 +214,12 @@ pub(super) fn clipboard_design_document(s: &Session) -> Option<(Document, Vec<No
     let mut scratch = Document::new("Clipboard");
     scratch.color_profile = source.color_profile;
     let page = scratch.current_page?;
-    let mut clip_images = images.clone();
     let helpers = clipboard_components(source, nodes)?;
+    // A helper main belongs only in the local engine clipboard, not the system clipboard payload.
+    if system_clipboard && !helpers.is_empty() {
+        return None;
+    }
+    let mut clip_images = images.clone();
     for (_, sub) in &helpers {
         collect_images(source, sub, &mut clip_images);
     }
@@ -230,18 +229,40 @@ pub(super) fn clipboard_design_document(s: &Session) -> Option<(Document, Vec<No
     let map: BTreeMap<_, _> = linked().map(|n| (n.id, scratch.alloc_id())).collect();
     let style_ids: BTreeSet<&String> = linked().flat_map(crate::library::style_links).collect();
     scratch.styles = source.styles.iter().filter(|st| style_ids.contains(&st.id)).cloned().collect();
-    let bound = linked().flat_map(Node::bound_variables).cloned();
-    let var_ids = crate::library::alias_closure(&source.variables, bound.chain(scratch.styles.iter().flat_map(|st| st.bound.values().cloned())));
+    let bound = linked().flat_map(Node::bound_variables).chain(scratch.styles.iter().flat_map(|st| st.bound.values()));
+    let action_vars = || linked().flat_map(crate::library::action_variables);
+    let mut seeds: Vec<_> = bound.cloned().collect();
+    if !system_clipboard {
+        seeds.extend(action_vars().map(str::to_owned));
+    }
+    let var_ids = crate::library::alias_closure(&source.variables, seeds);
+    // A variable used only by an action isn't shown by a copied layer or style.
+    if system_clipboard && action_vars().any(|id| !var_ids.contains(id)) {
+        return None;
+    }
     scratch.variables.variables = source.variables.variables.iter().filter(|v| var_ids.contains(&v.id)).cloned().collect();
+    let variable_collections: BTreeSet<_> = scratch.variables.variables.iter().map(|v| &v.collection).collect();
+    let action_modes = linked().flat_map(|n| &n.interactions).flat_map(|it| figcraft_doc::proto::walk(&it.actions)).filter_map(|a| match a {
+        figcraft_doc::proto::Action::SetVariableMode { collection, .. } => Some(collection),
+        _ => None,
+    });
     let collections: BTreeSet<_> =
-        scratch.variables.variables.iter().map(|v| &v.collection).chain(linked().flat_map(|n| n.var_modes.keys())).collect();
+        variable_collections.iter().copied().chain(linked().flat_map(|n| n.var_modes.keys())).chain(action_modes).cloned().collect();
     scratch.variables.collections = source.variables.collections.iter().filter(|c| collections.contains(&c.id)).cloned().collect();
+    // ponytail: fall back for multi-mode variables until the canvas can carry just the modes in use.
+    if system_clipboard && scratch.variables.collections.iter().any(|c| c.modes.len() > 1 && variable_collections.contains(&c.id)) {
+        return None;
+    }
 
     let helper = if helpers.is_empty() { page } else { scratch.add_page("Internal Only Canvas") };
     let mut top: Vec<NodeId> = Vec::new();
     for ((root, sub), parent) in nodes.iter().map(|tree| (tree, page)).chain(helpers.iter().map(|tree| (tree, helper))) {
         let mut sub = sub.clone();
         for n in &mut sub {
+            if n.id == *root {
+                n.var_modes = source.modes_for(*root);
+                n.var_modes.retain(|collection, _| collections.contains(collection));
+            }
             crate::library::localize(n, source, &map, None, None, false);
         }
         let placed = scratch.paste_nodes(&sub, &map, *root, parent, None).ok()?;

@@ -444,7 +444,7 @@ pub(crate) fn alias_closure(vars: &Variables, seeds: impl IntoIterator<Item = Va
 }
 
 /// The variables a layer's prototype actions set or read (in expressions and conditions).
-fn action_variables(n: &Node) -> impl Iterator<Item = &str> {
+pub(crate) fn action_variables(n: &Node) -> impl Iterator<Item = &str> {
     n.interactions.iter().flat_map(|it| &it.actions).flat_map(Action::variables)
 }
 

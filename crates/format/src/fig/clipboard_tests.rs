@@ -28,7 +28,8 @@ fn clip(doc: &Document, key: &str, paste_id: u32) -> Vec<u8> {
 
 #[test]
 fn clipboard_export_writes_the_paste_fields_figma_reads() {
-    let (doc, _) = titled_doc();
+    let (mut doc, _) = titled_doc();
+    doc.color_profile = color::ColorProfile::DisplayP3;
     let canvas = clip(&doc, "testFileKey", 42);
     let (schema, body) = decode_canvas(&canvas).unwrap();
     let msg = schema.decode_message(schema.find("Message").unwrap(), &body).unwrap();
@@ -43,6 +44,8 @@ fn clipboard_export_writes_the_paste_fields_figma_reads() {
     assert_eq!(msg.get("publishedAssetGuids").map(Kv::list), Some(&[][..]));
 
     let nodes = msg.get("nodeChanges").unwrap().list();
+    let root = nodes.iter().find(|n| n.get("type").and_then(Kv::str) == Some("DOCUMENT")).unwrap();
+    assert_eq!(root.get("documentColorProfile").and_then(Kv::str), Some("DISPLAY_P3"));
     let page = nodes.iter().find(|n| n.get("type").and_then(Kv::str) == Some("CANVAS")).unwrap();
     assert_eq!(page.get("name").and_then(Kv::str), Some("Page 1"));
     assert_eq!(page.get("visible").and_then(Kv::bool), Some(true));

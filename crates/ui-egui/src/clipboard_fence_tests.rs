@@ -434,5 +434,5 @@ fn another_design_copy_with_the_same_text_is_not_a_self_paste() {
     crate::menus::paste(&mut w.app, Some(&text), None);
     let [pasted] = w.app.session.selection()[..] else { panic!("expected one pasted layer") };
     assert_eq!(w.app.session.doc().unwrap().node(pasted).unwrap().name, "Second label");
-    assert_ne!(w.app.ui.last_copy_generation, w.app.session.clipboard.layers_generation);
+    assert!(w.app.ui.last_design_copy.is_none(), "foreign HTML isn't a native copy");
 }

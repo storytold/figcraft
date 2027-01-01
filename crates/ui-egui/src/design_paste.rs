@@ -18,7 +18,13 @@ mod remote_appearances;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use desktop::{State, poll, preferences};
 
-pub fn paste(app: &mut FigApp, bytes: Vec<u8>, source: Option<figcraft_engine::cmd::edit::DesignClipboardMetadata>, at: Option<(f64, f64)>) {
+pub fn paste(
+    app: &mut FigApp,
+    bytes: Vec<u8>,
+    source: Option<figcraft_engine::cmd::edit::DesignClipboardMetadata>,
+    text: Option<String>,
+    at: Option<(f64, f64)>,
+) {
     let mut params = json!({"data": STANDARD.encode(&bytes)});
     if let Some(source) = &source {
         params["fileKey"] = json!(source.file);
@@ -29,15 +35,15 @@ pub fn paste(app: &mut FigApp, bytes: Vec<u8>, source: Option<figcraft_engine::c
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(source) = source {
-        return desktop::start(app, app.services.design_image_dir(), source, bytes, params);
+        return desktop::start(app, app.services.design_image_dir(), source, bytes, params, text);
     }
-    finish(app, params, Some("The clipboard has no usable source file or image connection."));
+    finish(app, params, text, Some("The clipboard has no usable source file or image connection."));
 }
 
-fn finish(app: &mut FigApp, params: Value, issue: Option<&str>) {
+fn finish(app: &mut FigApp, params: Value, text: Option<String>, issue: Option<&str>) {
     let Some(r) = app.run_user("edit.pasteDesignLayers", params) else { return };
     let count = r["ids"].as_array().map_or(0, Vec::len);
-    app.ui.last_copy = Some(format!("figcraft://clipboard/{count}"));
+    app.ui.last_copy = Some(text.unwrap_or_else(|| format!("figcraft://clipboard/{count}")));
     app.ui.last_copy_generation = app.session.clipboard.layers_generation;
     app.ui.last_design_copy = None;
     let missing: Vec<_> = r["missingImages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
