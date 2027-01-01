@@ -496,6 +496,17 @@ impl Session {
         }
     }
 
+    /// A successful upload or a rejected stale selection supplies the latest publication.
+    pub(crate) fn cache_server_publication(&mut self, link: &str, current: Option<PublishedLibrary>) {
+        self.invalidate_library_in_flight(link);
+        self.live.library_fetching.remove(link);
+        self.live.library_notices.retain(|(l, _)| l != link);
+        match current {
+            Some(lib) => self.libraries.insert(link, Ok(Arc::new(lib))),
+            None => self.libraries.insert_not_published(link),
+        }
+    }
+
     /// Current cached state of server file `link`'s own published library, starting a background
     /// fetch when not yet cached (or again when `retry` is `true`).
     pub fn server_publication(&mut self, link: &str, retry: bool) -> ServerPublication {
@@ -504,6 +515,10 @@ impl Session {
             self.live.library_notices.retain(|(l, _)| l != link);
             self.invalidate_library_in_flight(link);
         } else {
+            // Show usage can populate the shared cache independently of this refresh.
+            if self.live.library_fetching.contains(link) {
+                return ServerPublication::Loading;
+            }
             if self.libraries.is_not_published(link) {
                 return ServerPublication::Loaded(None);
             }
@@ -511,9 +526,6 @@ impl Session {
                 Some(Ok(lib)) => return ServerPublication::Loaded(Some(lib.clone())),
                 Some(Err(err)) => return ServerPublication::Failed(err.to_string()),
                 None => {}
-            }
-            if self.live.library_fetching.contains(link) {
-                return ServerPublication::Loading;
             }
         }
         if let Some(why) = crate::file_access::network_refused() {
@@ -561,11 +573,13 @@ impl Session {
         match (result, kept) {
             // An independent refresh may have completed while this fetch was in flight.
             (Ok(reply), Some(lib)) if reply.manifest.id == lib.manifest.id && reply.manifest.version < lib.manifest.version => Ok(lib),
-            (Err(e), Some(lib)) => {
+            // A usage inventory fetched during the form's refresh cannot stand in for
+            // an empty or failed answer to the form's unconditional fetch.
+            (Err(e), Some(lib)) if !self.live.library_fetching.contains(link) => {
                 log::info!("team library {}: {e}; the last version fetched stays in use", shown_path(link));
                 Ok(lib)
             }
-            (Err(e), None) if is_empty => {
+            (Err(e), _) if is_empty => {
                 self.libraries.insert_not_published(link);
                 Err(e)
             }

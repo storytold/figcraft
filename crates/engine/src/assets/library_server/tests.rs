@@ -112,9 +112,22 @@ fn server_publication_retry_discards_stale_in_flight_reply() {
 
     s.library_answer(link, Ok(LibraryReply::Library { version: 1, archive: v1 }));
     assert!(matches!(s.server_publication(link, false), ServerPublication::Loading), "stale reply before publish must be ignored");
-    s.library_answer(link, Ok(LibraryReply::Library { version: 1, archive: v2 }));
+    s.library_answer(link, Ok(LibraryReply::Library { version: 1, archive: v2.clone() }));
     match s.server_publication(link, false) {
         ServerPublication::Loaded(Some(lib)) => assert!(lib.manifest.styles.iter().any(|st| st.name == "V2")),
         other => panic!("expected fresh V2 library after reopen, got {other:?}"),
+    }
+
+    // Even after a successful usage inventory, the form needs its own answer. A failed
+    // refresh must leave publishing disabled, and an empty reply must clear old defaults.
+    for reply in [Err("offline".to_owned()), Ok(LibraryReply::Empty)] {
+        assert!(matches!(s.server_publication(link, true), ServerPublication::Loading));
+        s.take_library(link, Ok(LibraryReply::Library { version: 1, archive: v2.clone() })).unwrap();
+        assert!(matches!(s.server_publication(link, false), ServerPublication::Loading));
+        s.library_answer(link, reply.clone());
+        match (reply, s.server_publication(link, false)) {
+            (Err(_), ServerPublication::Failed(_)) | (Ok(LibraryReply::Empty), ServerPublication::Loaded(None)) => {}
+            other => panic!("the form must use its own reply: {other:?}"),
+        }
     }
 }

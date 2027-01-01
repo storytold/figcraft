@@ -306,12 +306,14 @@ pub struct PublishExcluded {
     /// selected as new.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub component_guids: BTreeMap<NodeId, NodeGuid>,
+    /// Keys from [`Self::asset_key`] (raw ids in older snapshots), also used by `style_guids`.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub styles: BTreeSet<String>,
     /// Generation token of each excluded style at publish time, so a later style that reuses the
     /// same id after deletion, undo, or `version.restore` has a distinct token and is selected.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub style_guids: BTreeMap<String, NodeGuid>,
+    /// Keys from [`Self::asset_key`] (raw ids in older snapshots), also used by `collection_guids`.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub collections: BTreeSet<CollectionId>,
     /// Generation token of each excluded variable collection at publish time (same role as
@@ -321,6 +323,26 @@ pub struct PublishExcluded {
 }
 
 impl PublishExcluded {
+    /// Imported ids can contain private set and token names. Keep only a stable digest.
+    pub fn asset_key(id: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!("sha256:{:x}", Sha256::digest(id.as_bytes()))
+    }
+
+    /// A missing token on a recorded exclusion means the id alone matched in that version.
+    fn excluded_guid(ids: &BTreeSet<String>, tokens: &BTreeMap<String, NodeGuid>, id: &str) -> Option<NodeGuid> {
+        let key = ids.get(id).or_else(|| ids.get(&Self::asset_key(id)))?;
+        Some(tokens.get(key).copied().unwrap_or(NodeGuid::ZERO))
+    }
+
+    pub fn style_guid(&self, id: &str) -> Option<NodeGuid> {
+        Self::excluded_guid(&self.styles, &self.style_guids, id)
+    }
+
+    pub fn collection_guid(&self, id: &str) -> Option<NodeGuid> {
+        Self::excluded_guid(&self.collections, &self.collection_guids, id)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.components.is_empty() && self.styles.is_empty() && self.collections.is_empty()
     }
@@ -335,13 +357,13 @@ impl PublishExcluded {
     /// Whether style `id` with generation `guid` was excluded when this version was published.
     /// A zero `guid` matches by id alone for backward compatibility with older files.
     pub fn excludes_style(&self, id: &str, guid: NodeGuid) -> bool {
-        self.styles.contains(id) && (guid.is_zero() || self.style_guids.get(id).is_none_or(|kept| *kept == guid))
+        self.style_guid(id).is_some_and(|kept| guid.is_zero() || kept.is_zero() || kept == guid)
     }
 
     /// Whether variable collection `id` with generation `guid` was excluded when this version was
     /// published. A zero `guid` matches by id alone for backward compatibility with older files.
     pub fn excludes_collection(&self, id: &str, guid: NodeGuid) -> bool {
-        self.collections.contains(id) && (guid.is_zero() || self.collection_guids.get(id).is_none_or(|kept| *kept == guid))
+        self.collection_guid(id).is_some_and(|kept| guid.is_zero() || kept.is_zero() || kept == guid)
     }
 }
 

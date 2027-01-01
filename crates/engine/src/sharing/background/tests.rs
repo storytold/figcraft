@@ -228,6 +228,50 @@ fn cancelled_commands_drop_their_answer_and_errors_are_the_outcome() {
 }
 
 #[test]
+fn restoring_tokenless_assets_preserves_listed_defaults_locally_and_on_the_server() {
+    let (mut s, wire) = session(false);
+    for name in ["Alpha", "Beta"] {
+        s.execute("style.create", &json!({"type":"paint","name":name,"value":[{"type":"solid","color":"#123456"}]})).unwrap();
+        s.execute("variable.createCollection", &json!({"name":name})).unwrap();
+    }
+    let doc = s.doc_mut().unwrap();
+    for st in &mut doc.styles {
+        st.guid = figcraft_doc::NodeGuid::ZERO;
+    }
+    for c in &mut doc.variables.collections {
+        c.guid = figcraft_doc::NodeGuid::ZERO;
+    }
+    let saved = s.execute("file.saveVersion", &json!({"name":"Before tokens"})).unwrap();
+    s.execute("library.publish", &json!({"include":["Alpha"]})).unwrap();
+    let first = s.doc().unwrap().published.clone().unwrap();
+    wire.lock().unwrap().library = Some(archive(&first).unwrap());
+
+    for server in [false, true] {
+        s.execute("version.restore", &json!({"id":saved["id"]})).unwrap();
+        let doc = s.doc().unwrap();
+        assert!(doc.styles.iter().all(|st| st.guid.is_zero()));
+        assert!(doc.variables.collections.iter().all(|c| c.guid.is_zero()));
+        let listed = s.execute("library.list", &json!({"assets":true})).unwrap();
+        for section in ["styles", "collections"] {
+            let rows = listed["publishable"][section].as_array().unwrap();
+            assert!(rows.iter().any(|r| r["name"] == "Alpha" && r["selected"] == true));
+            assert!(rows.iter().any(|r| r["name"] == "Beta" && r["selected"] == false));
+        }
+        let lib = if server {
+            s.execute("library.publishToServer", &json!({"server":LINK,"description":"Team revision"})).unwrap();
+            read_archive(wire.lock().unwrap().library.as_ref().unwrap()).unwrap()
+        } else {
+            s.execute("library.publish", &json!({"description":"Local revision"})).unwrap();
+            (**s.doc().unwrap().published.as_ref().unwrap()).clone()
+        };
+        let m = &lib.manifest;
+        assert_eq!(m.styles.iter().filter(|a| a.published).map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Alpha"]);
+        assert_eq!(m.collections.iter().filter(|a| a.published).map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Alpha"]);
+        assert_eq!(lib.doc.libraries.publish_excluded, first.doc.libraries.publish_excluded);
+    }
+}
+
+#[test]
 fn a_command_with_two_requests_resumes_twice_and_keeps_what_it_sent() {
     let (mut s, wire) = session(true);
     let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 10, "height": 10, "name": "Chip"})).unwrap();

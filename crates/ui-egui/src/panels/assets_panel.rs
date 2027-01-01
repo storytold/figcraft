@@ -1603,6 +1603,8 @@ struct PublishForm {
     seen: Option<u64>,
     /// The server link already revalidated during this continuous visit to the form.
     revalidated: Option<String>,
+    /// The server version behind the checkboxes, including zero for an unpublished file.
+    base_version: Option<u64>,
 }
 
 /// A view's header: Back to assets (true when clicked) and the view's `name`, then a separator.
@@ -1658,7 +1660,14 @@ fn server_publication_for_form(app: &mut FigApp, form: &mut PublishForm, server:
     if refresh {
         form.revalidated = Some(link.clone());
     }
-    Some(app.session.server_publication(link, refresh))
+    let publication = app.session.server_publication(link, refresh);
+    if let ServerPublication::Loaded(lib) = &publication {
+        let version = lib.as_ref().map_or(0, |lib| lib.manifest.version);
+        if form.base_version.replace(version).is_some_and(|old| old != version) {
+            form.picked.clear();
+        }
+    }
+    Some(publication)
 }
 
 /// Seed the publish description from the user's draft or active edit before falling back to the
@@ -1893,12 +1902,15 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             trf("Published version {v}: save the file so other files can use it", &[("v", &v)])
         });
     }
+    let base_version = form.base_version;
     ui.data_mut(|d| d.insert_temp(form_id, form));
     // After the form is kept: a publish that finishes at once clears it.
     if to_server
-        && let Some(params) = params
+        && let Some(mut params) = params
+        && let Some(version) = base_version
         && let Some(link_done) = server.clone()
     {
+        params["expectedBaseVersion"] = json!(version);
         let done: crate::Done = Box::new(move |app, ctx, r| {
             crate::widgets::forget_field_draft(ctx, description_id);
             let now = ctx.cumulative_frame_nr();

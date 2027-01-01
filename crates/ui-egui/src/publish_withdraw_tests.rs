@@ -133,6 +133,7 @@ struct ServerState {
     fetches: Vec<String>,
     server_library: Option<Vec<u8>>,
     published: Vec<Vec<u8>>,
+    held_inventory: Option<figcraft_engine::live::Event>,
 }
 
 struct ScriptedServer(std::sync::Arc<std::sync::Mutex<ServerState>>);
@@ -171,14 +172,30 @@ impl figcraft_engine::live::LiveLink for ScriptedServer {
         let NetRequest::Library { req, .. } = req else { return false };
         let mut st = self.0.lock().unwrap();
         let reply = match req {
-            LibraryReq::Fetch { .. } => match &st.server_library {
-                Some(bytes) => Ok(LibraryReply::Library { version: 1, archive: bytes.clone() }),
-                None => Ok(LibraryReply::Empty),
-            },
+            LibraryReq::Usage => Ok(LibraryReply::Usage(vec![])),
+            LibraryReq::Detached => Ok(LibraryReply::Detached(vec![])),
+            LibraryReq::Assets => Ok(LibraryReply::Assets(vec![])),
+            LibraryReq::Actions => Ok(LibraryReply::Actions(vec![])),
+            LibraryReq::AssetActions => Ok(LibraryReply::AssetActions(vec![])),
+            LibraryReq::Fetch { have, .. } => {
+                let reply = match &st.server_library {
+                    Some(bytes) => {
+                        let version = figcraft_engine::library_server::read_archive(bytes).unwrap().manifest.version;
+                        Ok(LibraryReply::Library { version, archive: bytes.clone() })
+                    }
+                    None => Ok(LibraryReply::Empty),
+                };
+                if have.is_some() {
+                    st.held_inventory = Some(LiveEvent::Net { job, reply: Box::new(NetReply::Library(reply)) });
+                    return true;
+                }
+                reply
+            }
             LibraryReq::Publish { archive } => {
+                let version = figcraft_engine::library_server::read_archive(&archive).unwrap().manifest.version;
                 st.published.push(archive.clone());
                 st.server_library = Some(archive);
-                Ok(LibraryReply::Published { version: st.published.len() as u64 })
+                Ok(LibraryReply::Published { version })
             }
             _ => Err("unexpected request".into()),
         };
@@ -399,6 +416,48 @@ fn server_publish_form_fetches_server_library_despite_stale_local_publication() 
 }
 
 #[test]
+fn server_rejects_a_form_left_open_across_another_editors_withdrawal() {
+    use egui::accesskit::Toggled;
+    use figcraft_engine::figcraft_collab::message::LibraryReply;
+    use figcraft_engine::library_server::{archive, read_archive};
+    use figcraft_engine::live::Event as LiveEvent;
+
+    let mut other = Session::new();
+    for name in ["A", "B"] {
+        let f = other.execute("frame.create", &json!({"name":name,"width":60,"height":40})).unwrap();
+        other.execute("component.create", &json!({"ids":[f["id"]]})).unwrap();
+    }
+    other.execute("library.publish", &json!({})).unwrap();
+    let doc = other.doc().unwrap();
+    let v1 = archive(doc.published.as_ref().unwrap()).unwrap();
+    let (mut u, state, link) = server_ui_for_doc(doc.clone(), Some(v1.clone()));
+    u.app.ui.left_tab = crate::LeftTab::Assets;
+    u.app.ui.libraries = true;
+    u.frame(vec![]);
+    state.lock().unwrap().events.push((0, LiveEvent::Library { link: link.clone(), reply: Ok(LibraryReply::Library { version: 1, archive: v1 }) }));
+    let nodes = a11y_nodes(&mut u);
+    for name in ["A", "B"] {
+        assert_eq!(checkbox_state(&nodes, name), Some(Toggled::True));
+    }
+
+    // The second editor publishes through the same server without notifying the open form.
+    other.live.install(Box::new(ScriptedServer(state.clone())));
+    other.start_background("library.publishToServer", json!({"server":link,"exclude":["B"]})).unwrap();
+    other.live_poll();
+    other.live_poll();
+    assert_eq!(other.take_background_done().unwrap().1.unwrap()["version"], 2);
+    assert_eq!(checkbox_state(&a11y_nodes(&mut u), "B"), Some(Toggled::True));
+    click_text(&mut u, "Publish to server");
+    let nodes = a11y_nodes(&mut u);
+    assert!(u.app.ui.last_error.as_deref().is_some_and(|e| e.contains("server library changed")));
+    assert_eq!(checkbox_state(&nodes, "B"), Some(Toggled::False), "the rejected form refreshes from the command's fetch");
+    let st = state.lock().unwrap();
+    assert_eq!(st.published.len(), 1, "only the other editor uploaded an archive");
+    let kept = read_archive(st.server_library.as_ref().unwrap()).unwrap();
+    assert!(offered_component(&kept.manifest, "A") && !offered_component(&kept.manifest, "B"));
+}
+
+#[test]
 fn reopening_server_libraries_refreshes_cached_publication_and_empty_without_loop() {
     use egui::accesskit::Toggled;
     use figcraft_engine::figcraft_collab::message::LibraryReply;
@@ -441,7 +500,16 @@ fn reopening_server_libraries_refreshes_cached_publication_and_empty_without_loo
     }
     assert_eq!(state.lock().unwrap().fetches.len(), 1, "no per-frame fetch loop while open");
 
-    // Closing and reopening refreshes from the server so a remote withdrawal of B is picked up.
+    // Show usage starts on v1. Delay its inventory until after a remote withdrawal and reopen.
+    click_text(&mut u, "Show usage");
+    for _ in 0..6 {
+        if state.lock().unwrap().held_inventory.is_some() {
+            break;
+        }
+        u.frame(vec![]);
+    }
+    let inventory = state.lock().unwrap().held_inventory.take().expect("usage requested the old inventory");
+    state.lock().unwrap().server_library = Some(v2_archive.clone());
     u.app.ui.libraries = false;
     u.frame(vec![]);
     u.app.ui.libraries = true;
@@ -449,6 +517,11 @@ fn reopening_server_libraries_refreshes_cached_publication_and_empty_without_loo
     assert_eq!(state.lock().unwrap().fetches.len(), 2, "reopening triggers a fresh fetch");
     assert!(button_disabled(&nodes, "Publish to server"), "disabled while refreshing");
     assert!(checkbox_disabled(&nodes, "B"), "checkboxes disabled while refreshing");
+    state.lock().unwrap().events.push((0, inventory));
+    let nodes = a11y_nodes(&mut u);
+    assert!(!u.app.session.waiting_for("library.usage"));
+    assert!(button_disabled(&nodes, "Publish to server"), "the old usage inventory cannot complete the form's refresh");
+    assert!(checkbox_disabled(&nodes, "B"));
     for _ in 0..3 {
         u.frame(vec![]);
     }

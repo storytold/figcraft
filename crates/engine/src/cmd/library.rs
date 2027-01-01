@@ -14,7 +14,7 @@ use super::CommandSpec;
 use crate::library::{
     Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, ensure_asset_guids, find_link, guideline_documents, import,
     import_styles, import_variables, is_remote_variable, listed_links, pending, prune, publish, publishable, published_collections,
-    published_variables,
+    published_variables, recover_asset_guids,
 };
 use crate::library_builtin::is_builtin_link;
 use crate::library_relink::{matches, relink_with, unlinked};
@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.publishToServer",
             "Publish library to server",
-            "{server? (an edit link of this file on a figcraft-server; omit while this file is in a live session on a server, or give the server's address with its key to keep the file there first), key?, description?, include?, exclude? (as library.publish)}  publishes the library as the next version of the one kept on the server under this file (per-asset versions as library.publish); files that enabled it with a link of the file see the update → {id, version, components, styles, collections, variables, file?, edit?, view? (links when the file was kept there now)}",
+            "{server? (an edit link of this file on a figcraft-server; omit while this file is in a live session on a server, or give the server's address with its key to keep the file there first), key?, description?, include?, exclude? (as library.publish), expectedBaseVersion? (server version the choices were based on, 0 for no publication; refused if changed)}  publishes the library as the next version of the one kept on the server under this file (per-asset versions as library.publish); files that enabled it with a link of the file see the update → {id, version, components, styles, collections, variables, file?, edit?, view? (links when the file was kept there now)}",
             false,
             publish_to_server
         ),
@@ -453,28 +453,14 @@ fn main_file_only(s: &Session, cmd: &str) -> Result<()> {
 fn publish_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     main_file_only(s, "library.publish")?;
     let mut doc = s.doc()?.clone();
-    let stamped = ensure_asset_guids(&mut doc);
     let prev = doc.published.clone();
     let (sel, description) = publish_args("library.publish", &doc, p, prev.as_deref())?;
+    ensure_asset_guids(&mut doc, prev.as_deref());
     let lib = publish(&doc, prev.as_deref(), &sel, description, s.ds()?.uid)?;
     let out = published_json(&sel, &lib);
     let d = s.doc_mut()?;
-    if stamped {
-        for st in &mut d.styles {
-            if st.guid.is_zero()
-                && let Some(src) = doc.style(&st.id)
-            {
-                st.guid = src.guid;
-            }
-        }
-        for c in &mut d.variables.collections {
-            if c.guid.is_zero()
-                && let Some(src) = doc.variables.collection_by_id(&c.id)
-            {
-                c.guid = src.guid;
-            }
-        }
-    }
+    d.styles = doc.styles;
+    d.variables.collections = doc.variables.collections;
     d.published = Some(Arc::new(lib));
     Ok(out)
 }
@@ -487,6 +473,10 @@ fn unexpected(r: &LibraryReply) -> EngineError {
 fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.publishToServer";
     main_file_only(s, cmd)?;
+    let expected = p
+        .get("expectedBaseVersion")
+        .map(|v| v.as_u64().ok_or_else(|| bad(cmd, "`expectedBaseVersion` must be a non-negative integer")))
+        .transpose()?;
     let key = string(p, "key").map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     let server = string(p, "server").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;
@@ -514,11 +504,15 @@ fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
         LibraryReply::Empty => None,
         other => return Err(unexpected(&other)),
     };
-    let mut doc = (*doc).clone();
-    let _ = ensure_asset_guids(&mut doc);
+    if expected.is_some_and(|v| v != current.as_ref().map_or(0, |lib| lib.manifest.version)) {
+        s.cache_server_publication(&link, current);
+        return Err(bad(cmd, "the server library changed since these choices were loaded: review the updated selection and publish again"));
+    }
     let prev = current.as_ref().or(doc.published.as_deref());
     let (sel, description) = publish_args(cmd, &doc, p, prev)?;
-    let lib = match (publish(&doc, prev, &sel, description, uid), &doc.published) {
+    let mut snapshot = (*doc).clone();
+    ensure_asset_guids(&mut snapshot, prev);
+    let lib = match (publish(&snapshot, prev, &sel, description, uid), &doc.published) {
         (Ok(lib), _) => lib,
         // This file's library as last published here, not on the server yet: as it is.
         (Err(_), Some(own)) if current.is_none() && !sel.is_empty() => (**own).clone(),
@@ -534,45 +528,13 @@ fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut out = published_json(&sel, &lib);
     let editable = s.live_read_only(uid).is_none();
-    if editable && let Some(ds) = s.docs.iter_mut().find(|d| d.uid == uid) {
-        let excluded = lib.doc.libraries.publish_excluded.as_ref();
-        let need_styles: Vec<(String, figcraft_doc::NodeGuid)> = lib
-            .doc
-            .styles
-            .iter()
-            .filter(|st| !st.guid.is_zero())
-            .map(|st| (st.id.clone(), st.guid))
-            .chain(excluded.into_iter().flat_map(|e| e.style_guids.iter().map(|(id, g)| (id.clone(), *g))))
-            .filter(|(id, _)| ds.doc.style(id).is_some_and(|st| st.guid.is_zero()))
-            .collect();
-        let need_colls: Vec<(String, figcraft_doc::NodeGuid)> = lib
-            .doc
-            .variables
-            .collections
-            .iter()
-            .filter(|c| !c.guid.is_zero())
-            .map(|c| (c.id.clone(), c.guid))
-            .chain(excluded.into_iter().flat_map(|e| e.collection_guids.iter().map(|(id, g)| (id.clone(), *g))))
-            .filter(|(id, _)| ds.doc.variables.collection_by_id(id).is_some_and(|c| c.guid.is_zero()))
-            .collect();
-        if !need_styles.is_empty() || !need_colls.is_empty() {
-            let d = Arc::make_mut(&mut ds.doc);
-            for (id, guid) in need_styles {
-                if let Some(st) = d.styles.iter_mut().find(|st| st.id == id && st.guid.is_zero()) {
-                    st.guid = guid;
-                }
-            }
-            for (id, guid) in need_colls {
-                if let Some(c) = d.variables.collections.iter_mut().find(|c| c.id == id && c.guid.is_zero()) {
-                    c.guid = guid;
-                }
-            }
-        }
+    if editable
+        && let Some(ds) = s.docs.iter_mut().find(|d| d.uid == uid)
+        && (ds.doc.styles.iter().any(|st| st.guid.is_zero()) || ds.doc.variables.collections.iter().any(|c| c.guid.is_zero()))
+    {
+        recover_asset_guids(Arc::make_mut(&mut ds.doc), &lib);
     }
-    s.invalidate_library_in_flight(&link);
-    s.live.library_fetching.remove(&link);
-    s.live.library_notices.retain(|(l, _)| l != &link);
-    s.libraries.insert(&link, Ok(Arc::new(lib)));
+    s.cache_server_publication(&link, Some(lib));
     if let Some(f) = kept {
         out["file"] = json!(f.file);
         out["edit"] = json!(f.edit);

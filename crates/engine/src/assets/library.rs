@@ -17,8 +17,8 @@ use std::sync::Arc;
 use figcraft_doc::proto::Action;
 use figcraft_doc::{
     Collection, CollectionId, Document, ImportedComponent, ImportedRecord, ImportedStyle, LibraryAsset, LibraryCollection, LibraryLink,
-    LibraryManifest, LibraryStyle, LibraryVariable, MovedComponent, Node, NodeGuid, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind,
-    Variable, VariableId, Variables, node_images, paint_images, used_images,
+    LibraryManifest, LibraryStyle, LibraryVariable, MovedComponent, Node, NodeGuid, NodeId, NodeKind, PropDef, PublishExcluded, PublishedLibrary,
+    Style, StyleKind, Variable, VariableId, Variables, node_images, paint_images, used_images,
 };
 use serde_json::Value;
 
@@ -379,26 +379,40 @@ pub fn publishable(doc: &Document) -> Selection {
     }
 }
 
+/// A version restored from before generation tokens still refers to the same assets by id.
+/// Recover their tokens from the offered assets or the exclusions, also on upload replay.
+pub(crate) fn recover_asset_guids(doc: &mut Document, lib: &PublishedLibrary) {
+    let excluded = lib.doc.libraries.publish_excluded.as_ref();
+    for st in doc.styles.iter_mut().filter(|st| st.guid.is_zero()) {
+        if let Some(guid) = lib.doc.style(&st.id).map(|s| s.guid).or_else(|| excluded?.style_guid(&st.id)) {
+            st.guid = guid;
+        }
+    }
+    for c in doc.variables.collections.iter_mut().filter(|c| c.guid.is_zero()) {
+        if let Some(guid) = lib.doc.variables.collection_by_id(&c.id).map(|x| x.guid).or_else(|| excluded?.collection_guid(&c.id)) {
+            c.guid = guid;
+        }
+    }
+}
+
 /// Ensure every local style and variable collection in `doc` carries a generation token so
 /// excluding it during publish can tell it apart from a later asset that reuses the same id.
-/// Returns `true` when any token was added.
-pub(crate) fn ensure_asset_guids(doc: &mut Document) -> bool {
+pub(crate) fn ensure_asset_guids(doc: &mut Document, prev: Option<&PublishedLibrary>) {
+    if let Some(lib) = prev {
+        recover_asset_guids(doc, lib);
+    }
     let remote_styles: BTreeSet<String> = doc.libraries.styles.iter().map(|r| r.local.clone()).collect();
     let remote_colls: BTreeSet<String> = doc.libraries.collections.iter().map(|r| r.local.clone()).collect();
-    let mut changed = false;
     for s in &mut doc.styles {
         if s.guid.is_zero() && !remote_styles.contains(&s.id) {
             s.guid = NodeGuid::fresh();
-            changed = true;
         }
     }
     for c in &mut doc.variables.collections {
         if c.guid.is_zero() && !remote_colls.contains(&c.id) {
             c.guid = NodeGuid::fresh();
-            changed = true;
         }
     }
-    changed
 }
 
 /// Whether the current and previous documents refer to the same generation of an asset id
@@ -645,7 +659,7 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         .filter(|s| !offered_styles.contains(s.as_str()) && doc.style(s).is_some_and(|x| !hidden_name(&x.name)))
         .map(|s| {
             let guid = doc.style(&s).map_or(NodeGuid::ZERO, |x| x.guid);
-            (s, guid)
+            (PublishExcluded::asset_key(&s), guid)
         })
         .collect();
     let excluded_collections: Vec<(CollectionId, NodeGuid)> = all_local
@@ -654,10 +668,10 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         .filter(|c| !offered_colls.contains(c.as_str()) && doc.variables.collection_by_id(c).is_some_and(|x| !hidden_name(&x.name)))
         .map(|c| {
             let guid = doc.variables.collection_by_id(&c).map_or(NodeGuid::ZERO, |x| x.guid);
-            (c, guid)
+            (PublishExcluded::asset_key(&c), guid)
         })
         .collect();
-    let publish_excluded = figcraft_doc::PublishExcluded {
+    let publish_excluded = PublishExcluded {
         components: excluded_components.iter().map(|(c, _)| *c).collect(),
         component_guids: excluded_components.into_iter().collect(),
         styles: excluded_styles.iter().map(|(s, _)| s.clone()).collect(),

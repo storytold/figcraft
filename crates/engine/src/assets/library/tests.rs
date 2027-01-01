@@ -1559,6 +1559,56 @@ fn append_pages_reusing_deleted_excluded_style_and_collection_ids_selects_import
     assert_eq!(co_sel, Some(true), "{listed}");
 }
 
+#[test]
+fn published_archive_keeps_omitted_penpot_token_names_private_across_republishes() {
+    use std::io::{Cursor, Read, Write};
+
+    // Build a minimal in-memory export with a compound style and a scalar variable.
+    let file = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let page = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    let root = "00000000-0000-0000-0000-000000000000";
+    let tokens = json!({"sets":{"ConfidentialSet":{"tokens":{
+        "PrivateShadow":{"type":"boxShadow","value":[{"color":"#112233","x":"2px","y":"4px","blur":"6px","spread":"1px"}]},
+        "SecretInk":{"type":"color","value":"#123456"}
+    }}}});
+    let mut input = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (path, value) in [
+        ("manifest.json".to_string(), json!({"type":"penpot/export-files","version":1,"files":[{"id":file,"name":"Kit"}]})),
+        (format!("files/{file}/pages/{page}.json"), json!({"id":page,"name":"Page","index":0})),
+        (format!("files/{file}/pages/{page}/{root}.json"), json!({"id":root,"type":"frame","shapes":[]})),
+        (format!("files/{file}/tokens.json"), tokens),
+    ] {
+        input.start_file(path, zip::write::SimpleFileOptions::default()).unwrap();
+        input.write_all(value.to_string().as_bytes()).unwrap();
+    }
+    let (doc, _) = figcraft_format::penpot::import(&input.finish().unwrap().into_inner()).unwrap();
+    assert!(doc.styles.iter().any(|s| s.id.contains("PrivateShadow")));
+    assert!(doc.variables.collections.iter().any(|c| c.id.contains("ConfidentialSet")));
+    assert!(doc.variables.variables.iter().any(|v| v.id.contains("SecretInk")));
+    let mut s = Session::new();
+    *s.doc_mut().unwrap() = doc;
+    ex(&mut s, "style.create", json!({"type":"paint","name":"Public","value":[{"type":"solid","color":"#123456"}]}));
+    for params in [json!({"include":["Public"]}), json!({"description":"Next revision"})] {
+        ex(&mut s, "library.publish", params);
+        let bytes = crate::library_server::archive(s.doc().unwrap().published.as_ref().unwrap()).unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        assert!(zip.by_name("library/document.json").is_ok());
+        for i in 0..zip.len() {
+            let mut member = zip.by_index(i).unwrap();
+            let mut data = Vec::new();
+            member.read_to_end(&mut data).unwrap();
+            for name in ["ConfidentialSet", "PrivateShadow", "SecretInk"] {
+                assert!(!String::from_utf8_lossy(&data).contains(name), "{name} leaked into {:?}", member.name());
+            }
+        }
+        let lib = crate::library_server::read_archive(&bytes).unwrap();
+        assert_eq!(lib.manifest.styles.len(), 1);
+        assert_eq!(lib.manifest.styles[0].name, "Public");
+        assert!(lib.manifest.collections.is_empty() && lib.manifest.variables.is_empty());
+        s.doc_mut().unwrap().published = Some(Arc::new(lib));
+    }
+}
+
 /// When `library.publishToServer` replays after the background upload finishes (Pass 3), the
 /// document is stamped with the exact tokens carried in Pass 2's uploaded archive.
 #[test]
@@ -1639,6 +1689,6 @@ fn publish_to_server_replay_stamps_tokens_from_uploaded_archive() {
     let uploaded_lib = crate::library_server::read_archive(&uploaded_bytes).unwrap();
     let doc = s.doc().unwrap();
     assert_eq!(doc.style(&alpha).unwrap().guid, uploaded_lib.doc.style(&alpha).unwrap().guid);
-    assert_eq!(doc.style(&beta).unwrap().guid, uploaded_lib.doc.libraries.publish_excluded.as_ref().unwrap().style_guids[&beta]);
+    assert_eq!(Some(doc.style(&beta).unwrap().guid), uploaded_lib.doc.libraries.publish_excluded.as_ref().unwrap().style_guid(&beta));
     assert_eq!(doc.variables.collection_by_id(&coll).unwrap().guid, uploaded_lib.doc.variables.collection_by_id(&coll).unwrap().guid);
 }
