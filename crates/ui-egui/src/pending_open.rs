@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll, Waker};
 
 use figcraft_doc::NodeId;
+use figcraft_engine::ViewState;
 use serde_json::{Value, json};
 
 use crate::i18n::{tr, trf, trn};
@@ -35,10 +36,23 @@ pub struct PendingOpen {
 /// [`PendingOpen::opened`].
 pub type Opened = Box<dyn FnOnce(&mut FigApp, Option<u64>)>;
 
+#[derive(Clone)]
 pub struct ImportTarget {
     pub uid: u64,
     pub page: NodeId,
     pub name: String,
+    /// What the canvas showed when the file was dropped: the import goes by it, wherever the user is by then.
+    pub view: ViewState,
+    /// Which drop on the canvas the file came with: the frame it was let go in.
+    pub drop: Option<u64>,
+}
+
+impl ImportTarget {
+    /// The document and the page shown now, as the canvas shows them, for a file of the drop that is opening.
+    pub(crate) fn shown(app: &FigApp) -> Option<Self> {
+        let ds = app.session.ds().ok()?;
+        Some(Self { uid: ds.uid, page: ds.page, name: ds.doc.name.clone(), view: ds.view.clone(), drop: app.ui.drop_rows.drop })
+    }
 }
 
 /// Queues dropped file `f` to open as a document of its own: by path, or by its contents when there
@@ -72,9 +86,14 @@ fn run_pending(app: &mut FigApp, pending: PendingOpen) -> Option<Value> {
     let previous = app.session.ds().ok().map(|doc| doc.uid);
     let previous_page = app.session.docs[index].page;
     let previous_selection = app.session.docs[index].selection.clone();
+    let previous_view = app.session.docs[index].view.clone();
     app.session.active = index;
     app.session.docs[index].page = target.page;
+    app.session.docs[index].view.show_as(&target.view);
     let result = app.run_user(pending.command, pending.params);
+    if let Some(doc) = app.session.docs.iter_mut().find(|doc| doc.uid == target.uid) {
+        doc.view.show_as(&previous_view);
+    }
     if previous_page != target.page
         && let Some(doc) = app.session.docs.iter_mut().find(|doc| doc.uid == target.uid)
         && doc.doc.pages.contains(&previous_page)
@@ -101,26 +120,9 @@ const IMPORT_GAP: f64 = 20.0;
 /// is centred there, and tables from the first, which starts there. Kept while files wait for an answer.
 #[derive(Default)]
 pub(crate) struct DropRows {
-    drop: Option<DropPoint>,
+    drop: Option<u64>,
     artwork: Option<(f64, f64)>,
     tables: Option<(f64, f64)>,
-}
-
-/// The document, the page and the point where files were dropped.
-#[derive(Clone, Copy, PartialEq)]
-struct DropPoint {
-    uid: u64,
-    page: NodeId,
-    at: (f64, f64),
-}
-
-impl DropPoint {
-    /// Where `pending` was dropped on the canvas.
-    fn of(pending: &PendingOpen) -> Option<Self> {
-        let target = pending.target.as_ref().filter(|_| pending.command == "file.import")?;
-        let at = (pending.params["x"].as_f64()?, pending.params["y"].as_f64()?);
-        Some(Self { uid: target.uid, page: target.page, at })
-    }
 }
 
 impl DropRows {
@@ -128,16 +130,24 @@ impl DropRows {
         if table { &mut self.tables } else { &mut self.artwork }
     }
 
-    /// Start `pending` beside the file before it in its row. Another drop has rows of its own.
-    fn place(&mut self, drop: DropPoint, pending: &mut PendingOpen) {
-        if self.drop != Some(drop) {
-            *self = Self { drop: Some(drop), ..Self::default() };
+    /// Start a file dropped with `params` on `target` beside the one before it in its row, with the room
+    /// the first one had. Another drop has rows of its own.
+    fn place(&mut self, target: &ImportTarget, table: bool, params: &mut Value) {
+        if self.drop != target.drop {
+            *self = Self { drop: target.drop, ..Self::default() };
         }
-        let Some((x, y)) = *self.next(is_table(pending)) else { return };
-        pending.params["x"] = json!(x);
-        pending.params["y"] = json!(y);
-        pending.params["center"] = json!(false);
+        let Some((x, y)) = *self.next(table) else { return };
+        let dropped_at = params["x"].as_f64().zip(params["y"].as_f64());
+        params["room"] = json!(dropped_at.and_then(|at| target.view.import_room(at, true)));
+        params["x"] = json!(x);
+        params["y"] = json!(y);
+        params["center"] = json!(false);
     }
+}
+
+/// Where `pending` was dropped on the canvas, if it was.
+fn dropped_on(pending: &PendingOpen) -> Option<&ImportTarget> {
+    pending.target.as_ref().filter(|_| pending.command == "file.import" && pending.params.get("x").is_some())
 }
 
 fn is_table(pending: &PendingOpen) -> bool {
@@ -197,9 +207,9 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
         let mut files = std::mem::take(&mut app.ui.pending_opens).into_iter();
         for mut pending in files.by_ref() {
             let command = pending.command;
-            let (dropped, table) = (DropPoint::of(&pending), is_table(&pending));
-            if let Some(drop) = dropped {
-                app.ui.drop_rows.place(drop, &mut pending);
+            let (dropped, table) = (dropped_on(&pending).cloned(), is_table(&pending));
+            if let Some(target) = &dropped {
+                app.ui.drop_rows.place(target, table, &mut pending.params);
             }
             let opened = pending.opened.take();
             let result = run_pending(app, pending);
@@ -211,12 +221,12 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
                 let uid = index.and_then(|i| app.session.docs.get(usize::try_from(i).ok()?)).map(|d| d.uid);
                 opened(app, uid);
             }
-            if let Some(drop) = dropped
+            if let Some(target) = dropped
                 && let Some(id) = result.as_ref().and_then(|r| r.get("id")?.as_u64())
-                && let Some(ds) = app.session.docs.iter().find(|d| d.uid == drop.uid)
+                && let Some(ds) = app.session.docs.iter().find(|d| d.uid == target.uid)
                 && let Some(placed) = ds.doc.world_bounds(NodeId(id))
             {
-                let scale = if table { 1.0 } else { app.session.screen_scale(ds.view.zoom) };
+                let scale = if table { 1.0 } else { app.session.screen_scale(target.view.zoom) };
                 *app.ui.drop_rows.next(table) = Some((placed.x1 + IMPORT_GAP * scale, placed.y0));
             }
             if !app.ui.fig_import_retries.is_empty() {
@@ -225,9 +235,6 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
         }
         // The rest waits for an answer.
         app.ui.pending_opens.extend(files);
-        if app.ui.pending_opens.is_empty() {
-            app.ui.drop_rows = DropRows::default();
-        }
         return;
     }
     app.ui.pending_open_frames = app.ui.pending_open_frames.saturating_add(1);

@@ -232,10 +232,7 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
                 ("board.mindMapImage", json!({"id": n}))
             }
             // An image or a drawing is centred on the point; a table starts there.
-            (None, None) => {
-                let room = app.session.ds().ok().and_then(|ds| ds.view.import_room((pt.x, pt.y), true));
-                ("file.import", json!({"name": name, "x": pt.x, "y": pt.y, "center": ext != "csv", "room": room}))
-            }
+            (None, None) => ("file.import", json!({"name": name, "x": pt.x, "y": pt.y, "center": ext != "csv"})),
         };
         let read = if path.exists() {
             params["path"] = json!(path.to_string_lossy());
@@ -244,11 +241,8 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
         } else {
             Some(crate::dropped_bytes(&f, &name))
         };
-        let Some(target) =
-            app.session.ds().ok().map(|doc| crate::pending_open::ImportTarget { uid: doc.uid, page: doc.page, name: doc.doc.name.clone() })
-        else {
-            continue;
-        };
+        let Some(target) = crate::pending_open::ImportTarget::shown(app) else { continue };
+        let target = crate::pending_open::ImportTarget { drop: Some(ctx.cumulative_frame_nr()), ..target };
         app.ui.pending_opens.push(crate::pending_open::PendingOpen { label: name, params, command, target: Some(target), read, opened: None });
     }
 }

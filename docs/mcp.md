@@ -1762,7 +1762,7 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   the wheel (#286).
 - `pref.importAssetsAsGroups {on?}` toggles importing SVG artwork as groups. It defaults to off.
 - `pref.importAssetsAtZoom {on?}`: images and SVGs added with `file.import` (dropped, pasted or
-  placed with a click in the window) and SVGs pasted to replace a layer take their own size on the screen at the current zoom instead
+  placed with a click in the window) and SVGs pasted to replace a layer take their own size on the screen at the current zoom (for a drop, the zoom when it was dropped) instead
   of on the canvas: a 200 px image is 400 px wide on the canvas at 50%. One that would take more than
   two thirds of the view's width or height is scaled down to that. One that `file.import` puts near the edge
   of the view is scaled down further so that all of it shows, but not below a tenth of the view. With `room: [w, h]`

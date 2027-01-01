@@ -496,12 +496,12 @@ impl crate::ViewState {
     }
 
     /// The room an import put at `at`, its middle or its top-left, has before the view's edges and the
-    /// bottom toolbar, at least [`IMPORT_LEAST_SHARE`] of the view. `None` for a point out of view.
+    /// bottom toolbar, at least [`IMPORT_LEAST_SHARE`] of the view. A point out of view has the whole view.
     pub fn import_room(&self, at: (f64, f64), centred: bool) -> Option<(f64, f64)> {
         let (w, h) = self.size_on_canvas()?;
         let (left, top) = (at.0 - self.cx + w / 2.0, at.1 - self.cy + h / 2.0);
         if !(0.0..=w).contains(&left) || !(0.0..=h).contains(&top) {
-            return None;
+            return Some((w, h));
         }
         let (right, bottom) = (w - left, h - top - self.bottom_inset * screen_point(self.zoom));
         let room = |before: f64, after: f64| if centred { 2.0 * before.min(after) } else { after };

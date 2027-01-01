@@ -93,6 +93,11 @@ impl ViewState {
         let z = self.zoom.max(1e-9);
         (self.cx - self.vw / 2.0 / z, self.cy - self.vh / 2.0 / z)
     }
+    /// Show what `other` shows, in a viewport of its size; the view's settings stay.
+    pub fn show_as(&mut self, other: &Self) {
+        (self.cx, self.cy, self.zoom) = (other.cx, other.cy, other.zoom);
+        (self.vw, self.vh, self.bottom_inset) = (other.vw, other.vh, other.bottom_inset);
+    }
     /// The part of the page the viewport shows.
     pub fn page_rect(&self) -> figcraft_geom::Rect {
         let z = self.zoom.max(1e-9);
