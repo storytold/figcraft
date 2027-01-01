@@ -283,3 +283,21 @@ fn a_mask_with_a_background_blur_doesnt_fade_at_the_views_edge() {
         assert_eq!([p.red(), p.green(), p.alpha()], [255, 0, 255], "x = {x}, exported");
     }
 }
+
+/// Showing a mask doesn't change what it masks with: its background blur doesn't read its own shown copy (#4406).
+#[test]
+fn a_shown_mask_doesnt_blur_its_own_copy() {
+    let mut d = Document::new("shown mask");
+    let page = d.first_page().unwrap();
+    let (g, m) = mask_group(&mut d, page, NodeKind::Rectangle, (20.0, 20.0, 160.0, 160.0), MaskType::Alpha);
+    let n = d.get_mut(m).unwrap();
+    n.fills = vec![Paint::solid(Color { a: 0.2, ..Color::WHITE })];
+    n.effects = vec![Effect { kind: EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(12.0)), visible: true }];
+    n.show_mask = true;
+    shape(&mut d, g, NodeKind::Rectangle, (0.0, 0.0, 200.0, 200.0), "000000");
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 200 };
+    let pix = render_view_single(&d, page, &view, &Options { background: Some(Color::TRANSPARENT), ..Default::default() }).unwrap();
+    // The 20% white copy, then black through a 20% mask: 0.2 + 0.2 * 0.8 of alpha, and 0.2 * 0.8 of white.
+    let p = pix.pixel(100, 100).unwrap();
+    assert!(p.alpha().abs_diff(92) <= 2 && p.red().abs_diff(41) <= 2, "{p:?}");
+}

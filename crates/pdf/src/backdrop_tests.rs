@@ -91,6 +91,61 @@ fn pdf_places_the_backdrop_image() {
     assert!(both > images(&d, f), "{both}");
 }
 
+/// The PDF draws a mask with a background blur as the PNG export does (#4406): cut by the page's edge, with a
+/// layer blur too, reading an earlier layer of its mask group, and with plus darker.
+#[test]
+fn a_masks_backdrop_effects_mask_as_in_the_png() {
+    let blur = || Effect { kind: EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(12.0)), visible: true };
+    type Setup = fn(&mut Document, NodeId, NodeId);
+    let cases: [(&str, Setup); 5] = [
+        ("inside the page", |_, _, _| {}),
+        ("over the page's edge", |d, _, m| d.get_mut(m).unwrap().width = 200.0),
+        ("with a layer blur", |d, _, m| d.get_mut(m).unwrap().effects.push(Effect::layer_blur())),
+        ("in a mask group, on a transparent page", |d, f, m| {
+            d.get_mut(f).unwrap().fills.clear();
+            d.get_mut(m).unwrap().is_mask = false;
+            let side = d.create(f, NodeKind::Rectangle, "Side", 60.0, 40.0, 40.0, 80.0).unwrap();
+            solid(d, side, "FFFFFF");
+            let g = d.create(f, NodeKind::Group, "Mask group", 0.0, 0.0, 1.0, 1.0).unwrap();
+            d.reparent(side, g, None).unwrap();
+            d.reparent(m, g, None).unwrap();
+            d.reparent(g, f, Some(0)).unwrap();
+            d.get_mut(g).unwrap().is_mask = true;
+        }),
+        ("with plus darker", |d, _, m| d.get_mut(m).unwrap().blend = figcraft_color::BlendMode::PlusDarker),
+    ];
+    for (why, setup) in cases {
+        let (mut d, f, mask) = scene(EffectKind::Glass(Glass::default()));
+        for c in d.node(f).unwrap().children.clone() {
+            if c != mask {
+                d.remove(c).unwrap();
+            }
+        }
+        let n = d.get_mut(mask).unwrap();
+        n.fills = vec![Paint::solid(Color { a: 0.2, ..Color::WHITE })];
+        (n.effects, n.is_mask) = (vec![blur()], true);
+        setup(&mut d, f, mask);
+        let content = d.create(f, NodeKind::Rectangle, "Content", 0.0, 0.0, 240.0, 160.0).unwrap();
+        solid(&mut d, content, "0000FF");
+        let opts = PdfOptions::default();
+        let mut ex = Exporter::new(&d, &opts);
+        (ex.page_rect, ex.page_ids) = (Rect::new(0.0, 0.0, 240.0, 160.0), vec![f]);
+        let id = d.node(f).unwrap().children[0];
+        let (pix, view) = ex.mask_pixels(id).unwrap();
+        let png = figcraft_render::render_node(&d, f, view.scale).unwrap();
+        // Blue through the mask: as much as the mask's alpha, over the red page or nothing.
+        let (ox, oy) = ((view.origin.0 * view.scale).round() as u32, (view.origin.1 * view.scale).round() as u32);
+        let mut seen = [255, 0];
+        for (x, y) in (2..view.width - 2).step_by(3).flat_map(|x| (2..view.height - 2).step_by(3).map(move |y| (x, y))) {
+            let (got, want) = (pix.pixel(x, y).unwrap().alpha(), png.pixel(x + ox, y + oy).unwrap());
+            let want = if want.alpha() == 255 { 255 - ((u32::from(want.red()) * 255) / 0xE0).min(255) as u8 } else { want.alpha() };
+            assert!(got.abs_diff(want) <= 4, "{why}: at ({x}, {y}) the PDF masks with {got}, the PNG with {want}");
+            seen = [seen[0].min(got), seen[1].max(got)];
+        }
+        assert!(seen[1] > 200, "{why}: the blur masks too: {seen:?}");
+    }
+}
+
 /// A mask's own background blur masks too, as on the canvas: its image is drawn in the soft mask (#4406).
 #[test]
 fn pdf_draws_a_masks_background_blur() {

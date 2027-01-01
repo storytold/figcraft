@@ -139,6 +139,19 @@ impl Exporter<'_> {
         self.place_raster(s, &raster, 1.0, n.blend);
     }
 
+    /// What mask `id` masks with and the page area that covers, when it has background blur or glass in it: the renderer
+    /// draws it whole, over what lies under it on this page, as on the canvas (not in pattern tiles, drawn without them).
+    pub(crate) fn mask_pixels(&self, id: NodeId) -> Option<(Pixmap, View)> {
+        let doc = self.doc;
+        let reads = |i: &NodeId| doc.node(*i).is_some_and(|n| n.visible && backdrop::has_effects(n));
+        if self.tiling > 0 || !doc.subtree(id).iter().any(reads) {
+            return None;
+        }
+        let view = self.raster_view(figcraft_render::raster_bounds(doc, id)?)?;
+        // Nothing is exported past the page's edge (the renderer's export ends there too).
+        Some((backdrop::render_with_backdrop(doc, &self.page_ids, id, &view, Some(self.page_rect), true)?, view))
+    }
+
     /// Node `id`'s background blurs and glass as an image over its shape, drawn by the renderer
     /// from a render of what lies under the node on this page (everything drawn before it, its
     /// ancestors' own fills included), the way the canvas and PNG export draw them.

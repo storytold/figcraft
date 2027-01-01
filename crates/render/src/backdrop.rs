@@ -318,8 +318,9 @@ pub fn effects_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View
 /// mode: an export places it over its own drawing of what lies under it. Nothing lies outside
 /// `keep` (page coordinates), when given. `in_mask`: as for [`crate::render_alone`].
 pub fn render_with_backdrop(doc: &Document, roots: &[NodeId], id: NodeId, view: &View, keep: Option<Rect>, in_mask: bool) -> Option<Pixmap> {
-    let n = doc.node(id)?;
-    let pad = pad(n, view.scale);
+    // The layers in it read what lies under it too.
+    let reading = |i: &NodeId| doc.node(*i).filter(|n| n.visible && has_effects(n)).map(|n| pad(n, view.scale));
+    let pad = doc.subtree(id).iter().filter_map(reading).max().unwrap_or(0);
     let p = f64::from(pad) / view.scale.max(1e-9);
     let around = View {
         origin: (view.origin.0 - p, view.origin.1 - p),
@@ -328,17 +329,22 @@ pub fn render_with_backdrop(doc: &Document, roots: &[NodeId], id: NodeId, view: 
         height: view.height.saturating_add(pad * 2),
     };
     let mut back = render_beneath(doc, roots, id, &around)?;
+    // The layer's top-left pixel is `pad` pixels into what lies beneath.
+    let pad = i32::try_from(pad).ok()?;
+    let mut at = (pad, pad);
     if let Some(k) = keep {
-        let s = view.scale;
-        let (ox, oy) = around.origin;
-        keep_inside(&mut back, Rect::new((k.x0 - ox) * s, (k.y0 - oy) * s, (k.x1 - ox) * s, (k.y1 - oy) * s));
+        // Cut to the pixels whose middle is inside: the render ends there (see [`extend_edges`]).
+        let px = |v: f64, from: f64, len: u32| ((v - from) * view.scale - 0.5).ceil().clamp(0.0, f64::from(len)) as i32;
+        let ((ox, oy), (w, h)) = (around.origin, (back.width(), back.height()));
+        let (x0, y0, x1, y1) = (px(k.x0, ox, w), px(k.y0, oy, h), px(k.x1, ox, w), px(k.y1, oy, h));
+        back = back.clone_rect(tiny_skia::IntRect::from_ltrb(x0, y0, x1, y1)?)?;
+        at = (pad - x0, pad - y0);
     }
     let mut tmp = doc.clone();
-    tmp.node_mut(id)?.is_mask = false;
+    let n = tmp.node_mut(id)?;
+    (n.is_mask, n.blend) = (false, figcraft_color::BlendMode::Normal);
     let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
-    // The layer's top-left pixel is `pad` pixels into what lies beneath.
-    let at = i32::try_from(pad).ok()?;
-    let under = Under::new(&back, (at, at), None);
+    let under = Under::new(&back, at, None);
     crate::nodes_into(&tmp, &[id], view, &mut pix, crate::Live::default(), Some(&under), in_mask);
     Some(pix)
 }

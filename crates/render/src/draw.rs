@@ -1762,11 +1762,16 @@ fn draw_children_once(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: 
             // Inside a mask's own pixels, a shown alpha or luminance mask draws once and masks
             // through those same pixels: drawn twice, nested ones would double at every level.
             let once = cn.show_mask && ctx.masking && cn.mask_type != figcraft_doc::MaskType::Vector;
+            let content = kids.get(run.start + 1..run.end).unwrap_or(&[]);
+            // Before the mask itself shows: its background blur and glass don't read that.
+            let mask = mask_over(ctx, pix, c, content, xf, depth, once);
             if cn.show_mask && !once {
                 draw_layer(ctx, pix, cn, xf, depth + 1);
             }
             // Everything above the mask (until the next mask) is clipped by its alpha.
-            draw_masked(ctx, pix, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth, once);
+            if let Some(mask) = mask {
+                draw_masked(ctx, pix, &mask, content, xf, depth, once);
+            }
         } else {
             draw_layer(ctx, pix, cn, xf, depth + 1);
         }
@@ -1845,32 +1850,49 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
     Some(mask_px)
 }
 
-/// With `shown`, the mask also draws under `content`, from the pixels it masks with.
-fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize, shown: bool) {
+/// A mask's pixels, drawn before what it masks.
+struct Drawn {
+    /// The part of the pixmap it is drawn over that they cover.
+    area: IntRect,
+    pix: Pixmap,
+    kind: MaskType,
+    /// Their share of the budget.
+    _held: crate::layer_budget::Held,
+}
+
+/// The pixels mask `mask_id` masks `content` with, over what `pix` has so far. With `shown`, they are also what shows of
+/// the mask.
+fn mask_over(ctx: &Ctx, pix: &Pixmap, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize, shown: bool) -> Option<Drawn> {
     // Only over the pixels the group can paint, not the whole pixmap.
-    let Some(area) = masked_area(ctx, pix, mask_id, content, xf) else { return };
+    let area = masked_area(ctx, pix, mask_id, content, xf)?;
     let (ax, ay, w, h) = (area.x(), area.y(), area.width(), area.height());
-    // The mask's pixels. A layer of its own to draw it in is counted where that is made, and is gone again before the rest.
-    let Some(_mask) = crate::layer_budget::Held::take(w, h, 1) else { return };
+    // A layer of its own to draw the mask in is counted where that is made, and is gone again before the rest.
+    let _held = crate::layer_budget::Held::take(w, h, 1)?;
     let axf = Affine::translate((-f64::from(ax), -f64::from(ay))) * xf;
-    let m = ctx.doc.node(mask_id);
     // A mask's background blur and glass show what lies under it, and mask with that.
     let beneath = Under::new(pix, (ax, ay), ctx.under);
     let over = Ctx { under: Some(&beneath), ..*ctx };
-    let mask_px = match m {
-        Some(m) if shown => Pixmap::new(w, h).map(|mut px| {
-            draw_layer(&over, &mut px, m, axf, depth + 1);
-            px
-        }),
-        Some(m) => mask_pixels(&over, m, (w, h), axf, depth),
-        None => Pixmap::new(w, h),
+    let m = ctx.doc.node(mask_id)?;
+    let pix = if shown {
+        let mut px = Pixmap::new(w, h)?;
+        draw_layer(&over, &mut px, m, axf, depth + 1);
+        px
+    } else {
+        mask_pixels(&over, m, (w, h), axf, depth)?
     };
-    let Some(mask_px) = mask_px else { return };
+    let kind = if m.mask_type == figcraft_doc::MaskType::Luminance { MaskType::Luminance } else { MaskType::Alpha };
+    Some(Drawn { area, pix, kind, _held })
+}
+
+/// Draw `content` through mask `drawn`. With `shown`, the mask also draws under `content`, from the pixels it masks with.
+fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, drawn: &Drawn, content: &[NodeId], xf: Affine, depth: usize, shown: bool) {
+    let area = drawn.area;
+    let (ax, ay, w, h) = (area.x(), area.y(), area.width(), area.height());
+    let axf = Affine::translate((-f64::from(ax), -f64::from(ay))) * xf;
     // Its coverage, the content, and the pixels that goes onto.
     let Some(_held) = crate::layer_budget::Held::take(w, h, 3) else { return };
     let Some(mut layer) = Pixmap::new(w, h) else { return };
-    let kind = if m.is_some_and(|m| m.mask_type == figcraft_doc::MaskType::Luminance) { MaskType::Luminance } else { MaskType::Alpha };
-    let mask = Mask::from_pixmap(mask_px.as_ref(), kind);
+    let mask = Mask::from_pixmap(drawn.pix.as_ref(), drawn.kind);
     {
         let under = Under { clip: Some(&mask), ..Under::new(pix, (ax, ay), ctx.under) };
         let sub = Ctx { under: Some(&under), ..*ctx };
@@ -1881,7 +1903,7 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId],
     // A mask applies to a pixmap of its own size: through it onto a copy of the area, put back.
     let Some(mut onto) = pix.clone_rect(area) else { return };
     if shown {
-        onto.draw_pixmap(0, 0, mask_px.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        onto.draw_pixmap(0, 0, drawn.pix.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     }
     onto.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), Some(&mask));
     backdrop::replace(pix, (ax, ay), &onto, None);

@@ -338,8 +338,8 @@ impl<'a> Exporter<'a> {
         let fx: Vec<&EffectKind> = n.effects.iter().filter(|e| e.shows()).map(|e| &e.kind).collect();
         let op = n.opacity.clamp(0.0, 1.0);
         // Background blur and glass: an image drawn from what lies under the node, under its
-        // content (in a soft mask too: it masks with them, as on the canvas).
-        let shows_backdrop = self.tiling == 0 && figcraft_render::backdrop::has_effects(n);
+        // content (nothing in a soft mask is seen).
+        let shows_backdrop = !as_mask && self.masking == 0 && self.tiling == 0 && figcraft_render::backdrop::has_effects(n);
         if fx.iter().any(|k| matches!(k, EffectKind::LayerBlur { .. } | EffectKind::Noise(_) | EffectKind::Texture(_) | EffectKind::Shader(_))) {
             // Effects that change every pixel: the renderer draws the whole node. A shader
             // recolours its backdrop effects too, as on the canvas: they go into the node's image.
@@ -548,7 +548,14 @@ impl<'a> Exporter<'a> {
             self.masking += 1;
             // The mask is drawn by itself: a blend in it reaches only the mask.
             self.scopes.push(Scope::Run { mask: None, layers: vec![mask_id] });
-            self.node(&mut ms, mask_id, xf, depth + 1, true);
+            // One with background blur or glass in it is an image: they read what lies under the mask.
+            match figcraft_render::at_layer_depth(depth + 1, || self.mask_pixels(mask_id)) {
+                Some((pix, view)) => {
+                    let image = Raster::new(&pix, Self::view_rect(&view), self.ink());
+                    self.place_raster(&mut ms, &image, 1.0, BlendMode::Normal);
+                }
+                None => self.node(&mut ms, mask_id, xf, depth + 1, true),
+            }
             self.scopes.pop();
             self.masking -= 1;
             ms.finish();
