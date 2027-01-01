@@ -561,7 +561,7 @@ mod tests {
         j.segments.push(Segment::line(0, 4));
         j.segments.push(Segment::line(2, 99));
         j.segments.push(Segment::line(1, 1));
-        j.segments.push(Segment { a: 3, b: 3, ta: (5.0, 5.0), tb: (-5.0, 5.0) });
+        j.segments.push(Segment { a: 3, b: 3, ta: (5.0, 5.0), tb: (-5.0, 5.0), stroke: None });
         j.vertices.push(Vertex::new(0.0, 0.0));
         j.segments.push(Segment::line(0, 5));
         let _ = j.faces();

@@ -1129,6 +1129,26 @@ fn draw(p: &P, icon: Icon) {
                 false,
             );
         }
+        Rotate90 => {
+            // Tilted rounded square beneath an arching clockwise orbit arrow.
+            let (s, c) = (-20.0_f32).to_radians().sin_cos();
+            let at = |x: f32, y: f32| (6.5 + x * c - y * s, 10.0 + x * s + y * c);
+            p.rounded(&[at(-3.25, -3.25), at(3.25, -3.25), at(3.25, 3.25), at(-3.25, 3.25)], 1.25);
+            let (p0, p1, p2, p3) = ((4.5_f32, 3.5_f32), (7.5, 1.8), (11.8, 2.8), (13.25, 6.75));
+            let orbit: Vec<_> = (0..=16)
+                .map(|i| {
+                    let t = i as f32 / 16.0;
+                    let u = 1.0 - t;
+                    let (u2, t2) = (u * u, t * t);
+                    (
+                        u2 * u * p0.0 + 3.0 * u2 * t * p1.0 + 3.0 * u * t2 * p2.0 + t2 * t * p3.0,
+                        u2 * u * p0.1 + 3.0 * u2 * t * p1.1 + 3.0 * u * t2 * p2.1 + t2 * t * p3.1,
+                    )
+                })
+                .collect();
+            p.path(&orbit, false);
+            p.poly(&[(11.0, 6.0), (13.3, 7.25), (14.3, 4.8)], false);
+        }
         Reset => p.arc_arrow(8.0, 8.25, 4.95, -PI * 0.51, -PI * 2.23),
         FlipH | FlipV => flip(p, icon == FlipH),
         CornerRadius => {
@@ -1307,6 +1327,12 @@ fn draw(p: &P, icon: Icon) {
         Blend => {
             p.circle(5.9, 9.3, 4.0);
             p.circle(10.1, 6.7, 4.0);
+        }
+        Contrast => {
+            p.circle(8.0, 8.0, 5.75);
+            p.line(4.0, 12.0, 12.0, 4.0);
+            p.line(6.2, 13.4, 13.4, 6.2);
+            p.line(9.3, 13.3, 13.3, 9.3);
         }
         Export => {
             p.path(&[(8.0, 9.85), (8.0, 2.0)], false);

@@ -3,6 +3,7 @@ use super::load::{
     ext, file_stem, import_summary, load_path, load_path_with_budget, load_with, read, rest_images, sibling_variables, variables_param,
 };
 use super::*;
+use figcraft_color::{Paint, PaintKind};
 
 /// How many files File ▸ Open recent keeps.
 pub const MAX_RECENT: usize = 20;
@@ -147,7 +148,8 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Stamped before reading: a change made during the read makes the next save refuse.
     let on_disk = crate::library::stat(&path).ok();
-    let (loaded, rest, retryable) = load_path_with_budget(&path, variables.as_ref(), boolean(p, "higherFigLimits").unwrap_or(false))?;
+    let (mut loaded, rest, retryable) = load_path_with_budget(&path, variables.as_ref(), boolean(p, "higherFigLimits").unwrap_or(false))?;
+    theme_pages(s, &mut loaded);
     remember(s, &path);
     let native = !rest && matches!(ext(&path).as_str(), "figcraft" | "json");
     let warnings = rest || matches!(ext(&path).as_str(), "svg" | "penpot");
@@ -159,12 +161,14 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         });
     }
     let summary = import_summary(&loaded.doc);
+    let awaits_theme = loaded.uncoloured_pages && s.ui_dark.is_none();
     let images_left_out = if native { loaded.images_past_budget } else { 0 };
     let mut ds = DocState::new(loaded.doc, native.then(|| path.clone()))
         .with_versions(loaded.versions)
         .with_branches(loaded.branches)
         .with_images_left_in_file(&path, images_left_out);
     ds.on_disk = on_disk.filter(|_| native);
+    ds.awaits_theme = awaits_theme;
     s.docs.push(ds);
     s.active = s.docs.len() - 1;
     s.restore_view();
@@ -360,14 +364,18 @@ fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) 
     let name = req_string("file.open", p, "name")?;
     let data = data.split_once(',').map_or(data, |(_, b)| b);
     let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| bad("file.open", e.to_string()))?;
-    let (loaded, rest, retryable) =
+    let (mut loaded, rest, retryable) =
         load_with(&bytes, &name, variables, &figcraft_format::rest::no_images, boolean(p, "higherFigLimits").unwrap_or(false))?;
     if whole(p) {
         refuse_incomplete(&loaded)?;
     }
+    theme_pages(s, &mut loaded);
     let warnings = rest || matches!(ext(&name).as_str(), "svg" | "penpot");
     let summary = import_summary(&loaded.doc);
-    s.docs.push(DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches));
+    let awaits_theme = loaded.uncoloured_pages && s.ui_dark.is_none();
+    let mut ds = DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches);
+    ds.awaits_theme = awaits_theme;
+    s.docs.push(ds);
     s.active = s.docs.len() - 1;
     let mut out = json!({"index": s.active, "summary": summary});
     out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
@@ -375,6 +383,20 @@ fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) 
         out["retryWithHigherFigLimits"] = json!(true);
     }
     Ok(out)
+}
+
+/// Give the pages of a file whose reader found no page colours (`.sketch`, `.xd`) the colour a new
+/// file's pages get. The reader says so, not the file's name: a `.fig` named `.sketch` keeps its
+/// colours. Drawings and pictures stay on the light page, where dark artwork shows.
+fn theme_pages(s: &Session, loaded: &mut figcraft_format::Loaded) {
+    if !loaded.uncoloured_pages {
+        return;
+    }
+    for page in loaded.doc.pages.clone() {
+        if let Some(NodeKind::Page { background, .. }) = loaded.doc.node_mut(page).map(|n| &mut n.kind) {
+            *background = s.new_page_background();
+        }
+    }
 }
 
 /// `file.open {whole: true}`.
@@ -425,6 +447,7 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     }
     let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
     let (mut x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
+    let gap = PLACE_ALL_GAP * s.import_scale();
     let (mut ids, mut warnings) = (Vec::new(), Vec::new());
     for f in files {
         let mut one = f.clone();
@@ -434,7 +457,7 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
         warnings.extend(out.get("warnings").and_then(Value::as_array).into_iter().flatten().cloned());
         if let Some(id) = out.get("id").and_then(crate::params::id_of) {
             ids.push(id);
-            x = s.doc()?.world_bounds(id).map_or(x, |b| b.x1 + PLACE_ALL_GAP);
+            x = s.doc()?.world_bounds(id).map_or(x, |b| b.x1 + gap);
         }
     }
     s.set_selection(ids.clone());
@@ -443,6 +466,69 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
         out["warnings"] = json!(warnings);
     }
     Ok(out)
+}
+
+impl Session {
+    /// How many times its own size an imported image or SVG is on the canvas: with
+    /// `pref.importAssetsAtZoom` on, what the zoom takes to show it at that size on the screen.
+    pub fn import_scale(&self) -> f64 {
+        let zoom = self.ds().map_or(1.0, |d| d.view.zoom);
+        if self.prefs.import_assets_at_zoom && zoom.is_finite() && zoom > 0.0 { zoom.recip() } else { 1.0 }
+    }
+}
+
+/// Scale an imported SVG by `k`. A text's box ends on a whole unit, many screen points where the import is
+/// small, so its gradients are fitted to the box it gets.
+pub(crate) fn scale_import(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
+    if k == 1.0 {
+        return Ok(());
+    }
+    let texts: Vec<NodeId> = doc.subtree(id).into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.kind.text().is_some())).collect();
+    for i in &texts {
+        keep_line_height(doc.get_mut(*i)?);
+    }
+    crate::cmd::arrange::scale_node(doc, id, k)?;
+    for i in texts {
+        let n = doc.get_mut(i)?;
+        let Some(size) = figcraft_text::auto_size(n) else { continue };
+        let share = (n.width / size.0, n.height / size.1);
+        (n.width, n.height) = size;
+        let mut keep = |paints: &mut Vec<Paint>| {
+            for paint in paints {
+                if let PaintKind::Gradient(g) = &mut paint.kind {
+                    for end in [&mut g.from, &mut g.to, &mut g.width] {
+                        *end = (end.0 * share.0, end.1 * share.1);
+                    }
+                }
+            }
+        };
+        keep(&mut n.strokes);
+        n.fill_lists_mut(&mut keep);
+    }
+    Ok(())
+}
+
+/// Give text the height its first line has: one worked out from the font is a whole number of units, so
+/// scaled text would sit higher or lower.
+fn keep_line_height(n: &mut Node) {
+    let Some(height) = figcraft_text::layout_node(n).and_then(|(text, _)| Some(text.lines.first()?.height)) else { return };
+    if let NodeKind::Text(text) = &mut n.kind {
+        let keep = |style: &mut TextStyle| {
+            if !matches!(style.line_height, LineHeight::Pixels(_)) {
+                style.line_height = LineHeight::Pixels(height);
+            }
+        };
+        keep(&mut text.style);
+        text.runs.iter_mut().for_each(|run| keep(&mut run.style));
+    }
+}
+
+/// The top-left of an import of `size` centred on `at`: on a whole unit, or a whole screen point where
+/// the import is scaled down to its size on the screen.
+pub fn centred_import(at: (f64, f64), size: (f64, f64), import_scale: f64) -> (f64, f64) {
+    let step = import_scale.min(1.0);
+    let corner = |middle: f64, length: f64| ((middle - length / 2.0) / step).round() * step;
+    (corner(at.0, size.0), corner(at.1, size.1))
 }
 
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
@@ -477,16 +563,18 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
         "csv" => crate::board_table::import_csv(s, &bytes, p),
         "svg" => {
             let as_group = s.prefs.import_assets_as_groups;
+            let scale = s.import_scale();
             let doc = s.doc_mut()?;
             let (x, y) = (x.unwrap_or(center.0), y.unwrap_or(center.1));
             let imported =
                 figcraft_svg::import_svg_with_notes(doc, &bytes, page, x, y, &file_stem(&name)).map_err(|e| EngineError::Other(e.to_string()))?;
             let id = imported.frame;
+            scale_import(doc, id, scale)?;
             // Centred on the point (a paste lands in the middle of the view).
             if boolean(p, "center").unwrap_or(false)
                 && let Some(n) = doc.node_mut(id)
             {
-                n.transform = figcraft_geom::Affine::translate(((x - n.width / 2.0).round(), (y - n.height / 2.0).round()));
+                n.transform = figcraft_geom::Affine::translate(centred_import((x, y), (n.width, n.height), scale));
             }
             if as_group && !doc.get(id)?.children.is_empty() {
                 crate::cmd::structure::frame_to_group(doc, id)?;
@@ -506,7 +594,8 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let sibling = if variables.is_none() { path.as_deref().and_then(sibling_variables) } else { None };
             let higher = boolean(p, "higherFigLimits").unwrap_or(false);
-            let (other, rest, retryable) = load_with(&bytes, &name, variables.as_ref().or(sibling.as_ref()), images, higher)?;
+            let (mut other, rest, retryable) = load_with(&bytes, &name, variables.as_ref().or(sibling.as_ref()), images, higher)?;
+            theme_pages(s, &mut other);
             let summary = import_summary(&other.doc);
             let pages = append_pages(s.doc_mut()?, &other.doc)?;
             if !other.issues.is_empty() {
@@ -532,7 +621,8 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
                     place[key] = v.clone();
                 }
             }
-            crate::cmd::create::place_image(s, &place)
+            let scale = s.import_scale();
+            crate::cmd::create::place_image_scaled(s, &place, scale)
         }
     }
 }

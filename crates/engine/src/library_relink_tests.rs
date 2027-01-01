@@ -345,3 +345,28 @@ fn relinking_uses_the_library_layer_id_when_a_label_and_swapped_icon_were_rename
     healthy(&s);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn relinking_a_button_whose_library_label_was_renamed_takes_the_library_name() {
+    let kit = published_kit("renamed-label", json!({}));
+    let mut v = screen();
+    // The Header main's Back button: its label carries the name the library had at export.
+    v["document"]["children"][0]["children"][2]["children"][0]["children"][0]["name"] = json!("Old caption");
+    let mut s = Session::new();
+    open(&mut s, &v, "screen.json");
+    ex(&mut s, "library.add", json!({"path": kit}));
+    ex(&mut s, "library.relink", json!({}));
+    let doc = s.doc().unwrap();
+    let header = layer(doc, "Header", |n| matches!(n.kind, NodeKind::Component { .. })).id;
+    let back = doc.node(doc.node(header).unwrap().children[0]).unwrap();
+    assert!(main_of(back).is_some_and(|c| doc.is_remote(c)), "Back links to the library's Button");
+    let label = doc.node(back.children[0]).unwrap();
+    assert_eq!(
+        label.name,
+        "Label",
+        "overrides {:?}, source {:?}, library layer {:?}",
+        label.overrides,
+        label.source,
+        label.plugin_data.get(FIGMA_LIBRARY_LAYER)
+    );
+}

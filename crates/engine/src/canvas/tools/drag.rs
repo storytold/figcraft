@@ -30,7 +30,8 @@ impl Session {
         if edits && let Some((id, portion)) = crate::board::path_handle_at(&doc, &sel, ev.p(), ev.zoom) {
             return self.reshape_down(id, portion, ev.p());
         }
-        if self.arc_handles_shown()
+        if displayed.is_none()
+            && self.arc_handles_shown()
             && let Some((id, handle)) = crate::arc_handles::hit(&doc, &sel, ev.p(), ev.zoom)
             && let Some(arc) = crate::arc_handles::arc_of(&doc, id)
         {
@@ -40,7 +41,8 @@ impl Session {
                 crate::arc_handles::handle_at(&doc, id, handle, arc, ev.zoom).map(|at| ArcHint { handle, label: arc.label(handle), at });
             return Ok(());
         }
-        if self.arc_handles_shown()
+        if displayed.is_none()
+            && self.arc_handles_shown()
             && !on_corner_square(&doc, &sel, ev.p(), ev.zoom)
             && let Some((id, handle)) = crate::shape_handles::hit(&doc, &sel, ev.p(), ev.zoom)
         {
@@ -72,7 +74,7 @@ impl Session {
             }
             self.tool.gesture = Gesture::Resize {
                 start: ev.p(),
-                r: Box::new(ResizeStart { nodes, frame, single, handle: h }),
+                r: Box::new(ResizeStart { nodes, frame, single, from_displayed_box: displayed.is_some(), handle: h }),
                 scale_tool: self.tool.tool == ToolId::Scale,
                 moved: false,
             };
@@ -556,6 +558,10 @@ impl Session {
                 let doc = self.doc()?.clone();
                 if handle == crate::shape_handles::ShapeHandle::FontSize {
                     self.preview(|doc, _| crate::shape_handles::scale_text(doc, id, start, ev.p(), ev.zoom))?;
+                } else if matches!(handle, crate::shape_handles::ShapeHandle::Radius { .. }) && within_slop(ev, start) {
+                    // A zero-radius handle is inset from the corner. A click there is not an
+                    // edit; returning to the press also restores the gesture's starting document.
+                    self.preview(|_, _| Ok(()))?;
                 } else if let Some(props) = crate::shape_handles::drag(&doc, id, handle, ev.p(), ev.alt) {
                     self.preview_props(id, &props)?;
                 }
@@ -687,9 +693,9 @@ impl Session {
             (true, true) => Some(Targets::gather(self.doc()?, page, &ids)),
             (true, false) => Some(Targets::gather_for_resize(self.doc()?, page, &ids, held_sides(r.handle, w0, h0, keep, ev.alt))),
         };
-        // A Scale press can hit a handle from an older render. Apply the drag distance
-        // to the handle on the committed frame before snapping it.
-        let mut p = if scale_tool { frame * handle_point(r.handle, w0, h0) + (ev.p() - start) } else { ev.p() };
+        // Scale and a resize begun on a still-visible pre-rotation handle apply
+        // the drag distance to the committed frame before snapping.
+        let mut p = if scale_tool || r.from_displayed_box { frame * handle_point(r.handle, w0, h0) + (ev.p() - start) } else { ev.p() };
         let mut guides = Vec::new();
         // The pixel grid: an upright box's dragged sides land on whole pixels (the Scale tool
         // scales by the factor as dragged). Snapping to layers comes after, so it wins on the axes
@@ -902,17 +908,20 @@ impl Session {
         // A factor an instance can't follow (its scale factor would leave 0.001 to 1000) is not
         // applied: the drag keeps the last frame that fit.
         let mut refused = false;
-        let shown = self.preview(|doc, _| {
+        let with_variants = self.ds()?.view.variant_multi_edit;
+        let shown = self.preview_scaled(|doc, _| {
             if !nodes.iter().all(|(id, ..)| crate::cmd::arrange::scale_fits(doc, *id, k.abs())) {
                 refused = true;
                 return Err(crate::error::bad("transform.scale", "past the scale range"));
             }
-            for (id, world, _, _) in &nodes {
+            let ids: Vec<NodeId> = nodes.iter().map(|(id, ..)| *id).collect();
+            let worlds: std::collections::BTreeMap<NodeId, Affine> = nodes.iter().map(|(id, world, ..)| (*id, *world)).collect();
+            crate::cmd::arrange::scale_layers(doc, &ids, k.abs(), with_variants, |doc, id| {
+                let Some(world) = worlds.get(&id) else { return Ok(()) };
                 let c = (inv * *world).as_coeffs();
-                doc.set_world_transform(*id, about * Affine::new([sign * c[0], sign * c[1], sign * c[2], sign * c[3], k * c[4], k * c[5]]))?;
-                crate::cmd::arrange::scale_node(doc, *id, k.abs())?;
-            }
-            Ok(())
+                doc.set_world_transform(id, about * Affine::new([sign * c[0], sign * c[1], sign * c[2], sign * c[3], k * c[4], k * c[5]]))?;
+                Ok(())
+            })
         });
         if refused {
             return Ok(());

@@ -452,7 +452,7 @@ impl eframe::App for WebShell {
             let s = &self.fig.session;
             // `collab.publish` publishes the file in front: bring the chosen one there for it (a
             // recovered file may be behind), then put back the one you had.
-            if let Some((uid, params)) = workspace.step(s.docs.iter().map(|d| d.uid), s.live.iter())
+            if let Some((uid, params)) = workspace.next_publish(s)
                 && let Some(index) = s.docs.iter().position(|d| d.uid == uid)
             {
                 let front = s.active;
@@ -478,7 +478,7 @@ impl eframe::App for WebShell {
         // to draw: the batch is applied by this frame and acknowledged once it is presented, as on
         // the desktop (`apps/figcraft/src/main.rs`). Without this hook the batch sat in its queue
         // and its promise never settled.
-        self.fig.before_input(ctx);
+        self.fig.before_input_with_system_theme(ctx, raw_input.system_theme);
         let events = figcraft_ui_egui::windows::take_input(&mut self.fig, raw_input.viewport_id);
         raw_input.events.extend(events);
         crate::pasted::begin_frame(&mut self.fig, raw_input, ctx);

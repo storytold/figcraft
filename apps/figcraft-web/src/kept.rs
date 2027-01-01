@@ -103,6 +103,7 @@ impl KeptStickerRecents {
 const FOLLOW_SPOTLIGHT_KEY: &str = "figcraft.followSpotlight";
 const SHOW_NEW_MASKS_KEY: &str = "figcraft.showNewMasks";
 const IMPORT_AS_GROUPS_KEY: &str = "figcraft.importAssetsAsGroups";
+const IMPORT_AT_ZOOM_KEY: &str = "figcraft.importAssetsAtZoom";
 
 /// The last values read or written by this tab. Saving an unrelated preference must
 /// preserve changes made by another tab.
@@ -110,6 +111,7 @@ pub struct KeptBools {
     follow_spotlight: bool,
     show_new_masks: bool,
     import_assets_as_groups: bool,
+    import_assets_at_zoom: bool,
 }
 
 impl KeptBools {
@@ -117,10 +119,12 @@ impl KeptBools {
         restore_bool(&mut prefs.follow_spotlight, get(FOLLOW_SPOTLIGHT_KEY));
         restore_bool(&mut prefs.show_new_masks, get(SHOW_NEW_MASKS_KEY));
         restore_bool(&mut prefs.import_assets_as_groups, get(IMPORT_AS_GROUPS_KEY));
+        restore_bool(&mut prefs.import_assets_at_zoom, get(IMPORT_AT_ZOOM_KEY));
         Self {
             follow_spotlight: prefs.follow_spotlight,
             show_new_masks: prefs.show_new_masks,
             import_assets_as_groups: prefs.import_assets_as_groups,
+            import_assets_at_zoom: prefs.import_assets_at_zoom,
         }
     }
 
@@ -129,6 +133,7 @@ impl KeptBools {
             (FOLLOW_SPOTLIGHT_KEY, &mut self.follow_spotlight, prefs.follow_spotlight),
             (SHOW_NEW_MASKS_KEY, &mut self.show_new_masks, prefs.show_new_masks),
             (IMPORT_AS_GROUPS_KEY, &mut self.import_assets_as_groups, prefs.import_assets_as_groups),
+            (IMPORT_AT_ZOOM_KEY, &mut self.import_assets_at_zoom, prefs.import_assets_at_zoom),
         ] {
             if *last != value {
                 match set(key, &value.to_string()) {

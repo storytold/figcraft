@@ -1,4 +1,5 @@
 use super::{FigApp, STANDARD, Value, finish, tr};
+use crate::controls::EditorUi as _;
 use base64::Engine as _;
 use figcraft_doc::NodeId;
 use figcraft_engine::{
@@ -226,17 +227,17 @@ pub(crate) fn preferences(app: &mut FigApp, ui: &mut egui::Ui) {
     ui.collapsing(tr("Clipboard images"), |ui| {
         super::appearances::controls(app, ui);
         let saved = path.is_file();
-        ui.label(tr("Pasted layers normally include links to their images. A Figma personal access token with file_content:read permission can recover expired links and fetch source-rendered appearances for adjusted image fills. FigCraft stores the token in your private settings folder."));
-        if ui.button(tr("Access token instructions")).clicked() {
+        ui.caption(tr("Pasted layers normally include links to their images. A Figma personal access token with file_content:read permission can recover expired links and fetch source-rendered appearances for adjusted image fills. FigCraft stores the token in your private settings folder."));
+        if ui.action(tr("Access token instructions")).clicked() {
             app.services.open_url("https://developers.figma.com/docs/rest-api/authentication/#personal-access-tokens");
         }
         let label = tr("Read-only access token");
-        let label_id = ui.label(label).id;
+        let label_id = ui.caption(label).id;
         // The saved credential is never loaded into the widget or exposed to the control channel.
         let field = egui::TextEdit::singleline(&mut app.design_paste.draft).password(true).char_limit(2048);
         ui.add_enabled(!app.control_synthetic, field).labelled_by(label_id);
         ui.horizontal(|ui| {
-            if ui.add_enabled(!app.control_synthetic && !app.design_paste.draft.trim().is_empty(), egui::Button::new(tr("Save token"))).clicked() {
+            if ui.add_enabled(!app.control_synthetic && !app.design_paste.draft.trim().is_empty(), crate::controls::Action::new(tr("Save token"))).clicked() {
                 let token = app.design_paste.draft.trim();
                 if token.bytes().any(|b| !b.is_ascii_graphic()) {
                     app.toast(tr("The access token contains invalid characters."));
@@ -247,7 +248,7 @@ pub(crate) fn preferences(app: &mut FigApp, ui: &mut egui::Ui) {
                     app.toast(tr("The access token could not be saved in the settings folder."));
                 }
             }
-            if saved && ui.add_enabled(!app.control_synthetic, egui::Button::new(tr("Remove token"))).clicked() {
+            if saved && ui.add_enabled(!app.control_synthetic, crate::controls::Action::new(tr("Remove token"))).clicked() {
                 if std::fs::remove_file(&path).is_ok() {
                     app.design_paste.draft.clear();
                     app.toast(tr("Clipboard image access removed."));

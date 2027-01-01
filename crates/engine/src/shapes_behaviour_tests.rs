@@ -508,6 +508,188 @@ fn flatten_keeps_open_paths() {
 }
 
 #[test]
+fn segment_stroke_outline_preserves_the_paint_of_each_edge() {
+    use figcraft_doc::color::{Color, Paint};
+    use figcraft_doc::{SegmentStroke, VectorNetwork};
+    for layer in [false, true] {
+        let mut s = Session::new();
+        let page = s.page().unwrap();
+        let doc = s.doc_mut().unwrap();
+        let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(30.0, 0.0), Point::new(60.0, 0.0)], false);
+        net.segments[0].stroke = Some(SegmentStroke { color: Some(Color::from_hex("00FF00").unwrap()), weight: Some(8.0) });
+        let id = doc.create(page, NodeKind::Vector { network: net.into() }, "Ink", 10.0, 10.0, 60.0, 1.0).unwrap();
+        let n = doc.get_mut(id).unwrap();
+        n.fills.clear();
+        n.strokes = if layer { vec![Paint::solid(Color::BLACK)] } else { Vec::new() };
+        n.stroke.weight = 4.0;
+        let result = ex(&mut s, "vector.outlineStroke", json!({"ids":[id]}));
+        let out = id_of(&result["ids"][0]).unwrap();
+        let n = node(&s, out);
+        assert!(!n.has_visible_stroke());
+        let img = figcraft_render::render_node(s.doc().unwrap(), out, 1.0).unwrap();
+        let mid = |x: usize| {
+            let at = (img.width() as usize * (img.height() as usize / 2) + x) * 4;
+            &img.data()[at..at + 4]
+        };
+        assert_eq!(mid(10), [0, 255, 0, 255]);
+        if layer {
+            assert_eq!(mid(45), [0, 0, 0, 255]);
+        } else {
+            assert_eq!(img.width(), 30);
+        }
+    }
+}
+
+fn filled_segment_stroke(s: &mut Session) -> NodeId {
+    use figcraft_doc::{
+        SegmentStroke, VectorNetwork,
+        color::{Color, Paint},
+    };
+    let page = s.page().unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(0.0, 40.0)], true);
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(Color::BLACK), weight: Some(12.0) });
+    let d = s.doc_mut().unwrap();
+    let id = d.create(page, NodeKind::Vector { network: net.into() }, "Triangle", 0.0, 0.0, 40.0, 40.0).unwrap();
+    let n = d.get_mut(id).unwrap();
+    n.fills = vec![Paint::solid(Color::WHITE)];
+    n.strokes.clear();
+    id
+}
+
+#[test]
+fn segment_stroke_outline_moves_live_stroke_colour_to_the_outline() {
+    use figcraft_doc::color::{Color, Paint};
+    for (filled, field, initial) in
+        [(true, "stroke", "#336699"), (false, "strokes/0/color", "#336699"), (true, "stroke", "#33669900"), (false, "strokes/0/color", "#33669900")]
+    {
+        let mut s = Session::new();
+        let id = filled_segment_stroke(&mut s);
+        let n = s.doc_mut().unwrap().get_mut(id).unwrap();
+        n.strokes = vec![Paint::solid(Color::BLACK)];
+        n.stroke.weight = 8.0;
+        let NodeKind::Vector { network } = &mut n.kind else { panic!("expected a vector") };
+        network.segments[1].stroke = Some(figcraft_doc::SegmentStroke { color: Some(Color::TRANSPARENT), weight: None });
+        if !filled {
+            n.fills.clear();
+        }
+        ex(&mut s, "variable.createCollection", json!({"name":"Theme"}));
+        ex(&mut s, "variable.create", json!({"collection":"Theme","name":"Ink","type":"color","value":initial}));
+        ex(&mut s, "variable.bind", json!({"ids":[id],"field":field,"variable":"Ink"}));
+        if initial.ends_with("00") {
+            assert!(!node(&s, id).has_inherited_stroke_paint());
+        }
+        let result = id_of(&ex(&mut s, "vector.outlineStroke", json!({"ids":[id]}))["ids"][0]).unwrap();
+        ex(&mut s, "variable.set", json!({"variable":"Ink","value":"#54aa55"}));
+        let outline = if filled {
+            let fill = node(&s, id);
+            assert!(!fill.has_visible_stroke(), "a live binding must not recreate the original stroke");
+            *node(&s, result).children.iter().find(|&&child| child != id).unwrap()
+        } else {
+            result
+        };
+        let n = node(&s, outline);
+        assert!(!n.has_visible_stroke());
+        let area = figcraft_geom::Rect::new(0.0, 0.0, 42.0, 42.0);
+        let img = figcraft_render::render_area(s.doc().unwrap(), &[result], area, 1.0).unwrap();
+        let pixel = |x: usize, y: usize| {
+            let at = (img.width() as usize * y + x) * 4;
+            &img.data()[at..at + 4]
+        };
+        assert_eq!(pixel(0, 20), [0x54, 0xaa, 0x55, 255], "the left edge follows Ink");
+        assert_eq!(pixel(20, 0), [0, 0, 0, 255], "the top edge keeps its explicit black");
+        assert_eq!(pixel(21, 21)[3], 0, "the hidden diagonal stays clear outside the fill");
+    }
+}
+
+#[test]
+fn segment_stroke_outline_keeps_variable_modes_and_shadow_bindings_live() {
+    for filled in [true, false] {
+        let mut s = Session::new();
+        let id = filled_segment_stroke(&mut s);
+        if !filled {
+            s.doc_mut().unwrap().get_mut(id).unwrap().fills.clear();
+        }
+        ex(&mut s, "effect.add", json!({"ids":[id], "type":"dropShadow"}));
+        ex(&mut s, "variable.createCollection", json!({"name":"Theme","modes":["Day","Night"]}));
+        for (name, field, day, night) in [("alpha", "opacity", 100, 50), ("offset", "effects/0/offsetY", 2, 6)] {
+            ex(&mut s, "variable.create", json!({"collection":"Theme","name":name,"type":"number","value":day}));
+            ex(&mut s, "variable.set", json!({"variable":name,"mode":"Night","value":night}));
+            ex(&mut s, "variable.bind", json!({"ids":[id],"field":field,"variable":name}));
+        }
+        ex(&mut s, "variable.setMode", json!({"ids":[id],"collection":"Theme","mode":"Night"}));
+        assert_eq!(node(&s, id).opacity, 0.5);
+        let result = id_of(&ex(&mut s, "vector.outlineStroke", json!({"ids":[id]}))["ids"][0]).unwrap();
+        ex(&mut s, "variable.set", json!({"variable":"offset","mode":"Night","value":11}));
+        ex(&mut s, "variable.set", json!({"variable":"alpha","mode":"Night","value":25}));
+        let g = node(&s, result);
+        let figcraft_doc::EffectKind::DropShadow(shadow) = &g.effects[0].kind else { panic!("missing shadow") };
+        assert_eq!((g.opacity, shadow.offset.1), (0.25, 11.0));
+        if filled {
+            assert!(!node(&s, id).bound.contains_key("effects/0/offsetY"));
+        } else {
+            assert!(matches!(g.kind, NodeKind::Vector { .. }));
+            assert!(!s.doc().unwrap().contains(id));
+        }
+    }
+}
+
+#[test]
+fn segment_stroke_outline_keeps_progressive_blur_in_place_on_a_rotated_vector() {
+    use figcraft_doc::{Blur, BlurType, Effect, EffectKind};
+    for filled in [true, false] {
+        let mut s = Session::new();
+        let id = filled_segment_stroke(&mut s);
+        let n = s.doc_mut().unwrap().get_mut(id).unwrap();
+        if !filled {
+            n.fills.clear();
+        }
+        n.transform = figcraft_geom::Affine::translate((32.0, 20.0)) * figcraft_geom::Affine::rotate(0.5);
+        n.effects = vec![Effect { kind: EffectKind::LayerBlur(Blur { blur_type: BlurType::Progressive, ..Default::default() }), visible: true }];
+        let endpoints = |n: &Node| {
+            let EffectKind::LayerBlur(b) = &n.effects[0].kind else { panic!("missing blur") };
+            [b.start, b.end].map(|(x, y)| n.transform * Point::new(x * n.width, y * n.height))
+        };
+        let before = endpoints(n);
+        let result = id_of(&ex(&mut s, "vector.outlineStroke", json!({"ids":[id]}))["ids"][0]).unwrap();
+        for (a, b) in before.into_iter().zip(endpoints(&node(&s, result))) {
+            assert!(a.distance(b) < 1e-8, "{a:?} moved to {b:?}, filled={filled}");
+        }
+    }
+}
+
+#[test]
+fn segment_stroke_outline_leaves_no_second_stroke_on_the_original_fill() {
+    use figcraft_doc::color::{Color, Paint};
+    use figcraft_doc::{SegmentStroke, VectorNetwork};
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let doc = s.doc_mut().unwrap();
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(0.0, 40.0)], true);
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(Color::BLACK), weight: Some(6.0) });
+    let id = doc.create(page, NodeKind::Vector { network: net.into() }, "Filled", 0.0, 0.0, 40.0, 40.0).unwrap();
+    let n = doc.get_mut(id).unwrap();
+    n.fills = vec![Paint::solid(Color::WHITE)];
+    n.strokes.clear();
+    n.opacity = 0.5;
+    n.blend = figcraft_doc::color::BlendMode::Multiply;
+    assert!(n.has_visible_stroke());
+    let out = ex(&mut s, "vector.outlineStroke", json!({"ids":[id]}));
+    let group = id_of(&out["ids"][0]).unwrap();
+    assert_eq!(node(&s, group).children.len(), 2);
+    let g = node(&s, group);
+    assert_eq!((g.opacity, g.blend), (0.5, figcraft_doc::color::BlendMode::Multiply));
+    for &child in &g.children {
+        let n = node(&s, child);
+        assert_eq!((n.opacity, n.blend), (1.0, figcraft_doc::color::BlendMode::PassThrough));
+    }
+    let fill = node(&s, id);
+    assert!(!fill.has_visible_stroke() && !fill.fills.is_empty());
+    s.undo().unwrap();
+    assert!(node(&s, id).has_visible_stroke());
+    assert_eq!(node(&s, id).opacity, 0.5);
+}
+
+#[test]
 fn flatten_and_outline_stroke() {
     // Flatten: one vector layer from the selection, in one step; Alt+Shift+F does it.
     let mut s = Session::new();

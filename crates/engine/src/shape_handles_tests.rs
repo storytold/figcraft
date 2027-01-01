@@ -58,6 +58,46 @@ fn rectangle_corner_handles_round_the_corners() {
 }
 
 #[test]
+fn a_corner_radius_handle_does_not_edit_within_click_slop() {
+    for (zoom, movement) in [(1.0, 0.0), (2.0, 1.0)] {
+        let mut s = Session::new();
+        let id = create(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 200, "height": 120}));
+        let [x, y] = handles(s.doc().unwrap(), &[id], zoom)[0].1;
+        let before = radii(&s, id);
+        let history = s.undo_depth().0;
+        for (kind, px) in [(PointerKind::Down, x), (PointerKind::Move, x + movement), (PointerKind::Up, x + movement)] {
+            s.pointer(&PointerEvent::at(kind, px, y, zoom)).unwrap();
+            assert_eq!(radii(&s, id), before, "a click must not round the corners even in the live preview");
+        }
+        assert_eq!(s.undo_depth().0, history, "a click is not an edit");
+    }
+}
+
+#[test]
+fn returning_a_corner_radius_handle_to_the_press_restores_the_starting_radius() {
+    let mut s = Session::new();
+    let id = create(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 200, "height": 120}));
+    let [x, y] = handles(s.doc().unwrap(), &[id], 1.0)[0].1;
+    let before = radii(&s, id);
+    let history = s.undo_depth().0;
+    s.pointer(&PointerEvent::at(PointerKind::Down, x, y, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, x + 30.0, y + 30.0, 1.0)).unwrap();
+    assert!(radii(&s, id).iter().all(|r| *r > before[0]), "a real drag still rounds the corners");
+    s.pointer(&PointerEvent::at(PointerKind::Move, x, y, 1.0)).unwrap();
+    assert_eq!(radii(&s, id), before, "returning to the press restores the original preview");
+    s.pointer(&PointerEvent::at(PointerKind::Up, x, y, 1.0)).unwrap();
+    assert_eq!(s.undo_depth().0, history, "returning to the start adds no undo step");
+
+    // A release may return to the press without an intervening move at that point.
+    s.pointer(&PointerEvent::at(PointerKind::Down, x, y, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, x + 30.0, y + 30.0, 1.0)).unwrap();
+    assert!(radii(&s, id).iter().all(|r| *r > before[0]));
+    s.pointer(&PointerEvent::at(PointerKind::Up, x, y, 1.0)).unwrap();
+    assert_eq!(radii(&s, id), before, "a release at the press cancels the preview");
+    assert_eq!(s.undo_depth().0, history);
+}
+
+#[test]
 fn polygon_and_star_handles() {
     let mut s = Session::new();
     let star = create(&mut s, "shape.star", json!({"x": 0, "y": 0, "width": 200, "height": 200}));
@@ -307,4 +347,36 @@ fn no_text_size_handle_inside_a_locked_frame() {
     let t = create(&mut s, "text.create", json!({"text": "Hi", "x": 10, "y": 10, "parent": f, "props": {"fontSize": 20}}));
     s.execute("node.set", &json!({"ids": [f], "props": {"locked": true}})).unwrap();
     assert!(handles(s.doc().unwrap(), &[t], 1.0).is_empty(), "the frame's lock covers the text in it");
+}
+
+/// Text imported at a high or low zoom can be under 1 or over 5000: its size handle still follows the pointer.
+#[test]
+fn the_text_size_handle_follows_the_pointer_at_any_size() {
+    let mut s = Session::new();
+    let id = create(&mut s, "text.create", json!({"text": "Hello", "x": 0, "y": 0, "props": {"fontSize": 12, "lineHeight": 16}}));
+    s.execute("text.style", &json!({"id": id, "start": 0, "end": 2, "fontSize": 6})).unwrap();
+    let sizes = |doc: &figcraft_doc::Document| {
+        let NodeKind::Text(t) = &doc.node(id).unwrap().kind else { panic!("text") };
+        std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)).map(|st| st.font_size).collect::<Vec<_>>()
+    };
+    for import_scale in [1.0 / 128.0, 1.0 / 8.0, 1.0, 50.0, 1000.0, 5000.0] {
+        let mut start = s.doc().unwrap().clone();
+        crate::cmd::arrange::scale_node(&mut start, id, import_scale).unwrap();
+        let before = sizes(&start);
+        let bottom = start.world_bounds(id).unwrap().y1;
+        for drag in [0.5, 0.8, 1.5, 3.0] {
+            let mut doc = start.clone();
+            crate::shape_handles::scale_text(&mut doc, id, Point::new(0.0, bottom), Point::new(0.0, bottom * drag), 200.0 / bottom).unwrap();
+            for (now, was) in sizes(&doc).into_iter().zip(&before) {
+                let case = format!("{was} dragged to {drag} times");
+                // The base size lands on a whole size from 1 on, at most half a size away.
+                assert!((now / was - drag).abs() <= 0.5 / before[0].max(1.0) + 1e-9, "{case}: {now}");
+                assert_eq!(now > *was, drag > 1.0, "{case}: {now}");
+            }
+        }
+        // Past the top it stays a size.
+        let mut doc = start.clone();
+        crate::shape_handles::scale_text(&mut doc, id, Point::new(0.0, bottom), Point::new(0.0, -bottom), 200.0 / bottom).unwrap();
+        assert!(sizes(&doc).iter().all(|size| *size > 0.0), "{before:?}: {:?}", sizes(&doc));
+    }
 }

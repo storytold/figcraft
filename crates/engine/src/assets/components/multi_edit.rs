@@ -905,6 +905,28 @@ pub fn variant_counterparts(doc: &Document, id: NodeId) -> Vec<NodeId> {
     }
 }
 
+/// The layers in the other variants of its set that an edit of layer `id` goes over to.
+pub(crate) fn edited_with(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    let twins = || {
+        let variant = owning_component(doc, id).filter(|v| *v != id)?;
+        let path = name_path(doc, variant, id)?;
+        let others = doc.node(variant_set(doc, variant)?)?.children.iter().copied();
+        Some(others.filter(|o| *o != variant && owning_component(doc, *o) == Some(*o)).filter_map(|o| find(doc, o, &path)).collect())
+    };
+    twins().unwrap_or_default()
+}
+
+/// Where the variant that holds `id` is among the variants of its set; `None` outside one.
+pub(crate) fn place_in_set(doc: &Document, id: NodeId) -> Option<usize> {
+    let variant = owning_component(doc, id)?;
+    doc.node(variant_set(doc, variant)?)?.children.iter().position(|v| *v == variant)
+}
+
+/// Where layer `n` is once it moved as another did from `old` to `new`, if that moved.
+pub(crate) fn moved_as(old: &Node, new: &Node, n: &Node) -> Option<Affine> {
+    Move::of(old, new).map(|moved| moved.on(n))
+}
+
 /// The layer at `path` ([`name_path`]) below `root`.
 fn find(doc: &Document, root: NodeId, path: &[(String, usize)]) -> Option<NodeId> {
     path.iter()

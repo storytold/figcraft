@@ -506,10 +506,10 @@ fn selection_overlay(
     sel: &[NodeId],
     zoom: f64,
 ) -> Option<Rect> {
-    // A scale drag can advance several times before its pixels arrive. Draw the frame
+    // A scale or rotation drag can advance several times before its pixels arrive. Draw the frame
     // and handles from the same snapshot as the fill.
     let active_scale = app.session.tool.overlay.scale;
-    let doc = super::scale_handle_doc(app).unwrap_or(doc);
+    let doc = super::displayed_handle_doc(app).unwrap_or(doc);
     let mut size_label = None;
     let (geo, shift, page_shift) = shown_geometry(app, painter, ds, doc, sel);
     let col = geo.col;
@@ -593,7 +593,8 @@ fn selection_overlay(
             painter.circle_filled(c, 5.0, Color32::WHITE);
             painter.circle_stroke(c, 5.0, stroke(col, 1.5));
         }
-        if !measuring && !cropping {
+        // Arc and radius handles are computed from the live document. Wait for that frame too.
+        if !measuring && !cropping && Arc::ptr_eq(doc, &ds.doc) {
             arc_overlay(app, painter, col);
             shape_overlay(app, painter, col);
         }
@@ -682,6 +683,13 @@ fn pen_overlay(app: &FigApp, painter: &egui::Painter, zoom: f64) {
                 painter.add(Shape::line(piece.to_vec(), ink));
             }
         } else {
+            // The segments placed so far, as wide at any zoom: zoomed out, their stroke is too thin
+            // to see (#4285).
+            let placed = app.session.tool.pen.as_ref().map_or(&[][..], |pen| &pen.points);
+            for ((a, _, out), (b, into, _)) in placed.iter().zip(placed.iter().skip(1)) {
+                let points = [*a, *a + *out, *b + *into, *b].map(|p| app.to_screen(p.x, p.y));
+                painter.add(egui::epaint::CubicBezierShape::from_points_stroke(points, false, Color32::TRANSPARENT, stroke(accent(painter), 1.0)));
+            }
             for [x0, y0, x1, y1] in &ov.pen_handles {
                 bezier_handle(painter, app.to_screen(*x0, *y0), app.to_screen(*x1, *y1), 3.5, false);
             }

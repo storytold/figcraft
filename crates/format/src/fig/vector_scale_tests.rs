@@ -2,9 +2,9 @@
 
 use figcraft_doc::{Document, Node, NodeKind, VectorNetwork};
 
-use super::kiwi::Kv;
+use super::kiwi::{Kv, Schema};
 use super::network::{self, Network, Region, Segment, Vertex};
-use super::tests::{arr, at, canvas, e, f, g, node, o, schema, u, xy};
+use super::tests::{SCHEMA, arr, at, canvas, e, f, g, node, o, solid, u, xy};
 
 fn vector_data(radius: f64) -> Kv<'static> {
     o(vec![
@@ -18,6 +18,10 @@ fn vector_data(radius: f64) -> Kv<'static> {
 }
 
 fn source() -> Vec<Kv<'static>> {
+    source_with(vector_data(8.0))
+}
+
+fn source_with(data: Kv<'static>) -> Vec<Kv<'static>> {
     vec![
         node(0, None, "DOCUMENT", "D", vec![]),
         node(1, Some((0, "!")), "CANVAS", "P", vec![]),
@@ -29,7 +33,8 @@ fn source() -> Vec<Kv<'static>> {
             "Triangle",
             vec![
                 ("size", xy(100.0, 100.0)),
-                ("vectorData", vector_data(8.0)),
+                ("vectorData", data),
+                ("strokeWeight", f(2.0)),
                 ("horizontalConstraint", e("SCALE")),
                 ("verticalConstraint", e("SCALE")),
             ],
@@ -52,13 +57,21 @@ fn row(fields: Vec<(&'static str, Kv<'static>)>) -> Kv<'static> {
 }
 
 fn import(nodes: Vec<Kv<'static>>) -> Document {
-    let network = Network {
+    import_with_warnings(nodes).0
+}
+
+fn import_with_warnings(nodes: Vec<Kv<'static>>) -> (Document, Vec<String>) {
+    let mut network = Network {
         vertices: vec![Vertex { style: 1, x: 0.0, y: 0.0 }, Vertex { style: 1, x: 100.0, y: 0.0 }, Vertex { style: 2, x: 0.0, y: 100.0 }],
         segments: (0..3).map(|a| Segment { style: 0, a, b: (a + 1) % 3, ta: (0.0, 0.0), tb: (0.0, 0.0) }).collect(),
         regions: vec![Region { style: 0, non_zero: false, loops: vec![vec![0, 1, 2]] }],
     };
-    let message = o(vec![("nodeChanges", arr(nodes)), ("blobs", arr(vec![o(vec![("bytes", Kv::Bytes(network::encode(&network)))])]))]);
-    super::import(&canvas(&schema(), &message), "Scaled vectors").unwrap().0
+    let blob = |n: &Network| o(vec![("bytes", Kv::Bytes(network::encode(n)))]);
+    let plain = blob(&network);
+    network.segments[0].style = 3;
+    let message = o(vec![("nodeChanges", arr(nodes)), ("blobs", arr(vec![plain, blob(&network)]))]);
+    let schema = Schema::parse(&SCHEMA.replace("StyleId styleIdForFill", "StyleId styleIdForFill, StyleId styleIdForStrokeFill")).unwrap();
+    super::import(&canvas(&schema, &message), "Scaled vectors").unwrap()
 }
 
 fn child<'a>(doc: &'a Document, name: &str) -> &'a Node {
@@ -141,4 +154,79 @@ fn equally_sized_vectors_with_different_scale_factors_do_not_share_radii() {
         assert_vector(child(&doc, "Scaled"), 50.0, 4.0);
         assert_vector(child(&doc, "Resized"), 50.0, 8.0);
     }
+}
+
+fn edge_data(weight: f64, green: bool) -> Kv<'static> {
+    let ink = if green { solid(0.0, 1.0, 0.0) } else { solid(1.0, 0.0, 0.0) };
+    o(vec![
+        ("vectorNetworkBlob", u(1)),
+        ("normalizedSize", xy(100.0, 100.0)),
+        (
+            "styleOverrideTable",
+            arr(vec![
+                o(vec![("styleID", u(1))]),
+                o(vec![("styleID", u(2))]),
+                o(vec![("styleID", u(3)), ("strokeWeight", f(weight)), ("strokePaints", arr(vec![ink]))]),
+            ]),
+        ),
+    ])
+}
+
+#[test]
+fn segment_stroke_names_the_instance_vector_when_the_main_has_no_styled_edges() {
+    for linked in [false, true] {
+        let mut nodes = source();
+        let mut styles = vec![o(vec![("styleID", u(1))]), o(vec![("styleID", u(2))])];
+        if linked {
+            styles.push(o(vec![("styleID", u(3)), ("styleIdForStrokeFill", o(vec![("guid", g(52))]))]));
+        }
+        let data = o(vec![("vectorNetworkBlob", u(1)), ("normalizedSize", xy(100.0, 100.0)), ("styleOverrideTable", arr(styles))]);
+        nodes.push(instance(9, 1, 5, "Copy", 100.0, None, vec![row(vec![("vectorData", data)])]));
+        let (doc, warnings) = import_with_warnings(nodes);
+        assert!(network(child(&doc, "Copy")).segments[0].stroke.is_none());
+        let messages: Vec<_> = warnings.iter().filter(|w| w.contains("vector segments")).collect();
+        let [message] = messages.as_slice() else { panic!("expected one warning, got {warnings:?}") };
+        assert!(message.contains("Triangle") && message.contains("(layer "), "{message}");
+        assert_eq!(message.contains("missing"), !linked, "{message}");
+    }
+}
+
+#[test]
+fn segment_stroke_uses_the_instance_vector_row_even_when_the_topology_matches() {
+    for (derived, plain_main) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut nodes = if plain_main { source() } else { source_with(edge_data(6.0, false)) };
+        let rows = vec![row(vec![("vectorData", edge_data(3.0, true))])];
+        let mut copy = instance(9, 1, 5, "Copy", 200.0, Some(2.0), if derived { vec![] } else { rows.clone() });
+        if derived {
+            let Kv::Object(fields) = &mut copy else { panic!() };
+            fields.push(("derivedSymbolData", arr(rows)));
+        }
+        nodes.push(copy);
+        let (doc, warnings) = import_with_warnings(nodes);
+        assert!(!warnings.iter().any(|w| w.contains("vector segments")), "{warnings:?}");
+        let edge = |name| network(child(&doc, name)).segments[0].stroke;
+        assert_eq!(edge("Main").is_none(), plain_main);
+        let stroke = edge("Copy").unwrap();
+        assert!(stroke.color.unwrap().g > 0.9);
+        assert_eq!(stroke.weight, Some(3.0), "the supplying row is already scaled");
+    }
+}
+
+#[test]
+fn segment_stroke_scales_with_the_row_and_not_the_size_of_the_instance() {
+    let mut nodes = source_with(edge_data(6.0, false));
+    nodes.push(instance(9, 1, 5, "Scaled", 200.0, Some(2.0), vec![]));
+    nodes.push(instance(10, 1, 5, "Resized", 200.0, None, vec![]));
+    nodes.push(node(20, Some((1, "!")), "SYMBOL", "Wrapper", vec![("size", xy(50.0, 50.0))]));
+    let rows = vec![row(vec![("vectorData", edge_data(8.0, true))])];
+    nodes.push(instance(21, 20, 5, "Inner", 50.0, Some(0.5), rows));
+    nodes.push(instance(30, 1, 20, "Outer", 25.0, Some(0.5), vec![]));
+    let doc = import(nodes);
+    let weight = |n| network(n).segments[0].stroke.unwrap().weight.unwrap();
+    assert_eq!(weight(child(&doc, "Main")), 6.0);
+    assert_eq!(child(&doc, "Scaled").stroke.weight, 4.0);
+    assert_eq!(weight(child(&doc, "Scaled")), 12.0);
+    assert_eq!(weight(child(&doc, "Resized")), 6.0);
+    let inner = child(&doc, "Outer");
+    assert_eq!(weight(doc.node(inner.children[0]).unwrap()), 4.0, "outer scale applies to the inner override");
 }

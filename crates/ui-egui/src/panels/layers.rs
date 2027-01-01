@@ -1,5 +1,6 @@
 //! The left panel: file header, File/Assets tabs, pages and the layers tree.
 
+use crate::controls::EditorUi as _;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -90,19 +91,19 @@ pub fn node_icon(doc: &Document, id: NodeId) -> Icon {
     }
 }
 
-/// The slim icon rail at the far left: main menu, File, Assets, Variables. Returns whether one of
-/// its controls has the keyboard.
+/// The slim icon rail at the far left: main menu, File, Assets, Variables, and Preferences at the
+/// bottom. Returns whether one of its controls has the keyboard.
 pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     let t = Tokens::get(ui.ctx());
     let r = ui.max_rect();
     let mut y = r.min.y + 8.0;
-    // Main menu (logo).
+    // Main menu.
     let lr = Rect::from_center_size(pos2(r.center().x, y + 16.0), vec2(36.0, 32.0));
     let lresp = ui.interact(lr, ui.scope_id().with("rail_menu"), Sense::click()).tip(tr("Main menu"));
     if lresp.hovered() || app.ui.main_menu {
         ui.painter().rect_filled(lr, CornerRadius::same(6), t.hover);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(lr.center(), vec2(18.0, 18.0)), Icon::Logo, t.icon);
+    icons::paint(ui.painter(), Rect::from_center_size(lr.center(), Vec2::splat(RAIL_ICON)), Icon::Menu, t.icon);
     let mut focused = lresp.has_focus();
     if lresp.clicked() {
         app.ui.main_menu = !app.ui.main_menu;
@@ -170,6 +171,21 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
         }
         y += 68.0;
     }
+    // Preferences, as at the bottom of the Home sidebar, above the toolbar where it reaches across
+    // the rail (`above_toolbar`). A window too short for it leaves it out.
+    let pr = Rect::from_center_size(pos2(r.center().x, r.max.y - 26.0), vec2(40.0, 36.0));
+    if pr.min.y >= y {
+        let resp = ui.interact(pr, ui.scope_id().with("rail_preferences"), Sense::click()).tip(tr("Preferences"));
+        a11y::toggle(&resp, tr("Preferences"), app.ui.preferences);
+        focused |= resp.has_focus();
+        if app.ui.preferences || resp.hovered() {
+            ui.painter().rect_filled(pr, CornerRadius::same(6), if app.ui.preferences { t.selected_row } else { t.hover });
+        }
+        icons::paint(ui.painter(), Rect::from_center_size(pr.center(), Vec2::splat(RAIL_ICON)), Icon::Adjust, t.icon);
+        if resp.clicked() {
+            app.ui.preferences = !app.ui.preferences;
+        }
+    }
     focused
 }
 
@@ -188,6 +204,8 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     }
     let t = Tokens::get(ui.ctx());
     let full = ui.max_rect();
+    let prev_spacing_y = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
     // Header: file name (or "Assets") + branch menu + collapse.
     let (head, _) = ui.allocate_exact_size(vec2(full.width(), 64.0), Sense::hover());
     // Laid out left to right, mirrored inside the header in a right-to-left window.
@@ -265,17 +283,24 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     match app.ui.left_tab {
         // The browser build has no agent: its tab shows the file.
         LeftTab::File | LeftTab::Agent => {
-            pages(app, ui);
-            layers(app, ui);
+            ui.add_space(crate::widgets::SECTION_PAD);
+            pages(app, ui, prev_spacing_y);
+            layers(app, ui, prev_spacing_y);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        LeftTab::Icons => crate::icons_panel::show(app, ui),
-        // Never chosen in the browser build, which has no icon libraries.
-        #[cfg(target_arch = "wasm32")]
-        LeftTab::Icons => {}
-        LeftTab::Assets => crate::assets_panel::show(app, ui),
-        LeftTab::Plugins => crate::dialogs::plugins_ui::docked(app, ui),
-        LeftTab::Shapes => crate::shapes_panel::show(app, ui),
+        other => {
+            ui.spacing_mut().item_spacing.y = prev_spacing_y;
+            match other {
+                #[cfg(not(target_arch = "wasm32"))]
+                LeftTab::Icons => crate::icons_panel::show(app, ui),
+                // Never chosen in the browser build, which has no icon libraries.
+                #[cfg(target_arch = "wasm32")]
+                LeftTab::Icons => {}
+                LeftTab::Assets => crate::assets_panel::show(app, ui),
+                LeftTab::Plugins => crate::dialogs::plugins_ui::docked(app, ui),
+                LeftTab::Shapes => crate::shapes_panel::show(app, ui),
+                LeftTab::File | LeftTab::Agent => {}
+            }
+        }
     }
 }
 
@@ -390,7 +415,7 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
                 ui.close();
             }
         }
-        ui.separator();
+        ui.rule();
         if on_active_branch {
             if crate::right::menu_item_beside_checks(ui, tr("Review and merge"), "") {
                 chosen = Some(MenuAction::Review);
@@ -400,7 +425,7 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
                 chosen = Some(MenuAction::Archive);
                 ui.close();
             }
-            ui.separator();
+            ui.rule();
         }
         if main_in_window && crate::right::menu_item_beside_checks(ui, tr("Create branch…"), "") {
             chosen = Some(MenuAction::CreateBranch(main_uid, current_branch_id.is_some()));
@@ -450,7 +475,7 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
 
 /// Draw the page list with open/search/add controls, filtering, selection, rename,
 /// reorder/drag and layer drop-to-page; Dev Mode allows opening pages but blocks mutations.
-fn pages(app: &mut FigApp, ui: &mut Ui) {
+fn pages(app: &mut FigApp, ui: &mut Ui, row_spacing_y: f32) {
     let t = Tokens::get(ui.ctx());
     // Dev Mode only inspects: rows open pages, but don't add, rename, reorder, duplicate or delete.
     let dev = app.ui.right_tab == crate::RightTab::Inspect;
@@ -458,14 +483,15 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
         app.ui.rename_page = None;
     }
     let w = ui.available_width();
-    let (hr, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+    let (hr, _) = ui.allocate_exact_size(vec2(w, crate::widgets::SECTION_HEADER_H), Sense::hover());
+    crate::widgets::mark_section_header(ui, hr.max.y);
     let rtl = crate::widgets::rtl(ui);
     let fx = |x: f32| crate::widgets::flip_x(rtl, hr, x);
-    let toggle = crate::widgets::flip_rect(rtl, hr, Rect::from_min_size(hr.min, vec2(w - 40.0, 40.0)));
+    let toggle = crate::widgets::flip_rect(rtl, hr, Rect::from_min_size(hr.min, vec2(w - 40.0, crate::widgets::SECTION_HEADER_H)));
     let tresp = ui.interact(toggle, ui.scope_id().with("pages_toggle"), Sense::click());
     a11y::toggle(&tresp, tr("Pages"), app.ui.pages_open);
     let start = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-    ui.painter().text(pos2(fx(hr.min.x + 16.0), hr.center().y), start, tr("Pages"), semibold(11.0), t.text);
+    ui.painter().text(pos2(fx(hr.min.x + 16.0), hr.center().y - 0.5), start, tr("Pages"), semibold(11.0), t.text);
     if tresp.clicked() {
         app.ui.pages_open = !app.ui.pages_open;
     }
@@ -496,8 +522,10 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
         }
     }
     if !app.ui.pages_open {
+        crate::widgets::section_separator(ui);
         return;
     }
+    ui.add_space(4.0);
     if app.ui.page_search {
         search_field(ui, w, search_id, tr("Search pages"), &mut app.ui.page_filter, &mut app.ui.page_search, sresp.clicked());
     }
@@ -523,6 +551,7 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
     // A long list scrolls in its own area, so the layers keep their room below it.
     let max_h = pages_list_height(app.ui.pages_height, ui.available_height());
     let mut moved = egui::ScrollArea::vertical().id_salt("pages_list").max_height(max_h).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = row_spacing_y;
         for (k, (id, name, divider)) in pages.iter().cloned().enumerate() {
             if filtering && (divider || !name.to_lowercase().contains(&filter)) {
                 continue;
@@ -597,26 +626,26 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 ui.data_mut(|d| d.insert_temp(page_rename_start_id(), true));
             }
             crate::right::context_popup(&resp).show(|ui| {
-                if ui.button(tr("Rename page")).clicked() {
+                if crate::right::menu_item(ui, tr("Rename page"), "") {
                     if !crate::menus::dev_mode_refuses(app, "page.rename") {
                         app.ui.rename_page = Some((id, name.clone()));
                         ui.data_mut(|d| d.insert_temp(page_rename_start_id(), true));
                     }
                     ui.close();
                 }
-                if ui.button(tr("Duplicate page")).clicked() {
+                if crate::right::menu_item(ui, tr("Duplicate page"), "") {
                     if !crate::menus::dev_mode_refuses(app, "page.duplicate") {
                         app.run("page.duplicate", json!({"id": id}));
                     }
                     ui.close();
                 }
                 // Copy link to page (#2379); a divider can't be linked.
-                if !divider && ui.button(tr("Copy link to page")).clicked() {
+                if !divider && crate::right::menu_item(ui, tr("Copy link to page"), "") {
                     crate::menus::copy_link(app, id);
                     ui.close();
                 }
                 // The page the file opens on, for everyone (#1817); a divider can't be one.
-                if !divider && ui.button(tr("Set as opening page")).clicked() {
+                if !divider && crate::right::menu_item(ui, tr("Set as opening page"), "") {
                     if !crate::menus::dev_mode_refuses(app, "page.setOpening") {
                         app.run("page.setOpening", json!({"id": id}));
                     }
@@ -631,7 +660,7 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                     }
                     ui.close();
                 }
-                if ui.button(tr("Delete page")).clicked() {
+                if crate::right::menu_item(ui, tr("Delete page"), "") {
                     if !crate::menus::dev_mode_refuses(app, "page.delete") {
                         delete_page(app, id);
                     }
@@ -691,11 +720,17 @@ pub(crate) fn delete_page(app: &mut FigApp, page: NodeId) {
     }
 }
 
+/// Vertical chrome between the Pages list and the Layers list: the padded `pages_edge` divider band
+/// (`SECTION_PAD_BOTTOM + 4 + 1 + SECTION_PAD`), the `Layers` header (`SECTION_HEADER_H`), and the
+/// `4 pt` gap before the first layer row.
+pub(crate) const PAGES_TO_LAYERS_CHROME: f32 =
+    crate::widgets::SECTION_PAD_BOTTOM + 4.0 + 1.0 + crate::widgets::SECTION_PAD + crate::widgets::SECTION_HEADER_H + 4.0;
+
 /// The pages list's height in a panel with `avail` below the Pages header: the height asked for
 /// (by default 40% of it), at least three rows, and leaving the layers their header and three rows.
 pub(crate) fn pages_list_height(asked: Option<f32>, avail: f32) -> f32 {
     let least = 3.0 * ROW;
-    let most = (avail - 40.0 - 3.0 * ROW).max(least);
+    let most = (avail - PAGES_TO_LAYERS_CHROME - 3.0 * ROW).max(least);
     asked.filter(|h| h.is_finite()).unwrap_or(avail * 0.4).clamp(least, most)
 }
 
@@ -704,7 +739,12 @@ pub(crate) fn pages_list_height(asked: Option<f32>, avail: f32) -> f32 {
 fn pages_edge(app: &mut FigApp, ui: &mut Ui, shown: f32) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (line, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+    // Page rows fill their full 32pt height with no vertical inset, so match the 16pt optical bottom
+    // margin directly (right-panel 36pt rows have 4pt inset + 12pt SECTION_PAD_BOTTOM = 16pt).
+    let above = crate::widgets::SECTION_PAD_BOTTOM + 4.0;
+    let below = crate::widgets::SECTION_PAD;
+    let (band, _) = ui.allocate_exact_size(vec2(w, above + 1.0 + below), Sense::hover());
+    let line = Rect::from_min_size(pos2(band.min.x, band.min.y + above), vec2(w, 1.0));
     let grab = ui.style().interaction.resize_grab_radius_side;
     let id = Id::unique("pages_edge");
     // Not focusable, like the side panels' edges: Tab/F6 must not stop on an unnamed drag handle.
@@ -1457,7 +1497,7 @@ fn paint_row_bg(ui: &Ui, t: &Tokens, rr: Rect, state: [bool; 3], hovered: bool) 
 
 /// Draw the layer tree with search, cached rows, reveal-selection expansion and scrolling,
 /// rename/Tab navigation, selection and drag/drop, sweep toggles and Dev Mode restrictions.
-fn layers(app: &mut FigApp, ui: &mut Ui) {
+fn layers(app: &mut FigApp, ui: &mut Ui, row_spacing_y: f32) {
     let t = Tokens::get(ui.ctx());
     // Dev Mode only inspects: rows select and expand, but don't rename, reorder, hide or lock.
     let dev = app.ui.right_tab == crate::RightTab::Inspect;
@@ -1465,11 +1505,11 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
         app.ui.rename = None;
     }
     let w = ui.available_width();
-    let (hr, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+    let (hr, _) = ui.allocate_exact_size(vec2(w, crate::widgets::SECTION_HEADER_H), Sense::hover());
     let rtl = crate::widgets::rtl(ui);
     let fx = |x: f32| crate::widgets::flip_x(rtl, hr, x);
     let start = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-    ui.painter().text(pos2(fx(hr.min.x + 16.0), hr.center().y), start, tr("Layers"), semibold(11.0), t.text);
+    ui.painter().text(pos2(fx(hr.min.x + 16.0), hr.center().y - 0.5), start, tr("Layers"), semibold(11.0), t.text);
     let sr = Rect::from_center_size(pos2(fx(hr.max.x - 22.0), hr.center().y), vec2(24.0, 24.0));
     let sresp = ui.interact(sr, ui.scope_id().with("layer_search_btn"), Sense::click()).tip(tr("Search layers"));
     if sresp.hovered() || app.ui.layer_search {
@@ -1481,6 +1521,7 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
         app.ui.layer_search = !app.ui.layer_search;
         app.ui.layer_filter.clear();
     }
+    ui.add_space(4.0);
     if app.ui.layer_search {
         search_field(ui, w, search_id, tr("Find layers"), &mut app.ui.layer_filter, &mut app.ui.layer_search, sresp.clicked());
     }
@@ -1544,6 +1585,7 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
     // A mirrored list starts scrolled to its right end, where its rows start (#1904's wide rows);
     // its own scroll state, so switching the UI language doesn't leave it at the left end.
     egui::ScrollArea::both().id_salt(("layer_list", rtl)).auto_shrink([false, false]).stick_to_right(rtl).show_viewport(ui, |ui, viewport| {
+        ui.spacing_mut().item_spacing.y = row_spacing_y;
         let pitch = ROW + ui.spacing().item_spacing.y;
         let top = ui.max_rect().top();
         let left = ui.max_rect().left();
@@ -1560,7 +1602,7 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
                 let hint = if filter.is_empty() { tr("Add a frame (F) or a shape (R) to get started") } else { tr("No matching layers") };
-                ui.add(egui::Label::new(egui::RichText::new(hint).font(regular(11.0)).color(t.text_secondary)).wrap());
+                ui.add(crate::controls::Caption::new(egui::RichText::new(hint).font(regular(11.0)).color(t.text_secondary)).wrap());
             });
         }
         drag_autoscroll(ui, dragging.is_some());

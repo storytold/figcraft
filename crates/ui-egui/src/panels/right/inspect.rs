@@ -1,10 +1,11 @@
+use crate::controls::EditorUi as _;
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::menu::{menu_item, menu_popup, row};
 use super::{
-    Align2, Color32, CornerRadius, Document, ExportFormat, ExportSetting, FigApp, Icon, Id, NodeId, PAD, Paint, Rect, Sense, Stroke, Tip, Tokens, Ui,
-    a11y, icons, pos2, regular, semibold, tr, trf, vec2, widgets,
+    Color32, CornerRadius, Document, ExportFormat, ExportSetting, FigApp, Icon, Id, NodeId, PAD, Paint, Rect, Sense, Stroke, Tip, Tokens, Ui, a11y,
+    icons, pos2, regular, semibold, tr, trf, vec2, widgets,
 };
 
 /// Limit layout work while keeping the original text available to copy.
@@ -18,12 +19,9 @@ fn snippet_preview(text: &str, max_bytes: usize) -> Cow<'_, str> {
 /// One group of inspected properties: label, value (with a swatch for colours) and the style or
 /// variable it comes from. Clicking a row copies its value.
 pub(crate) fn inspect_section(app: &mut FigApp, ui: &mut Ui, s: &figcraft_engine::devinspect::Section) {
-    let t = Tokens::get(ui.ctx());
-    widgets::separator(ui);
-    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-    let rtl = widgets::rtl(ui);
-    let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-    ui.painter().text(pos2(widgets::flip_x(rtl, hr, hr.min.x + PAD), hr.center().y), align, tr(s.title), semibold(11.0), t.text);
+    widgets::section_separator(ui);
+    widgets::section_header(ui, tr(s.title), &[], false);
+    ui.add_space(4.0);
     for p in &s.rows {
         prop_row(app, ui, p);
     }
@@ -105,7 +103,7 @@ const ASSET_THUMB: f32 = 40.0;
 /// export settings.
 fn inspect_assets(app: &mut FigApp, ui: &mut Ui, doc: &Document, assets: &[figcraft_engine::devinspect::Asset]) {
     let t = Tokens::get(ui.ctx());
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     let export_all = [(Icon::Export, tr("Export all"))];
     let all = widgets::section_header(ui, tr("Assets"), if assets.is_empty() { &[] } else { &export_all }, false).is_some();
     if assets.is_empty() {
@@ -333,7 +331,7 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     // A component's (or an instance's main component's) description and documentation link.
     let (description, url) = crate::component_panel::localized_component_docs(&doc, first);
     if !(description.is_empty() && url.is_empty()) {
-        widgets::separator(ui);
+        widgets::section_separator(ui);
         widgets::section_header(ui, tr("Component documentation"), &[], false);
         crate::component_panel::docs_ui(app, ui, &description, &url);
     }
@@ -369,7 +367,7 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     let label = plugin.as_ref().map_or(lang.label(), |(_, label)| label.as_str());
     let played = if plugin.is_none() { crate::dev_mode::playground_section(app, ui, &doc, first, lang) } else { None };
     let generated = plugin.as_ref().and_then(|(id, _)| crate::dev_mode::plugin_code(app, ui.ctx(), first, id));
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     let actions = [(Icon::Export, tr("Copy"))];
     let copy =
         widgets::section_header(ui, tr("Code"), if plugin.is_none() || matches!(generated, Some(Ok(_))) { &actions } else { &[] }, false).is_some();
@@ -425,7 +423,11 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::symmetric(PAD as i8, 6))
                         .show(ui, |ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(message.as_ref()).font(regular(11.0)).color(t.text)).wrap().selectable(false))
+                            ui.add(
+                                crate::controls::Caption::new(egui::RichText::new(message.as_ref()).font(regular(11.0)).color(t.text))
+                                    .wrap()
+                                    .selectable(false),
+                            )
                         })
                         .inner
                 })
@@ -443,16 +445,16 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
         .inner_margin(egui::Margin::same(10))
         .outer_margin(egui::Margin::symmetric(16, 0))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(preview.as_ref()).monospace().color(t.text));
+            ui.add(egui::Label::new(egui::RichText::new(preview.as_ref()).monospace().color(t.text)).selectable(true));
         });
     ui.add_space(8.0);
     let mut copy_clicked = copy;
     let mut export_clicked = false;
     row(ui, 32.0, |ui| {
-        copy_clicked |= ui.button(trf("Copy {value}", &[("value", &label)])).clicked();
+        copy_clicked |= ui.action(trf("Copy {value}", &[("value", &label)])).clicked();
         // Uno code refers to PNG assets: the folder export writes them beside it.
         if exportable {
-            export_clicked = ui.button(tr("Export to folder…")).clicked();
+            export_clicked = ui.action(tr("Export to folder…")).clicked();
         }
     });
     if copy_clicked {

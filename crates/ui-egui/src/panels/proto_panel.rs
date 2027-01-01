@@ -2,6 +2,7 @@
 //! behaviour, overlay settings and prototype settings. Every edit runs a `proto.*` command or
 //! `node.set`.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_color::Paint;
 use figcraft_doc::proto::{
@@ -21,6 +22,8 @@ use crate::proto_editor::{Cx, Slot, set_action};
 use crate::right::{menu_item, menu_popup, row};
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{self, FIELD_H, FieldEdit, Lead, PAD};
+
+mod destinations;
 
 /// The interaction whose editor popover is open in the current window: (layer, index). Each
 /// window has its own, so one window's Prototype panel doesn't close another's editor.
@@ -512,14 +515,6 @@ fn frames_for(doc: &Document, page: NodeId) -> Vec<NodeId> {
     doc.top_frames(page)
 }
 
-/// Destinations for "Navigate to": the top-level frames, then the sections (navigating to a
-/// section shows the frame of it shown last, else its first).
-fn nav_targets(doc: &Document, page: NodeId) -> Vec<NodeId> {
-    let mut v = frames_for(doc, page);
-    v.extend(doc.sections_in(page));
-    v
-}
-
 fn name_of(doc: &Document, id: NodeId) -> String {
     doc.node(id).map(|n| n.name.clone()).unwrap_or_else(|| tr("Missing layer").into())
 }
@@ -528,6 +523,7 @@ fn name_of(doc: &Document, id: NodeId) -> String {
 pub(crate) fn action_summary(doc: &Document, a: &Action) -> String {
     let vars = &doc.variables;
     match a {
+        Action::Navigate { dest, .. } => format!("{} {}", tr(a.label()), destinations::destination_name(doc, *dest)),
         Action::OpenUrl { url, .. } if !url.is_empty() => trf("Open link {url}", &[("url", url)]),
         Action::SetVariable { variable, expr, .. } => {
             let name = vars.get_by_id(variable).map_or(variable.as_str(), |v| v.name.as_str());
@@ -573,7 +569,13 @@ pub(crate) fn action_of(label: &str, doc: &Document, page: NodeId, node: NodeId,
     let cur_dest = cur.and_then(|a| a.dest()).filter(|d| frames.contains(d));
     let frame_dest = cur_dest.or_else(|| frames.iter().copied().find(|f| Some(*f) != own)).or(frames.first().copied());
     Some(match label {
-        "Navigate to" => Action::Navigate { dest: frame_dest?, preserve_scroll: matches!(cur, Some(Action::Navigate { preserve_scroll: true, .. })) },
+        "Navigate to" => {
+            let dest = match cur {
+                Some(Action::Navigate { dest, .. }) if doc.contains(*dest) => *dest,
+                _ => frame_dest.or_else(|| doc.pages.iter().filter(|p| **p != page).find_map(|p| doc.top_frames(*p).first().copied()))?,
+            };
+            Action::Navigate { dest, preserve_scroll: matches!(cur, Some(Action::Navigate { preserve_scroll: true, .. })) }
+        }
         "Change to" => {
             let vs = variants_for(doc, node);
             let mine = figcraft_engine::components::owning_component(doc, node);
@@ -643,7 +645,7 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
     if sel.is_empty() {
         open_editor(ui.ctx(), None);
         flows_overview(app, ui, &doc, page);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
         settings(app, ui, &doc, page);
         return;
     }
@@ -662,7 +664,7 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
     // Flow starting point (top-level frames).
     if doc.top_level_frame(first) == Some(first) {
         flow_section(app, ui, &doc, page, first);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     }
     let mixed = sel.iter().any(|i| doc.node(*i).map(|n| &n.interactions) != Some(&node.interactions));
     if mixed {
@@ -670,7 +672,6 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
     } else {
         interactions(app, ui, &doc, page, &node);
     }
-    widgets::separator(ui);
     scroll_section(app, ui, &doc, &sel, &node);
     crate::proto_media::playback_section(app, ui, &doc, &sel);
 }
@@ -693,7 +694,7 @@ fn mixed_interactions(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeI
         widgets::label(ui, tr("Mixed interactions: click + to replace them"), t.text_secondary);
     });
     row(ui, 28.0, |ui| {
-        if ui.add(egui::Button::new(egui::RichText::new(tr("Remove all")).font(regular(11.0)))).clicked() {
+        if ui.add(crate::controls::Action::new(egui::RichText::new(tr("Remove all")).font(regular(11.0)))).clicked() {
             app.run("proto.interaction.clear", json!({"ids": sel}));
         }
     });
@@ -713,10 +714,14 @@ fn picked_connections(app: &mut FigApp, ui: &mut Ui, doc: &std::sync::Arc<Docume
         return;
     };
     let cur = actions.first().and_then(|a| a.dest()).filter(|c| actions.iter().all(|a| a.dest() == Some(*c)));
-    // Sections take a Navigate to only.
-    let options = if actions.iter().all(|a| matches!(a, Action::Navigate { .. })) { nav_targets(doc, page) } else { frames_for(doc, page) };
-    let text = cur.map(|d| name_of(doc, d)).unwrap_or_else(|| tr("Mixed").into());
-    if let Some(d) = dest_menu(ui, doc, &options, cur, &text, tr("Destination")) {
+    // Only navigation can target sections and frames on other pages.
+    let chosen = if actions.iter().all(|a| matches!(a, Action::Navigate { .. })) {
+        destinations::picker(app, ui, doc, page, cur)
+    } else {
+        let text = cur.map(|d| name_of(doc, d)).unwrap_or_else(|| tr("Mixed").into());
+        dest_menu(ui, doc, &frames_for(doc, page), cur, &text, tr("Destination"))
+    };
+    if let Some(d) = chosen {
         retarget(app, ui.ctx(), doc, picked, d);
     }
 }
@@ -751,7 +756,7 @@ fn flow_row(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId, f: &pro
         let occupied = flows_of(doc, page);
         let mut destinations = visible_flow_frames(app, doc, page).filter(|id| !occupied.iter().any(|flow| flow.start == *id)).peekable();
         if destinations.peek().is_none() {
-            ui.label(tr("No available frames"));
+            ui.caption(tr("No available frames"));
         }
         let to = destinations.find(|id| doc.node(*id).is_some_and(|n| menu_item(ui, &n.name, "")));
         if let Some(to) = to {
@@ -830,13 +835,13 @@ fn settings(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
             if crate::right::menu_check(ui, settings.device == "None", tr("None"), "") {
                 pick = Some("None");
             }
-            ui.separator();
+            ui.rule();
             for d in proto::PrototypeSettings::DEVICES.iter().map(|d| d.name) {
                 if crate::right::menu_check(ui, d == settings.device, d, "") {
                     pick = Some(d);
                 }
             }
-            ui.separator();
+            ui.rule();
             if crate::right::menu_check(ui, settings.device == custom, tr(custom), "") {
                 pick = Some(custom);
             }
@@ -1007,9 +1012,13 @@ fn interactions(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId, nod
         ui.painter().circle_filled(g, 2.0, glyph);
         let tx = body.min.x + 28.0;
         let clip = ui.painter().with_clip_rect(body);
-        clip.text(pos2(tx, body.center().y - 7.0), Align2::LEFT_CENTER, trigger_summary(&it.trigger), semibold(11.0), t.text);
+        let trigger = trigger_summary(&it.trigger);
+        clip.text(pos2(tx, body.center().y - 7.0), Align2::LEFT_CENTER, &trigger, semibold(11.0), t.text);
         let summary = it.actions.iter().map(|a| action_summary(doc, a)).collect::<Vec<_>>().join(", ");
-        clip.text(pos2(tx, body.center().y + 8.0), Align2::LEFT_CENTER, summary, regular(11.0), t.text_secondary);
+        crate::a11y::disclosure(&resp, &format!("{trigger}, {summary}"), active);
+        let shown = widgets::elide(ui, &summary, body.max.x - tx);
+        let resp = if shown != summary { resp.on_hover_text(summary) } else { resp };
+        clip.text(pos2(tx, body.center().y + 8.0), Align2::LEFT_CENTER, shown, regular(11.0), t.text_secondary);
         if resp.clicked() {
             open_editor(ui.ctx(), if active { None } else { Some((id, i)) });
         }
@@ -1127,7 +1136,7 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, doc: &Document, node: NodeId, k: 
             let video = figcraft_engine::cmd::proto_video::has_video(doc, node);
             for (i, l) in TRIGGERS.iter().enumerate().filter(|(i, _)| video || *i < 10) {
                 if i == 4 || i == 5 || i == 9 || i == 10 {
-                    ui.separator();
+                    ui.rule();
                 }
                 if menu_item(ui, tr(l), "") {
                     let next = trigger_of(l, &it.trigger);
@@ -1325,16 +1334,12 @@ fn dest_menu(ui: &mut Ui, doc: &Document, options: &[NodeId], cur: Option<NodeId
 /// editors in `proto_editor`).
 pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId, slot: &Slot, action: &Action) {
     let node = slot.node;
-    let frames = frames_for(doc, page);
     match action {
         Action::Navigate { dest, preserve_scroll } => {
             let (dest, preserve_scroll) = (*dest, *preserve_scroll);
-            let mk = |d| Action::Navigate { dest: d, preserve_scroll };
-            dest_dropdown(
-                app,
-                ui,
-                DestinationPicker { doc, options: &nav_targets(doc, page), current: Some(dest), label: tr("Destination"), make: mk, slot },
-            );
+            if let Some(d) = destinations::picker(app, ui, doc, page, Some(dest)) {
+                set_action(app, slot, Action::Navigate { dest: d, preserve_scroll });
+            }
             row(ui, 28.0, |ui| {
                 if widgets::checkbox(ui, preserve_scroll, tr("Preserve scroll position")) {
                     set_action(app, slot, Action::Navigate { dest, preserve_scroll: !preserve_scroll });
@@ -1344,7 +1349,14 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
         Action::SwapOverlay { dest } => dest_dropdown(
             app,
             ui,
-            DestinationPicker { doc, options: &frames, current: Some(*dest), label: tr("Overlay"), make: |d| Action::SwapOverlay { dest: d }, slot },
+            DestinationPicker {
+                doc,
+                options: &frames_for(doc, page),
+                current: Some(*dest),
+                label: tr("Overlay"),
+                make: |d| Action::SwapOverlay { dest: d },
+                slot,
+            },
         ),
         Action::ChangeTo { dest } => {
             let vs = variants_for(doc, node);
@@ -1408,7 +1420,11 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
         Action::OpenOverlay { dest, position, close_on_outside, background, offset, anchor } => {
             let (dest, position, close_on_outside, background, offset, anchor) = (*dest, *position, *close_on_outside, *background, *offset, *anchor);
             let mk = move |d: NodeId| Action::OpenOverlay { dest: d, position, close_on_outside, background, offset, anchor };
-            dest_dropdown(app, ui, DestinationPicker { doc, options: &frames, current: Some(dest), label: tr("Overlay"), make: mk, slot });
+            dest_dropdown(
+                app,
+                ui,
+                DestinationPicker { doc, options: &frames_for(doc, page), current: Some(dest), label: tr("Overlay"), make: mk, slot },
+            );
             widgets::sublabels(ui, tr("Overlay position"), None);
             row(ui, 32.0, |ui| {
                 let resp = widgets::dropdown(ui, tr(position.label()), ui.available_width(), None);
@@ -1611,7 +1627,7 @@ fn animation_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &In
         menu_popup(&resp).show(|ui| {
             for (i, l) in TRANSITIONS.iter().enumerate() {
                 if i == 3 {
-                    ui.separator();
+                    ui.rule();
                 }
                 if menu_item(ui, tr(l), "") {
                     patch(app, node, k, json!({"transition": transition_of(l, it.transition)}));
@@ -1644,7 +1660,7 @@ fn animation_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &In
             if it.easing.is_spring() {
                 // A spring plays until it settles: its duration follows from its settings.
                 let ms = format!("{:.0} ms", it.easing.seconds(it.duration_ms) * 1000.0);
-                ui.label(egui::RichText::new(ms).font(regular(11.0)).color(t.text_secondary))
+                ui.caption(egui::RichText::new(ms).font(regular(11.0)).color(t.text_secondary))
                     .tip(tr("A spring plays until it settles: its mass, stiffness and damping set how long"));
             } else {
                 timing(app, ui, (node, k, it), "duration", 72.0, |app, ui| {
@@ -1714,7 +1730,7 @@ pub(crate) fn easing_dropdown(ui: &mut Ui, cur: Easing, width: f32, custom: bool
         let customs = [Easing::CUSTOM_BEZIER, Easing::CUSTOM_SPRING];
         for (i, e) in Easing::ALL.iter().chain(customs.iter().filter(|_| custom)).enumerate() {
             if i == 7 || i == Easing::ALL.len() {
-                ui.separator();
+                ui.rule();
             }
             let w = ui.available_width().max(200.0);
             let (r, rr) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
@@ -1829,6 +1845,7 @@ fn scroll_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId],
     if !in_frame && !is_frame {
         return;
     }
+    widgets::section_separator(ui);
     widgets::section_header(ui, tr("Scroll behavior"), &[], false);
     if in_frame {
         row(ui, 32.0, |ui| {

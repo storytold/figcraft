@@ -47,8 +47,11 @@ fn fill_section(c: &[(Role, String, String, Pos2)]) -> (Vec<String>, bool, Pos2)
         c.iter().find(|(r, l, _, _)| *r == Role::Button && l == name).map(|(_, _, _, p)| *p).unwrap_or_else(|| panic!("no {name} button: {c:?}"))
     };
     let (top, bottom) = (button("Add fill"), button("Add stroke"));
-    let mut rows: Vec<(f32, String)> =
-        c.iter().filter(|(r, _, _, p)| *r == Role::TextInput && p.y > top.y && p.y < bottom.y).map(|(_, _, v, p)| (p.y, v.clone())).collect();
+    let mut rows: Vec<(f32, String)> = c
+        .iter()
+        .filter(|(r, _, _, p)| *r == Role::TextInput && p.x > top.x - 220.0 && p.y > top.y && p.y < bottom.y)
+        .map(|(_, _, v, p)| (p.y, v.clone()))
+        .collect();
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
     let note = c.iter().any(|(_, l, v, _)| l == NOTE || v == NOTE);
     (rows.into_iter().map(|(_, v)| v).collect(), note, top)

@@ -1,5 +1,6 @@
 //! The floating bottom toolbar (UI3): tool groups with flyouts, comments, actions.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::ToolId;
 use figcraft_engine::vectoredit::VTool;
@@ -801,7 +802,7 @@ fn pill(ui: &Ui, nav: &mut Nav, canvas: Rect, width: f32, t: &Tokens) -> Rect {
 /// A square tool button: accent when active, tinted on hover; `tip` is its tooltip and name.
 pub(crate) fn tool_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSalt, icon: Icon, active: bool, tip: &str) -> egui::Response {
     let resp = ui.interact(r, ui.scope_id().with(id), Sense::click()).on_hover_ui(|ui| {
-        ui.label(tip);
+        ui.caption(tip);
     });
     a11y::toggle(&resp, tip, active);
     if active {
@@ -855,7 +856,7 @@ fn standing_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSalt, acti
     let stand_clip = Rect::from_min_max(pos2(clip.min.x, top - STAND_UP - 2.5), pos2(clip.max.x, r.max.y + 4.0));
     ui.set_clip_rect(stand_clip);
     let resp = ui.interact(hit, ui.scope_id().with(id), Sense::click_and_drag()).on_hover_ui(|ui| {
-        ui.label(tip);
+        ui.caption(tip);
     });
     let painter = ui.painter().clone();
     ui.set_clip_rect(clip);

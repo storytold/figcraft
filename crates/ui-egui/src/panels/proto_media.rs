@@ -75,7 +75,7 @@ pub(crate) fn playback_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, se
         return;
     }
     let t = Tokens::get(ui.ctx());
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     widgets::section_header(ui, tr("Video playback"), &[], false);
     let options = |id: NodeId, k: usize| match doc.node(id).and_then(|n| n.fills.get(k)).map(|p| &p.kind) {
         Some(figcraft_color::PaintKind::Image(img)) => Some(img.video.clone()),

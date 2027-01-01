@@ -61,7 +61,8 @@ impl Session {
 
     /// Tell the engine the interface's theme (the UI does, every frame). The first time, a new
     /// file nothing was done to yet (the one the app opened with, made before the theme was
-    /// known) takes the theme's page colour; later changes of theme leave existing pages alone.
+    /// known) takes the theme's page colour, and so does a file without page colours of its own that
+    /// the app was started with; later changes of theme leave existing pages alone.
     pub fn set_ui_dark(&mut self, dark: bool) {
         if self.ui_dark.replace(dark).is_some() || !dark {
             return;
@@ -75,7 +76,7 @@ impl Session {
                         && matches!(n.kind, figcraft_doc::NodeKind::Page { background, .. } if background == figcraft_color::Color::DEFAULT_PAGE)
                 })
             });
-            if !(untouched && blank) {
+            if !(untouched && (blank || ds.awaits_theme)) {
                 continue;
             }
             let mut doc = (*ds.doc).clone();

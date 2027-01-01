@@ -78,6 +78,9 @@ fn lines_on_the_area(u: &mut Ui) -> usize {
         .iter()
         .filter(|c| match &c.shape {
             Shape::Path(p) => p.points.len() > 2 && p.stroke.width == 1.5 && p.points.iter().all(|q| square.expand(1.0).contains(*q)),
+            Shape::Mesh(m) => {
+                !m.vertices.is_empty() && m.vertices.iter().all(|v| v.color == egui::Color32::WHITE && square.expand(1.0).contains(v.pos))
+            }
             _ => false,
         })
         .count()
@@ -126,6 +129,20 @@ fn enter_toggles_contrast_twice_without_moving_focus() {
 }
 
 #[test]
+fn contrast_toggle_sits_to_the_right_of_blend_mode_and_details_above_sv_square() {
+    let mut u = picker_on_grey_text(None, None);
+    let all = nodes(&mut u);
+    let blend = all.iter().find(|n| n.label() == Some("Blend mode: Normal")).expect("Blend mode button").bounds().unwrap();
+    let contrast = all.iter().find(|n| n.label() == Some("Contrast")).expect("Contrast toggle").bounds().unwrap();
+    assert!((contrast.y0 - blend.y0).abs() <= 2.0, "Contrast shares the tab row with Blend mode");
+    assert!(contrast.x0 > blend.x0, "Contrast sits to the right of Blend mode");
+    click(&mut u, "Contrast");
+    let sv = u.ctx.read_response(egui::Id::unique("cp_sv")).expect("SV square").rect;
+    let settings = nodes(&mut u).into_iter().find(|n| n.label() == Some("Contrast settings")).expect("Contrast settings button").bounds().unwrap();
+    assert!(settings.y1 <= f64::from(sv.min.y) + 1.0, "Contrast details bar sits above the SV square");
+}
+
+#[test]
 fn tab_reveals_the_contrast_level_at_minimum_height() {
     use crate::component_swap_search_tests::key;
 
@@ -135,32 +152,33 @@ fn tab_reveals_the_contrast_level_at_minimum_height() {
     key(&mut u, egui::Key::Enter);
     assert!(u.app.session.prefs.contrast_open);
 
-    // Tab through the body from its first colour control.
-    u.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("cp_sv")));
-    for _ in 0..24 {
+    // Tab reaches the Contrast settings button and opens the level/category menu.
+    for _ in 0..16 {
         key(&mut u, egui::Key::Tab);
         let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
-        if tree.nodes.iter().any(|(id, n)| *id == tree.focus && n.label() == Some("AAA")) {
+        if tree.nodes.iter().any(|(id, n)| *id == tree.focus && n.label() == Some("Contrast settings")) {
             let id = u.ctx.memory(|m| m.focused()).unwrap();
-            let level = u.ctx.read_response(id).unwrap();
-            assert!(level.interact_rect.contains_rect(level.rect), "the whole focused level must be visible");
+            let settings = u.ctx.read_response(id).unwrap();
+            assert!(settings.interact_rect.contains_rect(settings.rect), "the whole focused settings button must be visible");
             key(&mut u, egui::Key::Enter);
+            click(&mut u, "AAA · Highest (7 : 1)");
             assert!(u.app.session.prefs.contrast_aaa);
             return;
         }
     }
-    panic!("Tab did not reach AAA");
+    panic!("Tab did not reach Contrast settings");
 }
 
 #[test]
 fn grey_text_fails_aa_and_the_level_switches_to_aaa() {
     let mut u = picker_on_grey_text(None, None);
     assert!(contrast_names(&mut u).is_empty(), "the ratio starts hidden");
-    assert!(!nodes(&mut u).iter().any(|n| n.label() == Some("AAA")), "closed, the section has no level choice");
+    assert!(!nodes(&mut u).iter().any(|n| n.label() == Some("Contrast settings")), "closed, the bar has no settings button");
     click(&mut u, "Contrast");
     assert!(u.app.session.prefs.contrast_open, "opening the section is kept in the preferences");
     assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, fails AA"], "#777 on white is just short of 4.5:1");
-    click(&mut u, "AAA");
+    click(&mut u, "Contrast settings");
+    click(&mut u, "AAA · Highest (7 : 1)");
     assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, fails AAA"]);
     assert!(u.app.session.prefs.contrast_aaa, "the level is kept in the preferences");
 }
@@ -170,11 +188,12 @@ fn a_category_picked_by_hand_changes_what_passes() {
     let mut u = picker_on_grey_text(None, None);
     click(&mut u, "Contrast");
     let shows = |u: &mut Ui, text: &str| nodes(u).iter().any(|n| n.label() == Some(text) || n.value() == Some(text));
-    assert!(shows(&mut u, "AA needs 4.5:1"), "normal text by its size");
-    click(&mut u, "Contrast category");
+    click(&mut u, "Contrast settings");
+    assert!(shows(&mut u, "AA · Essential (4.5 : 1)"), "normal text by its size");
     click(&mut u, "Graphics");
     assert_eq!(u.app.session.prefs.contrast_category, Some(figcraft_engine::contrast::Category::Graphics), "kept in the preferences");
-    assert!(shows(&mut u, "AA needs 3:1"), "graphics need less");
+    click(&mut u, "Contrast settings");
+    assert!(shows(&mut u, "AA · Essential (3 : 1)"), "graphics need less");
     assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, passes AA"]);
 }
 

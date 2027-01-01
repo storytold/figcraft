@@ -9,6 +9,9 @@ use figcraft_doc::{Brush, StrokeCap, StrokeJoin, StrokeProps, StrokeRun, VectorN
 use figcraft_geom::kurbo::{self, Affine, BezPath, PathEl, Point, Shape as _, Vec2};
 use figcraft_geom::measure::{SubpathEnds, polylines_with_ends};
 
+mod segments;
+pub(super) use segments::edge_outlines;
+
 /// What a preset does with its shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrushKind {
@@ -132,18 +135,22 @@ pub fn outline(path: &BezPath, width: f64, props: &StrokeProps, brush: &Brush) -
     outline_marked(path, width, props, brush, None)
 }
 
+fn brush_shape(brush: &Brush) -> Option<(BrushKind, BezPath)> {
+    let p = preset(&brush.preset)?;
+    let mut unit = shape(p.id)?;
+    // A reversed stretch brush turns end for end. Scatter copies turn as they are laid.
+    if brush.reversed && p.kind == BrushKind::Stretch {
+        unit.apply_affine(Affine::new([-1.0, 0.0, 0.0, -1.0, 1.0, 0.0]));
+    }
+    Some((p.kind, unit))
+}
+
 /// [`outline`] with the caps and joins of the points `marks` holds: a stretch brush draws a
 /// point's join where it bends there and a point's cap where an open subpath starts or ends on
 /// it; a scatter brush, which has no edges to join, draws the caps only, each a whole disc or
 /// square centred on the end.
 pub(crate) fn outline_marked(path: &BezPath, width: f64, props: &StrokeProps, brush: &Brush, marks: Option<&Marks>) -> Option<BezPath> {
-    let p = preset(&brush.preset)?;
-    let mut unit = shape(p.id)?;
-    // Reversed, a stretch shape is turned end for end (half a turn about its middle), so it runs
-    // from the path's end; scatter copies turn one by one as they are laid.
-    if brush.reversed && p.kind == BrushKind::Stretch {
-        unit.apply_affine(Affine::new([-1.0, 0.0, 0.0, -1.0, 1.0, 0.0]));
-    }
+    let (kind, unit) = brush_shape(brush)?;
     // Each line's own caps and joins (none when `marks` doesn't describe this path).
     let (lines, marked) = match marks {
         Some(m) => {
@@ -157,11 +164,13 @@ pub(crate) fn outline_marked(path: &BezPath, width: f64, props: &StrokeProps, br
     let profile = props.profile().map(|pr| pr.sanitized());
     let scale = |t: f64| width * profile.as_ref().map_or(1.0, |pr| pr.scale_at(t));
     let mut out = BezPath::new();
-    match p.kind {
+    match kind {
         BrushKind::Stretch => {
-            let steps = (MAX_STRETCH_STEPS / lines.len().max(1)).clamp(8, STRETCH_STEPS);
+            let bands = stretch_bands(&unit, lines.len());
             for (k, line) in lines.iter().enumerate() {
-                stretch(&mut out, &unit, line, steps, &scale);
+                for band in &bands {
+                    stretch(&mut out, band, |t| line.at(t), &scale);
+                }
                 if let Some(lm) = marked.get(k) {
                     stretch_joins(&mut out, &unit, line, lm, props.miter_limit.clamp(1.0, 100.0), &scale);
                     for (at_end, cap) in [(false, lm.caps[0]), (true, lm.caps[1])] {
@@ -500,31 +509,46 @@ fn end_cap(
     }
 }
 
-/// `unit` bent along `line` in at most `steps` steps along it: x by length, y across at the scaled
-/// width.
-fn stretch(out: &mut BezPath, unit: &BezPath, line: &Polyline, steps: usize, scale: &dyn Fn(f64) -> f64) {
-    let map = |q: Point| line.at(q.x).map(|(p, n)| p + n * (q.y * scale(q.x)));
+/// Sample the brush once. Each contour is a band along the original run,
+/// even when different lengths of that run are painted in different inks.
+fn stretch_bands(unit: &BezPath, lines: usize) -> Vec<Vec<Point>> {
+    let steps = (MAX_STRETCH_STEPS / lines.max(1)).clamp(8, STRETCH_STEPS);
+    let mut bands = Vec::new();
     let mut last = Point::ZERO;
     kurbo::flatten(unit.iter(), 0.002, |el| match el {
         PathEl::MoveTo(q) => {
             last = q;
-            if let Some(m) = map(q) {
-                out.move_to(m);
-            }
+            bands.push(vec![q]);
         }
         PathEl::LineTo(q) => {
             // Short steps along x so the shape bends with the path.
             let n = (((q.x - last.x).abs() * steps as f64).ceil() as usize).clamp(1, steps);
-            for k in 1..=n {
-                if let Some(m) = map(last.lerp(q, k as f64 / n as f64)) {
-                    out.line_to(m);
-                }
+            if let Some(band) = bands.last_mut() {
+                band.extend((1..=n).map(|k| last.lerp(q, k as f64 / n as f64)));
             }
             last = q;
         }
-        PathEl::ClosePath => out.close_path(),
         _ => {}
     });
+    bands
+}
+
+fn stretch(out: &mut BezPath, band: &[Point], at: impl Fn(f64) -> Option<(Point, Vec2)>, scale: &dyn Fn(f64) -> f64) {
+    let mut mapped = band.iter().filter_map(|q| at(q.x).map(|(p, n)| p + n * (q.y * scale(q.x))));
+    if let Some(start) = mapped.next() {
+        out.move_to(start);
+        out.extend(mapped.map(PathEl::LineTo));
+        out.close_path();
+    }
+}
+
+fn stamp(b: &Brush, i: u64, p: Point, n: Vec2, width: f64, size: f64) -> Affine {
+    let r = |k| rand(b.seed, i, k) * 2.0 - 1.0;
+    let size = size * (1.0 + b.size_jitter * r(0)).max(0.05);
+    let dir = Vec2::new(n.y, -n.x);
+    let angle = dir.atan2() + b.rotation_jitter * std::f64::consts::PI * r(1);
+    let at = p + n * (b.scatter * width * r(2));
+    Affine::translate(at.to_vec2()) * Affine::rotate(angle) * Affine::scale(size)
 }
 
 /// Copies of `unit` along `lines`, `brush.spacing` weights apart, jittered. Reversed, they are laid
@@ -542,13 +566,7 @@ fn scatter(out: &mut BezPath, unit: &BezPath, lines: &[Polyline], width: f64, br
         while s < len {
             let t = 0.5 + sign * (s / len - 0.5);
             if let Some((p, n)) = line.at(t) {
-                let n = n * sign;
-                let r = |k| rand(b.seed, i, k) * 2.0 - 1.0;
-                let size = scale(t) * (1.0 + b.size_jitter * r(0)).max(0.05);
-                let dir = Vec2::new(n.y, -n.x);
-                let angle = dir.atan2() + b.rotation_jitter * std::f64::consts::PI * r(1);
-                let at = p + n * (b.scatter * width * r(2));
-                let xf = Affine::translate(at.to_vec2()) * Affine::rotate(angle) * Affine::scale(size);
+                let xf = stamp(&b, i, p, n * sign, width, scale(t));
                 out.extend(unit.iter().map(|el| xf * el));
             }
             i += 1;

@@ -23,6 +23,7 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) ->
     let [id] = *sel else { return false };
     let Some(source) = doc.node(id).and_then(|n| n.markdown.as_deref()) else { return false };
     widgets::section_header(ui, tr("Markdown"), &[], false);
+    ui.add_space(4.0);
     if focus {
         ui.memory_mut(|m| m.request_focus(field_id(id).with("te")));
     }
@@ -30,6 +31,5 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) ->
     if let Some(new) = widgets::multiline_field(ui, field_id(id), source, tr("# Heading, - list item, ``` code"), rows) {
         app.run("node.set", json!({"id": id, "props": {"markdown": new}}));
     }
-    ui.add_space(8.0);
     true
 }

@@ -169,8 +169,15 @@ room). The files are the ones published **from this computer**: another computer
 know them unless you manage them there with the token. A file published with the server's key has
 no owner token and belongs to the server's operator: it isn't listed. Its operator manages it with
 **Files on a server…** at the top of the list instead: with the server's address and key it lists
-every file the server keeps, and **Remove from server…** on one asks first, then deletes it and its
+every file the server keeps. **Remove from server…** shows the file’s creation time, last change
+and size from that listing. Cancel has keyboard focus. Choosing **Remove** deletes the file and its
 links for everyone (whoever is in it is disconnected). The key stays in that window; it isn't saved.
+
+**Show files** takes a snapshot of activity. **Active sessions only** shows files with at least
+one connected client. The total counts connections across files, so one person in two files
+counts twice. Filtering is local. Choose **Show files** again to refresh. Scripts can filter
+`collab.serverFiles` by a positive `people` count. The window reports `activity.activeFiles`,
+`activity.connections` and `activity.activeOnly` under `online.serverFiles` in `ui.inspect`.
 
 Scripts and agents use `collab.files {refresh?}`, `collab.openFile {file}`,
 `collab.forgetFile {file}` and `collab.manageFile {file, action}` ([MCP](mcp.md#live-sessions)).
@@ -605,6 +612,17 @@ file is used, and when the server stops).
 
 ## Backups
 
+**Before upgrading for per-segment strokes**, keep a complete copy of the
+stopped server's data directory. This version reads existing snapshots and
+logs. A snapshot with no saved edge settings for deleted layers keeps the
+previous format. When Undo needs those settings, the snapshot has a new
+format byte. Older servers skip such files during their directory scan.
+
+To roll back, stop the server, keep the current directory intact and restore
+the pre-upgrade copy with the matching binary. Do not start an older binary
+on the live directory. The backup reflects the time it was taken. Keep the
+newer data and binary together to recover later edits.
+
 [`packaging/server/figcraft-backup.timer`](../packaging/server/figcraft-backup.timer) (installed by
 `install.sh`; `sudo systemctl enable --now figcraft-backup.timer`) does the following every night:
 it checks there is twice the data directory's size free, stops the server for the seconds the copy
@@ -708,8 +726,9 @@ keeps the key for everything else.
 At startup a public server warns in its log when `operator_contact` is empty, when it seems to be
 behind a reverse proxy (a `wss://` `public_url`, or listening on the loopback interface) without
 `trusted_proxy` (every client would then count as the proxy's address, so one person's limits would
-stop everyone), and when `idle_days = 0`. `figcraft-server check` reads the settings without
-starting.
+stop everyone), when `idle_days = 0`, and when `team_files` is set (the [team list](#the-team-list)
+has no accounts, so anyone who reaches the server sees the files shared from it and opens them with
+that access). `figcraft-server check` reads the settings without starting.
 
 ### Threat model
 

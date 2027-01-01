@@ -555,6 +555,10 @@ impl Session {
         if !spec.history || (NOT_EDITS.iter().any(|p| id.starts_with(p)) && !LIBRARY_EDITS.contains(&id)) {
             return Ok(());
         }
+        // Scaling carries its own edit over, as it has to know how all the variants' patterns grow.
+        if id == "transform.scale" {
+            return Ok(());
+        }
         let Some(ds) = self.docs.iter().find(|d| d.uid == *uid) else { return Ok(()) };
         if !ds.view.variant_multi_edit || Arc::ptr_eq(&ds.doc, bdoc) {
             return Ok(());
@@ -659,12 +663,17 @@ impl Session {
     /// auto layout…).
     fn normalize_edit(&mut self, spec: &CommandSpec, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>, result: &mut Value) {
         let Some((bdoc, _, _, uid)) = before else { return };
-        let deletes = spec.id == "edit.delete" || (spec.id == "edit.repeat" && self.last_command.as_ref().is_some_and(|(id, _)| id == "edit.delete"));
+        let effective = match (&self.last_command, spec.id) {
+            (Some((last, _)), "edit.repeat") => last.as_str(),
+            _ => spec.id,
+        };
+        let deletes = effective == "edit.delete";
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == *uid) else { return };
-        // Saving may adopt the chosen filename as the document title, and exiting a version
-        // preview only restores the already-normalised document; normalising either again would
-        // detach it from the saved baseline.
-        if !Arc::ptr_eq(&ds.doc, bdoc) && !matches!(spec.id, "file.save" | "file.saveAs" | "version.exitPreview") {
+        // Saving may adopt the chosen filename as the document title, and version/history
+        // reinstatements (plus `command.batch`, whose steps were already normalised) put back an
+        // already-normalised document; normalising again would diff the restored state against the
+        // replaced document or detach a saved baseline.
+        if !Arc::ptr_eq(&ds.doc, bdoc) && !REINSTATES.contains(&effective) && !matches!(effective, "file.save" | "file.saveAs") {
             normalize(ds.doc_mut(), bdoc);
             if deletes {
                 cmd::edit::report_orphaned_instances(result, bdoc, &ds.doc);
@@ -687,6 +696,9 @@ impl Session {
             return;
         };
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        if !Arc::ptr_eq(&ds.doc, &bdoc) || ds.page != bpage {
+            ds.note_source_change();
+        }
         ds.clean_selection();
         // A command that left the text being edited (deleted it, went to another page): the typing
         // is a step of its own before this one. A group ends it once, at its end.
@@ -697,8 +709,9 @@ impl Session {
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         let edit = !Arc::ptr_eq(&ds.doc, &bdoc) && ds.interaction.is_none();
         ds.revision += 1;
-        // A table cell picked with a click lasts only while the selection stays put.
+        // Some commands assign layers directly instead of calling set_selection.
         if ds.selection != bsel {
+            ds.note_layer_selection_change();
             self.tool.table_pick = Default::default();
         }
         if edit {
