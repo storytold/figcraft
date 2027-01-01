@@ -3,11 +3,11 @@
 //! extend); alias checks; and which scope a bindable property belongs to.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::{
-    CODE_PLATFORMS, Collection, CollectionId, ColorOperand, Document, ModeId, NodeId, NodeKind, NumberCalcOp, NumberOperand, Variable, VariableId,
-    VariableType, VariableValue, Variables, normalize_scopes, scope_known,
+    CODE_PLATFORMS, Collection, CollectionId, ColorOperand, Document, Mode, ModeId, NodeId, NodeKind, NumberCalcOp, NumberOperand, Variable,
+    VariableId, VariableType, VariableValue, Variables, normalize_scopes, scope_known,
 };
 use serde_json::{Value, json};
 
@@ -746,9 +746,36 @@ fn sync_inherited_values(vars: &mut Variables) {
                     .iter()
                     .map(|(m, x)| (m.clone(), own.get(m).filter(|_| v.overrides.contains(m) && modes.contains(m)).unwrap_or(x).clone()))
                     .collect();
+            } else if v.extends.is_none() {
+                let first = modes.iter().find_map(|m| v.values.get(m)).or_else(|| v.values.values().next()).cloned();
+                v.values.retain(|m, _| modes.contains(m));
+                if let Some(f) = first {
+                    for m in &modes {
+                        v.values.entry(m.clone()).or_insert_with(|| f.clone());
+                    }
+                }
+            }
+        }
+        if let Some(c) = vars.collections.iter_mut().find(|c| c.id == cid)
+            && c.modes != parent.modes
+        {
+            c.modes = parent.modes.clone();
+        }
+    }
+}
+
+/// All collections that transitively extend `root`.
+fn descendant_collections(vars: &Variables, root: &CollectionId) -> BTreeSet<CollectionId> {
+    let mut out = BTreeSet::new();
+    let mut queue = vec![root.clone()];
+    while let Some(cur) = queue.pop() {
+        for c in &vars.collections {
+            if c.extends.as_ref() == Some(&cur) && out.insert(c.id.clone()) {
+                queue.push(c.id.clone());
             }
         }
     }
+    out
 }
 
 /// Collects `root` and every transitive inheriting descendant whose `mode` is not overridden.
@@ -825,6 +852,56 @@ fn validate_reset_overrides(cmd: &str, vars: &Variables, var_id: &VariableId, mo
     for m in modes {
         let affected = affected_by_inheritance(&staged, var_id, m);
         validate_affected(cmd, &staged, &affected, m)?;
+    }
+    Ok(())
+}
+
+/// Validates that adding a new mode (copied from `from_mode`, if any) to `collection` does not
+/// introduce a reference loop or unresolvable calculation once extended collections inherit it.
+pub(crate) fn validate_add_mode(cmd: &str, vars: &Variables, collection: &CollectionId, from_mode: Option<&ModeId>) -> Result<()> {
+    let descendants = descendant_collections(vars, collection);
+    if descendants.is_empty() {
+        return Ok(());
+    }
+    let mut staged = vars.clone();
+    let mut new_mode = format!("{collection}/__staged_mode__");
+    while staged.collections.iter().any(|c| c.modes.iter().any(|m| m.id == new_mode))
+        || staged.variables.iter().any(|v| v.values.contains_key(&new_mode) || v.overrides.contains(&new_mode))
+    {
+        new_mode.push('_');
+    }
+    if let Some(c) = staged.collections.iter_mut().find(|c| c.id == *collection) {
+        c.modes.push(Mode { id: new_mode.clone(), name: String::new() });
+    }
+    for v in staged.variables.iter_mut().filter(|v| v.collection == *collection) {
+        if let Some(val) = from_mode.and_then(|f| v.values.get(f)).cloned() {
+            v.values.insert(new_mode.clone(), val);
+        }
+    }
+    sync_inherited_values(&mut staged);
+    let affected: Vec<VariableId> = staged.variables.iter().filter(|v| descendants.contains(&v.collection)).map(|v| v.id.clone()).collect();
+    validate_affected(cmd, &staged, &affected, &new_mode)
+}
+
+/// Validates that changes `after` made to `before` do not introduce a reference loop or
+/// unresolvable calculation once extended collections inherit them.
+pub(crate) fn validate_import_extensions(cmd: &str, before: &Variables, after: &Variables) -> Result<()> {
+    let mut staged = after.clone();
+    sync_inherited_values(&mut staged);
+    let mut by_mode: BTreeMap<ModeId, Vec<VariableId>> = BTreeMap::new();
+    for v in &staged.variables {
+        if staged.collection_by_id(&v.collection).is_none_or(|c| c.extends.is_none()) {
+            continue;
+        }
+        let prev = before.get_by_id(&v.id);
+        for (m, val) in &v.values {
+            if prev.and_then(|p| p.values.get(m)) != Some(val) {
+                by_mode.entry(m.clone()).or_default().push(v.id.clone());
+            }
+        }
+    }
+    for (mode, affected) in by_mode {
+        validate_affected(cmd, &staged, &affected, &mode)?;
     }
     Ok(())
 }

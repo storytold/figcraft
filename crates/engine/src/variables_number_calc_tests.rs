@@ -373,6 +373,94 @@ fn extended_collection_inheritance_and_reset_override_refuse_cycles() {
 }
 
 #[test]
+fn add_mode_and_import_refuse_inherited_calculation_cycles() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Base", "modes": ["M1"]}));
+    let p_id = vid(ex(&mut s, "variable.create", json!({"collection": "Base", "name": "p", "type": "number", "value": 8})));
+    let ext_id = ex(&mut s, "variable.extendCollection", json!({"collection": "Base", "name": "Ext"}))["id"].as_str().unwrap().to_string();
+    let e_id = s.doc().unwrap().variables.variables.iter().find(|v| v.collection == ext_id && v.name == "p").unwrap().id.clone();
+
+    // Valid state: E overrides P in M1 with 20, and P (in Base) is E + 1.
+    ex(&mut s, "variable.set", json!({"variable": e_id, "value": 20}));
+    ex(&mut s, "variable.set", json!({"variable": p_id, "value": {"calc": {"op": "add", "args": [{"variable": e_id}, {"literal": 1}]}}}));
+    let before = json!(s.doc().unwrap().variables);
+
+    // Adding a mode to Base leaves E unoverridden in the new mode, which would inherit E + 1 -> loop.
+    let msg = err(&mut s, "variable.addMode", json!({"collection": "Base", "name": "M2"}));
+    assert!(msg.contains("refer back to itself"), "addMode cycle: {msg}");
+    assert_eq!(json!(s.doc().unwrap().variables), before, "refused addMode left modes and variables untouched");
+
+    // Importing a new mode into Base hits the same path and is refused atomically.
+    let import_json = json!({
+        "variableCollections": {
+            "COL:IMP": {
+                "id": "COL:IMP",
+                "name": "Base",
+                "modes": [{"modeId": "M:1", "name": "M1"}, {"modeId": "M:2", "name": "M2"}],
+                "defaultModeId": "M:1",
+                "variableIds": ["V:IMP"]
+            }
+        },
+        "variables": {
+            "V:IMP": {
+                "id": "V:IMP",
+                "name": "other",
+                "variableCollectionId": "COL:IMP",
+                "resolvedType": "FLOAT",
+                "valuesByMode": {"M:1": 5, "M:2": 6}
+            }
+        }
+    });
+    let msg = err(&mut s, "variable.import", json!({"variables": import_json}));
+    assert!(msg.contains("refer back to itself"), "import add-mode cycle: {msg}");
+    assert_eq!(json!(s.doc().unwrap().variables), before, "refused import left modes and variables untouched");
+
+    // Transitive extension Ext2 -> Ext -> Base also refuses addMode when Ext2 overrides M1.
+    let ext2_id = ex(&mut s, "variable.extendCollection", json!({"collection": ext_id, "name": "Ext2"}))["id"].as_str().unwrap().to_string();
+    let e2_id = s.doc().unwrap().variables.variables.iter().find(|v| v.collection == ext2_id && v.name == "p").unwrap().id.clone();
+    ex(&mut s, "variable.set", json!({"variable": e2_id, "value": 30}));
+    ex(&mut s, "variable.set", json!({"variable": p_id, "value": {"calc": {"op": "add", "args": [{"variable": e2_id}, {"literal": 1}]}}}));
+    let before_t = json!(s.doc().unwrap().variables);
+    let msg = err(&mut s, "variable.addMode", json!({"collection": "Base", "name": "M2"}));
+    assert!(msg.contains("refer back to itself"), "transitive addMode cycle: {msg}");
+    assert_eq!(json!(s.doc().unwrap().variables), before_t, "refused transitive addMode left variables untouched");
+
+    // Safe non-default mode: M2 is plain 10 (no override needed), so duplicating M2 into M3 succeeds.
+    ex(&mut s, "variable.set", json!({"variable": p_id, "value": 10}));
+    ex(&mut s, "variable.addMode", json!({"collection": "Base", "name": "M2"}));
+    ex(&mut s, "variable.set", json!({"variable": e_id, "mode": "M1", "value": 20}));
+    ex(
+        &mut s,
+        "variable.set",
+        json!({"variable": p_id, "mode": "M1", "value": {"calc": {"op": "add", "args": [{"variable": e_id}, {"literal": 1}]}}}),
+    );
+    ex(&mut s, "variable.addMode", json!({"collection": "Base", "name": "M3", "from": "M2"}));
+    assert_eq!(s.doc().unwrap().variables.collection("Base").unwrap().modes.len(), 3);
+    assert_eq!(s.doc().unwrap().variables.collection(&ext_id).unwrap().modes.len(), 3);
+
+    // Duplicating M1 (which holds E + 1) is still refused.
+    let before_m1 = json!(s.doc().unwrap().variables);
+    let msg = err(&mut s, "variable.addMode", json!({"collection": "Base", "name": "M4", "from": "M1"}));
+    assert!(msg.contains("refer back to itself"), "addMode from M1 cycle: {msg}");
+    assert_eq!(json!(s.doc().unwrap().variables), before_m1);
+
+    // Own variable in extended collection: own[M1] reads E.P, Base.P[M2] reads own + 1 (E.P overrides M2).
+    // Adding M4 from M2 copies own[M1] = E.P into own[M4] and inherits Base.P[M2] = own + 1 into E.P[M4] -> loop.
+    let own_id = vid(ex(&mut s, "variable.create", json!({"collection": ext_id, "name": "own", "type": "number", "value": 5})));
+    ex(&mut s, "variable.set", json!({"variable": own_id, "mode": "M1", "value": {"alias": e_id}}));
+    ex(&mut s, "variable.set", json!({"variable": e_id, "mode": "M2", "value": 40}));
+    ex(
+        &mut s,
+        "variable.set",
+        json!({"variable": p_id, "mode": "M2", "value": {"calc": {"op": "add", "args": [{"variable": own_id}, {"literal": 1}]}}}),
+    );
+    let before_own = json!(s.doc().unwrap().variables);
+    let msg = err(&mut s, "variable.addMode", json!({"collection": "Base", "name": "M4", "from": "M2"}));
+    assert!(msg.contains("refer back to itself"), "own-variable addMode cycle: {msg}");
+    assert_eq!(json!(s.doc().unwrap().variables), before_own);
+}
+
+#[test]
 fn all_variable_exports_warn_when_number_calculations_flatten() {
     let mut s = Session::new();
     ex(&mut s, "variable.createCollection", json!({"name": "Radius", "modes": ["Compact", "Comfy"]}));
@@ -453,20 +541,166 @@ fn partial_export_with_external_number_calc_alias_uses_mode_and_warns_consistent
         "{json_warnings:?}"
     );
 
-    // Every other format also warns when a_bad is omitted; formats that flatten external aliases
-    // (dart, uno, dtcg) also warn that a_good was written as a plain number.
+    // Every other format also warns when a_bad is omitted and when a_good is written as a plain number.
     for fmt in ["css", "tailwind", "dart", "uno", "dtcg"] {
         let out = ex(&mut s, "variable.export", json!({"format": fmt, "collections": ["A"]}));
         let warnings = out["warnings"].as_array().unwrap_or_else(|| panic!("{fmt}: expected warnings, got {out}"));
         assert!(warnings.iter().any(|w| w.as_str().unwrap_or("").contains("a_bad")), "{fmt}: expected unresolved warning for a_bad: {warnings:?}");
-        if matches!(fmt, "dart" | "uno" | "dtcg") {
-            assert!(
-                warnings.iter().any(|w| w.as_str().unwrap_or("").contains("a_good") && w.as_str().unwrap_or("").contains("plain number")),
-                "{fmt}: expected flattening warning for a_good: {warnings:?}"
-            );
-        }
+        assert!(
+            warnings.iter().any(|w| w.as_str().unwrap_or("").contains("a_good") && w.as_str().unwrap_or("").contains("plain number")),
+            "{fmt}: expected flattening warning for a_good: {warnings:?}"
+        );
     }
     let dtcg_dark = ex(&mut s, "variable.export", json!({"format": "dtcg", "collections": ["A"], "mode": "Dark"}));
     let dtcg_parsed: Value = serde_json::from_str(dtcg_dark["text"].as_str().unwrap()).unwrap();
     assert_eq!(dtcg_parsed["A"]["a_good"]["$value"]["value"], 24.0, "DTCG Dark resolves a_good to 24");
+}
+
+#[test]
+fn partial_export_resolves_external_calc_aliases_and_mode_specific_failures() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "A", "modes": ["Light", "Dark"]}));
+    ex(&mut s, "variable.createCollection", json!({"name": "B", "modes": ["Default"]}));
+    let a_base =
+        vid(ex(&mut s, "variable.create", json!({"collection": "A", "name": "a_base", "type": "number", "values": {"Light": 10, "Dark": 20}})));
+    let a_div = vid(ex(&mut s, "variable.create", json!({"collection": "A", "name": "a_div", "type": "number", "values": {"Light": 2, "Dark": 0}})));
+    let b_calc = vid(ex(
+        &mut s,
+        "variable.create",
+        json!({
+            "collection": "B",
+            "name": "b_calc",
+            "type": "number",
+            "value": {"calc": {"op": "add", "args": [{"variable": a_base}, {"literal": 4}]}}
+        }),
+    ));
+    let b_mode_bad = vid(ex(
+        &mut s,
+        "variable.create",
+        json!({
+            "collection": "B",
+            "name": "b_mode_bad",
+            "type": "number",
+            "value": {"calc": {"op": "div", "args": [{"literal": 10}, {"variable": a_div}]}}
+        }),
+    ));
+    ex(&mut s, "variable.create", json!({"collection": "A", "name": "a_good", "type": "number", "value": {"alias": b_calc}}));
+    let a_mode_bad =
+        vid(ex(&mut s, "variable.create", json!({"collection": "A", "name": "a_mode_bad", "type": "number", "value": {"alias": b_mode_bad}})));
+    ex(&mut s, "variable.create", json!({"collection": "A", "name": "a_mid", "type": "number", "value": {"alias": a_mode_bad}}));
+
+    // CSS and Tailwind resolve external calc aliases per exported mode, never emit dangling var(),
+    // omit mode-specific failures (and aliases to them) in Dark, and warn consistently.
+    for fmt in ["css", "tailwind"] {
+        let out = ex(&mut s, "variable.export", json!({"format": fmt, "collections": ["A"]}));
+        let text = out["text"].as_str().unwrap();
+        let (light, dark) = text.split_once("[data-a=\"Dark\"]").unwrap();
+        assert!(!text.contains("var(--b_calc)") && !text.contains("var(--b_mode_bad)"), "{fmt}: dangling external var():\n{text}");
+        assert!(!text.contains("var(--a_mode_bad)"), "{fmt}: dangling ref to mode-failing variable:\n{text}");
+        assert!(light.contains("--a_good: 14px;") && dark.contains("--a_good: 24px;"), "{fmt}: a_good per mode:\n{text}");
+        assert!(light.contains("--a_mode_bad: 5px;") && !dark.contains("--a_mode_bad"), "{fmt}: a_mode_bad omitted in Dark:\n{text}");
+        assert!(light.contains("--a_mid: 5px;") && !dark.contains("--a_mid"), "{fmt}: a_mid omitted in Dark:\n{text}");
+        let warnings = out["warnings"].as_array().unwrap_or_else(|| panic!("{fmt}: expected warnings, got {out}"));
+        for name in ["a_good", "a_mode_bad", "a_mid"] {
+            assert!(
+                warnings.iter().any(|w| w.as_str().unwrap_or("").contains(name) && w.as_str().unwrap_or("").contains("plain number")),
+                "{fmt}: missing flattening warning for {name}: {warnings:?}"
+            );
+        }
+        for name in ["a_mode_bad", "a_mid"] {
+            assert!(
+                warnings.iter().any(|w| w.as_str().unwrap_or("").contains(name) && w.as_str().unwrap_or("").contains("left out")),
+                "{fmt}: missing unresolved warning for {name}: {warnings:?}"
+            );
+        }
+    }
+
+    // JSON partial export matches: a_mode_bad and a_mid resolve to 5 in Light and are omitted in Dark.
+    let json_out = ex(&mut s, "variable.export", json!({"format": "json", "collections": ["A"]}));
+    let parsed: Value = serde_json::from_str(json_out["text"].as_str().unwrap()).unwrap();
+    let coll_a = parsed["meta"]["variableCollections"].as_object().unwrap().values().find(|c| c["name"] == "A").unwrap();
+    let light_id = coll_a["modes"].as_array().unwrap().iter().find(|m| m["name"] == "Light").unwrap()["modeId"].as_str().unwrap();
+    let dark_id = coll_a["modes"].as_array().unwrap().iter().find(|m| m["name"] == "Dark").unwrap()["modeId"].as_str().unwrap();
+    let vars_obj = parsed["meta"]["variables"].as_object().unwrap();
+    for name in ["a_mode_bad", "a_mid"] {
+        let v = vars_obj.values().find(|v| v["name"] == name).unwrap();
+        assert_eq!(v["valuesByMode"][light_id], json!(5.0), "json {name} Light: {v}");
+        assert!(v["valuesByMode"].get(dark_id).is_none(), "json {name} Dark must be omitted: {v}");
+    }
+    let jw = json_out["warnings"].as_array().unwrap();
+    assert!(jw.iter().any(|w| w.as_str().unwrap_or("").contains("a_mid") && w.as_str().unwrap_or("").contains("left out")), "{jw:?}");
+
+    // Dart, Uno, and DTCG also warn on the mode-specific failure (and flatten a_good).
+    for fmt in ["dart", "uno", "dtcg"] {
+        let out = ex(&mut s, "variable.export", json!({"format": fmt, "collections": ["A"]}));
+        let warnings = out["warnings"].as_array().unwrap_or_else(|| panic!("{fmt}: expected warnings, got {out}"));
+        assert!(
+            warnings.iter().any(|w| w.as_str().unwrap_or("").contains("a_good") && w.as_str().unwrap_or("").contains("plain number")),
+            "{fmt}: {warnings:?}"
+        );
+        for name in ["a_mode_bad", "a_mid"] {
+            assert!(warnings.iter().any(|w| w.as_str().unwrap_or("").contains(name)), "{fmt}: missing warning for {name}: {warnings:?}");
+        }
+    }
+    let dtcg_out = ex(&mut s, "variable.export", json!({"format": "dtcg", "collections": ["A"]}));
+    let dtcg: Value = serde_json::from_str(dtcg_out["text"].as_str().unwrap()).unwrap();
+    let ext_key = figcraft_format::dtcg::EXTENSION;
+    assert_eq!(dtcg["A"]["a_mid"]["$value"]["value"], 5.0);
+    assert!(dtcg["A"]["a_mid"]["$extensions"][ext_key]["modes"].get("Dark").is_none(), "dtcg a_mid Dark must be omitted: {dtcg}");
+    let dtcg_dark = ex(&mut s, "variable.export", json!({"format": "dtcg", "collections": ["A"], "mode": "Dark"}));
+    let dtcg_dark_parsed: Value = serde_json::from_str(dtcg_dark["text"].as_str().unwrap()).unwrap();
+    assert!(dtcg_dark_parsed["A"].get("a_mode_bad").is_none() && dtcg_dark_parsed["A"].get("a_mid").is_none(), "{dtcg_dark_parsed}");
+}
+
+#[test]
+fn plain_long_alias_chain_and_plain_external_alias_export_without_calc_regressions() {
+    // 1. A 34-hop plain alias chain (no calculations) stays preserved in json and css exports.
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Chain", "modes": ["M"]}));
+    let mut prev = vid(ex(&mut s, "variable.create", json!({"collection": "Chain", "name": "n0", "type": "number", "value": 42})));
+    for i in 1..=34 {
+        prev =
+            vid(ex(&mut s, "variable.create", json!({"collection": "Chain", "name": format!("n{i}"), "type": "number", "value": {"alias": prev}})));
+    }
+    let json_out = ex(&mut s, "variable.export", json!({"format": "json"}));
+    let parsed: Value = serde_json::from_str(json_out["text"].as_str().unwrap()).unwrap();
+    let tail = parsed["meta"]["variables"].as_object().unwrap().values().find(|v| v["name"] == "n34").unwrap();
+    let tail_val = tail["valuesByMode"].as_object().unwrap().values().next().unwrap();
+    assert_eq!(tail_val["type"], "VARIABLE_ALIAS", "34-hop plain alias chain preserved in json: {tail}");
+    let css_text = ex(&mut s, "variable.export", json!({"format": "css"}))["text"].as_str().unwrap().to_string();
+    assert!(css_text.contains("--n34: var(--n33);"), "34-hop plain alias chain preserved in css:\n{css_text}");
+
+    // 2. A plain external alias (no calculations) in partial export resolves per mode in css/json/dtcg
+    // without emitting a calculation-flattening warning.
+    let mut t = Session::new();
+    ex(&mut t, "variable.createCollection", json!({"name": "A", "modes": ["Light", "Dark"]}));
+    ex(&mut t, "variable.createCollection", json!({"name": "B", "modes": ["Default"]}));
+    let a_base =
+        vid(ex(&mut t, "variable.create", json!({"collection": "A", "name": "a_base", "type": "number", "values": {"Light": 10, "Dark": 20}})));
+    let b_plain = vid(ex(&mut t, "variable.create", json!({"collection": "B", "name": "b_plain", "type": "number", "value": {"alias": a_base}})));
+    ex(&mut t, "variable.create", json!({"collection": "A", "name": "a_plain", "type": "number", "value": {"alias": b_plain}}));
+
+    let css_out = ex(&mut t, "variable.export", json!({"format": "css", "collections": ["A"]}));
+    let css_t = css_out["text"].as_str().unwrap();
+    let (light, dark) = css_t.split_once("[data-a=\"Dark\"]").unwrap();
+    assert!(!css_t.contains("var(--b_plain)"), "no dangling external var() in css:\n{css_t}");
+    assert!(light.contains("--a_plain: 10px;") && dark.contains("--a_plain: 20px;"), "plain external alias resolved per mode in css:\n{css_t}");
+    assert!(css_out.get("warnings").is_none(), "no calc warning for plain external alias in css: {css_out}");
+
+    let json_out = ex(&mut t, "variable.export", json!({"format": "json", "collections": ["A"]}));
+    let jp: Value = serde_json::from_str(json_out["text"].as_str().unwrap()).unwrap();
+    let coll_a = jp["meta"]["variableCollections"].as_object().unwrap().values().find(|c| c["name"] == "A").unwrap();
+    let light_id = coll_a["modes"].as_array().unwrap().iter().find(|m| m["name"] == "Light").unwrap()["modeId"].as_str().unwrap();
+    let dark_id = coll_a["modes"].as_array().unwrap().iter().find(|m| m["name"] == "Dark").unwrap()["modeId"].as_str().unwrap();
+    let a_plain_v = jp["meta"]["variables"].as_object().unwrap().values().find(|v| v["name"] == "a_plain").unwrap();
+    assert_eq!(a_plain_v["valuesByMode"][light_id], json!(10.0));
+    assert_eq!(a_plain_v["valuesByMode"][dark_id], json!(20.0));
+    assert!(json_out.get("warnings").is_none(), "no calc warning for plain external alias in json: {json_out}");
+
+    let dtcg_out = ex(&mut t, "variable.export", json!({"format": "dtcg", "collections": ["A"]}));
+    let dp: Value = serde_json::from_str(dtcg_out["text"].as_str().unwrap()).unwrap();
+    let ext_key = figcraft_format::dtcg::EXTENSION;
+    assert_eq!(dp["A"]["a_plain"]["$value"]["value"], 10.0);
+    assert_eq!(dp["A"]["a_plain"]["$extensions"][ext_key]["modes"]["Dark"]["value"], 20.0);
+    assert!(dtcg_out.get("warnings").is_none(), "no calc warning for plain external alias in dtcg: {dtcg_out}");
 }

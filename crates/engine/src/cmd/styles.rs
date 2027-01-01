@@ -156,14 +156,18 @@ pub fn specs() -> Vec<CommandSpec> {
             let doc = s.doc_mut()?;
             let cid = doc.variables.collections.iter().find(|x| x.id == c || x.name == c).map(|x| x.id.clone()).ok_or_else(missing)?;
             super::variables::check_modes_editable(doc, "variable.addMode", &cid)?;
+            let first = {
+                let coll = doc.variables.collections.iter().find(|x| x.id == cid).ok_or_else(missing)?;
+                match string(p, "from") {
+                    Some(f) => Some(coll.find_mode(&f).map(|m| m.id.clone()).ok_or_else(|| bad("variable.addMode", format!("no mode `{f}`")))?),
+                    None => coll.modes.first().map(|m| m.id.clone()),
+                }
+            };
+            super::variables::validate_add_mode("variable.addMode", &doc.variables, &cid, first.as_ref())?;
             // A fresh id (modes can be deleted, so the count alone may repeat one; in a live
             // session it comes from this client's id space).
             let mid = doc.new_mode_id(&cid).ok_or_else(missing)?;
             let coll = doc.variables.collections.iter_mut().find(|x| x.id == cid).ok_or_else(missing)?;
-            let first = match string(p, "from") {
-                Some(f) => Some(coll.find_mode(&f).map(|m| m.id.clone()).ok_or_else(|| bad("variable.addMode", format!("no mode `{f}`")))?),
-                None => coll.modes.first().map(|m| m.id.clone()),
-            };
             coll.modes.push(Mode { id: mid.clone(), name });
             // New mode starts with the default mode's values (a duplicate with its source's).
             for v in doc.variables.variables.iter_mut().filter(|v| v.collection == cid) {

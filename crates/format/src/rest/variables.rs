@@ -77,7 +77,6 @@ pub(super) fn value(kind: VariableType, v: &Value) -> Option<VariableValue> {
 pub fn export(vars: &Variables, collections: &[&Collection]) -> Value {
     let ids: BTreeSet<&str> = collections.iter().map(|c| c.id.as_str()).collect();
     let members: Vec<&Variable> = vars.variables.iter().filter(|v| ids.contains(v.collection.as_str()) && v.kind != VariableType::Easing).collect();
-    let exported: BTreeSet<&str> = members.iter().map(|v| v.id.as_str()).collect();
     let mut colls = Map::new();
     for c in collections {
         let modes: Vec<Value> = c.modes.iter().map(|m| json!({"modeId": m.id, "name": m.name})).collect();
@@ -93,19 +92,7 @@ pub fn export(vars: &Variables, collections: &[&Collection]) -> Value {
     for v in members {
         let mut values = Map::new();
         for (mode, val) in &v.values {
-            let val = match val {
-                VariableValue::Alias(a) if !exported.contains(a.as_str()) => {
-                    let modes = BTreeMap::from([(v.collection.clone(), mode.clone())]);
-                    match vars.resolve(&v.id, &modes) {
-                        Some(r) => r,
-                        None => continue,
-                    }
-                }
-                other => match flattener.value(v, mode, other) {
-                    Some(flat) => flat,
-                    None => continue,
-                },
-            };
+            let Some(val) = flattener.value_exported(v, mode, val, &ids) else { continue };
             values.insert(mode.clone(), raw(&val));
         }
         let kind = match v.kind {

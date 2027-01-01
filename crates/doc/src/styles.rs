@@ -577,7 +577,14 @@ impl Variables {
         let mut out = BTreeSet::new();
         for var in &self.variables {
             let Some(coll) = self.collection_by_id(&var.collection) else { continue };
-            if coll.modes.iter().any(|m| var.value_or_first(&m.id).is_some_and(|v| self.flattened(var, &m.id, v).is_none())) {
+            if coll.modes.iter().any(|m| {
+                var.value_or_first(&m.id).is_some_and(|v| {
+                    v.type_of().is_none() && {
+                        let modes = BTreeMap::from([(var.collection.clone(), m.id.clone())]);
+                        self.reaches_calc(v, &modes).0 && self.resolve(&var.id, &modes).is_none()
+                    }
+                })
+            }) {
                 out.insert(var.id.as_str());
             }
         }
@@ -706,16 +713,31 @@ pub struct Flattener<'v> {
 }
 
 impl Flattener<'_> {
-    /// `val`, a value of `var` in `mode`, as [`Variables::flattened`] writes it, and an alias that
-    /// leads to a calculation some mode leaves out also as the value it shows here: a reference to
-    /// it would read nothing whenever that mode applies. None: it shows nothing in this mode.
-    pub fn value(&self, var: &Variable, mode: &str, val: &VariableValue) -> Option<VariableValue> {
+    fn value_with(&self, var: &Variable, mode: &str, val: &VariableValue, exported: Option<&BTreeSet<&str>>) -> Option<VariableValue> {
         match self.vars.flattened(var, mode, val)? {
-            VariableValue::Alias(target) if self.unreferenceable.contains(target.as_str()) => {
+            VariableValue::Alias(target)
+                if self.unreferenceable.contains(var.id.as_str())
+                    || self.unreferenceable.contains(target.as_str())
+                    || exported.is_some_and(|cols| self.vars.get_by_id(&target).is_none_or(|t| !cols.contains(t.collection.as_str()))) =>
+            {
                 self.vars.resolve(&var.id, &BTreeMap::from([(var.collection.clone(), mode.to_string())]))
             }
             other => Some(other),
         }
+    }
+
+    /// `val`, a value of `var` in `mode`, as [`Variables::flattened`] writes it, and an alias that
+    /// leads to a calculation some mode leaves out also as the value it shows here: a reference to
+    /// it would read nothing whenever that mode applies. None: it shows nothing in this mode.
+    pub fn value(&self, var: &Variable, mode: &str, val: &VariableValue) -> Option<VariableValue> {
+        self.value_with(var, mode, val, None)
+    }
+
+    /// Like [`Self::value`], for an export that only includes `exported` collection ids: an alias
+    /// pointing outside `exported` is flattened to its resolved value in `mode` so the export
+    /// never writes a dangling reference.
+    pub fn value_exported(&self, var: &Variable, mode: &str, val: &VariableValue, exported: &BTreeSet<&str>) -> Option<VariableValue> {
+        self.value_with(var, mode, val, Some(exported))
     }
 }
 

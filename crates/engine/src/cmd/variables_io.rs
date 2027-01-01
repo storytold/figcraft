@@ -82,11 +82,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     // `dtcg` and `uno` already emit their own calculation warnings; the other formats omit
     // unresolved values or flatten number calculations quietly unless we warn here.
     if !matches!(format.as_str(), "dtcg" | "uno") {
-        let exported_ids: BTreeSet<&str> = colls
-            .iter()
-            .flat_map(|c| doc.variables.variables.iter().filter(move |v| v.collection == c.id && v.kind != figcraft_doc::VariableType::Easing))
-            .map(|v| v.id.as_str())
-            .collect();
+        let exported_colls: BTreeSet<&str> = colls.iter().map(|c| c.id.as_str()).collect();
         let flattener = doc.variables.flattener();
         for c in &colls {
             for v in doc.variables.variables.iter().filter(|v| v.collection == c.id && v.kind != figcraft_doc::VariableType::Easing) {
@@ -100,11 +96,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
                         continue;
                     }
                     let resolved = match format.as_str() {
-                        "json" => match val {
-                            VariableValue::Alias(a) if !exported_ids.contains(a.as_str()) => doc.variables.resolve(&v.id, &modes),
-                            other => flattener.value(v, &m.id, other),
-                        },
-                        "css" | "tailwind" => flattener.value(v, &m.id, val),
+                        "json" | "css" | "tailwind" => flattener.value_exported(v, &m.id, val, &exported_colls),
                         "dart" => doc.variables.resolve(&v.id, &modes),
                         _ => None,
                     };
@@ -252,6 +244,7 @@ fn css_safe(text: &str) -> String {
 fn css(doc: &Document, colls: &[&Collection], tailwind: bool) -> String {
     let vars = &doc.variables;
     let flattener = vars.flattener();
+    let exported_colls: BTreeSet<&str> = colls.iter().map(|c| c.id.as_str()).collect();
     // Tailwind theme names, unique per file and the same ones page code reads.
     let theme = crate::tailwind::Theme::new(doc);
     // CSS names, unique per file and the same ones generated code reads.
@@ -274,9 +267,10 @@ fn css(doc: &Document, colls: &[&Collection], tailwind: bool) -> String {
             out.push_str(&format!("/* {} · {} */\n{sel} {{\n", css_safe(&c.name), css_safe(&m.name)));
             for v in vars.variables.iter().filter(|v| v.collection == c.id) {
                 // A calculation is written as the colour it resolves to in this mode (no color-mix()
-                // or relative-colour output), and so is an alias to one some mode leaves out:
-                // `var()` of a property no block defines would invalidate whatever reads it.
-                let flat = v.values.get(&m.id).and_then(|x| flattener.value(v, &m.id, x));
+                // or relative-colour output), and so is an alias to one some mode leaves out or to
+                // a variable outside the exported collections: `var()` of a property no block
+                // defines would invalidate whatever reads it.
+                let flat = v.values.get(&m.id).and_then(|x| flattener.value_exported(v, &m.id, x, &exported_colls));
                 let value = match flat.as_ref() {
                     Some(VariableValue::Color(col)) => col.to_css(),
                     Some(VariableValue::Number(x)) if roles.role(v) == crate::token_roles::NumberRole::Unitless => trim_num(*x),
@@ -614,6 +608,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         figcraft_format::rest::read_variables(&v)
     };
     let (src, mut warnings) = read.ok_or_else(|| bad(cmd, "not a variables JSON or design tokens file"))?;
+    let before_vars = doc.variables.collections.iter().any(|c| c.extends.is_some()).then(|| doc.variables.clone());
     // Imported collection → (this file's collection, imported mode → its mode).
     let mut colls: BTreeMap<CollectionId, (CollectionId, BTreeMap<ModeId, ModeId>)> = BTreeMap::new();
     let mut added_colls = 0usize;
@@ -741,6 +736,12 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 slot.values.entry(m).or_insert_with(|| first.clone());
             }
         }
+    }
+    if let Some(before) = before_vars
+        && let Err(e) = super::variables::validate_import_extensions(cmd, &before, &doc.variables)
+    {
+        doc.variables = before;
+        return Err(e);
     }
     let (styles_added, styles_updated) = match v.get("textStyles").filter(|_| !tokens && target.is_none()) {
         Some(entries) => import_text_styles(doc, entries, &ids, &mut warnings),
