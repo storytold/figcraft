@@ -547,6 +547,34 @@ fn a_background_copy_that_failed_is_tried_again_without_another_edit() {
 }
 
 #[test]
+fn a_document_too_large_to_be_opened_again_is_not_copied_again_until_it_changes_and_is_told_once() {
+    let root = root("too-large");
+    let mut s = edited();
+    let mut r = Recovery::start(&root).unwrap();
+    r.hold_up_to(|_, _| 100);
+    r.write(&s, true);
+    assert_eq!((r.take_uncopied(&s).len(), copy_count(&root)), (1, 0));
+    // The same revision would fail again: nothing is written or waited for. A quit still asks.
+    r.hold_up_to(figcraft_format::document_limit);
+    assert_eq!(r.tick(&s, 0.0), None);
+    assert!(!r.keep_all(&s) && copy_count(&root) == 0);
+    // An edit makes another try, and a second failure isn't told again.
+    let shape = json!({"x": 0, "y": 0, "width": 4, "height": 4});
+    r.hold_up_to(|_, _| 100);
+    s.execute("shape.rectangle", &shape).unwrap();
+    assert!(!r.keep_all(&s) && r.take_uncopied(&s).is_empty());
+    r.hold_up_to(figcraft_format::document_limit);
+    s.execute("shape.rectangle", &shape).unwrap();
+    assert!(r.keep_all(&s) && copy_count(&root) == 1);
+    // Once a copy was made, a document that no longer has one is told again.
+    r.hold_up_to(|_, _| 100);
+    s.execute("shape.rectangle", &shape).unwrap();
+    assert!(!r.keep_all(&s) && r.take_uncopied(&s).len() == 1);
+    r.finish();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_copy_made_while_a_version_is_previewed_is_of_the_file_not_the_version() {
     let root = root("preview");
     let mut s = edited();

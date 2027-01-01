@@ -192,7 +192,11 @@ impl eframe::App for App {
         // logic-only tick leaves `ctx.input(i.time)` stale.
         if let Some(wait) = with_app(|fig| {
             let now = fig.now_secs();
-            recovery::lock(&self.recovery).as_mut().and_then(|r| r.tick(&fig.session, now))
+            let (wait, uncopied) = recovery::lock(&self.recovery).as_mut().map(|r| (r.tick(&fig.session, now), r.take_uncopied(&fig.session)))?;
+            for name in uncopied {
+                fig.note_uncopied(&name);
+            }
+            wait
         })
         .flatten()
         {

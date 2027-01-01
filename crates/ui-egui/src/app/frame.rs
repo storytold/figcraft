@@ -245,6 +245,14 @@ impl FigApp {
         self.toast(i18n::trn("Reopened {n} unsaved files from the app's last run: save them to keep them", n, &[]));
     }
 
+    /// Say that the unsaved changes of document `name` have no recovery copy, and why.
+    pub fn note_uncopied(&mut self, name: &str) {
+        self.toast(i18n::trf(
+            "{name} is too large to be opened again: FigCraft can't save it or keep a recovery copy of its changes. Make it smaller, or split it into several files.",
+            &[("name", &name)],
+        ));
+    }
+
     /// Set the widths asked for this window's side panels (within their limits); the main
     /// window's are kept in the preferences.
     pub fn set_panel_widths(&mut self, left: f32, right: f32) {
