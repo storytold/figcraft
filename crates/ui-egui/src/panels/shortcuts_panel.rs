@@ -239,7 +239,7 @@ fn assign(app: &mut FigApp, key: &str, replace: bool) {
     let id = rebind.id;
     *rebind = Rebind { id, ..Rebind::default() };
     if app.run("pref.shortcut", json!({"id": id, "keys": [key], "replace": replace})).is_some() {
-        app.toast(tr("Shortcut changed"));
+        app.toast_tr(|| tr("Shortcut changed"));
     }
 }
 
@@ -504,7 +504,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                     && app.run("pref.shortcutsReset", json!({})).is_some()
                 {
                     app.ui.shortcut_rebind = None;
-                    app.toast(tr("Shortcuts reset to their defaults"));
+                    app.toast_tr(|| tr("Shortcuts reset to their defaults"));
                 }
                 if crate::widgets::button(ui, tr("Load…"), false, true).on_hover_text(tr("Load shortcuts from a file")).clicked() {
                     load(app);

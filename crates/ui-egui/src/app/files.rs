@@ -432,7 +432,7 @@ impl FigApp {
                     let (since, said) = self.ui.auto_save_blocked.get_or_insert((now, false));
                     if !*said && now - *since >= AUTO_SAVE_BLOCKED_SECS {
                         *said = true;
-                        notice = Some(i18n::tr("Auto-save is waiting for an edit in progress to finish"));
+                        notice = Some(i18n::tr_noop("Auto-save is waiting for an edit in progress to finish"));
                     }
                 } else if self.ui.auto_save_blocked.is_some_and(|(_, said)| !said) {
                     // Idle between gestures: the next one held back is timed afresh.
@@ -445,7 +445,7 @@ impl FigApp {
                     repaint_in(ctx, 1.0);
                 } else {
                     if self.ui.auto_save_blocked.take().is_some_and(|(_, said)| said) {
-                        notice = Some(i18n::tr("Saving automatically again"));
+                        notice = Some(i18n::tr_noop("Saving automatically again"));
                     }
                     self.ui.auto_save_at = None;
                     let files: Vec<_> =
@@ -471,7 +471,7 @@ impl FigApp {
             repaint_in(ctx, 0.1);
         }
         if let Some(notice) = notice {
-            self.toast(notice);
+            self.toast_tr(|| i18n::tr(notice));
         }
         if let Some(e) = failed {
             self.toast(i18n::trf("Couldn't save automatically: {error}", &[("error", &e)]));

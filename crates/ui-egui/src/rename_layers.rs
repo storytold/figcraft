@@ -22,7 +22,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use serde_json::{Map, Value, json};
 
 use crate::FigApp;
-use crate::i18n::{tr, trf};
+use crate::i18n::{tr, tr_noop, trf};
 
 /// Most layers one request to the model describes.
 pub(crate) const CHUNK: usize = 150;
@@ -224,7 +224,7 @@ pub(crate) fn plan(layers: &[Value], budget: Budget) -> Result<Plan, String> {
 
 /// The error for a model whose window can't take what a request must hold.
 fn too_small() -> String {
-    tr("the connected model's context window is too small to rename these layers").to_string()
+    tr_noop("the connected model's context window is too small to rename these layers").to_string()
 }
 
 /// The parts of the layers a naming request lists ([`Plan`]), leaving out those with nothing to
@@ -532,7 +532,7 @@ pub(crate) fn summarize(parts: &[ContextRequest], mut ask: impl FnMut(&str) -> R
             }
         }
         let Some(part) = answered else {
-            return Err(tr("the model's answer left out some of the layers; nothing was renamed").to_string());
+            return Err(tr_noop("the model's answer left out some of the layers; nothing was renamed").to_string());
         };
         for (key, summary) in part {
             for id in request.phrases_for.get(&key).into_iter().flatten() {
@@ -618,7 +618,7 @@ fn join(batch: &[String], ask: &mut impl FnMut(&str) -> Result<String, String>) 
             return Ok(p);
         }
     }
-    Err(tr("the model's answer left out some of the layers; nothing was renamed").to_string())
+    Err(tr_noop("the model's answer left out some of the layers; nothing was renamed").to_string())
 }
 
 /// The shortest a phrase is cut to when [`join_here`] joins many.
@@ -780,7 +780,7 @@ pub(crate) fn ask_all(
             }
         }
         let Some(part) = answered else {
-            return Err(tr("the model's answer left out some of the layers; nothing was renamed").to_string());
+            return Err(tr_noop("the model's answer left out some of the layers; nothing was renamed").to_string());
         };
         names.extend(part);
     }
@@ -854,7 +854,7 @@ pub(crate) fn poll(app: &mut FigApp) {
         job.answer = match job.result.try_recv() {
             Ok(r) => Some(r),
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Some(Err(tr("the request stopped unexpectedly").to_string())),
+            Err(TryRecvError::Disconnected) => Some(Err(tr_noop("the request stopped unexpectedly").to_string())),
         };
     }
     if app.session.ds().is_ok_and(|d| d.interaction.is_some()) {
@@ -863,7 +863,7 @@ pub(crate) fn poll(app: &mut FigApp) {
     let Some(mut job) = app.chat.rename_job.take() else { return };
     let Some(result) = job.answer.take() else { return };
     match result {
-        Err(e) => app.toast_tr(|| trf("Can't rename the layers: {error}", &[("error", &e)])),
+        Err(e) => app.toast_tr(|| trf("Can't rename the layers: {error}", &[("error", &tr(&e))])),
         Ok(names) => apply(app, &job, names),
     }
 }
