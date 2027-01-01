@@ -91,9 +91,9 @@ impl CategoryFilter {
 }
 
 /// Dev Mode UI state: the filters of the ready list and of the annotations, the compare view, and
-/// what the canvas, the lists and the code show, recomputed only when the document (the canvas:
-/// its snapshot, which moving the view keeps; the rest: its revision), the page or the choice
-/// change.
+/// what the canvas, the lists and the code show, recomputed only when the document (the canvas and
+/// the ready list: its snapshot, which moving the view keeps; the rest: its revision), the page or
+/// the choice change.
 #[derive(Default)]
 pub struct DevUi {
     /// The layer whose new-note field takes the keyboard focus once its section draws (the
@@ -103,12 +103,12 @@ pub struct DevUi {
     pub categories: CategoryFilter,
     pub compare: Option<crate::dev_compare::CompareView>,
     annotated: Vec<NodeId>,
-    annotated_key: Option<PageKey>,
+    annotated_key: Option<FoundIn<NodeId>>,
     /// The measurements kept on the current page, with their lines.
     pub(crate) measured: Vec<Placed>,
-    measured_key: Option<PageKey>,
+    measured_key: Option<FoundIn<NodeId>>,
     pub(crate) ready: Vec<DevItem>,
-    ready_key: Option<(u64, u64, usize)>,
+    ready_key: Option<FoundIn<usize>>,
     /// Every ready-for-dev frame (the focus view's previous / next).
     focus_list: Vec<NodeId>,
     focus_key: Option<(u64, u64)>,
@@ -133,18 +133,18 @@ struct Playground {
     refused: Option<String>,
 }
 
-/// The document snapshot and the page something was found on. An edit is a new snapshot; moving
-/// the view, which counts in the document's revision too, isn't. Held weakly, so the snapshot's
-/// memory goes with it while its address stays its own.
-struct PageKey(std::sync::Weak<Document>, NodeId);
+/// The document snapshot something was found in, and what else it was found for (the page, the
+/// filter). An edit is a new snapshot; moving the view, which counts in the document's revision
+/// too, isn't. Held weakly, so the snapshot's memory goes with it while its address stays its own.
+struct FoundIn<K>(std::sync::Weak<Document>, K);
 
-impl PageKey {
-    fn of(ds: &figcraft_engine::DocState) -> Self {
-        Self(Arc::downgrade(&ds.doc), ds.page)
+impl<K: PartialEq> FoundIn<K> {
+    fn new(doc: &Arc<Document>, what: K) -> Self {
+        Self(Arc::downgrade(doc), what)
     }
 
-    fn is(&self, ds: &figcraft_engine::DocState) -> bool {
-        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&ds.doc)) && self.1 == ds.page
+    fn is(&self, doc: &Arc<Document>, what: &K) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(doc)) && self.1 == *what
     }
 }
 
@@ -169,9 +169,9 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
         return;
     }
     let Ok(ds) = app.session.ds() else { return };
-    if !app.ui.dev.annotated_key.as_ref().is_some_and(|k| k.is(ds)) {
+    if !app.ui.dev.annotated_key.as_ref().is_some_and(|k| k.is(&ds.doc, &ds.page)) {
         app.ui.dev.annotated = annotations::on_page(&ds.doc, ds.page);
-        app.ui.dev.annotated_key = Some(PageKey::of(ds));
+        app.ui.dev.annotated_key = Some(FoundIn::new(&ds.doc, ds.page));
     }
     // A filter on a category the file no longer has shows everything again.
     if let CategoryFilter::Only(id) = &app.ui.dev.categories
@@ -225,12 +225,18 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
     }
 }
 
+/// The layers whose annotations the canvas last drew.
+#[cfg(test)]
+pub(crate) fn annotated(app: &mut FigApp) -> &mut Vec<NodeId> {
+    &mut app.ui.dev.annotated
+}
+
 /// Bring the current page's measurements up to date (when the document or the page changed).
 pub fn refresh_measurements(app: &mut FigApp) {
     let Ok(ds) = app.session.ds() else { return };
-    if !app.ui.dev.measured_key.as_ref().is_some_and(|k| k.is(ds)) {
+    if !app.ui.dev.measured_key.as_ref().is_some_and(|k| k.is(&ds.doc, &ds.page)) {
         app.ui.dev.measured = dev_measurements::on_page(&ds.doc, ds.page);
-        app.ui.dev.measured_key = Some(PageKey::of(ds));
+        app.ui.dev.measured_key = Some(FoundIn::new(&ds.doc, ds.page));
     }
 }
 
@@ -1408,11 +1414,10 @@ pub fn ready_list(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let Ok(ds) = app.session.ds() else { return };
     let filter = app.ui.dev.filter.min(FILTERS.len() - 1);
-    let key = (ds.uid, ds.revision, filter);
-    if app.ui.dev.ready_key != Some(key) {
+    if !app.ui.dev.ready_key.as_ref().is_some_and(|k| k.is(&ds.doc, &filter)) {
         let (status, changed_only) = FILTERS.get(filter).map_or((None, false), |f| (f.0, f.1));
         app.ui.dev.ready = devinspect::dev_items(&ds.doc, status, changed_only, None);
-        app.ui.dev.ready_key = Some(key);
+        app.ui.dev.ready_key = Some(FoundIn::new(&ds.doc, filter));
     }
     let doc = ds.doc.clone();
     widgets::section_separator(ui);

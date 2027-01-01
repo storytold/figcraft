@@ -431,6 +431,13 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   wait for it: on a 29,000 × 12,600 page of 9,000 layers with images and shadows (M1 Pro, 2x
   display) full renders took 110–520 ms, and the preview stood in for that long. Pans and edits are
   refined at once, as before.
+- **Landed (2027-01-01):** the interface thread no longer goes through the whole page for each frame.
+  The canvas looked for the frames with layout grids (shown by default) on every frame, and for the
+  layers outlined from the View menu while these show; each pan or zoom step also had it look for the
+  page's measurements and annotations, and the Inspect tab for the frames ready for development. All
+  are now found once per document. On a synthetic page of 201,001 layers a frame of a pan looks up
+  8,700 layers instead of 410,000, or 8,500 instead of 809,000 with the Inspect tab open and nothing
+  selected.
 - **Landed (2026-11-17):** the desktop keeps a coarse image of the area around the view, three
   views wide and tall at a quarter of the pixels each way (`render_worker::Surround`, on a thread of
   its own after each refined render, built on the last one: a pan shifts it, an edit patches it).
