@@ -499,7 +499,7 @@ fn preview(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, settings: 
 pub(crate) fn wide_button(ui: &mut Ui, label: &str) -> bool {
     let t = Tokens::get(ui.ctx());
     let mut clicked = false;
-    row(ui, 40.0, |ui| {
+    row(ui, 32.0, |ui| {
         let w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(vec2(w, FIELD_H), Sense::click());
         if resp.hovered() {

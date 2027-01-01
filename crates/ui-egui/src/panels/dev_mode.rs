@@ -480,7 +480,7 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
     }
     let Some((_, shown)) = &play.shown else { return None };
     let tried = !play.values.is_empty();
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     let buttons = [(Icon::Rotate, tr("Reset"))];
     let reset = widgets::section_header(ui, tr("Playground"), if tried { &buttons } else { &[] }, false).is_some();
     // The preview, fitted into its box with some room around it.
@@ -677,7 +677,7 @@ pub fn connect_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId
     let t = Tokens::get(ui.ctx());
     let link = code_connect::link(doc, id, lang).cloned();
     let connectable = code_connect::language(lang.id()).is_some();
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     let buttons: &[(Icon, &str)] = match (&link, connectable) {
         (Some(_), _) => &[(Icon::Minus, tr("Disconnect from code"))],
         (None, true) => &[(Icon::Plus, tr("Connect to code"))],
@@ -812,7 +812,7 @@ pub fn responsive_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
     let Some(n) = doc.node(id).filter(|n| responsive::can_mark(&n.kind)) else { return };
     let t = Tokens::get(ui.ctx());
     let current = responsive::viewport_of(n);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     widgets::section_header(ui, tr("Screen sizes"), &[], current.is_none());
     let labels = [(tr("Mobile"), "mobile"), (tr("Tablet"), "tablet"), (tr("Desktop"), "desktop")];
     row(ui, 32.0, |ui| {
@@ -902,7 +902,7 @@ pub fn plugins_section(app: &mut FigApp, ui: &mut Ui) {
         return;
     }
     let t = Tokens::get(ui.ctx());
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     widgets::section_header(ui, tr("Plugins"), &[], false);
     let mut run = None;
     for (id, command, label) in &runnable {
@@ -931,7 +931,7 @@ pub fn status(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     if sel.is_empty() || !sel.iter().all(|i| crate::section_panel::has_status(doc, *i)) {
         return;
     }
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     widgets::sublabels(ui, tr("Status"), None);
     let w = ui.available_width() - PAD * 2.0;
     row(ui, 32.0, |ui| crate::section_panel::status_dropdown(app, ui, doc, sel, w));
@@ -978,7 +978,7 @@ pub fn annotations_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: No
     let t = Tokens::get(ui.ctx());
     let Some(n) = doc.node(id) else { return };
     let sections = devinspect::properties(doc, id);
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     widgets::section_header(ui, tr("Annotations"), &[], n.annotations.is_empty());
     for (k, a) in n.annotations.iter().enumerate() {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
@@ -1051,7 +1051,7 @@ pub fn dev_resources_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: 
     let (adding_id, editing_id) = (Id::unique(("devres_adding", id)), Id::unique(("devres_editing", id)));
     let mut adding = can_add && ui.data(|d| d.get_temp::<bool>(adding_id)).unwrap_or(false);
     let mut editing = ui.data(|d| d.get_temp::<usize>(editing_id)).filter(|i| *i < n.dev_resources.len());
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     let buttons: &[(Icon, &str)] = if can_add { &[(Icon::Plus, tr("Add dev resource"))] } else { &[] };
     if widgets::section_header(ui, tr("Dev resources"), buttons, list.is_empty() && !adding).is_some() {
         adding = !adding;
@@ -1172,7 +1172,7 @@ pub fn measurements_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: 
         return;
     }
     let mut action: Option<(&str, serde_json::Value)> = None;
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     widgets::section_header(ui, tr("Measurements"), &[], rows.is_empty());
     for m in &rows {
         if let Some(a) = measurement_row(ui, &t, doc, m) {
@@ -1287,7 +1287,7 @@ fn category_item(ui: &mut Ui, c: &AnnotationCategory, on: bool) -> bool {
 pub fn categories_section(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let Ok(doc) = app.session.doc().cloned() else { return };
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     let add = widgets::section_header(ui, tr("Annotations"), &[(Icon::Plus, tr("Add a category"))], false).is_some();
     let w = ui.available_width() - PAD * 2.0;
     let filter = app.ui.dev.categories.clone();
@@ -1402,7 +1402,7 @@ pub fn ready_list(app: &mut FigApp, ui: &mut Ui) {
         app.ui.dev.ready_key = Some(key);
     }
     let doc = ds.doc.clone();
-    widgets::separator(ui);
+    widgets::section_separator(ui);
     widgets::section_header(ui, tr("Ready for dev"), &[], app.ui.dev.ready.is_empty());
     let w = ui.available_width() - PAD * 2.0;
     row(ui, 32.0, |ui| {

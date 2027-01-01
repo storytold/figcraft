@@ -57,10 +57,12 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui, rect: Rect, t: &Tokens) {
         };
         // The layer's name only: Motion mode has none of the component / mask / boolean actions or
         // the component instance fields the Design header carries.
+        ui.add_space(widgets::SECTION_PAD);
         let name = app.session.doc().ok().and_then(|d| d.node(layer)).map(|n| n.name.clone()).unwrap_or_default();
-        let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+        let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), widgets::SECTION_HEADER_H), Sense::hover());
+        widgets::mark_section_header(ui, head.max.y);
         ui.painter().text(pos2(head.min.x + 16.0, head.center().y), Align2::LEFT_CENTER, name, semibold(13.0), t.text);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
 
         // The Animations header: a "+" whose menu picks the animation kind.
         let (_hdr, header) = widgets::section_header_resp(ui, tr("Animation"), &[], false);
@@ -77,20 +79,20 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui, rect: Rect, t: &Tokens) {
             }
         });
         animations_body(app, ui, layer, t);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
         widgets::section_header(ui, tr("Transform"), &[], false);
         transform_body(app, ui, layer, t);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
         widgets::section_header(ui, tr("Layout"), &[], false);
         layout_body(app, ui, layer, t);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
         widgets::section_header(ui, tr("Appearance"), &[], false);
         appearance_body(app, ui, layer, t);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
         if app.session.doc().ok().and_then(|d| d.node(layer)).is_some_and(|n| n.kind.text().is_some()) {
             widgets::section_header(ui, tr("Text"), &[], false);
             text_body(app, ui, layer, t);
-            widgets::separator(ui);
+            widgets::section_separator(ui);
         }
         // Fill, Stroke and Effects are the Design panel's own rows: the same colour picker, style
         // chips and effect list, so there is nothing to re-implement here.
@@ -100,11 +102,11 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui, rect: Rect, t: &Tokens) {
         };
         crate::panels::right::paints::paints(app, ui, &doc, &sel, true, Some(layer));
         gradient_body(app, ui, layer, t);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
         crate::panels::right::paints::paints(app, ui, &doc, &sel, false, Some(layer));
-        widgets::separator(ui);
+        widgets::section_separator(ui);
         crate::panels::right::effects::effects(app, ui, &doc, &sel);
-        widgets::separator(ui);
+        widgets::section_separator(ui);
     });
     // The clip's settings float over the canvas, anchored to the inspector's left edge — the
     // right panel keeps the layer's own fields.

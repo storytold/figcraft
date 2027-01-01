@@ -736,6 +736,7 @@ fn inspect_panel(app: &mut FigApp, ui: &mut Ui, pres: &Presenter) {
     let t = Tokens::get(ui.ctx());
     let found = pres.inspected.zip(pres.doc.as_ref()).and_then(|(id, doc)| doc.node(id).map(|n| (id, doc, n.name.clone())));
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(widgets::SECTION_PAD);
         let Some((id, doc, name)) = found else {
             widgets::section_header(ui, tr("Inspect"), &[], false);
             widgets::note(ui, tr("Hover a layer to see its properties"), t.text_secondary);
