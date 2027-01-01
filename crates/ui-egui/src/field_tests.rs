@@ -2233,7 +2233,7 @@ fn prototype_background_swatch_opens_the_picker_and_shows_its_opacity() {
     let named = nodes.iter().find(|(_, n)| n.label() == Some("Background color (hex)")).expect("the hex field's name");
     assert_eq!(named.1.value(), Some("00FF00"), "it reads the colour");
     // A typed colour without alpha keeps the opacity.
-    let hex = u.ctx.read_response(Id::unique("proto_bg").with("click")).expect("the hex field").rect.center();
+    let hex = u.ctx.read_response(Id::unique("proto_bg").with(egui::ViewportId::ROOT).with("click")).expect("the hex field").rect.center();
     click(&mut u, hex);
     // The editor that takes the keyboard has the same name.
     let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
@@ -2250,7 +2250,7 @@ fn prototype_background_swatch_opens_the_picker_and_shows_its_opacity() {
     assert_eq!(c.to_hex(), "336699");
     assert_eq!(undo_steps(&u), steps + 2);
 
-    let edge = lead(&u, Id::unique("proto_bg_a"));
+    let edge = lead(&u, Id::unique("proto_bg_a").with(egui::ViewportId::ROOT));
     drag(&mut u, edge, 30.0, Modifiers::NONE);
     let scrubbed = background(&u);
     assert!(scrubbed.a > c.a);
@@ -2274,7 +2274,7 @@ fn a_prototype_background_scrub_ends_when_its_panel_goes_away() {
     };
     let before = settings(&u);
     let steps = undo_steps(&u);
-    let from = lead(&u, Id::unique("proto_bg_a"));
+    let from = lead(&u, Id::unique("proto_bg_a").with(egui::ViewportId::ROOT));
     let m = Modifiers::NONE;
     u.frame_with(
         vec![Event::PointerMoved(from), Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: m }],
@@ -2321,7 +2321,7 @@ fn a_prototype_background_scrub_ends_in_its_own_file_on_a_tab_switch() {
     let (before, other_before) = (settings(&u, owner), settings(&u, other));
     let steps = |u: &Ui, index: usize| u.app.session.docs[index].history.undo.len();
     let (owner_steps, other_steps) = (steps(&u, owner), steps(&u, other));
-    let from = lead(&u, Id::unique("proto_bg_a"));
+    let from = lead(&u, Id::unique("proto_bg_a").with(egui::ViewportId::ROOT));
     let m = Modifiers::NONE;
     let press = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
     u.frame_with(vec![Event::PointerMoved(from), press(from, true)], m);
@@ -2367,7 +2367,7 @@ fn a_prototype_background_scrub_ends_on_its_own_page_on_a_page_switch() {
     };
     let (before, second_before) = (background(&u, first), background(&u, second));
     let steps = undo_steps(&u);
-    let from = lead(&u, Id::unique("proto_bg_a"));
+    let from = lead(&u, Id::unique("proto_bg_a").with(egui::ViewportId::ROOT));
     let m = Modifiers::NONE;
     let press = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
     u.frame_with(vec![Event::PointerMoved(from), press(from, true)], m);
@@ -2408,7 +2408,7 @@ fn hold_background_drag_by(u: &mut Ui, picker: bool, dx: f32) -> Pos2 {
     } else {
         u.app.ui.right_tab = crate::state::RightTab::Prototype;
         u.frame(vec![]);
-        lead(u, Id::unique("proto_bg_a"))
+        lead(u, Id::unique("proto_bg_a").with(egui::ViewportId::ROOT))
     };
     let m = Modifiers::NONE;
     u.frame_with(
@@ -2598,6 +2598,103 @@ fn the_paste_key_mid_background_drag_is_its_own_undo_step() {
     assert_eq!(shown_background(&u), before, "then the drag");
 }
 
+#[test]
+fn background_field_drafts_survive_another_windows_repaint() {
+    let mut u = Ui::new(Session::new());
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.ctx.set_embed_viewports(false);
+    let first = u.app.session.active;
+    let win = crate::windows::open(&mut u.app, &u.ctx, None, None, None).unwrap();
+    u.app.run("doc.switch", json!({"index": first})).unwrap();
+    u.frame(vec![]);
+    for (id, part, text, expected) in [("proto_bg", "click", "336699", "#336699"), ("proto_bg_a", "field", "20", "#33669933")] {
+        let at = u.ctx.read_response(Id::unique(id).with(egui::ViewportId::ROOT).with(part)).unwrap().rect.center();
+        click(&mut u, at);
+        u.frame(vec![Event::Text(text.into())]);
+        crate::plugin_panel_tests::draw_window(&mut u, win);
+        key(&mut u, Key::Enter, Modifiers::NONE);
+        assert_eq!(shown_background(&u).to_css_hex(), expected);
+    }
+}
+
+#[test]
+fn background_opacity_draft_is_discarded_on_page_switch() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    let second = id(s.execute("page.add", &json!({})).unwrap());
+    s.execute("page.select", &json!({"id": first})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.frame(vec![]);
+    let before = shown_background(&u);
+    let at = u.ctx.read_response(Id::unique("proto_bg_a").with(egui::ViewportId::ROOT).with("field")).unwrap().rect.center();
+    click(&mut u, at);
+    u.frame(vec![Event::Text("25".into())]);
+    u.app.run("page.select", json!({"id": second})).unwrap();
+    assert_eq!(shown_background(&u), before);
+    let steps = undo_steps(&u);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!((shown_background(&u), undo_steps(&u)), (before, steps));
+    u.app.run("page.select", json!({"id": first})).unwrap();
+    assert_eq!(shown_background(&u), before);
+}
+
+#[test]
+fn hidden_window_request_has_its_own_undo_step_during_a_background_scrub() {
+    let mut u = Ui::new(Session::new());
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.ctx.set_embed_viewports(false);
+    let win = crate::windows::open(&mut u.app, &u.ctx, None, None, None).unwrap();
+    let vp = crate::windows::viewport(win);
+    let before = u.app.session.ds().unwrap().doc.clone();
+    let mut frame = |events| {
+        let mut raw =
+            egui::RawInput { viewport_id: vp, screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, u.screen)), events, ..Default::default() };
+        raw.viewports.insert(vp, Default::default());
+        let mut at = Pos2::ZERO;
+        let mut output = u.ctx.run_ui(raw, |ui| {
+            crate::windows::draw(&mut u.app, win, ui);
+            at = ui.ctx().read_response(Id::unique("proto_bg_a").with(vp).with("lead")).unwrap().rect.center();
+        });
+        output.textures_delta.clear();
+        at
+    };
+    let from = frame(vec![]);
+    frame(vec![Event::PointerMoved(from)]);
+    frame(vec![Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    for k in 1..=10 {
+        frame(vec![Event::PointerMoved(pos2(from.x - 5.0 * k as f32, from.y))]);
+    }
+    let (held, steps) = crate::windows::as_window(&mut u.app, win, |app| {
+        assert!(app.session.ds().unwrap().interaction.is_some());
+        (app.session.ds().unwrap().doc.clone(), app.session.undo_depth().0)
+    })
+    .unwrap();
+    let (reply, rx) = std::sync::mpsc::channel();
+    u.app.control_queue.push(crate::ControlRequest {
+        roots: None,
+        id: json!("background"),
+        method: "engine.execute".into(),
+        params: json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}, "window": win}),
+        reply,
+        state: Default::default(),
+    });
+    let raw = egui::RawInput::default();
+    let _ = u.ctx.run_logic(&raw, |ctx| crate::control::background(&mut u.app, ctx));
+    u.advance_clock(crate::control::NOT_DRAWING_AFTER + 0.05);
+    let _ = u.ctx.run_logic(&raw, |ctx| crate::control::background(&mut u.app, ctx));
+    let rect = id(rx.try_recv().expect("answered without a detached window frame").result.unwrap());
+    crate::windows::as_window(&mut u.app, win, |app| {
+        assert_eq!(app.session.undo_depth().0, steps + 2);
+        assert!(app.session.doc().unwrap().node(rect).is_some());
+        assert!(app.session.undo().unwrap());
+        assert_eq!(app.session.ds().unwrap().doc, held);
+        assert!(app.session.undo().unwrap());
+        assert_eq!(app.session.ds().unwrap().doc, before);
+    })
+    .unwrap();
+}
+
 /// A hex typed into the Background row and not committed doesn't follow a switch to another file:
 /// Enter there leaves that file's colour and undo history alone.
 #[test]
@@ -2609,7 +2706,7 @@ fn a_background_hex_draft_stays_with_its_file() {
     let mut u = Ui::new(s);
     u.app.ui.right_tab = crate::state::RightTab::Prototype;
     u.frame(vec![]);
-    let hex = u.ctx.read_response(Id::unique("proto_bg").with("click")).expect("the hex field").rect.center();
+    let hex = u.ctx.read_response(Id::unique("proto_bg").with(egui::ViewportId::ROOT).with("click")).expect("the hex field").rect.center();
     click(&mut u, hex);
     u.frame(vec![Event::Text("112233".into())]);
     let (before, steps) = (shown_background(&u), undo_steps(&u));

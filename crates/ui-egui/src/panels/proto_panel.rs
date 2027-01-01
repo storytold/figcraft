@@ -869,24 +869,27 @@ fn settings(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
     let ctx = ui.ctx().clone();
     let (drawn_id, frame) = (background_drawn_id(&ctx), ctx.cumulative_frame_nr());
     ctx.data_mut(|d| d.insert_temp(drawn_id, frame));
-    // A hex typed in another file or on another page isn't this one's: it goes uncommitted.
-    let (hex_id, here) = (Id::unique("proto_bg"), app.session.ds().ok().map(|d| (d.uid, page)));
+    // Keep typed drafts in their window and discard them when it shows another file or page.
+    let viewport = ctx.viewport_id();
+    let hex_id = Id::unique("proto_bg").with(viewport);
+    let opacity_id = Id::unique("proto_bg_a").with(viewport);
+    let here = app.session.ds().ok().map(|d| (d.uid, page));
     if ctx.data(|d| d.get_temp(hex_id.with("owner"))) != Some(here) {
         widgets::drop_field_edit(&ctx, hex_id);
+        widgets::drop_field_edit(&ctx, opacity_id);
         ctx.data_mut(|d| d.insert_temp(hex_id.with("owner"), here));
     }
     row(ui, 32.0, |ui| {
         let p = Paint::solid(bg);
-        let (sw, opacity) =
-            widgets::paint_field(ui, Id::unique("proto_bg_swatch"), Id::unique("proto_bg_a"), &p, ui.available_width(), |child, text_r| {
-                let r = text_r.shrink2(vec2(0.0, 4.0));
-                // Not tied to the selection: the draft is bound to its file and page above.
-                if let Some(h) = widgets::text_field_inline_in(child, hex_id, &bg.to_hex(), r, regular(11.0), tr("Background color (hex)"), false)
-                    && let Some(c) = widgets::typed_color(&h, bg)
-                {
-                    new_color = Some((c, None));
-                }
-            });
+        let (sw, opacity) = widgets::paint_field(ui, Id::unique("proto_bg_swatch"), opacity_id, &p, ui.available_width(), |child, text_r| {
+            let r = text_r.shrink2(vec2(0.0, 4.0));
+            // Not tied to the selection: the draft is bound to its file and page above.
+            if let Some(h) = widgets::text_field_inline_in(child, hex_id, &bg.to_hex(), r, regular(11.0), tr("Background color (hex)"), false)
+                && let Some(c) = widgets::typed_color(&h, bg)
+            {
+                new_color = Some((c, None));
+            }
+        });
         app.picker_control(crate::colorpicker::PickerTarget::PrototypeBackground, &sw);
         if let Some(edit) = opacity {
             new_color = Some(widgets::color_opacity_edit(bg, edit));
@@ -902,7 +905,7 @@ fn settings(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
                 // A scrub belongs to the document and page it began on. One that was ended for it
                 // (its tab, page or row went away) or began elsewhere changes nothing here until
                 // let go.
-                let owner_id = background_scrub_doc_id(&ctx);
+                let owner_id = background_scrub_doc_id(viewport);
                 let owner = ctx.data(|d| d.get_temp::<(u64, NodeId)>(owner_id));
                 let here = app.session.ds().map(|d| (d.uid, d.page)).ok();
                 let open = app.session.ds().is_ok_and(|d| d.interaction.as_ref().is_some_and(|it| it.label == BACKGROUND_SCRUB));
@@ -930,8 +933,8 @@ fn background_drawn_id(ctx: &egui::Context) -> Id {
 
 /// Where this window notes the document and page its background scrub began on, until the
 /// pointer is let go.
-fn background_scrub_doc_id(ctx: &egui::Context) -> Id {
-    Id::unique("proto_bg_scrub_doc").with(ctx.viewport_id())
+fn background_scrub_doc_id(viewport: egui::ViewportId) -> Id {
+    Id::unique("proto_bg_scrub_doc").with(viewport)
 }
 
 /// Once a frame, after the panels: a background opacity scrub whose row is gone (another tab or
@@ -939,7 +942,7 @@ fn background_scrub_doc_id(ctx: &egui::Context) -> Id {
 /// in the document and on the page it began on. Otherwise the edits after it would join its
 /// undo step.
 pub(crate) fn end_background_scrub(app: &mut FigApp, ctx: &egui::Context) {
-    let (owner_id, drawn_id, frame) = (background_scrub_doc_id(ctx), background_drawn_id(ctx), ctx.cumulative_frame_nr());
+    let (owner_id, drawn_id, frame) = (background_scrub_doc_id(ctx.viewport_id()), background_drawn_id(ctx), ctx.cumulative_frame_nr());
     let Some((uid, page)) = ctx.data(|d| d.get_temp::<(u64, NodeId)>(owner_id)) else { return };
     if background_scrub_open(app, uid) {
         let drawn = ctx.data(|d| d.get_temp::<u64>(drawn_id)) == Some(frame);
@@ -972,7 +975,8 @@ fn gesture_open(app: &FigApp, uid: u64, label: &str) -> bool {
 /// gesture going.
 pub(crate) fn apart_from_background_gesture<R>(app: &mut FigApp, ctx: &egui::Context, f: impl FnOnce(&mut FigApp) -> R) -> R {
     use crate::colorpicker::PickerTarget;
-    let scrub = ctx.data(|d| d.get_temp::<(u64, NodeId)>(background_scrub_doc_id(ctx))).filter(|(uid, _)| background_scrub_open(app, *uid));
+    let owner_id = background_scrub_doc_id(crate::windows::viewport(app.windows.current));
+    let scrub = ctx.data(|d| d.get_temp::<(u64, NodeId)>(owner_id)).filter(|(uid, _)| background_scrub_open(app, *uid));
     let picker = match &app.ui.picker_context {
         Some((PickerTarget::PrototypeBackground, uid, page, _))
             if app.ui.picker == Some(PickerTarget::PrototypeBackground) && gesture_open(app, *uid, "Color") =>

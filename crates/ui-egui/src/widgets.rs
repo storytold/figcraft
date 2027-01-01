@@ -513,6 +513,10 @@ pub(crate) fn drop_field_edit(ctx: &egui::Context, id: Id) {
     ctx.memory_mut(|m| m.surrender_focus(editor));
 }
 
+fn selection_snapshot_id(ctx: &egui::Context) -> Id {
+    Id::unique("app_current_selection").with(ctx.viewport_id())
+}
+
 /// A snapshot of the active document and selection generation.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct SelectionSnapshot {
@@ -522,7 +526,7 @@ pub(crate) struct SelectionSnapshot {
 }
 
 pub(crate) fn update_selection_snapshot(ctx: &egui::Context, doc_uid: Option<u64>, selection: Vec<figcraft_doc::NodeId>) {
-    let sel_id = egui::Id::unique("app_current_selection");
+    let sel_id = selection_snapshot_id(ctx);
     let prev: Option<SelectionSnapshot> = ctx.data(|d| d.get_temp(sel_id));
     let generation = match prev {
         Some(ref p) if p.doc_uid == doc_uid && p.selection == selection => p.generation,
@@ -539,7 +543,7 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
     let editing_id = id.with("editing");
     let owner_id = id.with("owner_sel");
     let owner_val_id = id.with("owner_val");
-    let sel_id = egui::Id::unique("app_current_selection");
+    let sel_id = selection_snapshot_id(ui.ctx());
     let cur_snap: Option<SelectionSnapshot> = ui.data(|d| d.get_temp(sel_id));
     let owner_snap: Option<SelectionSnapshot> = ui.data(|d| d.get_temp(owner_id));
     let owner_val: Option<Option<f64>> = ui.data(|d| d.get_temp(owner_val_id));
@@ -612,7 +616,7 @@ fn sync_text_field_owner(ui: &mut Ui, id: Id, current_val: &str) -> (Option<Stri
     let editing_id = id.with("editing");
     let owner_id = id.with("owner_sel");
     let owner_text_id = id.with("owner_text");
-    let sel_id = egui::Id::unique("app_current_selection");
+    let sel_id = selection_snapshot_id(ui.ctx());
     let cur_snap: Option<SelectionSnapshot> = ui.data(|d| d.get_temp(sel_id));
     let owner_snap: Option<SelectionSnapshot> = ui.data(|d| d.get_temp(owner_id));
     let owner_text: Option<String> = ui.data(|d| d.get_temp(owner_text_id));
@@ -2178,7 +2182,8 @@ pub(crate) fn text_field_inline_in(ui: &mut Ui, id: Id, value: &str, rect: Rect,
     let te_id = id.with("te");
     let buf_id = id.with("buf");
     let owner_id = id.with("owner_sel");
-    let selection: Option<SelectionSnapshot> = ui.data(|d| d.get_temp(egui::Id::unique("app_current_selection")));
+    let sel_id = selection_snapshot_id(ui.ctx());
+    let selection: Option<SelectionSnapshot> = ui.data(|d| d.get_temp(sel_id));
     let mut focused = ui.memory(|m| m.has_focus(te_id));
     let mut buf: Option<String> = ui.data(|d| d.get_temp(buf_id));
     let owner_text_id = id.with("owner_text");
