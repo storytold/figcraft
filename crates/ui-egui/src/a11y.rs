@@ -1096,11 +1096,20 @@ pub fn image_at(ui: &Ui, id: Id, rect: Rect, label: &str) {
 
 /// Each image fill that shows in `root` (a presented screen, a board page) as an [`image_at`] node
 /// named by its alt text, where it shows: `to_screen` places a page rectangle, `clip` is what is in
-/// view. Images without alt text are decoration and left out. What doesn't show isn't read:
+/// view. A layer whose shown images have no alt text is, with `layer_names`, one image named as the
+/// Layers panel names the layer (an unnamed one by its kind); without it they are decoration and
+/// left out. What doesn't show isn't read:
 /// hidden or fully transparent layers and what they hold, invisible or fully transparent fills,
 /// masks that only mask (and what they hold), and what clipping frames or `clip` cut away. A text's
 /// fills are what its characters show.
-pub fn image_alts(ui: &Ui, doc: &figcraft_doc::Document, root: figcraft_doc::NodeId, clip: Rect, to_screen: impl Fn(figcraft_geom::Rect) -> Rect) {
+pub fn image_alts(
+    ui: &Ui,
+    doc: &figcraft_doc::Document,
+    root: figcraft_doc::NodeId,
+    clip: Rect,
+    layer_names: bool,
+    to_screen: impl Fn(figcraft_geom::Rect) -> Rect,
+) {
     // Each shown layer's clip on the page (None: nothing clips it), as the prototype hotspots work it out.
     let mut clips: std::collections::HashMap<figcraft_doc::NodeId, Option<figcraft_geom::Rect>> = std::collections::HashMap::new();
     for id in doc.subtree(root) {
@@ -1132,16 +1141,29 @@ pub fn image_alts(ui: &Ui, doc: &figcraft_doc::Document, root: figcraft_doc::Nod
         if lists.is_empty() {
             lists.push(&n.fills);
         }
+        // The first shown image without alt text, and whether any shown image has it.
+        let (mut undescribed, mut described) = (None, false);
         for (j, fills) in lists.into_iter().enumerate() {
             for (k, f) in fills.iter().enumerate() {
                 if let figcraft_color::PaintKind::Image(img) = &f.kind
                     && f.visible
                     && f.opacity > 0.0
-                    && !img.alt.is_empty()
                 {
-                    image_at(ui, ui.scope_id().with(("image_alt", id, j, k)), rect, &img.alt);
+                    if img.alt.is_empty() {
+                        undescribed.get_or_insert((j, k));
+                    } else {
+                        described = true;
+                        image_at(ui, ui.scope_id().with(("image_alt", id, j, k)), rect, &img.alt);
+                    }
                 }
             }
+        }
+        if layer_names
+            && !described
+            && let Some((j, k)) = undescribed
+        {
+            let name = if n.name.is_empty() { tr(n.kind.label()) } else { &n.name };
+            image_at(ui, ui.scope_id().with(("image_alt", id, j, k)), rect, name);
         }
     }
 }
