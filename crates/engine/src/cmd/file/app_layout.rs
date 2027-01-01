@@ -141,6 +141,66 @@ pub(super) fn asset_name(layer: &str, folders: bool) -> String {
         .join("/")
 }
 
+/// Android resource names become fields in R.drawable and must be valid Java identifiers.
+fn java_reserved(name: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "abstract",
+        "assert",
+        "boolean",
+        "break",
+        "byte",
+        "case",
+        "catch",
+        "char",
+        "class",
+        "const",
+        "continue",
+        "default",
+        "do",
+        "double",
+        "else",
+        "enum",
+        "extends",
+        "false",
+        "final",
+        "finally",
+        "float",
+        "for",
+        "goto",
+        "if",
+        "implements",
+        "import",
+        "instanceof",
+        "int",
+        "interface",
+        "long",
+        "native",
+        "new",
+        "null",
+        "package",
+        "private",
+        "protected",
+        "public",
+        "return",
+        "short",
+        "static",
+        "strictfp",
+        "super",
+        "switch",
+        "synchronized",
+        "this",
+        "throw",
+        "throws",
+        "transient",
+        "true",
+        "try",
+        "void",
+        "volatile",
+        "while",
+    ];
+    RESERVED.contains(&name)
+}
+
 /// The Android files that hold the other form of a resource `jobs` write: a resource's density
 /// PNGs when it is written as `drawable/name.xml`, and `drawable/name.xml` when it is written as
 /// PNGs. Left in a project beside the new form, they are stale, and Android can keep picking
@@ -160,25 +220,38 @@ pub(super) fn android_other_forms(jobs: &[ExportJob]) -> Vec<String> {
 }
 
 /// Inspect both the resource directory and its entry without following a redirect.
-pub(super) fn resource_stamp(dir: &str, file: &str) -> Result<Option<String>> {
+fn resource_exists(dir: &str, file: &str) -> Result<bool> {
+    fn redirected(meta: &std::fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::MetadataExt::file_attributes(meta) & 0x400 != 0
+        }
+        #[cfg(not(windows))]
+        {
+            meta.is_symlink()
+        }
+    }
     let path = Path::new(dir).join(file);
     let folder = path.parent().ok_or_else(|| bad("file.exportLayers", "missing resource folder"))?;
-    let Some(meta) = crate::file_access::optional_link_metadata(folder)? else { return Ok(None) };
-    #[cfg(windows)]
-    let redirected = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
-    #[cfg(not(windows))]
-    let redirected = meta.is_symlink();
-    if redirected || !meta.is_dir() {
+    let Some(meta) = crate::file_access::optional_link_metadata(folder)? else { return Ok(false) };
+    if redirected(&meta) || !meta.is_dir() {
         return Err(bad("file.exportLayers", format!("{} is not a regular resource directory", folder.display())));
     }
-    let Some(meta) = crate::file_access::optional_link_metadata(&path)? else { return Ok(None) };
-    if !meta.is_file() {
+    let Some(meta) = crate::file_access::optional_link_metadata(&path)? else { return Ok(false) };
+    if redirected(&meta) || !meta.is_file() {
         return Err(bad("file.exportLayers", format!("{file} is not a regular resource file")));
     }
-    Ok(Some(crate::file_access::stamp(&path)?.to_text()))
+    Ok(true)
+}
+
+pub(super) fn resource_stamp(dir: &str, file: &str) -> Result<Option<String>> {
+    if resource_exists(dir, file)? { Ok(Some(crate::file_access::stamp(Path::new(dir).join(file))?.to_text())) } else { Ok(None) }
 }
 
 pub(super) fn other_forms_in(jobs: &[ExportJob], dir: &str) -> Result<BTreeMap<String, String>> {
+    for job in jobs {
+        resource_exists(dir, &job.file)?;
+    }
     let mut found = BTreeMap::new();
     for file in android_other_forms(jobs) {
         if let Some(stamp) = resource_stamp(dir, &file)? {
@@ -190,32 +263,37 @@ pub(super) fn other_forms_in(jobs: &[ExportJob], dir: &str) -> Result<BTreeMap<S
 
 /// Current generations of the files the Android export would replace, keyed by relative name.
 pub fn android_conflicts(doc: &Document, ids: &[NodeId], vector_drawables: bool, dir: &str) -> Result<BTreeMap<String, String>> {
-    let (jobs, _) = layout_jobs(doc, ids, AppLayout::Android, vector_drawables, super::export::MAX_EXPORT_FILES);
-    other_forms_in(&jobs, dir)
+    let plan = layout_jobs(doc, ids, AppLayout::Android, vector_drawables, super::export::MAX_EXPORT_FILES);
+    other_forms_in(&plan.jobs, dir)
 }
 
 /// The files `file.exportLayers {ids, layout: "android", vectorDrawables}` writes, relative to its
 /// folder: the export's plan, which an app compares before acting on an answer given for it.
 pub fn android_files(doc: &Document, ids: &[NodeId], vector_drawables: bool) -> Vec<String> {
-    let (jobs, _) = layout_jobs(doc, ids, AppLayout::Android, vector_drawables, super::export::MAX_EXPORT_FILES);
-    jobs.into_iter().map(|j| j.file).collect()
+    let plan = layout_jobs(doc, ids, AppLayout::Android, vector_drawables, super::export::MAX_EXPORT_FILES);
+    plan.jobs.into_iter().map(|j| j.file).collect()
+}
+
+pub(super) struct ExportPlan {
+    pub jobs: Vec<ExportJob>,
+    pub extra: Vec<(String, Vec<u8>)>,
+    pub skipped: usize,
 }
 
 /// The PNGs exporting `ids` in `layout` makes (one per scale, at most `limit` files with the extra), and the extra
 /// files it needs: each iOS image set's `Contents.json`. Repeated names get `_2`, `_3`…. With
 /// `vector_drawables`, an Android layer drawn only by vector shapes is one Vector Drawable instead.
-pub(super) fn layout_jobs(
-    doc: &Document,
-    ids: &[NodeId],
-    layout: AppLayout,
-    vector_drawables: bool,
-    limit: usize,
-) -> (Vec<ExportJob>, Vec<(String, Vec<u8>)>) {
+/// The final count includes each layer occurrence skipped, even a repeated ID.
+pub(super) fn layout_jobs(doc: &Document, ids: &[NodeId], layout: AppLayout, vector_drawables: bool, limit: usize) -> ExportPlan {
+    let mut skipped = ids.len();
     let mut used = BTreeSet::new();
     let (mut jobs, mut extra) = (Vec::new(), Vec::new());
     for &id in ids {
         let Some(n) = doc.node(id) else { continue };
-        let base = asset_name(&n.name, layout == AppLayout::Flutter);
+        let mut base = asset_name(&n.name, layout == AppLayout::Flutter);
+        if layout == AppLayout::Android && java_reserved(&base) {
+            base = format!("image_{base}");
+        }
         let Some(name) = (1..).map(|k| if k == 1 { base.clone() } else { format!("{base}_{k}") }).find(|f| used.insert(f.clone())) else { continue };
         let vector = layout == AppLayout::Android && vector_drawables && crate::devinspect::vector_shapes_only(doc, id);
         let (format, files) = if vector {
@@ -234,10 +312,11 @@ pub(super) fn layout_jobs(
             let contents = json!({"images": images, "info": {"author": "figcraft", "version": 1}});
             extra.push((format!("{name}.imageset/Contents.json"), serde_json::to_vec_pretty(&contents).unwrap_or_default()));
         }
+        skipped -= 1;
         for (k, file) in files {
             let setting = ExportSetting { size: ExportSize::Scale { value: k }, format, ..Default::default() };
             jobs.push(ExportJob { id, setting, file });
         }
     }
-    (jobs, extra)
+    ExportPlan { jobs, extra, skipped }
 }

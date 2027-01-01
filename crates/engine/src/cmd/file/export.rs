@@ -470,10 +470,13 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let vector_drawables = super::app_layout::vector_drawables_param(cmd, p, layout)?;
     let replace = super::app_layout::replace_param(cmd, p, layout)?;
-    let (jobs, extra) = match layout {
+    let super::app_layout::ExportPlan { jobs, extra, skipped } = match layout {
         Some(l) => super::app_layout::layout_jobs(doc, &ids, l, vector_drawables, MAX_EXPORT_FILES),
-        None if assets => (crate::devinspect::asset_jobs(doc, &ids), Vec::new()),
-        None => (export_jobs(doc, &ids), Vec::new()),
+        None => {
+            let jobs = if assets { crate::devinspect::asset_jobs(doc, &ids) } else { export_jobs(doc, &ids) };
+            let with_settings: std::collections::BTreeSet<NodeId> = jobs.iter().map(|j| j.id).collect();
+            super::app_layout::ExportPlan { jobs, extra: Vec::new(), skipped: ids.len().saturating_sub(with_settings.len()) }
+        }
     };
     if jobs.is_empty() {
         return Err(EngineError::Disabled(cmd.into(), "no export settings (add one with export.add)".into()));
@@ -500,9 +503,8 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "strict: true or false"))?,
     };
-    let with_settings: std::collections::BTreeSet<NodeId> = jobs.iter().map(|j| j.id).collect();
     if strict {
-        if layout.is_some() && ids.iter().any(|id| !with_settings.contains(id)) {
+        if layout.is_some() && skipped > 0 {
             return Err(bad(cmd, format!("nothing was written (strict): the layout exceeds the {MAX_EXPORT_FILES} file limit")));
         }
         let mut lost = Vec::new();
@@ -569,7 +571,7 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
             crate::file_access::remove_file(std::path::Path::new(d).join(f))?;
         }
     }
-    let mut r = json!({"files": files, "skipped": ids.len().saturating_sub(with_settings.len())});
+    let mut r = json!({"files": files, "skipped": skipped});
     if !stale.is_empty() {
         r["removed"] = json!(stale);
     }

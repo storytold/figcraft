@@ -83,6 +83,23 @@ fn android_writes_one_density_folder_each_and_names_resources_it_accepts() {
 }
 
 #[test]
+fn android_escapes_java_names_before_resolving_resource_collisions() {
+    let mut s = Session::new();
+    let escaped = layer(&mut s, "Image Switch");
+    let switch = vector_icon(&mut s, "Switch");
+    let default = layer(&mut s, "Default");
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [escaped, switch, default], "layout": "android"}));
+    let files = names(&r);
+    assert!(files.contains(&"drawable-mdpi/image_switch.png"));
+    assert!(files.contains(&"drawable/image_switch_2.xml"));
+    assert!(files.contains(&"drawable-xxxhdpi/image_default.png"));
+    for (layout, expected) in [("flutter", "switch.png"), ("ios", "switch.imageset/switch.png")] {
+        let r = ex(&mut s, "file.exportLayers", json!({"ids": [switch], "layout": layout}));
+        assert!(names(&r).contains(&expected));
+    }
+}
+
+#[test]
 fn windows_device_names_become_resource_names_every_platform_can_write() {
     let mut s = Session::new();
     let con = layer(&mut s, "CON");
@@ -232,16 +249,20 @@ fn a_strict_android_export_refuses_the_whole_batch_past_the_limit() {
     let doc = s.doc_mut().unwrap();
     let kind = doc.get(child).unwrap().kind.clone();
     let mut ids: Vec<_> = (0..1000).map(|i| doc.create(page, kind.clone(), &format!("Icon{i}"), 0., 0., 16., 16.).unwrap()).collect();
-    ids.push(last);
+    let first = ids[0];
     let dir = std::env::temp_dir().join(format!("figcraft-strict-limit-{}", std::process::id()));
     let png = dir.join("drawable-mdpi/icon0.png");
     std::fs::create_dir_all(png.parent().unwrap()).unwrap();
     std::fs::write(&png, b"keep").unwrap();
-    let p = json!({"ids": ids, "layout": "android", "dir": dir, "replace": true, "strict": true});
-    let err = s.execute("file.exportLayers", &p).unwrap_err().to_string();
-    assert!(err.contains("file limit"), "{err}");
-    assert_eq!(std::fs::read(&png).unwrap(), b"keep");
-    assert!(!dir.join("drawable").exists());
+    for tail in [last, first] {
+        ids.push(tail);
+        let p = json!({"ids": ids, "layout": "android", "dir": dir, "replace": true, "strict": true});
+        let err = s.execute("file.exportLayers", &p).unwrap_err().to_string();
+        assert!(err.contains("file limit"), "{err}");
+        assert_eq!(std::fs::read(&png).unwrap(), b"keep");
+        assert!(!dir.join("drawable").exists());
+        ids.pop();
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -340,14 +361,16 @@ fn replacing_never_removes_a_link_or_the_file_it_leads_to() {
         return;
     }
     let roots = std::sync::Arc::new(crate::file_access::Roots::new(&[], std::slice::from_ref(&d)).unwrap());
-    let p = json!({"ids": [icon], "layout": "android", "dir": d, "replace": true});
-    for confined in [false, true] {
-        let r = crate::file_access::confined(confined.then_some(&roots), || s.execute("file.exportLayers", &p));
-        let err = r.unwrap_err().to_string();
-        assert!(err.contains("drawable-mdpi/star.png"), "confined {confined}: {err}");
-        assert!(std::fs::read(&other).is_ok_and(|b| b == b"keep"), "confined {confined}: the linked file is kept");
-        assert!(std::fs::symlink_metadata(&png).is_ok_and(|m| m.file_type().is_symlink()), "confined {confined}: the link is kept");
-        assert!(dir.join("drawable-hdpi/star.png").is_file() && !dir.join("drawable/star.xml").exists(), "confined {confined}: nothing written");
+    for vectors in [false, true] {
+        let p = json!({"ids": [icon], "layout": "android", "dir": d, "replace": true, "vectorDrawables": vectors});
+        for confined in [false, true] {
+            let r = crate::file_access::confined(confined.then_some(&roots), || s.execute("file.exportLayers", &p));
+            let err = r.unwrap_err().to_string();
+            assert!(err.contains("drawable-mdpi/star.png"), "confined {confined}: {err}");
+            assert!(std::fs::read(&other).is_ok_and(|b| b == b"keep"), "confined {confined}: the linked file is kept");
+            assert!(std::fs::symlink_metadata(&png).is_ok_and(|m| m.file_type().is_symlink()), "confined {confined}: the link is kept");
+            assert!(dir.join("drawable-hdpi/star.png").is_file() && !dir.join("drawable/star.xml").exists(), "confined {confined}: nothing written");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -382,29 +405,37 @@ fn a_resource_folder_that_cannot_be_inspected_stops_export_before_writing() {
 
 #[cfg(any(unix, windows))]
 #[test]
-fn a_linked_density_directory_keeps_the_target_resource() {
+fn linked_android_resource_directories_stop_export_before_any_file_changes() {
     let mut s = Session::new();
     let icon = vector_icon(&mut s, "Star");
-    let dir = std::env::temp_dir().join(format!("figcraft-linked-density-{}", std::process::id()));
-    let other = dir.join("other");
-    let folder = dir.join("drawable-mdpi");
-    std::fs::create_dir_all(&other).unwrap();
-    std::fs::write(other.join("star.png"), b"keep").unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&other, &folder).unwrap();
-    #[cfg(windows)]
-    {
-        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&folder).arg(&other).output().unwrap();
-        assert!(made.status.success(), "could not create the directory junction");
+    let root = std::env::temp_dir().join(format!("figcraft-linked-resource-{}", std::process::id()));
+    for (resource, filename) in [("drawable", "star.xml"), ("drawable-xxxhdpi", "star.png")] {
+        let dir = root.join(resource).join("project");
+        let other = root.join(resource).join("other");
+        let folder = dir.join(resource);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(filename), b"keep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, &folder).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&folder).arg(&other).output().unwrap();
+            assert!(made.status.success(), "could not create the directory junction");
+        }
+        let roots = std::sync::Arc::new(crate::file_access::Roots::new(&[], &[root.to_string_lossy().into_owned()]).unwrap());
+        for confined in [false, true] {
+            for vectors in [false, true] {
+                let p = json!({"ids": [icon], "layout": "android", "dir": dir, "vectorDrawables": vectors, "replace": true});
+                let r = crate::file_access::confined(confined.then_some(&roots), || s.execute("file.exportLayers", &p));
+                assert!(r.is_err(), "{resource}, confined {confined}, vectors {vectors}");
+                assert_eq!(std::fs::read(other.join(filename)).unwrap(), b"keep");
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+                assert!(folder.join(filename).is_file());
+            }
+        }
     }
-    let p = json!({"ids": [icon], "layout": "android", "dir": dir, "replace": true});
-    let roots = std::sync::Arc::new(crate::file_access::Roots::new(&[], &[dir.to_string_lossy().into_owned()]).unwrap());
-    for confined in [false, true] {
-        let r = crate::file_access::confined(confined.then_some(&roots), || s.execute("file.exportLayers", &p));
-        assert!(r.is_err() && !dir.join("drawable").exists());
-        assert_eq!(std::fs::read(other.join("star.png")).unwrap(), b"keep");
-    }
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
