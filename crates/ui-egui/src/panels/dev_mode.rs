@@ -91,8 +91,9 @@ impl CategoryFilter {
 }
 
 /// Dev Mode UI state: the filters of the ready list and of the annotations, the compare view, and
-/// what the canvas, the lists and the code show, recomputed only when the document (its
-/// revision), the page or the choice change.
+/// what the canvas, the lists and the code show, recomputed only when the document (the canvas:
+/// its snapshot, which moving the view keeps; the rest: its revision), the page or the choice
+/// change.
 #[derive(Default)]
 pub struct DevUi {
     /// The layer whose new-note field takes the keyboard focus once its section draws (the
@@ -102,10 +103,10 @@ pub struct DevUi {
     pub categories: CategoryFilter,
     pub compare: Option<crate::dev_compare::CompareView>,
     annotated: Vec<NodeId>,
-    annotated_key: Option<(u64, u64, NodeId)>,
+    annotated_key: Option<PageKey>,
     /// The measurements kept on the current page, with their lines.
-    measured: Vec<Placed>,
-    measured_key: Option<(u64, u64, NodeId)>,
+    pub(crate) measured: Vec<Placed>,
+    measured_key: Option<PageKey>,
     pub(crate) ready: Vec<DevItem>,
     ready_key: Option<(u64, u64, usize)>,
     /// Every ready-for-dev frame (the focus view's previous / next).
@@ -132,6 +133,21 @@ struct Playground {
     refused: Option<String>,
 }
 
+/// The document snapshot and the page something was found on. An edit is a new snapshot; moving
+/// the view, which counts in the document's revision too, isn't. Held weakly, so the snapshot's
+/// memory goes with it while its address stays its own.
+struct PageKey(std::sync::Weak<Document>, NodeId);
+
+impl PageKey {
+    fn of(ds: &figcraft_engine::DocState) -> Self {
+        Self(Arc::downgrade(&ds.doc), ds.page)
+    }
+
+    fn is(&self, ds: &figcraft_engine::DocState) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&ds.doc)) && self.1 == ds.page
+    }
+}
+
 type PlayKey = (u64, u64, NodeId, String, CodeLang);
 
 struct Played {
@@ -153,10 +169,9 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
         return;
     }
     let Ok(ds) = app.session.ds() else { return };
-    let key = (ds.uid, ds.revision, ds.page);
-    if app.ui.dev.annotated_key != Some(key) {
+    if !app.ui.dev.annotated_key.as_ref().is_some_and(|k| k.is(ds)) {
         app.ui.dev.annotated = annotations::on_page(&ds.doc, ds.page);
-        app.ui.dev.annotated_key = Some(key);
+        app.ui.dev.annotated_key = Some(PageKey::of(ds));
     }
     // A filter on a category the file no longer has shows everything again.
     if let CategoryFilter::Only(id) = &app.ui.dev.categories
@@ -210,14 +225,12 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
     }
 }
 
-/// Bring the current page's measurements up to date (when the document, its revision or the page
-/// changed).
+/// Bring the current page's measurements up to date (when the document or the page changed).
 pub fn refresh_measurements(app: &mut FigApp) {
     let Ok(ds) = app.session.ds() else { return };
-    let key = (ds.uid, ds.revision, ds.page);
-    if app.ui.dev.measured_key != Some(key) {
+    if !app.ui.dev.measured_key.as_ref().is_some_and(|k| k.is(ds)) {
         app.ui.dev.measured = dev_measurements::on_page(&ds.doc, ds.page);
-        app.ui.dev.measured_key = Some(key);
+        app.ui.dev.measured_key = Some(PageKey::of(ds));
     }
 }
 

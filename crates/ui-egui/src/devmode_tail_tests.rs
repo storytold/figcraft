@@ -621,3 +621,71 @@ fn dev_mode_publishes_no_library() {
     assert!(u.app.session.doc().unwrap().published.is_none(), "Publish in Dev Mode publishes nothing");
     assert!(u.app.ui.toast.as_ref().is_some_and(|(m, _)| m.contains("Shift+D")));
 }
+
+/// Looking around makes a new revision of the file's state but no new document: the measurements,
+/// found by walking all the page's layers, are kept. Every change to the document finds them again:
+/// a gesture still under way, another person's edit in a live session, and another page shown.
+#[test]
+fn the_canvas_looks_for_measurements_again_only_when_the_document_changes() {
+    use egui::Event;
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 30, "width": 120, "height": 40, "parent": f})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
+    s.execute("devMode.addMeasurement", &json!({"from": a, "to": b})).unwrap();
+    let mut peer = crate::live_tests::share_with_peer(&mut s);
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    u.frame(vec![]);
+    let labels = |u: &Ui| crate::dev_mode::saved_lines(&u.app).filter_map(|g| g.label.clone()).collect::<Vec<_>>();
+    assert_eq!(labels(&u), ["20"]);
+
+    // Emptied, the list stays empty while only the view changes: the page isn't walked again.
+    u.app.ui.dev.measured.clear();
+    let (at, view) = (u.app.canvas.rect.center(), u.app.session.ds().unwrap().view.clone());
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Unknown,
+        delta: egui::vec2(0.0, 40.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    };
+    u.frame(vec![Event::PointerMoved(at), wheel]);
+    u.frame(vec![Event::Zoom(1.5)]);
+    u.run("view.zoomIn", json!({}));
+    u.frame(vec![]);
+    let now = &u.app.session.ds().unwrap().view;
+    assert!(now.cy != view.cy && now.zoom != view.zoom, "the view moved and zoomed");
+    assert!(u.app.ui.dev.measured.is_empty());
+
+    // Each step of a gesture is a document of its own, and so is what it goes back to.
+    u.app.session.begin_interaction("Move").unwrap();
+    for (y, gap) in [(100.0, "30"), (110.0, "40")] {
+        let to = figcraft_geom::Affine::translate((20.0, y));
+        u.app
+            .session
+            .preview(|doc, _| {
+                doc.get_mut(b)?.transform = to;
+                Ok(())
+            })
+            .unwrap();
+        u.frame(vec![]);
+        assert_eq!(labels(&u), [gap]);
+    }
+    u.app.session.cancel_interaction().unwrap();
+    u.frame(vec![]);
+    assert_eq!(labels(&u), ["20"], "the gesture was cancelled");
+
+    // The other person moves the layer.
+    peer.live_poll();
+    peer.execute("node.set", &json!({"id": b, "props": {"y": 120}})).unwrap();
+    peer.live_poll();
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(labels(&u), ["50"], "it follows an edit made elsewhere");
+
+    u.run("page.add", json!({}));
+    u.frame(vec![]);
+    assert!(labels(&u).is_empty(), "the new page has none");
+}
