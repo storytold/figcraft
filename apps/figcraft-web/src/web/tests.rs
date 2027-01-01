@@ -25,7 +25,7 @@ impl Page {
         figcraft_ui_egui::framework::install_headless(&ctx);
         let document = crate::page_document::PageDocument::open(key.clone(), "Poster".into(), &ctx);
         let fig = FigApp::new(Session::empty(), Box::new(NoServices));
-        Self { ctx, shell: WebShell { fig, host: None, document: Some(document), prototype: None, workspace: None }, key }
+        Self { ctx, shell: WebShell { fig, host: None, document: Some(document), prototype: None, workspace: None, to_refit: Vec::new() }, key }
     }
 
     /// The page once its document is open.
