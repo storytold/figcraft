@@ -915,17 +915,20 @@ fn is_grid_anchored(doc: &Document, id: NodeId) -> bool {
     doc.node(id).is_some_and(|n| n.child_layout.grid_column.is_some() || n.child_layout.grid_row.is_some())
 }
 
+/// Follow grid reading order by resolved cells, keeping non-flow children in their stored slots.
+fn grid_panel_order(doc: &Document, al: &figcraft_doc::AutoLayout, children: &[NodeId]) -> Vec<NodeId> {
+    let flow: Vec<NodeId> = children.iter().copied().filter(|&c| is_flow_child(doc, c)).collect();
+    let (mut cells, _) = figcraft_layout::grid_place(doc, al, &flow);
+    cells.sort_by_key(|c| (c.row, c.column));
+    let mut ordered = cells.into_iter().map(|c| c.id);
+    children.iter().map(|&id| if is_flow_child(doc, id) { ordered.next().unwrap_or(id) } else { id }).collect()
+}
+
 /// Follow auto-layout flow order (vertical, horizontal, or grid reading order by resolved cells,
 /// keeping non-flow children in their slots); elsewhere start at the top of the stacking order.
 fn panel_children(doc: &Document, n: &figcraft_doc::Node) -> Vec<NodeId> {
     match &n.layout {
-        Some(al) if al.mode == figcraft_doc::LayoutMode::Grid => {
-            let flow: Vec<NodeId> = n.children.iter().copied().filter(|&c| is_flow_child(doc, c)).collect();
-            let (mut cells, _) = figcraft_layout::grid_place(doc, al, &flow);
-            cells.sort_by_key(|c| (c.row, c.column));
-            let mut ordered = cells.into_iter().map(|c| c.id);
-            n.children.iter().map(|&id| if is_flow_child(doc, id) { ordered.next().unwrap_or(id) } else { id }).collect()
-        }
+        Some(al) if al.mode == figcraft_doc::LayoutMode::Grid => grid_panel_order(doc, al, &n.children),
         Some(_) => n.children.clone(),
         None => n.children.iter().rev().copied().collect(),
     }
@@ -1338,8 +1341,17 @@ fn drop_layers(app: &mut FigApp, doc: &Document, rows: &[Row], moving: &[NodeId]
         let below = parent.children.iter().take(gap).filter(|c| moved_set.contains(c)).count();
         gap - below
     });
-    let clear_ids: Vec<NodeId> =
-        ids.iter().copied().filter(|&id| doc.node(id).and_then(|n| n.parent) != Some(parent.id) && is_grid_anchored(doc, id)).collect();
+    let from_grid = |id: NodeId| {
+        doc.node(id)
+            .and_then(|n| n.parent)
+            .and_then(|pid| doc.node(pid))
+            .is_some_and(|p| p.layout.as_ref().is_some_and(|al| al.mode == figcraft_doc::LayoutMode::Grid))
+    };
+    let clear_ids: Vec<NodeId> = ids
+        .iter()
+        .copied()
+        .filter(|&id| doc.node(id).and_then(|n| n.parent) != Some(parent.id) && from_grid(id) && is_grid_anchored(doc, id))
+        .collect();
     if !forward {
         ids.reverse();
     }
@@ -1405,35 +1417,95 @@ fn drop_grid_layers(
             unanchor(&mut scratch, id);
         }
     }
-    loop {
-        let (cells, _) = figcraft_layout::grid_place(&scratch, al, &desired_flow);
-        let conflict = cells.windows(2).find_map(|pair| {
-            let (a, b) = (pair.first()?, pair.get(1)?);
-            ((a.row, a.column) > (b.row, b.column)).then_some((a.id, b.id))
-        });
-        let Some((a, b)) = conflict else { break };
-        let Some(victim) = [a, b].into_iter().find(|&id| is_grid_anchored(&scratch, id)) else { break };
-        unanchor(&mut scratch, victim);
+    // Prefer keeping untouched siblings in their existing stored order so mask paint runs and
+    // unaffected z-order relationships stay intact when placing `ids` already yields `desired`.
+    let stored_remaining: Vec<NodeId> = parent.children.iter().copied().filter(|c| !moved_set.contains(c)).collect();
+    let mut stored_candidates = Vec::new();
+    let mut push_candidate = |si: usize| {
+        if !stored_candidates.contains(&si) {
+            stored_candidates.push(si);
+        }
+    };
+    if let Some(next_id) = remaining.get(at)
+        && let Some(pos) = stored_remaining.iter().position(|c| c == next_id)
+    {
+        push_candidate(pos);
+    }
+    if let Some(prev_id) = at.checked_sub(1).and_then(|i| remaining.get(i))
+        && let Some(pos) = stored_remaining.iter().position(|c| c == prev_id)
+    {
+        push_candidate(pos + 1);
+    }
+    for si in 0..=stored_remaining.len() {
+        push_candidate(si);
+    }
+    let find_keep_index = |scratch: &Document| {
+        stored_candidates.iter().copied().find(|&si| {
+            let mut candidate = stored_remaining.clone();
+            candidate.splice(si..si, ids.iter().copied());
+            grid_panel_order(scratch, al, &candidate) == desired
+        })
+    };
+
+    let mut keep_index = find_keep_index(&scratch);
+    if keep_index.is_none() {
+        loop {
+            let (cells, _) = figcraft_layout::grid_place(&scratch, al, &desired_flow);
+            let conflict = cells.windows(2).find_map(|pair| {
+                let (a, b) = (pair.first()?, pair.get(1)?);
+                ((a.row, a.column) > (b.row, b.column)).then_some((a.id, b.id))
+            });
+            let Some((a, b)) = conflict else { break };
+            let Some(victim) = [a, b].into_iter().find(|&id| is_grid_anchored(&scratch, id)) else { break };
+            unanchor(&mut scratch, victim);
+        }
+        keep_index = find_keep_index(&scratch);
     }
 
     let mut steps = Vec::new();
-    let stored_remaining: Vec<NodeId> = parent.children.iter().copied().filter(|c| !moved_set.contains(c)).collect();
-    if stored_remaining != remaining {
-        let mut sim = parent.children.clone();
-        for (i, &cid) in remaining.iter().enumerate() {
-            if sim.get(i) != Some(&cid) {
-                sim.retain(|&c| c != cid);
-                let pos = i.min(sim.len());
-                sim.insert(pos, cid);
-                steps.push(json!({"command": "node.reorder", "params": {"id": cid, "index": i}}));
+    let (reparent_index, final_stored) = if let Some(si) = keep_index {
+        let mut s = stored_remaining;
+        s.splice(si..si, ids.iter().copied());
+        (Some(si), s)
+    } else {
+        if stored_remaining != remaining {
+            let mut sim = parent.children.clone();
+            for (i, &cid) in remaining.iter().enumerate() {
+                if sim.get(i) != Some(&cid) {
+                    sim.retain(|&c| c != cid);
+                    let pos = i.min(sim.len());
+                    sim.insert(pos, cid);
+                    steps.push(json!({"command": "node.reorder", "params": {"id": cid, "index": i}}));
+                }
             }
         }
+        (index, desired)
+    };
+
+    let mut needs_reparent = true;
+    if steps.is_empty()
+        && all_within
+        && final_stored == parent.children
+        && !clear_ids.is_empty()
+        && let Some(&first) = parent.children.first()
+        && parent.children.len() >= 2
+        && figcraft_engine::components::owning_instance(doc, parent.id).is_some()
+        && figcraft_engine::components::slot_scope(doc, parent.id).is_some_and(|slot| !figcraft_engine::components::slot_edited(doc, slot))
+    {
+        // Unedited instance slots adopt their default content only when `children` changes.
+        // Temporarily reorder and restore one sibling within this batch so the slot owns its
+        // content before `node.set` clears anchors (single undo step restores inheritance).
+        steps.push(json!({"command": "node.reorder", "params": {"id": first, "index": 1}}));
+        steps.push(json!({"command": "node.reorder", "params": {"id": first, "index": 0}}));
+        needs_reparent = false;
     }
-    let reparent_params = json!({"ids": ids, "parent": parent.id, "index": index});
+
     if steps.is_empty() && clear_ids.is_empty() {
-        app.run("layers.reparent", reparent_params);
+        app.run("layers.reparent", json!({"ids": ids, "parent": parent.id, "index": reparent_index}));
     } else {
-        steps.push(json!({"command": "layers.reparent", "params": reparent_params}));
+        if needs_reparent {
+            steps.push(json!({"command": "layers.reparent", "params": {"ids": ids, "parent": parent.id, "index": reparent_index}}));
+        }
         if !clear_ids.is_empty() {
             steps.push(json!({"command": "node.set", "params": {"ids": clear_ids, "props": {"gridColumn": null, "gridRow": null}}}));
         }
