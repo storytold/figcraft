@@ -54,7 +54,7 @@ pub(super) fn start(
         return finish(app, params, text, Some(SETUP));
     }
     if app.design_paste.pending.is_some() {
-        app.toast(tr("A design paste is still loading images."));
+        app.toast_tr(|| tr("A design paste is still loading images."));
         return;
     }
     let Ok(doc) = app.session.ds() else { return finish(app, params, text, None) };
@@ -83,7 +83,7 @@ pub(super) fn start(
         return finish(app, pending.params, pending.text, Some(crate::i18n::tr_noop("The image loader could not start.")));
     }
     app.design_paste.pending = Some(pending);
-    app.toast(tr("Loading images for pasted layers…"));
+    app.toast_tr(|| tr("Loading images for pasted layers…"));
 }
 
 pub(crate) fn poll(app: &mut FigApp) {
@@ -111,7 +111,7 @@ pub(crate) fn poll(app: &mut FigApp) {
         || p.clipboard_generation != app.session.clipboard.layers_generation
         || app.ui.home
     {
-        app.toast(tr("The paste destination changed while loading images. Paste again in the intended file."));
+        app.toast_tr(|| tr("The paste destination changed while loading images. Paste again in the intended file."));
         return;
     }
     if crate::menus::dev_mode_refuses(app, "edit.paste") {
@@ -240,20 +240,20 @@ pub(crate) fn preferences(app: &mut FigApp, ui: &mut egui::Ui) {
             if ui.add_enabled(!app.control_synthetic && !app.design_paste.draft.trim().is_empty(), crate::controls::Action::new(tr("Save token"))).clicked() {
                 let token = app.design_paste.draft.trim();
                 if token.bytes().any(|b| !b.is_ascii_graphic()) {
-                    app.toast(tr("The access token contains invalid characters."));
+                    app.toast_tr(|| tr("The access token contains invalid characters."));
                 } else if figcraft_agent::config::write_private(&path, token.as_bytes()).is_ok() {
                     app.design_paste.draft.clear();
-                    app.toast(tr("Clipboard image access saved."));
+                    app.toast_tr(|| tr("Clipboard image access saved."));
                 } else {
-                    app.toast(tr("The access token could not be saved in the settings folder."));
+                    app.toast_tr(|| tr("The access token could not be saved in the settings folder."));
                 }
             }
             if saved && ui.add_enabled(!app.control_synthetic, crate::controls::Action::new(tr("Remove token"))).clicked() {
                 if std::fs::remove_file(&path).is_ok() {
                     app.design_paste.draft.clear();
-                    app.toast(tr("Clipboard image access removed."));
+                    app.toast_tr(|| tr("Clipboard image access removed."));
                 } else {
-                    app.toast(tr("The saved token could not be removed."));
+                    app.toast_tr(|| tr("The saved token could not be removed."));
                 }
             }
         });

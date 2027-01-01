@@ -74,18 +74,16 @@ impl FigApp {
     /// Undo and redo take back only the page shown's steps: when it has none, or its step waits
     /// for a later one on another page, say which page (#3421).
     fn note_elsewhere(&mut self, id: &str, result: &Value) {
-        let Some(elsewhere) = result.get("elsewhere") else { return };
+        let Some(elsewhere) = result.get("elsewhere").filter(|_| matches!(id, "edit.undo" | "edit.redo")) else { return };
         let Some(name) = elsewhere.get("name").and_then(Value::as_str) else { return };
         let after = elsewhere.get("after").and_then(Value::as_bool).unwrap_or(false);
         let page = [("page", &name as &dyn std::fmt::Display)];
-        let msg = match (id, after) {
-            ("edit.undo", false) => crate::i18n::trf("Nothing to undo on this page. The last change was made on {page}.", &page),
-            ("edit.redo", false) => crate::i18n::trf("Nothing to redo on this page. The next change was made on {page}.", &page),
-            ("edit.undo", true) => crate::i18n::trf("Undo the later change on {page} first: this page's change can't go before it.", &page),
-            ("edit.redo", true) => crate::i18n::trf("Redo the change on {page} first: this page's change can't come back before it.", &page),
-            _ => return,
-        };
-        self.toast(msg);
+        self.toast_tr(|| match (id == "edit.undo", after) {
+            (true, false) => crate::i18n::trf("Nothing to undo on this page. The last change was made on {page}.", &page),
+            (false, false) => crate::i18n::trf("Nothing to redo on this page. The next change was made on {page}.", &page),
+            (true, true) => crate::i18n::trf("Undo the later change on {page} first: this page's change can't go before it.", &page),
+            (false, true) => crate::i18n::trf("Redo the change on {page} first: this page's change can't come back before it.", &page),
+        });
     }
 
     /// A programmatic command that changed the engine clipboard never wrote the system clipboard:
@@ -151,6 +149,13 @@ impl FigApp {
         log::warn!("{id}: {}", msg.escape_debug());
         self.toast_engine(e);
         self.ui.last_error = Some(msg);
+    }
+
+    /// [`show_error`](Self::show_error) for a UI text, as [`toast_tr`](Self::toast_tr): the last
+    /// error and the notifications keep its English.
+    pub(crate) fn show_error_tr<S: Into<String>>(&mut self, text: impl Fn() -> S) {
+        self.toast_tr(&text);
+        self.ui.last_error = Some(crate::i18n::in_english(|| text().into()));
     }
 
     /// Show an error as a toast, kept as the last error.

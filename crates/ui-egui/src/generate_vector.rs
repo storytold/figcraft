@@ -78,11 +78,11 @@ pub(crate) fn cut_short(answer: &str) -> String {
 /// The command found a description and a model is connected: ask the model for the drawing.
 pub(crate) fn start(app: &mut FigApp, data: &Value) {
     if app.chat.vector_job.is_some() {
-        app.toast(tr("A vector is already being generated."));
+        app.toast_tr(|| tr("A vector is already being generated."));
         return;
     }
     let Some(provider) = app.chat.agents.active().filter(|p| p.ready()).cloned() else {
-        app.toast(tr("Connect an AI model in the Agent tab to generate vectors."));
+        app.toast_tr(|| tr("Connect an AI model in the Agent tab to generate vectors."));
         return;
     };
     let (Some(doc), Some(prompt)) = (data["doc"].as_u64(), data["prompt"].as_str()) else { return };
@@ -106,11 +106,11 @@ pub(crate) fn start(app: &mut FigApp, data: &Value) {
         }
     });
     if let Err(e) = spawned {
-        app.toast(trf("Can't generate the vector: {error}", &[("error", &e)]));
+        app.toast_tr(|| trf("Can't generate the vector: {error}", &[("error", &e)]));
         return;
     }
     app.chat.vector_job = Some(Job { doc, request: data.clone(), result, answer: None, cancel });
-    app.toast(tr("Asking the model to draw it…"));
+    app.toast_tr(|| tr("Asking the model to draw it…"));
 }
 
 /// Each frame: place the drawing once the model has answered and no gesture on the canvas is under
@@ -130,7 +130,7 @@ pub(crate) fn poll(app: &mut FigApp) {
     let Some(mut job) = app.chat.vector_job.take() else { return };
     let Some(result) = job.answer.take() else { return };
     match result {
-        Err(e) => app.toast(trf("Can't generate the vector: {error}", &[("error", &e)])),
+        Err(e) => app.toast_tr(|| trf("Can't generate the vector: {error}", &[("error", &e)])),
         Ok(answer) => place(app, &job, &answer),
     }
 }
@@ -160,17 +160,17 @@ pub(crate) fn import_params(request: &Value, answer: &str, exists: impl Fn(u64) 
 
 fn place(app: &mut FigApp, job: &Job, answer: &str) {
     if app.session.ds().map(|d| d.uid).ok() != Some(job.doc) {
-        app.toast(tr("Another file is in front now: the vector was not placed."));
+        app.toast_tr(|| tr("Another file is in front now: the vector was not placed."));
         return;
     }
     // Switched to Inspect while the model was answering: Developer Mode doesn't edit.
     if app.ui.right_tab == crate::RightTab::Inspect && !figcraft_engine::devinspect::dev_mode_allows(COMMAND) {
-        app.toast(tr("Developer Mode only inspects: the vector was not placed."));
+        app.toast_tr(|| tr("Developer Mode only inspects: the vector was not placed."));
         return;
     }
     let exists = |id: u64| app.session.doc().is_ok_and(|d| d.node(figcraft_doc::NodeId(id)).is_some());
     match import_params(&job.request, answer, exists) {
-        Err(e) => app.toast(trf("Can't generate the vector: {error}", &[("error", &e)])),
+        Err(e) => app.toast_tr(|| trf("Can't generate the vector: {error}", &[("error", &e)])),
         Ok(params) => {
             if let Some(result) = app.run(COMMAND, params) {
                 // Only now is a description typed in the composer used up: after a failure it stays

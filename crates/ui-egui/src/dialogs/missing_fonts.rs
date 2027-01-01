@@ -386,11 +386,11 @@ fn replace(app: &mut FigApp, from: &str, to: &str) {
     let Some(result) = app.run_user("font.replace", json!({"from": {"family": from}, "to": {"family": to}})) else { return };
     // Read-only library copies keep it, so it stays on the list: say why.
     if let Some(why) = result["kept"]["why"].as_str() {
-        app.toast(trf("{family} stays in {why}", &[("family", &from), ("why", &why)]));
+        app.toast_tr(|| trf("{family} stays in {why}", &[("family", &from), ("why", &why)]));
     }
     // A style or weight variable keeps a style the new family lacks: say so.
     if let Some(why) = result["styleFromVariable"]["why"].as_str() {
-        app.toast(trf("Some text keeps its style: {why}", &[("why", &why)]));
+        app.toast_tr(|| trf("Some text keeps its style: {why}", &[("why", &why)]));
     }
     list(app, uid);
 }

@@ -1442,7 +1442,7 @@ fn embed_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
             Box::new(|app, _, v| {
                 if let Some(code) = v["code"].as_str() {
                     app.clipboard_set_text(code);
-                    app.toast(tr("Embed code copied"));
+                    app.toast_tr(|| tr("Embed code copied"));
                 }
             }),
         );

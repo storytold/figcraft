@@ -812,11 +812,11 @@ fn parse_object(answer: &str, wanted: &BTreeSet<u64>, max: usize) -> BTreeMap<u6
 /// The command found layers to rename and a model is connected: ask the model for their names.
 pub(crate) fn start(app: &mut FigApp, data: &Value) {
     if app.chat.rename_job.is_some() {
-        app.toast(tr("Layers are already being renamed."));
+        app.toast_tr(|| tr("Layers are already being renamed."));
         return;
     }
     let Some(provider) = app.chat.agents.active().filter(|p| p.ready()).cloned() else {
-        app.toast(tr("Connect an AI model in the Agent tab to rename layers from their content."));
+        app.toast_tr(|| tr("Connect an AI model in the Agent tab to rename layers from their content."));
         return;
     };
     let layers: Vec<Value> = data["layers"].as_array().cloned().unwrap_or_default();
@@ -838,12 +838,12 @@ pub(crate) fn start(app: &mut FigApp, data: &Value) {
         }
     });
     if let Err(e) = spawned {
-        app.toast(trf("Can't rename the layers: {error}", &[("error", &e)]));
+        app.toast_tr(|| trf("Can't rename the layers: {error}", &[("error", &e)]));
         return;
     }
     let n = eligible.len();
     app.chat.rename_job = Some(Job { doc, roots, eligible, result, answer: None, cancel });
-    app.toast(trf("Asking the model to name the layers ({n})…", &[("n", &n)]));
+    app.toast_tr(|| trf("Asking the model to name the layers ({n})…", &[("n", &n)]));
 }
 
 /// Each frame: apply the names once the model has answered and no gesture on the canvas is under
@@ -863,19 +863,19 @@ pub(crate) fn poll(app: &mut FigApp) {
     let Some(mut job) = app.chat.rename_job.take() else { return };
     let Some(result) = job.answer.take() else { return };
     match result {
-        Err(e) => app.toast(trf("Can't rename the layers: {error}", &[("error", &e)])),
+        Err(e) => app.toast_tr(|| trf("Can't rename the layers: {error}", &[("error", &e)])),
         Ok(names) => apply(app, &job, names),
     }
 }
 
 fn apply(app: &mut FigApp, job: &Job, names: BTreeMap<u64, String>) {
     if app.session.ds().map(|d| d.uid).ok() != Some(job.doc) {
-        app.toast(tr("Another file is in front now: the layers were not renamed."));
+        app.toast_tr(|| tr("Another file is in front now: the layers were not renamed."));
         return;
     }
     // Switched to Inspect while the model was answering: Developer Mode doesn't edit.
     if app.ui.right_tab == crate::RightTab::Inspect && !figcraft_engine::devinspect::dev_mode_allows("object.renameFromContent") {
-        app.toast(tr("Developer Mode only inspects: the layers were not renamed."));
+        app.toast_tr(|| tr("Developer Mode only inspects: the layers were not renamed."));
         return;
     }
     // Only the layers asked about: a layer that took one's id meanwhile has another token.
@@ -885,18 +885,18 @@ fn apply(app: &mut FigApp, job: &Job, names: BTreeMap<u64, String>) {
     };
     let names: Map<String, Value> = names.into_iter().filter(|(id, _)| still(*id)).map(|(id, name)| (id.to_string(), Value::String(name))).collect();
     if names.is_empty() {
-        app.toast(tr("The model gave no names for these layers."));
+        app.toast_tr(|| tr("The model gave no names for these layers."));
         return;
     }
     // A layer selected then deleted meanwhile drops out; the others are still renamed.
     let roots: Vec<u64> =
         job.roots.iter().copied().filter(|id| app.session.doc().is_ok_and(|d| d.node(figcraft_doc::NodeId(*id)).is_some())).collect();
     if roots.is_empty() {
-        app.toast(tr("The model gave no names for these layers."));
+        app.toast_tr(|| tr("The model gave no names for these layers."));
         return;
     }
     if let Some(v) = app.run("object.renameFromContent", json!({"ids": roots, "names": names})) {
         let n = v["renamed"].as_array().map_or(0, Vec::len);
-        app.toast(trf("Layers renamed: {n}", &[("n", &n)]));
+        app.toast_tr(|| trf("Layers renamed: {n}", &[("n", &n)]));
     }
 }

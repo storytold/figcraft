@@ -168,22 +168,22 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             if matches!((doc, &sel[..]), (Some(d), [i]) if figcraft_engine::markdown_doc::document_of(d, *i).is_some()) {
                 export_page_file(app, id, "md", json!({}));
             } else {
-                app.toast(tr("Select a document to export it as Markdown"));
+                app.toast_tr(|| tr("Select a document to export it as Markdown"));
             }
         }
         // The first selected layer's code, as Developer Mode shows it in that language.
         "edit.copyAsCss" | "edit.copyAsSwiftUi" | "edit.copyAsCompose" => {
             use figcraft_engine::codegen::CodeLang;
             let (lang, done) = match id {
-                "edit.copyAsSwiftUi" => (CodeLang::SwiftUi, tr("Copied as SwiftUI")),
-                "edit.copyAsCompose" => (CodeLang::Compose, tr("Copied as Compose")),
-                _ => (CodeLang::Css, tr("Copied as CSS")),
+                "edit.copyAsSwiftUi" => (CodeLang::SwiftUi, crate::i18n::tr_noop("Copied as SwiftUI")),
+                "edit.copyAsCompose" => (CodeLang::Compose, crate::i18n::tr_noop("Copied as Compose")),
+                _ => (CodeLang::Css, crate::i18n::tr_noop("Copied as CSS")),
             };
             let ids = app.session.selection();
             if let (Some(first), Ok(doc)) = (ids.first(), app.session.doc()) {
                 let code = figcraft_engine::codegen::code_for(doc, *first, lang);
                 app.clipboard_set_text(&code);
-                app.toast(done);
+                app.toast_tr(|| tr(done));
             }
         }
         "edit.copyAsSvg" => {
@@ -305,7 +305,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             let native_cut_only = id == "edit.cut" && !app.control_synthetic && !partial && !ids.is_empty() && plain.is_none() && svg.is_none();
             let ran = app.run(id, json!({}));
             if native_cut_only && ran.is_some() {
-                app.toast(tr("Cut to FigCraft’s clipboard. This selection could not be exported as SVG."));
+                app.toast_tr(|| tr("Cut to FigCraft’s clipboard. This selection could not be exported as SVG."));
             }
             // A partial copy put temporary layers on the engine clipboard; mirror their SVG.
             let refused = partial && ran.is_none();
@@ -380,7 +380,7 @@ pub(crate) fn export_motion_gif_at(
     }
     // The file the export started in, in front while its dialog opens (the dialog keeps it).
     let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
-        app.toast(tr("The file to export was closed"));
+        app.toast_tr(|| tr("The file to export was closed"));
         return;
     };
     let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
@@ -406,13 +406,13 @@ pub struct GifDownload {
 /// Start the GIF `params` asks for as a download ([`poll_gif_export`] makes it).
 fn start_gif_download(app: &mut FigApp, name: String, params: &serde_json::Value) {
     if app.ui.gif_export.is_some() {
-        app.toast(tr("A GIF is already being exported"));
+        app.toast_tr(|| tr("A GIF is already being exported"));
         return;
     }
     match figcraft_engine::cmd::animation::GifJob::prepare(&app.session, params) {
         Ok(job) => {
             app.ui.gif_export = Some(GifDownload { run: job.start(), name, shown: 0 });
-            app.toast(tr("Exporting GIF…"));
+            app.toast_tr(|| tr("Exporting GIF…"));
             if let Some(ctx) = &app.ui_context {
                 ctx.request_repaint();
             }
@@ -486,7 +486,7 @@ pub(crate) fn export_video_at(
     node: Option<figcraft_doc::NodeId>,
 ) {
     let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
-        app.toast(tr("The file to export was closed"));
+        app.toast_tr(|| tr("The file to export was closed"));
         return;
     };
     let file = app.session.doc().ok();
@@ -512,7 +512,7 @@ fn save_motion_export(app: &mut FigApp, doc: u64, file: &str, ext: &'static str,
         // The dialog brings the file back in front only in a window that shows it: its tab
         // may have moved to another window meanwhile, so it is found again here.
         let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
-            app.toast(tr("The file to export was closed"));
+            app.toast_tr(|| tr("The file to export was closed"));
             return;
         };
         crate::control_async::spawn_motion_export(app, path, params);

@@ -45,17 +45,17 @@ pub(crate) struct WatchfaceExportState {
 }
 pub(super) fn begin(app: &mut FigApp) -> bool {
     if app.services.downloads() || file_access::automated() {
-        app.toast(tr("Watchface resource export requires native user input."));
+        app.toast_tr(|| tr("Watchface resource export requires native user input."));
         return false;
     }
     if app.watchface_export.is_some() || app.pending_dialog.is_some() {
-        app.toast(tr("Another watchface export or native dialog is still active."));
+        app.toast_tr(|| tr("Another watchface export or native dialog is still active."));
         return false;
     }
     let setup = match app.session.ds().ok().map(WatchfaceSetup::capture) {
         Some(Ok(s)) => s,
         Some(Err(e)) => {
-            app.toast(e.message());
+            app.toast_tr(|| e.message());
             return false;
         }
         None => return false,
@@ -78,7 +78,7 @@ fn start_worker(app: &mut FigApp, ctx: &egui::Context, prepared: PreparedWatchfa
     }
     let valid=app.watchface_export.as_ref().is_some_and(|state|state.stamp.origin==app.windows.current && state.stamp.prepared_live(app,&prepared) && matches!(&state.phase,Phase::Setup(setup) if app.session.ds().is_ok_and(|ds|setup.prepare(ds).is_ok_and(|now|prepared.same_request(&now)))));
     if !valid {
-        app.toast(tr("The source or watchface configuration changed. Start again."));
+        app.toast_tr(|| tr("The source or watchface configuration changed. Start again."));
         return;
     }
     let Some(state) = app.watchface_export.as_mut() else {
@@ -184,7 +184,7 @@ fn queue_save(app: &mut FigApp) -> bool {
     };
     if stamp.origin != app.windows.current || !stamp.prepared_live(app, &prepared) || file_access::current() != roots {
         app.ui.watchface_open = false;
-        app.toast(tr("The source or export permission changed. Start again."));
+        app.toast_tr(|| tr("The source or export permission changed. Start again."));
         return false;
     }
     let token = stamp.token;
@@ -209,20 +209,22 @@ fn queue_save(app: &mut FigApp) -> bool {
             && stamp.prepared_live(app, &prepared);
         if !permitted {
             app.ui.watchface_open = false;
-            app.toast(tr("The source or export permission changed. No ZIP was saved."));
+            app.toast_tr(|| tr("The source or export permission changed. No ZIP was saved."));
             return;
         }
         match file_access::write_watchface_zip_new(&path, &archive.bytes, roots.as_ref()) {
             Ok(saved) => {
                 app.ui.watchface_open = false;
-                app.toast(if saved.cleanup_warning {
-                    tr("Watchface resource ZIP saved; staging cleanup could not be confirmed.")
-                } else {
-                    tr("Watchface resource ZIP saved. This is not a Huawei HWT file.")
+                app.toast_tr(|| {
+                    if saved.cleanup_warning {
+                        tr("Watchface resource ZIP saved; staging cleanup could not be confirmed.")
+                    } else {
+                        tr("Watchface resource ZIP saved. This is not a Huawei HWT file.")
+                    }
                 });
             }
             Err(e) => {
-                app.toast(format!("{}: {e}", tr("Watchface resource ZIP not saved")));
+                app.toast_tr(|| format!("{}: {e}", tr("Watchface resource ZIP not saved")));
                 app.watchface_export = Some(WatchfaceExportState { stamp, phase: Phase::Ready { prepared, roots, archive } });
             }
         }

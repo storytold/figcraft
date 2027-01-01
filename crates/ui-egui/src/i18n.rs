@@ -139,6 +139,40 @@ include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 /// Index into [`LANGS`] of the language the UI shows (0: English).
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    /// The [`LANGS`] index lookups on this thread use instead of [`CURRENT`], while [`in_english`]
+    /// builds a text.
+    static INSTEAD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The [`LANGS`] index lookups use: the UI language's, or English inside [`in_english`].
+fn showing() -> usize {
+    INSTEAD.get().unwrap_or_else(|| CURRENT.load(Ordering::Relaxed))
+}
+
+/// `text` built with every lookup on this thread in English: what the control channel reports for
+/// a message the window shows translated.
+pub(crate) fn in_english<T>(text: impl FnOnce() -> T) -> T {
+    with_index(0, text)
+}
+
+/// `run` with every lookup on this thread in language `code`, whatever the UI shows elsewhere.
+#[cfg(test)]
+pub(crate) fn in_language<T>(code: &str, run: impl FnOnce() -> T) -> T {
+    with_index(resolve(code, None), run)
+}
+
+fn with_index<T>(lang: usize, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INSTEAD.set(self.0);
+        }
+    }
+    let _restore = Restore(INSTEAD.replace(Some(lang)));
+    run()
+}
+
 /// The languages the UI can show, English first.
 pub fn languages() -> &'static [Lang] {
     LANGS
@@ -146,7 +180,7 @@ pub fn languages() -> &'static [Lang] {
 
 /// The language the UI shows.
 pub fn current() -> Option<&'static Lang> {
-    LANGS.get(CURRENT.load(Ordering::Relaxed))
+    LANGS.get(showing())
 }
 
 /// Whether the language the UI shows is written right to left, so the window mirrors.
@@ -275,7 +309,7 @@ pub fn tr(key: &str) -> &str {
 /// [`tr`] for text that comes from data and may have no catalog entry (an importer's notes, say):
 /// `None` when the catalog doesn't have it.
 pub fn try_tr(key: &str) -> Option<&str> {
-    try_tr_in(CURRENT.load(Ordering::Relaxed), key)
+    try_tr_in(showing(), key)
 }
 
 /// [`try_tr`] in language `lang`.
@@ -298,7 +332,7 @@ pub fn trf(key: &str, args: &[(&str, &dyn Display)]) -> String {
 
 /// The plural form of `key` (its English "other" form) for count `n`, with `{n}` and `args` filled.
 pub fn trn(key: &str, n: usize, args: &[(&str, &dyn Display)]) -> String {
-    let lang = CURRENT.load(Ordering::Relaxed);
+    let lang = showing();
     let text = counted(lang, key, n);
     let mut all: Vec<(&str, &dyn Display)> = vec![("n", &n)];
     all.extend_from_slice(args);
@@ -310,7 +344,7 @@ pub fn trn(key: &str, n: usize, args: &[(&str, &dyn Display)]) -> String {
 /// follows CLDR's rule for the number as written: 1.5 takes Czech's `many`, Russian's `other` and
 /// French's `one`; a count written without a fraction takes the integer rule of [`trn`].
 pub fn trn_decimal(key: &str, n: f64, decimals: usize, args: &[(&str, &dyn Display)]) -> String {
-    decimal_in(CURRENT.load(Ordering::Relaxed), key, n, decimals, args)
+    decimal_in(showing(), key, n, decimals, args)
 }
 
 /// [`trn_decimal`] in language `lang` (an index into [`LANGS`]).
@@ -471,7 +505,7 @@ fn fill(text: &str, args: &[(&str, &dyn Display)]) -> String {
 /// command id and batch step kept; any other error, and a key no catalog translates, reads the
 /// engine's English. What the CLI, MCP and the control channel return stays `e.to_string()`.
 pub fn engine_error(e: &figcraft_engine::EngineError) -> String {
-    engine_error_in(CURRENT.load(Ordering::Relaxed), e)
+    engine_error_in(showing(), e)
 }
 
 /// [`engine_error`] in language `lang`.
@@ -490,7 +524,7 @@ fn engine_error_in(lang: usize, e: &figcraft_engine::EngineError) -> String {
 /// A refusal's reason on its own (the engine's English `english`, a read-only file's reason say)
 /// in the current language: by its stable key in [`figcraft_engine::MESSAGES`], else `english`.
 pub fn engine_reason(english: &str) -> &str {
-    engine_reason_in(CURRENT.load(Ordering::Relaxed), english)
+    engine_reason_in(showing(), english)
 }
 
 /// [`engine_reason`] in language `lang`.
@@ -525,7 +559,7 @@ pub fn menu_item<'a>(id: &str, english: &'a str) -> Cow<'a, str> {
 /// A command's or menu item's label: the catalog wording from `chain`, keeping a dialog's trailing
 /// ellipsis when the English label has one.
 fn label<'a>(menu: bool, id: &str, english: &'a str) -> Cow<'a, str> {
-    let text = chain(CURRENT.load(Ordering::Relaxed)).find_map(|l| menu.then(|| find(l.menu(), id)).flatten().or_else(|| find(l.commands(), id)));
+    let text = chain(showing()).find_map(|l| menu.then(|| find(l.menu(), id)).flatten().or_else(|| find(l.commands(), id)));
     match text {
         Some(Text::Plain(s) | Text::Plural(Forms { other: s, .. })) if english.ends_with('…') && !s.ends_with('…') => Cow::Owned(format!("{s}…")),
         Some(Text::Plain(s) | Text::Plural(Forms { other: s, .. })) => Cow::Borrowed(s),

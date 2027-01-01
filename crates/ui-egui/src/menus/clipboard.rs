@@ -23,12 +23,12 @@ pub(crate) fn paste_from_menu(app: &mut FigApp, at: Option<(f64, f64)>) {
         return paste(app, None, at);
     }
     let page = app.session.page().ok();
-    read_for_paste(app, crate::i18n::tr("Couldn't read the clipboard, so nothing was pasted."), move |app, read| {
+    read_for_paste(app, crate::i18n::tr_noop("Couldn't read the clipboard, so nothing was pasted."), move |app, read| {
         let text = match read {
             Ok(text) => text,
             Err(why) => match app.ui.last_copy.clone().filter(|_| app.ui.last_copy_generation == app.session.clipboard.layers_generation) {
                 Some(ours) => ours,
-                None => return app.toast(why),
+                None => return app.toast_tr(|| crate::i18n::tr(&why).to_owned()),
             },
         };
         if app.session.page().ok() == page || text.starts_with(crate::widgets::style_picker::STYLE_CLIP) {
@@ -225,10 +225,10 @@ pub fn paste_replace(app: &mut FigApp) {
         return;
     }
     let ids = app.session.selection().to_vec();
-    read_for_paste(app, crate::i18n::tr("Couldn't read the clipboard, so nothing was replaced."), move |app, read| {
+    read_for_paste(app, crate::i18n::tr_noop("Couldn't read the clipboard, so nothing was replaced."), move |app, read| {
         let text = match read {
             Ok(text) => text,
-            Err(why) => return app.toast(why),
+            Err(why) => return app.toast_tr(|| crate::i18n::tr(&why).to_owned()),
         };
         if text.starts_with(crate::widgets::style_picker::STYLE_CLIP) {
             return;
@@ -243,7 +243,7 @@ pub fn paste_replace(app: &mut FigApp) {
 }
 
 /// Read the system clipboard's text without holding the window, then `done` with it or, when the
-/// read fails, with `error`.
+/// read fails, with `error` (a [`tr_noop`](crate::i18n::tr_noop) key).
 fn read_for_paste(app: &mut FigApp, error: &str, done: impl FnOnce(&mut FigApp, Result<String, String>) + 'static) {
     use crate::services::Picked;
     app.start_pick(

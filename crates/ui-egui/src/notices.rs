@@ -209,4 +209,24 @@ mod tests {
         assert!(n.list.len() <= KEEP);
         assert!(n.list.iter().all(|x| x.text != "a"), "the oldest went first");
     }
+
+    /// A window in Russian shows its messages in Russian; the notifications and the last error the
+    /// control channel reads keep their English, with counts and names filled in.
+    #[test]
+    fn translated_messages_keep_their_english_for_the_control_channel() {
+        crate::i18n::in_language("ru", || {
+            let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+            app.toast_tr(|| crate::i18n::trn("Folder deleted; its {n} files are kept", 2, &[]));
+            let shown = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+            assert_eq!(shown, "Папка удалена; её 2 файла сохранены");
+            assert_eq!(app.ui.notices.inspect()["items"][0]["text"], "Folder deleted; its 2 files are kept");
+
+            assert!(crate::widgets::style_picker::paste_style(&mut app, &format!("{}not a style", crate::widgets::style_picker::STYLE_CLIP)));
+            let shown = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+            assert_eq!(shown, "Не удалось прочитать скопированный стиль.");
+            assert_eq!(app.ui.last_error.as_deref(), Some("Could not read the copied style."));
+            assert_eq!(app.ui.notices.inspect()["items"][0]["text"], "Could not read the copied style.");
+            assert_eq!(tr("Folder name"), "Имя папки", "the window's language is back");
+        });
+    }
 }

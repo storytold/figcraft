@@ -78,7 +78,7 @@ impl FigApp {
             }
             Delivery::Pending => {
                 // A host's answer brings the warning along later (`document_stored`), the platform's doesn't.
-                self.toast(if by_platform && r.get("warnings").is_some() {
+                self.toast_tr(|| if by_platform && r.get("warnings").is_some() {
                     i18n::trf(
                         "Saving {name}… Some fonts may be missing from the file's font record: text is bound to font variables in too many mode combinations.",
                         &[("name", &name)],

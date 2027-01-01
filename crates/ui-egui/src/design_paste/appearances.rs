@@ -144,7 +144,7 @@ fn start(app: &mut FigApp, file: Value) {
         return;
     }
     if app.design_paste.appearances.is_some() {
-        app.toast(tr("A source SVG is already being matched."));
+        app.toast_tr(|| tr("A source SVG is already being matched."));
         return;
     }
     let Ok(ds) = app.session.ds() else {
@@ -176,11 +176,11 @@ fn start(app: &mut FigApp, file: Value) {
         }
     });
     if spawned.is_err() {
-        app.toast(tr("The source SVG matcher could not start."));
+        app.toast_tr(|| tr("The source SVG matcher could not start."));
         return;
     }
     app.design_paste.appearances = Some(Pending { window, uid, revision, result });
-    app.toast(tr("Matching source image appearances…"));
+    app.toast_tr(|| tr("Matching source image appearances…"));
 }
 
 pub(super) fn poll(app: &mut FigApp) {
@@ -209,23 +209,27 @@ pub(super) fn poll(app: &mut FigApp) {
                 if notes.is_empty() { message } else { format!("{message} {}", notes.join(" · ")) }
             };
             if rows.is_empty() {
-                app.toast(with_notes(
-                    tr("No matching adjusted image fills were found. Paste the original design layers first, then choose their source SVG.")
-                        .to_string(),
-                ));
+                app.toast_tr(|| {
+                    with_notes(
+                        tr("No matching adjusted image fills were found. Paste the original design layers first, then choose their source SVG.")
+                            .to_string(),
+                    )
+                });
                 return;
             }
             let n = rows.len();
             if !app.session.ds().is_ok_and(|d| d.uid == p.uid && d.revision == p.revision) || crate::menus::dev_mode_refuses(app, "file.import") {
-                app.toast(trf("The destination changed. Saved {n} appearances for subsequent pastes.", &[("n", &saved.to_string())]));
+                app.toast_tr(|| trf("The destination changed. Saved {n} appearances for subsequent pastes.", &[("n", &saved.to_string())]));
                 return;
             }
             if let Some(r) = app.run_user("image.applySourceRenditions", json!({"imageRenditions":rows})) {
                 let applied = r["applied"].as_u64().unwrap_or(0);
-                app.toast(with_notes(trf(
-                    "Matched {n} appearances across {applied} paints. Saved {saved} for future pastes. Unmatched SVG images: {skipped}.",
-                    &[("n", &n.to_string()), ("applied", &applied.to_string()), ("saved", &saved.to_string()), ("skipped", &skipped.to_string())],
-                )));
+                app.toast_tr(|| {
+                    with_notes(trf(
+                        "Matched {n} appearances across {applied} paints. Saved {saved} for future pastes. Unmatched SVG images: {skipped}.",
+                        &[("n", &n.to_string()), ("applied", &applied.to_string()), ("saved", &saved.to_string()), ("skipped", &skipped.to_string())],
+                    ))
+                });
             }
         }
         Err(e) => {

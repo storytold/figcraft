@@ -158,7 +158,7 @@ fn finish(app: &mut FigApp, done: DoneSave) {
 /// out) or why it failed.
 pub(crate) fn spawn_motion_export(app: &mut FigApp, path: PathBuf, params: Value) {
     if let Some(v) = &app.async_control.video {
-        app.toast(if v.gif { tr("A GIF is already being exported") } else { tr("A video is already being exported") });
+        app.toast_tr(|| if v.gif { tr("A GIF is already being exported") } else { tr("A video is already being exported") });
         return;
     }
     let gif = GifJob::is_call("motion.export", &params);
@@ -188,7 +188,7 @@ pub(crate) fn spawn_motion_export(app: &mut FigApp, path: PathBuf, params: Value
     match spawned {
         Ok(_) => {
             app.async_control.video = Some(VideoExport { gif, progress, shown: 0, done });
-            app.toast(if gif { tr("Exporting GIF…") } else { tr("Exporting video…") });
+            app.toast_tr(|| if gif { tr("Exporting GIF…") } else { tr("Exporting video…") });
         }
         Err(e) => app.show_error(e.to_string()),
     }
@@ -208,8 +208,9 @@ fn poll_video(app: &mut FigApp) {
         Err(TryRecvError::Disconnected) => {
             let gif = v.gif;
             app.async_control.video = None;
-            let why = if gif { tr("The GIF export stopped before it finished") } else { tr("The video export stopped before it finished") };
-            app.show_error(why.to_string());
+            app.show_error_tr(
+                || if gif { tr("The GIF export stopped before it finished") } else { tr("The video export stopped before it finished") },
+            );
         }
         Err(TryRecvError::Empty) => {
             let (drawn, all) = (v.progress[0].load(Ordering::Relaxed), v.progress[1].load(Ordering::Relaxed));

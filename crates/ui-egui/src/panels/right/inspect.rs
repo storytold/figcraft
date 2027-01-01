@@ -248,7 +248,7 @@ enum AssetExport {
 /// the image's own extension (`file.exportImage`); in the browser, a download of its `image.data`.
 fn save_original(app: &mut FigApp, id: NodeId, index: usize, stem: &str) {
     let Some(ext) = app.session.doc().ok().and_then(|d| figcraft_engine::asset_handoff::original_ext(d, id, index)) else {
-        app.toast(tr("The file doesn't hold this image's original"));
+        app.toast_tr(|| tr("The file doesn't hold this image's original"));
         return;
     };
     let file = format!("{stem}.{ext}");

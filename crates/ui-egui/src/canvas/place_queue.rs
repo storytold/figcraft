@@ -72,7 +72,7 @@ pub(crate) fn start(app: &mut FigApp, mut files: Vec<Value>) {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
     app.canvas.placing = Some(Queue { doc, serial, files: files.into(), press: None, thumb: None, placed: 0 });
-    app.toast(tr("Click or drag to place each image, or click a shape to fill it. Escape cancels."));
+    app.toast_tr(|| tr("Click or drag to place each image, or click a shape to fill it. Escape cancels."));
 }
 
 /// How many images wait to be placed.

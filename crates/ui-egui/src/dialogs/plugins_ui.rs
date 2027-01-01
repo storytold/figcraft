@@ -792,7 +792,7 @@ fn rated(app: &mut FigApp, _: &Context, v: Value) {
     let id = v["plugin"].as_str().unwrap_or_default();
     let name = app.session.prefs.plugins.iter().find(|p| p.manifest.id == id).map_or(id, |p| p.manifest.name.as_str()).to_string();
     let stars = v["stars"].as_u64().unwrap_or_default() as usize;
-    app.toast(trn("Rated {name} {n} stars", stars, &[("name", &name)]));
+    app.toast_tr(|| trn("Rated {name} {n} stars", stars, &[("name", &name)]));
 }
 
 /// Side of a star in a plugin's ratings, and of the stars to rate it with.

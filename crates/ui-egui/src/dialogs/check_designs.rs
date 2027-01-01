@@ -217,7 +217,7 @@ fn apply(app: &mut FigApp, steps: Vec<Value>) {
     };
     if done.is_some() {
         // Said aloud too: the row (and the focus on its Apply) goes.
-        app.toast(trf("Values bound to a variable or style: {n}", &[("n", &n)]));
+        app.toast_tr(|| trf("Values bound to a variable or style: {n}", &[("n", &n)]));
     }
 }
 

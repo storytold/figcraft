@@ -1657,7 +1657,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
                             write(app, &target, &paint, false);
                             finish(app);
                         }
-                        _ => app.toast(tr("No color of this hue and opacity reaches the contrast needed").to_string()),
+                        _ => app.toast_tr(|| tr("No color of this hue and opacity reaches the contrast needed").to_string()),
                     }
                 }
             }

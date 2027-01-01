@@ -176,7 +176,7 @@ fn picker(app: &mut FigApp, ui: &mut Ui, anchor: Rect, bottom: f32, t: &Tokens) 
         }
         Some(Picked::Delete(name)) => {
             if app.run("board.deleteTemplate", json!({"name": name})).is_some() {
-                app.toast(crate::i18n::trf("Deleted the template “{name}”", &[("name", &name)]));
+                app.toast_tr(|| crate::i18n::trf("Deleted the template “{name}”", &[("name", &name)]));
             }
         }
         Some(Picked::Save) => {

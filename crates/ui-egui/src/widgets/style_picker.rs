@@ -331,7 +331,7 @@ fn open_requested(app: &mut FigApp, ctx: &egui::Context) {
     if edit.is_some() {
         open_editing(app, slot, edit, 140.0);
     } else {
-        app.toast(tr("The style is no longer in this library"));
+        app.toast_tr(|| tr("The style is no longer in this library"));
     }
 }
 
@@ -1793,7 +1793,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             let tabs_before = app.session.docs.len();
             // A document-supplied path must pass the library loader's local-file checks.
             if !app.session.libraries.load(&path).is_ok_and(|lib| lib.manifest.id == library) {
-                app.toast(tr("The source library is unavailable"));
+                app.toast_tr(|| tr("The source library is unavailable"));
             } else if app.run("file.open", json!({"path": path})).is_some() {
                 let uid = front(app);
                 // A newly opened tab joins the drawing window at the end of its frame.
@@ -1898,17 +1898,17 @@ fn new_folder(shown: &[&Style], picked: &[String], first: &Style, name: &str) ->
     use figcraft_engine::cmd::variables::{NAME_MAX, tidy_name};
     let name = tidy_name(name);
     if name.is_empty() {
-        return Err(tr("Enter a folder name"));
+        return Err(crate::i18n::tr_noop("Enter a folder name"));
     }
     let path = tidy_name(&format!("{}/{name}", folder(&first.name)));
     // style.move would cut a longer path, and the cut could split a folder name.
     if path.chars().count() > NAME_MAX {
-        return Err(tr("Folder name is too long. Choose a shorter name."));
+        return Err(crate::i18n::tr_noop("Folder name is too long. Choose a shorter name."));
     }
     // Compare folders as the list shows them: "Primary / Red" sits in "Primary".
     let prefix = format!("{path}/");
     if shown.iter().any(|s| format!("{}/", tidy_name(folder(&s.name))).starts_with(&prefix)) {
-        return Err(tr("Folder already exists. Choose a different name."));
+        return Err(crate::i18n::tr_noop("Folder already exists. Choose a different name."));
     }
     let members: Vec<_> = shown.iter().filter(|s| picked.contains(&s.id)).map(|s| &s.id).collect();
     let mut q = json!({"styles": members, "folder": path});
@@ -1930,7 +1930,7 @@ fn new_folder_field(app: &mut FigApp, ui: &mut Ui, id: Id, indent: f32, submit: 
         match submit(&name) {
             Ok(v) => q = Some(v),
             Err(message) => {
-                app.toast(message);
+                app.toast_tr(|| tr(message));
                 ui.data_mut(|d| d.insert_temp(id.with("start"), name));
                 open = true;
             }

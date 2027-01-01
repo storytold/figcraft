@@ -168,7 +168,7 @@ impl FigApp {
     pub fn note_projects(&mut self, notice: Option<&ProjectsNotice>) {
         let Some(notice) = notice else { return };
         let kept = |k: &Option<String>| k.clone().unwrap_or_default();
-        let msg = match notice {
+        self.toast_tr(|| match notice {
             ProjectsNotice::Repaired { fixes, kept: k } => {
                 trn("Your folders had {n} broken references: they were repaired (the original file is kept at {path})", *fixes, &[("path", &kept(k))])
             }
@@ -187,8 +187,7 @@ impl FigApp {
                 *fixes,
                 &[("error", error)],
             ),
-        };
-        self.toast(msg);
+        });
     }
 
     /// Keep the library when it changed. A failure is said once and tried again a little later;
@@ -206,7 +205,7 @@ impl FigApp {
             Ok(()) => {
                 self.session.projects.unsaved = false;
                 if self.ui.home_view.projects.failed.take().is_some() {
-                    self.toast(tr("Your folders and favorites are saved again"));
+                    self.toast_tr(|| tr("Your folders and favorites are saved again"));
                 }
             }
             Err(ProjectsNotSaved::Changed) => self.ui.home_view.projects.changed = true,
@@ -214,7 +213,7 @@ impl FigApp {
                 log::warn!("projects: couldn't save: {e:?}");
                 let first = self.ui.home_view.projects.failed.replace(now).is_none();
                 if first {
-                    self.toast(trf("Couldn't save your folders and favorites: {error}", &[("error", &e.why())]));
+                    self.toast_tr(|| trf("Couldn't save your folders and favorites: {error}", &[("error", &e.why())]));
                 }
             }
         }
@@ -227,7 +226,7 @@ impl FigApp {
         if keep_mine {
             match self.services.save_projects(&self.session.projects, true) {
                 Ok(()) => self.session.projects.unsaved = false,
-                Err(e) => self.toast(trf("Couldn't save your folders and favorites: {error}", &[("error", &e.why())])),
+                Err(e) => self.toast_tr(|| trf("Couldn't save your folders and favorites: {error}", &[("error", &e.why())])),
             }
             return;
         }
@@ -238,7 +237,7 @@ impl FigApp {
                 self.session.projects = theirs;
                 self.ui.home_view.projects.failed = None;
             }
-            Err(e) => self.toast(trf("Couldn't read the folders and favorites another window saved: {error}", &[("error", &e)])),
+            Err(e) => self.toast_tr(|| trf("Couldn't read the folders and favorites another window saved: {error}", &[("error", &e)])),
         }
     }
 
@@ -496,7 +495,7 @@ fn folder_action(app: &mut FigApp, action: FolderAction) {
         FolderAction::Drop(path, id) => {
             let name = app.session.projects.folder(&id).map(|f| f.name.clone()).unwrap_or_default();
             if app.run("projects.moveFiles", json!({"paths": [path], "folder": id})).is_some_and(|r| r["moved"].as_u64() > Some(0)) {
-                app.toast(trf("Moved to {folder}", &[("folder", &name)]));
+                app.toast_tr(|| trf("Moved to {folder}", &[("folder", &name)]));
             }
         }
     }
@@ -522,7 +521,7 @@ pub(crate) fn locate(app: &mut FigApp, path: String) {
     app.pick_open(tr("Locate file"), PROJECT_EXTENSIONS, move |app, to| {
         let to = to.to_string_lossy().into_owned();
         match app.session.execute("projects.relink", &json!({"from": path, "to": to})) {
-            Ok(_) => app.toast(tr("File located: it keeps its folder and favorite")),
+            Ok(_) => app.toast_tr(|| tr("File located: it keeps its folder and favorite")),
             Err(e) => app.toast(e.to_string()),
         }
     });
@@ -1464,7 +1463,7 @@ fn finish(app: &mut FigApp, dialog: Dialog) {
         Dialog::Delete { id } => match app.session.execute("projects.deleteFolder", &json!({"id": id})) {
             Ok(r) => {
                 let files = usize::try_from(r["files"].as_u64().unwrap_or(0)).unwrap_or(0);
-                app.toast(trn("Folder deleted; its {n} files are kept", files, &[]));
+                app.toast_tr(|| trn("Folder deleted; its {n} files are kept", files, &[]));
                 if app.ui.home_view.folder.as_ref().is_some_and(|f| app.session.projects.folder(f).is_none()) {
                     app.ui.home_view.section = Section::Folders;
                     app.ui.home_view.folder = None;
