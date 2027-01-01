@@ -66,6 +66,7 @@ pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance
 pub(crate) use instances::{copy_group, path_map};
 pub use map::{MapEntry, NO_DESCRIPTION, NO_DOCS_URL, dependency_map};
 pub use multi_edit::{VariantEdit, in_variant, mirror_variant_edits, variant_counterparts};
+pub(crate) use multi_edit::{edited_with, moved_as, place_in_set};
 #[cfg(test)]
 pub(crate) use patch::{FULL_REBUILD, PATCHED};
 pub use patch::{follow_main, sync_after_edit};
