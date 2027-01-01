@@ -511,6 +511,7 @@ fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
         (other, _) => return Err(unexpected(&other)),
     };
     let mut out = published_json(&sel, &lib);
+    s.live.library_fetching.remove(&link);
     s.libraries.insert(&link, Ok(Arc::new(lib)));
     if let Some(f) = kept {
         out["file"] = json!(f.file);

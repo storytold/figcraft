@@ -385,28 +385,14 @@ impl LiveLink for NetLink {
         if self.fetching.swap(true, Ordering::SeqCst) {
             return false;
         }
+        let non_reports: Vec<String> = jobs.iter().filter(|(_, req)| !is_library_report(req)).map(|(link, _)| link.clone()).collect();
         let (inbox, fetching, limits, wake) = (self.libraries.clone(), self.fetching.clone(), self.limits, self.wake.clone());
         let spawned = std::thread::Builder::new().name("library-fetch".into()).spawn(move || {
-            for (link, req) in jobs {
-                // A report's answer says nothing about the library (and an older server refuses it).
-                let report = matches!(
-                    req,
-                    LibraryReq::ReportDetached(_) | LibraryReq::ReportInserted(_) | LibraryReq::ReportAssets(_) | LibraryReq::ReportAssetActions(_)
-                );
-                let reply = manage::library(&link, req, &limits, CONNECT);
-                if !report {
-                    inbox.push(Event::Library { link, reply });
-                }
-            }
-            // Done: the UI's next frame may send what waited (the last request may have been a
-            // report, whose answer wakes nothing).
-            fetching.store(false, Ordering::SeqCst);
-            wake();
+            run_library_jobs(jobs, &inbox, &fetching, &wake, |link, req| manage::library(link, req, &limits, CONNECT));
         });
-        // A thread that can't start isn't retried at once (the next check tries again).
         if let Err(e) = spawned {
             log::warn!("team libraries: can't start a thread: {e}");
-            self.fetching.store(false, Ordering::SeqCst);
+            fail_library_jobs(&self.libraries, &self.fetching, &self.wake, non_reports, &e);
         }
         true
     }
@@ -542,10 +528,98 @@ fn plugins(server: &str, req: PluginReq, limits: &NetLimits) -> Result<PluginRep
     manage::plugins(&server, key.trim(), req, limits, CONNECT)
 }
 
+fn is_library_report(req: &LibraryReq) -> bool {
+    matches!(req, LibraryReq::ReportDetached(_) | LibraryReq::ReportInserted(_) | LibraryReq::ReportAssets(_) | LibraryReq::ReportAssetActions(_))
+}
+
+fn run_library_jobs(
+    jobs: Vec<(String, LibraryReq)>,
+    inbox: &Inbox,
+    fetching: &AtomicBool,
+    wake: &Waker,
+    mut run: impl FnMut(&str, LibraryReq) -> Result<LibraryReply, String>,
+) {
+    struct Reset<'a> {
+        fetching: &'a AtomicBool,
+        wake: &'a Waker,
+    }
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            // Done: the UI's next frame may send what waited (the last request may have been a
+            // report, whose answer wakes nothing).
+            self.fetching.store(false, Ordering::SeqCst);
+            (self.wake)();
+        }
+    }
+    let _reset = Reset { fetching, wake };
+    for (link, req) in jobs {
+        // A report's answer says nothing about the library (and an older server refuses it).
+        let report = is_library_report(&req);
+        let reply = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&link, req))) {
+            Ok(r) => r,
+            Err(_) => Err("library request failed unexpectedly".into()),
+        };
+        if !report {
+            inbox.push(Event::Library { link, reply });
+        }
+    }
+}
+
+fn fail_library_jobs(inbox: &Inbox, fetching: &AtomicBool, wake: &Waker, non_reports: Vec<String>, err: impl std::fmt::Display) {
+    let reason = format!("can't start a thread for the request: {err}");
+    for link in non_reports {
+        inbox.push(Event::Library { link, reply: Err(reason.clone()) });
+    }
+    fetching.store(false, Ordering::SeqCst);
+    wake();
+}
+
 impl Drop for NetLink {
     /// The process may end next, so what is left to do on the router is waited for here too
     /// (the headless server has no other end).
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn failed_spawn_and_panicking_worker_deliver_errors_and_clear_fetching() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        let wake: Waker = Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        let inbox = Inbox::new(wake.clone());
+        let fetching = AtomicBool::new(true);
+
+        fail_library_jobs(&inbox, &fetching, &wake, vec!["figcraft://a".into()], "os thread limit");
+        assert!(!fetching.load(Ordering::SeqCst));
+        assert!(wakes.load(Ordering::SeqCst) >= 1);
+        let events = inbox.drain();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], Event::Library { link, reply: Err(msg) } if link == "figcraft://a" && msg.contains("os thread limit")));
+
+        fetching.store(true, Ordering::SeqCst);
+        let jobs = vec![
+            ("figcraft://boom".into(), LibraryReq::Fetch { have: None, usage: None }),
+            ("figcraft://report".into(), LibraryReq::ReportDetached(figcraft_collab::message::Detached { file: "f".into(), components: Vec::new() })),
+            ("figcraft://ok".into(), LibraryReq::Fetch { have: None, usage: None }),
+        ];
+        run_library_jobs(jobs, &inbox, &fetching, &wake, |link, _| {
+            if link.ends_with("boom") {
+                panic!("boom");
+            }
+            Ok(LibraryReply::Empty)
+        });
+        assert!(!fetching.load(Ordering::SeqCst));
+        let events = inbox.drain();
+        assert_eq!(events.len(), 2, "non-report jobs both produce replies while report job is silent");
+        assert!(matches!(&events[0], Event::Library { link, reply: Err(_) } if link == "figcraft://boom"));
+        assert!(matches!(&events[1], Event::Library { link, reply: Ok(LibraryReply::Empty) } if link == "figcraft://ok"));
     }
 }

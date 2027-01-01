@@ -1168,3 +1168,152 @@ fn unselected_assets_stay_excluded_when_republishing_without_include() {
     assert_eq!(v5["components"].as_u64(), Some(3));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Style-only libraries have no offered components (`component_folders` is empty), so
+/// `publish_excluded` is the only non-empty field on the snapshot's `Libraries`; saving and
+/// reopening must still keep unselected styles out of `library.list` and default `library.publish`.
+#[test]
+fn style_only_library_keeps_unselected_styles_excluded_after_reopen() {
+    let d = dir("style-only-excluded");
+    let lib_path = path_str(&d.join("styles.figcraft"));
+    let mut s = Session::new();
+    ex(&mut s, "style.create", json!({"type": "paint", "name": "Alpha", "value": [{"type": "solid", "color": "#111111"}]}));
+    ex(&mut s, "style.create", json!({"type": "paint", "name": "Beta", "value": [{"type": "solid", "color": "#222222"}]}));
+
+    let v1 = ex(&mut s, "library.publish", json!({"include": ["Alpha"]}));
+    assert_eq!((v1["components"].as_u64(), v1["styles"].as_u64()), (Some(0), Some(1)));
+    ex(&mut s, "file.saveAs", json!({"path": lib_path}));
+
+    let mut reopened = Session::empty();
+    ex(&mut reopened, "file.open", json!({"path": lib_path}));
+    let listed = ex(&mut reopened, "library.list", json!({"assets": true}));
+    let selected =
+        |name: &str| listed["publishable"]["styles"].as_array().unwrap().iter().find(|r| r["name"] == name).and_then(|r| r["selected"].as_bool());
+    assert_eq!(selected("Alpha"), Some(true));
+    assert_eq!(selected("Beta"), Some(false), "Beta stayed unselected after reopen: {listed}");
+
+    ex(&mut reopened, "style.update", json!({"style": "Alpha", "value": "#333333"}));
+    let v2 = ex(&mut reopened, "library.publish", json!({}));
+    assert_eq!((v2["version"].as_u64(), v2["styles"].as_u64()), (Some(2), Some(1)));
+    let m2 = &reopened.doc().unwrap().published.as_ref().unwrap().manifest;
+    assert!(m2.styles.iter().any(|st| st.name == "Alpha" && st.published));
+    assert!(!m2.styles.iter().any(|st| st.name == "Beta" && st.published), "{:?}", m2.styles);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Recording a newly excluded asset when the offered assets themselves did not change is a real
+/// publication update and must not be rejected as "no changes to publish".
+#[test]
+fn selection_only_exclusion_changes_save_when_offered_assets_are_unchanged() {
+    let mut s = Session::new();
+    let comp = |s: &mut Session, name: &str, x: f64| {
+        let f = idv(&ex(s, "frame.create", json!({"x": x, "y": 0, "width": 60, "height": 40, "name": name})));
+        idv(&ex(s, "component.create", json!({"ids": [f]})))
+    };
+    let a = comp(&mut s, "A", 0.0);
+    let v1 = ex(&mut s, "library.publish", json!({}));
+    assert_eq!((v1["version"].as_u64(), v1["components"].as_u64()), (Some(1), Some(1)));
+
+    // Create B and explicitly publish only A without editing A: B's exclusion must be saved.
+    let b = comp(&mut s, "B", 100.0);
+    let v2 = ex(&mut s, "library.publish", json!({"include": ["A"]}));
+    assert_eq!((v2["version"].as_u64(), v2["components"].as_u64()), (Some(2), Some(1)));
+
+    // Repeating the same publish immediately with nothing new is still rejected as unchanged.
+    let err = s.execute("library.publish", &json!({"include": ["A"]})).unwrap_err();
+    assert!(err.to_string().contains("no changes"), "{err}");
+
+    // Editing A and publishing with `{}` keeps B excluded.
+    ex(&mut s, "node.set", json!({"id": a, "props": {"opacity": 0.75}}));
+    let v3 = ex(&mut s, "library.publish", json!({}));
+    assert_eq!((v3["version"].as_u64(), v3["components"].as_u64()), (Some(3), Some(1)));
+    let m3 = &s.doc().unwrap().published.as_ref().unwrap().manifest;
+    assert!(m3.components.iter().any(|c| c.id == a && c.published));
+    assert!(!m3.components.iter().any(|c| c.id == b && c.published), "{:?}", m3.components);
+}
+
+/// Restoring an earlier saved version rewinds the document's `NodeId` allocator while preserving
+/// the file's published library; a brand-new component that reuses an excluded `NodeId` carries a
+/// distinct generation token and must be selected by default.
+#[test]
+fn new_component_reusing_excluded_id_after_version_restore_is_selected() {
+    let mut s = Session::new();
+    let comp = |s: &mut Session, name: &str, x: f64| {
+        let f = idv(&ex(s, "frame.create", json!({"x": x, "y": 0, "width": 60, "height": 40, "name": name})));
+        idv(&ex(s, "component.create", json!({"ids": [f]})))
+    };
+    let a = comp(&mut s, "A", 0.0);
+    let saved = ex(&mut s, "file.saveVersion", json!({"name": "Only A"}))["id"].clone();
+
+    let b = comp(&mut s, "B", 100.0);
+    let b_guid = s.doc().unwrap().node(b).unwrap().guid;
+    ex(&mut s, "library.publish", json!({"include": ["A"]}));
+
+    ex(&mut s, "version.restore", json!({"id": saved}));
+    let c = comp(&mut s, "C", 200.0);
+    let c_guid = s.doc().unwrap().node(c).unwrap().guid;
+    assert_eq!(c, b, "restored allocator reuses B's NodeId for C");
+    assert_ne!(c_guid, b_guid, "C carries a fresh generation token");
+
+    let listed = ex(&mut s, "library.list", json!({"assets": true}));
+    let c_selected = listed["publishable"]["components"].as_array().unwrap().iter().find(|r| r["name"] == "C").and_then(|r| r["selected"].as_bool());
+    assert_eq!(c_selected, Some(true), "brand-new C is selected despite reusing B's NodeId: {listed}");
+
+    let v2 = ex(&mut s, "library.publish", json!({}));
+    assert_eq!((v2["version"].as_u64(), v2["components"].as_u64()), (Some(2), Some(2)));
+    let m2 = &s.doc().unwrap().published.as_ref().unwrap().manifest;
+    assert!(m2.components.iter().any(|x| x.id == a && x.published));
+    assert!(m2.components.iter().any(|x| x.id == c && x.name == "C" && x.published));
+}
+
+/// Files published by 0.21.0 carry `publish_excluded = None` in their snapshot; reopening and
+/// republishing them must not silently expand the library with previously unselected assets, while
+/// upgrading the snapshot to `Some(...)` so subsequent new components ARE selected by default.
+#[test]
+fn republishing_legacy_library_without_exclusion_metadata_does_not_silently_expand() {
+    let d = dir("legacy-0210-republish");
+    let lib_path = path_str(&d.join("legacy.figcraft"));
+    let mut s = Session::new();
+    let comp = |s: &mut Session, name: &str, x: f64| {
+        let f = idv(&ex(s, "frame.create", json!({"x": x, "y": 0, "width": 60, "height": 40, "name": name})));
+        idv(&ex(s, "component.create", json!({"ids": [f]})))
+    };
+    let a = comp(&mut s, "A", 0.0);
+    let b = comp(&mut s, "B", 100.0);
+    ex(&mut s, "library.publish", json!({"include": ["A"]}));
+    // Strip `publish_excluded` from the v1 snapshot to simulate a 0.21.0 archive on disk.
+    {
+        let doc = s.doc_mut().unwrap();
+        let pub_lib = Arc::make_mut(doc.published.as_mut().unwrap());
+        Arc::make_mut(&mut pub_lib.doc).libraries_mut().publish_excluded = None;
+    }
+    ex(&mut s, "file.saveAs", json!({"path": lib_path}));
+
+    let mut reopened = Session::empty();
+    ex(&mut reopened, "file.open", json!({"path": lib_path}));
+    assert_eq!(reopened.doc().unwrap().published.as_ref().unwrap().doc.libraries.publish_excluded, None);
+
+    let listed = ex(&mut reopened, "library.list", json!({"assets": true}));
+    let selected =
+        |name: &str| listed["publishable"]["components"].as_array().unwrap().iter().find(|r| r["name"] == name).and_then(|r| r["selected"].as_bool());
+    assert_eq!(selected("A"), Some(true));
+    assert_eq!(selected("B"), Some(false), "legacy unselected B is not checked: {listed}");
+
+    ex(&mut reopened, "node.set", json!({"id": a, "props": {"opacity": 0.8}}));
+    let v2 = ex(&mut reopened, "library.publish", json!({}));
+    assert_eq!((v2["version"].as_u64(), v2["components"].as_u64()), (Some(2), Some(1)));
+    let pub2 = reopened.doc().unwrap().published.as_ref().unwrap();
+    assert!(pub2.manifest.components.iter().any(|x| x.id == a && x.published));
+    assert!(!pub2.manifest.components.iter().any(|x| x.id == b && x.published));
+    assert!(pub2.doc.libraries.publish_excluded.is_some(), "v2 records exclusion metadata");
+
+    // Once upgraded in v2, a newly created component C is selected by default on v3 while B stays out.
+    let c = comp(&mut reopened, "C", 200.0);
+    let v3 = ex(&mut reopened, "library.publish", json!({}));
+    assert_eq!((v3["version"].as_u64(), v3["components"].as_u64()), (Some(3), Some(2)));
+    let m3 = &reopened.doc().unwrap().published.as_ref().unwrap().manifest;
+    assert!(m3.components.iter().any(|x| x.id == a && x.published));
+    assert!(m3.components.iter().any(|x| x.id == c && x.published));
+    assert!(!m3.components.iter().any(|x| x.id == b && x.published));
+    let _ = std::fs::remove_dir_all(&d);
+}

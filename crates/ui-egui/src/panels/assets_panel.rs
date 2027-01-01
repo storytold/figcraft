@@ -25,7 +25,7 @@ use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2}
 use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind};
 use figcraft_engine::library;
 use figcraft_engine::library_builtin::is_builtin_link;
-use figcraft_engine::library_server::{is_server_link, shown_path};
+use figcraft_engine::library_server::{ServerPublication, is_server_link, shown_path};
 use serde_json::{Value, json};
 
 use crate::FigApp;
@@ -933,6 +933,10 @@ fn folders(
 
 /// Secondary text, wrapped to the panel.
 pub(super) fn hint(ui: &mut Ui, text: &str) {
+    let _ = hint_resp(ui, text);
+}
+
+fn hint_resp(ui: &mut Ui, text: &str) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
     let galley = ui.painter().layout(text.to_string(), regular(11.0), t.text_secondary, (w - PAD * 2.0).max(40.0));
@@ -941,6 +945,7 @@ pub(super) fn hint(ui: &mut Ui, text: &str) {
     // Mirrored, the text ends `PAD` in from the right edge, where its lines start.
     let x = if rtl(ui) { r.max.x - PAD - galley.size().x } else { r.min.x + PAD };
     ui.painter().galley(pos2(x, r.min.y + 2.0), galley, t.text_secondary);
+    resp
 }
 
 /// Two-column thumbnail tiles; only the rows in view are laid out. The tiles in (and next to) the
@@ -1643,12 +1648,14 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     let mut form: PublishForm = ui.data(|d| d.get_temp(form_id)).unwrap_or_default();
     title(ui, w, tr("This file"));
     let m = doc.published.as_ref().map(|p| &p.manifest);
-    // A file on a server publishes its library there (a live file doesn't keep a local one).
+    // A file on a server publishes its library there: always load the server's current publication
+    // (others may have published since any local `doc.published` snapshot was made).
     let server = app.session.server_link();
-    let on_server_lib = server.as_deref().and_then(|l| match app.session.libraries.cached(l) {
-        Some(Ok(lib)) => Some(lib.clone()),
+    let server_pub = server.as_ref().map(|link| app.session.server_publication(link, false));
+    let on_server_lib = match &server_pub {
+        Some(ServerPublication::Loaded(Some(lib))) => Some(lib.clone()),
         _ => None,
-    });
+    };
     let on_server = on_server_lib.as_ref().map(|lib| lib.manifest.version);
     let status = match (&server, on_server, m) {
         (Some(_), Some(v), _) => trf("{name} · version {v} on the server", &[("name", &doc.name), ("v", &v)]),
@@ -1662,20 +1669,32 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         hint(ui, tr("Create components, styles or variables to publish them as a library."));
         return;
     }
-    let def = library::default_selection(doc, on_server_lib.as_deref().or(doc.published.as_deref()));
+    let server_why = match &server_pub {
+        Some(ServerPublication::Loading) => Some(tr("Fetching from the server…").to_string()),
+        Some(ServerPublication::Failed(err)) => Some(trf("Couldn't check the server library: {error}", &[("error", err)])),
+        _ => None,
+    };
+    let server_ready = server_why.is_none();
+    let def = match &server_pub {
+        Some(ServerPublication::Loading | ServerPublication::Failed(_)) => library::Selection::default(),
+        Some(ServerPublication::Loaded(Some(lib))) => library::default_selection(doc, Some(lib.as_ref())),
+        Some(ServerPublication::Loaded(None)) | None => library::default_selection(doc, doc.published.as_deref()),
+    };
     let mut include: Vec<Value> = Vec::new();
     // What is unchecked: withdrawn on purpose, which the publish is told, as it refuses to drop
     // an asset the last version offered that `include` merely leaves out. That version is the
     // server's for Publish to server, so every unchecked asset goes, offered or not.
     let mut exclude: Vec<Value> = Vec::new();
     let mut check = |ui: &mut Ui, key: String, default: bool, label: &str| -> bool {
-        let on = form.picked.get(&key).copied().unwrap_or(default);
+        let on = if server_ready { form.picked.get(&key).copied().unwrap_or(default) } else { false };
         let mut clicked = false;
         start_row(ui, |ui| {
-            clicked = crate::widgets::checkbox(ui, on, label);
+            ui.add_enabled_ui(server_ready, |ui| {
+                clicked = crate::widgets::checkbox(ui, on, label);
+            });
         });
-        let on = if clicked { !on } else { on };
-        if clicked {
+        let on = if server_ready && clicked { !on } else { on };
+        if server_ready && clicked {
             form.picked.insert(key, on);
         }
         on
@@ -1749,7 +1768,8 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         form.description = Some(t);
     }
     form.seen = now;
-    let description = form.description.clone().unwrap_or_else(|| m.map(|m| m.description.clone()).unwrap_or_default());
+    let prev_manifest = on_server_lib.as_ref().map(|p| &p.manifest).or(m);
+    let description = form.description.clone().unwrap_or_else(|| prev_manifest.map(|m| m.description.clone()).unwrap_or_default());
     let description_id = Id::unique(("asset_publish_description", file));
     start_row(ui, |ui| {
         if let Some(d) = crate::widgets::text_field(ui, description_id, &description, w - PAD * 2.0, tr("Description (optional)")) {
@@ -1770,11 +1790,38 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
                 app.cancel_background(TO_SERVER);
             }
         } else if server.is_some() {
-            to_server = crate::widgets::button(ui, tr("Publish to server"), true, any).clicked();
+            let enabled = any && server_ready;
+            let mut btn = crate::widgets::button(ui, tr("Publish to server"), true, enabled);
+            if !enabled {
+                crate::a11y::disabled(&btn);
+                if let Some(why) = &server_why {
+                    crate::a11y::describe(&btn, why);
+                    btn = btn.on_hover_text(why);
+                }
+            }
+            to_server = btn.clicked();
         } else {
-            publish = crate::widgets::button(ui, if m.is_some() { tr("Publish changes") } else { tr("Publish") }, true, any).clicked();
+            let btn = crate::widgets::button(ui, if m.is_some() { tr("Publish changes") } else { tr("Publish") }, true, any);
+            if !any {
+                crate::a11y::disabled(&btn);
+            }
+            publish = btn.clicked();
         }
     });
+    if let Some(why) = &server_why {
+        let resp = hint_resp(ui, why);
+        crate::a11y::announce(&resp, why);
+    }
+    if matches!(server_pub, Some(ServerPublication::Failed(_))) {
+        start_row(ui, |ui| {
+            if crate::widgets::button(ui, tr("Try again"), false, true).clicked()
+                && let Some(link) = &server
+            {
+                let _ = app.session.server_publication(link, true);
+                ui.ctx().request_repaint();
+            }
+        });
+    }
     ui.add_space(12.0);
     match &server {
         Some(link) => usage(app, ui, w, link),

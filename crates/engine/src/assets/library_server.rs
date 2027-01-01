@@ -31,6 +31,17 @@ pub const MAX_USAGE: usize = 10_000;
 /// checking another forgets the one used longest ago.
 pub const MAX_TEAM_LIBRARIES: usize = 500;
 
+/// Where a server file's own library fetch stands ([`Session::server_publication`]).
+#[derive(Clone, Debug)]
+pub enum ServerPublication {
+    /// A fetch is on its way (or queued behind another background library check).
+    Loading,
+    /// The server answered: `Some(lib)` when published, `None` when not published there yet.
+    Loaded(Option<Arc<PublishedLibrary>>),
+    /// The fetch failed before an answer was cached.
+    Failed(String),
+}
+
 /// How [`Prefs::team_libraries`](crate::Prefs) keeps a link: its SHA-256, so the preferences hold
 /// no token.
 fn link_key(link: &str) -> String {
@@ -369,7 +380,7 @@ impl Session {
             Some(Ok(lib)) => lib.manifest.version < version,
             _ => true,
         };
-        let jobs: Vec<(String, LibraryReq)> = doc
+        let mut jobs: Vec<(String, LibraryReq)> = doc
             .libraries
             .enabled
             .iter()
@@ -382,6 +393,21 @@ impl Session {
                 (l.path.clone(), LibraryReq::Fetch { have, usage: Some(usage(&doc, &l.id)) })
             })
             .collect();
+        if let Some(own) = self
+            .live
+            .get(session)
+            .filter(|l| l.syncing())
+            .and_then(|l| l.info.as_ref())
+            .filter(|i| i.role == crate::live::Role::Guest && i.access == crate::live::Access::Edit)
+            .map(|i| i.link.clone())
+            .filter(|link| self.libraries.cached(link).is_some() && newer(link) && !jobs.iter().any(|(l, _)| l == link))
+        {
+            let have = match self.libraries.cached(&own) {
+                Some(Ok(lib)) => Some(lib.manifest.version),
+                _ => None,
+            };
+            jobs.push((own, LibraryReq::Fetch { have, usage: None }));
+        }
         // Confined to automation roots, nothing reaches a server (#1095).
         if jobs.is_empty() || crate::file_access::network_refused().is_some() {
             return;
@@ -414,6 +440,42 @@ impl Session {
         }
     }
 
+    /// Current cached state of server file `link`'s own published library, starting a background
+    /// fetch when not yet cached (or again when `retry` is `true`).
+    pub fn server_publication(&mut self, link: &str, retry: bool) -> ServerPublication {
+        if retry {
+            self.libraries.remove(link);
+            self.live.library_fetching.remove(link);
+            self.live.library_notices.retain(|(l, _)| l != link);
+        }
+        if self.libraries.is_not_published(link) {
+            return ServerPublication::Loaded(None);
+        }
+        match self.libraries.cached(link) {
+            Some(Ok(lib)) => return ServerPublication::Loaded(Some(lib.clone())),
+            Some(Err(err)) => return ServerPublication::Failed(err.to_string()),
+            None => {}
+        }
+        if self.live.library_fetching.contains(link) {
+            return ServerPublication::Loading;
+        }
+        if let Some(why) = crate::file_access::network_refused() {
+            self.libraries.insert(link, Err(why.clone()));
+            return ServerPublication::Failed(why);
+        }
+        if !self.live.available() {
+            let why = crate::live::NO_TEAM_LIBRARIES.to_string();
+            self.libraries.insert(link, Err(why.clone()));
+            return ServerPublication::Failed(why);
+        }
+        self.live.library_fetching.insert(link.to_string());
+        let waiting = &mut self.live.library_notices;
+        waiting.retain(|(l, _)| l != link);
+        waiting.push((link.to_string(), LibraryReq::Fetch { have: None, usage: None }));
+        self.library_notices_due();
+        ServerPublication::Loading
+    }
+
     /// Take the answer to a fetch of the team library behind `link` into the cache. While the
     /// server can't be reached (or refuses) the last library fetched stays in use.
     pub(crate) fn take_library(
@@ -421,10 +483,12 @@ impl Session {
         link: &str,
         reply: std::result::Result<LibraryReply, String>,
     ) -> std::result::Result<Arc<PublishedLibrary>, String> {
+        self.live.library_fetching.remove(link);
         let kept = match self.libraries.cached(link) {
             Some(Ok(lib)) => Some(lib.clone()),
             _ => None,
         };
+        let is_empty = matches!(&reply, Ok(LibraryReply::Empty));
         let result = match reply {
             Ok(LibraryReply::Library { archive, .. }) => read_archive(&archive).map(Arc::new),
             Ok(LibraryReply::Unchanged { .. }) => kept.clone().ok_or_else(|| NOT_FETCHED.to_string()),
@@ -438,6 +502,10 @@ impl Session {
             (Err(e), Some(lib)) => {
                 log::info!("team library {}: {e}; the last version fetched stays in use", shown_path(link));
                 Ok(lib)
+            }
+            (Err(e), None) if is_empty => {
+                self.libraries.insert_not_published(link);
+                Err(e)
             }
             (result, _) => {
                 self.libraries.insert(link, result.clone());

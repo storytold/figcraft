@@ -417,6 +417,8 @@ pub struct Lives {
     /// Team library fetches a server's notice asked for that waited for an earlier check to finish
     /// (sent from [`Session::live_poll`]).
     pub(crate) library_notices: Vec<(String, LibraryReq)>,
+    /// Server links whose own library fetch was started in the background and hasn't answered yet.
+    pub(crate) library_fetching: BTreeSet<String>,
     /// Ports routers kept open, of every private session ([`kept`]).
     pub(crate) kept: kept::KeptPorts,
 }

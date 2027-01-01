@@ -387,7 +387,11 @@ pub fn publishable(doc: &Document) -> Selection {
 pub fn default_selection(doc: &Document, prev: Option<&PublishedLibrary>) -> Selection {
     let all = publishable(doc);
     let manifest = prev.map(|p| &p.manifest);
-    let excluded = prev.map(|p| &p.doc.libraries.publish_excluded);
+    let excluded = prev.and_then(|p| p.doc.libraries.publish_excluded.as_ref());
+    // A snapshot published before `publish_excluded` existed recorded no exclusion list, so keep
+    // its default selection to what it already offered (or carried as a hidden dependency now
+    // unhidden) instead of silently adding unselected assets back.
+    let legacy = prev.is_some() && excluded.is_none();
     // `last`: whether it was offered last time, and under which name.
     // `unselected`: whether it existed (unhidden) and was left unselected last time.
     let pick = |last: Option<(bool, &str)>, unselected: bool, name: Option<&str>| {
@@ -395,7 +399,8 @@ pub fn default_selection(doc: &Document, prev: Option<&PublishedLibrary>) -> Sel
             && !unselected
             && match last {
                 Some((offered, was)) if !hidden_name(was) => offered,
-                _ => true,
+                Some(_) => true,
+                None => !legacy,
             }
     };
     Selection {
@@ -403,10 +408,11 @@ pub fn default_selection(doc: &Document, prev: Option<&PublishedLibrary>) -> Sel
             .components
             .into_iter()
             .filter(|c| {
+                let node = doc.node(*c);
                 pick(
                     manifest.and_then(|m| m.component(*c)).map(|a| (a.published, a.name.as_str())),
-                    excluded.is_some_and(|e| e.components.contains(c)),
-                    doc.node(*c).map(|n| n.name.as_str()),
+                    excluded.is_some_and(|e| node.is_some_and(|n| e.excludes_component(*c, n.guid))),
+                    node.map(|n| n.name.as_str()),
                 )
             })
             .collect(),
@@ -591,12 +597,15 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
     };
     let all_local = publishable(doc);
     let offered_styles: BTreeSet<&str> = styles.iter().map(String::as_str).collect();
+    let excluded_components: Vec<(NodeId, NodeGuid)> = all_local
+        .components
+        .into_iter()
+        .filter(|c| !components.contains(c))
+        .filter_map(|c| doc.node(c).filter(|n| !hidden_name(&n.name)).map(|n| (c, n.guid)))
+        .collect();
     let publish_excluded = figcraft_doc::PublishExcluded {
-        components: all_local
-            .components
-            .into_iter()
-            .filter(|c| !components.contains(c) && doc.node(*c).is_some_and(|n| !hidden_name(&n.name)))
-            .collect(),
+        components: excluded_components.iter().map(|(c, _)| *c).collect(),
+        component_guids: excluded_components.into_iter().collect(),
         styles: all_local
             .styles
             .into_iter()
@@ -612,7 +621,7 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
     (libs.styles, libs.variables, libs.collections) = from;
     libs.stickers = stickers;
     libs.component_folders = components.iter().map(|id| (*id, asset_folder(doc, *id).0)).collect();
-    libs.publish_excluded = publish_excluded;
+    libs.publish_excluded = Some(publish_excluded);
     for h in used_images(&snap) {
         if let Some(img) = doc.images.get(&h) {
             snap.images.insert(h, img.clone());
@@ -695,11 +704,17 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         variables,
     };
     let texts = |d: &Document| guideline_documents(d).map(|(n, md)| (n.name.clone(), md.to_string())).collect::<Vec<_>>();
+    let same_exclusions = |a: &Option<figcraft_doc::PublishExcluded>, b: &Option<figcraft_doc::PublishExcluded>| match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        (None, Some(y)) => y.is_empty(),
+        _ => a == b,
+    };
     if let Some(p) = prev
         && (LibraryManifest { version: p.manifest.version, time: p.manifest.time, ..manifest.clone() }) == p.manifest
         && texts(&p.doc) == texts(&snap)
         && p.doc.libraries.stickers == snap.libraries.stickers
         && p.doc.libraries.component_folders == snap.libraries.component_folders
+        && same_exclusions(&p.doc.libraries.publish_excluded, &snap.libraries.publish_excluded)
     {
         return Err(disabled(cmd, format!("no changes to publish since version {}", p.manifest.version)));
     }
@@ -758,6 +773,9 @@ impl Entry {
 #[derive(Clone, Debug, Default)]
 pub struct Cache {
     entries: HashMap<String, Entry>,
+    /// Server links whose last fetch answered [`LibraryReply::Empty`] (no library published on the
+    /// server yet), distinguished from transport or parse failures.
+    not_published: BTreeSet<String>,
 }
 
 impl Cache {
@@ -802,7 +820,9 @@ impl Cache {
         };
         if self.entries.len() >= MAX_CACHED && !self.entries.contains_key(path) {
             self.entries.clear();
+            self.not_published.clear();
         }
+        self.not_published.remove(path);
         self.entries.insert(path.to_string(), Entry { stamp: stamp.ok(), read_at, result: result.clone() });
         result.map_err(EngineError::Other)
     }
@@ -819,8 +839,27 @@ impl Cache {
     pub fn insert(&mut self, path: &str, result: std::result::Result<Arc<PublishedLibrary>, String>) {
         if self.entries.len() >= MAX_CACHED && !self.entries.contains_key(path) {
             self.entries.clear();
+            self.not_published.clear();
         }
+        self.not_published.remove(path);
         self.entries.insert(path.to_string(), Entry { stamp: None, read_at: None, result });
+    }
+
+    /// Remember that the server answered [`LibraryReply::Empty`] for `path` (not published yet).
+    pub fn insert_not_published(&mut self, path: &str) {
+        self.insert(path, Err(crate::library_server::NO_LIBRARY.into()));
+        self.not_published.insert(path.to_string());
+    }
+
+    /// Whether `path`'s cached entry came from [`LibraryReply::Empty`] rather than a fetch failure.
+    pub fn is_not_published(&self, path: &str) -> bool {
+        self.not_published.contains(path)
+    }
+
+    /// Drop any cached result for `path` so the next fetch tries again.
+    pub fn remove(&mut self, path: &str) {
+        self.entries.remove(path);
+        self.not_published.remove(path);
     }
 }
 

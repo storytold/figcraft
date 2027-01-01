@@ -240,10 +240,11 @@ pub struct Libraries {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub component_folders: BTreeMap<NodeId, Vec<String>>,
     /// In a published snapshot, the publishable (non-hidden) local assets of the source file that
-    /// were left unselected when that version was published, so later publishes keep them out of
-    /// the default selection instead of silently adding them back.
-    #[serde(default, skip_serializing_if = "PublishExcluded::is_empty")]
-    pub publish_excluded: PublishExcluded,
+    /// were left unselected when that version was published (`Some`, even when empty), so later
+    /// publishes keep them out of the default selection instead of silently adding them back. `None`
+    /// on ordinary documents and on older snapshots published before exclusion metadata was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_excluded: Option<PublishExcluded>,
     /// Main components cut from a file that published them and pasted into this one: the
     /// library asset each was, so this file's publish review tells them from new components.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -300,6 +301,11 @@ impl StickerMarks {
 pub struct PublishExcluded {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub components: BTreeSet<NodeId>,
+    /// Generation token of each excluded component at publish time, so a later component that
+    /// reuses the same [`NodeId`] after `version.restore` or undo has a distinct token and is
+    /// selected as new.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub component_guids: BTreeMap<NodeId, NodeGuid>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub styles: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
@@ -309,6 +315,13 @@ pub struct PublishExcluded {
 impl PublishExcluded {
     pub fn is_empty(&self) -> bool {
         self.components.is_empty() && self.styles.is_empty() && self.collections.is_empty()
+    }
+
+    /// Whether component `id` with generation `guid` was excluded when this version was published.
+    /// A zero `guid` means the layer arrived without tokens (e.g. from an older server) and is
+    /// matched by [`NodeId`] alone; any newly created component has a non-zero [`NodeGuid`].
+    pub fn excludes_component(&self, id: NodeId, guid: NodeGuid) -> bool {
+        self.components.contains(&id) && (guid.is_zero() || self.component_guids.get(&id).is_none_or(|kept| *kept == guid))
     }
 }
 
@@ -388,6 +401,7 @@ impl Libraries {
             && self.asset_counts.is_empty()
             && self.stickers.is_empty()
             && self.component_folders.is_empty()
+            && self.publish_excluded.is_none()
             && self.moved.is_empty()
     }
 
@@ -529,4 +543,44 @@ pub fn used_images(doc: &Document) -> BTreeSet<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libraries_serializes_publish_excluded_even_when_only_field() {
+        let mut doc = Document::new("Styles");
+        assert!(doc.libraries.is_empty());
+
+        // A snapshot with zero excluded assets still records `Some(empty)` so it does not
+        // round-trip back as a legacy (`None`) snapshot without exclusion metadata.
+        doc.libraries_mut().publish_excluded = Some(PublishExcluded::default());
+        assert!(!doc.libraries.is_empty());
+        let json = serde_json::to_string(&doc).unwrap();
+        let back: Document = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.libraries.publish_excluded, Some(PublishExcluded::default()));
+
+        // Style-only exclusion metadata also survives JSON round-trip.
+        doc.libraries_mut().publish_excluded = Some(PublishExcluded { styles: BTreeSet::from(["S:2".to_string()]), ..Default::default() });
+        let json = serde_json::to_string(&doc).unwrap();
+        let back: Document = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.libraries.publish_excluded, doc.libraries.publish_excluded);
+    }
+
+    #[test]
+    fn publish_excluded_checks_component_guid_with_backward_compat() {
+        let id = NodeId(7);
+        let g1 = NodeGuid::fresh();
+        let g2 = NodeGuid::fresh();
+        let tracked = PublishExcluded { components: BTreeSet::from([id]), component_guids: BTreeMap::from([(id, g1)]), ..Default::default() };
+        assert!(tracked.excludes_component(id, g1));
+        assert!(!tracked.excludes_component(id, g2), "reused NodeId with a newer generation token is not excluded");
+        assert!(tracked.excludes_component(id, NodeGuid::ZERO), "layer synced without tokens matches by id");
+
+        let bare: PublishExcluded = serde_json::from_str(r#"{"components":[7]}"#).unwrap();
+        assert!(bare.excludes_component(id, g1));
+        assert!(bare.excludes_component(id, g2));
+    }
 }

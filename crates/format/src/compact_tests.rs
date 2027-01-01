@@ -640,3 +640,34 @@ fn many_small_layers_and_long_text_mirrors_reopen_after_save() {
     // The layers have no page, so validation drops them afterwards; what matters is that it opens.
     from_json(std::str::from_utf8(&json).unwrap()).expect("a saved document reopens");
 }
+
+#[test]
+fn compact_preserves_publish_excluded_metadata() {
+    let base = build_component_instances_doc(1, 2, 4);
+    assert_eq!(base.libraries.publish_excluded, None);
+    let mut raw = Vec::new();
+    write_json(&base, &mut raw).unwrap();
+    let text = std::str::from_utf8(&raw).unwrap();
+    assert!(text.contains("\"mirror\":true"), "fixture uses the compact encoder");
+    let (back_none, _) = from_json(text).unwrap();
+    assert_eq!(back_none.libraries.publish_excluded, None);
+
+    for excluded in [
+        figcraft_doc::PublishExcluded::default(),
+        figcraft_doc::PublishExcluded {
+            components: std::collections::BTreeSet::from([figcraft_doc::NodeId(9)]),
+            component_guids: std::collections::BTreeMap::from([(figcraft_doc::NodeId(9), figcraft_doc::NodeGuid::fresh())]),
+            styles: std::collections::BTreeSet::from(["S:2".to_string()]),
+            collections: std::collections::BTreeSet::from(["VariableCollectionId:2".to_string()]),
+        },
+    ] {
+        let mut doc = base.clone();
+        doc.libraries_mut().publish_excluded = Some(excluded.clone());
+        let mut out = Vec::new();
+        write_json(&doc, &mut out).unwrap();
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(text.contains("\"mirror\":true"));
+        let (back, _) = from_json(text).unwrap();
+        assert_eq!(back.libraries.publish_excluded, Some(excluded));
+    }
+}
