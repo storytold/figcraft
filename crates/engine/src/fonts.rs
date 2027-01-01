@@ -668,8 +668,12 @@ fn to_refit(s: &Session, families: &[String]) -> Vec<NodeId> {
     }
 }
 
-/// [`refit`] in the open document, if there is one.
+/// [`refit`] in the open document, if there is one. With nothing to fit the document isn't touched:
+/// taking it to edit would already make an undo step of it.
 pub(crate) fn refit_open(s: &mut Session, under: Option<&[NodeId]>, families: Option<&[String]>) -> Vec<NodeId> {
+    if s.doc().is_ok_and(|doc| stale(doc, under, families).is_empty()) {
+        return Vec::new();
+    }
     match s.doc_mut() {
         Ok(doc) => refit(doc, under, families),
         Err(_) => Vec::new(),
