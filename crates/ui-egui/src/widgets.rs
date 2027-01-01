@@ -15,6 +15,7 @@ pub mod field_math;
 pub mod field_wheel;
 pub mod font_preview;
 pub(crate) mod plugin_tile;
+pub(crate) mod rounded;
 pub mod style_picker;
 pub mod video_fill;
 
@@ -411,6 +412,17 @@ pub(crate) fn fmt_num_local(v: f64) -> String {
     fmt_num_in(v, crate::i18n::current_code())
 }
 
+/// Format `v` with a fixed number of fractional digits in the active UI locale.
+pub(crate) fn fmt_num_fixed_local(v: f64, decimals: usize) -> String {
+    if !v.is_finite() {
+        return String::new();
+    }
+    let scale = 10f64.powi(decimals as i32);
+    let r = (v * scale).round() / scale;
+    let r = if r == 0.0 { 0.0 } else { r };
+    crate::i18n::local_numbers_in(&format!("{r:.decimals$}"), crate::i18n::current_code())
+}
+
 /// What a number field's variable button did.
 pub enum BindEvent {
     /// Open the variable picker below this point.
@@ -423,6 +435,26 @@ pub enum BindEvent {
 /// after the number. Typing supports simple math (`10+5`, `*2`).
 pub fn number_field(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, suffix: &str, width: f32, step: f64) -> Option<FieldEdit> {
     number_field_mixed(ui, id, lead, value, suffix, width, step)?.settled()
+}
+
+/// [`number_field`] with its value right-aligned inside the box (for stacked numeric columns).
+pub fn number_field_right(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, suffix: &str, width: f32, step: f64) -> Option<FieldEdit> {
+    number_field_impl(ui, id, lead, value, suffix, width, step, None, Empty::Text(tr("Mixed")), true, None).0?.settled()
+}
+
+/// [`number_field_right`] preserving `decimals` fractional digits in both idle and editing text.
+#[allow(clippy::too_many_arguments)]
+pub fn number_field_right_fixed(
+    ui: &mut Ui,
+    id: Id,
+    lead: Lead,
+    value: Option<f64>,
+    suffix: &str,
+    width: f32,
+    step: f64,
+    decimals: usize,
+) -> Option<FieldEdit> {
+    number_field_impl(ui, id, lead, value, suffix, width, step, None, Empty::Text(tr("Mixed")), true, Some(decimals)).0?.settled()
 }
 
 /// Ask number field `id` to open for typing on its next frame, its text selected (a tool that
@@ -468,7 +500,7 @@ pub fn number_field_mixed(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, s
 /// [`number_field`] that shows `empty` (dim) for no value instead of "Mixed" (e.g. "Auto"): there
 /// is no value to edit relative to, so `+4` is 4.
 pub fn number_field_or(ui: &mut Ui, id: Id, value: Option<f64>, empty: &str, width: f32, step: f64) -> Option<FieldEdit> {
-    number_field_impl(ui, id, Lead::None, value, "", width, step, None, Empty::Text(empty)).0?.settled()
+    number_field_impl(ui, id, Lead::None, value, "", width, step, None, Empty::Text(empty), false, None).0?.settled()
 }
 
 /// [`number_field`] that can bind a variable: `binding` None = not bindable, `Some(None)` = shows
@@ -486,7 +518,7 @@ pub fn number_field_bindable(
     binding: Option<Option<&str>>,
     empty: Empty<'_>,
 ) -> (Option<Edit>, Option<BindEvent>) {
-    number_field_impl(ui, id, lead, value, suffix, width, step, binding, empty)
+    number_field_impl(ui, id, lead, value, suffix, width, step, binding, empty, false, None)
 }
 
 /// A save admitted for another document cannot make this reused field commit its cached draft.
@@ -531,7 +563,7 @@ pub(crate) fn update_selection_snapshot(ctx: &egui::Context, doc_uid: Option<u64
 }
 
 /// Drop a field draft when the active selection, document, or layer value has changed since the edit began.
-fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<String>, Option<SelectionSnapshot>) {
+fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>, fixed_decimals: Option<usize>) -> (Option<String>, Option<SelectionSnapshot>) {
     let editing_id = id.with("editing");
     let owner_id = id.with("owner_sel");
     let owner_val_id = id.with("owner_val");
@@ -558,12 +590,12 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
     let stepped_from: Option<Option<f64>> = ui.data_mut(|d| d.remove_temp(id.with("adopt")));
     if let Some(before) = stepped_from
         && let Some(Some(nv)) = owner_val
-        && let Some(c) = current_val.filter(|&c| stored_from_step(before, nv, c))
+        && let Some(c) = current_val.filter(|&c| stored_from_step(before, nv, c, fixed_decimals))
         && !selection_changed
         && let Some(text) = editing.as_mut()
         && ui.data(|d| d.get_temp::<String>(kept_id)).as_deref() == Some(text.as_str())
     {
-        let shown = fmt_num_local(c);
+        let shown = fixed_decimals.map_or_else(|| fmt_num_local(c), |d| fmt_num_fixed_local(c, d));
         ui.data_mut(|d| {
             d.insert_temp(owner_val_id, current_val);
             d.remove::<bool>(id.with("edited"));
@@ -596,9 +628,23 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
 }
 
 /// Whether `stored` is what a layer can keep for a step from `before` to `stepped`: a value
-/// between the two (a clamp toward the range), give or take single precision's rounding.
-fn stored_from_step(before: Option<f64>, stepped: f64, stored: f64) -> bool {
-    let (lo, hi) = before.map_or((stepped, stepped), |b| (b.min(stepped), b.max(stepped)));
+/// between the two (a clamp toward the range) or `stepped` rounded to `fixed_decimals`, give or
+/// take single precision's rounding.
+fn stored_from_step(before: Option<f64>, stepped: f64, stored: f64, fixed_decimals: Option<usize>) -> bool {
+    let rounded = fixed_decimals.map(|d| {
+        let scale = 10_f64.powi(d.min(15) as i32);
+        (stepped * scale).round() / scale
+    });
+    let mut lo = stepped;
+    let mut hi = stepped;
+    if let Some(b) = before {
+        lo = lo.min(b);
+        hi = hi.max(b);
+    }
+    if let Some(r) = rounded {
+        lo = lo.min(r);
+        hi = hi.max(r);
+    }
     let slack = f64::from(f32::EPSILON) * lo.abs().max(hi.abs());
     (lo - slack..=hi + slack).contains(&stored)
 }
@@ -659,9 +705,48 @@ fn paint_number_field_lead(ui: &mut Ui, lead: &Lead, lead_rect: Rect, rect: Rect
     }
 }
 
+/// Paint an idle number field's formatted value, left- or right-aligned inside `edit_rect`.
+#[allow(clippy::too_many_arguments)]
+fn paint_number_field_value(
+    ui: &Ui,
+    rect: Rect,
+    edit_rect: Rect,
+    value: Option<f64>,
+    suffix: &str,
+    empty: &str,
+    right_align: bool,
+    fixed_decimals: Option<usize>,
+    t: &Tokens,
+) {
+    let s = match value {
+        Some(v) => {
+            let num = match fixed_decimals {
+                Some(d) => fmt_num_fixed_local(v, d),
+                None => fmt_num_local(v),
+            };
+            format!("{num}{suffix}")
+        }
+        None => empty.to_string(),
+    };
+    let col = if value.is_some() { t.text } else { t.text_secondary };
+    if right_align {
+        let avail = (edit_rect.width() - 6.0).max(0.0);
+        let galley = ui.painter().layout_no_wrap(s.clone(), regular(11.0), col);
+        if galley.size().x <= avail {
+            ui.painter().galley(pos2(rect.max.x - 6.0 - galley.size().x, rect.center().y - galley.size().y / 2.0), galley, col);
+        } else {
+            crate::bidi::paint_name(ui.painter(), pos2(edit_rect.min.x, rect.center().y), &s, regular(11.0), col, avail);
+        }
+    } else {
+        // A value too long for its room ends in "…", so a cut number never reads as another.
+        crate::bidi::paint_name(ui.painter(), pos2(edit_rect.min.x, rect.center().y), &s, regular(11.0), col, edit_rect.width());
+    }
+}
+
 /// Implement the shared number field: label/icon lead, scrubbing, keyboard stepping and
 /// typing, select-all when a click starts editing, bindable values and deferred-save
 /// cancellation; returns an edit and/or bind event.
+#[allow(clippy::too_many_arguments)]
 fn number_field_impl(
     ui: &mut Ui,
     id: Id,
@@ -672,6 +757,8 @@ fn number_field_impl(
     step: f64,
     binding: Option<Option<&str>>,
     empty: Empty<'_>,
+    right_align: bool,
+    fixed_decimals: Option<usize>,
 ) -> (Option<Edit>, Option<BindEvent>) {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
@@ -689,7 +776,7 @@ fn number_field_impl(
     let edit_rect = Rect::from_min_max(pos2(rect.min.x + lead_w, rect.min.y), rect.max);
     let editing_id = id.with("editing");
     let owner_id = id.with("owner_sel");
-    let (mut editing, cur_snap) = sync_field_owner(ui, id, value);
+    let (mut editing, cur_snap) = sync_field_owner(ui, id, value, fixed_decimals);
     // Alt held over the field scrubs it too, as the label always does: "hover the input field
     // itself and hold down the modifier key" (Adjust alignment, rotation, position, and
     // dimensions). The field senses drags only while Alt is held, or while a scrub begun that way
@@ -763,14 +850,18 @@ fn number_field_impl(
     let cmd_held_before = ui.data(|d| d.get_temp::<bool>(cmd_press_id)).unwrap_or(false);
     let (cmd_pressed, any_down) = ui.input(|i| (field_resp.is_pointer_button_down_on() && i.modifiers.command, i.pointer.any_down()));
     ui.data_mut(|d| d.insert_temp(cmd_press_id, cmd_pressed || (cmd_held_before && any_down)));
+    let fmt_val = |v: f64| match fixed_decimals {
+        Some(d) => fmt_num_fixed_local(v, d),
+        None => fmt_num_local(v),
+    };
     if started {
-        editing = Some(if typed_now { String::new() } else { value.map(fmt_num_local).unwrap_or_default() });
+        editing = Some(if typed_now { String::new() } else { value.map(fmt_val).unwrap_or_default() });
         // Whether Cmd/Ctrl was held on the click that began the edit: a padding field then sets
         // every side ([`edit_began_with_command`]). The flag lives as long as the edit.
         let with_command = !typed_now && (cmd_pressed || cmd_held_before || ui.input(|i| i.modifiers.command));
         ui.data_mut(|d| {
             d.insert_temp(editing_id, editing.clone().unwrap_or_default());
-            d.insert_temp(kept_id, value.map(fmt_num_local).unwrap_or_default());
+            d.insert_temp(kept_id, value.map(fmt_val).unwrap_or_default());
             if let Some(ref s) = cur_snap {
                 d.insert_temp(owner_id, s.clone());
             }
@@ -786,15 +877,16 @@ fn number_field_impl(
     }
     match editing {
         Some(mut text) => {
+            let edit_area = if right_align { Rect::from_min_max(edit_rect.min, pos2(edit_rect.max.x - 6.0, edit_rect.max.y)) } else { edit_rect };
             let te = egui::TextEdit::singleline(&mut text)
                 .id(id.with("te"))
                 .frame(egui::Frame::NONE)
                 .font(regular(11.0))
-                .desired_width(edit_rect.width() - 6.0)
-                .align(egui::Align2::LEFT_CENTER);
+                .desired_width((edit_rect.width() - 6.0).max(8.0))
+                .align(if right_align { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER });
             // TextEdit already reserves the theme's 24 pt interaction height. Insetting its
             // top would move its baseline below the centered value painted while idle.
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit_rect));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit_area));
             let r = child.add(te);
             if r.changed() {
                 // Typing (the same value again included) is what lets a Cmd/Ctrl-begun edit commit
@@ -822,7 +914,7 @@ fn number_field_impl(
                 match typed_number(&text, value, suffix, empty) {
                     Some(Edit::All(FieldEdit::Set(v))) => {
                         let nv = stepped(v, 1.0, by);
-                        text = fmt_num_local(nv);
+                        text = fmt_val(nv);
                         // The stepped value stays selected: typing replaces it.
                         ui.data_mut(|d| {
                             d.insert_temp(kept_id, text.clone());
@@ -852,13 +944,7 @@ fn number_field_impl(
             }
         }
         None => {
-            let s = match value {
-                Some(v) => format!("{}{}", fmt_num_local(v), suffix),
-                None => empty.text().to_string(),
-            };
-            let col = if value.is_some() { t.text } else { t.text_secondary };
-            // A value too long for its room ends in "…", so a cut number never reads as another.
-            crate::bidi::paint_name(ui.painter(), pos2(edit_rect.min.x, rect.center().y), &s, regular(11.0), col, edit_rect.width());
+            paint_number_field_value(ui, rect, edit_rect, value, suffix, empty.text(), right_align, fixed_decimals, &t);
         }
     }
     // The variable button shows while the pointer is over a bindable field.
@@ -1002,6 +1088,54 @@ fn finish_number_edit(ui: &mut Ui, id: Id, text: &str, value: Option<f64>, suffi
     changed.then(|| typed_number(text, value, suffix, empty)).flatten()
 }
 
+/// Take and clear a pending number-field draft if its document/selection and value owner still
+/// match and it differs from the field's `"kept"` display text, parsing it with the shared numeric
+/// parser (supporting relative edits, decimal commas, and arithmetic). Returns `None` when no
+/// draft exists, when the owner no longer matches, when the text was untouched, or when it cannot
+/// be parsed.
+pub(crate) fn take_number_draft(ctx: &egui::Context, id: Id, current: f64, suffix: &str) -> Option<f64> {
+    let text = ctx.data(|d| d.get_temp::<String>(id.with("editing")))?;
+    let kept = ctx.data(|d| d.get_temp::<String>(id.with("kept"))).unwrap_or_default();
+    let cur_snap: Option<SelectionSnapshot> = ctx.data(|d| d.get_temp(egui::Id::unique("app_current_selection")));
+    let owner_snap: Option<SelectionSnapshot> = ctx.data(|d| d.get_temp(id.with("owner_sel")));
+    let owner_val: Option<Option<f64>> = ctx.data(|d| d.get_temp(id.with("owner_val")));
+    forget_field_draft(ctx, id);
+    let selection_changed = matches!((&cur_snap, &owner_snap), (Some(cur), Some(owner)) if cur != owner);
+    let value_changed = owner_val.is_some_and(|was| was != Some(current));
+    if selection_changed || value_changed {
+        ctx.memory_mut(|m| m.surrender_focus(id.with("te")));
+        return None;
+    }
+    if text == kept {
+        return None;
+    }
+    match typed_number(&text, Some(current), suffix, Empty::Text(""))? {
+        Edit::All(FieldEdit::Set(v)) => Some(v),
+        _ => None,
+    }
+}
+
+/// Take and clear a pending text-field draft if its document/selection and string owner still
+/// match `current` and the text changed. Returns `None` when no draft exists, when the owner no
+/// longer matches, or when the draft is unchanged.
+pub(crate) fn take_text_draft(ctx: &egui::Context, id: Id, current: &str) -> Option<String> {
+    let text = ctx.data(|d| d.get_temp::<String>(id.with("editing")))?;
+    let cur_snap: Option<SelectionSnapshot> = ctx.data(|d| d.get_temp(egui::Id::unique("app_current_selection")));
+    let owner_snap: Option<SelectionSnapshot> = ctx.data(|d| d.get_temp(id.with("owner_sel")));
+    let owner_text: Option<String> = ctx.data(|d| d.get_temp(id.with("owner_text")));
+    forget_field_draft(ctx, id);
+    let selection_changed = matches!((&cur_snap, &owner_snap), (Some(cur), Some(owner)) if cur != owner);
+    let value_changed = owner_text.as_deref().is_some_and(|t| t != current);
+    if selection_changed || value_changed {
+        ctx.memory_mut(|m| m.surrender_focus(id.with("te")));
+        return None;
+    }
+    if text == current {
+        return None;
+    }
+    Some(text)
+}
+
 /// Commit the focused number field when a press lands outside it, before the click's handler can
 /// remove it from this frame's layout (another layer, page, file or tab).
 pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> Option<f64>, suffix: &str) -> Option<Edit> {
@@ -1017,7 +1151,7 @@ pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> O
         return None;
     }
     let value = value();
-    let text = sync_field_owner(ui, id, value).0?;
+    let text = sync_field_owner(ui, id, value, None).0?;
     let cursor = egui::TextEdit::load_state(ui.ctx(), id.with("te")).and_then(|s| s.cursor.char_range());
     let ctx = ui.ctx().clone();
     let replayed = replay_typing(text, cursor.map(|r| (r.secondary.index.into(), r.primary.index.into())), &before, |t| ctx.copy_text(t));
@@ -1114,10 +1248,13 @@ pub(crate) fn replay_typing(text: String, cursor: Option<(usize, usize)>, events
 pub fn forget_field_draft(ctx: &egui::Context, id: Id) {
     ctx.data_mut(|d| {
         d.remove::<String>(id.with("editing"));
+        d.remove::<String>(id.with("kept"));
         d.remove::<SelectionSnapshot>(id.with("owner_sel"));
         d.remove::<Option<f64>>(id.with("owner_val"));
         d.remove::<Option<f64>>(id.with("adopt"));
         d.remove::<String>(id.with("owner_text"));
+        d.remove::<bool>(id.with("selectall"));
+        d.remove::<bool>(id.with("edited"));
     });
 }
 
@@ -1852,6 +1989,39 @@ pub fn checker(painter: &egui::Painter, rect: Rect, cell: f32) {
     }
 }
 
+/// Paint a checkerboard (transparency) clipped to the rounded rectangle `(rect, radius)`.
+pub fn checker_rounded(painter: &egui::Painter, rect: Rect, cell: f32, radius: f32) {
+    let r = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
+    if r <= 1e-4 {
+        checker(&painter.with_clip_rect(rect), rect, cell);
+        return;
+    }
+    painter.rect_filled(rect, CornerRadius::same(r.round() as u8), Color32::WHITE);
+    let clip = rounded::rounded_rect_points(rect, r);
+    let gray = Color32::from_gray(0xE6);
+    let nx = (rect.width() / cell).ceil() as i32;
+    let ny = (rect.height() / cell).ceil() as i32;
+    for y in 0..ny {
+        for x in 0..nx {
+            if (x + y) % 2 == 0 {
+                continue;
+            }
+            let sub = Rect::from_min_size(pos2(rect.min.x + x as f32 * cell, rect.min.y + y as f32 * cell), vec2(cell, cell)).intersect(rect);
+            if !sub.is_positive() {
+                continue;
+            }
+            if rounded::touches_corner(sub, rect, r) {
+                let pts = rounded::clip_rect_against_poly(sub, &clip);
+                if pts.len() >= 3 {
+                    painter.add(egui::Shape::convex_polygon(pts, gray, Stroke::NONE));
+                }
+            } else {
+                painter.rect_filled(sub, CornerRadius::ZERO, gray);
+            }
+        }
+    }
+}
+
 /// Shared sidebar paint control: one background, a 16 pt swatch,
 /// caller-provided colour content, and a separated, scrubbable opacity field.
 /// The caller owns picker routing and commands; this widget only draws and reports edits.
@@ -2044,35 +2214,37 @@ pub fn paint_name(paint: &figcraft_color::Paint) -> String {
 pub fn paint_swatch(painter: &egui::Painter, rect: Rect, paint: &figcraft_color::Paint) {
     let t = Tokens::get(painter.ctx());
     use figcraft_color::PaintKind;
-    let clip = painter.with_clip_rect(rect);
-    checker(&clip, rect, rect.width() / 4.0);
+    const R: u8 = 2;
+    let radius = CornerRadius::same(R);
     match &paint.kind {
         PaintKind::Solid { color } => {
             // Left half opaque, right half with alpha (like Figma's swatches).
             let c = crate::theme::doc_c32(painter.ctx(), color.with_alpha(color.a * paint.opacity));
             let opaque = crate::theme::doc_c32(painter.ctx(), color.with_alpha(1.0));
-            clip.rect_filled(Rect::from_min_max(rect.min, pos2(rect.center().x, rect.max.y)), CornerRadius::ZERO, opaque);
-            clip.rect_filled(Rect::from_min_max(pos2(rect.center().x, rect.min.y), rect.max), CornerRadius::ZERO, c);
-            if paint.opacity >= 0.999 && color.a >= 0.999 {
-                clip.rect_filled(rect, CornerRadius::ZERO, opaque);
+            let is_opaque = paint.opacity >= 0.999 && color.a >= 0.999;
+            if !is_opaque {
+                checker_rounded(painter, rect, rect.width() / 4.0, f32::from(R));
+            }
+            let left_r = CornerRadius { nw: R, sw: R, ne: 0, se: 0 };
+            let right_r = CornerRadius { nw: 0, sw: 0, ne: R, se: R };
+            painter.rect_filled(Rect::from_min_max(rect.min, pos2(rect.center().x, rect.max.y)), left_r, opaque);
+            painter.rect_filled(Rect::from_min_max(pos2(rect.center().x, rect.min.y), rect.max), right_r, c);
+            if is_opaque {
+                painter.rect_filled(rect, radius, opaque);
             }
         }
         PaintKind::Gradient(g) => {
-            let n = 16;
-            for i in 0..n {
-                let c = crate::theme::doc_c32(painter.ctx(), g.sample(i as f32 / (n - 1) as f32));
-                let x0 = rect.min.x + rect.width() * i as f32 / n as f32;
-                let x1 = rect.min.x + rect.width() * (i + 1) as f32 / n as f32;
-                clip.rect_filled(Rect::from_min_max(pos2(x0, rect.min.y), pos2(x1, rect.max.y)), CornerRadius::ZERO, c);
-            }
+            checker_rounded(painter, rect, rect.width() / 4.0, f32::from(R));
+            let mesh = rounded::gradient_strip_mesh(rect, f32::from(R), 16, |u| crate::theme::doc_c32(painter.ctx(), g.sample(u)));
+            painter.add(mesh);
         }
         PaintKind::Image(_) | PaintKind::Pattern(_) => {
             let icon = if matches!(paint.kind, PaintKind::Image(_)) { Icon::Image } else { Icon::ViewGrid };
-            clip.rect_filled(rect, CornerRadius::ZERO, Color32::from_gray(0xB3));
-            icons::paint(&clip, rect.shrink(2.0), icon, Color32::WHITE);
+            painter.rect_filled(rect, radius, Color32::from_gray(0xB3));
+            icons::paint(painter, rect.shrink(2.0), icon, Color32::WHITE);
         }
     }
-    painter.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, t.border), StrokeKind::Inside);
 }
 
 /// A small checkbox with label.
@@ -2369,4 +2541,18 @@ pub fn sublabels(ui: &mut Ui, a: &str, b: Option<&str>) {
 /// Width of one of the two field columns in a panel `w` wide (leaving the icon column).
 pub fn col_width(w: f32) -> f32 {
     ((w - PAD - PAD_RIGHT - GUTTER * 2.0 - 24.0) / 2.0).max(40.0)
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::stored_from_step;
+
+    #[test]
+    fn stored_from_step_accepts_fixed_decimal_rounding() {
+        assert!(stored_from_step(Some(0.0), 4.66, 4.7, Some(1)));
+        assert!(stored_from_step(Some(0.0), -4.66, -4.7, Some(1)));
+        assert!(stored_from_step(None, 4.66, 4.7, Some(1)));
+        assert!(!stored_from_step(Some(0.0), 4.66, 4.8, Some(1)));
+        assert!(!stored_from_step(Some(0.0), 4.66, 4.7, None));
+    }
 }

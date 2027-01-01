@@ -58,6 +58,46 @@ fn rectangle_corner_handles_round_the_corners() {
 }
 
 #[test]
+fn a_corner_radius_handle_does_not_edit_within_click_slop() {
+    for (zoom, movement) in [(1.0, 0.0), (2.0, 1.0)] {
+        let mut s = Session::new();
+        let id = create(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 200, "height": 120}));
+        let [x, y] = handles(s.doc().unwrap(), &[id], zoom)[0].1;
+        let before = radii(&s, id);
+        let history = s.undo_depth().0;
+        for (kind, px) in [(PointerKind::Down, x), (PointerKind::Move, x + movement), (PointerKind::Up, x + movement)] {
+            s.pointer(&PointerEvent::at(kind, px, y, zoom)).unwrap();
+            assert_eq!(radii(&s, id), before, "a click must not round the corners even in the live preview");
+        }
+        assert_eq!(s.undo_depth().0, history, "a click is not an edit");
+    }
+}
+
+#[test]
+fn returning_a_corner_radius_handle_to_the_press_restores_the_starting_radius() {
+    let mut s = Session::new();
+    let id = create(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 200, "height": 120}));
+    let [x, y] = handles(s.doc().unwrap(), &[id], 1.0)[0].1;
+    let before = radii(&s, id);
+    let history = s.undo_depth().0;
+    s.pointer(&PointerEvent::at(PointerKind::Down, x, y, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, x + 30.0, y + 30.0, 1.0)).unwrap();
+    assert!(radii(&s, id).iter().all(|r| *r > before[0]), "a real drag still rounds the corners");
+    s.pointer(&PointerEvent::at(PointerKind::Move, x, y, 1.0)).unwrap();
+    assert_eq!(radii(&s, id), before, "returning to the press restores the original preview");
+    s.pointer(&PointerEvent::at(PointerKind::Up, x, y, 1.0)).unwrap();
+    assert_eq!(s.undo_depth().0, history, "returning to the start adds no undo step");
+
+    // A release may return to the press without an intervening move at that point.
+    s.pointer(&PointerEvent::at(PointerKind::Down, x, y, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, x + 30.0, y + 30.0, 1.0)).unwrap();
+    assert!(radii(&s, id).iter().all(|r| *r > before[0]));
+    s.pointer(&PointerEvent::at(PointerKind::Up, x, y, 1.0)).unwrap();
+    assert_eq!(radii(&s, id), before, "a release at the press cancels the preview");
+    assert_eq!(s.undo_depth().0, history);
+}
+
+#[test]
 fn polygon_and_star_handles() {
     let mut s = Session::new();
     let star = create(&mut s, "shape.star", json!({"x": 0, "y": 0, "width": 200, "height": 200}));

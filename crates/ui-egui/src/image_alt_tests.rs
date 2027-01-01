@@ -141,6 +141,36 @@ fn a_board_image_keeps_its_place_on_the_pass_the_panels_change() {
     }
 }
 
+#[test]
+fn a_presented_image_without_alt_text_is_named_by_its_layer() {
+    use crate::present_tests::Ui;
+    let mut s = Session::new();
+    let frame = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300, "name": "A"})));
+    let named = |s: &mut Session, x, name: &str| {
+        let n = image_layer(s, Some(frame), x);
+        s.doc_mut().unwrap().get_mut(n).unwrap().name = name.into();
+        n
+    };
+    let hero = named(&mut s, 20.0, "Hero photo");
+    // Two undescribed image fills on one layer are still one image.
+    s.doc_mut().unwrap().get_mut(hero).unwrap().fills.push(Paint::image("other", ImageScaleMode::Fit));
+    let logo = named(&mut s, 100.0, "Logo");
+    set_alt(&mut s, logo, 0, "Company logo");
+    let hidden = named(&mut s, 180.0, "Hidden photo");
+    ex(&mut s, "object.toggleVisible", json!({"ids": [hidden]}));
+
+    let mut u = Ui::new(s);
+    u.run("proto.present", json!({"start": frame}));
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let labels: Vec<String> =
+        nodes(u.frame_output(vec![])).iter().filter(|n| n.role() == Role::Image).filter_map(|n| n.label().map(String::from)).collect();
+    assert_eq!(labels.iter().filter(|l| *l == "Hero photo").count(), 1, "{labels:?}");
+    assert!(labels.iter().any(|l| l == "Company logo"), "{labels:?}");
+    assert!(!labels.iter().any(|l| l == "Logo"), "alt text wins over the layer name: {labels:?}");
+    assert!(!labels.iter().any(|l| l == "Hidden photo"), "a hidden layer isn't read: {labels:?}");
+}
+
 fn set_alt(s: &mut Session, n: NodeId, index: usize, alt: &str) {
     ex(s, "image.altText", json!({"ids": [n], "index": index, "alt": alt}));
 }

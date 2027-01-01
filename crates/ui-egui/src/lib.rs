@@ -842,6 +842,10 @@ pub struct UiState {
     pub(crate) video_preview: Option<widgets::video_fill::VideoPreview>,
     /// The colour picker's popover while it is open (its place survives a drag).
     pub picker_popover: Option<popover::Popover>,
+    /// Secondary color-picker popover opened from a gradient stop swatch.
+    pub stop_picker_popover: Option<popover::Popover>,
+    /// Swatch button rect that opened the gradient stop color popover.
+    pub stop_picker_anchor: Option<egui::Rect>,
     /// The control that opened the picker, refreshed every frame it is drawn (the panel scrolls):
     /// a press in it is held out of the popover's closing, so its own click toggles the picker.
     pub picker_button: Option<egui::Rect>,
@@ -1113,6 +1117,8 @@ impl Default for UiState {
             crop_ratio: None,
             video_preview: None,
             picker_popover: None,
+            stop_picker_popover: None,
+            stop_picker_anchor: None,
             picker_button: None,
             picker_button_id: None,
             context_menu: None,

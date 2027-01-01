@@ -204,11 +204,11 @@ fn field_editor(p: &mut Presenter, ui: &mut Ui, l: &Layout) {
 }
 
 /// Screen readers read each image shown on the screen (the top overlay, else the frame) by its alt
-/// text ([`crate::a11y::image_alts`]), within the player's own area (`shown_area`: a device bigger
-/// than it).
+/// text, or without one by its layer's name ([`crate::a11y::image_alts`]), within the player's own
+/// area (`shown_area`: a device bigger than it).
 fn alt_texts(ui: &Ui, l: &Layout, current: figcraft_doc::NodeId, shown_area: Rect) {
     let (root, place, clip) = l.active(current);
-    crate::a11y::image_alts(ui, &l.disp, root, clip.intersect(shown_area), |b| place.rect(b));
+    crate::a11y::image_alts(ui, &l.disp, root, clip.intersect(shown_area), true, |b| place.rect(b));
 }
 
 /// How far the inspected layer's outline, halo included, reaches outside it.

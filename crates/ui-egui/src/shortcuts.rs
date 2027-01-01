@@ -640,7 +640,8 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     }
     // The colour picker open: Escape closes it here, before the binding deselects — unless one of
     // its own dropdowns is open, which takes this Escape.
-    if key == Key::Escape && !egui::Popup::is_any_open(ctx) && crate::colorpicker::close_if_open(app) {
+    if key == Key::Escape && !egui::Popup::is_any_open(ctx) && !crate::variable_ui::picker_open(ctx) && crate::colorpicker::close_if_open(app) {
+        ctx.input_mut(|i| i.consume_key(m, key));
         return true;
     }
     // So does a variant property's Edit property window (#2345).
