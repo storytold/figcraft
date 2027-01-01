@@ -583,17 +583,19 @@ pub(crate) fn scale_layers(
 }
 
 /// The layers in other variants that scale with the layers `ids`, each with the one it matches: once, however many it
-/// matches, and none that is in one of `ids` or that can't follow by `k`.
+/// matches, and none that is in one of `ids` or that can't follow by `k`. One that matches several follows the one in the
+/// first variant of the set, in whatever order they were selected.
 fn matches_to_scale(doc: &Document, ids: &[NodeId], k: f64) -> Vec<(NodeId, NodeId)> {
     let is_scaled = |twin: NodeId| ids.contains(&twin) || doc.ancestors(twin).iter().any(|a| ids.contains(a));
     let mut matched = BTreeMap::new();
     for id in ids {
+        let first = (crate::components::place_in_set(doc, *id), *id);
         for twin in crate::components::edited_with(doc, *id).into_iter().filter(|twin| !is_scaled(*twin) && scale_fits(doc, *twin, k)) {
-            matched.entry(twin).or_insert(*id);
+            matched.entry(twin).and_modify(|of| *of = first.min(*of)).or_insert(first);
         }
     }
     let twins = roots(doc, &matched.keys().copied().collect::<Vec<_>>());
-    twins.into_iter().filter_map(|twin| Some((*matched.get(&twin)?, twin))).collect()
+    twins.into_iter().filter_map(|twin| Some((matched.get(&twin)?.1, twin))).collect()
 }
 
 /// Put the scaled layers `ids` where `place` does, and each match where that moved the layer it matches. A layer in a match
@@ -607,8 +609,9 @@ fn place_scaled(
 ) -> Result<()> {
     let is_in_a_match = |id: NodeId| before.ancestors(id).iter().any(|a| matches.iter().any(|(_, twin)| twin == a));
     let stays = |id: NodeId| crate::components::inside_instance(before, id);
-    let (in_matches, others): (Vec<NodeId>, Vec<NodeId>) = ids.iter().partition(|id| is_in_a_match(**id));
-    let placed = others.into_iter().chain(in_matches.into_iter().filter(|id| !stays(*id)));
+    let mut placed: Vec<NodeId> = ids.iter().copied().filter(|id| !(is_in_a_match(*id) && stays(*id))).collect();
+    // A match is as deep as the layer it follows, so it moves before the deeper layers in it.
+    placed.sort_by_key(|id| before.ancestors(*id).len());
     for id in placed {
         place(doc, id)?;
         let (Some(old), Some(new)) = (before.node(id), doc.node_arc(id).cloned()) else { continue };

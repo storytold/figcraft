@@ -224,6 +224,54 @@ fn rotated_layers_and_lines_scale_along_their_own_axes() {
     assert!(near(n.width, 200.0) && near(n.stroke.weight, wt * 2.0), "{} {}", n.width, n.stroke.weight);
 }
 
+/// A selected layer goes where the pivot puts it also when it is in a match that follows a selected layer in another match, in
+/// whatever order the two were selected.
+#[test]
+fn a_selected_layer_in_a_match_is_placed_after_that_match() {
+    for (order, by_dragging) in [[0, 1, 2], [2, 1, 0]].into_iter().flat_map(|order| [(order, false), (order, true)]) {
+        let mut s = Session::new();
+        let new = |s: &mut Session, cmd: &str, p: Value| id_of(&ex(s, cmd, p)["id"]).unwrap();
+        let small = new(&mut s, "frame.create", json!({"x": 5000, "y": 0, "width": 0.1, "height": 0.1}));
+        let small = new(&mut s, "component.create", json!({"ids": [small]}));
+        let variants = [0, 1, 2].map(|i| {
+            // Each frame is in the one before it, and holds the next.
+            let frames = [(0, "Variant"), (10, "Outer"), (20, "Group"), (30, "Art")].map(|(inset, name)| {
+                let frame = json!({"x": 1000 * i + inset, "y": inset, "width": 200 - 2 * inset, "height": 200 - 2 * inset});
+                let frame = new(&mut s, "frame.create", frame);
+                ex(&mut s, "node.set", json!({"id": frame, "props": {"name": name}}));
+                frame
+            });
+            for pair in frames.windows(2) {
+                ex(&mut s, "node.reparent", json!({"ids": [pair[1]], "parent": pair[0]}));
+            }
+            (frames, new(&mut s, "component.create", json!({"ids": [frames[0]]})))
+        });
+        // The last Outer holds an instance that can't grow with it, so that Outer is left out.
+        let badge = new(&mut s, "instance.create", json!({"component": small, "x": 2020, "y": 20}));
+        ex(&mut s, "transform.scale", json!({"ids": [badge], "factor": 600}));
+        ex(&mut s, "node.reparent", json!({"ids": [badge], "parent": variants[2].0[1]}));
+        ex(&mut s, "component.combineVariants", json!({"ids": variants.map(|(_, variant)| variant)}));
+        ex(&mut s, "component.multiEditVariants", json!({}));
+        let picked = [0, 1, 2].map(|i| variants[i].0[i + 1]);
+        let before = picked.map(|id| bounds(&s, id));
+        let outer = bounds(&s, variants[2].0[1]);
+        let r = s.doc().unwrap().bounds_of(&picked).unwrap();
+        let selected = order.map(|i| picked[i]);
+        if by_dragging {
+            ex(&mut s, "select.set", json!({"ids": selected}));
+            ex(&mut s, "tool.scale", json!({}));
+            drag(&mut s, (r.x1, r.y1), (r.x1 + r.width(), r.y1 + r.height()), false);
+        } else {
+            ex(&mut s, "transform.scale", json!({"ids": selected, "factor": 2}));
+        }
+        assert_eq!(bounds(&s, variants[2].0[1]), outer, "the Outer that can't follow");
+        for (id, old) in picked.iter().zip(before) {
+            let about_pivot = [(r.x0, old.x0), (r.y0, old.y0), (r.x0, old.x1), (r.y0, old.y1)].map(|(pivot, at)| pivot + 2.0 * (at - pivot));
+            assert_rect(bounds(&s, *id), about_pivot);
+        }
+    }
+}
+
 #[test]
 fn a_layer_given_twice_scales_once() {
     let mut s = Session::new();
@@ -1017,6 +1065,7 @@ fn a_match_scales_as_it_would_by_itself() {
 /// puts it, and the layers of an instance that scales keep their variables.
 #[test]
 fn layers_scaled_in_several_variants_and_their_matches_grow_once() {
+    const ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
     let names = ["Outer", "Art", "Inner"];
     for case in 0..3 * 64 {
         // The variants whose Outer is an instance, and the layer picked in each variant, if one is.
@@ -1029,7 +1078,7 @@ fn layers_scaled_in_several_variants_and_their_matches_grow_once() {
         if count == 0 || (count > 1 && !is_scaled[0] && (0..3).any(is_in_an_instance)) {
             continue;
         }
-        let [by_command, by_dragging] = [false, true].map(|by_dragging| {
+        let scale_selected = |order: &[usize], by_dragging: bool| {
             let mut s = Session::new();
             ex(&mut s, "variable.createCollection", json!({"name": "Theme"}));
             ex(&mut s, "variable.create", json!({"collection": "Theme", "name": "Round", "type": "number", "value": 4}));
@@ -1054,7 +1103,9 @@ fn layers_scaled_in_several_variants_and_their_matches_grow_once() {
                 ex(&mut s, "node.reparent", json!({"ids": [outer], "parent": variant}));
                 (layers, new(&mut s, "component.create", json!({"ids": [variant]})))
             });
-            ex(&mut s, "component.combineVariants", json!({"ids": variants.map(|(_, variant)| variant)}));
+            let set = new(&mut s, "component.combineVariants", json!({"ids": variants.map(|(_, variant)| variant)}));
+            // The first variant of the set isn't the one made first.
+            s.doc_mut().unwrap().get_mut(set).unwrap().children.reverse();
             ex(&mut s, "component.multiEditVariants", json!({}));
             let layers = variants.map(|(layers, _)| layers);
             let look = |s: &Session| {
@@ -1062,7 +1113,7 @@ fn layers_scaled_in_several_variants_and_their_matches_grow_once() {
                 layers.map(|layers| layers.map(look))
             };
             let before = look(&s);
-            let scaled: Vec<NodeId> = layers.iter().zip(picked).filter_map(|(layers, name)| Some(layers[name?])).collect();
+            let scaled: Vec<NodeId> = order.iter().filter_map(|variant| Some(layers[*variant][picked[*variant]?])).collect();
             let r = s.doc().unwrap().bounds_of(&scaled).unwrap();
             if by_dragging {
                 ex(&mut s, "select.set", json!({"ids": scaled}));
@@ -1075,7 +1126,10 @@ fn layers_scaled_in_several_variants_and_their_matches_grow_once() {
             ex(&mut s, "variable.set", json!({"variable": "Round", "value": 6}));
             let later = look(&s);
             for (variant, name) in (0..3).flat_map(|variant| (0..3).map(move |name| (variant, name))) {
-                let label = format!("{} of variant {variant}, {picked:?} picked, instances {has_instance:?}, dragged {by_dragging}", names[name]);
+                let label = format!(
+                    "{} of variant {variant}, {picked:?} picked in the order {order:?}, instances {has_instance:?}, dragged {by_dragging}",
+                    names[name]
+                );
                 let [(old, _), (new, radius), (_, later)] = [before, after, later].map(|look| look[variant][name]);
                 let k = if is_scaled[name] { 2.0 } else { 1.0 };
                 assert!(near(new.width(), k * old.width()) && near(radius, k * 4.0), "{label}: {old:?} to {new:?}, radius {radius}");
@@ -1086,9 +1140,21 @@ fn layers_scaled_in_several_variants_and_their_matches_grow_once() {
                     assert_rect(new, about_pivot);
                 }
             }
+            // An Outer that only matches moves as the picked one in the first variant.
+            if let Some(first) = (0..3).rev().find(|variant| picked[*variant] == Some(0)) {
+                let moved_by = |variant: usize| after[variant][0].0.x0 - before[variant][0].0.x0;
+                assert!(
+                    (0..3).filter(|v| picked[*v] != Some(0)).all(|v| near(moved_by(v), moved_by(first))),
+                    "{picked:?} picked in the order {order:?}"
+                );
+            }
             after
-        });
-        for ((a, _), (b, _)) in by_command.iter().flatten().zip(by_dragging.iter().flatten()) {
+        };
+        let mut orders = ORDERS.map(|order| order.into_iter().filter(|variant| picked[*variant].is_some()).collect::<Vec<_>>());
+        orders.sort();
+        let results: Vec<_> =
+            orders.chunk_by(Vec::eq).flat_map(|same| [false, true].map(|by_dragging| scale_selected(&same[0], by_dragging))).collect();
+        for ((a, _), (b, _)) in results.iter().flat_map(|result| result.iter().flatten().zip(results[0].iter().flatten())) {
             assert_rect(*a, [b.x0, b.y0, b.x1, b.y1]);
         }
     }

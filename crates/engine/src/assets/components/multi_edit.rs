@@ -916,6 +916,12 @@ pub(crate) fn edited_with(doc: &Document, id: NodeId) -> Vec<NodeId> {
     twins().unwrap_or_default()
 }
 
+/// Where the variant that holds `id` is among the variants of its set; `None` outside one.
+pub(crate) fn place_in_set(doc: &Document, id: NodeId) -> Option<usize> {
+    let variant = owning_component(doc, id)?;
+    doc.node(variant_set(doc, variant)?)?.children.iter().position(|v| *v == variant)
+}
+
 /// Where layer `n` is once it moved as another did from `old` to `new`, if that moved.
 pub(crate) fn moved_as(old: &Node, new: &Node, n: &Node) -> Option<Affine> {
     Move::of(old, new).map(|moved| moved.on(n))
