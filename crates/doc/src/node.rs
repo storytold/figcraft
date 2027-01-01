@@ -886,6 +886,10 @@ impl Node {
     /// Drop the Figma identity of a pasted main from this layer: a copy FigCraft makes is not that
     /// main, and a second layer holding the identity would take later pastes. Keeps `fig.main`.
     pub fn drop_figma_identity(&mut self) {
+        // Most layers have none, and then keep sharing their rare fields.
+        if !self.has_figma_identity() {
+            return;
+        }
         if self.plugin_data.contains_key("fig.main")
             && let Some(file) = self.plugin_data.remove("fig.file")
         {
