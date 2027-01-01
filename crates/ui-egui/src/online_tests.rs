@@ -261,6 +261,14 @@ fn nothing_is_asked_until_the_section_opens_then_each_server_once() {
     assert_eq!(script.lock().unwrap().asked.len(), 4);
 }
 
+/// The list is in the UI language; the control channel reads a file's details in English.
+#[test]
+fn the_control_channel_reads_a_files_details_in_english() {
+    let _ru = crate::i18n::scoped_test_language("ru");
+    let (h, _) = harness(vec![record(SERVER, "a", true)]);
+    assert_eq!(h.app.inspect()["online"]["files"][0]["detail"], "share.example · Shared · Opened 2026-10-12");
+}
+
 #[test]
 fn an_empty_list_says_how_files_get_there_and_asks_no_server() {
     let (mut h, script) = harness(vec![]);

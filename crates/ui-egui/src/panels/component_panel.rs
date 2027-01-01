@@ -292,7 +292,7 @@ fn slot_fill(
             app.run("instance.slotInsert", json!({"id": slot, "component": c.0}));
         }
         Some(SwapTarget::Library(lib, key)) => {
-            let params = with_library_component(tr("Add content to this slot"), lib, key, "instance.slotInsert", json!({"id": slot}));
+            let params = with_library_component(tr_noop("Add content to this slot"), lib, key, "instance.slotInsert", json!({"id": slot}));
             app.run("command.batch", params);
         }
         None => {}
@@ -1169,7 +1169,7 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
                 }
                 SwapTarget::Library(lib, key) => {
                     // The same override rules as a local pick.
-                    let params = with_library_component(tr("Swap instance"), lib, key, "instance.swap", json!({"ids": [id]}));
+                    let params = with_library_component(tr_noop("Swap instance"), lib, key, "instance.swap", json!({"ids": [id]}));
                     app.run("command.batch", params);
                 }
             }
@@ -1448,7 +1448,8 @@ fn library_groups<'a>(app: &'a FigApp, doc: &'a Document) -> impl Iterator<Item 
 }
 
 /// The `command.batch` params that import library `lib`'s component `key` and run `command` with
-/// `params` on it (its `component` set to the imported copy), as one undo step `label`.
+/// `params` on it (its `component` set to the imported copy), as one undo step `label` (its English:
+/// the undo history isn't translated).
 fn with_library_component(label: &str, lib: &str, key: NodeId, command: &str, mut params: Value) -> Value {
     params["component"] = json!({"$step": 0, "field": "component"});
     json!({"label": label, "commands": [

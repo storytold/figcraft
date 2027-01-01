@@ -227,6 +227,11 @@ mod tests {
         assert_eq!(app.ui.last_error.as_deref(), Some("Could not read the copied style."));
         assert_eq!(app.ui.notices.inspect()["items"][0]["text"], "Could not read the copied style.");
 
+        // A style that pastes: its step in the undo history, which `document.inspect` reports.
+        let style = json!({"id": "1", "name": "Photo", "type": "effect", "effects": [figcraft_doc::Effect::of_type("layerBlur")]});
+        assert!(crate::widgets::style_picker::paste_style(&mut app, &format!("{}{style}", crate::widgets::style_picker::STYLE_CLIP)));
+        assert_eq!(app.session.undo_labels(1), ["Paste style"]);
+
         // A readable style whose image isn't: the import's error, not the payload's.
         let paint = figcraft_color::Paint::image("lost", figcraft_color::ImageScaleMode::Fill);
         let style = json!({"id": "1", "name": "Photo", "type": "paint", "paints": [paint], "images": {"lost": "not base64!"}});

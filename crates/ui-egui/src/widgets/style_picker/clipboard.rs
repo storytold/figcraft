@@ -74,7 +74,8 @@ pub(crate) fn paste_style(app: &mut FigApp, text: &str) -> bool {
         app.show_error_tr(|| tr("Could not read the copied style."));
         return true;
     };
-    let result = app.session.grouped(tr("Paste style"), |session| {
+    // The undo history keeps the English name of a step, as for the engine's own commands.
+    let result = app.session.grouped(tr_noop("Paste style"), |session| {
         import_images(session.doc_mut()?, &mut def.kind, images)?;
         session.execute("style.create", &create_params(&def))
     });

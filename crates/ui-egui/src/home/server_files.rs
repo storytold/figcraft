@@ -70,7 +70,7 @@ pub fn dialog(app: &mut FigApp, ctx: &egui::Context) {
     if let Some((file, name)) = acts.remove {
         let listing = w.files.as_deref().unwrap_or_default().iter().find(|f| f["file"] == file);
         if let Some(f) = listing {
-            app.ui.online.remove = Some(super::online::Removal::new(with_key(&server, &key), file, name, removal_details(f)));
+            app.ui.online.remove = Some(super::online::Removal::new(with_key(&server, &key), file, name, || removal_details(f)));
         }
     }
     if open {
