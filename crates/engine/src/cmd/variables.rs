@@ -651,7 +651,13 @@ pub(crate) fn add_extension(doc: &mut Document, parent: CollectionId, parent_nam
     let base = string(p, "name").map(|n| n.trim().chars().take(200).collect::<String>()).filter(|n| !n.is_empty());
     let name = free_collection_name(doc, &base.unwrap_or_else(|| format!("{parent_name} (extended)")));
     let id = doc.new_collection_id();
-    doc.variables.collections.push(Collection { id: id.clone(), name, modes: Vec::new(), extends: Some(parent) });
+    doc.variables.collections.push(Collection {
+        id: id.clone(),
+        guid: figcraft_doc::NodeGuid::fresh(),
+        name,
+        modes: Vec::new(),
+        extends: Some(parent),
+    });
     sync_extensions(doc);
     id
 }

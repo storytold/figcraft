@@ -214,6 +214,7 @@ fn export_writes_one_actual_node_value_and_complete_run_values_without_skip_only
     let mut linked_doc = Document::new("Shared skip ink");
     linked_doc.styles.push(figcraft_doc::Style {
         id: "body".into(),
+        guid: Default::default(),
         name: "Body".into(),
         description: String::new(),
         kind: StyleKind::Text { style: shared, paragraph: Default::default() },

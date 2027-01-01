@@ -397,3 +397,211 @@ fn server_publish_form_fetches_server_library_despite_stale_local_publication() 
     assert_eq!(checkbox_state(&nodes, "A"), Some(Toggled::True));
     assert_eq!(checkbox_state(&nodes, "B"), Some(Toggled::False), "server v2 overrides stale local v1");
 }
+
+#[test]
+fn reopening_server_libraries_refreshes_cached_publication_and_empty_without_loop() {
+    use egui::accesskit::Toggled;
+    use figcraft_engine::figcraft_collab::message::LibraryReply;
+    use figcraft_engine::live::Event as LiveEvent;
+
+    let mut publisher = Session::new();
+    let mut a_id = None;
+    for (name, x) in [("A", 0), ("B", 100)] {
+        let f = publisher.execute("frame.create", &json!({"x": x, "y": 0, "width": 60, "height": 40, "name": name})).unwrap();
+        let c = publisher.execute("component.create", &json!({"ids": [f["id"]]})).unwrap()["id"].clone();
+        if name == "A" {
+            a_id = Some(c);
+        }
+    }
+    publisher.execute("library.publish", &json!({"include": ["A", "B"]})).unwrap();
+    let v1_archive = figcraft_engine::library_server::archive(publisher.doc().unwrap().published.as_ref().unwrap()).unwrap();
+    publisher.execute("library.publish", &json!({"include": ["A"], "exclude": ["B"]})).unwrap();
+    let v2_archive = figcraft_engine::library_server::archive(publisher.doc().unwrap().published.as_ref().unwrap()).unwrap();
+    publisher.execute("node.set", &json!({"id": a_id.unwrap(), "props": {"opacity": 0.6}})).unwrap();
+    let doc = publisher.doc().unwrap().clone();
+
+    let (mut u, state, link) = server_ui_for_doc(doc.clone(), Some(v1_archive.clone()));
+    u.app.ui.left_tab = crate::LeftTab::Assets;
+    u.app.ui.libraries = true;
+
+    let _ = a11y_nodes(&mut u);
+    assert_eq!(state.lock().unwrap().fetches.len(), 1);
+    state
+        .lock()
+        .unwrap()
+        .events
+        .push((0, LiveEvent::Library { link: link.clone(), reply: Ok(LibraryReply::Library { version: 1, archive: v1_archive.clone() }) }));
+    let nodes = a11y_nodes(&mut u);
+    assert_eq!(checkbox_state(&nodes, "A"), Some(Toggled::True));
+    assert_eq!(checkbox_state(&nodes, "B"), Some(Toggled::True));
+
+    // Staying open does not loop fetches every frame.
+    for _ in 0..4 {
+        u.frame(vec![]);
+    }
+    assert_eq!(state.lock().unwrap().fetches.len(), 1, "no per-frame fetch loop while open");
+
+    // Closing and reopening refreshes from the server so a remote withdrawal of B is picked up.
+    u.app.ui.libraries = false;
+    u.frame(vec![]);
+    u.app.ui.libraries = true;
+    let nodes = a11y_nodes(&mut u);
+    assert_eq!(state.lock().unwrap().fetches.len(), 2, "reopening triggers a fresh fetch");
+    assert!(button_disabled(&nodes, "Publish to server"), "disabled while refreshing");
+    assert!(checkbox_disabled(&nodes, "B"), "checkboxes disabled while refreshing");
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(state.lock().unwrap().fetches.len(), 2, "no per-frame fetch loop while refreshing");
+
+    state
+        .lock()
+        .unwrap()
+        .events
+        .push((0, LiveEvent::Library { link: link.clone(), reply: Ok(LibraryReply::Library { version: 2, archive: v2_archive.clone() }) }));
+    let nodes = a11y_nodes(&mut u);
+    assert!(!button_disabled(&nodes, "Publish to server"));
+    assert_eq!(checkbox_state(&nodes, "A"), Some(Toggled::True));
+    assert_eq!(checkbox_state(&nodes, "B"), Some(Toggled::False), "remote withdrawal of B is picked up");
+
+    // Reopening also refreshes a cached `Empty` reply and ignores stale in-flight replies.
+    let (mut u_empty, state_empty, link_empty) = server_ui_for_doc(doc, None);
+    u_empty.app.ui.left_tab = crate::LeftTab::Assets;
+    u_empty.app.ui.libraries = true;
+    let _ = a11y_nodes(&mut u_empty);
+    assert_eq!(state_empty.lock().unwrap().fetches.len(), 1);
+    state_empty.lock().unwrap().events.push((0, LiveEvent::Library { link: link_empty.clone(), reply: Ok(LibraryReply::Empty) }));
+    let nodes = a11y_nodes(&mut u_empty);
+    assert!(!button_disabled(&nodes, "Publish to server"));
+    assert_eq!(checkbox_state(&nodes, "B"), Some(Toggled::True));
+
+    u_empty.app.ui.libraries = false;
+    u_empty.frame(vec![]);
+    u_empty.app.ui.libraries = true;
+    let _ = a11y_nodes(&mut u_empty);
+    assert_eq!(state_empty.lock().unwrap().fetches.len(), 2, "cached Empty is revalidated on reopen");
+    // Close and reopen again while fetch #2 is still in flight; fetch #2's stale v1 must be ignored.
+    u_empty.app.ui.libraries = false;
+    u_empty.frame(vec![]);
+    u_empty.app.ui.libraries = true;
+    let _ = a11y_nodes(&mut u_empty);
+    assert_eq!(state_empty.lock().unwrap().fetches.len(), 3);
+    state_empty
+        .lock()
+        .unwrap()
+        .events
+        .push((0, LiveEvent::Library { link: link_empty.clone(), reply: Ok(LibraryReply::Library { version: 1, archive: v1_archive }) }));
+    let nodes = a11y_nodes(&mut u_empty);
+    assert!(button_disabled(&nodes, "Publish to server"), "stale in-flight reply does not enable publish");
+    state_empty
+        .lock()
+        .unwrap()
+        .events
+        .push((0, LiveEvent::Library { link: link_empty, reply: Ok(LibraryReply::Library { version: 2, archive: v2_archive }) }));
+    let nodes = a11y_nodes(&mut u_empty);
+    assert!(!button_disabled(&nodes, "Publish to server"));
+    assert_eq!(checkbox_state(&nodes, "B"), Some(Toggled::False));
+}
+
+#[test]
+fn server_publish_form_preserves_description_draft_when_server_reply_arrives() {
+    use egui::Event;
+    use figcraft_engine::figcraft_collab::message::LibraryReply;
+    use figcraft_engine::live::Event as LiveEvent;
+
+    let mut publisher = Session::new();
+    let f = publisher.execute("frame.create", &json!({"x": 0, "y": 0, "width": 60, "height": 40, "name": "A"})).unwrap();
+    let a = publisher.execute("component.create", &json!({"ids": [f["id"]]})).unwrap()["id"].clone();
+    publisher.execute("library.publish", &json!({"description": "Old server description"})).unwrap();
+    let v1_archive = figcraft_engine::library_server::archive(publisher.doc().unwrap().published.as_ref().unwrap()).unwrap();
+    publisher.execute("node.set", &json!({"id": a, "props": {"opacity": 0.7}})).unwrap();
+    let doc = publisher.doc().unwrap().clone();
+
+    let (mut u, state, link) = server_ui_for_doc(doc, Some(v1_archive.clone()));
+    u.app.ui.left_tab = crate::LeftTab::Assets;
+    u.app.ui.libraries = true;
+    u.frame(vec![]);
+
+    // Type a draft while the server publication is still loading.
+    click_text(&mut u, "Description (optional)");
+    u.frame(vec![Event::Text("My new draft".into())]);
+
+    // Deliver the server reply while the description field is still focused.
+    state.lock().unwrap().events.push((0, LiveEvent::Library { link, reply: Ok(LibraryReply::Library { version: 1, archive: v1_archive }) }));
+    u.frame(vec![]);
+
+    let nodes = a11y_nodes(&mut u);
+    assert!(
+        nodes.iter().any(|n| n.value() == Some("My new draft")),
+        "focused description draft must survive arriving server reply: {:?}",
+        nodes.iter().filter_map(|n| n.value()).collect::<Vec<_>>()
+    );
+
+    // Submitting via AccessKit `Action::Click` without blurring the text field still sends the
+    // uncommitted typing draft and clears the field draft afterward.
+    let btn_id = {
+        u.ctx.enable_accesskit();
+        u.frame_output(vec![])
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update")
+            .nodes
+            .into_iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Publish to server"))
+            .expect("Publish to server button")
+            .0
+    };
+    let req = egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: btn_id,
+        data: None,
+    };
+    u.frame(vec![Event::AccessKitActionRequest(req)]);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let published = state.lock().unwrap().published.clone();
+    assert_eq!(published.len(), 1);
+    let v2 = figcraft_engine::library_server::read_archive(&published[0]).unwrap();
+    assert_eq!(v2.manifest.description, "My new draft");
+}
+
+#[test]
+fn reused_excluded_style_and_collection_ids_are_checked_in_form() {
+    use egui::accesskit::Toggled;
+
+    let mut s = Session::new();
+    let alpha =
+        s.execute("style.create", &json!({"type": "paint", "name": "Alpha", "value": [{"type": "solid", "color": "#111111"}]})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let beta = s.execute("style.create", &json!({"type": "paint", "name": "Beta", "value": [{"type": "solid", "color": "#222222"}]})).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let coll_a = s.execute("variable.createCollection", &json!({"name": "CollA"})).unwrap()["id"].as_str().unwrap().to_string();
+    let coll_b = s.execute("variable.createCollection", &json!({"name": "CollB"})).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("library.publish", &json!({"include": [alpha, coll_a]})).unwrap();
+
+    s.execute("style.delete", &json!({"style": beta})).unwrap();
+    let gamma =
+        s.execute("style.create", &json!({"type": "paint", "name": "Gamma", "value": [{"type": "solid", "color": "#333333"}]})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert_eq!(gamma, beta);
+
+    s.execute("variable.deleteCollection", &json!({"collection": coll_b})).unwrap();
+    let coll_c = s.execute("variable.createCollection", &json!({"name": "CollC"})).unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(coll_c, coll_b);
+
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.app.ui.left_tab = crate::LeftTab::Assets;
+    u.app.ui.libraries = true;
+    let nodes = a11y_nodes(&mut u);
+    assert_eq!(checkbox_state(&nodes, "Alpha"), Some(Toggled::True));
+    assert_eq!(checkbox_state(&nodes, "Gamma"), Some(Toggled::True));
+    assert_eq!(checkbox_state(&nodes, "CollA"), Some(Toggled::True));
+    assert_eq!(checkbox_state(&nodes, "CollC"), Some(Toggled::True));
+}

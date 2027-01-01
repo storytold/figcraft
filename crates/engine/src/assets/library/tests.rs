@@ -1317,3 +1317,328 @@ fn republishing_legacy_library_without_exclusion_metadata_does_not_silently_expa
     assert!(!m3.components.iter().any(|x| x.id == b && x.published));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Deleting an excluded style or variable collection and creating a new one that reuses the same
+/// id selects the new asset by default, while renaming an excluded style/collection keeps it
+/// excluded.
+#[test]
+fn reused_style_and_collection_ids_select_new_assets_while_rename_stays_excluded() {
+    let mut s = Session::new();
+    let alpha = ex(&mut s, "style.create", json!({"type": "paint", "name": "Alpha", "value": [{"type": "solid", "color": "#111111"}]}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let beta = ex(&mut s, "style.create", json!({"type": "paint", "name": "Beta", "value": [{"type": "solid", "color": "#222222"}]}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let coll_a = ex(&mut s, "variable.createCollection", json!({"name": "CollA"}))["id"].as_str().unwrap().to_string();
+    let coll_b = ex(&mut s, "variable.createCollection", json!({"name": "CollB"}))["id"].as_str().unwrap().to_string();
+
+    ex(&mut s, "library.publish", json!({"include": [alpha, coll_a]}));
+
+    let style_selected = |s: &mut Session, name: &str| {
+        ex(s, "library.list", json!({"assets": true}))["publishable"]["styles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .and_then(|r| r["selected"].as_bool())
+    };
+    let coll_selected = |s: &mut Session, name: &str| {
+        ex(s, "library.list", json!({"assets": true}))["publishable"]["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .and_then(|r| r["selected"].as_bool())
+    };
+
+    // Renaming excluded assets keeps them excluded.
+    ex(&mut s, "style.update", json!({"style": beta, "name": "BetaRenamed"}));
+    ex(&mut s, "variable.renameCollection", json!({"collection": coll_b, "name": "CollBRenamed"}));
+    assert_eq!(style_selected(&mut s, "BetaRenamed"), Some(false), "renamed excluded style stays excluded");
+    assert_eq!(coll_selected(&mut s, "CollBRenamed"), Some(false), "renamed excluded collection stays excluded");
+
+    // Deleting and recreating reuses the same ids outside live sessions, yet selects the new assets.
+    ex(&mut s, "style.delete", json!({"style": beta}));
+    let gamma = ex(&mut s, "style.create", json!({"type": "paint", "name": "Gamma", "value": [{"type": "solid", "color": "#333333"}]}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(gamma, beta, "outside live session style id is reused");
+    assert_eq!(style_selected(&mut s, "Gamma"), Some(true), "brand-new Gamma reusing Beta's id is selected");
+
+    ex(&mut s, "variable.deleteCollection", json!({"collection": coll_b}));
+    let coll_c = ex(&mut s, "variable.createCollection", json!({"name": "CollC"}))["id"].as_str().unwrap().to_string();
+    assert_eq!(coll_c, coll_b, "outside live session collection id is reused");
+    assert_eq!(coll_selected(&mut s, "CollC"), Some(true), "brand-new CollC reusing CollB's id is selected");
+
+    let v2 = ex(&mut s, "library.publish", json!({}));
+    assert_eq!(v2["version"].as_u64(), Some(2));
+    let m2 = &s.doc().unwrap().published.as_ref().unwrap().manifest;
+    assert!(m2.styles.iter().any(|st| st.id == gamma && st.name == "Gamma" && st.published));
+    assert!(m2.collections.iter().any(|c| c.id == coll_c && c.name == "CollC" && c.published));
+}
+
+/// Deleting an excluded style that was also pulled into the previous snapshot as a hidden
+/// dependency (`manifest.styles` has `published: false`) and recreating a new style reusing its
+/// id still selects the new style.
+#[test]
+fn reused_style_id_of_hidden_dependency_is_selected_and_legacy_styles_stamp_on_publish() {
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 40, "name": "Card"})));
+    let comp = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let _alpha = ex(&mut s, "style.create", json!({"type": "paint", "name": "Alpha", "value": [{"type": "solid", "color": "#111111"}]}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let beta = ex(&mut s, "style.create", json!({"type": "paint", "name": "Beta", "value": [{"type": "solid", "color": "#222222"}]}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ex(&mut s, "style.apply", json!({"ids": [comp], "style": beta}));
+
+    // Simulate a pre-fix document whose styles lack generation tokens before publishing.
+    for st in &mut s.doc_mut().unwrap().styles {
+        st.guid = NodeGuid::ZERO;
+    }
+
+    ex(&mut s, "library.publish", json!({"include": [comp, "Alpha"]}));
+    let pub1 = s.doc().unwrap().published.as_ref().unwrap();
+    assert!(pub1.manifest.style(&beta).is_some_and(|st| !st.published), "Beta carried as hidden dependency");
+    assert!(!s.doc().unwrap().style(&beta).unwrap().guid.is_zero(), "publish stamped Beta's token");
+    assert_eq!(pub1.manifest.style(&beta).unwrap().version, 1);
+
+    ex(&mut s, "style.delete", json!({"style": beta}));
+    let gamma = ex(&mut s, "style.create", json!({"type": "paint", "name": "Gamma", "value": [{"type": "solid", "color": "#333333"}]}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(gamma, beta);
+
+    let listed = ex(&mut s, "library.list", json!({"assets": true}));
+    let selected = listed["publishable"]["styles"].as_array().unwrap().iter().find(|r| r["name"] == "Gamma").and_then(|r| r["selected"].as_bool());
+    assert_eq!(selected, Some(true), "Gamma reusing Beta's dependency id is selected: {listed}");
+}
+
+/// First-time token stamping on a legacy published library must not bump unchanged asset versions.
+#[test]
+fn stamping_legacy_style_and_collection_tokens_keeps_unchanged_versions() {
+    let mut s = Session::new();
+    let alpha = ex(&mut s, "style.create", json!({"type": "paint", "name": "Alpha", "value": [{"type": "solid", "color": "#111111"}]}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let beta = ex(&mut s, "style.create", json!({"type": "paint", "name": "Beta", "value": [{"type": "solid", "color": "#222222"}]}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let coll = ex(&mut s, "variable.createCollection", json!({"name": "Tokens"}))["id"].as_str().unwrap().to_string();
+
+    // Simulate a pre-fix doc + v1 snapshot where styles and collections have zero GUIDs.
+    {
+        let doc = s.doc_mut().unwrap();
+        for st in &mut doc.styles {
+            st.guid = NodeGuid::ZERO;
+        }
+        for c in &mut doc.variables.collections {
+            c.guid = NodeGuid::ZERO;
+        }
+    }
+    ex(&mut s, "library.publish", json!({"include": [alpha, coll]}));
+    let v1_lib = s.doc().unwrap().published.clone().unwrap();
+    let mut legacy_v1 = (*v1_lib).clone();
+    {
+        let snap = Arc::make_mut(&mut legacy_v1.doc);
+        for st in &mut snap.styles {
+            st.guid = NodeGuid::ZERO;
+        }
+        for c in &mut snap.variables.collections {
+            c.guid = NodeGuid::ZERO;
+        }
+        snap.libraries_mut().publish_excluded = Some(figcraft_doc::PublishExcluded { styles: BTreeSet::from([beta.clone()]), ..Default::default() });
+    }
+    {
+        let doc = s.doc_mut().unwrap();
+        for st in &mut doc.styles {
+            st.guid = NodeGuid::ZERO;
+        }
+        for c in &mut doc.variables.collections {
+            c.guid = NodeGuid::ZERO;
+        }
+        doc.published = Some(Arc::new(legacy_v1));
+    }
+
+    ex(&mut s, "library.publish", json!({}));
+    let v2 = s.doc().unwrap().published.as_ref().unwrap();
+    assert_eq!(v2.manifest.version, 2);
+    assert_eq!(v2.manifest.style(&alpha).unwrap().version, 1, "unchanged style version preserved when stamping");
+    assert_eq!(v2.manifest.collection(&coll).unwrap().version, 1, "unchanged collection version preserved when stamping");
+    assert!(!s.doc().unwrap().style(&beta).unwrap().guid.is_zero());
+}
+
+/// Deleting an excluded hidden-dependency component, restoring an earlier version, and creating a
+/// new component that reuses the same `NodeId` selects the new component by default.
+#[test]
+fn reused_component_id_of_hidden_dependency_after_version_restore_is_selected() {
+    let mut s = Session::new();
+    let comp = |s: &mut Session, name: &str, x: f64| {
+        let f = idv(&ex(s, "frame.create", json!({"x": x, "y": 0, "width": 60, "height": 40, "name": name})));
+        idv(&ex(s, "component.create", json!({"ids": [f]})))
+    };
+    let a = comp(&mut s, "A", 0.0);
+    let saved = ex(&mut s, "file.saveVersion", json!({"name": "Only A"}))["id"].clone();
+
+    let b = comp(&mut s, "B", 100.0);
+    ex(&mut s, "instance.create", json!({"component": b, "x": 10, "y": 10, "parent": a}));
+    ex(&mut s, "library.publish", json!({"include": [a]}));
+    assert!(s.doc().unwrap().published.as_ref().unwrap().manifest.component(b).is_some_and(|x| !x.published));
+
+    ex(&mut s, "version.restore", json!({"id": saved}));
+    let c = comp(&mut s, "C", 200.0);
+    assert_eq!(c, b, "restored allocator reuses B's NodeId");
+
+    let listed = ex(&mut s, "library.list", json!({"assets": true}));
+    let selected = listed["publishable"]["components"].as_array().unwrap().iter().find(|r| r["name"] == "C").and_then(|r| r["selected"].as_bool());
+    assert_eq!(selected, Some(true), "new component C reusing hidden-dependency B's id is selected: {listed}");
+}
+
+/// Appending pages from another document that carry a local style or collection reusing a deleted
+/// excluded id assigns a fresh generation token so the imported assets are selected by default.
+#[test]
+fn append_pages_reusing_deleted_excluded_style_and_collection_ids_selects_imported_assets() {
+    let mut s = Session::new();
+    let alpha = ex(&mut s, "style.create", json!({"type": "paint", "name": "Alpha", "value": [{"type": "solid", "color": "#111111"}]}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let beta = ex(&mut s, "style.create", json!({"type": "paint", "name": "Beta", "value": [{"type": "solid", "color": "#222222"}]}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let coll_a = ex(&mut s, "variable.createCollection", json!({"name": "CollA"}))["id"].as_str().unwrap().to_string();
+    let coll_b = ex(&mut s, "variable.createCollection", json!({"name": "CollB"}))["id"].as_str().unwrap().to_string();
+    ex(&mut s, "library.publish", json!({"include": [alpha, coll_a]}));
+
+    let beta_guid = s.doc().unwrap().style(&beta).unwrap().guid;
+    let coll_b_guid = s.doc().unwrap().variables.collection_by_id(&coll_b).unwrap().guid;
+    let mut other = Document::new("Other");
+    other.styles.push(Style {
+        id: beta.clone(),
+        guid: beta_guid,
+        name: "ImportedGamma".into(),
+        description: String::new(),
+        kind: StyleKind::Paint { paints: Vec::new() },
+        bound: Default::default(),
+    });
+    other.variables.collections.push(Collection {
+        id: coll_b.clone(),
+        guid: coll_b_guid,
+        name: "ImportedCollC".into(),
+        modes: Vec::new(),
+        extends: None,
+    });
+
+    ex(&mut s, "style.delete", json!({"style": beta}));
+    ex(&mut s, "variable.deleteCollection", json!({"collection": coll_b}));
+    let d = dir("append-pages-reused-ids");
+    let other_path = path_str(&d.join("other.figcraft"));
+    figcraft_format::save_file(&other, std::path::Path::new(&other_path), None).unwrap();
+    ex(&mut s, "file.import", json!({"path": other_path}));
+    let _ = std::fs::remove_dir_all(&d);
+
+    assert_ne!(s.doc().unwrap().style(&beta).unwrap().guid, beta_guid);
+    assert_ne!(s.doc().unwrap().variables.collection_by_id(&coll_b).unwrap().guid, coll_b_guid);
+    let listed = ex(&mut s, "library.list", json!({"assets": true}));
+    let st_sel =
+        listed["publishable"]["styles"].as_array().unwrap().iter().find(|r| r["name"] == "ImportedGamma").and_then(|r| r["selected"].as_bool());
+    let co_sel =
+        listed["publishable"]["collections"].as_array().unwrap().iter().find(|r| r["name"] == "ImportedCollC").and_then(|r| r["selected"].as_bool());
+    assert_eq!(st_sel, Some(true), "{listed}");
+    assert_eq!(co_sel, Some(true), "{listed}");
+}
+
+/// When `library.publishToServer` replays after the background upload finishes (Pass 3), the
+/// document is stamped with the exact tokens carried in Pass 2's uploaded archive.
+#[test]
+fn publish_to_server_replay_stamps_tokens_from_uploaded_archive() {
+    use crate::live::{Event as LiveEvent, HostOptions, LiveLink, NetReply, NetRequest, Presence, SessionInfo};
+    use figcraft_collab::message::{ClientMsg, LibraryReply, LibraryReq};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Wire {
+        events: Vec<(u64, LiveEvent)>,
+        uploaded: Option<Vec<u8>>,
+    }
+    struct Stub(Arc<Mutex<Wire>>);
+    impl LiveLink for Stub {
+        fn host(&mut self, _: u64, _: HostOptions) -> std::result::Result<SessionInfo, String> {
+            Err("unused".into())
+        }
+        fn join(&mut self, _: u64, _: &str, _: &str) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn leave(&mut self, _: u64) {}
+        fn presence(&mut self, _: u64, _: &Presence) {}
+        fn send(&mut self, _: u64, _: ClientMsg) {}
+        fn poll(&mut self) -> Vec<(u64, LiveEvent)> {
+            std::mem::take(&mut self.0.lock().unwrap().events)
+        }
+        fn background(&mut self, job: u64, req: NetRequest) -> bool {
+            let NetRequest::Library { req, .. } = req else { return false };
+            let mut w = self.0.lock().unwrap();
+            let reply = match req {
+                LibraryReq::Fetch { .. } => Ok(LibraryReply::Empty),
+                LibraryReq::Publish { archive } => {
+                    w.uploaded = Some(archive);
+                    Ok(LibraryReply::Published { version: 1 })
+                }
+                _ => Err("unexpected".into()),
+            };
+            w.events.push((0, LiveEvent::Net { job, reply: Box::new(NetReply::Library(reply)) }));
+            true
+        }
+    }
+
+    let mut s = Session::new();
+    let alpha = ex(&mut s, "style.create", json!({"type": "paint", "name": "Alpha", "value": [{"type": "solid", "color": "#111111"}]}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let beta = ex(&mut s, "style.create", json!({"type": "paint", "name": "Beta", "value": [{"type": "solid", "color": "#222222"}]}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let coll = ex(&mut s, "variable.createCollection", json!({"name": "Tokens"}))["id"].as_str().unwrap().to_string();
+    // Simulate a legacy doc whose styles & collections have zero GUIDs.
+    {
+        let doc = s.doc_mut().unwrap();
+        for st in &mut doc.styles {
+            st.guid = NodeGuid::ZERO;
+        }
+        for c in &mut doc.variables.collections {
+            c.guid = NodeGuid::ZERO;
+        }
+    }
+
+    let wire = Arc::new(Mutex::new(Wire::default()));
+    s.live.install(Box::new(Stub(wire.clone())));
+    let link = "figcraft://join?host=127.0.0.1:47900&file=f&token=t".to_string();
+    assert_eq!(s.start_background("library.publishToServer", json!({"server": link, "include": [alpha, coll]})).unwrap(), None);
+    // Pass 1 -> Fetch reply -> Pass 2 (uploads archive with minted GUIDs).
+    s.live_poll();
+    assert!(s.take_background_done().is_none() && s.waiting_for("library.publishToServer"));
+    // Pass 2 -> Published reply -> Pass 3 (replays and stamps from Pass 2's archive, not fresh GUIDs).
+    s.live_poll();
+    let (_, res) = s.take_background_done().unwrap();
+    assert_eq!(res.unwrap()["version"], 1);
+
+    let uploaded_bytes = wire.lock().unwrap().uploaded.clone().expect("archive uploaded in Pass 2");
+    let uploaded_lib = crate::library_server::read_archive(&uploaded_bytes).unwrap();
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.style(&alpha).unwrap().guid, uploaded_lib.doc.style(&alpha).unwrap().guid);
+    assert_eq!(doc.style(&beta).unwrap().guid, uploaded_lib.doc.libraries.publish_excluded.as_ref().unwrap().style_guids[&beta]);
+    assert_eq!(doc.variables.collection_by_id(&coll).unwrap().guid, uploaded_lib.doc.variables.collection_by_id(&coll).unwrap().guid);
+}

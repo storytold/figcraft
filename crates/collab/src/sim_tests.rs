@@ -111,6 +111,7 @@ pub(crate) fn random_edit(doc: &mut Document, rng: &mut Rng, derive: &dyn Recomp
                 Some(i) => doc.styles[i].name = format!("Renamed {}", rng.below(100)),
                 None => doc.styles.push(Style {
                     id,
+                    guid: Default::default(),
                     name: "S".into(),
                     description: String::new(),
                     kind: StyleKind::Paint { paints: vec![] },

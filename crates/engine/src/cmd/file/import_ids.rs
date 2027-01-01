@@ -42,11 +42,15 @@ impl Renames {
         // it's a library copy.
         let styles = other.styles.iter().map(|s| {
             let here = doc.styles.iter().find(|m| m.id == s.id);
-            (Asset::Style(&s.id), here.map(|m| m == s), libs.style_import(&s.id).is_some())
+            (Asset::Style(&s.id), here.map(|m| figcraft_doc::Style { guid: s.guid, ..m.clone() } == *s), libs.style_import(&s.id).is_some())
         });
         let colls = theirs.collections.iter().map(|c| {
             let here = doc.variables.collection_by_id(&c.id);
-            (Asset::Collection(&c.id), here.map(|m| m == c), libs.collection_import(&c.id).is_some())
+            (
+                Asset::Collection(&c.id),
+                here.map(|m| figcraft_doc::Collection { guid: c.guid, ..m.clone() } == *c),
+                libs.collection_import(&c.id).is_some(),
+            )
         });
         let vars = theirs.variables.iter().map(|v| {
             let here = doc.variables.get_by_id(&v.id);

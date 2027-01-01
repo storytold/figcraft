@@ -645,13 +645,25 @@ pub(super) fn append_pages(doc: &mut Document, other: &Document) -> Result<Vec<N
     for (k, v) in &other.images {
         doc.images.entry(k.clone()).or_insert_with(|| v.clone());
     }
+    let remote_styles: std::collections::BTreeSet<&str> = other.libraries.styles.iter().map(|r| r.local.as_str()).collect();
     for st in &other.styles {
         if !doc.styles.iter().any(|s| s.id == st.id) {
-            doc.styles.push(st.clone());
+            let mut st = st.clone();
+            if !remote_styles.contains(st.id.as_str()) {
+                st.guid = figcraft_doc::NodeGuid::fresh();
+            }
+            doc.styles.push(st);
         }
     }
+    let remote_colls: std::collections::BTreeSet<&str> = other.libraries.collections.iter().map(|r| r.local.as_str()).collect();
     let have: std::collections::BTreeSet<String> = doc.variables.collections.iter().map(|c| c.id.clone()).collect();
-    doc.variables.collections.extend(other.variables.collections.iter().filter(|c| !have.contains(&c.id)).cloned());
+    doc.variables.collections.extend(other.variables.collections.iter().filter(|c| !have.contains(&c.id)).map(|c| {
+        let mut c = c.clone();
+        if !remote_colls.contains(c.id.as_str()) {
+            c.guid = figcraft_doc::NodeGuid::fresh();
+        }
+        c
+    }));
     let have: std::collections::BTreeSet<String> = doc.variables.variables.iter().map(|v| v.id.clone()).collect();
     doc.variables.variables.extend(other.variables.variables.iter().filter(|v| !have.contains(&v.id)).cloned());
     let mut map = std::collections::BTreeMap::new();

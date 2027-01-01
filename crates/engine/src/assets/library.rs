@@ -379,6 +379,34 @@ pub fn publishable(doc: &Document) -> Selection {
     }
 }
 
+/// Ensure every local style and variable collection in `doc` carries a generation token so
+/// excluding it during publish can tell it apart from a later asset that reuses the same id.
+/// Returns `true` when any token was added.
+pub(crate) fn ensure_asset_guids(doc: &mut Document) -> bool {
+    let remote_styles: BTreeSet<String> = doc.libraries.styles.iter().map(|r| r.local.clone()).collect();
+    let remote_colls: BTreeSet<String> = doc.libraries.collections.iter().map(|r| r.local.clone()).collect();
+    let mut changed = false;
+    for s in &mut doc.styles {
+        if s.guid.is_zero() && !remote_styles.contains(&s.id) {
+            s.guid = NodeGuid::fresh();
+            changed = true;
+        }
+    }
+    for c in &mut doc.variables.collections {
+        if c.guid.is_zero() && !remote_colls.contains(&c.id) {
+            c.guid = NodeGuid::fresh();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Whether the current and previous documents refer to the same generation of an asset id
+/// (`ZERO` means an older file without tokens, which falls back to id equality).
+fn same_token(cur: NodeGuid, old: NodeGuid) -> bool {
+    cur.is_zero() || old.is_zero() || cur == old
+}
+
 /// What a publish offers when nothing is chosen: the assets offered last time (by `prev`, the
 /// version published last) plus brand-new ones, never assets named with a leading `.` or `_` and
 /// never assets that already existed at the last publish and were left unselected. The name prefix
@@ -409,8 +437,10 @@ pub fn default_selection(doc: &Document, prev: Option<&PublishedLibrary>) -> Sel
             .into_iter()
             .filter(|c| {
                 let node = doc.node(*c);
+                let guid = node.map_or(NodeGuid::ZERO, |n| n.guid);
+                let old_guid = prev.and_then(|p| p.doc.node(*c)).map_or(NodeGuid::ZERO, |n| n.guid);
                 pick(
-                    manifest.and_then(|m| m.component(*c)).map(|a| (a.published, a.name.as_str())),
+                    same_token(guid, old_guid).then(|| manifest.and_then(|m| m.component(*c)).map(|a| (a.published, a.name.as_str()))).flatten(),
                     excluded.is_some_and(|e| node.is_some_and(|n| e.excludes_component(*c, n.guid))),
                     node.map(|n| n.name.as_str()),
                 )
@@ -420,10 +450,13 @@ pub fn default_selection(doc: &Document, prev: Option<&PublishedLibrary>) -> Sel
             .styles
             .into_iter()
             .filter(|s| {
+                let st = doc.style(s);
+                let guid = st.map_or(NodeGuid::ZERO, |x| x.guid);
+                let old_guid = prev.and_then(|p| p.doc.style(s)).map_or(NodeGuid::ZERO, |x| x.guid);
                 pick(
-                    manifest.and_then(|m| m.style(s)).map(|x| (x.published, x.name.as_str())),
-                    excluded.is_some_and(|e| e.styles.contains(s)),
-                    doc.style(s).map(|x| x.name.as_str()),
+                    same_token(guid, old_guid).then(|| manifest.and_then(|m| m.style(s)).map(|x| (x.published, x.name.as_str()))).flatten(),
+                    excluded.is_some_and(|e| e.excludes_style(s, guid)),
+                    st.map(|x| x.name.as_str()),
                 )
             })
             .collect(),
@@ -431,10 +464,13 @@ pub fn default_selection(doc: &Document, prev: Option<&PublishedLibrary>) -> Sel
             .collections
             .into_iter()
             .filter(|c| {
+                let coll = doc.variables.collection_by_id(c);
+                let guid = coll.map_or(NodeGuid::ZERO, |x| x.guid);
+                let old_guid = prev.and_then(|p| p.doc.variables.collection_by_id(c)).map_or(NodeGuid::ZERO, |x| x.guid);
                 pick(
-                    manifest.and_then(|m| m.collection(c)).map(|x| (x.published, x.name.as_str())),
-                    excluded.is_some_and(|e| e.collections.contains(c)),
-                    doc.variables.collection_by_id(c).map(|x| x.name.as_str()),
+                    same_token(guid, old_guid).then(|| manifest.and_then(|m| m.collection(c)).map(|x| (x.published, x.name.as_str()))).flatten(),
+                    excluded.is_some_and(|e| e.excludes_collection(c, guid)),
+                    coll.map(|x| x.name.as_str()),
                 )
             })
             .collect(),
@@ -603,19 +639,31 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         .filter(|c| !components.contains(c))
         .filter_map(|c| doc.node(c).filter(|n| !hidden_name(&n.name)).map(|n| (c, n.guid)))
         .collect();
+    let excluded_styles: Vec<(String, NodeGuid)> = all_local
+        .styles
+        .into_iter()
+        .filter(|s| !offered_styles.contains(s.as_str()) && doc.style(s).is_some_and(|x| !hidden_name(&x.name)))
+        .map(|s| {
+            let guid = doc.style(&s).map_or(NodeGuid::ZERO, |x| x.guid);
+            (s, guid)
+        })
+        .collect();
+    let excluded_collections: Vec<(CollectionId, NodeGuid)> = all_local
+        .collections
+        .into_iter()
+        .filter(|c| !offered_colls.contains(c.as_str()) && doc.variables.collection_by_id(c).is_some_and(|x| !hidden_name(&x.name)))
+        .map(|c| {
+            let guid = doc.variables.collection_by_id(&c).map_or(NodeGuid::ZERO, |x| x.guid);
+            (c, guid)
+        })
+        .collect();
     let publish_excluded = figcraft_doc::PublishExcluded {
         components: excluded_components.iter().map(|(c, _)| *c).collect(),
         component_guids: excluded_components.into_iter().collect(),
-        styles: all_local
-            .styles
-            .into_iter()
-            .filter(|s| !offered_styles.contains(s.as_str()) && doc.style(s).is_some_and(|x| !hidden_name(&x.name)))
-            .collect(),
-        collections: all_local
-            .collections
-            .into_iter()
-            .filter(|c| !offered_colls.contains(c.as_str()) && doc.variables.collection_by_id(c).is_some_and(|x| !hidden_name(&x.name)))
-            .collect(),
+        styles: excluded_styles.iter().map(|(s, _)| s.clone()).collect(),
+        style_guids: excluded_styles.into_iter().filter(|(_, g)| !g.is_zero()).collect(),
+        collections: excluded_collections.iter().map(|(c, _)| c.clone()).collect(),
+        collection_guids: excluded_collections.into_iter().filter(|(_, g)| !g.is_zero()).collect(),
     };
     let libs = snap.libraries_mut();
     (libs.styles, libs.variables, libs.collections) = from;
@@ -649,7 +697,13 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         .styles
         .iter()
         .map(|s| {
-            let kept = prev.and_then(|p| p.manifest.style(&s.id).filter(|_| p.doc.styles.iter().any(|x| x == s))).map(|x| x.version);
+            let kept = prev
+                .and_then(|p| {
+                    p.manifest.style(&s.id).filter(|_| {
+                        p.doc.styles.iter().any(|x| x.id == s.id && same_token(s.guid, x.guid) && Style { guid: x.guid, ..s.clone() } == *x)
+                    })
+                })
+                .map(|x| x.version);
             LibraryStyle {
                 id: s.id.clone(),
                 name: s.name.clone(),
@@ -666,7 +720,15 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         .collections
         .iter()
         .map(|c| {
-            let kept = prev.and_then(|p| p.manifest.collection(&c.id)).filter(|_| old_colls.get(c.id.as_str()) == Some(&c)).map(|x| x.version);
+            let kept = prev
+                .and_then(|p| {
+                    p.manifest.collection(&c.id).filter(|_| {
+                        old_colls
+                            .get(c.id.as_str())
+                            .is_some_and(|old| same_token(c.guid, old.guid) && Collection { guid: old.guid, ..c.clone() } == **old)
+                    })
+                })
+                .map(|x| x.version);
             LibraryCollection {
                 id: c.id.clone(),
                 name: c.name.clone(),

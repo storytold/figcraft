@@ -14,6 +14,7 @@ fn more_vars() -> Variables {
     let mut v = vars();
     v.collections.push(Collection {
         id: "cs".into(),
+        guid: Default::default(),
         name: "Color scheme".into(),
         modes: vec![Mode { id: "hc".into(), name: "High contrast".into() }, Mode { id: "odd".into(), name: "a]b".into() }],
         extends: None,

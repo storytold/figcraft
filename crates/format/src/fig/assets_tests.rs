@@ -47,8 +47,14 @@ fn themed() -> Document {
     let page = doc.first_page().unwrap();
     let mode = |id: &str, name: &str| Mode { id: id.into(), name: name.into() };
     doc.variables.collections = vec![
-        Collection { id: "c-theme".into(), name: "Theme".into(), modes: vec![mode("m-light", "Light"), mode("m-dark", "Dark")], extends: None },
-        Collection { id: "c-space".into(), name: "Spacing".into(), modes: vec![mode("m-only", "Default")], extends: None },
+        Collection {
+            id: "c-theme".into(),
+            guid: Default::default(),
+            name: "Theme".into(),
+            modes: vec![mode("m-light", "Light"), mode("m-dark", "Dark")],
+            extends: None,
+        },
+        Collection { id: "c-space".into(), guid: Default::default(), name: "Spacing".into(), modes: vec![mode("m-only", "Default")], extends: None },
     ];
     let color = |r: f32, g: f32, b: f32| VariableValue::Color(Color::new(r, g, b, 1.0));
     let mut bg = var("v-bg", "color/bg", "c-theme", VariableType::Color, &[("m-light", color(1.0, 1.0, 1.0)), ("m-dark", color(0.0, 0.125, 0.25))]);
@@ -438,6 +444,7 @@ fn styled() -> Document {
     };
     let style = |id: &str, name: &str, kind: StyleKind| Style {
         id: id.into(),
+        guid: Default::default(),
         name: name.into(),
         description: String::new(),
         kind,
@@ -650,6 +657,7 @@ fn heading_and_mobile() -> (Document, TextStyle, TextStyle) {
     let mobile = TextStyle { font_size: 18.0, line_height: LineHeight::Pixels(20.0), ..heading.clone() };
     doc.styles.push(Style {
         id: "s-mobile".into(),
+        guid: Default::default(),
         name: "Mobile".into(),
         description: String::new(),
         kind: StyleKind::Text { style: mobile.clone(), paragraph: Default::default() },
@@ -714,6 +722,7 @@ fn screens(field: &str, desktop: VariableValue, mobile: VariableValue, titles: &
     let mode = |id: &str, name: &str| Mode { id: id.into(), name: name.into() };
     doc.variables.collections = vec![Collection {
         id: "c-screen".into(),
+        guid: Default::default(),
         name: "Screen".into(),
         modes: vec![mode("m-desk", "Desktop"), mode("m-mob", "Mobile")],
         extends: None,
@@ -798,14 +807,20 @@ fn a_styled_layers_fill_variable_survives_a_round_trip() {
     let mut doc = Document::new("Overlap");
     let page = doc.first_page().unwrap();
     let mode = |id: &str, name: &str| Mode { id: id.into(), name: name.into() };
-    doc.variables.collections =
-        vec![Collection { id: "c-theme".into(), name: "Theme".into(), modes: vec![mode("m-light", "Light"), mode("m-dark", "Dark")], extends: None }];
+    doc.variables.collections = vec![Collection {
+        id: "c-theme".into(),
+        guid: Default::default(),
+        name: "Theme".into(),
+        modes: vec![mode("m-light", "Light"), mode("m-dark", "Dark")],
+        extends: None,
+    }];
     let light = Color::new(0.1, 0.3, 0.7, 1.0);
     let dark = VariableValue::Color(Color::new(0.8, 0.9, 1.0, 1.0));
     doc.variables.variables =
         vec![var("v-accent", "Accent color", "c-theme", VariableType::Color, &[("m-light", VariableValue::Color(light)), ("m-dark", dark)])];
     doc.styles = vec![Style {
         id: "s-accent".into(),
+        guid: Default::default(),
         name: "Accent".into(),
         description: String::new(),
         kind: StyleKind::Paint { paints: vec![Paint::solid(light)] },
@@ -1481,6 +1496,7 @@ fn a_scaled_instance_keeps_a_main_equal_text_length_above_its_shared_style() {
     let base = TextStyle { font_size: 12.0, line_height: LineHeight::Pixels(24.0), ..TextStyle::default() };
     doc.styles.push(Style {
         id: "label-style".into(),
+        guid: Default::default(),
         name: "Label style".into(),
         description: String::new(),
         kind: StyleKind::Text { style: base.clone(), paragraph: Default::default() },
@@ -1519,7 +1535,14 @@ fn a_scaled_instance_keeps_reset_lists_above_a_changed_style_link() {
             ("grid-a", StyleKind::Grid { grids: grids(10.0) }),
             ("grid-b", StyleKind::Grid { grids: grids(20.0) }),
         ] {
-            doc.styles.push(Style { id: id.into(), name: id.into(), description: String::new(), kind, bound: Default::default() });
+            doc.styles.push(Style {
+                id: id.into(),
+                guid: Default::default(),
+                name: id.into(),
+                description: String::new(),
+                kind,
+                bound: Default::default(),
+            });
         }
         for id in [source, child] {
             let n = doc.node_mut(id).unwrap();
@@ -1554,6 +1577,7 @@ fn checkbox_variable_and_conditional_actions_round_trip() {
     let page = doc.first_page().unwrap();
     doc.variables.collections.push(Collection {
         id: "demo".into(),
+        guid: Default::default(),
         name: "Demo".into(),
         modes: vec![Mode { id: "default".into(), name: "Default".into() }],
         extends: None,
@@ -1667,6 +1691,7 @@ fn conditional_expression_depth_boundary_round_trips() {
         let page = doc.first_page().unwrap();
         doc.variables.collections.push(Collection {
             id: "demo".into(),
+            guid: Default::default(),
             name: "Demo".into(),
             modes: vec![Mode { id: "default".into(), name: "Default".into() }],
             extends: None,
@@ -1700,6 +1725,7 @@ fn instance_override_conditions_respect_the_kiwi_depth_limit() {
     let (mut doc, [same, resized, _]) = sized();
     doc.variables.collections.push(Collection {
         id: "demo".into(),
+        guid: Default::default(),
         name: "Demo".into(),
         modes: vec![Mode { id: "default".into(), name: "Default".into() }],
         extends: None,
@@ -1800,6 +1826,7 @@ fn a_mode_binding_and_a_stretched_pane_round_trip() {
     let mode = |id: &str, name: &str| Mode { id: id.into(), name: name.into() };
     doc.variables.collections = vec![Collection {
         id: "c-scheme".into(),
+        guid: Default::default(),
         name: "Color Scheme".into(),
         modes: vec![mode("m-light", "Light"), mode("m-dark", "Dark")],
         extends: None,

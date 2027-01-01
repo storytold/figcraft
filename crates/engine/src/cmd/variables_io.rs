@@ -568,7 +568,13 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             None => {
                 let id = doc.new_collection_id();
                 let name = super::variables::free_collection_name(doc, &c.name);
-                doc.variables.collections.push(Collection { id: id.clone(), name, modes: Vec::new(), extends: None });
+                doc.variables.collections.push(Collection {
+                    id: id.clone(),
+                    guid: figcraft_doc::NodeGuid::fresh(),
+                    name,
+                    modes: Vec::new(),
+                    extends: None,
+                });
                 added_colls += 1;
                 id
             }

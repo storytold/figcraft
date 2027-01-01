@@ -308,8 +308,16 @@ pub struct PublishExcluded {
     pub component_guids: BTreeMap<NodeId, NodeGuid>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub styles: BTreeSet<String>,
+    /// Generation token of each excluded style at publish time, so a later style that reuses the
+    /// same id after deletion, undo, or `version.restore` has a distinct token and is selected.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub style_guids: BTreeMap<String, NodeGuid>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub collections: BTreeSet<CollectionId>,
+    /// Generation token of each excluded variable collection at publish time (same role as
+    /// [`Self::style_guids`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub collection_guids: BTreeMap<CollectionId, NodeGuid>,
 }
 
 impl PublishExcluded {
@@ -322,6 +330,18 @@ impl PublishExcluded {
     /// matched by [`NodeId`] alone; any newly created component has a non-zero [`NodeGuid`].
     pub fn excludes_component(&self, id: NodeId, guid: NodeGuid) -> bool {
         self.components.contains(&id) && (guid.is_zero() || self.component_guids.get(&id).is_none_or(|kept| *kept == guid))
+    }
+
+    /// Whether style `id` with generation `guid` was excluded when this version was published.
+    /// A zero `guid` matches by id alone for backward compatibility with older files.
+    pub fn excludes_style(&self, id: &str, guid: NodeGuid) -> bool {
+        self.styles.contains(id) && (guid.is_zero() || self.style_guids.get(id).is_none_or(|kept| *kept == guid))
+    }
+
+    /// Whether variable collection `id` with generation `guid` was excluded when this version was
+    /// published. A zero `guid` matches by id alone for backward compatibility with older files.
+    pub fn excludes_collection(&self, id: &str, guid: NodeGuid) -> bool {
+        self.collections.contains(id) && (guid.is_zero() || self.collection_guids.get(id).is_none_or(|kept| *kept == guid))
     }
 }
 
@@ -582,5 +602,23 @@ mod tests {
         let bare: PublishExcluded = serde_json::from_str(r#"{"components":[7]}"#).unwrap();
         assert!(bare.excludes_component(id, g1));
         assert!(bare.excludes_component(id, g2));
+
+        let sg1 = NodeGuid::fresh();
+        let sg2 = NodeGuid::fresh();
+        let cg1 = NodeGuid::fresh();
+        let cg2 = NodeGuid::fresh();
+        let assets = PublishExcluded {
+            styles: BTreeSet::from(["S:2".to_string()]),
+            style_guids: BTreeMap::from([("S:2".to_string(), sg1)]),
+            collections: BTreeSet::from(["VariableCollectionId:2".to_string()]),
+            collection_guids: BTreeMap::from([("VariableCollectionId:2".to_string(), cg1)]),
+            ..Default::default()
+        };
+        assert!(assets.excludes_style("S:2", sg1));
+        assert!(!assets.excludes_style("S:2", sg2), "reused style id with a fresh token is not excluded");
+        assert!(assets.excludes_style("S:2", NodeGuid::ZERO), "legacy style without token matches by id");
+        assert!(assets.excludes_collection("VariableCollectionId:2", cg1));
+        assert!(!assets.excludes_collection("VariableCollectionId:2", cg2), "reused collection id with a fresh token is not excluded");
+        assert!(assets.excludes_collection("VariableCollectionId:2", NodeGuid::ZERO), "legacy collection without token matches by id");
     }
 }

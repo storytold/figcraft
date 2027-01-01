@@ -24,6 +24,7 @@ pub(crate) fn vars() -> Variables {
     Variables {
         collections: vec![Collection {
             id: "c".into(),
+            guid: Default::default(),
             name: "Theme".into(),
             modes: vec![Mode { id: "light".into(), name: "Light".into() }, Mode { id: "dark".into(), name: "Dark".into() }],
             extends: None,

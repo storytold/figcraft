@@ -362,8 +362,10 @@ impl Session {
         if jobs.is_empty() || crate::file_access::network_refused().is_some() {
             return;
         }
-        if let Some(net) = self.live.link() {
-            net.library_background(jobs);
+        if let Some(net) = self.live.link()
+            && net.library_background(jobs.clone())
+        {
+            self.record_library_in_flight(&jobs);
         }
     }
 
@@ -418,6 +420,30 @@ impl Session {
         self.library_notices_due();
     }
 
+    /// Count dispatched non-report background requests per link so staleness tracks real replies.
+    fn record_library_in_flight(&mut self, jobs: &[(String, LibraryReq)]) {
+        for (link, req) in jobs {
+            if !matches!(
+                req,
+                LibraryReq::ReportDetached(_) | LibraryReq::ReportInserted(_) | LibraryReq::ReportAssets(_) | LibraryReq::ReportAssetActions(_)
+            ) {
+                let count = self.live.library_in_flight.entry(link.clone()).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+
+    /// Mark all currently dispatched background replies for `link` as stale so they are discarded
+    /// when they arrive.
+    pub(crate) fn invalidate_library_in_flight(&mut self, link: &str) {
+        let count = self.live.library_in_flight.get(link).copied().unwrap_or(0);
+        if count > 0 {
+            self.live.library_stale.insert(link.to_string(), count);
+        } else {
+            self.live.library_stale.remove(link);
+        }
+    }
+
     /// Send the fetches notices asked for, unless an earlier check is still out (then they wait
     /// for the next call: [`live_poll`](Self::live_poll) makes one every frame).
     pub(crate) fn library_notices_due(&mut self) {
@@ -425,7 +451,16 @@ impl Session {
             return;
         }
         let jobs = self.live.library_notices.clone();
-        let sent = self.live.link().is_none_or(|net| net.library_background(jobs));
+        let sent = match self.live.link() {
+            Some(net) => {
+                let ok = net.library_background(jobs.clone());
+                if ok {
+                    self.record_library_in_flight(&jobs);
+                }
+                ok
+            }
+            None => true,
+        };
         if sent {
             self.live.library_notices.clear();
         }
@@ -434,9 +469,30 @@ impl Session {
     /// A background library request was answered: a newer library replaces the one shown ("Library
     /// updates available" follows).
     pub(crate) fn library_answer(&mut self, link: &str, reply: std::result::Result<LibraryReply, String>) {
+        if let Some(n) = self.live.library_in_flight.get_mut(link) {
+            if *n > 1 {
+                *n -= 1;
+            } else {
+                self.live.library_in_flight.remove(link);
+            }
+        }
+        if let Some(stale) = self.live.library_stale.get_mut(link) {
+            if *stale > 1 {
+                *stale -= 1;
+            } else {
+                self.live.library_stale.remove(link);
+            }
+            return;
+        }
         // Neither the link (it may carry a token) nor the error text (it may repeat the link) is logged.
         if self.take_library(link, reply).is_err() {
             log::info!("team library: background request failed");
+        }
+        let pending_in_flight = self.live.library_in_flight.get(link).copied().unwrap_or(0);
+        let pending_stale = self.live.library_stale.get(link).copied().unwrap_or(0);
+        let queued = self.live.library_notices.iter().any(|(l, _)| l == link);
+        if pending_in_flight <= pending_stale && !queued {
+            self.live.library_fetching.remove(link);
         }
     }
 
@@ -445,26 +501,33 @@ impl Session {
     pub fn server_publication(&mut self, link: &str, retry: bool) -> ServerPublication {
         if retry {
             self.libraries.remove(link);
-            self.live.library_fetching.remove(link);
             self.live.library_notices.retain(|(l, _)| l != link);
-        }
-        if self.libraries.is_not_published(link) {
-            return ServerPublication::Loaded(None);
-        }
-        match self.libraries.cached(link) {
-            Some(Ok(lib)) => return ServerPublication::Loaded(Some(lib.clone())),
-            Some(Err(err)) => return ServerPublication::Failed(err.to_string()),
-            None => {}
-        }
-        if self.live.library_fetching.contains(link) {
-            return ServerPublication::Loading;
+            self.invalidate_library_in_flight(link);
+        } else {
+            if self.libraries.is_not_published(link) {
+                return ServerPublication::Loaded(None);
+            }
+            match self.libraries.cached(link) {
+                Some(Ok(lib)) => return ServerPublication::Loaded(Some(lib.clone())),
+                Some(Err(err)) => return ServerPublication::Failed(err.to_string()),
+                None => {}
+            }
+            if self.live.library_fetching.contains(link) {
+                return ServerPublication::Loading;
+            }
         }
         if let Some(why) = crate::file_access::network_refused() {
+            self.live.library_fetching.remove(link);
+            self.live.library_notices.retain(|(l, _)| l != link);
+            self.invalidate_library_in_flight(link);
             self.libraries.insert(link, Err(why.clone()));
             return ServerPublication::Failed(why);
         }
         if !self.live.available() {
             let why = crate::live::NO_TEAM_LIBRARIES.to_string();
+            self.live.library_fetching.remove(link);
+            self.live.library_notices.retain(|(l, _)| l != link);
+            self.invalidate_library_in_flight(link);
             self.libraries.insert(link, Err(why.clone()));
             return ServerPublication::Failed(why);
         }
@@ -483,7 +546,6 @@ impl Session {
         link: &str,
         reply: std::result::Result<LibraryReply, String>,
     ) -> std::result::Result<Arc<PublishedLibrary>, String> {
-        self.live.library_fetching.remove(link);
         let kept = match self.libraries.cached(link) {
             Some(Ok(lib)) => Some(lib.clone()),
             _ => None,

@@ -146,7 +146,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             let id = doc.new_collection_id();
             let modes = modes.into_iter().enumerate().map(|(i, m)| Mode { id: format!("{id}/mode{}", i + 1), name: m }).collect();
-            doc.variables.collections.push(Collection { id: id.clone(), name, modes, extends: None });
+            doc.variables.collections.push(Collection { id: id.clone(), guid: figcraft_doc::NodeGuid::fresh(), name, modes, extends: None });
             Ok(json!({"id": id}))
         }),
         spec!("variable.addMode", "Add mode", "{collection, name, from? (mode id or name to duplicate; default: the default mode)}", true, |s, p| {
@@ -298,7 +298,14 @@ pub(crate) fn upsert_text_style(
     let bound = bind(doc, &kind, same.and_then(|i| doc.styles.get(i)));
     let mut st = match same.and_then(|i| doc.styles.get(i)) {
         Some(x) => Style { kind, bound, ..x.clone() },
-        None => Style { id: doc.new_style_id(), name: name.to_string(), description: description.to_string(), kind, bound },
+        None => Style {
+            id: doc.new_style_id(),
+            guid: figcraft_doc::NodeGuid::fresh(),
+            name: name.to_string(),
+            description: description.to_string(),
+            kind,
+            bound,
+        },
     };
     crate::style_vars::prune(&mut st);
     let sid = st.id.clone();
@@ -509,7 +516,14 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         Some(n) => crate::style_vars::from_layer(n, field, &kind),
         None => BTreeMap::new(),
     };
-    doc.styles.push(Style { id: sid.clone(), name, description: string(p, "description").unwrap_or_default(), kind: kind.clone(), bound });
+    doc.styles.push(Style {
+        id: sid.clone(),
+        guid: figcraft_doc::NodeGuid::fresh(),
+        name,
+        description: string(p, "description").unwrap_or_default(),
+        kind: kind.clone(),
+        bound,
+    });
     // The source layer (or the selected chars, or the clip) becomes linked to the new style.
     if let StyleKind::Animation { animation } = &kind {
         if let Some(f) = from.filter(|_| get(p, "value").is_none()) {
@@ -802,6 +816,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         .find(|n| !doc.styles.iter().any(|x| x.name == *n))
         .unwrap_or(base);
     copy.id = doc.new_style_id();
+    copy.guid = figcraft_doc::NodeGuid::fresh();
     let id = copy.id.clone();
     doc.styles.insert(idx + 1, copy);
     Ok(json!({"id": id}))

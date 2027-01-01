@@ -46,6 +46,7 @@ fn colourful() -> (Document, NodeId) {
     }
     d.styles.push(Style {
         id: "s1".into(),
+        guid: Default::default(),
         name: "Red".into(),
         description: String::new(),
         kind: StyleKind::Paint { paints: vec![Paint::solid(RED)] },
@@ -53,6 +54,7 @@ fn colourful() -> (Document, NodeId) {
     });
     d.variables.collections.push(Collection {
         id: "c1".into(),
+        guid: Default::default(),
         name: "C".into(),
         modes: vec![Mode { id: "m1".into(), name: "M".into() }],
         extends: None,

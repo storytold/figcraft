@@ -782,6 +782,7 @@ fn saved_text_styles_keep_their_position_through_a_fig_round_trip() {
     for (id, position) in [("footnote", TextPosition::Superscript), ("index", TextPosition::Subscript), ("body", TextPosition::None)] {
         doc.styles.push(Style {
             id: id.into(),
+            guid: Default::default(),
             name: id.into(),
             description: String::new(),
             kind: StyleKind::Text { style: TextStyle { position, font_size: 10.0, ..TextStyle::default() }, paragraph: Default::default() },

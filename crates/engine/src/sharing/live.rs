@@ -419,6 +419,12 @@ pub struct Lives {
     pub(crate) library_notices: Vec<(String, LibraryReq)>,
     /// Server links whose own library fetch was started in the background and hasn't answered yet.
     pub(crate) library_fetching: BTreeSet<String>,
+    /// Count of non-report background library requests actually dispatched and awaiting replies,
+    /// keyed by server link.
+    pub(crate) library_in_flight: BTreeMap<String, usize>,
+    /// Number of older in-flight replies per server link to discard because a fresher fetch was
+    /// requested (or a newer publish succeeded) after they were dispatched.
+    pub(crate) library_stale: BTreeMap<String, usize>,
     /// Ports routers kept open, of every private session ([`kept`]).
     pub(crate) kept: kept::KeptPorts,
 }

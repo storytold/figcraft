@@ -983,6 +983,7 @@ fn replaying_the_same_journal_twice_does_not_reapply_creation_tombstones() {
 fn put_style(id: String) -> Change {
     let style = Style {
         id: id.clone(),
+        guid: Default::default(),
         name: "Forged".into(),
         description: String::new(),
         kind: StyleKind::Paint { paints: Vec::new() },

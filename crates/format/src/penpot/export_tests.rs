@@ -554,6 +554,7 @@ fn variable(id: &str, name: &str, collection: &str, kind: VariableType, values: 
 fn light_dark_colors() -> Collection {
     Collection {
         id: "c1".into(),
+        guid: Default::default(),
         name: "Color".into(),
         modes: vec![Mode { id: "light".into(), name: "Light".into() }, Mode { id: "dark".into(), name: "Dark".into() }],
         extends: None,
@@ -571,6 +572,7 @@ fn native_variables_become_token_sets_themes_and_applied_tokens() {
     doc.variables.collections.push(light_dark_colors());
     doc.variables.collections.push(Collection {
         id: "c2".into(),
+        guid: Default::default(),
         name: "Size".into(),
         modes: vec![Mode { id: "one".into(), name: "Default".into() }],
         extends: None,
@@ -651,6 +653,7 @@ fn colour_calculations_export_as_the_colour_they_show() {
     doc.variables.variables.push(variable("v5", "brand/half", "c1", VariableType::Color, &[("light", half), ("dark", gone)]));
     doc.variables.collections.push(Collection {
         id: "c2".into(),
+        guid: Default::default(),
         name: "Theme".into(),
         modes: vec![Mode { id: "one".into(), name: "One".into() }],
         extends: None,
@@ -1084,6 +1087,7 @@ fn stored_variable_ids_keep_penpot_token_identity() {
         let mut doc = Document::new("Token identity");
         doc.variables.collections.push(Collection {
             id: "c".into(),
+            guid: Default::default(),
             name: "Theme".into(),
             modes: vec![Mode { id: "m".into(), name: "Default".into() }],
             extends: None,

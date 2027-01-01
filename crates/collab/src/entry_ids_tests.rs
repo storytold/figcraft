@@ -11,7 +11,14 @@ use crate::sim::Sim;
 use crate::{Client, Limits, NoRecompute, Outgoing, Server};
 
 fn style(id: String, name: &str) -> Style {
-    Style { id, name: name.into(), description: String::new(), kind: StyleKind::Paint { paints: Vec::new() }, bound: Default::default() }
+    Style {
+        id,
+        guid: Default::default(),
+        name: name.into(),
+        description: String::new(),
+        kind: StyleKind::Paint { paints: Vec::new() },
+        bound: Default::default(),
+    }
 }
 
 fn comment(id: u64, doc: &Document) -> Comment {
@@ -160,6 +167,7 @@ fn create_everything(doc: &mut Document, who: usize, round: usize) {
     let cid = doc.new_collection_id();
     doc.variables.collections.push(Collection {
         id: cid.clone(),
+        guid: Default::default(),
         name: name.clone(),
         modes: vec![Mode { id: format!("{cid}/mode1"), name: "Light".into() }],
         extends: None,

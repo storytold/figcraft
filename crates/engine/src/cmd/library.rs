@@ -12,8 +12,9 @@ use figcraft_collab::message::{AssetUsage, FileDetached, LibraryReply, LibraryRe
 
 use super::CommandSpec;
 use crate::library::{
-    Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, find_link, guideline_documents, import, import_styles,
-    import_variables, is_remote_variable, listed_links, pending, prune, publish, publishable, published_collections, published_variables,
+    Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, ensure_asset_guids, find_link, guideline_documents, import,
+    import_styles, import_variables, is_remote_variable, listed_links, pending, prune, publish, publishable, published_collections,
+    published_variables,
 };
 use crate::library_builtin::is_builtin_link;
 use crate::library_relink::{matches, relink_with, unlinked};
@@ -451,12 +452,30 @@ fn main_file_only(s: &Session, cmd: &str) -> Result<()> {
 
 fn publish_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     main_file_only(s, "library.publish")?;
-    let doc = s.doc()?;
+    let mut doc = s.doc()?.clone();
+    let stamped = ensure_asset_guids(&mut doc);
     let prev = doc.published.clone();
-    let (sel, description) = publish_args("library.publish", doc, p, prev.as_deref())?;
-    let lib = publish(doc, prev.as_deref(), &sel, description, s.ds()?.uid)?;
+    let (sel, description) = publish_args("library.publish", &doc, p, prev.as_deref())?;
+    let lib = publish(&doc, prev.as_deref(), &sel, description, s.ds()?.uid)?;
     let out = published_json(&sel, &lib);
-    s.doc_mut()?.published = Some(Arc::new(lib));
+    let d = s.doc_mut()?;
+    if stamped {
+        for st in &mut d.styles {
+            if st.guid.is_zero()
+                && let Some(src) = doc.style(&st.id)
+            {
+                st.guid = src.guid;
+            }
+        }
+        for c in &mut d.variables.collections {
+            if c.guid.is_zero()
+                && let Some(src) = doc.variables.collection_by_id(&c.id)
+            {
+                c.guid = src.guid;
+            }
+        }
+    }
+    d.published = Some(Arc::new(lib));
     Ok(out)
 }
 
@@ -495,6 +514,8 @@ fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
         LibraryReply::Empty => None,
         other => return Err(unexpected(&other)),
     };
+    let mut doc = (*doc).clone();
+    let _ = ensure_asset_guids(&mut doc);
     let prev = current.as_ref().or(doc.published.as_deref());
     let (sel, description) = publish_args(cmd, &doc, p, prev)?;
     let lib = match (publish(&doc, prev, &sel, description, uid), &doc.published) {
@@ -505,13 +526,52 @@ fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let lib = match s.library_exchange(&link, LibraryReq::Publish { archive: archive(&lib)? })? {
         // Run again in the background: what the server keeps is what went out then (a new copy
-        // differs at least in its time).
+        // differs at least in its time). Stamp tokens from this uploaded snapshot, never from
+        // the replayed pass's freshly minted ones.
         (LibraryReply::Published { .. }, Some(LibraryReq::Publish { archive })) => read_archive(&archive).map_err(EngineError::Other)?,
         (LibraryReply::Published { .. }, _) => lib,
         (other, _) => return Err(unexpected(&other)),
     };
     let mut out = published_json(&sel, &lib);
+    let editable = s.live_read_only(uid).is_none();
+    if editable && let Some(ds) = s.docs.iter_mut().find(|d| d.uid == uid) {
+        let excluded = lib.doc.libraries.publish_excluded.as_ref();
+        let need_styles: Vec<(String, figcraft_doc::NodeGuid)> = lib
+            .doc
+            .styles
+            .iter()
+            .filter(|st| !st.guid.is_zero())
+            .map(|st| (st.id.clone(), st.guid))
+            .chain(excluded.into_iter().flat_map(|e| e.style_guids.iter().map(|(id, g)| (id.clone(), *g))))
+            .filter(|(id, _)| ds.doc.style(id).is_some_and(|st| st.guid.is_zero()))
+            .collect();
+        let need_colls: Vec<(String, figcraft_doc::NodeGuid)> = lib
+            .doc
+            .variables
+            .collections
+            .iter()
+            .filter(|c| !c.guid.is_zero())
+            .map(|c| (c.id.clone(), c.guid))
+            .chain(excluded.into_iter().flat_map(|e| e.collection_guids.iter().map(|(id, g)| (id.clone(), *g))))
+            .filter(|(id, _)| ds.doc.variables.collection_by_id(id).is_some_and(|c| c.guid.is_zero()))
+            .collect();
+        if !need_styles.is_empty() || !need_colls.is_empty() {
+            let d = Arc::make_mut(&mut ds.doc);
+            for (id, guid) in need_styles {
+                if let Some(st) = d.styles.iter_mut().find(|st| st.id == id && st.guid.is_zero()) {
+                    st.guid = guid;
+                }
+            }
+            for (id, guid) in need_colls {
+                if let Some(c) = d.variables.collections.iter_mut().find(|c| c.id == id && c.guid.is_zero()) {
+                    c.guid = guid;
+                }
+            }
+        }
+    }
+    s.invalidate_library_in_flight(&link);
     s.live.library_fetching.remove(&link);
+    s.live.library_notices.retain(|(l, _)| l != &link);
     s.libraries.insert(&link, Ok(Arc::new(lib)));
     if let Some(f) = kept {
         out["file"] = json!(f.file);
