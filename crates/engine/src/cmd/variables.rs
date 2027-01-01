@@ -715,6 +715,7 @@ fn reset_override(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => var.overrides.iter().cloned().collect(),
     };
+    validate_reset_overrides(cmd, &doc.variables, &var.id, &modes)?;
     if let Some(slot) = doc.variables.variables.iter_mut().find(|x| x.id == var.id) {
         for m in modes {
             slot.overrides.remove(&m);
@@ -724,6 +725,108 @@ fn reset_override(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     ok()
+}
+
+/// Propagates values from parent variables to unoverridden inheriting variables across extended
+/// collections in extension-depth order (without creating missing variables or touching nodes).
+fn sync_inherited_values(vars: &mut Variables) {
+    let mut exts: Vec<(Option<usize>, CollectionId)> =
+        vars.collections.iter().filter(|c| c.extends.is_some()).map(|c| (extension_depth(vars, c), c.id.clone())).collect();
+    exts.sort_by_key(|(depth, _)| depth.unwrap_or(usize::MAX));
+    for (depth, cid) in exts {
+        let parent = depth.and_then(|_| vars.collection_by_id(&cid)?.extends.as_ref()).and_then(|p| vars.collection_by_id(p)).cloned();
+        let Some(parent) = parent else { continue };
+        let parents: Vec<Variable> = vars.variables.iter().filter(|v| v.collection == parent.id).cloned().collect();
+        let modes: Vec<ModeId> = parent.modes.iter().map(|m| m.id.clone()).collect();
+        for v in vars.variables.iter_mut().filter(|v| v.collection == cid) {
+            if let Some(Some(p)) = v.extends.as_ref().map(|e| parents.iter().find(|p| p.id == *e)) {
+                let own = std::mem::take(&mut v.values);
+                v.values = p
+                    .values
+                    .iter()
+                    .map(|(m, x)| (m.clone(), own.get(m).filter(|_| v.overrides.contains(m) && modes.contains(m)).unwrap_or(x).clone()))
+                    .collect();
+            }
+        }
+    }
+}
+
+/// Collects `root` and every transitive inheriting descendant whose `mode` is not overridden.
+fn affected_by_inheritance(vars: &Variables, root: &VariableId, mode: &ModeId) -> Vec<VariableId> {
+    let mut out = vec![root.clone()];
+    let mut i = 0;
+    while i < out.len() {
+        let cur = out[i].clone();
+        i += 1;
+        for v in &vars.variables {
+            if v.extends.as_ref() == Some(&cur) && !v.overrides.contains(mode) && !out.contains(&v.id) {
+                out.push(v.id.clone());
+            }
+        }
+    }
+    out
+}
+
+fn loop_message(val: &VariableValue) -> &'static str {
+    match val {
+        VariableValue::NumberCalc { .. } => "the number calculation would refer back to itself",
+        VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => "the colour calculation would refer back to itself",
+        _ => "the alias would refer back to itself",
+    }
+}
+
+fn validate_affected(cmd: &str, staged: &Variables, affected: &[VariableId], mode: &ModeId) -> Result<()> {
+    // Check reference loops across every affected descendant before evaluating values so an
+    // inherited self-loop on a child reports the cycle message rather than a generic resolve error
+    // on its parent.
+    for aid in affected {
+        let Some(v) = staged.get_by_id(aid) else { continue };
+        let Some(val) = v.values.get(mode) else { continue };
+        if val.references().into_iter().any(|r| r == aid || reaches_back(staged, r, Some(aid))) {
+            return Err(bad(cmd, loop_message(val)));
+        }
+    }
+    for aid in affected {
+        let Some(v) = staged.get_by_id(aid) else { continue };
+        let Some(val) = v.values.get(mode) else { continue };
+        check_resolves(cmd, staged, &v.id, &v.collection, mode, val)?;
+    }
+    Ok(())
+}
+
+/// Validates that setting `var_id` in `mode` to `new_val` does not introduce a reference loop or
+/// unresolvable calculation once extended collections inherit the new value.
+pub(crate) fn validate_set_with_extensions(cmd: &str, vars: &Variables, var_id: &VariableId, mode: &ModeId, new_val: &VariableValue) -> Result<()> {
+    let mut staged = vars.clone();
+    if let Some(slot) = staged.variables.iter_mut().find(|x| x.id == *var_id) {
+        if slot.extends.is_some() {
+            slot.overrides.insert(mode.clone());
+        }
+        slot.values.insert(mode.clone(), new_val.clone());
+    }
+    sync_inherited_values(&mut staged);
+    let affected = affected_by_inheritance(&staged, var_id, mode);
+    validate_affected(cmd, &staged, &affected, mode)
+}
+
+/// Validates that resetting overrides on `var_id` for `modes` does not introduce a reference loop
+/// or unresolvable calculation once inherited values propagate.
+fn validate_reset_overrides(cmd: &str, vars: &Variables, var_id: &VariableId, modes: &[ModeId]) -> Result<()> {
+    if modes.is_empty() {
+        return Ok(());
+    }
+    let mut staged = vars.clone();
+    if let Some(slot) = staged.variables.iter_mut().find(|x| x.id == *var_id) {
+        for m in modes {
+            slot.overrides.remove(m);
+        }
+    }
+    sync_inherited_values(&mut staged);
+    for m in modes {
+        let affected = affected_by_inheritance(&staged, var_id, m);
+        validate_affected(cmd, &staged, &affected, m)?;
+    }
+    Ok(())
 }
 
 /// Keep extended collections in step with the collections they extend (after extending one or

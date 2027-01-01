@@ -2111,3 +2111,62 @@ fn on_drag_and_while_pressing_run_their_variables_and_pressing_puts_them_back() 
     assert_eq!(r["afterDrag"]["hover"], "s2", "the drag set open, which the press toggles off: {r}");
     assert_eq!(r["go"]["hash"], "#s1", "the drag's value stays: {r}");
 }
+
+#[test]
+fn number_calculations_evaluate_and_recalculate_in_exported_html() {
+    let mut s = Session::new();
+    let home = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 120, "name": "Home"})));
+    let pass = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 120, "name": "Pass"})));
+    let fail = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 120, "name": "Fail"})));
+    ex(&mut s, "variable.createCollection", json!({"name": "Theme", "modes": ["Compact", "Comfy"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Theme", "name": "base", "type": "number", "values": {"Compact": 8, "Comfy": 12}}));
+    ex(&mut s, "variable.create", json!({"collection": "Theme", "name": "bonus", "type": "number", "values": {"Compact": 4, "Comfy": 4}}));
+    let sum = json!({"calc": {"op": "add", "args": [{"variable": "base"}, {"variable": "bonus"}]}});
+    ex(&mut s, "variable.create", json!({"collection": "Theme", "name": "total", "type": "number", "value": sum}));
+    let dbl = json!({"calc": {"op": "mul", "args": [{"variable": "total"}, {"literal": 2}]}});
+    ex(&mut s, "variable.create", json!({"collection": "Theme", "name": "doubled", "type": "number", "value": dbl}));
+
+    let layer = |s: &mut Session, parent: NodeId, y: i64, name: &str| {
+        idv(&ex(s, "shape.rectangle", json!({"x": 10, "y": y, "width": 20, "height": 20, "parent": parent, "name": name})))
+    };
+    let check_init = layer(&mut s, home, 10, "CheckInit");
+    let switch_mode = layer(&mut s, home, 40, "SwitchMode");
+    let bump_base = layer(&mut s, home, 70, "BumpBase");
+    let back = layer(&mut s, pass, 10, "Back");
+    let branch = |expr: &str| {
+        json!({"type": "conditional", "blocks": [
+            {"expression": expr, "actions": [{"type": "navigate", "dest": pass}]},
+            {"actions": [{"type": "navigate", "dest": fail}]},
+        ]})
+    };
+    // Initially in Compact: total = 8 + 4 = 12, doubled = 24.
+    ex(&mut s, "proto.interaction.add", json!({"id": check_init, "action": branch("doubled == 24")}));
+    // Switching Theme to Comfy recalculates total = 12 + 4 = 16, doubled = 32.
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": switch_mode, "actions": [
+            {"type": "setVariableMode", "collection": "Theme", "mode": "Comfy"},
+            branch("doubled == 32"),
+        ]}),
+    );
+    // Setting base = 10 recalculates total = 10 + 4 = 14, doubled = 28.
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": bump_base, "actions": [
+            {"type": "setVariable", "variable": "base", "value": 10},
+            branch("doubled == 28"),
+        ]}),
+    );
+    ex(&mut s, "proto.interaction.add", json!({"id": back, "action": {"type": "navigate", "dest": home}}));
+
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let scenario = "tap('s0', 'CheckInit'); step(10, 'init'); tap('s1', 'Back'); advance(20); \
+                    tap('s0', 'SwitchMode'); step(30, 'mode'); tap('s1', 'Back'); advance(40); \
+                    tap('s0', 'BumpBase'); step(50, 'bump');";
+    let Some(r) = play(&html, scenario) else { return };
+    assert_eq!(r["init"]["hash"], "#s1", "initial NumberCalc evaluated to 24: {r}");
+    assert_eq!(r["mode"]["hash"], "#s1", "setVariableMode recalculated NumberCalc to 32: {r}");
+    assert_eq!(r["bump"]["hash"], "#s1", "setVariable recalculated NumberCalc to 28: {r}");
+}

@@ -79,19 +79,46 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
                 .map(|v| format!("`{}` was left out: easing variables have no {format} form", v.name)),
         );
     }
-    // `dtcg` and `uno` already list values that don't resolve; the other formats omit them quietly
-    // unless we warn here (e.g. a number calculation whose divisor later changed to 0).
+    // `dtcg` and `uno` already emit their own calculation warnings; the other formats omit
+    // unresolved values or flatten number calculations quietly unless we warn here.
     if !matches!(format.as_str(), "dtcg" | "uno") {
+        let exported_ids: BTreeSet<&str> = colls
+            .iter()
+            .flat_map(|c| doc.variables.variables.iter().filter(move |v| v.collection == c.id && v.kind != figcraft_doc::VariableType::Easing))
+            .map(|v| v.id.as_str())
+            .collect();
+        let flattener = doc.variables.flattener();
         for c in &colls {
-            for v in doc.variables.variables.iter().filter(|v| v.collection == c.id) {
-                let unresolved = c.modes.iter().any(|m| {
-                    v.values.get(&m.id).is_some_and(|val| {
-                        matches!(val, VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } | VariableValue::NumberCalc { .. })
-                            && doc.variables.flattened(v, &m.id, val).is_none()
-                    })
-                });
+            for v in doc.variables.variables.iter().filter(|v| v.collection == c.id && v.kind != figcraft_doc::VariableType::Easing) {
+                let mut unresolved = false;
+                let mut flattened_calc = false;
+                for m in &c.modes {
+                    let Some(val) = (if format == "dart" { v.value_or_first(&m.id) } else { v.values.get(&m.id) }) else { continue };
+                    let modes = BTreeMap::from([(c.id.clone(), m.id.clone())]);
+                    let (hits_calc, hits_num_calc) = doc.variables.reaches_calc(val, &modes);
+                    if !hits_calc {
+                        continue;
+                    }
+                    let resolved = match format.as_str() {
+                        "json" => match val {
+                            VariableValue::Alias(a) if !exported_ids.contains(a.as_str()) => doc.variables.resolve(&v.id, &modes),
+                            other => flattener.value(v, &m.id, other),
+                        },
+                        "css" | "tailwind" => flattener.value(v, &m.id, val),
+                        "dart" => doc.variables.resolve(&v.id, &modes),
+                        _ => None,
+                    };
+                    match resolved {
+                        None => unresolved = true,
+                        Some(VariableValue::Number(_)) if hits_num_calc => flattened_calc = true,
+                        _ => {}
+                    }
+                }
                 if unresolved {
                     warnings.push(format!("`{}` was left out in one or more modes: its calculation doesn't resolve", v.name));
+                }
+                if flattened_calc {
+                    warnings.push(format!("`{}` was written as a plain number: calculations aren't preserved in this export", v.name));
                 }
             }
         }
@@ -449,12 +476,26 @@ fn uno(doc: &Document, colls: &[&Collection], warnings: &mut Vec<String>) -> Str
     // What a value can't carry, once per variable however many themes meet it.
     let mut notes = BTreeSet::new();
     let mut value = |v: &Variable, t: usize| {
+        let mode_id = theme_modes[t]
+            .get(&v.collection)
+            .map(String::as_str)
+            .or_else(|| vars.collection_by_id(&v.collection).and_then(|c| c.default_mode()).map(String::as_str))
+            .unwrap_or("");
+        let hits_num_calc = v.value_or_first(mode_id).is_some_and(|raw| vars.reaches_calc(raw, &theme_modes[t]).1);
         let value = match vars.resolve(&v.id, &theme_modes[t]) {
             Some(VariableValue::Color(col)) => format!("new SolidColorBrush({})", cs_color(srgb.apply(col))),
             Some(VariableValue::Number(x)) if x.is_finite() && roles.role(v) == NumberRole::Radius => {
+                if hits_num_calc {
+                    notes.insert(format!("`{}` was written as a plain number: calculations aren't preserved in this export", v.name));
+                }
                 format!("new CornerRadius({}d)", dart_number(x))
             }
-            Some(VariableValue::Number(x)) if x.is_finite() => format!("{}d", dart_number(x)),
+            Some(VariableValue::Number(x)) if x.is_finite() => {
+                if hits_num_calc {
+                    notes.insert(format!("`{}` was written as a plain number: calculations aren't preserved in this export", v.name));
+                }
+                format!("{}d", dart_number(x))
+            }
             Some(VariableValue::String(t)) => {
                 if t.chars().nth(MAX_LITERAL).is_some() {
                     notes.insert(format!("`{}`: cut to {MAX_LITERAL} characters", v.name));

@@ -1379,20 +1379,30 @@ pub fn combo_field(ui: &mut Ui, id: Id, value: &str, width: f32, options: &[Stri
 }
 
 /// An editable text field for a variable formula (such as `{radius/control} + 4`), showing an
-/// optional dim `badge` (`= 12`) at its right while idle. Starts editing on click, Enter/Space or
-/// direct typing while focused; Escape cancels and restores focus to the field; Enter or focus
-/// loss returns the committed text.
-pub fn formula_field(ui: &mut Ui, id: Id, value: &str, badge: Option<&str>, width: f32, name: &str, tooltip: &str) -> Option<String> {
+/// optional dim `badge` (`= 12`) at its right while idle. `value` is `(shown, edit_value)`: while
+/// idle the field paints `shown`, while editing it starts from `edit_value` so rounded display
+/// literals and disambiguated variable tokens keep their exact values across edits. Starts editing
+/// on click, Enter/Space or direct typing while focused; Escape cancels and restores focus to the
+/// field; Enter or focus loss returns the committed text.
+pub fn formula_field(
+    ui: &mut Ui,
+    id: Id,
+    (shown, edit_value): (&str, &str),
+    badge: Option<&str>,
+    width: f32,
+    name: &str,
+    tooltip: &str,
+) -> Option<String> {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
     let editing_id = id.with("editing");
     let owner_id = id.with("owner_sel");
-    let (mut editing, cur_snap) = sync_text_field_owner(ui, id, value);
+    let (mut editing, cur_snap) = sync_text_field_owner(ui, id, edit_value);
     let resp = ui.interact(rect, id.with("click"), field_sense(editing.is_some()));
     let a11y_value = match badge {
-        Some(b) => format!("{value} {b}"),
-        None => value.to_string(),
+        Some(b) => format!("{shown} {b}"),
+        None => shown.to_string(),
     };
     a11y::text(&resp, name, &a11y_value);
     a11y::ring_around(ui, rect, &resp);
@@ -1406,17 +1416,17 @@ pub fn formula_field(ui: &mut Ui, id: Id, value: &str, badge: Option<&str>, widt
     let typed_now = editing.is_none() && on_field && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_))));
     let started = editing.is_none() && (resp.clicked() || typed_now);
     if started {
-        editing = Some(if typed_now { String::new() } else { value.to_string() });
+        editing = Some(if typed_now { String::new() } else { edit_value.to_string() });
         ui.data_mut(|d| {
             d.insert_temp(editing_id, editing.clone().unwrap_or_default());
             if let Some(ref s) = cur_snap {
                 d.insert_temp(owner_id, s.clone());
             }
-            d.insert_temp(id.with("owner_text"), value.to_string());
+            d.insert_temp(id.with("owner_text"), edit_value.to_string());
         });
         ui.memory_mut(|m| m.request_focus(id.with("te")));
         if !typed_now {
-            select_all_next(ui, id.with("te"), value);
+            select_all_next(ui, id.with("te"), edit_value);
         }
     }
     let mut out = None;
@@ -1452,7 +1462,7 @@ pub fn formula_field(ui: &mut Ui, id: Id, value: &str, badge: Option<&str>, widt
                 }
             }
             let avail = (rect.width() - 8.0 - right_pad).max(0.0);
-            let fitted = elide(ui, value, avail);
+            let fitted = elide(ui, shown, avail);
             let clip = Rect::from_min_max(pos2(rect.min.x + 8.0, rect.min.y), pos2((rect.max.x - right_pad).max(rect.min.x + 8.0), rect.max.y));
             ui.painter().with_clip_rect(clip).text(pos2(rect.min.x + 8.0, rect.center().y), Align2::LEFT_CENTER, &fitted, regular(11.0), t.text);
             if !tooltip.is_empty() {

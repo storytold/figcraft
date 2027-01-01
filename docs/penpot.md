@@ -78,6 +78,8 @@ destination Penpot team.
 - Regenerated text has no Penpot `positionData`; Penpot lays it out again.
 - An imported `tokens.json` is preserved when token changes cannot be regenerated;
   the exporter reports that limitation.
+- FigCraft number calculations are written as their resolved plain numbers per mode
+  with a warning (unresolved calculations are skipped with a warning).
 - Reverse flow, stretch alignment, wrapped-line space-around/space-evenly,
   negative padding, item margins/self-alignment and percentage tracks need richer
   model support. Their containers keep saved positions with warnings. Bounded

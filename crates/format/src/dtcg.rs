@@ -55,15 +55,21 @@ pub fn export(
                 warnings.push(format!("`{}` was left out: design tokens have no easing type", v.name));
                 continue;
             }
-            let value_in = |m: &Mode| -> Option<Value> {
-                let flat = flattener.value(v, &m.id, v.value_or_first(&m.id)?)?;
+            let mut flattened_calc = false;
+            let mut value_in = |m: &Mode| -> Option<Value> {
+                let raw_val = v.value_or_first(&m.id)?;
+                let flat = flattener.value(v, &m.id, raw_val)?;
                 // A reference out of the file's tokens would dangle: it is written as what it shows.
+                let modes = BTreeMap::from([(c.id.clone(), m.id.clone())]);
                 let flat = match flat {
                     VariableValue::Alias(t) if vars.get_by_id(&t).is_none_or(|t| !exported.contains(t.collection.as_str())) => {
-                        vars.resolve(&v.id, &BTreeMap::from([(c.id.clone(), m.id.clone())]))?
+                        vars.resolve(&v.id, &modes)?
                     }
                     other => other,
                 };
+                if matches!(flat, VariableValue::Number(_)) && vars.reaches_calc(raw_val, &modes).1 {
+                    flattened_calc = true;
+                }
                 token_value(vars, &flat, unitless(v), profile)
             };
             let Some(value) = value_in(shown) else {
@@ -105,6 +111,8 @@ pub fn export(
             }
             if !insert(&mut group, &token_path(&v.name), Value::Object(token)) {
                 warnings.push(format!("`{}` was left out: another variable's name writes the same token or group", v.name));
+            } else if flattened_calc {
+                warnings.push(format!("`{}` was written as a plain number: calculations aren't preserved in this export", v.name));
             }
         }
         root.insert(key, Value::Object(group));

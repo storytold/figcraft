@@ -530,6 +530,27 @@ impl Variables {
         self.resolve_memo(id, modes, &mut BTreeMap::new())
     }
 
+    /// Returns `(reaches_any_calc, reaches_number_calc)` for `val` following alias chains in `modes`
+    /// (other collections in their default modes).
+    pub fn reaches_calc(&self, val: &VariableValue, modes: &BTreeMap<CollectionId, ModeId>) -> (bool, bool) {
+        let mut cur = val;
+        let mut seen = BTreeSet::new();
+        loop {
+            match cur {
+                VariableValue::NumberCalc { .. } => return (true, true),
+                VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => return (true, false),
+                VariableValue::Alias(a) => {
+                    if !seen.insert(a.as_str()) {
+                        return (false, false);
+                    }
+                    let Some(next) = self.value_in(a, modes) else { return (false, false) };
+                    cur = next;
+                }
+                _ => return (false, false),
+            }
+        }
+    }
+
     /// `val`, a value of `var` shown in `mode`, as a format without variable calculations writes it:
     /// a calculation becomes the plain value it evaluates to there (other collections in their default
     /// modes), anything else stays as given. None: the calculation doesn't resolve.

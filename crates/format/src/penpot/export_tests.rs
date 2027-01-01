@@ -713,6 +713,7 @@ fn number_calculations_are_written_as_the_number_they_show() {
     ));
     let (bytes, warnings) = export(&doc).unwrap();
     assert!(warnings.iter().any(|w| w == crate::CALCULATIONS_LEFT_OUT), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w == crate::NUMBER_CALCULATIONS_FLATTENED), "{warnings:?}");
     let tokens = tokens(&bytes);
     assert_eq!(tokens["Radius/Light"]["radius"]["focus"]["$value"], "12");
     assert_eq!(tokens["Radius/Light"]["radius"]["focus"]["$type"], "number");
@@ -720,6 +721,12 @@ fn number_calculations_are_written_as_the_number_they_show() {
     assert!(["Radius/Light", "Radius/Dark"].iter().all(|set| tokens[set]["radius"].get("bad").is_none()));
     assert!(["Radius/Light", "Radius/Dark"].iter().all(|set| tokens[set]["radius"].get("bad-alias").is_none()));
     assert!(!tokens.to_string().contains("{radius.bad"), "no dangling reference");
+
+    // Exporting only resolvable number calculations still warns that formulas were flattened.
+    doc.variables.variables.retain(|v| !matches!(v.id.as_str(), "v3" | "v4"));
+    let (_, clean_warnings) = export(&doc).unwrap();
+    assert!(clean_warnings.iter().any(|w| w == crate::NUMBER_CALCULATIONS_FLATTENED), "{clean_warnings:?}");
+    assert!(clean_warnings.iter().all(|w| w != crate::CALCULATIONS_LEFT_OUT), "{clean_warnings:?}");
 }
 
 #[test]

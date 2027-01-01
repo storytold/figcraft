@@ -336,3 +336,137 @@ fn prototype_expressions_refuse_number_calc_literal_and_parsers_survive_junk() {
         }
     }
 }
+
+#[test]
+fn extended_collection_inheritance_and_reset_override_refuse_cycles() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Base", "modes": ["M"]}));
+    let p_id = vid(ex(&mut s, "variable.create", json!({"collection": "Base", "name": "p", "type": "number", "value": 8})));
+    let ext_id = ex(&mut s, "variable.extendCollection", json!({"collection": "Base", "name": "Ext"}))["id"].as_str().unwrap().to_string();
+    let e_id = s.doc().unwrap().variables.variables.iter().find(|v| v.collection == ext_id && v.name == "p").unwrap().id.clone();
+
+    // Also add a transitive second-level extension Ext2 -> Ext -> Base.
+    let ext2_id = ex(&mut s, "variable.extendCollection", json!({"collection": ext_id, "name": "Ext2"}))["id"].as_str().unwrap().to_string();
+    let e2_id = s.doc().unwrap().variables.variables.iter().find(|v| v.collection == ext2_id && v.name == "p").unwrap().id.clone();
+
+    let before = json!(s.doc().unwrap().variables);
+    // Direct inheritance cycle: E inherits P, so P = E + 1 would propagate back into E and loop.
+    let msg = err(&mut s, "variable.set", json!({"variable": p_id, "value": {"calc": {"op": "add", "args": [{"variable": e_id}, {"literal": 1}]}}}));
+    assert!(msg.contains("refer back to itself"), "direct inheritance cycle: {msg}");
+    assert_eq!(json!(s.doc().unwrap().variables), before, "direct refusal left variables untouched");
+
+    // Transitive inheritance cycle through Ext2 -> Ext -> Base.
+    let msg = err(&mut s, "variable.set", json!({"variable": p_id, "value": {"calc": {"op": "add", "args": [{"variable": e2_id}, {"literal": 1}]}}}));
+    assert!(msg.contains("refer back to itself"), "transitive inheritance cycle: {msg}");
+    assert_eq!(json!(s.doc().unwrap().variables), before, "transitive refusal left variables untouched");
+
+    // Overriding E breaks inheritance in mode M, so P = E + 1 is now valid (E = 20, P = 21).
+    ex(&mut s, "variable.set", json!({"variable": e_id, "value": 20}));
+    ex(&mut s, "variable.set", json!({"variable": p_id, "value": {"calc": {"op": "add", "args": [{"variable": e_id}, {"literal": 1}]}}}));
+    assert_eq!(s.doc().unwrap().variables.resolve(&p_id, &Default::default()), Some(figcraft_doc::VariableValue::Number(21.0)));
+
+    // Resetting E's override would restore P's calculation into E and create a cycle: refused!
+    let before_reset = json!(s.doc().unwrap().variables);
+    let msg = err(&mut s, "variable.resetOverride", json!({"variable": e_id}));
+    assert!(msg.contains("refer back to itself"), "resetOverride cycle: {msg}");
+    assert_eq!(json!(s.doc().unwrap().variables), before_reset, "failed resetOverride left variables untouched");
+}
+
+#[test]
+fn all_variable_exports_warn_when_number_calculations_flatten() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Radius", "modes": ["Compact", "Comfy"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Radius", "name": "control", "type": "number", "values": {"Compact": 8, "Comfy": 12}}));
+    ex(
+        &mut s,
+        "variable.create",
+        json!({
+            "collection": "Radius",
+            "name": "focus",
+            "type": "number",
+            "value": {"calc": {"op": "add", "args": [{"variable": "control"}, {"literal": 4}]}}
+        }),
+    );
+    for fmt in ["json", "css", "tailwind", "dart", "uno", "dtcg"] {
+        let out = ex(&mut s, "variable.export", json!({"format": fmt}));
+        let warnings = out["warnings"].as_array().unwrap_or_else(|| panic!("{fmt}: expected flattening warning, got {out}"));
+        assert!(
+            warnings.iter().any(|w| w.as_str().unwrap_or("").contains("focus") && w.as_str().unwrap_or("").contains("plain number")),
+            "{fmt}: {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn partial_export_with_external_number_calc_alias_uses_mode_and_warns_consistently() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "A", "modes": ["Light", "Dark"]}));
+    ex(&mut s, "variable.createCollection", json!({"name": "B", "modes": ["Default"]}));
+    let a_base =
+        vid(ex(&mut s, "variable.create", json!({"collection": "A", "name": "a_base", "type": "number", "values": {"Light": 10, "Dark": 20}})));
+    let b_div = vid(ex(&mut s, "variable.create", json!({"collection": "B", "name": "b_div", "type": "number", "value": 2})));
+    let b_calc = vid(ex(
+        &mut s,
+        "variable.create",
+        json!({
+            "collection": "B",
+            "name": "b_calc",
+            "type": "number",
+            "value": {"calc": {"op": "add", "args": [{"variable": a_base}, {"literal": 4}]}}
+        }),
+    ));
+    let b_bad = vid(ex(
+        &mut s,
+        "variable.create",
+        json!({
+            "collection": "B",
+            "name": "b_bad",
+            "type": "number",
+            "value": {"calc": {"op": "div", "args": [{"variable": a_base}, {"variable": b_div}]}}
+        }),
+    ));
+    ex(&mut s, "variable.create", json!({"collection": "A", "name": "a_good", "type": "number", "value": {"alias": b_calc}}));
+    ex(&mut s, "variable.create", json!({"collection": "A", "name": "a_bad", "type": "number", "value": {"alias": b_bad}}));
+    // Now make b_bad divide by zero so a_bad fails to resolve.
+    ex(&mut s, "variable.set", json!({"variable": b_div, "value": 0}));
+
+    // REST JSON partial export of only collection A resolves a_good in BOTH Light (14) and Dark (24),
+    // warns that a_good flattened, and omits a_bad with an unresolved warning.
+    let json_out = ex(&mut s, "variable.export", json!({"format": "json", "collections": ["A"]}));
+    let parsed: Value = serde_json::from_str(json_out["text"].as_str().unwrap()).unwrap();
+    let coll_a = parsed["meta"]["variableCollections"].as_object().unwrap().values().find(|c| c["name"] == "A").unwrap();
+    let light_id = coll_a["modes"].as_array().unwrap().iter().find(|m| m["name"] == "Light").unwrap()["modeId"].as_str().unwrap();
+    let dark_id = coll_a["modes"].as_array().unwrap().iter().find(|m| m["name"] == "Dark").unwrap()["modeId"].as_str().unwrap();
+    let vars_obj = parsed["meta"]["variables"].as_object().unwrap();
+    let a_good_v = vars_obj.values().find(|v| v["name"] == "a_good").unwrap();
+    assert_eq!(a_good_v["valuesByMode"][light_id], json!(14.0), "Light mode resolves a_base=10 + 4");
+    assert_eq!(a_good_v["valuesByMode"][dark_id], json!(24.0), "Dark mode resolves a_base=20 + 4 (not default Light=14)");
+    let a_bad_v = vars_obj.values().find(|v| v["name"] == "a_bad").unwrap();
+    assert!(a_bad_v["valuesByMode"].as_object().unwrap().is_empty(), "broken external calc alias is omitted: {a_bad_v}");
+    let json_warnings = json_out["warnings"].as_array().unwrap();
+    assert!(
+        json_warnings.iter().any(|w| w.as_str().unwrap_or("").contains("a_good") && w.as_str().unwrap_or("").contains("plain number")),
+        "{json_warnings:?}"
+    );
+    assert!(
+        json_warnings.iter().any(|w| w.as_str().unwrap_or("").contains("a_bad") && w.as_str().unwrap_or("").contains("left out")),
+        "{json_warnings:?}"
+    );
+
+    // Every other format also warns when a_bad is omitted; formats that flatten external aliases
+    // (dart, uno, dtcg) also warn that a_good was written as a plain number.
+    for fmt in ["css", "tailwind", "dart", "uno", "dtcg"] {
+        let out = ex(&mut s, "variable.export", json!({"format": fmt, "collections": ["A"]}));
+        let warnings = out["warnings"].as_array().unwrap_or_else(|| panic!("{fmt}: expected warnings, got {out}"));
+        assert!(warnings.iter().any(|w| w.as_str().unwrap_or("").contains("a_bad")), "{fmt}: expected unresolved warning for a_bad: {warnings:?}");
+        if matches!(fmt, "dart" | "uno" | "dtcg") {
+            assert!(
+                warnings.iter().any(|w| w.as_str().unwrap_or("").contains("a_good") && w.as_str().unwrap_or("").contains("plain number")),
+                "{fmt}: expected flattening warning for a_good: {warnings:?}"
+            );
+        }
+    }
+    let dtcg_dark = ex(&mut s, "variable.export", json!({"format": "dtcg", "collections": ["A"], "mode": "Dark"}));
+    let dtcg_parsed: Value = serde_json::from_str(dtcg_dark["text"].as_str().unwrap()).unwrap();
+    assert_eq!(dtcg_parsed["A"]["a_good"]["$value"]["value"], 24.0, "DTCG Dark resolves a_good to 24");
+}

@@ -16,7 +16,7 @@ use std::sync::{Arc, Weak};
 
 use egui::{Align2, Context, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use figcraft_doc::{
-    Collection, ColorOperand, Document, NumberCalcOp, PublishedLibrary, Variable, VariableType, VariableValue, Variables, scopes_for,
+    Collection, ColorOperand, Document, NumberCalcOp, NumberOperand, PublishedLibrary, Variable, VariableType, VariableValue, Variables, scopes_for,
 };
 use figcraft_engine::cmd::variables::{alias_target, natural_cmp, tidy_name};
 use figcraft_engine::library;
@@ -2038,8 +2038,30 @@ fn kind_glyph(ui: &Ui, vars: &Variables, v: &Variable, coll: &Collection, rect: 
 }
 
 /// The button that replaces the reference or calculation in `mode` with the value it shows now.
-fn detach(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &Collection, mode: &str, (key, at): (Id, Rect), label: &str) {
-    if widgets::icon_button_at(ui, key, at, Icon::Detach, label) {
+/// Always registered for keyboard navigation while editable; paints when `show` is true (row
+/// hovered or sibling field focused) or while the button itself is hovered or focused.
+fn detach(
+    app: &mut FigApp,
+    ui: &mut Ui,
+    view: &View,
+    (v, coll, mode): (&Variable, &Collection, &str),
+    (key, at): (Id, Rect),
+    label: &str,
+    show: bool,
+) {
+    let t = Tokens::get(ui.ctx());
+    let resp = ui.interact(at, key, Sense::click()).tip(label);
+    if show || resp.hovered() || resp.has_focus() {
+        if resp.hovered() {
+            ui.painter().rect_filled(at, CornerRadius::same(5), t.hover);
+        }
+        if resp.has_focus() {
+            crate::a11y::own_focus(&resp);
+            ui.painter().rect_stroke(at, CornerRadius::same(5), Stroke::new(2.0, t.focus), StrokeKind::Inside);
+        }
+        icons::paint(ui.painter(), widgets::icon_glyph_rect(at), Icon::Detach, t.icon);
+    }
+    if resp.clicked() {
         let modes = [(coll.id.clone(), mode.to_string())].into_iter().collect();
         if let Some(resolved) = view.vars.resolve(&v.id, &modes) {
             set(app, v, mode, crate::panels::proto_panel::value_json(&resolved));
@@ -2105,8 +2127,8 @@ fn value_cell(
         if resp.clicked() {
             crate::variable_ui::open_alias(ui, &v.id, mode, v.kind, body.left_bottom());
         }
-        if hovered {
-            detach(app, ui, view, v, coll, mode, (id.with("detach"), alias_btn), tr("Detach alias"));
+        if editable {
+            detach(app, ui, view, (v, coll, mode), (id.with("detach"), alias_btn), tr("Detach alias"), hovered || resp.has_focus());
         }
         return;
     }
@@ -2133,8 +2155,8 @@ fn value_cell(
         if resp.clicked() {
             open_calc(app, st, &v.id, mode, body.left_bottom());
         }
-        if hovered {
-            detach(app, ui, view, v, coll, mode, (id.with("detach"), alias_btn), tr("Detach calculation"));
+        if editable {
+            detach(app, ui, view, (v, coll, mode), (id.with("detach"), alias_btn), tr("Detach calculation"), hovered || resp.has_focus());
         }
         return;
     }
@@ -2260,10 +2282,13 @@ fn number_calc_cell(
         Some(s) => format!("= {s}"),
         None => "—".to_string(),
     };
+    let edit_formula = editable_number_formula(val, view.vars, &v.collection);
     let mut child = ui.new_child(UiBuilder::new().max_rect(body));
-    if let Some(typed) = widgets::formula_field(&mut child, id.with("numcalc"), &formula, Some(&badge), body.width(), &cell_label, &tip) {
+    if let Some(typed) =
+        widgets::formula_field(&mut child, id.with("numcalc"), (&formula, &edit_formula), Some(&badge), body.width(), &cell_label, &tip)
+    {
         let trimmed = typed.trim();
-        if trimmed != formula.trim() {
+        if trimmed != edit_formula.trim() {
             if trimmed.contains('{') || trimmed.contains('}') {
                 apply_number_formula(app, view.vars, v, mode, trimmed);
             } else if let Some(widgets::Typed::Value(n)) = widgets::parse(trimmed, false) {
@@ -2273,9 +2298,101 @@ fn number_calc_cell(
             }
         }
     }
-    if hovered {
-        detach(app, ui, view, v, coll, mode, (id.with("detach"), alias_btn), tr("Detach calculation"));
+    let field_focused = ui.memory(|m| {
+        let numcalc = id.with("numcalc");
+        m.has_focus(numcalc.with("click")) || m.has_focus(numcalc.with("te"))
+    });
+    detach(app, ui, view, (v, coll, mode), (id.with("detach"), alias_btn), tr("Detach calculation"), hovered || field_focused);
+}
+
+/// Lossless, round-trippable formula string used to seed editing of a `NumberCalc` cell: literal
+/// operands keep full `f64` precision and variable operands pick a token verified to resolve back
+/// to the exact variable id (escaping `\` and `}` and falling back to `\id:<id>` when needed).
+fn editable_number_formula(val: &VariableValue, vars: &Variables, current_collection: &str) -> String {
+    let operand = |op: &NumberOperand| match op {
+        NumberOperand::Variable { variable } => editable_formula_ref(vars, current_collection, variable),
+        NumberOperand::Literal { literal } => {
+            let x = if *literal == 0.0 { 0.0 } else { *literal };
+            x.to_string()
+        }
+    };
+    match val {
+        VariableValue::NumberCalc { op, left, right } => format!("{} {} {}", operand(left), op.symbol(), operand(right)),
+        _ => val.display(),
     }
+}
+
+enum BracedRef {
+    Id(String),
+    Name(String),
+}
+
+fn escape_formula_ref(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '}') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn scan_braced_ref(after_open: &str) -> Result<(BracedRef, &str), String> {
+    let (is_id, body) = match after_open.strip_prefix("\\id:") {
+        Some(rest) => (true, rest),
+        None => (false, after_open),
+    };
+    let mut out = String::new();
+    let mut chars = body.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some((_, next @ ('\\' | '}'))) => out.push(next),
+                Some((_, next)) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => return Err(tr("Close the variable name with }").to_string()),
+            }
+        } else if ch == '}' {
+            let rest = &body[idx + 1..];
+            let parsed = if is_id { BracedRef::Id(out) } else { BracedRef::Name(out) };
+            return Ok((parsed, rest));
+        } else {
+            out.push(ch);
+        }
+    }
+    Err(tr("Close the variable name with }").to_string())
+}
+
+fn editable_formula_ref(vars: &Variables, current_collection: &str, id: &str) -> String {
+    let resolves_to_id = |token: &str| {
+        let braced = format!("{token}}}");
+        matches!(
+            scan_braced_ref(&braced).and_then(|(r, rest)| {
+                if rest.is_empty() { resolve_formula_var(vars, current_collection, r) } else { Err(String::new()) }
+            }),
+            Ok(got) if got == id
+        )
+    };
+    if let Some(v) = vars.get_by_id(id) {
+        let plain = escape_formula_ref(&v.name);
+        if resolves_to_id(&plain) {
+            return format!("{{{plain}}}");
+        }
+        if let Some(coll) = vars.collection_by_id(&v.collection) {
+            let with_coll = escape_formula_ref(&format!("{} ({})", v.name, coll.name));
+            if resolves_to_id(&with_coll) {
+                return format!("{{{with_coll}}}");
+            }
+            let slash = escape_formula_ref(&format!("{}/{}", coll.name, v.name));
+            if resolves_to_id(&slash) {
+                return format!("{{{slash}}}");
+            }
+        }
+    }
+    format!("{{\\id:{}}}", escape_formula_ref(id))
 }
 
 /// Parse a formula typed into a number variable's value field (e.g. `{radius/control} + 4`,
@@ -2288,9 +2405,9 @@ fn apply_number_formula(app: &mut FigApp, vars: &Variables, v: &Variable, mode: 
 }
 
 /// Parse `<operand> <op> <operand>` where each operand is `{variable}` or a finite number literal
-/// and `<op>` is one of `+`, `-`, `−`, `*`, `×`, `/`, `÷`. Variable names match ids, disambiguated
-/// `name (Collection)`, `Collection/name`, or plain variable names (preferring the current
-/// collection when two collections share a name).
+/// and `<op>` is one of `+`, `-`, `−`, `*`, `×`, `/`, `÷`. Variable names match ids, plain names
+/// (preferring number variables and the current collection), disambiguated `name (Collection)`,
+/// `Collection/name`, or explicit `{\id:<id>}`.
 fn parse_number_formula(text: &str, vars: &Variables, current_collection: &str) -> Result<Value, String> {
     let (left, rest) = parse_formula_operand(text, vars, current_collection)?;
     let (op, rest) = parse_formula_op(rest).ok_or_else(|| tr("Enter a calculation like {radius/control} + 4 (operators: +, -, *, /)").to_string())?;
@@ -2314,13 +2431,32 @@ fn parse_formula_op(s: &str) -> Option<(NumberCalcOp, &str)> {
     Some((op, &s[ch.len_utf8()..]))
 }
 
+fn parse_exponent(s: &str) -> Option<(String, usize)> {
+    let after_e = s.strip_prefix(['e', 'E'])?;
+    let mut exp_len = 0;
+    let mut buf = String::from('e');
+    if let Some(sign) = after_e.chars().next()
+        && matches!(sign, '+' | '-' | '−')
+    {
+        buf.push(if sign == '+' { '+' } else { '-' });
+        exp_len += sign.len_utf8();
+    }
+    let digits_start = exp_len;
+    for (off, ch) in after_e[digits_start..].char_indices() {
+        if !ch.is_ascii_digit() {
+            break;
+        }
+        buf.push(ch);
+        exp_len = digits_start + off + ch.len_utf8();
+    }
+    (exp_len > digits_start).then_some((buf, 1 + exp_len))
+}
+
 fn parse_formula_operand<'a>(s: &'a str, vars: &Variables, current_collection: &str) -> Result<(Value, &'a str), String> {
     let s = s.trim_start();
     if let Some(after_open) = s.strip_prefix('{') {
-        let end = after_open.find('}').ok_or_else(|| tr("Close the variable name with }").to_string())?;
-        let raw = &after_open[..end];
-        let rest = &after_open[end + 1..];
-        let target = resolve_formula_var(vars, current_collection, raw)?;
+        let (braced, rest) = scan_braced_ref(after_open)?;
+        let target = resolve_formula_var(vars, current_collection, braced)?;
         return Ok((json!({"variable": target}), rest));
     }
     let mut i = 0;
@@ -2349,6 +2485,10 @@ fn parse_formula_operand<'a>(s: &'a str, vars: &Variables, current_collection: &
     if !saw_digit {
         return Err(tr("Enter a number or {variable} on each side of the operator").to_string());
     }
+    if let Some((exp, consumed)) = parse_exponent(&s[i..]) {
+        digits.push_str(&exp);
+        i += consumed;
+    }
     let neg = s.starts_with('-') || s.starts_with('−');
     let mut num: f64 = digits.parse().map_err(|_| tr("Enter a valid number").to_string())?;
     if neg {
@@ -2371,11 +2511,28 @@ fn parse_formula_operand<'a>(s: &'a str, vars: &Variables, current_collection: &
     Ok((json!({"literal": num}), rest))
 }
 
-/// Resolve a variable reference written inside `{…}` in a number formula: exact id, disambiguated
-/// `name (Collection)`, plain name (preferring number variables and the current collection), or
-/// `Collection/name`. An unmatched name is returned verbatim so `variable.set` reports its
-/// standard missing-variable error.
-fn resolve_formula_var(vars: &Variables, current_collection: &str, raw: &str) -> Result<String, String> {
+fn prefer_number(matches: Vec<&Variable>) -> Vec<&Variable> {
+    let nums: Vec<&Variable> = matches.iter().copied().filter(|x| x.kind == VariableType::Number).collect();
+    if !nums.is_empty() { nums } else { matches }
+}
+
+/// Resolve a variable reference written inside `{…}` in a number formula: explicit `\id:<id>`,
+/// exact id, exact plain name (preferring number variables and the current collection),
+/// disambiguated `name (Collection)`, or `Collection/name`. An unmatched name is returned verbatim
+/// so `variable.set` reports its standard missing-variable error.
+fn resolve_formula_var(vars: &Variables, current_collection: &str, braced: BracedRef) -> Result<String, String> {
+    match braced {
+        BracedRef::Id(id) => {
+            if id.trim().is_empty() {
+                return Err(tr("Enter a variable name inside {…}").to_string());
+            }
+            Ok(id)
+        }
+        BracedRef::Name(raw) => resolve_formula_name(vars, current_collection, &raw),
+    }
+}
+
+fn resolve_formula_name(vars: &Variables, current_collection: &str, raw: &str) -> Result<String, String> {
     let name = raw.trim();
     if name.is_empty() {
         return Err(tr("Enter a variable name inside {…}").to_string());
@@ -2383,23 +2540,8 @@ fn resolve_formula_var(vars: &Variables, current_collection: &str, raw: &str) ->
     if vars.get_by_id(name).is_some() {
         return Ok(name.to_string());
     }
-    if let Some((base, rest)) = name.rsplit_once(" (")
-        && let Some(coll_name) = rest.strip_suffix(')')
-    {
-        let mut by_coll: Vec<&Variable> =
-            vars.variables.iter().filter(|x| x.name == base && vars.collection_by_id(&x.collection).is_some_and(|c| c.name == coll_name)).collect();
-        if by_coll.len() > 1 {
-            by_coll.retain(|x| x.kind == VariableType::Number);
-        }
-        if let Some(found) = by_coll.first() {
-            return Ok(found.id.clone());
-        }
-    }
-    let matches: Vec<&Variable> = vars.variables.iter().filter(|x| x.name == name).collect();
-    let preferred: Vec<&Variable> = {
-        let nums: Vec<&Variable> = matches.iter().copied().filter(|x| x.kind == VariableType::Number).collect();
-        if !nums.is_empty() { nums } else { matches }
-    };
+    let exact = if raw != name && vars.variables.iter().any(|x| x.name == raw) { raw } else { name };
+    let preferred = prefer_number(vars.variables.iter().filter(|x| x.name == exact).collect());
     if preferred.len() == 1 {
         return Ok(preferred[0].id.clone());
     }
@@ -2410,10 +2552,27 @@ fn resolve_formula_var(vars: &Variables, current_collection: &str, raw: &str) ->
         }
         return Err(trf("More than one variable is named \"{name}\": add its collection in brackets", &[("name", &name)]));
     }
-    let qualified: Vec<&Variable> =
-        vars.variables.iter().filter(|x| vars.collection_by_id(&x.collection).is_some_and(|c| format!("{}/{}", c.name, x.name) == name)).collect();
+    if let Some((base, rest)) = name.rsplit_once(" (")
+        && let Some(coll_name) = rest.strip_suffix(')')
+    {
+        let by_coll = prefer_number(
+            vars.variables.iter().filter(|x| x.name == base && vars.collection_by_id(&x.collection).is_some_and(|c| c.name == coll_name)).collect(),
+        );
+        if by_coll.len() == 1 {
+            return Ok(by_coll[0].id.clone());
+        }
+        if by_coll.len() > 1 {
+            return Err(trf("More than one variable matches \"{name}\"", &[("name", &name)]));
+        }
+    }
+    let qualified = prefer_number(
+        vars.variables.iter().filter(|x| vars.collection_by_id(&x.collection).is_some_and(|c| format!("{}/{}", c.name, x.name) == name)).collect(),
+    );
     if qualified.len() == 1 {
         return Ok(qualified[0].id.clone());
+    }
+    if qualified.len() > 1 {
+        return Err(trf("More than one variable matches \"{name}\"", &[("name", &name)]));
     }
     Ok(name.to_string())
 }

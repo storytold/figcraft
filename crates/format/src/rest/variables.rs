@@ -71,9 +71,9 @@ pub(super) fn value(kind: VariableType, v: &Value) -> Option<VariableValue> {
 
 /// `collections` of `vars` (with their variables) as a local variables response, which
 /// [`Ctx::variables`] reads back. Aliases to variables outside them are written as the value they
-/// resolve to in the default modes. Colour calculations have no shape in this JSON, so they go out
-/// as the colour they resolve to in the mode they are written for. Easing variables have no type
-/// here and are left out.
+/// resolve to in the mode being written (other collections in their default modes). Colour and
+/// number calculations have no shape in this JSON, so they go out as the value they resolve to in
+/// the mode they are written for. Easing variables have no type here and are left out.
 pub fn export(vars: &Variables, collections: &[&Collection]) -> Value {
     let ids: BTreeSet<&str> = collections.iter().map(|c| c.id.as_str()).collect();
     let members: Vec<&Variable> = vars.variables.iter().filter(|v| ids.contains(v.collection.as_str()) && v.kind != VariableType::Easing).collect();
@@ -88,16 +88,20 @@ pub fn export(vars: &Variables, collections: &[&Collection]) -> Value {
                    "hiddenFromPublishing": false, "variableIds": var_ids}),
         );
     }
+    let flattener = vars.flattener();
     let mut out = Map::new();
     for v in members {
         let mut values = Map::new();
         for (mode, val) in &v.values {
             let val = match val {
-                VariableValue::Alias(a) if !exported.contains(a.as_str()) => match vars.resolve(a, &BTreeMap::new()) {
-                    Some(r) => r,
-                    None => continue,
-                },
-                other => match vars.flattened(v, mode, other) {
+                VariableValue::Alias(a) if !exported.contains(a.as_str()) => {
+                    let modes = BTreeMap::from([(v.collection.clone(), mode.clone())]);
+                    match vars.resolve(&v.id, &modes) {
+                        Some(r) => r,
+                        None => continue,
+                    }
+                }
+                other => match flattener.value(v, mode, other) {
                     Some(flat) => flat,
                     None => continue,
                 },

@@ -1393,7 +1393,7 @@ pub fn var_set(s: &mut Session, p: &Value) -> Result<Value> {
         VariableValue::Alias(a) => VariableValue::Alias(super::variables::alias_target(&doc.variables, &var, &a).map_err(|e| bad(cmd, e))?),
         v => v,
     };
-    super::variables::check_resolves(cmd, &doc.variables, &var.id, &var.collection, &mode, &val)?;
+    super::variables::validate_set_with_extensions(cmd, &doc.variables, &var.id, &mode, &val)?;
     if let Some(slot) = doc.variables.variables.iter_mut().find(|x| x.id == var.id) {
         // An inherited variable's value of its own overrides the inherited one in that mode.
         if slot.extends.is_some() {

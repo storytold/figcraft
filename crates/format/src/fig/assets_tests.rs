@@ -442,6 +442,7 @@ fn number_calculations_are_written_as_the_number_they_show() {
     doc.variables.variables.push(var("v-broken-num", "radius/broken", "c-theme", VariableType::Number, &[("m-light", div0)]));
     let (bytes, warnings) = export(&doc, None).unwrap();
     assert!(warnings.iter().any(|w| w == crate::CALCULATIONS_LEFT_OUT), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w == crate::NUMBER_CALCULATIONS_FLATTENED), "{warnings:?}");
     let (back, _) = import(&bytes, "x").unwrap();
     assert!(back.variables.get("radius/broken").is_none_or(|v| v.values.is_empty()), "left out, not written as something else");
     let theme = back.variables.collections.iter().find(|c| c.name == "Theme").unwrap();
@@ -455,6 +456,13 @@ fn number_calculations_are_written_as_the_number_they_show() {
         })
         .collect();
     assert_eq!(shown, [12.0, 16.0]);
+
+    // A document with only resolvable number calculations still reports flattening (without the
+    // left-out warning).
+    doc.variables.variables.retain(|v| v.id != "v-broken-num");
+    let (_, clean_warnings) = export(&doc, None).unwrap();
+    assert!(clean_warnings.iter().any(|w| w == crate::NUMBER_CALCULATIONS_FLATTENED), "{clean_warnings:?}");
+    assert!(clean_warnings.iter().all(|w| w != crate::CALCULATIONS_LEFT_OUT), "{clean_warnings:?}");
 }
 
 /// A style of each kind linked from a layer, and one that nothing uses.

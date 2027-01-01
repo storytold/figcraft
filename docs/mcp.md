@@ -951,7 +951,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | Tool | What it does |
 |---|---|
 | `list_commands {filter?, brief?}` | Every command: id, label, menu, shortcut, undoable, params doc. `brief: true` leaves the params docs out (a fraction of the size, for scanning all commands) and matches `filter` against the id, label and menu only; one command's params come from `figcraft://command/{id}` (#2534). |
-| `run_command {command, params}` | Run any command (e.g. `align.left`, `layout.add`, `component.create`, `instance.place` (drop an instance at a page point into the frame or auto layout slot under it), `component.exposeInstance` / `instance.exposed` (nested instance properties on instances), `component.makeSlot` / `instance.slotInsert` / `instance.resetSlot` / `instance.clearSlot` (slots, below), `inspect.code` (CSS, HTML + CSS for a whole frame, React, Leptos, Vue, SwiftUI, Jetpack Compose, Android layout XML (`android`), ArkUI or Flutter for a layer; components take their properties as parameters and instances are calls, see Developer Mode below), `inspect.properties` (layout, auto layout, typography, fills, strokes and effects with their style and variable names; `colorFormat`: hex, rgb, css, hsl or hsb), `inspect.assets` (layers under the selection with export settings, icons and images, each with its `kind`), `inspect.code` takes `unit: rem` and `rootFontSize` for CSS, HTML, React, Leptos and Vue, `style.create`, `variable.bind`, `variable.update` (rename, describe, scope), `variable.set` with `{alias}` or a colour calculation (`{alpha}`, `{mix}`), `variable.renameMode` / `variable.removeMode`, `variable.deleteCollection`, `proto.interaction.add`, `codeConnect.set` (components linked to real code, see Developer Mode below)). |
+| `run_command {command, params}` | Run any command (e.g. `align.left`, `layout.add`, `component.create`, `instance.place` (drop an instance at a page point into the frame or auto layout slot under it), `component.exposeInstance` / `instance.exposed` (nested instance properties on instances), `component.makeSlot` / `instance.slotInsert` / `instance.resetSlot` / `instance.clearSlot` (slots, below), `inspect.code` (CSS, HTML + CSS for a whole frame, React, Leptos, Vue, SwiftUI, Jetpack Compose, Android layout XML (`android`), ArkUI or Flutter for a layer; components take their properties as parameters and instances are calls, see Developer Mode below), `inspect.properties` (layout, auto layout, typography, fills, strokes and effects with their style and variable names; `colorFormat`: hex, rgb, css, hsl or hsb), `inspect.assets` (layers under the selection with export settings, icons and images, each with its `kind`), `inspect.code` takes `unit: rem` and `rootFontSize` for CSS, HTML, React, Leptos and Vue, `style.create`, `variable.bind`, `variable.update` (rename, describe, scope), `variable.set` with `{alias}`, a colour calculation (`{alpha}`, `{mix}`), or a number calculation (`{calc}`), `variable.renameMode` / `variable.removeMode`, `variable.deleteCollection`, `proto.interaction.add`, `codeConnect.set` (components linked to real code, see Developer Mode below)). |
 | `batch {commands: [{command, params}], label?}` | Several commands as one undo step (`command.batch`), which keeps one copy of the document however many steps there are (an `edit.undo` step undoes the batch's edits so far together); all-or-nothing for open documents and their document state. Failed inner commands are removed from the journal; preferences, clipboard, tool state and UI requests are not rolled back. A step can use what an earlier step returned: name it with `"as": "card"` and `{"$ref": "card"}` anywhere in a later step's params becomes the `id` in its result (`{"$step": n}` does the same by zero-based position); `"field"` takes another key or a slash path such as `ids/0` (see Step references below). |
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, fields?, outline?}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `fields` / `outline` shrink `node` as they do for `get_node`; a bad option is an error and creates nothing. |
 | `mermaid_to_board {source, x?, y?}` | A Mermaid flowchart as editable board objects on the open board: shapes with text joined by connectors that follow them, laid out along the diagram's direction, in one undo step (`board.mermaid`, below under Boards). Returns `{direction, ids, nodes, connectors}`; what a board can't draw is refused with the reason. |
@@ -989,7 +989,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `document` | `name`, `page`, `colorProfile` |
 | `target` | `source` (`selection`, `ids`, `page`, `document`), `ids`, `layers` in the tree |
 | `nodes` | The tree, below |
-| `variables` | By id: `name`, `collection`, `type`, `codeSyntax`, and `modes` with each `mode`'s stored `value` and `resolved` value. The tree's layers and shared styles bind them, or another one reads them as an alias or in a colour calculation |
+| `variables` | By id: `name`, `collection`, `type`, `codeSyntax`, and `modes` with each `mode`'s stored `value` and `resolved` value. The tree's layers and shared styles bind them, or another one reads them as an alias or in a colour or number calculation |
 | `styles` | By id: the shared styles the tree uses |
 | `components` | By id: `name`, `type`, `properties` with variants, `codeLinks` |
 | `fonts` | `family`, `styles`, and whether it's `installed` |
@@ -2598,31 +2598,37 @@ frame back to Auto, inheriting its parent's mode).
 
 The same JSON carries variables between FigCraft files: `variable.export {collections?, format?,
 path?}` writes this file's collections (default: all but library copies) as a local variables
-response (`format: "json"`, the default; colour calculations as the colour they show in each mode,
-other collections in their default modes) or as CSS custom properties (`format: "css"`: the default
+response (`format: "json"`, the default; colour and number calculations as the value they show in
+each mode, other collections in their default modes; number calculations and aliases flattened to
+plain numbers emit a warning) or as CSS custom properties (`format: "css"`: the default
 mode on `:root`, each other mode on `[data-<collection>="<mode>"]`, aliases as `var(--name)`, colour
-calculations as the colour they show in that mode (other collections in their default modes), numbers
+and number calculations as the value they show in that mode (other collections in their default
+modes; number calculations flattened to plain numbers emit a warning), numbers
 in px unless the layers bound to them, their scopes or the variables aliasing them make them an
 opacity or a font weight, so `border-radius: var(--radius)` reads `12px`) or as
+Tailwind CSS (`format: "tailwind"`: `@theme` tokens with number calculations flattened with a
+warning) or as
 Dart constants for Flutter (`format: "dart"`: an `abstract final class` per collection and mode, the
 default mode's named after the collection and the others after the collection and the mode, with a
 `static const` `Color`, `double`, `String` or `bool` per variable; names become camelCase Dart
-identifiers kept apart, aliases are resolved to their value in that mode) or as Uno Platform theme
+identifiers kept apart, aliases and calculations are resolved to their value in that mode, with a
+warning when number calculations flatten) or as Uno Platform theme
 resources (`format: "uno"`: one C# file, a `VariableResources` class deriving from `ResourceDictionary`
 for `Resources.MergedDictionaries`; a collection of two or more modes fills the `Light` and `Dark`
 theme dictionaries, each with the mode of its name, else the first mode the other theme doesn't take; other modes left out with a
 warning, and a collection of one mode the dictionary itself, except a variable whose value differs
 by theme (an alias into a themed collection), which goes in both themes; colours as `SolidColorBrush`, numbers
 that measure corner radii as `CornerRadius` and other numbers as `double`, strings and `bool`s; keys
-are the variable names in PascalCase, unique per file whatever `collections` exports; aliases and
-colour calculations are resolved in each theme, every collection in its mode for that theme;
-`warnings` names a variable that resolves to no value, left out, and a string cut at 10,000
+are the variable names in PascalCase, unique per file whatever `collections` exports; aliases,
+colour calculations and number calculations are resolved in each theme, every collection in its mode
+for that theme; `warnings` names a variable that resolves to no value, left out, number calculations
+flattened to plain numbers, and a string cut at 10,000
 characters) or as DTCG design tokens
 (`format: "dtcg"`, format 2025.10: a group per collection, a token per variable nested by the `/`
 parts of its name, colours as `colorSpace`/`components` objects, numbers as px dimensions or plain
 numbers, aliases as `{group.token}`; strings, booleans, every mode's value and scopes under
 `$extensions.ai.storyteller.figcraft`; `mode` names the mode written as `$value`, else the default;
-`warnings` lists what was left out), and
+`warnings` lists what was left out and any number calculations flattened to plain numbers), and
 returns `{text}` (or writes `path` and returns `{path}`). The JSON format also carries a top-level `textStyles` array beside `meta`, a FigCraft extension (the REST `styles` metadata has no values): each entry is what `style.list {type: "text"}` returns (`name`, `style`, `paragraph`, and `bound` holding the ids `meta.variables` is keyed by, which it holds only for the variables of the exported local collections, so a file's own export with `collections` left out of it names variables its `meta` lacks, and an import keeps such a binding on the style it replaces; an entry's `style` keys are snake_case and its `bound` keys camelCase, `bound.fontSize` binding `style.font_size`); CSS, Tailwind and Dart are variables only. `variable.import {variables}` (an object,
 JSON text or a path to a regular file of at most 256 MiB;
 `variableCollections` and `variables` under `meta` or at the top level) reads

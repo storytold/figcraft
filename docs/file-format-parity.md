@@ -167,7 +167,7 @@ scales and empty-style clears; they have not been checked in other software.
   a slot whose content is the instance's own names a private `isSlotContent` frame on the hidden
   page, whose layers are written below it);
   variable collections with their modes and variables (colour, number, string and boolean values
-  per mode, aliases, colour calculations as the colour they show in each mode, descriptions,
+  per mode, aliases, colour and number calculations as the value they show in each mode, descriptions,
   scopes) as nodes on a hidden page, the variables bound to
   paints, gradient stops, effect and layout grid fields and to layer and text fields (size, gaps,
   padding, radii, stroke weights, opacity, visibility, characters, font and paragraph settings), and
@@ -183,8 +183,9 @@ scales and empty-style clears; they have not been checked in other software.
   background, swap, change to, scroll to, back, close, open link, set variable, set variable mode
   and conditional branches; transitions and easing, custom
   curves included), scrolling and fixed layers, flow starting points.
-- **Left out, with a warning each:** colour calculations that resolve to nothing (an operand
-  missing, or more than 32 variables to read), variable bindings the format has no field for (component
+- **Left out, with a warning each:** number calculations (written as the number they show in each
+  mode), colour or number calculations that resolve to nothing (an operand
+  missing, division by zero, or more than 32 variables to read), variable bindings the format has no field for (component
   properties other than a variant property, arc fields, font weight: written as the values they give), text styles on part of a
   text (written as values), the text style link of a layer whose font, size, line height, letter spacing or axis values
   differ from its style (written as its values, which a reader would otherwise replace with the style's, #3491), the paint frames of vector regions, variables' publishing, code syntax and inheritance settings, extended
