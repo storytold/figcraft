@@ -225,6 +225,14 @@ fn rotated_layers_and_lines_scale_along_their_own_axes() {
 }
 
 #[test]
+fn a_layer_given_twice_scales_once() {
+    let mut s = Session::new();
+    let r = rect(&mut s, 100.0, 0.0, 40.0, 40.0);
+    ex(&mut s, "transform.scale", json!({"ids": [r, r], "factor": 2, "cx": 0, "cy": 0}));
+    assert_rect(bounds(&s, r), [200.0, 0.0, 280.0, 80.0]);
+}
+
+#[test]
 fn dragging_past_the_pivot_turns_the_layer_over() {
     let mut s = Session::new();
     let r = rect(&mut s, 0.0, 0.0, 100.0, 50.0);
@@ -1004,35 +1012,85 @@ fn a_match_scales_as_it_would_by_itself() {
     }
 }
 
-/// #4286: with the variants edited together, every match grows once when layers of several variants are scaled, also those
-/// that hold a scaled layer or are in one.
+/// #4286: with the variants edited together and any layers of them selected, the command and a drag do the same: each selected
+/// layer and each match grows once, also one that holds a selected layer or is in one, a selected layer goes where the pivot
+/// puts it, and the layers of an instance that scales keep their variables.
 #[test]
-fn matches_of_layers_scaled_in_several_variants_grow_once() {
+fn layers_scaled_in_several_variants_and_their_matches_grow_once() {
     let names = ["Outer", "Art", "Inner"];
-    for picked in
-        [["Art", "Outer", "Inner"], ["Outer", "Art", "Inner"], ["Outer", "Art", "Art"], ["Art", "Art", "Outer"], ["Outer", "Outer", "Inner"]]
-    {
-        let mut s = Session::new();
-        let layers = [0, 1000, 2000].map(|x| {
-            let [variant, outer] =
-                [500, 100].map(|size| id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": size, "height": size}))["id"]).unwrap());
-            let [art, inner] = [10, 50].map(|dx| rect(&mut s, f64::from(x + dx), 10.0, 20.0, 20.0));
-            for (layer, name, parent) in [(outer, "Outer", variant), (art, "Art", outer), (inner, "Inner", outer)] {
-                ex(&mut s, "node.reparent", json!({"ids": [layer], "parent": parent}));
-                ex(&mut s, "node.set", json!({"id": layer, "props": {"name": name, "cornerRadius": 4}}));
+    for case in 0..3 * 64 {
+        // The variants whose Outer is an instance, and the layer picked in each variant, if one is.
+        let has_instance = [[false; 3], [true; 3], [false, true, false]][case / 64];
+        let picked = [case % 4, case / 4 % 4, case / 16 % 4].map(|name| (name < 3).then_some(name));
+        let is_scaled = [0, 1, 2].map(|name| picked.contains(&Some(0)) || picked.contains(&Some(name)));
+        let is_in_an_instance = |variant: usize| has_instance[variant] && picked[variant].is_some_and(|name| name > 0);
+        let count = picked.iter().flatten().count();
+        // A layer in an instance can't move there by itself.
+        if count == 0 || (count > 1 && !is_scaled[0] && (0..3).any(is_in_an_instance)) {
+            continue;
+        }
+        let [by_command, by_dragging] = [false, true].map(|by_dragging| {
+            let mut s = Session::new();
+            ex(&mut s, "variable.createCollection", json!({"name": "Theme"}));
+            ex(&mut s, "variable.create", json!({"collection": "Theme", "name": "Round", "type": "number", "value": 4}));
+            let new = |s: &mut Session, cmd: &str, p: Value| id_of(&ex(s, cmd, p)["id"]).unwrap();
+            let main = new(&mut s, "frame.create", json!({"x": 5000, "y": 0, "width": 100, "height": 100}));
+            for (dx, name) in [(10, "Art"), (50, "Inner")] {
+                let layer = rect(&mut s, f64::from(5000 + dx), 10.0, 20.0, 20.0);
+                ex(&mut s, "node.reparent", json!({"ids": [layer], "parent": main}));
+                ex(&mut s, "node.set", json!({"id": layer, "props": {"name": name}}));
             }
-            ([outer, art, inner], id_of(&ex(&mut s, "component.create", json!({"ids": [variant]}))["id"]).unwrap())
+            let main = new(&mut s, "component.create", json!({"ids": [main]}));
+            let variants = [0, 1, 2].map(|i| {
+                let outer = new(&mut s, "instance.create", json!({"component": main, "x": 1000 * i, "y": 0}));
+                ex(&mut s, "node.set", json!({"id": outer, "props": {"name": "Outer"}}));
+                if !has_instance[i] {
+                    ex(&mut s, "component.detach", json!({"ids": [outer]}));
+                }
+                let children = s.doc().unwrap().node(outer).unwrap().children.clone();
+                let layers = [outer, children[0], children[1]];
+                ex(&mut s, "variable.bind", json!({"ids": layers, "field": "cornerRadius", "variable": "Round"}));
+                let variant = new(&mut s, "frame.create", json!({"x": 1000 * i, "y": 0, "width": 500, "height": 500}));
+                ex(&mut s, "node.reparent", json!({"ids": [outer], "parent": variant}));
+                (layers, new(&mut s, "component.create", json!({"ids": [variant]})))
+            });
+            ex(&mut s, "component.combineVariants", json!({"ids": variants.map(|(_, variant)| variant)}));
+            ex(&mut s, "component.multiEditVariants", json!({}));
+            let layers = variants.map(|(layers, _)| layers);
+            let look = |s: &Session| {
+                let look = |id: NodeId| (bounds(s, id), s.doc().unwrap().node(id).unwrap().corners.radii[0]);
+                layers.map(|layers| layers.map(look))
+            };
+            let before = look(&s);
+            let scaled: Vec<NodeId> = layers.iter().zip(picked).filter_map(|(layers, name)| Some(layers[name?])).collect();
+            let r = s.doc().unwrap().bounds_of(&scaled).unwrap();
+            if by_dragging {
+                ex(&mut s, "select.set", json!({"ids": scaled}));
+                ex(&mut s, "tool.scale", json!({}));
+                drag(&mut s, (r.x1, r.y1), (r.x1 + r.width(), r.y1 + r.height()), false);
+            } else {
+                ex(&mut s, "transform.scale", json!({"ids": scaled, "factor": 2}));
+            }
+            let after = look(&s);
+            ex(&mut s, "variable.set", json!({"variable": "Round", "value": 6}));
+            let later = look(&s);
+            for (variant, name) in (0..3).flat_map(|variant| (0..3).map(move |name| (variant, name))) {
+                let label = format!("{} of variant {variant}, {picked:?} picked, instances {has_instance:?}, dragged {by_dragging}", names[name]);
+                let [(old, _), (new, radius), (_, later)] = [before, after, later].map(|look| look[variant][name]);
+                let k = if is_scaled[name] { 2.0 } else { 1.0 };
+                assert!(near(new.width(), k * old.width()) && near(radius, k * 4.0), "{label}: {old:?} to {new:?}, radius {radius}");
+                let keeps_its_variable = !is_scaled[name] || (has_instance[variant] && is_scaled[0]);
+                assert!(near(later, if keeps_its_variable { k * 6.0 } else { 8.0 }), "{label}: radius {later} once the variable is 6");
+                if picked[variant] == Some(name) && !is_in_an_instance(variant) {
+                    let about_pivot = [(r.x0, old.x0), (r.y0, old.y0), (r.x0, old.x1), (r.y0, old.y1)].map(|(pivot, at)| pivot + 2.0 * (at - pivot));
+                    assert_rect(new, about_pivot);
+                }
+            }
+            after
         });
-        ex(&mut s, "component.combineVariants", json!({"ids": layers.map(|(_, variant)| variant)}));
-        ex(&mut s, "component.multiEditVariants", json!({}));
-        let look = |s: &Session| {
-            let look = |id: &NodeId| s.doc().unwrap().node(*id).map(|n| [n.width, n.corners.radii[0]]).unwrap();
-            layers.each_ref().map(|(ids, _)| ids.each_ref().map(look))
-        };
-        let before = look(&s);
-        let scaled: Vec<NodeId> = layers.iter().zip(picked).map(|((ids, _), name)| ids[names.iter().position(|n| *n == name).unwrap()]).collect();
-        ex(&mut s, "transform.scale", json!({"ids": scaled, "factor": 2}));
-        assert_eq!(look(&s), before.map(|variant| variant.map(|layer| layer.map(|length| 2.0 * length))), "{picked:?}");
+        for ((a, _), (b, _)) in by_command.iter().flatten().zip(by_dragging.iter().flatten()) {
+            assert_rect(*a, [b.x0, b.y0, b.x1, b.y1]);
+        }
     }
 }
 

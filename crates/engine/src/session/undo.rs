@@ -306,8 +306,9 @@ impl Session {
         self.preview_with(|doc, _| cmd::props::apply("node.set", doc, id, props), Some(edit))
     }
 
-    /// A [`preview`](Self::preview) whose `f` carries its edit to the other variants itself.
-    pub(crate) fn preview_with_variants(&mut self, f: impl FnOnce(&mut Document, &mut Vec<NodeId>) -> Result<()>) -> Result<()> {
+    /// A [`preview`](Self::preview) whose `f` scales layers: that lets go of their variables and carries the edit to the
+    /// other variants itself.
+    pub(crate) fn preview_scaled(&mut self, f: impl FnOnce(&mut Document, &mut Vec<NodeId>) -> Result<()>) -> Result<()> {
         self.preview_with(f, None)
     }
 
@@ -324,12 +325,12 @@ impl Session {
         let before = cmd::styles::bound_before(&doc, &it.selection);
         let res = f(&mut doc, &mut sel);
         if res.is_ok() {
-            cmd::styles::detach_edited(&mut doc, &before);
-            if ds.view.variant_multi_edit
-                && let Some(edit) = variants
-            {
-                let edit = components::VariantEdit { paths: ds.vector_edit.is_some(), ..edit };
-                components::mirror_variant_edits(&mut doc, &it.doc, edit);
+            if let Some(edit) = variants {
+                cmd::styles::detach_edited(&mut doc, &before);
+                if ds.view.variant_multi_edit {
+                    let edit = components::VariantEdit { paths: ds.vector_edit.is_some(), ..edit };
+                    components::mirror_variant_edits(&mut doc, &it.doc, edit);
+                }
             }
             normalize(&mut doc, &it.doc);
             // The same preview again (a handle held still) keeps the document: a new one would

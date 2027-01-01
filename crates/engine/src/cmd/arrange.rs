@@ -545,23 +545,26 @@ fn grown_side(old: f64, new: f64) -> Option<f64> {
     (old > 1e-9 && new > 1e-9).then_some(new / old)
 }
 
-/// Scale the layers `ids` by `k` with `edit`, and their matches in the other variants when those are edited together
-/// (`with_variants`). Tiles need to know how their layers and the sources of their patterns, wherever those are, grow: that
-/// is read off a first go on a copy.
-pub(crate) fn scale_with_patterns(
+/// Scale the layers `ids` by `k`, each put where it belongs by `place`, and their matches in the other variants when those
+/// are edited together (`with_variants`). Tiles need to know how their layers and the sources of their patterns, wherever
+/// those are, grow: that is read off a first go on a copy.
+pub(crate) fn scale_layers(
     doc: &mut Document,
     ids: &[NodeId],
     k: f64,
     with_variants: bool,
-    edit: impl Fn(&mut Document, &Scaling) -> Result<()>,
+    place: impl Fn(&mut Document, NodeId) -> Result<()>,
 ) -> Result<()> {
     let before = doc.clone();
     let matches = if with_variants { matches_to_scale(doc, ids, k) } else { Vec::new() };
+    let twins = || matches.iter().map(|(_, twin)| *twin);
+    // Each layer once: a selected one can be in the match of another.
+    let all = roots(doc, &ids.iter().copied().chain(twins()).collect::<Vec<_>>());
     let scale = |doc: &mut Document, scaling: &Scaling| {
-        edit(doc, scaling)?;
-        matches.iter().try_for_each(|(id, twin)| scale_match(doc, &before, *id, *twin, scaling))
+        all.iter().try_for_each(|id| scale_node_among(doc, *id, scaling))?;
+        twins().for_each(|twin| keep_mains_tracks(doc, &before, twin));
+        place_scaled(doc, &before, ids, &matches, &place)
     };
-    let all: Vec<NodeId> = ids.iter().copied().chain(matches.iter().map(|(_, twin)| *twin)).collect();
     let mut scaling = Scaling::new(doc, &all, k);
     let scaled: Vec<NodeId> = scaling.sides.keys().copied().collect();
     let nodes = || scaled.iter().filter_map(|i| before.node(*i));
@@ -593,30 +596,27 @@ fn matches_to_scale(doc: &Document, ids: &[NodeId], k: f64) -> Vec<(NodeId, Node
     twins.into_iter().filter_map(|twin| Some((*matched.get(&twin)?, twin))).collect()
 }
 
-/// Scale `twin`, the match in another variant of the scaled layer `id`, from what it was `before`, and move it as that
-/// moved. In an instance it stays where its main has it.
-fn scale_match(doc: &mut Document, before: &Document, id: NodeId, twin: NodeId, scaling: &Scaling) -> Result<()> {
-    let (Some(old), Some(new), Some(n)) = (before.node(id), doc.node(id), before.node(twin)) else { return Ok(()) };
-    let moved = crate::components::moved_as(old, new, n);
-    // Layers in it may be scaled already.
-    for i in before.subtree(twin) {
-        if let (Some(was), Some(now)) = (before.node(i), doc.node(i))
-            && was != now
-        {
-            *doc.get_mut(i)? = was.clone();
+/// Put the scaled layers `ids` where `place` does, and each match where that moved the layer it matches. A layer in a match
+/// goes to its own place after the match did. In an instance, matches and the layers in them stay where that has them.
+fn place_scaled(
+    doc: &mut Document,
+    before: &Document,
+    ids: &[NodeId],
+    matches: &[(NodeId, NodeId)],
+    place: &impl Fn(&mut Document, NodeId) -> Result<()>,
+) -> Result<()> {
+    let is_in_a_match = |id: NodeId| before.ancestors(id).iter().any(|a| matches.iter().any(|(_, twin)| twin == a));
+    let stays = |id: NodeId| crate::components::inside_instance(before, id);
+    let (in_matches, others): (Vec<NodeId>, Vec<NodeId>) = ids.iter().partition(|id| is_in_a_match(**id));
+    let placed = others.into_iter().chain(in_matches.into_iter().filter(|id| !stays(*id)));
+    for id in placed {
+        place(doc, id)?;
+        let (Some(old), Some(new)) = (before.node(id), doc.node_arc(id).cloned()) else { continue };
+        for twin in matches.iter().filter(|(of, twin)| *of == id && !stays(*twin)).map(|(_, twin)| *twin) {
+            if let Some(transform) = before.node(twin).and_then(|n| crate::components::moved_as(old, &new, n)) {
+                doc.get_mut(twin)?.transform = transform;
+            }
         }
-    }
-    let unscaled = doc.clone();
-    for place in [moved, None] {
-        if let Some(transform) = place {
-            doc.get_mut(twin)?.transform = transform;
-        }
-        scale_node_among(doc, twin, scaling)?;
-        keep_mains_tracks(doc, before, twin);
-        if crate::components::refused_override(before, doc, twin).is_none() {
-            return Ok(());
-        }
-        *doc = unscaled.clone();
     }
     Ok(())
 }
@@ -638,7 +638,7 @@ fn keep_mains_tracks(doc: &mut Document, before: &Document, id: NodeId) {
 
 /// [`scale_node`] for one of the layers scaled together in `scaling`. What the source of a pattern doesn't grow, the
 /// pattern does.
-pub(crate) fn scale_node_among(doc: &mut Document, id: NodeId, scaling: &Scaling) -> Result<()> {
+fn scale_node_among(doc: &mut Document, id: NodeId, scaling: &Scaling) -> Result<()> {
     let k = if scaling.k.is_finite() && scaling.k > 0.0 { scaling.k } else { return Ok(()) };
     if !scale_fits(doc, id, k) {
         return Err(scale_range_error());
@@ -897,24 +897,20 @@ fn scale_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets("transform.scale", s, p)?;
     let with_variants = s.ds()?.view.variant_multi_edit;
     let doc = s.doc_mut()?;
-    let ids = roots(doc, &ids);
+    // Once each, also those given twice.
+    let ids = roots(doc, &BTreeSet::from_iter(ids).into_iter().collect::<Vec<_>>());
     let b = doc.bounds_of(&ids).unwrap_or_default();
     let pivot = Point::new(num_or(p, "cx", b.x0), num_or(p, "cy", b.y0));
     // Refuse before anything changes, so a selection where only a later root fails stays whole.
     if !ids.iter().all(|i| scale_fits(doc, *i, k)) {
         return Err(scale_range_error());
     }
-    scale_with_patterns(doc, &ids, k, with_variants, |doc, scaling| {
-        for i in &ids {
-            let Some(nb) = doc.world_bounds(*i) else { continue };
-            scale_node_among(doc, *i, scaling)?;
-            // Keep relative position to the pivot.
-            let target = Point::new(pivot.x + (nb.x0 - pivot.x) * k, pivot.y + (nb.y0 - pivot.y) * k);
-            if let Some(after) = doc.world_bounds(*i) {
-                move_world(doc, *i, target.x - after.x0, target.y - after.y0)?;
-            }
-        }
-        Ok(())
+    let bounds: BTreeMap<NodeId, Rect> = ids.iter().filter_map(|i| Some((*i, doc.world_bounds(*i)?))).collect();
+    // Keep relative position to the pivot.
+    scale_layers(doc, &ids, k, with_variants, |doc, i| {
+        let (Some(nb), Some(after)) = (bounds.get(&i), doc.world_bounds(i)) else { return Ok(()) };
+        let target = Point::new(pivot.x + (nb.x0 - pivot.x) * k, pivot.y + (nb.y0 - pivot.y) * k);
+        move_world(doc, i, target.x - after.x0, target.y - after.y0)
     })?;
     ok()
 }
