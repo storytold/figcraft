@@ -499,7 +499,8 @@ pub fn refit(doc: &mut Document, under: Option<&[NodeId]>, families: Option<&[St
     ids
 }
 
-/// The layers [`refit`] would resize, without changing anything.
+/// The layers [`refit`] would resize, without changing anything. Text whose browser font is still
+/// being read isn't among them: it is measured in a fallback until then, and fitted once it's in.
 fn stale(doc: &Document, under: Option<&[NodeId]>, families: Option<&[String]>) -> Vec<NodeId> {
     let want: Option<BTreeSet<String>> = families.map(|f| f.iter().map(|x| figcraft_text::stand_in_key(x)).collect());
     let scope: Option<BTreeSet<NodeId>> = under.map(|ids| ids.iter().flat_map(|i| doc.subtree(*i)).collect());
@@ -511,8 +512,11 @@ fn stale(doc: &Document, under: Option<&[NodeId]>, families: Option<&[String]>) 
                 w.contains(&figcraft_text::stand_in_key(&t.style.font_family))
                     || t.spans().iter().any(|(_, _, st)| w.contains(&figcraft_text::stand_in_key(&st.font_family)))
             };
+            let coming = |st: &figcraft_doc::TextStyle| figcraft_text::on_its_way(&st.font_family, &st.font_style);
+            // Measured first: that is what asks for the font of text not drawn yet.
             want.as_ref().is_none_or(uses)
                 && figcraft_text::auto_size(n).is_some_and(|(w, h)| (w - n.width).abs() > 1e-6 || (h - n.height).abs() > 1e-6)
+                && !(coming(&t.style) || t.spans().iter().any(|(_, _, st)| coming(st)))
         })
         .map(|n| n.id)
         .collect()

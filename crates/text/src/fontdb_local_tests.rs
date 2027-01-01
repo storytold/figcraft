@@ -38,6 +38,7 @@ fn local_fonts_are_listed_by_name_and_read_one_style_at_a_time() {
     // The nearest style when there is no such name.
     db.find("Shop Sans", "Black");
     assert_eq!(db.wanted, [1, 0]);
+    assert!(db.on_its_way("shop sans", "Regular") && !offered().on_its_way("Shop Sans", "Regular"), "only once asked for");
     assert_eq!(db.styles("Shop Sans").len(), 3, "still offered while they're read");
 }
 

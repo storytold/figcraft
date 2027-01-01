@@ -245,6 +245,24 @@ fn refit_measures_stale_text_boxes_again() {
     assert!(Session::empty().execute("text.refit", &json!({})).is_err());
 }
 
+/// Text whose browser font is still being read keeps its box, and fits the font once it comes.
+#[test]
+fn refit_waits_for_browser_fonts_on_their_way() {
+    let mut s = Session::new();
+    let family = "FigCraft Refit On Its Way";
+    let id = text(&mut s, family);
+    let font = figcraft_text::LocalFont { id: 4402, family: family.into(), style: "Regular".into(), postscript: String::new() };
+    figcraft_text::add_local_fonts(vec![font]);
+    s.doc_mut().unwrap().get_mut(id).unwrap().width = 7.0;
+    let steps = s.ds().unwrap().history.undo.len();
+    // Measuring is what asks for it: nothing has drawn this text, as on a page not shown yet.
+    assert!(refitted(&s.execute("text.refit", &json!({})).unwrap()).is_empty());
+    assert_eq!((width(&s, id), s.ds().unwrap().history.undo.len()), (7.0, steps));
+    let bytes = crate::text_behaviour_tests::synthetic_mono_font_with_advance(family, 777);
+    figcraft_text::load_local_font(4402, bytes).unwrap();
+    assert_eq!(refitted(&s.execute("text.refit", &json!({})).unwrap()), vec![id.0]);
+}
+
 /// Text inside an instance is refitted too.
 #[test]
 fn refit_reaches_text_in_instances() {
