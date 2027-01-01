@@ -132,7 +132,7 @@ impl WindowFrame {
 
 #[cfg(windows)]
 mod platform {
-    use winsafe::{HWND, HwndPlace, POINT, RECT, SIZE, co};
+    use winsafe::{DwmAttr, HWND, HwndPlace, POINT, RECT, SIZE, co};
 
     /// winit's window class (`WindowAttributes`' default `class_name`).
     const WINIT_CLASS: &str = "Window Class";
@@ -143,15 +143,35 @@ mod platform {
         if !custom_titlebar {
             return None;
         }
-        Some(Box::new(|| {
+        let mut zoomed_windows: Vec<usize> = Vec::new();
+        let mut seen: Vec<usize> = Vec::new();
+        Some(Box::new(move || {
+            seen.clear();
             // Only this thread's windows: enumerating the whole desktop each frame cost several
             // percent of the UI thread (#2778). The windows are handed over as real `HWND`s.
             let _ = winsafe::EnumThreadWindows(winsafe::GetCurrentThreadId(), |hwnd| {
                 if matches!(hwnd.GetClassName().as_deref(), Ok(WINIT_CLASS)) {
                     strip(&hwnd);
+                    let id = hwnd.ptr() as usize;
+                    seen.push(id);
+                    if hwnd.IsZoomed() {
+                        if !zoomed_windows.contains(&id) {
+                            zoomed_windows.push(id);
+                            // winit's maximize path (SW_MAXIMIZE + SWP_FRAMECHANGED) leaves DWM's
+                            // 1px non-client frame on the top/left edges; a transition-disabled
+                            // minimize/restore forces DWM to rebuild the maximized frame cleanly.
+                            let _ = hwnd.DwmSetWindowAttribute(DwmAttr::TransitionsForceDisabled(true));
+                            hwnd.ShowWindow(co::SW::MINIMIZE);
+                            hwnd.ShowWindow(co::SW::RESTORE);
+                            let _ = hwnd.DwmSetWindowAttribute(DwmAttr::TransitionsForceDisabled(false));
+                        }
+                    } else {
+                        zoomed_windows.retain(|&x| x != id);
+                    }
                 }
                 true
             });
+            zoomed_windows.retain(|id| seen.contains(id));
         }))
     }
 
