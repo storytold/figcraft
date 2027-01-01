@@ -157,8 +157,8 @@ fn finish(app: &mut FigApp, done: DoneSave) {
 /// responsive, the toast counts the frames drawn, and says where the file went (and what it left
 /// out) or why it failed.
 pub(crate) fn spawn_motion_export(app: &mut FigApp, path: PathBuf, params: Value) {
-    if let Some(v) = &app.async_control.video {
-        app.toast_tr(|| if v.gif { tr("A GIF is already being exported") } else { tr("A video is already being exported") });
+    if let Some(gif) = app.async_control.video.as_ref().map(|v| v.gif) {
+        app.toast_tr(|| if gif { tr("A GIF is already being exported") } else { tr("A video is already being exported") });
         return;
     }
     let gif = GifJob::is_call("motion.export", &params);
