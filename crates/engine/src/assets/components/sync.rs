@@ -449,6 +449,34 @@ fn instance_child_layout(doc: &Document, root: &Node, comp: &Node) -> figcraft_d
     cl
 }
 
+/// Give `fresh`, instance `root` rebuilt from its main, what is the instance's own.
+fn keep_own_fields(root: &Node, fresh: &mut Node) {
+    fresh.locked = root.locked;
+    fresh.visible = root.visible;
+    fresh.constraints = root.constraints;
+    fresh.interactions = root.interactions.clone();
+    fresh.exports = root.exports.clone();
+    fresh.prop_refs = root.prop_refs.clone();
+    fresh.plugin_data = root.plugin_data.clone();
+    fresh.annotations = root.annotations.clone();
+    fresh.measurements = root.measurements.clone();
+    // Its dev resources (its main's are listed with them, not copied).
+    fresh.dev_resources = root.dev_resources.clone();
+    // The scale it was given (a nested copy's own factor comes from its main layer).
+    fresh.var_modes = root.var_modes.clone();
+    fresh.scale_factor = root.scale_factor;
+    fresh.is_mask = root.is_mask;
+    fresh.show_mask = root.show_mask;
+    fresh.exposed = root.exposed;
+    fresh.guides = root.guides.clone();
+    fresh.dev_status = root.dev_status;
+    fresh.dev_changed = root.dev_changed;
+    fresh.dev_note = root.dev_note.clone();
+    fresh.constrain_proportions = root.constrain_proportions;
+    // How it combines in a boolean group it sits in.
+    fresh.bool_op = root.bool_op;
+}
+
 /// The rebuilt root of instance `inst` of `comp`.
 fn fresh_root(
     doc: &Document,
@@ -473,34 +501,11 @@ fn fresh_root(
     // A nested instance keeps mirroring its layer of the outer main.
     let nested_copy = inside_instance(doc, inst);
     fresh.source = if nested_copy { root.source } else { Some(component) };
-    fresh.constraints = root.constraints;
+    keep_own_fields(root, &mut fresh);
     fresh.child_layout = instance_child_layout(doc, root, comp);
-    fresh.interactions = root.interactions.clone();
-    fresh.exports = root.exports.clone();
-    fresh.prop_refs = root.prop_refs.clone();
-    fresh.plugin_data = root.plugin_data.clone();
-    fresh.annotations = root.annotations.clone();
     // Code links belong to the main component; instances read them from it.
     fresh.code_links.clear();
     fresh.docs_url = None;
-    // An instance's own dev resources (its main's are listed with them, not copied).
-    fresh.dev_resources = root.dev_resources.clone();
-    fresh.measurements = root.measurements.clone();
-    fresh.locked = root.locked;
-    fresh.visible = root.visible;
-    fresh.var_modes = root.var_modes.clone();
-    // The scale an instance was given (a nested copy's own factor comes from its main layer).
-    fresh.scale_factor = root.scale_factor;
-    fresh.is_mask = root.is_mask;
-    fresh.show_mask = root.show_mask;
-    fresh.exposed = root.exposed;
-    fresh.guides = root.guides.clone();
-    fresh.dev_status = root.dev_status;
-    fresh.dev_changed = root.dev_changed;
-    fresh.dev_note = root.dev_note.clone();
-    fresh.constrain_proportions = root.constrain_proportions;
-    // How the instance combines in a boolean group it sits in is its own.
-    fresh.bool_op = root.bool_op;
     // A board's library sticker is an instance: who placed it and what it sticks to are its own.
     if matches!(root.board, Some(figcraft_doc::BoardItem::Sticker { .. })) {
         fresh.board = root.board.clone();
