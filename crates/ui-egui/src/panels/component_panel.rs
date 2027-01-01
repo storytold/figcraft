@@ -202,7 +202,8 @@ fn header_with_plus(ui: &mut Ui, title: &str, tip: &str) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let rtl = widgets::rtl(ui);
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(w, widgets::SECTION_HEADER_H), Sense::hover());
+    let (rect, header) = ui.allocate_exact_size(vec2(w, widgets::SECTION_HEADER_H), Sense::hover());
+    crate::a11y::heading(&header, title);
     ui.painter().text(
         egui::pos2(widgets::flip_x(rtl, rect, rect.min.x + widgets::PAD), rect.center().y - 0.5),
         if rtl { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER },
