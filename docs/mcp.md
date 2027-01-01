@@ -1765,8 +1765,9 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   placed with a click in the window) and SVGs pasted to replace a layer take their own size on the screen at the current zoom instead
   of on the canvas: a 200 px image is 400 px wide on the canvas at 50%. One that would take more than
   two thirds of the view's width or height is scaled down to that. One that `file.import` puts near the edge
-  of the view is scaled down further so that all of it shows, but not below a tenth of the view. `room: [w, h]` on `file.import` gives another limit
-  for such a file, in canvas units. A given `width`, `drag` or
+  of the view is scaled down further so that all of it shows, but not below a tenth of the view. With `room: [w, h]`
+  in canvas units, `file.import` fits such a file in that box instead of the room around its point; two thirds of
+  the view stays the most. A given `width`, `drag` or
   `target` wins, and `image.place` never scales. Off by default (#4286).
 - `pref.showNewMasks {on?}` makes new masks start with **Show mask** enabled. Defaults to off.
 - `pref.shapeColorFromSelection {on?}`: New shapes use the selected layer's color (off by

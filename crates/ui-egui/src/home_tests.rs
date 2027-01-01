@@ -860,6 +860,22 @@ fn files_dropped_at_another_point_before_the_first_open_have_their_own_place() {
 }
 
 #[test]
+fn a_drop_right_after_another_at_the_same_point_starts_there_too() {
+    let dir = Temp::new();
+    let [a, b] = ["a.svg", "b.svg"].map(|n| square_svg(&dir, n, 40));
+    let mut u = Ui::new(Session::new());
+    u.app.ui.home = false;
+    u.frame(vec![]);
+    let_go(&mut u, &[a], egui::vec2(300.0, 200.0));
+    while !u.app.ui.pending_opens.is_empty() {
+        u.frame(vec![]);
+    }
+    let at = let_go(&mut u, &[b], egui::vec2(300.0, 200.0));
+    let boxes = boxes_once_open(&mut u);
+    assert!(boxes.len() == 2 && boxes.iter().all(|b| b.center().distance(at) < 1.0), "{boxes:?}");
+}
+
+#[test]
 fn files_waiting_for_an_answer_stay_beside_those_already_open() {
     let dir = Temp::new();
     let bad = dir.path("bad.png");

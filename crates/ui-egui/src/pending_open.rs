@@ -189,7 +189,6 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
     let reading = read_contents(app, ctx);
     if app.ui.pending_opens.is_empty() {
         app.ui.pending_open_frames = 0;
-        app.ui.drop_rows = DropRows::default();
         return;
     }
     ctx.request_repaint();
@@ -226,6 +225,9 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
         }
         // The rest waits for an answer.
         app.ui.pending_opens.extend(files);
+        if app.ui.pending_opens.is_empty() {
+            app.ui.drop_rows = DropRows::default();
+        }
         return;
     }
     app.ui.pending_open_frames = app.ui.pending_open_frames.saturating_add(1);

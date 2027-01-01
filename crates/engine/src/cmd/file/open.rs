@@ -491,24 +491,21 @@ impl crate::ViewState {
     }
 
     /// The most of the canvas an import scaled to the zoom takes anywhere in the view.
-    pub(crate) fn import_cap(&self) -> Option<(f64, f64)> {
+    fn import_cap(&self) -> Option<(f64, f64)> {
         self.size_on_canvas().map(|(w, h)| (w * IMPORT_VIEW_SHARE, h * IMPORT_VIEW_SHARE))
     }
 
-    /// [`Self::import_cap`], less where an import put at `at`, its middle or its top-left, would reach past
-    /// the view's edges or under the bottom toolbar, but not below [`IMPORT_LEAST_SHARE`] of the view. A
-    /// point out of view has no edge to keep to.
+    /// The room an import put at `at`, its middle or its top-left, has before the view's edges and the
+    /// bottom toolbar, at least [`IMPORT_LEAST_SHARE`] of the view. `None` for a point out of view.
     pub fn import_room(&self, at: (f64, f64), centred: bool) -> Option<(f64, f64)> {
         let (w, h) = self.size_on_canvas()?;
-        let cap = self.import_cap()?;
         let (left, top) = (at.0 - self.cx + w / 2.0, at.1 - self.cy + h / 2.0);
         if !(0.0..=w).contains(&left) || !(0.0..=h).contains(&top) {
-            return Some(cap);
+            return None;
         }
         let (right, bottom) = (w - left, h - top - self.bottom_inset * screen_point(self.zoom));
         let room = |before: f64, after: f64| if centred { 2.0 * before.min(after) } else { after };
-        let (wide, high) = (room(left, right).max(w * IMPORT_LEAST_SHARE), room(top, bottom).max(h * IMPORT_LEAST_SHARE));
-        Some((wide.min(cap.0), high.min(cap.1)))
+        Some((room(left, right).max(w * IMPORT_LEAST_SHARE), room(top, bottom).max(h * IMPORT_LEAST_SHARE)))
     }
 }
 
@@ -523,13 +520,13 @@ impl Session {
         if self.prefs.import_assets_at_zoom { screen_point(zoom) } else { 1.0 }
     }
 
-    /// What an imported image or SVG of this size is scaled by: with `pref.importAssetsAtZoom` on, to
-    /// its own size on the screen, or to fit `room` when that is more than [`IMPORT_VIEW_SHARE`] of the view.
+    /// What an imported image or SVG of this size is scaled by: with `pref.importAssetsAtZoom` on, to its
+    /// own size on the screen. One larger than [`IMPORT_VIEW_SHARE`] of the view fits that and `room`.
     pub(crate) fn import_scale(&self, size: (f64, f64), room: Option<(f64, f64)>) -> f64 {
         let own = self.screen_scale(self.zoom());
-        let cap = self.ds().ok().and_then(|d| d.view.import_cap());
-        let large = self.prefs.import_assets_at_zoom && own > fitting(size, cap);
-        if large { own.min(fitting(size, room)) } else { own }
+        let in_view = fitting(size, self.ds().ok().and_then(|d| d.view.import_cap()));
+        let large = self.prefs.import_assets_at_zoom && own > in_view;
+        if large { in_view.min(fitting(size, room)) } else { own }
     }
 }
 
@@ -539,7 +536,7 @@ fn fitting(size: (f64, f64), room: Option<(f64, f64)>) -> f64 {
     [room.0 / size.0, room.1 / size.1].into_iter().filter(|k| k.is_finite()).fold(f64::INFINITY, f64::min)
 }
 
-/// The most a large import takes on the canvas: the command's `room`, else what the view has around its point.
+/// The room a large import also has to fit: the command's `room`, else what the view has around its point.
 fn room_param(s: &Session, p: &Value) -> Result<Option<(f64, f64)>> {
     let Some(room) = p.get("room").filter(|r| !r.is_null()) else {
         let (at, centred) = import_point(s, p);
@@ -664,7 +661,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     import_one(s, p, room)
 }
 
-/// [`import`] of one file; a large image or SVG takes at most `room` on the canvas.
+/// [`import`] of one file; a large image or SVG also fits `room`, on the canvas.
 fn import_one(s: &mut Session, p: &Value, room: Option<(f64, f64)>) -> Result<Value> {
     let path = string(p, "path");
     let variables = variables_param("file.import", p, false)?;

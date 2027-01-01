@@ -136,10 +136,16 @@ fn a_large_import_near_the_edge_of_the_view_shows_whole() {
         // A file that fits the view keeps its own size, at the edge too.
         let b = shown(0.5, &sized_file(name, (300, 200)), (10.0, 10.0), true);
         assert!((b.width() - 300.0).abs() < 1e-6 && (b.height() - 200.0).abs() < 1e-6, "{name}: {b:?}");
-        // `room` is another limit, for a large file only.
-        for (size, width) in [((2400, 1600), 150.0), ((300, 200), 300.0)] {
-            let b = shown(0.5, &with(sized_file(name, size), "room", json!([300, 900])), (600.0, 400.0), true);
-            assert!((b.width() - width).abs() < 1e-6, "{name}, {size:?}: {b:?}");
+        // `room` is a further limit, for a large file only: a larger one leaves the view's.
+        for zoom in [0.5, 1.0] {
+            let width = |size, room: f64| {
+                let file = with(sized_file(name, size), "room", json!([room / zoom, room / zoom]));
+                shown(zoom, &file, (600.0, 400.0), true).width()
+            };
+            let default = shown(zoom, &sized_file(name, (2400, 1600)), (600.0, 400.0), true).width();
+            assert!((width((2400, 1600), 150.0) - 150.0).abs() < 1e-6, "{name}, {zoom}: the tighter room");
+            assert!((width((2400, 1600), 9000.0) - default).abs() < 1e-6, "{name}, {zoom}: no more than without it");
+            assert!((width((300, 200), 150.0) - 300.0).abs() < 1e-6, "{name}, {zoom}: a file that fits keeps its size");
         }
         for room in [json!([300]), json!([0, 0]), json!([300, -1]), json!([1, 2, 3]), json!("wide")] {
             let mut s = scaled_session(0.5);
