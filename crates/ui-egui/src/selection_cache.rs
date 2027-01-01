@@ -59,6 +59,29 @@ pub(crate) fn unmoved(ds: &figcraft_engine::DocState, doc: &Arc<Document>) -> Ar
     moved(ds).map_or_else(|| doc.clone(), |(base, _)| base)
 }
 
+/// Past this many changed layers a gesture's document is walked, not compared with its start.
+const MAX_COMPARED: usize = 10_000;
+
+/// The document to look through for which of `doc`'s layers something concerns, when that depends
+/// only on their kinds, nesting, order and visibility and on what `alike` compares of a layer
+/// before and after: the one the gesture under way started from while it changed none of these (it
+/// moves, resizes or recolours layers), so what was found there is kept for the whole gesture
+/// instead of the page being walked for every frame of it, else `doc`.
+pub(crate) fn same_layers(ds: &figcraft_engine::DocState, doc: &Arc<Document>, alike: impl Fn(&Node, &Node) -> bool) -> Arc<Document> {
+    let same = |a: &Node, b: &Node| {
+        a.visible == b.visible && a.children == b.children && std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind) && alike(a, b)
+    };
+    ds.interaction
+        .as_ref()
+        .map(|it| &it.doc)
+        .filter(|base| {
+            doc.changed_ids(base, MAX_COMPARED)
+                .is_some_and(|ids| ids.iter().all(|id| base.node(*id).zip(doc.node(*id)).is_some_and(|(a, b)| same(a, b))))
+        })
+        .unwrap_or(doc)
+        .clone()
+}
+
 /// The selected layers of the document the Design panel shows, looked up once: its sections go
 /// over the whole selection many times a frame (mixed values, which kinds are selected), and with
 /// hundreds of layers selected the lookups cost more than the rest of the panel (#1571).

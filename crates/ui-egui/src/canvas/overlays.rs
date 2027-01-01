@@ -29,7 +29,7 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     let focus = ds.focused();
     let shown = boards(&doc, page).into_iter().filter(|c| focus.is_none_or(|f| f == *c)).collect::<Vec<_>>();
     if view.layout_grids {
-        all_layout_grids(app, painter, &doc, &shown, zoom);
+        all_layout_grids(app, painter, &doc, &grid_layers(painter.ctx(), ds, &doc, &shown), zoom);
     }
     for c in &shown {
         let Some(n) = doc.node(*c) else { continue };
@@ -225,13 +225,20 @@ pub(crate) fn grid_frames(doc: &Document, boards: &[NodeId]) -> Vec<NodeId> {
     out
 }
 
-/// The layout grids of every visible frame in `boards`, nested ones too (#3259), each cut to the
-/// outlines of the frames that clip it (rounded corners and all); off-screen frames, frames
-/// turned off 0° and frames clipped away entirely draw none.
-fn all_layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, boards: &[NodeId], zoom: f64) {
+/// [`grid_frames`], kept while the document shown and `boards` stay the same: finding them walks
+/// every layer of the page, which a view that only moves or zooms must not do on each frame.
+pub(super) fn grid_layers(ctx: &egui::Context, ds: &figcraft_engine::DocState, doc: &Arc<Document>, boards: &[NodeId]) -> Arc<[NodeId]> {
+    let from = crate::selection_cache::same_layers(ds, doc, |a, b| a.grids.is_empty() == b.grids.is_empty());
+    crate::selection_cache::cached(ctx, "layout grids", &from, boards, &[], || grid_frames(&from, boards).into())
+}
+
+/// The layout grids of the visible frames `frames` ([`grid_layers`]), nested ones too (#3259),
+/// each cut to the outlines of the frames that clip it (rounded corners and all); off-screen
+/// frames, frames turned off 0° and frames clipped away entirely draw none.
+fn all_layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, frames: &[NodeId], zoom: f64) {
     // Outlines are followed to within a quarter of a screen point.
     let tolerance = if zoom.is_finite() && zoom > 0.0 { (0.25 / zoom).max(1e-6) } else { 0.25 };
-    for c in grid_frames(doc, boards) {
+    for &c in frames {
         let Some(n) = doc.node(c) else { continue };
         let Some(b) = doc.world_bounds(c) else { continue };
         let on_screen = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1));
@@ -723,10 +730,26 @@ fn pen_overlay(app: &FigApp, painter: &egui::Painter, zoom: f64) {
     }
 }
 
-/// Mask outlines, frame outlines and slices, as the View menu shows.
-fn view_outlines(app: &FigApp, painter: &egui::Painter, t: &Tokens, ds: &figcraft_engine::DocState, doc: &Document) {
+/// The layers of the page [`view_outlines`] may outline, bottom to top, kept while the document,
+/// the page and what the View menu shows stay the same (finding them walks the whole page).
+pub(super) fn outlined_layers(ctx: &egui::Context, ds: &figcraft_engine::DocState, doc: &Arc<Document>) -> Arc<[NodeId]> {
     let (view, page) = (&ds.view, ds.page);
-    for id in doc.subtree(page) {
+    let from = crate::selection_cache::same_layers(ds, doc, |a, b| a.is_mask == b.is_mask);
+    let shows = [view.mask_outlines, view.frame_outlines, view.show_slices].map(u64::from);
+    crate::selection_cache::cached(ctx, "view outlines", &from, &[page], &shows, || {
+        let outlined = |n: &figcraft_doc::Node| {
+            (view.mask_outlines && n.is_mask)
+                || (view.frame_outlines && n.kind.is_frame_like())
+                || (view.show_slices && matches!(n.kind, NodeKind::Slice))
+        };
+        from.subtree(page).into_iter().filter(|id| from.node(*id).is_some_and(|n| n.visible && outlined(n))).collect()
+    })
+}
+
+/// Mask outlines, frame outlines and slices, as the View menu shows.
+fn view_outlines(app: &FigApp, painter: &egui::Painter, t: &Tokens, ds: &figcraft_engine::DocState, doc: &Arc<Document>) {
+    let view = &ds.view;
+    for &id in outlined_layers(painter.ctx(), ds, doc).iter() {
         let Some(n) = doc.node(id).filter(|n| n.visible) else { continue };
         if view.mask_outlines && n.is_mask {
             draw_outline(app, painter, doc, id, stroke(accent(painter), 1.0));
