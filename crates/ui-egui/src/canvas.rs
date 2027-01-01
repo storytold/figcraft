@@ -785,7 +785,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
             pos2(rect.min.x + sx as f32, rect.min.y + sy as f32)
         };
         let place = |b: figcraft_geom::Rect| Rect::from_min_max(at(b.x0, b.y0), at(b.x1, b.y1));
-        crate::a11y::image_alts(ui, &ds.doc, ds.page, rect, place);
+        crate::a11y::image_alts(ui, &ds.doc, ds.page, rect, false, place);
         crate::a11y::board_objects(ui, &ds.doc, ds.page, &ds.selection, place);
     }
     // A label rename the press took the keyboard from commits first, not into a move it begins.
