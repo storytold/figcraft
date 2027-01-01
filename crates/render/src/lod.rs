@@ -44,7 +44,7 @@ const SMALL_AREA: f64 = 1024.0;
 const SQUARE_CORNER_PX: f64 = 1.0;
 
 /// The largest font size a text uses.
-fn max_font_size(t: &TextData) -> f64 {
+pub(crate) fn max_font_size(t: &TextData) -> f64 {
     t.runs.iter().map(|r| r.style.font_size).fold(t.style.font_size, f64::max)
 }
 
